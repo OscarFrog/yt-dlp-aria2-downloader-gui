@@ -103,8 +103,13 @@ def language(value: object) -> str:
     return LANGUAGES.get(base, base)
 
 
+def version_one(document: dict) -> bool:
+    version = document.get("version")
+    return type(version) is int and version == 1
+
+
 def checked_expected(expected: dict) -> None:
-    if expected.get("version") != 1 or expected.get("policy") != POLICY:
+    if not version_one(expected) or expected.get("policy") != POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
     video = expected.get("video")
     audio = expected.get("audio")
@@ -176,7 +181,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
         return {"tracks": []}
     reference = read_private_json(path)
     tracks = reference.get("tracks")
-    if (reference.get("version") != 1 or reference.get("selection_digest") != expected.get("selection_digest")
+    if (not version_one(reference) or reference.get("selection_digest") != expected.get("selection_digest")
             or reference.get("plan_digest") != expected.get("plan_digest") or not isinstance(tracks, list)
             or len(tracks) != len(expected["subtitles"])
             or any(not isinstance(entry, dict) for entry in tracks)
@@ -478,7 +483,7 @@ def probe_components(plan: dict, expected: dict) -> dict:
 
 def validate_component_records(records: dict, expected: dict, plan: dict) -> list[Path]:
     paths = component_paths(plan, expected)
-    if (records.get("version") != 1 or records.get("plan_digest") != expected["plan_digest"]
+    if (not version_one(records) or records.get("plan_digest") != expected["plan_digest"]
             or records.get("selection_digest") != expected["selection_digest"]
             or not isinstance(records.get("files"), list) or len(records["files"]) != len(paths)):
         raise MediaError("Source timing evidence does not match the executed plan")

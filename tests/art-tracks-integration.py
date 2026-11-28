@@ -788,10 +788,68 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual({item["id"] for item in catalogue["_private"]["excluded"]}, {"de-acc", "en-acc"})
 
     def test_public_catalogue_contains_no_sources(self):
-        public = ARTE.public_catalogue(self.catalogue())
+        catalogue = self.catalogue()
+        for kind in ("audio", "subtitles"):
+            catalogue[kind][0]["source"] = {"private_fixture": "sentinel-private-catalogue"}
+        public = ARTE.public_catalogue(catalogue)
         self.assertNotIn("https:", json.dumps(public))
+        self.assertNotIn("sentinel-private-catalogue", json.dumps(public))
         self.assertNotIn("_private", public)
         self.assertEqual(ARTE.choose(public, "original-fr")["audio"], ["ja"])
+
+    def test_serialized_catalogue_requires_canonical_fields(self):
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        for field, value in (("version", True), ("version", 1.0), ("id", int("7" * 64))):
+            with self.subTest(field=field, value=value), self.assertRaises(ARTE.ArteError):
+                ARTE.validate_catalogue(dict(catalogue, **{field: value}))
+        for kind in ("audio", "subtitles"):
+            for value in (None, False, "", "FRA", "fr_CA"):
+                with self.subTest(kind=kind, value=value):
+                    changed = copy.deepcopy(catalogue)
+                    changed[kind][0]["language"] = value
+                    with self.assertRaises(ARTE.ArteError):
+                        ARTE.validate_catalogue(changed)
+            changed = copy.deepcopy(catalogue)
+            del changed[kind][0]["language"]
+            with self.subTest(kind=kind, missing=True), self.assertRaises(ARTE.ArteError):
+                ARTE.validate_catalogue(changed)
+
+    def test_cli_refuses_null_audio_language_before_publication(self):
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        catalogue["audio"][0]["language"] = None
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / "catalogue.json", Path(directory) / "selection.json"
+            ARTE.write_json(source, catalogue)
+            result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "select",
+                                     "--catalogue", source, "--output", output], capture_output=True)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"[TRACK_SELECTION]", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_serialized_versions_require_json_integers(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue)
+        plan, expected, options = self.apply(catalogue, selection)
+        with self.assertRaises(ARTE.ArteError):
+            ARTE.validate_selection(catalogue, dict(selection, version=2.0))
+        with self.assertRaises(ARTE.ArteError):
+            ARTE.validate_plan_provenance(plan, dict(expected, version=True))
+        plan["arte_selection"]["version"] = 2.0
+        with self.assertRaises(ARTE.ArteError):
+            ARTE.validate_plan_provenance(plan, dict(expected, plan_digest=ARTE.canonical_digest(plan)))
+        with tempfile.TemporaryDirectory() as directory:
+            for name, flag, document in (("options", "--options", options),
+                                         ("subtitle-languages", "--expected", expected)):
+                for index, version in enumerate((True, 1.0)):
+                    with self.subTest(command=name, version=version):
+                        path = Path(directory) / f"{name}-{index}.json"
+                        ARTE.write_json(path, dict(document, version=version))
+                        result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"),
+                                                 name, flag, path], capture_output=True)
+                        self.assertEqual(result.returncode, 65)
+                        self.assertEqual(result.stdout, b"")
 
     def test_unmatched_extra_subtitle_is_not_silently_dropped(self):
         self.plan["subtitles"]["en"] = [{"url": BASE + "english.vtt", "ext": "vtt"}]
@@ -900,6 +958,105 @@ class CatalogueTests(unittest.TestCase):
 
 
 class PrivateHandoffTests(unittest.TestCase):
+    def test_json_nonce_and_collision_cleanup_keep_the_primary_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "existing"
+            path.write_bytes(b"initial")
+            primary = OSError(errno.EIO, "controlled nonce failure")
+            with (mock.patch.object(ARTE.secrets, "token_hex", side_effect=primary),
+                  mock.patch.object(ARTE, "private_parent") as parent,
+                  self.assertRaises(OSError) as caught):
+                ARTE.write_json(path, {})
+            self.assertIs(caught.exception, primary)
+            parent.assert_not_called()
+
+            parent_fd = os.open(directory, os.O_DIRECTORY)
+            actual_open, actual_close = os.open, os.close
+            opened, closed = [parent_fd], []
+            def opening(*args, **kwargs):
+                fd = actual_open(*args, **kwargs)
+                opened.append(fd)
+                return fd
+            def closing(fd):
+                actual_close(fd)
+                closed.append(fd)
+                if fd == parent_fd:
+                    raise OSError(errno.EIO, "controlled late close")
+            try:
+                with (mock.patch.object(ARTE, "private_parent", return_value=parent_fd),
+                      mock.patch.object(os, "open", side_effect=opening),
+                      mock.patch.object(os, "close", side_effect=closing),
+                      mock.patch.object(os, "unlink", side_effect=OSError(errno.EACCES, "controlled unlink")),
+                      self.assertRaises(OSError) as caught):
+                    ARTE.write_json(path, {})
+                self.assertEqual(caught.exception.errno, errno.EEXIST)
+                self.assertCountEqual(opened, closed)
+                self.assertEqual(len(caught.exception.__notes__), 2)
+                self.assertEqual(path.read_bytes(), b"initial")
+                self.assertEqual(len(list(path.parent.glob(".arte-state-*"))), 1)
+            finally:
+                for fd in set(opened) - set(closed):
+                    actual_close(fd)
+
+    def test_json_short_writes_and_a_replaced_staging_leaf(self):
+        real_write = os.write
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "complete"
+            with mock.patch.object(os, "write", side_effect=lambda fd, data: real_write(fd, data[:2])) as write:
+                ARTE.write_json(path, {"x": "value"})
+            self.assertGreater(write.call_count, 1)
+            self.assertEqual(json.loads(path.read_bytes()), {"x": "value"})
+            path.unlink()
+            with mock.patch.object(os, "write", return_value=0), self.assertRaises(ARTE.ArteError):
+                ARTE.write_json(path, {})
+            self.assertFalse(path.exists())
+            self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
+
+            primary = OSError(errno.ENOSPC, "controlled writeback failure")
+            def replace_stage(_fd):
+                stage, = path.parent.glob(".arte-state-*")
+                stage.rename(path.parent / "moved")
+                stage.write_bytes(b"replacement")
+                raise primary
+            with mock.patch.object(os, "fsync", side_effect=replace_stage), self.assertRaises(OSError) as caught:
+                ARTE.write_json(path, {})
+            self.assertIs(caught.exception, primary)
+            self.assertFalse(path.exists())
+            stage, = path.parent.glob(".arte-state-*")
+            self.assertEqual(stage.read_bytes(), b"replacement")
+
+    def test_json_late_data_close_does_not_consume_a_reused_fd(self):
+        actual_open, actual_close = os.open, os.close
+        staging_fd = reused_fd = None
+        def opening(name, *args, **kwargs):
+            nonlocal staging_fd
+            fd = actual_open(name, *args, **kwargs)
+            if isinstance(name, str) and name.startswith(".arte-state-"):
+                staging_fd = fd
+            return fd
+        primary = OSError(errno.EIO, "controlled late close")
+        def closing(fd):
+            nonlocal reused_fd
+            actual_close(fd)
+            if fd == staging_fd and reused_fd is None:
+                reused_fd = actual_open(os.devnull, os.O_RDONLY)
+                raise primary
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state"
+            try:
+                with (mock.patch.object(os, "open", side_effect=opening),
+                      mock.patch.object(os, "close", side_effect=closing), self.assertRaises(OSError) as caught):
+                    ARTE.write_json(path, {})
+                self.assertIs(caught.exception, primary)
+                self.assertIsNotNone(reused_fd)
+                self.assertEqual(reused_fd, staging_fd)
+                os.fstat(reused_fd)
+                self.assertFalse(path.exists())
+                self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
+            finally:
+                if reused_fd is not None:
+                    actual_close(reused_fd)
+
     def test_close_faults_release_owned_directory_and_json_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "input"

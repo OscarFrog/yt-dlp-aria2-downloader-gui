@@ -160,10 +160,39 @@ class SubtitleReferenceTests(unittest.TestCase):
                       "sha256": hashlib.sha256(payload).hexdigest(),
                       "cues": MEDIA.subtitle_parser().parse_srt(payload)}
 
-    def write_reference(self, tracks: list) -> None:
-        self.path.write_text(json.dumps({"version": 1, "selection_digest": "selection",
+    def write_reference(self, tracks: list, *, version: object = 1) -> None:
+        self.path.write_text(json.dumps({"version": version, "selection_digest": "selection",
                                          "plan_digest": "plan", "tracks": tracks}))
         self.path.chmod(0o600)
+
+    def test_only_integer_versions_authorize_media_state(self) -> None:
+        for version in (True, 1.0):
+            with self.subTest(document="expected", version=version), self.assertRaises(MEDIA.MediaError):
+                MEDIA.checked_expected(dict(self.expected, version=version))
+            self.write_reference([self.entry], version=version)
+            with self.subTest(document="reference", version=version), self.assertRaises(MEDIA.MediaError):
+                MEDIA.read_subtitle_reference(self.path, self.expected)
+
+        parent = self.root.stat()
+        for index, (version, allowed) in enumerate(((True, False), (1.0, False), (1, True))):
+            paths = [self.root / f"video-{index}", self.root / f"audio-{index}"]
+            files = []
+            for path, track in zip(paths, [self.expected["video"], self.expected["audio"][0]], strict=True):
+                path.write_bytes(b"retained")
+                track["source_identity"] = path.name
+                files.append({"path": str(path), "source_identity": path.name,
+                              "identity": MEDIA.file_identity(path.stat()), "parent_identity": [parent.st_dev, parent.st_ino]})
+            records = {"version": version, "selection_digest": "selection", "plan_digest": "plan",
+                       "files": files, "streams": probe_fixture()["streams"][:2]}
+            # Supply two disposable component paths; the admission and cleanup are real.
+            with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
+                if allowed:
+                    MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(not path.exists() for path in paths))
+                else:
+                    with self.assertRaises(MEDIA.MediaError):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(path.read_bytes() == b"retained" for path in paths))
 
     def test_valid_reference_and_absent_unselected_reference(self) -> None:
         self.write_reference([self.entry])

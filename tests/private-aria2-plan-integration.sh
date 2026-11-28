@@ -4324,6 +4324,18 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         'items': [{'staging_name': source.name, 'destination': str(destination)}],
     }))
     manifest.chmod(0o600)
+    if not number:
+        original_manifest = manifest.read_text()
+        wrong_version = json.loads(original_manifest)
+        wrong_version['version'] = 2.0
+        manifest.write_text(json.dumps(wrong_version))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = module.main()
+        if status != 65 or stdout.getvalue() or destination.exists() or not source.exists():
+            raise AssertionError('invalid transfer manifest version published a component')
+        manifest.write_text(original_manifest)
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     delivered = []

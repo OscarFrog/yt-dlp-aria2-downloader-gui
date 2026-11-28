@@ -1359,6 +1359,32 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertEqual((self.final.stat().st_dev, self.final.stat().st_ino), (before.st_dev, before.st_ino))
         self.assertEqual(self.final.read_bytes(), payload)
 
+    def test_rejected_parent_keeps_its_primary_error_when_close_fails(self):
+        self.parent.chmod(0o750)
+        parent = self.parent.stat()
+        closed = []
+        close = os.close
+        secondary = OSError(errno.EIO, 'late test close')
+
+        def close_parent(handle):
+            info = os.fstat(handle)
+            close(handle)
+            if (info.st_dev, info.st_ino) == (parent.st_dev, parent.st_ino):
+                closed.append(handle)
+                raise secondary
+
+        with mock.patch.object(os, 'close', close_parent):
+            with self.assertRaisesRegex(ValueError, 'GUI result parent is not private') as refused:
+                self.witness.observe(self.state)
+        self.assertIs(refused.exception.__cause__, secondary)
+        self.assertEqual(len(closed), 1)
+        with self.assertRaises(OSError) as released:
+            os.fstat(closed[0])
+        self.assertEqual(released.exception.errno, errno.EBADF)
+        self.assertIsNone(self.witness.parent_fd)
+        self.assertIsNone(self.witness.result_path)
+        self.assertIsNone(self.witness.published_ns)
+
     def test_atomic_record_is_observed_and_survives_gui_cleanup(self):
         self.witness.observe(self.state)
         self.publish()

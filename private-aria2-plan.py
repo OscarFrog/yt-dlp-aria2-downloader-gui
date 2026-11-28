@@ -1531,7 +1531,8 @@ def load_manifest(path: Path) -> dict[str, object]:
     if not isinstance(manifest, dict):
         raise PlanError("transfer manifest root must be a JSON object")
 
-    if manifest.get("version") != 2:
+    version = manifest.get("version")
+    if type(version) is not int or version != 2:
         raise PlanError("unsupported transfer manifest version")
 
     return manifest

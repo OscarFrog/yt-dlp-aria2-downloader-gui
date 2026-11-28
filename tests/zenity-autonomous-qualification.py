@@ -498,12 +498,15 @@ class ResultWitness:
                     info = os.fstat(handle)
                     require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
                             'GUI result parent is not private')
-                    self.parent_identity = (info.st_dev, info.st_ino)
-                    self.parent_fd, handle = handle, None
-                    self.result_path = candidate
-                finally:
-                    if handle is not None:
+                except BaseException as first:
+                    try:
                         os.close(handle)
+                    except OSError as secondary:
+                        raise first from secondary
+                    raise
+                self.parent_identity = (info.st_dev, info.st_ino)
+                self.parent_fd = handle
+                self.result_path = candidate
             except (FileNotFoundError, ProcessLookupError):
                 # A vanished attributed engine does not manufacture a result;
                 # successful scenarios still require explicit prior admission.

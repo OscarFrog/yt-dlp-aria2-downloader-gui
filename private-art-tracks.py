@@ -73,6 +73,11 @@ def canonical_digest(value: object) -> str:
                                      ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
+def has_schema_version(document: dict, expected: int) -> bool:
+    version = document.get("version")
+    return type(version) is int and version == expected
+
+
 def private_parent(path: Path) -> int:
     """Return an anchored private parent; callers own the returned descriptor."""
     parent = path.absolute().parent
@@ -139,35 +144,66 @@ def read_json(path: str | Path) -> dict:
     return value
 
 
+def close_after_error(descriptor: int, primary: BaseException) -> None:
+    try:
+        os.close(descriptor)
+    except OSError as cleanup:
+        primary.add_note(f"Private state descriptor cleanup also failed (errno {cleanup.errno}).")
+
+
 def write_json(path: str | Path, value: dict | list) -> None:
     path = Path(path)
     payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode() + b"\n"
     if len(payload) > MAX_JSON:
         raise ArteError("Output exceeds the size limit")
-    parent = private_parent(path)
     stage = ".arte-state-" + secrets.token_hex(16)
-    created = False
+    descriptor = pin = None
+    parent = private_parent(path)
     try:
-        descriptor = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
-        created = True
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
-        # The GUI waits for the public catalogue pathname. Linux's no-replace
-        # rename publishes one complete inode without a transient second link.
-        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-        if rename is None:
-            raise ArteError("Private state requires atomic no-overwrite publication")
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
-        if rename(parent, os.fsencode(stage), parent, os.fsencode(path.name), 1) != 0:
-            raise OSError(ctypes.get_errno(), "Private state publication failed")
-        created = False
-    finally:
-        if created:
-            os.unlink(stage, dir_fd=parent)
-        os.close(parent)
+        try:
+            descriptor = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+            # The data fd must report writeback errors before publication. Keep
+            # the inode alive across close and any subsequent rollback.
+            pin = os.open(f"/proc/self/fd/{descriptor}", os.O_PATH | os.O_CLOEXEC)
+            remaining = memoryview(payload)
+            while remaining:
+                count = os.write(descriptor, remaining)
+                if count == 0:
+                    raise ArteError("Private state write made no progress")
+                remaining = remaining[count:]
+            os.fsync(descriptor)
+            closing, descriptor = descriptor, None
+            os.close(closing)
+            if not os.path.samestat(os.fstat(pin), os.stat(stage, dir_fd=parent, follow_symlinks=False)):
+                raise ArteError("Private staging file changed before publication")
+            # The GUI waits for this pathname. No-replace rename publishes one
+            # complete inode within the invocation's owner-only directory.
+            rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+            if rename is None:
+                raise ArteError("Private state requires atomic no-overwrite publication")
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rename.restype = ctypes.c_int
+            if rename(parent, os.fsencode(stage), parent, os.fsencode(path.name), 1) != 0:
+                raise OSError(ctypes.get_errno(), "Private state publication failed")
+        except BaseException as primary:
+            owner = pin if pin is not None else descriptor
+            if owner is not None:
+                try:
+                    if os.path.samestat(os.fstat(owner), os.stat(stage, dir_fd=parent, follow_symlinks=False)):
+                        os.unlink(stage, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup:
+                    primary.add_note(f"Private staging cleanup also failed (errno {cleanup.errno}).")
+            for owned in (descriptor, pin):
+                if owned is not None:
+                    close_after_error(owned, primary)
+            raise
+        os.close(pin)
+    except BaseException as primary:
+        close_after_error(parent, primary)
+        raise
+    os.close(parent)
 
 
 def text_value(value: object, *, limit: int = 512) -> str:
@@ -628,7 +664,7 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
             item["id"] = key
             item["label"] = title
             private[kind][key] = item
-            public[kind].append({field: item[field] for field in ("id", "label", "language", "language_reliable", "role", "original", "forced", "default") if field in item})
+            public[kind].append(public_track(item))
     for items in (public["audio"], public["subtitles"]):
         items.sort(key=lambda item: (not item.get("original", False), item["language"], item["role"], item["id"]))
     public["id"] = canonical_digest({"catalogue_policy": CATALOGUE_POLICY,
@@ -639,13 +675,23 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
     return public
 
 
+def public_track(item: dict) -> dict:
+    return {field: item[field] for field in ("id", "label", "language", "language_reliable",
+            "role", "original", "forced", "default") if field in item}
+
+
 def public_catalogue(catalogue: dict) -> dict:
     validate_catalogue(catalogue)
-    return {key: copy.deepcopy(catalogue[key]) for key in ("version", "policy", "id", "audio", "subtitles")}
+    public = {key: catalogue[key] for key in ("version", "policy", "id")}
+    for kind in ("audio", "subtitles"):
+        public[kind] = [public_track(item) for item in catalogue[kind]]
+    return public
 
 
 def validate_catalogue(catalogue: dict) -> None:
-    if catalogue.get("version") != 1 or catalogue.get("policy") != POLICY or not re.fullmatch(r"[0-9a-f]{64}", str(catalogue.get("id", ""))):
+    identity = catalogue.get("id")
+    if (not has_schema_version(catalogue, 1) or catalogue.get("policy") != POLICY
+            or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity)):
         raise ArteError("Catalogue is obsolete or invalid; analyse the URL again")
     for kind in ("audio", "subtitles"):
         entries = catalogue.get(kind)
@@ -653,12 +699,15 @@ def validate_catalogue(catalogue: dict) -> None:
             raise ArteError("Catalogue has invalid track arrays")
         seen = set()
         for item in entries:
-            if not isinstance(item, dict) or not KEY_RE.fullmatch(str(item.get("id", ""))) or item["id"] in seen:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not KEY_RE.fullmatch(item["id"]) or item["id"] in seen):
                 raise ArteError("Catalogue has invalid track identifiers")
             seen.add(item["id"])
             if item.get("role") not in (("main", "description") if kind == "audio" else ("full", "forced")):
                 raise ArteError("Hearing-impaired tracks are excluded; analyse and select again")
-            language(item.get("language"))
+            lang = item.get("language")
+            if lang != language(lang):
+                raise ArteError("Catalogue track language is missing or not normalized")
             text_value(item.get("label"), limit=256)
             if any(field in item for field in ("language_uncertain", "possible_alias", "alias_group", "quarantined", "quarantine_reason")):
                 raise ArteError("Catalogue contains obsolete or unreliable subtitle choices; analyse again")
@@ -750,7 +799,7 @@ def choose(catalogue: dict, preset: str | None = None, audios=None, subtitles=No
 
 def validate_selection(catalogue: dict, selection: dict) -> None:
     validate_catalogue(catalogue)
-    if set(selection) != {"version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "subtitles", "default_audio", "default_subtitle", "messages"} or selection.get("version") != 2:
+    if set(selection) != {"version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "subtitles", "default_audio", "default_subtitle", "messages"} or not has_schema_version(selection, 2):
         raise ArteError("Selection schema is invalid or obsolete; select the tracks again")
     if selection["audio_mode"] not in ("auto", "all", "custom") or selection["subtitle_mode"] not in ("auto", "none", "all", "custom"):
         raise ArteError("Independent selection mode is invalid")
@@ -926,13 +975,14 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
 
 def validate_plan_provenance(plan: dict, expected: dict) -> None:
     clean = {key: value for key, value in plan.items() if key != "_arte_expected"}
-    if expected.get("policy") != POLICY or expected.get("plan_digest") != canonical_digest(clean):
+    if (not has_schema_version(expected, 1) or expected.get("policy") != POLICY
+            or expected.get("plan_digest") != canonical_digest(clean)):
         raise ArteError("Executed plan does not match the validation expectation")
     binding = plan.get("arte_selection")
     sources = plan.get("_arte_sources")
     if not isinstance(binding, dict) or not isinstance(sources, dict):
         raise ArteError("Selection provenance is obsolete or invalid")
-    if (binding.get("version") != 2 or binding.get("policy") != POLICY
+    if (not has_schema_version(binding, 2) or binding.get("policy") != POLICY
             or canonical_digest(binding.get("selection")) != expected.get("selection_digest")
             or canonical_digest(binding.get("requested_selection")) != expected.get("requested_selection_digest")):
         raise ArteError("Selection provenance is obsolete or invalid")
@@ -1123,7 +1173,8 @@ def main() -> int:
         elif args.command == "subtitle-languages":
             expected = read_json(args.expected)
             subtitles = expected.get("subtitles")
-            if expected.get("policy") != POLICY or not isinstance(subtitles, list) or len(subtitles) > MAX_TRACKS:
+            if (not has_schema_version(expected, 1) or expected.get("policy") != POLICY
+                    or not isinstance(subtitles, list) or len(subtitles) > MAX_TRACKS):
                 raise ArteError("Subtitle expectation is invalid")
             identifiers = [item.get("id") for item in subtitles if isinstance(item, dict)]
             if len(identifiers) != len(subtitles) or any(not isinstance(item, str) or not KEY_RE.fullmatch(item) for item in identifiers):
@@ -1132,7 +1183,7 @@ def main() -> int:
         elif args.command == "options":
             options = read_json(args.options)
             argv = options.get("argv")
-            if options.get("version") != 1 or not isinstance(argv, list) or not 4 <= len(argv) <= 16:
+            if not has_schema_version(options, 1) or not isinstance(argv, list) or not 4 <= len(argv) <= 16:
                 raise ArteError("Native transfer options are invalid")
             if (argv[0] != "--format" or not isinstance(argv[1], str)
                     or not 2 <= len(argv[1].split("+")) <= 16
