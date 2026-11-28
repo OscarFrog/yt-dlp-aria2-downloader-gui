@@ -57,6 +57,8 @@ fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<St
             session.leaf = Some((*label).to_owned());
             Ok("true".into())
         }
+        ["CMDLINE_FAILURE"] => Ok(session.as_ref().ok_or_else(invalid)?.cmdline_failure_json()),
+        ["URL_FINDINGS"] => Ok(session.as_ref().ok_or_else(invalid)?.url_findings_json()),
         ["KNOWN"] => Ok(session.as_ref().ok_or_else(invalid)?.known_json()),
         ["SAMPLE"] => session.as_mut().ok_or_else(invalid)?.sample(root),
         ["SNAPSHOT"] => Ok(format!("{{{}}}", rows_json(&snapshot(root)?))),

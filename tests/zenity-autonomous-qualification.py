@@ -560,6 +560,7 @@ class FailureDiagnostics:
         self.omitted = 0
         self.sites = {}
         self.observer_copy = None
+        self.cmdline_copy = None
         self.identity_copy = None
         self.identity_export_copy = None
         self.identity_projection = None
@@ -586,6 +587,7 @@ class FailureDiagnostics:
     def register_observer(self, module):
         # Only reviewed code objects are named. No frame values are inspected.
         self.observer_copy = getattr(module, 'copy_diagnostic', None)
+        self.cmdline_copy = getattr(module, 'copy_cmdline_read', None)
         for name in ('current_process', 'process_row', 'snapshot', 'threads_are_quiescent'):
             self.sites[getattr(module, name).__code__] = 'observer.' + name
         self.sites[module.Observer.sample.__code__] = 'observer.sample'
@@ -700,6 +702,11 @@ class FailureDiagnostics:
                     require(operation == 'observer-sample' and self.observer_copy is not None,
                             'Primitive diagnostic projector is unavailable')
                     record['observer_detail'] = self.observer_copy(observer_source.diagnostic_failure(error))
+                    read = getattr(error, 'cmdline_read', None)
+                    if read is not None:
+                        require(record['observer_detail']['operation'] == 'cmdline_read'
+                                and self.cmdline_copy is not None, 'Unexpected native read diagnostic')
+                        record['cmdline_read'] = self.cmdline_copy(read)
                     if not record['observer_detail']['complete']:
                         self.incomplete = True
                 if (observer_source is not None
@@ -776,6 +783,8 @@ class FailureDiagnostics:
                 if 'observer_detail' in row:
                     require(self.observer_copy is not None, 'Primitive diagnostic projector is unavailable')
                     copied['observer_detail'] = self.observer_copy(row['observer_detail'])
+                if 'cmdline_read' in row:
+                    copied['cmdline_read'] = self.cmdline_copy(row['cmdline_read'])
                 if 'observer_identity_detail' in row:
                     require(self.identity_export_copy is not None, 'Identity diagnostic projector is unavailable')
                     copied['observer_identity_detail'] = self.identity_export_copy(row['observer_identity_detail'])
@@ -1095,8 +1104,10 @@ def main():
         except BaseException as error:
             record_failure('Cleanup evidence write failed.', error)
 
-    def save_terminal(label, state):
+    def save_terminal(label, state, observed_exposures=()):
         proof = dict(state) if state is not None else {'observation_complete': False}
+        if state is None and observed_exposures:
+            proof['url_in_argv'] = sorted(observed_exposures)
         proof['scope_label'] = label
         try:
             proof['terminal_populated'] = application_leaf_populated(label)
@@ -1119,6 +1130,9 @@ def main():
             except BaseException as error:
                 record_failure('Terminal process observation failed.', error)
                 record_cleanup(root / (label + '.observer-error.json'), {'category': type(error).__name__})
+            observed_exposures = getattr(watch.observer, 'leaks', ()) if state is None else ()
+            if state is None and observed_exposures:
+                record_failure('URL argument exposure in incomplete observation.')
             if state is not None and state['url_in_argv']:
                 record_failure('Terminal URL argument exposure.')
             # An older sample is only a rescue hint, never a replacement
@@ -1134,7 +1148,7 @@ def main():
             live_residue = (rescue is not None and bool(rescue['live'])) or process.poll() is None
             if live_residue:
                 record_failure('Live process residue before rescue.')
-            save_terminal(label, state)
+            save_terminal(label, state, observed_exposures)
             if live_residue:
                 record_cleanup(root / (label + '.rescue.json'), dict(label=label,
                                monotonic_ns=time.monotonic_ns(), event='failure-before-rescue'))

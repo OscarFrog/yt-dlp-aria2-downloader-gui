@@ -18,7 +18,8 @@ import time
 
 _OPERATIONS = frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
-                         'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit'))
+                         'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
+                         'stat_parse', 'inventory_incomplete'))
 _PHASES = frozenset(('discovery', 'attribution', 'sample', 'query', 'protocol'))
 _SOURCES = frozenset(('unknown', 'marker', 'known_identity', 'descendant', 'registered'))
 _COORDINATES = ('pid', 'tid', 'start', 'task_start')
@@ -36,6 +37,18 @@ def copy_diagnostic(packet):
             or packet['errno'] > 4095 or packet['operation'] not in _OPERATIONS
             or packet['phase'] not in _PHASES or packet['source'] not in _SOURCES):
         raise ValueError('Invalid native observation diagnostic')
+    return dict(packet)
+
+
+def copy_cmdline_read(packet):
+    """Closed metadata for the failing read on the already authenticated task."""
+    if (not isinstance(packet, dict) or set(packet) != {'attempt', 'prefix_bytes', 'task', 'pidfd'}
+            or not _number(packet['attempt'], 1) or packet['attempt'] > (1 << 32) - 1
+            or not _number(packet['prefix_bytes']) or packet['prefix_bytes'] > 8 * 1024 * 1024
+            or packet['prefix_bytes'] > (packet['attempt'] - 1) * 4096
+            or packet['task'] not in ('leader', 'thread')
+            or packet['pidfd'] not in ('running', 'exited', 'hung_up', 'unavailable')):
+        raise ValueError('Invalid native command-line read diagnostic')
     return dict(packet)
 
 
@@ -87,6 +100,7 @@ class ObservationError(OSError):
     def __init__(self, number, detail=None):
         super().__init__(number, 'Incomplete process observation')
         self.detail = detail
+        self.cmdline_read = None
 
 
 @cache
@@ -202,7 +216,20 @@ def same_process(pid, row):
 
 
 def snapshot():
-    return {int(pid): row for pid, row in _utility().request('SNAPSHOT').items()}
+    try:
+        rows = _utility().request('SNAPSHOT')
+    except ObservationError as error:
+        # Keep the original native refusal. Only its six validated public
+        # fields may accompany the exception in a test controller's traceback.
+        if error.detail is not None:
+            try:
+                public = copy_diagnostic({k: error.detail[k] for k in
+                                          ('schema', 'complete', 'errno', 'operation', 'phase', 'source')})
+                error.add_note(json.dumps({'snapshot_failure': public}, separators=(',', ':')))
+            except (KeyError, TypeError, ValueError):
+                pass
+        raise
+    return {int(pid): row for pid, row in rows.items()}
 
 
 def threads_are_quiescent(pid, row):
@@ -319,8 +346,27 @@ class Observer:
             except OSError as error:
                 self.error = error
                 if self._connection is not None and getattr(error, 'detail', None) is not None:
-                    # A failed sample supplies no live or privacy verdict. Retain
-                    # only identities the native session authenticated before it failed.
+                    if self.diagnostics_enabled and error.detail.get('operation') == 'cmdline_read':
+                        try:
+                            read = copy_cmdline_read(self._connection.request('CMDLINE_FAILURE'))
+                            task = 'leader' if error.detail['pid'] == error.detail['tid'] else 'thread'
+                            if read['task'] != task:
+                                raise ValueError('Native task role changed')
+                            error.cmdline_read = read
+                        except (OSError, ValueError, TypeError, KeyError):
+                            self.diagnostics_incomplete = True
+                            error.add_note('Native command-line read diagnostic unavailable')
+                    # Keep positive observations across an incomplete sample. These
+                    # identities convey neither a clean verdict nor signal authority.
+                    try:
+                        findings = self._connection.request('URL_FINDINGS')
+                        if not isinstance(findings, list) or not all(
+                                isinstance(item, list) and len(item) == 2 and
+                                _number(item[0], 1) and _number(item[1]) for item in findings):
+                            raise ValueError('Invalid native URL findings')
+                        self.leaks.update(tuple(item) for item in findings)
+                    except (OSError, ValueError, TypeError):
+                        error.add_note('Native positive observation inventory unavailable')
                     try:
                         identities = self._connection.request('KNOWN')
                         self.known = {tuple(identity) for identity in identities}

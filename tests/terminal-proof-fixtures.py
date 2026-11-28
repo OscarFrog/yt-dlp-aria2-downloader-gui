@@ -203,6 +203,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             if first and self.finished == 1 and case in ('earlier-url', 'earlier-and-cleanup'):
                 value['url_in_argv'] = [(70000, 41)]
             if first and self.finished > 1:
+                if case == 'partial-url-esrch':
+                    self.observer.leaks = {(70000, 41)}
+                    raise OSError(errno.ESRCH, 'incomplete command-line read')
                 if case == 'systemexit-observation':
                     raise SystemExit(0)
                 if case in ('eacces', 'eio', 'identity-error'):

@@ -31,7 +31,7 @@ pub fn snapshot(root: &Dir) -> Result<Census> {
         }
     }
     if !rows.contains_key(&std::process::id()) {
-        return Err(Fault::new("inventory", EIO));
+        return Err(Fault::new("inventory_incomplete", EIO));
     }
     Ok(rows)
 }
@@ -59,7 +59,7 @@ pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
 #[derive(Clone, Copy)]
 enum Field<'a> {
     Marker(&'a [u8]),
-    Arguments,
+    Arguments(&'a Cell<bool>),
 }
 
 #[derive(Debug)]
@@ -80,18 +80,29 @@ impl Field<'_> {
                         .any(|item| item == b"YTDLP_QUALIFICATION_EXTERNAL=1");
                 Ok(Seen { found, external })
             }
-            Self::Arguments => {
-                let bytes = dir.read(c"cmdline", "cmdline_open", "cmdline_read", MEMORY_MAX)?;
-                Ok(Seen {
-                    found: bytes.windows(7).any(|v| v.eq_ignore_ascii_case(b"http://"))
-                        || bytes
-                            .windows(8)
-                            .any(|v| v.eq_ignore_ascii_case(b"https://")),
-                    external: false,
-                })
+            Self::Arguments(positive) => {
+                // The common case fits this first buffer. A short read still
+                // requires a real EOF, even if the bound process has exited.
+                let mut bytes = Vec::with_capacity(4096);
+                let result = dir.cmdline(&mut bytes, MEMORY_MAX);
+                observe_arguments(&bytes, result, positive)
             }
         }
     }
+}
+
+// A prefix can establish exposure. Only a complete read establishes its absence.
+fn observe_arguments(bytes: &[u8], result: Result<()>, positive: &Cell<bool>) -> Result<Seen> {
+    let found = bytes.windows(7).any(|v| v.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .windows(8)
+            .any(|v| v.eq_ignore_ascii_case(b"https://"));
+    positive.set(positive.get() || found);
+    result?;
+    Ok(Seen {
+        found,
+        external: false,
+    })
 }
 
 // Only a disappearance at the named operation may use an authenticated
@@ -132,6 +143,7 @@ struct Group {
     key: Identity,
     source: &'static str,
     external: bool,
+    url_observed: Cell<bool>,
 }
 #[derive(Clone, Copy)]
 enum State {
@@ -162,6 +174,7 @@ impl Group {
             key: (row.pid, row.start),
             source,
             external: false,
+            url_observed: Cell::new(false),
         })
     }
     fn row(&self) -> Result<Row> {
@@ -247,7 +260,7 @@ impl Group {
             if thread.is_some() {
                 task.thread_membership(self.key.0, sampled.pid)?;
             }
-            Field::Arguments.read(task)
+            Field::Arguments(&self.url_observed).read(task)
         };
         recheck(
             first,
@@ -275,6 +288,10 @@ impl Group {
                         Err(e) => {
                             let mut e = e.at(self.key.0, row.pid, self.key.1);
                             e.task_start = row.start;
+                            if let Some(read) = &mut e.cmdline {
+                                // Diagnostic only: this poll cannot turn failed argv into EOF.
+                                read.pidfd = fd.unwrap_or(&self.fd).event().ok();
+                            }
                             let available =
                                 self.after_open_error(e.clone(), dir, row, fd, &retried)?;
                             if available.is_none() {
@@ -451,6 +468,32 @@ impl Session {
     pub(super) fn has_scoped_known(&self) -> bool {
         self.known.difference(&self.externals).next().is_some()
     }
+    pub fn cmdline_failure_json(&self) -> String {
+        let Some(fault) = self.failure.as_ref() else {
+            return "null".into();
+        };
+        let Some(read) = fault.cmdline.as_ref() else {
+            return "null".into();
+        };
+        let task = if fault.pid == fault.tid {
+            "leader"
+        } else {
+            "thread"
+        };
+        let state = match read.pidfd {
+            Some(PidEvent::Running) => "running",
+            Some(PidEvent::Exited) => "exited",
+            Some(PidEvent::HungUp) => "hung_up",
+            None => "unavailable",
+        };
+        format!(
+            "{{\"attempt\":{},\"prefix_bytes\":{},\"task\":\"{task}\",\"pidfd\":\"{state}\"}}",
+            read.attempt, read.prefix_bytes
+        )
+    }
+    pub fn url_findings_json(&self) -> String {
+        format!("[{}]", pairs(&self.leaks))
+    }
     pub fn known_json(&self) -> String {
         let scoped = self.known.difference(&self.externals).copied().collect();
         format!("[{}]", pairs(&scoped))
@@ -622,12 +665,12 @@ impl Session {
                 continue;
             }
             let report = g
-                .inspect(|dir| Field::Arguments.read(dir))
+                .inspect(|dir| Field::Arguments(&g.url_observed).read(dir))
                 .map_err(|e| context(e, pid, g.key.1, g.source, "sample"));
-            if let Ok((_, seen, gap)) = &report {
-                if seen.as_ref().is_some_and(|seen| seen.found) {
-                    self.leaks.insert(g.key);
-                }
+            if g.url_observed.get() {
+                self.leaks.insert(g.key);
+            }
+            if let Ok((_, _, gap)) = &report {
                 self.argv_exit_gaps += u64::from(*gap);
             }
             reports.insert(pid, report);
@@ -749,7 +792,7 @@ fn members(label: &str) -> Result<BTreeSet<u32>> {
 mod tests {
     use super::*;
     use crate::linux::{ENOENT, ESRCH};
-    use std::io::Read;
+    use std::io::{self, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
@@ -866,6 +909,71 @@ mod tests {
         assert!(seen.is_none() && gap);
         group.close().unwrap();
         root.close().unwrap();
+    }
+
+    #[test]
+    fn held_cmdline_read_after_reap_preserves_both_the_failure_and_received_url() {
+        // The test owns the child and collects its status. The observer owns
+        // only the bound generation and must never credit an unread tail.
+        for prefix in [false, true] {
+            let (root, group, mut child) = fixture();
+            let mut file = std::fs::File::open(format!("/proc/{}/cmdline", child.id())).unwrap();
+            let mut bytes = Vec::new();
+            let key = group.key;
+            let mut session = Session::default();
+            session.groups.insert(key.0, group);
+            let group = &session.groups[&key.0];
+            // Limit the first native read to one fixed, nonprivate command line.
+            // Release the owner on the following read and use the same open file.
+            struct GatedRead<F>(F);
+            impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for GatedRead<F> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    self.0(buf)
+                }
+            }
+            let mut first = true;
+            let mut reader = GatedRead(|buf: &mut [u8]| {
+                if first && prefix {
+                    first = false;
+                } else {
+                    drop(child.stdin.take());
+                    assert_eq!(child.wait().unwrap().code(), Some(37));
+                }
+                file.read(buf)
+            });
+            let failure = group
+                .inspect(|_| {
+                    let result = crate::linux::read_arguments(&mut reader, &mut bytes, MEMORY_MAX);
+                    observe_arguments(&bytes, result, &group.url_observed)
+                })
+                .err()
+                .unwrap();
+            assert_eq!((failure.op, failure.errno), ("cmdline_read", ESRCH));
+            let detail = failure.cmdline.as_ref().unwrap();
+            assert_eq!(detail.attempt, if prefix { 2 } else { 1 });
+            assert_eq!(detail.prefix_bytes, bytes.len());
+            assert_eq!(detail.pidfd, Some(PidEvent::HungUp));
+            assert_eq!(group.url_observed.get(), prefix);
+            session.sample(&root).unwrap();
+            assert_eq!(session.leaks.contains(&key), prefix);
+            session.failure = Some(failure.clone());
+            assert_eq!(session.sample(&root).unwrap_err(), failure);
+            assert_eq!(
+                session.url_findings_json(),
+                if prefix {
+                    format!("[[{},{}]]", key.0, key.1)
+                } else {
+                    "[]".into()
+                }
+            );
+            assert!(
+                session
+                    .cmdline_failure_json()
+                    .contains("\"pidfd\":\"hung_up\"")
+            );
+            session.close().unwrap();
+            root.close().unwrap();
+        }
     }
 
     #[test]

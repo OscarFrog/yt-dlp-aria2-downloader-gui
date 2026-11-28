@@ -622,6 +622,29 @@ class CatalogueTests(unittest.TestCase):
         self.assertNotIn("https:", result.stdout + result.stderr)
         self.assertNotIn("verification pending", result.stdout)
 
+    def test_invalid_expected_track_records_return_a_controlled_refusal(self):
+        catalogue = self.catalogue()
+        plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        with tempfile.TemporaryDirectory(prefix="arte-expectation-test.") as directory:
+            plan_path = Path(directory) / "plan.json"
+            ARTE.write_json(plan_path, plan)
+            for kind in ("video", "audio", "subtitles"):
+                with self.subTest(kind=kind):
+                    changed = copy.deepcopy(expected)
+                    if kind == "video":
+                        changed[kind] = None
+                    else:
+                        changed[kind][0] = None
+                    path = Path(directory) / kind
+                    ARTE.write_json(path, changed)
+                    result = subprocess.run([sys.executable, "-B", str(ROOT / "private-art-tracks.py"),
+                                             "verified-summary", "--plan", str(plan_path),
+                                             "--expectation", str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("[TRACK_SELECTION]", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_different_modes_and_defaults_bind_resume_even_with_same_tracks(self):
         catalogue = self.catalogue()
         automatic = ARTE.choose(catalogue)

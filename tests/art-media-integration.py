@@ -442,6 +442,36 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "decode timestamps"):
             MEDIA.compare_clocks([current], after, [original], before)
 
+    def test_saved_packet_window_rejects_invalid_pts_and_present_dts(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5", "dts": None}]}}
+        for field in ("pts", "dts"):
+            for value in ("invalid", "NaN", "1e999999", True):
+                for side in (0, 1):
+                    with self.subTest(field=field, value=value, side=side):
+                        samples = [copy.deepcopy(good), copy.deepcopy(good)]
+                        samples[side]["0"]["head_timestamps"][0][field] = value
+                        with self.assertRaisesRegex(MEDIA.MediaError, "initial packet clock"):
+                            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
+    def test_terminal_dts_may_be_absent_but_must_be_valid_when_present(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9", "dts": "9"}, "head_timestamps": [{"pts": "5"}]}}
+        for side in (0, 1):
+            samples = [copy.deepcopy(good), copy.deepcopy(good)]
+            terminal = samples[side]["0"]["terminal_packet"]
+            del terminal["dts"]
+            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+            terminal["dts"] = None
+            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+            for value in ("NaN", True, "1e999999"):
+                with self.subTest(side=side, value=value):
+                    terminal["dts"] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet decode timestamp"):
+                        MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
     def test_incomplete_tail_observation_cannot_prove_eof(self) -> None:
         self.probe["packet_evidence"]["0"]["tail_complete"] = False
         with self.assertRaisesRegex(MEDIA.MediaError, "end-of-stream"):

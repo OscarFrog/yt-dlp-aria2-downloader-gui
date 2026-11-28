@@ -39,6 +39,14 @@ unsafe extern "C" {
     fn clock_gettime(id: c_int, ts: *mut Timespec) -> c_int;
 }
 
+/// Only metadata from a failed argv read. The raw bytes never leave the observer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdlineRead {
+    pub attempt: u32,
+    pub prefix_bytes: usize,
+    pub pidfd: Option<PidEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
     pub sequence: u64,
@@ -51,6 +59,7 @@ pub struct Fault {
     pub task_start: u64,
     pub source: &'static str,
     pub secondary_close: bool,
+    pub cmdline: Option<Box<CmdlineRead>>,
 }
 pub type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
@@ -68,6 +77,7 @@ impl Fault {
             task_start: 0,
             source: "unknown",
             secondary_close: false,
+            cmdline: None,
         }
     }
     pub fn io(op: &'static str, e: io::Error) -> Self {
@@ -193,6 +203,10 @@ impl Dir {
             });
         checked(result, finish(f.into()))
     }
+    pub fn cmdline(&self, bytes: &mut Vec<u8>, max: usize) -> Result<()> {
+        let mut file = File::from(self.open(c"cmdline", 0, "cmdline_open")?);
+        checked(read_arguments(&mut file, bytes, max), finish(file.into()))
+    }
     pub fn thread_membership(&self, pid: u32, tid: u32) -> Result<()> {
         let data = self.read(c"status", "status", "status", 16384)?;
         let field = |prefix: &[u8]| {
@@ -215,6 +229,36 @@ impl Dir {
     }
     pub fn close(self) -> Result<()> {
         finish(self.0)
+    }
+}
+
+/// Read through an actual EOF. Keep received bytes even when a later read fails.
+pub fn read_arguments(reader: &mut impl Read, bytes: &mut Vec<u8>, max: usize) -> Result<()> {
+    bytes.clear();
+    let mut block = [0; 4096];
+    let mut attempt = 0_u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let capacity = block.len().min((max - bytes.len()).saturating_add(1));
+        match reader.read(&mut block[..capacity]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                bytes.extend_from_slice(&block[..n]);
+                if bytes.len() > max {
+                    return Err(Fault::new("limit", LIMIT));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let mut fault = Fault::io("cmdline_read", e);
+                fault.cmdline = Some(Box::new(CmdlineRead {
+                    attempt,
+                    prefix_bytes: bytes.len(),
+                    pidfd: None,
+                }));
+                return Err(fault);
+            }
+        }
     }
 }
 
@@ -259,7 +303,7 @@ impl Row {
                 start,
             })
         };
-        parse().ok_or_else(|| Fault::new("stat", EIO))
+        parse().ok_or_else(|| Fault::new("stat_parse", EIO))
     }
     pub fn zombie(self) -> bool {
         matches!(self.state, b'Z' | b'X' | b'x')

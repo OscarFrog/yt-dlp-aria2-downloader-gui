@@ -670,6 +670,22 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                 raise MediaError("Output retains unexpected stream metadata")
 
 
+def initial_packet_clocks(evidence: dict) -> list[tuple[Decimal, Decimal | None]]:
+    packets = evidence.get("head_timestamps")
+    if not isinstance(packets, list) or not packets:
+        raise MediaError("Initial packet clock evidence is unavailable")
+    clocks = []
+    for packet in packets:
+        if not isinstance(packet, dict):
+            raise MediaError("Invalid initial packet clock")
+        pts = decimal_value(packet.get("pts"))
+        dts = decimal_value(packet.get("dts"))
+        if pts is None or (packet.get("dts") is not None and dts is None):
+            raise MediaError("Invalid initial packet clock")
+        clocks.append((pts, dts))
+    return sorted(clocks, key=lambda clock: clock[0])
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
         if stream.get("codec_name") != previous.get("codec_name"):
@@ -685,6 +701,9 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         if old_pts is None or new_pts is None or abs(old_pts - new_pts) > allowance:
             raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
         old_dts, new_dts = decimal_value(old_terminal.get("dts")), decimal_value(new_terminal.get("dts"))
+        if ((old_terminal.get("dts") is not None and old_dts is None)
+                or (new_terminal.get("dts") is not None and new_dts is None)):
+            raise MediaError("Invalid terminal packet decode timestamp")
         if old_dts is not None and new_dts is not None and abs(old_dts - new_dts) > allowance:
             raise MediaError("The terminal packet decode timestamps changed")
         for key in ("first_pts_time", "end"):
@@ -699,36 +718,33 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
                 delta = abs(left - right) * 1000
                 difference = f"{delta:.3f}" if delta <= 1000000 else "more than 1000000"
                 raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
-        old = sorted(before.get("head_timestamps") or [], key=lambda item: Decimal(item["pts"]))
-        new = sorted(after.get("head_timestamps") or [], key=lambda item: Decimal(item["pts"]))
-        if not old or not new:
-            raise MediaError("Initial packet clock evidence is unavailable")
+        old = initial_packet_clocks(before)
+        new = initial_packet_clocks(after)
         position = 0
         matches = set()
         dts_comparisons = 0
-        common_start = max(Decimal(old[0]["pts"]), Decimal(new[0]["pts"]))
-        common_end = min(Decimal(old[-1]["pts"]), Decimal(new[-1]["pts"]))
-        for packet in new:
-            pts = Decimal(packet["pts"])
-            while position < len(old) and Decimal(old[position]["pts"]) < pts - allowance:
+        common_start = max(old[0][0], new[0][0])
+        common_end = min(old[-1][0], new[-1][0])
+        for pts, right in new:
+            while position < len(old) and old[position][0] < pts - allowance:
                 position += 1
-            if position >= len(old) or abs(Decimal(old[position]["pts"]) - pts) > allowance:
+            if position >= len(old) or abs(old[position][0] - pts) > allowance:
                 if common_start + allowance < pts < common_end - allowance:
                     raise MediaError("Presentation timestamps changed within the initial packet window")
                 continue
             matches.add(position)
             # Matroska can omit initial DTS for reordered B-frames. Compare
             # known DTS for the same PTS, never the first available DTS values.
-            left, right = decimal_value(old[position].get("dts")), decimal_value(packet.get("dts"))
+            left = old[position][1]
             if left is not None and right is not None:
                 dts_comparisons += 1
                 if abs(left - right) > allowance:
                     raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if not matches or any(index not in matches and common_start + allowance < Decimal(packet["pts"]) < common_end - allowance
-                              for index, packet in enumerate(old)):
+        if not matches or any(index not in matches and common_start + allowance < pts < common_end - allowance
+                              for index, (pts, _) in enumerate(old)):
             raise MediaError("Source packet timestamps have no complete corresponding window")
-        if (any(packet.get("dts") is not None for packet in old)
-                and any(packet.get("dts") is not None for packet in new) and dts_comparisons == 0):
+        if (any(dts is not None for _, dts in old)
+                and any(dts is not None for _, dts in new) and dts_comparisons == 0):
             raise MediaError("Known decode timestamps could not be compared")
 
 

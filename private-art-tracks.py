@@ -956,10 +956,14 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         raise ArteError("Selected track provenance is invalid")
     projection = {"version": 1, "policy": POLICY, "id": selection.get("catalogue_id"),
                   "audio": selected_audio, "subtitles": selected_subtitles + removed}
-    identities = {"video": expected.get("video", {}).get("source_identity")}
+    video = expected.get("video")
+    if not isinstance(video, dict):
+        raise ArteError("Expected video provenance is invalid")
+    identities = {"video": video.get("source_identity")}
     for kind in ("audio", "subtitles"):
         targets = expected.get(kind)
-        if not isinstance(targets, list) or [item.get("id") for item in targets] != selection.get(kind):
+        if (not isinstance(targets, list) or any(not isinstance(item, dict) for item in targets)
+                or [item.get("id") for item in targets] != selection.get(kind)):
             raise ArteError("Expected tracks differ from the explicit selection")
         default = selection.get("default_audio" if kind == "audio" else "default_subtitle")
         if any(item.get("default") is not (item.get("id") == default) for item in targets):

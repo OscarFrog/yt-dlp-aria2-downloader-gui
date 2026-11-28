@@ -2483,6 +2483,24 @@ error. A traceback may therefore report the same refusal again. Read the
 packet alongside the method name and the runner's iteration header. The
 diagnostic path also accepts synthetic errors in closed test fixtures.
 
+A refused native `SNAPSHOT` adds a `snapshot_failure` note to the original
+exception when the observer supplied validated detail. Its public fields are
+`schema`, `complete`, `errno`, `operation`, `phase` and `source`.
+`complete` describes the diagnostic packet. The snapshot itself failed.
+`stat_parse` identifies invalid stat data and `inventory_incomplete`
+identifies a census missing the observer itself. The system operations retain
+their own labels. The GUI registration and detached HLS regressions exercise
+this failure path with owned children and check collection through held pidfds.
+
+A successful cmdline open can be followed by ESRCH on the first read or after
+a prefix. The native qualification observer retains positive URL detections
+from that prefix and propagates the original read error. The terminal evidence
+records the incomplete observation separately from its positive findings.
+When available, the separate read diagnostic reports the failed read's ordinal,
+the number of bytes already received, the task role and the bound pidfd state.
+Collecting a child or seeing its pidfd become readable cannot establish the
+contents of the unread portion.
+
 The runtime-manager job runs each hardening group once: `validation`,
 `rollback-admission`, `recovery`, `cache-identity` and `transactions`. Each group
 has its own initialized private fixtures and a two-minute wrapper with the

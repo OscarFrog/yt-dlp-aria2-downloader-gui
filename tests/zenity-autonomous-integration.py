@@ -1555,12 +1555,46 @@ class TerminalVerdictTests(unittest.TestCase):
             if name.endswith('main-return.json'):
                 self.assertEqual(record['returned'], 0 if passed else 1)
 
+    def test_positive_native_finding_survives_a_refused_sample(self):
+        module = load_module('partial_cmdline_observer', PROJECT / 'tests/process-observer.py')
+        observer = module.Observer('fixed-fixture', diagnostics=True)
+        refused = module.ObservationError(3, dict(schema=3, complete=True, operation='cmdline_read',
+                                                  phase='sample', source='registered', errno=3,
+                                                  pid=70000, tid=70000, start=41, task_start=41))
+        metadata = dict(attempt=2, prefix_bytes=128, task='leader', pidfd='hung_up')
+        channel = observer._connection = mock.Mock()
+        channel.request.side_effect = [refused, metadata, [[70000, 41]], []]
+        with self.assertRaises(module.ObservationError) as caught:
+            observer.sample()
+        self.assertIs(caught.exception, refused)
+        self.assertEqual(channel.request.call_args_list, [mock.call('SAMPLE'), mock.call('CMDLINE_FAILURE'),
+                                                         mock.call('URL_FINDINGS'), mock.call('KNOWN')])
+        self.assertEqual(refused.cmdline_read, metadata)
+        with tempfile.TemporaryDirectory() as directory:
+            log = CHECK.FailureDiagnostics(Path(directory))
+            log.register_observer(module)
+            log.capture('success', 'sampling', 'observer-sample', refused, observer_source=observer)
+            saved = log.snapshot()
+            self.assertTrue(saved['complete'])
+            self.assertEqual(saved['events'][0]['cmdline_read'], metadata)
+            self.assertEqual(json.loads(log.path.read_text())['cmdline_read'], metadata)
+            self.assertNotIn('pid', saved['events'][0]['observer_detail'])
+        for changes in (dict(attempt=1), dict(raw='private'), dict(prefix_bytes=1 << 24),
+                        dict(attempt=False), dict(task='unknown'), dict(pidfd='clean')):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                module.copy_cmdline_read(dict(metadata, **changes))
+        self.assertEqual(observer.leaks, {(70000, 41)})
+        self.assertFalse(observer.known)
+        with self.assertRaises(module.ObservationError) as repeated:
+            observer.sample()
+        self.assertIs(repeated.exception, refused)
+
     def test_zenity_complete_program_terminal_matrix(self):
         for case in ('clean', 'final-live', 'final-url', 'earlier-url', 'eacces', 'eio',
                      'missing', 'empty', 'null-fields', 'invalid-identity', 'identity-error',
                      'export-error', 'export-final-write', 'cleanup-error', 'url-and-cleanup',
                      'earlier-and-cleanup', 'final-url-write', 'final-live-write',
-                     'systemexit-observation', 'url-and-systemexit-cleanup', 'second-trial-eio'):
+                     'systemexit-observation', 'url-and-systemexit-cleanup', 'second-trial-eio', 'partial-url-esrch'):
             with self.subTest(case=case):
                 result = self.run_terminal('zenity', case)
                 self.assert_terminal_verdict(result, case == 'clean')
@@ -1572,6 +1606,13 @@ class TerminalVerdictTests(unittest.TestCase):
                             else 2 if case == 'second-trial-eio' else 1)
                 self.assertEqual(len(summary['scenarios']), expected)
                 self.assertEqual(sum(event['kind'] == 'result-closed' for event in result['events']), expected)
+                if case == 'partial-url-esrch':
+                    saved = result['artifacts']['private/success.final-before-rescue.json']
+                    self.assertIs(saved['observation_complete'], False)
+                    self.assertNotIn('live', saved)
+                    self.assertEqual(saved['url_in_argv'], [[70000, 41]])
+                    self.assertIn('URL argument exposure in incomplete observation.',
+                                  [row['phase'] for row in summary['errors']])
                 if case == 'second-trial-eio':
                     saved = result['artifacts']['private/success.final-before-rescue.json']
                     self.assertEqual((saved['scope_label'], saved['live'], saved['terminal_populated']),
