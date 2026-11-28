@@ -469,7 +469,7 @@ class ResultWitness:
 
     def _stat(self, pid, stage):
         try:
-            return self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
+            return self.observer_module.process_generation(pid)
         except self.observer_module.ObservationError as error:
             error.result_stat_stage = stage
             raise
@@ -479,11 +479,11 @@ class ResultWitness:
         for pid, identity in state['live'].items():
             try:
                 current = self._stat(pid, 'before-argv')
-                if current['start'] != identity['start']:
+                if current != identity['start']:
                     continue
                 argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
                 current = self._stat(pid, 'after-argv')
-                if current['start'] != identity['start'] or engine not in argv or b'--result-file' not in argv:
+                if current != identity['start'] or engine not in argv or b'--result-file' not in argv:
                     continue
                 index = argv.index(b'--result-file')
                 require(index + 1 < len(argv) and bool(argv[index + 1]), 'Missing observed result-file argument')
@@ -602,7 +602,7 @@ class FailureDiagnostics:
             self.stat_failure = module.result_stat_failure
             self.stat_copy = module.copy_stat_failure
         self.cmdline_copy = getattr(module, 'copy_cmdline_read', None)
-        for name in ('current_process', 'process_row', 'snapshot', 'threads_are_quiescent'):
+        for name in ('current_process', 'process_row', 'process_generation', 'snapshot', 'threads_are_quiescent'):
             self.sites[getattr(module, name).__code__] = 'observer.' + name
         self.sites[module.Observer.sample.__code__] = 'observer.sample'
 
@@ -887,13 +887,13 @@ class Watch:
                             operation = 'observation-close'
                     operation = 'lock-release'
                 except BaseException as error:
-                    # Latch the refusal before another caller can use a later
-                    # sample or result refresh to pass this trial.
-                    if isinstance(error, Exception) and self.error is None:
-                        self.error = error
                     if error is not captured:
                         self.diagnose(operation, error)
                         captured = error
+                    # check() reads without this lock. Publish the refusal only
+                    # after its primary diagnostic, before any next sample.
+                    if isinstance(error, Exception) and self.error is None:
+                        self.error = error
                     raise
                 finally:
                     operation = 'lock-release'

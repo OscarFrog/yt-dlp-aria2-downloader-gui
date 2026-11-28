@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1315,7 +1316,7 @@ class PublicationWitnessTests(unittest.TestCase):
         tokens = ('private-response-sentinel', 'https://private.invalid/fixture',
                   'PRIVATE_FIXTURE_ENV=sentinel', '123 (private-stat) R 456')
         sentinel = ' '.join(tokens)
-        valid = (json.dumps({'ok': self.identity}) + '\n').encode()
+        valid = (json.dumps({'ok': self.identity['start']}) + '\n').encode()
         cases = (
             # The native query has no proved start time. A separate synthetic
             # packet exercises privacy even when all four coordinates are set.
@@ -1369,7 +1370,7 @@ class PublicationWitnessTests(unittest.TestCase):
                         watch.thread.join(timeout=3)
                         self.assertFalse(watch.thread.is_alive())
                         self.assertEqual(reads, [watched_argv])
-                        self.assertEqual(stdin.getvalue().splitlines(), [f'STAT {self.child.pid}'.encode()] * 2)
+                        self.assertEqual(stdin.getvalue().splitlines(), [f'STAT {self.child.pid} GENERATION'.encode()] * 2)
                         self.assertIsNone(watch.last)
                         self.assertIsNone(result.parent_fd)
                         self.assertIsNone(result.published_ns)
@@ -1413,6 +1414,49 @@ class PublicationWitnessTests(unittest.TestCase):
                         self.assertNotIn(os.fsencode(token), dump)
                     self.assertFalse((exported / 'success.topology.jsonl').exists())
 
+    def test_watch_check_cannot_record_a_propagation_as_initial(self):
+        diagnostic = CHECK.FailureDiagnostics(self.root)
+        diagnostic.register_observer(self.observer, include_result_stat=True)
+        reader = mock.Mock()
+        reader.sample.return_value = self.state
+        wire = dict(errno=errno.EIO, operation='stat_group', phase='query', source='unknown',
+                    pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
+        reply = io.BytesIO((json.dumps({'error': wire}) + '\n').encode())
+        initial, release = threading.Event(), threading.Event()
+        capture = diagnostic.capture
+
+        def pause_before_initial(label, phase, operation, error, *args, **kwargs):
+            if operation == 'result-observe':
+                initial.set()
+                if not release.wait(5):
+                    raise AssertionError('primary diagnostic was not released')
+            return capture(label, phase, operation, error, *args, **kwargs)
+
+        with mock.patch.object(self.observer._utility(), 'process', stdin=io.BytesIO(), stdout=reply), \
+                mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), \
+                mock.patch.object(diagnostic, 'capture', side_effect=pause_before_initial):
+            watch = CHECK.Watch(reader, self.root / 'success.topology.jsonl', self.witness)
+            try:
+                self.assertTrue(initial.wait(3))
+                try:
+                    watch.check()
+                except ValueError as pending:
+                    self.assertIs(pending.__cause__, watch.error)
+            finally:
+                release.set()
+                watch.thread.join(timeout=3)
+            self.assertFalse(watch.thread.is_alive())
+            with self.assertRaises(ValueError) as propagated:
+                watch.check()
+            self.assertIs(propagated.exception.__cause__, watch.error)
+        events = diagnostic.snapshot()['events']
+        self.assertEqual((events[0]['kind'], events[0]['operation'], events[0]['errno']),
+                         ('initial', 'result-observe', errno.EIO))
+        self.assertEqual(events[0]['stat_failure']['stage'], 'before-argv')
+        self.assertTrue(all(e['kind'] == 'propagation' and e['first_sequence'] == 1 for e in events[1:]))
+        self.assertEqual([json.loads(line) for line in diagnostic.path.read_text().splitlines()], events)
+        self.assertIsNone(self.witness.published_ns)
+
     def test_first_stat_refusal_precedes_argv_and_respects_diagnostic_options(self):
         wire = dict(errno=errno.EIO, operation='stat', phase='query', source='unknown',
                     pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
@@ -1431,7 +1475,7 @@ class PublicationWitnessTests(unittest.TestCase):
                     watch.thread.join(timeout=3)
                     self.assertFalse(watch.thread.is_alive())
                     read.assert_not_called()
-                self.assertEqual(sent.getvalue().splitlines(), [f'STAT {self.child.pid}'.encode()])
+                self.assertEqual(sent.getvalue().splitlines(), [f'STAT {self.child.pid} GENERATION'.encode()])
                 self.assertIsInstance(watch.error, self.observer.ObservationError)
                 self.assertIsNone(watch.last)
                 first, = diagnostic.snapshot()['events']
@@ -1440,6 +1484,19 @@ class PublicationWitnessTests(unittest.TestCase):
                     self.assertEqual(first['stat_failure']['native']['operation'], 'stat')
                 else:
                     self.assertNotIn('stat_failure', first)
+
+    def test_absent_or_changed_second_generation_cannot_admit_result(self):
+        self.publish()
+        for second in (None, self.identity['start'] + 1):
+            with self.subTest(generation=second):
+                replies = [self.identity['start'], second]
+                stream = io.BytesIO(b''.join((json.dumps({'ok': start}) + '\n').encode() for start in replies))
+                sent = io.BytesIO()
+                with mock.patch.object(self.observer._utility(), 'process', stdin=sent, stdout=stream):
+                    state = self.witness.observe(self.state)
+                self.assertEqual(sent.getvalue().splitlines(), [f'STAT {self.child.pid} GENERATION'.encode()] * 2)
+                self.assertIsNone(self.witness.parent_fd)
+                self.assertFalse(state['result_discovered'] or state['result_published'])
 
     def test_result_argv_io_is_not_a_utility_stat_response(self):
         diagnostic = CHECK.FailureDiagnostics(self.root)
@@ -1470,12 +1527,40 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertTrue(row['record_sha256'])
         self.assertEqual(diagnostic.snapshot()['events'], [])
 
+    def test_generation_decoder_is_reserved_to_the_stat_projection(self):
+        channel = self.observer._utility()
+        pid = self.child.pid
+        refusal = dict(errno=errno.EINVAL, operation='protocol', phase='protocol',
+                       source='unknown', pid=0, tid=0, start=0, task_start=0)
+        for command, packet, stat_query, generation in (
+                (f'STAT {pid} GENERATION', {'ok': self.identity['start']}, True, True),
+                (f'STAT {pid}', {'ok': self.identity}, True, False),
+                (f'TOKEN {pid} 583d79', {'ok': False}, False, False),
+                (f'TOKEN {pid} GENERATION', {'error': refusal}, False, False)):
+            stream = io.BytesIO((json.dumps(packet) + '\n').encode())
+            with self.subTest(command=command), \
+                    mock.patch.object(channel, 'process', stdin=io.BytesIO(), stdout=stream), \
+                    mock.patch.object(channel, '_reply', wraps=channel._reply) as decode:
+                if 'error' in packet:
+                    with self.assertRaises(self.observer.ObservationError) as caught:
+                        channel.request(command)
+                    self.assertEqual(caught.exception.errno, errno.EINVAL)
+                else:
+                    self.assertEqual(channel.request(command), packet['ok'])
+                self.assertEqual(decode.call_args.kwargs, dict(stat=stat_query, generation=generation))
+
     def test_stat_wire_refuses_ambiguous_or_invalid_shapes(self):
         decode = self.observer._Connection._reply
         wire = dict(errno=errno.EIO, operation='stat_group', phase='query', source='unknown',
                     pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
         for row in (dict(reversed(list(self.identity.items()))), None):
             self.assertEqual(decode((json.dumps({'ok': row}) + '\n').encode(), stat=True), row)
+        for start in (None, 1, self.identity['start'], (1 << 64) - 1):
+            self.assertEqual(decode((json.dumps({'ok': start}) + '\n').encode(), stat=True, generation=True), start)
+        for invalid in (0, -1, True, 1 << 64, '42', self.identity):
+            with self.subTest(generation=invalid), self.assertRaises(self.observer.ObservationError) as caught:
+                decode((json.dumps({'ok': invalid}) + '\n').encode(), stat=True, generation=True)
+            self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
         packets = [{'error': item} for item in (list(wire.items()), dict(wire, complete=True),
                                                dict(wire, schema=3), dict(wire, errno=True))]
         packets += [{'ok': item} for item in (dict(self.identity, start=True), dict(self.identity, start=1 << 64),

@@ -153,7 +153,7 @@ class _Connection:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _reply(raw, *, stat=False):
+    def _reply(raw, *, stat=False, generation=False):
         def unique_fields(pairs):
             row = dict(pairs)
             if len(row) != len(pairs):
@@ -166,7 +166,10 @@ class _Connection:
             reply = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields) if stat else json.loads(raw)
             if isinstance(reply, dict) and set(reply) == {'ok'}:
                 row = reply['ok']
-                if stat and row is not None:
+                if generation and row is not None:
+                    if not _number(row, 1):
+                        raise ValueError('Invalid native STAT generation')
+                elif stat and row is not None:
                     if (not isinstance(row, dict) or set(row) != {'state', 'start', 'parent', 'group', 'session'}
                             or row['state'] not in tuple('RSDTtWXxKPIwZ') or not _number(row['start'])
                             or any(not _number(row[k]) or row[k] > 0xffffffff for k in ('parent', 'group', 'session'))):
@@ -190,7 +193,8 @@ class _Connection:
                 raw = self.process.stdout.readline(8 * 1024 * 1024)
             except (ValueError, OSError) as error:
                 raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
-            return self._reply(raw, stat=command.startswith('STAT '))
+            generation = re.fullmatch(r'STAT [1-9][0-9]* GENERATION', command) is not None
+            return self._reply(raw, stat=command.startswith('STAT '), generation=generation)
 
     def close(self):
         # QUIT reports checked close errors before reaping only our own child.
@@ -246,6 +250,13 @@ def _stat(channel, pid, tid=None):
 
 def current_process(pid):
     return _stat(_utility(), pid)
+
+
+def process_generation(pid):
+    """Read the start tick of a leader already attributed by the caller's live inventory."""
+    if not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]*', pid):
+        raise ValueError('Invalid process identity')
+    return _utility().request('STAT ' + _id(int(pid)) + ' GENERATION')
 
 
 def process_row(path):

@@ -62,6 +62,13 @@ fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<St
         ["KNOWN"] => Ok(session.as_ref().ok_or_else(invalid)?.known_json()),
         ["SAMPLE"] => session.as_mut().ok_or_else(invalid)?.sample(root),
         ["SNAPSHOT"] => Ok(format!("{{{}}}", rows_json(&snapshot(root)?))),
+        ["STAT", group, "GENERATION"] => {
+            let id = pid(group)?;
+            Ok(root
+                .generation(id)
+                .map_err(|e| e.at(id, id, 0))?
+                .map_or_else(|| "null".into(), |start| start.to_string()))
+        }
         ["STAT", group] | ["STAT", group, _] => {
             let id = pid(group)?;
             let tid = cmd.get(2).map(|v| pid(v)).transpose()?;

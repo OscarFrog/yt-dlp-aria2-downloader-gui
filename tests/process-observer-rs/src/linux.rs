@@ -224,6 +224,17 @@ impl Dir {
             Err(Fault::new("identity", EIO))
         }
     }
+    /// Read one anchored stat file for a leader attributed by the caller.
+    pub fn generation(&self, pid: u32) -> Result<Option<u64>> {
+        let group = match self.id(pid, "group_open") {
+            Err(error) if error.vanished() => return Ok(None),
+            result => result?,
+        };
+        let generation = group
+            .read(c"stat", "stat", "stat", 16384)
+            .and_then(|bytes| parse_generation(&bytes, pid));
+        checked(generation, group.close()).map(Some)
+    }
     pub fn row(&self) -> Result<Row> {
         Row::parse(&self.read(c"stat", "stat", "stat", 16384)?)
     }
@@ -321,6 +332,91 @@ impl Row {
             self.start, self.state as char, self.parent, self.group, self.session
         )
     }
+}
+/// Validate a complete Linux x86_64 do_task_stat record before projecting field 22.
+/// The opaque comm can contain arbitrary non-NUL bytes, including LF and ') '.
+fn parse_generation(bytes: &[u8], pid: u32) -> Result<u64> {
+    let layout = || Fault::new("stat_parse", EIO);
+    let record = bytes.strip_suffix(b"\n").ok_or_else(layout)?;
+    let begin = record
+        .windows(2)
+        .position(|s| s == b" (")
+        .ok_or_else(layout)?;
+    let end = record
+        .windows(2)
+        .rposition(|s| s == b") ")
+        .ok_or_else(layout)?;
+    if record.contains(&0) || end < begin + 2 || end - (begin + 2) > 64 {
+        return Err(layout());
+    }
+    if pid == 0 || record[..begin] != *pid.to_string().as_bytes() {
+        return Err(Fault::new("identity", EIO));
+    }
+    let suffix = std::str::from_utf8(&record[end + 2..]).map_err(|_| layout())?;
+    let mut tokens = suffix.split(' ');
+    match tokens.next().map(str::as_bytes) {
+        Some([s]) if b"RSDTtXZPI".contains(s) => (),
+        _ => return Err(Fault::new("stat_state", EIO)),
+    }
+    // Index by the kernel field number. An i128 holds every signed/unsigned
+    // native value while checking the producer's widths before projection.
+    let mut fields = [0_i128; 53];
+    for (n, value) in fields.iter_mut().enumerate().skip(4) {
+        let error = || {
+            Fault::new(
+                match n {
+                    4 => "stat_parent",
+                    5 => "stat_group",
+                    6 => "stat_session",
+                    9 => "stat_flags",
+                    20 => "stat_threads",
+                    22 => "stat_start",
+                    _ => "stat_parse",
+                },
+                EIO,
+            )
+        };
+        let token = tokens.next().ok_or_else(layout)?;
+        let digits = token.strip_prefix('-').unwrap_or(token);
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || token == "-0"
+        {
+            return Err(error());
+        }
+        *value = token.parse().map_err(|_| error())?;
+        let valid = match n {
+            4..=8 | 38 | 39 | 52 => i32::try_from(*value).is_ok(),
+            9 | 40 | 41 => u32::try_from(*value).is_ok(),
+            16..=19 | 44 => i64::try_from(*value).is_ok(),
+            20 => *value >= 0 && i32::try_from(*value).is_ok(),
+            21 | 36 | 37 => *value == 0,
+            _ => u64::try_from(*value).is_ok(),
+        };
+        if !valid {
+            return Err(error());
+        }
+    }
+    if tokens.next().is_some() {
+        return Err(layout());
+    }
+    if fields[4] < 0 {
+        return Err(Fault::new("stat_parent", EIO));
+    }
+    // Linux initializes these together before lock_task_sighand. The start
+    // tick is computed independently. No ownership or group is inferred here.
+    let no_sighand = (fields[4], fields[5], fields[6], fields[20]) == (0, -1, -1, 0);
+    if !no_sighand && fields[5] < 0 {
+        return Err(Fault::new("stat_group", EIO));
+    }
+    if !no_sighand && fields[6] < 0 {
+        return Err(Fault::new("stat_session", EIO));
+    }
+    u64::try_from(fields[22])
+        .ok()
+        .filter(|start| *start > 0)
+        .ok_or_else(|| Fault::new("stat_start", EIO))
 }
 pub struct PidFd(OwnedFd);
 impl PidFd {
@@ -456,6 +552,64 @@ mod tests {
             "stat_pid"
         );
         assert_eq!(Row::parse(b"").unwrap_err().op, "stat_parse");
+    }
+
+    #[test]
+    fn result_generation_accepts_only_the_kernel_sentinel_tuple() {
+        let mut fields = ["0"; 50];
+        fields[0] = "S";
+        fields[2] = "41";
+        fields[3] = "41";
+        fields[5] = "-1";
+        fields[17] = "1";
+        fields[19] = "17";
+        let record = |items: &[&str]| format!("42 (test ) name) {}\n", items.join(" "));
+        let normal = record(&fields);
+        assert_eq!(Row::parse(normal.as_bytes()).unwrap().start, 17);
+        assert_eq!(parse_generation(normal.as_bytes(), 42).unwrap(), 17);
+        fields[2] = "-1";
+        fields[3] = "-1";
+        fields[17] = "0";
+        let unavailable = record(&fields);
+        assert_eq!(
+            Row::parse(unavailable.as_bytes()).unwrap_err().op,
+            "stat_group"
+        );
+        assert_eq!(parse_generation(unavailable.as_bytes(), 42).unwrap(), 17);
+        for (index, value) in [
+            (1, "1"),
+            (2, "1"),
+            (3, "1"),
+            (2, "-2"),
+            (3, "-2"),
+            (17, "1"),
+            (2, "2147483648"),
+            (5, "-2147483649"),
+            (4, "+1"),
+            (0, "?"),
+            (6, "4294967296"),
+            (18, "1"),
+            (19, "0"),
+            (19, "18446744073709551616"),
+            (48, "?"),
+            (48, "-1"),
+            (49, "01"),
+            (49, "-0"),
+        ] {
+            let mut malformed = fields;
+            malformed[index] = value;
+            assert!(parse_generation(record(&malformed).as_bytes(), 42).is_err());
+        }
+        assert!(parse_generation(unavailable.as_bytes(), 41).is_err());
+        assert!(parse_generation(unavailable.trim_end().as_bytes(), 42).is_err());
+        assert!(parse_generation(record(&fields[..49]).as_bytes(), 42).is_err());
+        assert!(parse_generation(unavailable.replace('\n', " 0\n").as_bytes(), 42).is_err());
+        let opaque = unavailable.replace("test ) name", "x) S 1 2\nq");
+        let mut bytes = opaque.into_bytes();
+        bytes[4] = 255;
+        assert_eq!(parse_generation(&bytes, 42).unwrap(), 17);
+        bytes[4] = 0;
+        assert!(parse_generation(&bytes, 42).is_err());
     }
 
     #[test]

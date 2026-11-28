@@ -1967,7 +1967,14 @@ fixture when observation or cleanup is uncertain.
 
 The optional `--watch-diagnostics` records the first failure. Add
 `--observer-diagnostics` for the native operation, phase, attribution and
-errno. On the result witness's STAT requests, the public failure records
+errno. The result witness requests the process leader's start tick on both
+sides of its argv read. The live inventory supplies the leader attribution.
+This projection checks the complete Fedora Linux stat
+record and its PID. For a positive start tick it accepts the kernel's paired
+unavailable process group and session only with zero parent and thread count.
+It returns a tick only, and an absent process directory yields null. Attributed
+group queries, sampling and supervision retain their full-row checks.
+On the result witness's STAT requests, the public failure records
 whether the query came before or after reading argv, and whether a validated
 native refusal, a nonconforming reply, or a transport error caused it.
 Only a validated native refusal contributes native operation details. A complete
