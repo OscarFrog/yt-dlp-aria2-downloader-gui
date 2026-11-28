@@ -467,15 +467,22 @@ class ResultWitness:
         self.published_ns = None
         self.record_sha256 = None
 
+    def _stat(self, pid, stage):
+        try:
+            return self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
+        except self.observer_module.ObservationError as error:
+            error.result_stat_stage = stage
+            raise
+
     def observe(self, state):
         engine = os.fsencode(PROJECT / 'download-video.sh')
         for pid, identity in state['live'].items():
             try:
-                current = self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
+                current = self._stat(pid, 'before-argv')
                 if current['start'] != identity['start']:
                     continue
                 argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-                current = self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
+                current = self._stat(pid, 'after-argv')
                 if current['start'] != identity['start'] or engine not in argv or b'--result-file' not in argv:
                     continue
                 index = argv.index(b'--result-file')
@@ -562,6 +569,8 @@ class FailureDiagnostics:
         self.omitted = 0
         self.sites = {}
         self.observer_copy = None
+        self.stat_failure = None
+        self.stat_copy = None
         self.cmdline_copy = None
         self.identity_copy = None
         self.identity_export_copy = None
@@ -580,15 +589,18 @@ class FailureDiagnostics:
             self.identity = (info.st_dev, info.st_ino)
         finally:
             os.close(handle)
-        for name in ('observe', 'refresh', 'close'):
+        for name in ('observe', '_stat', 'refresh', 'close'):
             self.sites[getattr(ResultWitness, name).__code__] = 'result.' + name
         for function in (main, wait_until, require, validate_scenario, validate_evidence,
                          validate_process_observation, write_json, export_evidence):
             self.sites[function.__code__] = 'qualification.' + function.__name__
 
-    def register_observer(self, module):
+    def register_observer(self, module, *, include_result_stat=False):
         # Only reviewed code objects are named. No frame values are inspected.
         self.observer_copy = getattr(module, 'copy_diagnostic', None)
+        if include_result_stat:
+            self.stat_failure = module.result_stat_failure
+            self.stat_copy = module.copy_stat_failure
         self.cmdline_copy = getattr(module, 'copy_cmdline_read', None)
         for name in ('current_process', 'process_row', 'snapshot', 'threads_are_quiescent'):
             self.sites[getattr(module, name).__code__] = 'observer.' + name
@@ -699,6 +711,10 @@ class FailureDiagnostics:
             identity_record = None
             try:
                 record['sites'] = self._metadata(error)
+                if operation == 'result-observe' and self.stat_failure is not None:
+                    failure = self.stat_failure(error)
+                    if failure is not None:
+                        record['stat_failure'] = failure
                 if (observer_source is not None
                         and getattr(observer_source, 'diagnostics_enabled', False) is True):
                     require(operation == 'observer-sample' and self.observer_copy is not None,
@@ -782,6 +798,8 @@ class FailureDiagnostics:
             events = []
             for row in self.events:
                 copied = dict(row, sites=[dict(site) for site in row['sites']])
+                if 'stat_failure' in row:
+                    copied['stat_failure'] = self.stat_copy(row['stat_failure'])
                 if 'observer_detail' in row:
                     require(self.observer_copy is not None, 'Primitive diagnostic projector is unavailable')
                     copied['observer_detail'] = self.observer_copy(row['observer_detail'])
@@ -836,6 +854,9 @@ class Watch:
         operation, captured = 'lock-acquire', None
         try:
             with self.lock:
+                if self.error is not None:
+                    captured = self.error
+                    raise captured
                 try:
                     operation = 'observer-sample'
                     state = self.observer.sample()
@@ -866,6 +887,10 @@ class Watch:
                             operation = 'observation-close'
                     operation = 'lock-release'
                 except BaseException as error:
+                    # Latch the refusal before another caller can use a later
+                    # sample or result refresh to pass this trial.
+                    if isinstance(error, Exception) and self.error is None:
+                        self.error = error
                     if error is not captured:
                         self.diagnose(operation, error)
                         captured = error
@@ -883,13 +908,15 @@ class Watch:
             try:
                 self.sample()
             except Exception as error:
-                self.error = type(error).__name__
+                if self.error is None:
+                    self.error = error
                 return
             self.stop.wait(.05)
 
     def check(self):
         try:
-            require(self.error is None, 'Continuous process observation failed')
+            if self.error is not None:
+                raise ValueError('Continuous process observation failed') from self.error
         except BaseException as error:
             self.diagnose('watch-check', error, propagation=True)
             raise
@@ -898,6 +925,9 @@ class Watch:
         operation, captured = 'lock-acquire', None
         try:
             with self.lock:
+                if self.error is not None:
+                    captured = self.error
+                    raise captured
                 try:
                     operation = 'result-refresh'
                     state = self.result.refresh()
@@ -1431,7 +1461,7 @@ def main():
                        leaf=leaf_identity(args.isolated_trial), pid_namespace=Path('/proc/self/ns/pid').stat().st_ino))
         if args.watch_diagnostics:
             DIAGNOSTICS = FailureDiagnostics(root)
-            DIAGNOSTICS.register_observer(observer_module)
+            DIAGNOSTICS.register_observer(observer_module, include_result_stat=args.observer_diagnostics)
             if args.observer_identity_diagnostics:
                 DIAGNOSTICS.register_identity_observer(observer_module)
         os_release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()

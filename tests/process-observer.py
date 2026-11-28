@@ -99,10 +99,41 @@ class IdentityProjection:
 
 class ObservationError(OSError):
     """One native refusal; its text contains no fixture data."""
-    def __init__(self, number, detail=None):
+    def __init__(self, number, detail=None, *, origin=None):
         super().__init__(number, 'Incomplete process observation')
         self.detail = detail
+        self.origin = origin
+        self.result_stat_stage = None
         self.cmdline_read = None
+
+
+def copy_stat_failure(packet):
+    """Validate the public part of a result-file STAT failure without process coordinates."""
+    fields = {'stage', 'origin', 'errno'}
+    if (not isinstance(packet, dict) or packet.get('stage') not in ('before-argv', 'after-argv')
+            or packet.get('origin') not in ('native', 'protocol', 'transport')
+            or not _number(packet.get('errno'), 1) or packet['errno'] > 4095):
+        raise ValueError('Invalid result STAT diagnostic')
+    if packet['origin'] == 'native':
+        if set(packet) != fields.union(('native',)):
+            raise ValueError('Invalid native result STAT diagnostic')
+        native = copy_diagnostic(packet['native'])
+        if not native['complete'] or native['errno'] != packet['errno']:
+            raise ValueError('Inconsistent native result STAT diagnostic')
+        return dict(packet, native=native)
+    if set(packet) != fields:
+        raise ValueError('Invalid result STAT diagnostic fields')
+    return dict(packet)
+
+
+def result_stat_failure(error):
+    if not isinstance(error, ObservationError) or error.result_stat_stage is None or error.origin is None:
+        return None
+    packet = dict(stage=error.result_stat_stage, origin=error.origin, errno=error.errno)
+    if error.origin == 'native':
+        detail = copy_identity_diagnostic(error.detail)
+        packet['native'] = {key: detail[key] for key in _DETAILS}
+    return copy_stat_failure(packet)
 
 
 @cache
@@ -122,19 +153,34 @@ class _Connection:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _reply(raw):
+    def _reply(raw, *, stat=False):
+        def unique_fields(pairs):
+            row = dict(pairs)
+            if len(row) != len(pairs):
+                raise ValueError('Duplicate native response field')
+            return row
+
         try:
             if not raw.endswith(b'\n'):
                 raise ValueError('Incomplete native response')
-            reply = json.loads(raw)
+            reply = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields) if stat else json.loads(raw)
             if isinstance(reply, dict) and set(reply) == {'ok'}:
-                return reply['ok']
+                row = reply['ok']
+                if stat and row is not None:
+                    if (not isinstance(row, dict) or set(row) != {'state', 'start', 'parent', 'group', 'session'}
+                            or row['state'] not in tuple('RSDTtWXxKPIwZ') or not _number(row['start'])
+                            or any(not _number(row[k]) or row[k] > 0xffffffff for k in ('parent', 'group', 'session'))):
+                        raise ValueError('Invalid native STAT response')
+                return row
             if not isinstance(reply, dict) or set(reply) != {'error'}:
                 raise ValueError('Invalid native response')
-            detail = copy_identity_diagnostic(dict(reply['error'], schema=3, complete=True))
-        except (ValueError, TypeError, KeyError, UnicodeError):
-            raise ObservationError(errno.EIO) from None
-        raise ObservationError(detail['errno'], detail)
+            wire = reply['error']
+            if not isinstance(wire, dict) or set(wire) != {'errno', 'operation', 'phase', 'source', *_COORDINATES}:
+                raise ValueError('Invalid native refusal')
+            detail = copy_identity_diagnostic(dict(wire, schema=3, complete=True))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            raise ObservationError(errno.EIO, origin='protocol') from None
+        raise ObservationError(detail['errno'], detail, origin='native')
 
     def request(self, command):
         with self.lock:
@@ -143,8 +189,8 @@ class _Connection:
                 self.process.stdin.flush()
                 raw = self.process.stdout.readline(8 * 1024 * 1024)
             except (ValueError, OSError) as error:
-                raise ObservationError(getattr(error, 'errno', None) or errno.EIO) from None
-            return self._reply(raw)
+                raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
+            return self._reply(raw, stat=command.startswith('STAT '))
 
     def close(self):
         # QUIT reports checked close errors before reaping only our own child.

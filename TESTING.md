@@ -1967,7 +1967,14 @@ fixture when observation or cleanup is uncertain.
 
 The optional `--watch-diagnostics` records the first failure. Add
 `--observer-diagnostics` for the native operation, phase, attribution and
-errno. The additional `--observer-identity-diagnostics` option requires
+errno. On the result witness's STAT requests, the public failure records
+whether the query came before or after reading argv, and whether a validated
+native refusal, a nonconforming reply, or a transport error caused it.
+Only a validated native refusal contributes native operation details. A complete
+diagnostic still describes a failed observation. Further sampling and result
+refreshes preserve that refusal through terminal validation.
+
+The additional `--observer-identity-diagnostics` option requires
 both switches and permits fixture-local identity correlation. Public
 records use bounded aliases. Keep numerical mappings in the private fixture.
 These options affect diagnostic output and may affect timing. The verdict

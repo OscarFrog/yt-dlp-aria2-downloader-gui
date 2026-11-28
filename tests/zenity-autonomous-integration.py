@@ -7,6 +7,7 @@ witnesses. These headless controls qualify the verdict, not desktop gestures.
 
 import copy
 import ctypes
+import errno
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -1304,6 +1305,189 @@ class PublicationWitnessTests(unittest.TestCase):
         with self.assertRaises((OSError, ValueError)):
             self.witness.refresh()
         self.assertEqual(self.final.read_bytes(), b'unconfirmed native remux bytes')
+
+    def test_second_stat_refusal_reaches_public_watch_evidence(self):
+        self.publish()  # Publication still needs two matching identity reads.
+        public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
+                      phase='query', source='unknown')
+        private = dict(pid=89123451, tid=89123452, start=89123453, task_start=89123454)
+        native = dict(errno=errno.EIO, operation='stat_group', phase='query', source='unknown', **private)
+        tokens = ('private-response-sentinel', 'https://private.invalid/fixture',
+                  'PRIVATE_FIXTURE_ENV=sentinel', '123 (private-stat) R 456')
+        sentinel = ' '.join(tokens)
+        valid = (json.dumps({'ok': self.identity}) + '\n').encode()
+        cases = (
+            # The native query has no proved start time. A separate synthetic
+            # packet exercises privacy even when all four coordinates are set.
+            ('native', {'error': dict(native, pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)},
+             'native', errno.EIO),
+            ('native-coordinates', {'error': native}, 'native', errno.EIO),
+            ('truncated', b'{"error":"private-response-sentinel"', 'protocol', errno.EIO),
+            ('invalid-error', {'error': dict(native, extra=sentinel)}, 'protocol', errno.EIO),
+            ('invalid-row', {'ok': {'start': self.identity['start'], 'private': sentinel}}, 'protocol', errno.EIO),
+            ('flush', None, 'transport', errno.EPIPE),
+            ('read', None, 'transport', errno.EACCES),
+        )
+        for case, response, origin, number in cases:
+            for sink_fails in (False, True):
+                with self.subTest(case=case, sink_fails=sink_fails), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    exported = root / 'export'
+                    exported.mkdir()
+                    diagnostic = CHECK.FailureDiagnostics(root)
+                    diagnostic.register_observer(self.observer, include_result_stat=True)
+                    second = response if isinstance(response, bytes) else (json.dumps(response) + '\n').encode()
+                    stdin, stdout = io.BytesIO(), io.BytesIO(valid + second + valid * 2)
+                    request = mock.Mock(wraps=stdin)
+                    reply = mock.Mock(wraps=stdout)
+                    if case == 'flush':
+                        request.flush.side_effect = (None, OSError(number, sentinel), None, None)
+                    if case == 'read':
+                        reply.readline.side_effect = (valid, OSError(number, sentinel), valid, valid)
+                    channel = self.observer._utility()
+                    result = CHECK.ResultWitness(self.final, self.observer)
+                    self.addCleanup(result.close)
+                    state_reader = mock.Mock()
+                    state_reader.sample.return_value = self.state
+                    storage = (mock.patch.object(diagnostic, '_append', side_effect=OSError(errno.ENOSPC, sentinel))
+                               if sink_fails else nullcontext())
+                    watched_argv = Path(f'/proc/{self.child.pid}/cmdline')
+                    reads = []
+                    read_bytes = Path.read_bytes
+
+                    def observe_read(path):
+                        data = read_bytes(path)
+                        if path == watched_argv:
+                            reads.append(path)
+                        return data
+
+                    with mock.patch.object(channel, 'process', stdin=request, stdout=reply), \
+                            mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), storage, \
+                            mock.patch.object(Path, 'read_bytes', observe_read), \
+                            mock.patch.object(diagnostic, 'capture', wraps=diagnostic.capture) as captured:
+                        watch = CHECK.Watch(state_reader, root / 'success.topology.jsonl', result)
+                        watch.thread.join(timeout=3)
+                        self.assertFalse(watch.thread.is_alive())
+                        self.assertEqual(reads, [watched_argv])
+                        self.assertEqual(stdin.getvalue().splitlines(), [f'STAT {self.child.pid}'.encode()] * 2)
+                        self.assertIsNone(watch.last)
+                        self.assertIsNone(result.parent_fd)
+                        self.assertIsNone(result.published_ns)
+                        with self.assertRaises(ValueError) as propagated:
+                            watch.check()
+                        self.assertIsInstance(watch.error, self.observer.ObservationError)
+                        self.assertIs(propagated.exception.__cause__, watch.error)
+                        self.assertEqual(watch.error.errno, number)
+                        self.assertIs(captured.call_args_list[0].args[3], watch.error)
+                        with self.assertRaises(ValueError) as final:
+                            watch.finish()
+                        self.assertIs(final.exception.__cause__, watch.error)
+                        with self.assertRaises(self.observer.ObservationError) as repeated:
+                            watch.sample()
+                        self.assertIs(repeated.exception, watch.error)
+                        with self.assertRaises(self.observer.ObservationError) as refresh:
+                            watch.result_state()
+                        self.assertIs(refresh.exception, watch.error)
+                        self.assertIsNone(result.published_ns)
+                        saved = diagnostic.snapshot()
+                    first = saved['events'][0]
+                    expected = dict(stage='after-argv', origin=origin, errno=number)
+                    if origin == 'native':
+                        expected['native'] = public
+                    self.assertEqual(first['stat_failure'], expected)
+                    self.assertEqual((first['kind'], first['operation'], first['errno']),
+                                     ('initial', 'result-observe', number))
+                    self.assertTrue(all(e['first_sequence'] == first['sequence'] for e in saved['events']))
+                    self.assertEqual(saved['complete'], not sink_fails)
+                    if sink_fails:
+                        self.assertTrue(any(e['operation'] == 'diagnostic-write' and e['errno'] == errno.ENOSPC
+                                            for e in saved['events'][1:]))
+                    else:
+                        self.assertEqual(json.loads(diagnostic.path.read_text().splitlines()[0]), first)
+                    CHECK.write_json(root / 'watch-first-failure-summary.json', saved)
+                    CHECK.export_evidence(root, exported, dict(passed=False, scenarios=[], errors=[]))
+                    self.assertFalse(json.loads((exported / 'summary.json').read_bytes())['passed'])
+                    dump = b''.join(path.read_bytes() for path in exported.iterdir())
+                    for token in (*tokens, 'argv-sentinel', str(self.record), str(watched_argv),
+                                  *(str(v) for v in private.values())):
+                        self.assertNotIn(os.fsencode(token), dump)
+                    self.assertFalse((exported / 'success.topology.jsonl').exists())
+
+    def test_first_stat_refusal_precedes_argv_and_respects_diagnostic_options(self):
+        wire = dict(errno=errno.EIO, operation='stat', phase='query', source='unknown',
+                    pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
+        for enabled in (False, True):
+            with self.subTest(primitive=enabled), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                diagnostic = CHECK.FailureDiagnostics(root)
+                diagnostic.register_observer(self.observer, include_result_stat=enabled)
+                reader = mock.Mock()
+                reader.sample.return_value = self.state
+                stream = io.BytesIO((json.dumps({'error': wire}) + '\n').encode())
+                sent = io.BytesIO()
+                with mock.patch.object(self.observer._utility(), 'process', stdin=sent, stdout=stream), \
+                        mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(Path, 'read_bytes') as read:
+                    watch = CHECK.Watch(reader, root / 'success.topology.jsonl', self.witness)
+                    watch.thread.join(timeout=3)
+                    self.assertFalse(watch.thread.is_alive())
+                    read.assert_not_called()
+                self.assertEqual(sent.getvalue().splitlines(), [f'STAT {self.child.pid}'.encode()])
+                self.assertIsInstance(watch.error, self.observer.ObservationError)
+                self.assertIsNone(watch.last)
+                first, = diagnostic.snapshot()['events']
+                if enabled:
+                    self.assertEqual(first['stat_failure']['stage'], 'before-argv')
+                    self.assertEqual(first['stat_failure']['native']['operation'], 'stat')
+                else:
+                    self.assertNotIn('stat_failure', first)
+
+    def test_result_argv_io_is_not_a_utility_stat_response(self):
+        diagnostic = CHECK.FailureDiagnostics(self.root)
+        diagnostic.register_observer(self.observer, include_result_stat=True)
+        reader = mock.Mock()
+        reader.sample.return_value = self.state
+        refused = OSError(errno.EIO, 'private-argv-sentinel')
+        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(Path, 'read_bytes', side_effect=refused):
+            watch = CHECK.Watch(reader, self.root / 'success.topology.jsonl', self.witness)
+            watch.thread.join(timeout=3)
+            self.assertIs(watch.error, refused)
+        first, = diagnostic.snapshot()['events']
+        self.assertEqual((first['operation'], first['errno']), ('result-observe', errno.EIO))
+        self.assertNotIn('stat_failure', first)
+        self.assertNotIn('private-argv-sentinel', diagnostic.path.read_text())
+
+    def test_nominal_stat_observes_the_atomic_result_through_watch(self):
+        self.publish()
+        diagnostic = CHECK.FailureDiagnostics(self.root)
+        diagnostic.register_observer(self.observer, include_result_stat=True)
+        reader = mock.Mock()
+        reader.sample.side_effect = lambda: copy.deepcopy(self.state)
+        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic):
+            watch = CHECK.Watch(reader, self.root / 'success.topology.jsonl', self.witness)
+            row = watch.finish()
+        self.assertIsNone(watch.error)
+        self.assertTrue(row['result_discovered'] and row['result_published'])
+        self.assertTrue(row['record_sha256'])
+        self.assertEqual(diagnostic.snapshot()['events'], [])
+
+    def test_stat_wire_refuses_ambiguous_or_invalid_shapes(self):
+        decode = self.observer._Connection._reply
+        wire = dict(errno=errno.EIO, operation='stat_group', phase='query', source='unknown',
+                    pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
+        for row in (dict(reversed(list(self.identity.items()))), None):
+            self.assertEqual(decode((json.dumps({'ok': row}) + '\n').encode(), stat=True), row)
+        packets = [{'error': item} for item in (list(wire.items()), dict(wire, complete=True),
+                                               dict(wire, schema=3), dict(wire, errno=True))]
+        packets += [{'ok': item} for item in (dict(self.identity, start=True), dict(self.identity, start=1 << 64),
+                                             dict(self.identity, group=1 << 32), dict(self.identity, state='ZX'),
+                                             dict(self.identity, session=-1), [])]
+        raw = [(json.dumps(packet) + '\n').encode() for packet in packets]
+        raw.append(b'{"ok":null,"ok":null}\n')
+        for index, payload in enumerate(raw):
+            with self.subTest(index=index), self.assertRaises(self.observer.ObservationError) as caught:
+                decode(payload, stat=True)
+            self.assertEqual((caught.exception.errno, caught.exception.origin, caught.exception.detail),
+                             (errno.EIO, 'protocol', None))
 
     def test_pid_identity_mismatch_cannot_read_another_command_line(self):
         state = copy.deepcopy(self.state)
