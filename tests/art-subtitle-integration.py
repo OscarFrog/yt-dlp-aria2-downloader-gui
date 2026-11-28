@@ -10,6 +10,7 @@ local FFmpeg round trips protect the source-to-MKV text and timestamp contract.
 from __future__ import annotations
 
 import copy
+import errno
 import importlib.util
 import os
 import shutil
@@ -317,6 +318,58 @@ else:
         path.write_text(script)
         path.chmod(0o700)
         return str(path)
+
+    def test_private_read_and_conversion_retain_primary_close_fault(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "input"
+            source.write_bytes(b"WEBVTT")
+            source.chmod(0o600)
+            real_open, real_close = os.open, os.close
+            for operation in ("read", "conversion-close", "open-error", "conversion-error", "timeout"):
+                with self.subTest(operation=operation):
+                    destination = source.with_name(operation)
+                    if operation == "open-error":
+                        destination.touch()
+                    owned, attempts = [], []
+                    first = OSError(errno.EIO, "post-close failure")
+
+                    def opening(path, *args, **kwargs):
+                        fd = real_open(path, *args, **kwargs)
+                        if path in (source, source.name, destination, temporary):
+                            owned.append(fd)
+                        return fd
+
+                    def closing(fd):
+                        if fd not in owned:
+                            return real_close(fd)
+                        attempts.append(fd)
+                        real_close(fd)
+                        raise first if len(attempts) == 1 else OSError(errno.EBADF, "secondary close failure")
+
+                    try:
+                        with (mock.patch.object(os, "open", side_effect=opening),
+                              mock.patch.object(os, "close", side_effect=closing),
+                              self.assertRaises((OSError, SUBS.SubtitleError)) as caught):
+                            if operation == "read":
+                                with mock.patch.object(TRACKS, "private_parent",
+                                                       side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
+                                    SUBS.read_private_bytes(source)
+                            elif operation == "timeout":
+                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)):
+                                    SUBS.ffmpeg_convert("/usr/bin/true", source, destination)
+                            else:
+                                binary = str(source.with_name("absent")) if operation == "conversion-error" else "/usr/bin/true"
+                                SUBS.ffmpeg_convert(binary, source, destination)
+                        if operation == "timeout":
+                            self.assertIsInstance(caught.exception, SUBS.SubtitleError)
+                        elif operation in ("open-error", "conversion-error"):
+                            self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
+                        else:
+                            self.assertIs(caught.exception, first)
+                        self.assertCountEqual(attempts, owned)
+                    finally:
+                        for fd in set(owned) - set(attempts):
+                            real_close(fd)
 
     def test_zero_exit_empty_srt_is_not_success(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))

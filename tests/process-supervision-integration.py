@@ -138,16 +138,19 @@ class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
     def test_snapshot_refusal_preserves_exception_and_only_reports_public_fields(self):
-        public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat',
-                      phase='query', source='unknown')
-        failure = observer.ObservationError(errno.EIO, dict(public, pid=245, tid=246, start=78, task_start=91))
-        with mock.patch.object(observer, '_utility') as utility:
-            utility.return_value.request.side_effect = failure
-            with self.assertRaises(observer.ObservationError) as raised:
-                observer.snapshot()
-            utility.return_value.request.assert_called_once_with('SNAPSHOT')
-        self.assertIs(raised.exception, failure)
-        self.assertEqual([json.loads(note) for note in failure.__notes__], [dict(snapshot_failure=public)])
+        for operation in ('stat', 'stat_parse', 'stat_pid', 'stat_state', 'stat_parent',
+                          'stat_group', 'stat_session', 'stat_flags', 'stat_threads', 'stat_start'):
+            with self.subTest(operation=operation):
+                public = dict(schema=3, complete=True, errno=errno.EIO, operation=operation,
+                              phase='query', source='unknown')
+                failure = observer.ObservationError(errno.EIO, dict(public, pid=245, tid=246, start=78, task_start=91))
+                with mock.patch.object(observer, '_utility') as utility:
+                    utility.return_value.request.side_effect = failure
+                    with self.assertRaises(observer.ObservationError) as raised:
+                        observer.snapshot()
+                    utility.return_value.request.assert_called_once_with('SNAPSHOT')
+                self.assertIs(raised.exception, failure)
+                self.assertEqual([json.loads(note) for note in failure.__notes__], [dict(snapshot_failure=public)])
 
     def test_failed_snapshot_in_gui_and_hls_collects_owned_children(self):
         scenarios = (

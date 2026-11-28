@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 import hashlib
 import html
 import importlib.util
@@ -328,13 +330,29 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
                     "mapping_applied": "raw-fragment-once", "discontinuities": sum(bool(item) for item in discontinuities)}
 
 
+@contextmanager
+def owned_descriptor(descriptor: int) -> Iterator[int]:
+    """Close once, propagating a close error only when processing succeeded."""
+    try:
+        yield descriptor
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+    else:
+        os.close(descriptor)
+
+
 def read_private_bytes(path: Path) -> bytes:
     parent = TRACKS.private_parent(path)
     try:
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent)
-    finally:
+    except BaseException:
+        with suppress(OSError):
+            os.close(parent)
+        raise
+    with owned_descriptor(descriptor):
         os.close(parent)
-    try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_nlink != 1 or metadata.st_size > MAX_BYTES:
             raise SubtitleError("Subtitle source must be a bounded private regular file")
@@ -343,8 +361,6 @@ def read_private_bytes(path: Path) -> bytes:
         if len(payload) > MAX_BYTES:
             raise SubtitleError("Subtitle source exceeds the byte limit")
         return payload
-    finally:
-        os.close(descriptor)
 
 
 def write_private_bytes(path: Path, payload: bytes) -> None:
@@ -361,24 +377,20 @@ def write_private_bytes(path: Path, payload: bytes) -> None:
 
 def ffmpeg_convert(binary: str, source: Path, destination: Path) -> bool:
     """Run a bounded local conversion in the engine's existing process group."""
-    source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    output_fd = -1
-    try:
+    with owned_descriptor(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)) as source_fd:
         metadata = os.fstat(source_fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_size > MAX_BYTES:
             raise SubtitleError("Conversion source is no longer a private regular file")
-        output_fd = os.open(destination, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
-                                 "-f", "webvtt", "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", "srt", "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                pass_fds=(source_fd, output_fd), timeout=30, check=False)
-        return result.returncode == 0
-    except subprocess.TimeoutExpired:
-        raise SubtitleError("Subtitle conversion exceeded its deadline") from None
-    finally:
-        os.close(source_fd)
-        if output_fd >= 0:
-            os.close(output_fd)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with owned_descriptor(os.open(destination, flags, 0o600)) as output_fd:
+            try:
+                result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                                         "-f", "webvtt", "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", "srt", "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        pass_fds=(source_fd, output_fd), timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                raise SubtitleError("Subtitle conversion exceeded its deadline") from None
+            return result.returncode == 0
 
 
 def ffmpeg_capability(binary: str, directory: Path) -> bool:

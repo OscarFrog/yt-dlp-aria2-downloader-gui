@@ -2347,6 +2347,8 @@ try:
 except (TypeError, ValueError, json.JSONDecodeError):
     raise SystemExit(2)
 
+if not isinstance(payload, dict):
+    raise SystemExit(2)
 streams = payload.get("streams", [])
 if not isinstance(streams, list):
     raise SystemExit(2)

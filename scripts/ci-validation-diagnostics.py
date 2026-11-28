@@ -60,15 +60,18 @@ def private_directory(path):
     descriptor = os.open("/", OPEN_READ | os.O_DIRECTORY)
     try:
         for part in parts:
-            child = os.open(part, OPEN_READ | os.O_DIRECTORY, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
+            parent = descriptor
+            descriptor = os.open(part, OPEN_READ | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
         metadata = os.fstat(descriptor)
         if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
             raise ValueError("directory is not private and owned")
         return descriptor
-    except BaseException:
-        os.close(descriptor)
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError as cleanup:
+            primary.add_note(f"Directory cleanup also failed (errno {cleanup.errno}).")
         raise
 
 

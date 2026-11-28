@@ -260,13 +260,14 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
     descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for component in path.parts[1:]:
-            child = os.open(
+            parent = descriptor
+            descriptor = os.open(
                 component,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=descriptor,
+                dir_fd=parent,
             )
-            os.close(descriptor)
-            descriptor = child
+            # Linux may release the parent descriptor even when close reports an error.
+            os.close(parent)
             if trusted_chain:
                 metadata = os.fstat(descriptor)
                 if metadata.st_uid not in {0, os.geteuid()}:
@@ -274,7 +275,13 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
                 if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
                     raise PlanError("directory chain is writable without sticky protection")
         yield descriptor
-    finally:
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError as cleanup:
+            primary.add_note(f"Directory cleanup also failed (errno {cleanup.errno}).")
+        raise
+    else:
         os.close(descriptor)
 
 
@@ -652,44 +659,49 @@ def component_destination(
 
 def write_private_new(path: Path, payload: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-
+    descriptor = None
+    created = None
     try:
-        with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
-            require_private_directory_descriptor(parent_fd)
-            require_local_filesystem(parent_fd)
-            descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
-    except OSError as exc:
-        raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
+        try:
+            with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
+                require_private_directory_descriptor(parent_fd)
+                require_local_filesystem(parent_fd)
+                parent = os.fstat(parent_fd)
+                descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
+                created = os.fstat(descriptor)
+        except OSError as exc:
+            raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
 
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            metadata = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-            ):
-                raise PlanError("new private file does not enforce owner-only permissions")
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except UnicodeError as exc:
+        if (not stat.S_ISREG(created.st_mode) or created.st_uid != os.geteuid()
+                or stat.S_IMODE(created.st_mode) != 0o600):
+            raise PlanError("new private file does not enforce owner-only permissions")
         try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
-    except OSError:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    except Exception:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n", closefd=False) as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(descriptor)
+        except UnicodeError as exc:
+            raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
+        # close consumes the descriptor number, including on a late Linux error.
+        closing, descriptor = descriptor, None
+        os.close(closing)
+    except BaseException as primary:
+        if created is not None:
+            try:
+                with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
+                    if os.path.samestat(parent, os.fstat(parent_fd)) and os.path.samestat(
+                        created, os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    ):
+                        os.unlink(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            except (OSError, PlanError):
+                primary.add_note("Could not confirm removal of the private output.")
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError as cleanup:
+                primary.add_note(f"Private file cleanup also failed (errno {cleanup.errno}).")
         raise
 
 
@@ -1316,6 +1328,9 @@ def owned_native_input(path: Path, ownership: str | None) -> bool:
     if not ownership:
         return False
     state = read_json(Path(ownership), 'resource admission')
+    if (not isinstance(state, dict) or not isinstance(state.get('owned'), dict)
+            or not isinstance(state.get('output'), str) or not isinstance(state.get('final'), str)):
+        raise PlanError('resource admission contains invalid native ownership evidence')
     info = path.stat(follow_symlinks=False)
     observed = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     return (str(path.parent) == state['output'] == state['final'] and
@@ -1330,6 +1345,8 @@ def check_native_final(args: argparse.Namespace) -> int:
         return 0
     ownership_path = Path(ownership)
     original = read_json(ownership_path, 'resource admission')
+    if not isinstance(original, dict):
+        raise PlanError('resource admission must be a JSON object')
     # A signal can interrupt preflight before it reports a foreign collision.
     # Invalidate first so cleanup cannot checkpoint an unexamined resource; only
     # a fully successful preflight restores this transaction's resume binding.

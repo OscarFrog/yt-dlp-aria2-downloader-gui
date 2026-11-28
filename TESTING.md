@@ -2505,8 +2505,10 @@ A refused native `SNAPSHOT` adds a `snapshot_failure` note to the original
 exception when the observer supplied validated detail. Its public fields are
 `schema`, `complete`, `errno`, `operation`, `phase` and `source`.
 `complete` describes the diagnostic packet. The snapshot itself failed.
-`stat_parse` identifies invalid stat data and `inventory_incomplete`
-identifies a census missing the observer itself. The system operations retain
+`stat_parse` identifies a malformed stat record. Invalid PID, state, parent,
+group, session, flags, thread count and start time each have a field-specific
+operation. Every such refusal preserves EIO and omits the field value.
+`inventory_incomplete` identifies a census missing the observer itself. The system operations retain
 their own labels. The GUI registration and detached HLS regressions exercise
 this failure path with owned children and check collection through held pidfds.
 

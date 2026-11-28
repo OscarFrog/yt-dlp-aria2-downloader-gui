@@ -12,6 +12,7 @@ It is deliberately non-executable; invoke it with python3.
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import copy
 import ctypes
 import hashlib
@@ -80,8 +81,8 @@ def private_parent(path: Path) -> int:
         for index, component in enumerate((None, *parent.parts[1:])):
             if component is not None:
                 child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = child
+                previous, descriptor = descriptor, child
+                os.close(previous)
             metadata = os.fstat(descriptor)
             if metadata.st_uid not in (0, os.getuid()):
                 raise ArteError("Private file directory is unsafe")
@@ -91,7 +92,8 @@ def private_parent(path: Path) -> int:
                 raise ArteError("Files require an owner-only directory")
         return descriptor
     except BaseException:
-        os.close(descriptor)
+        with suppress(OSError):
+            os.close(descriptor)
         raise
 
 
@@ -100,9 +102,12 @@ def read_json(path: str | Path) -> dict:
     parent = private_parent(path)
     try:
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent)
-    finally:
-        os.close(parent)
+    except BaseException:
+        with suppress(OSError):
+            os.close(parent)
+        raise
     try:
+        os.close(parent)
         metadata = os.fstat(descriptor)
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or metadata.st_mode & 0o077 or metadata.st_nlink != 1
@@ -112,8 +117,11 @@ def read_json(path: str | Path) -> dict:
             payload = source.read(MAX_JSON + 1)
         if len(payload) > MAX_JSON:
             raise ArteError("Input exceeds the size limit")
-    finally:
-        os.close(descriptor)
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+    os.close(descriptor)
     def pairs(items):
         result = {}
         for key, value in items:
@@ -170,7 +178,10 @@ def text_value(value: object, *, limit: int = 512) -> str:
 
 def source_url(value: object) -> str:
     value = text_value(value, limit=8192)
-    parsed = urllib.parse.urlsplit(value)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise ArteError("Source requires a valid HTTP(S) URL") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
         raise ArteError("Source requires an HTTP(S) URL without user information")
     return value
@@ -213,7 +224,10 @@ class Fetcher:
     def __call__(self, url: str, request_headers: dict, limit: int) -> bytes:
         key = (source_url(url), tuple(sorted(headers(request_headers).items())))
         if key in self.cache:
-            return self.cache[key]
+            payload = self.cache[key]
+            if len(payload) > limit:
+                raise ArteError("Manifest or subtitle identity proof exceeds the size limit")
+            return payload
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise ArteError("Manifest analysis exceeded its deadline; retry the analysis")
@@ -319,7 +333,9 @@ def source_identity(source: dict, evidence: dict) -> str:
     # Retain the complete origin and query: different CDNs or authorization
     # scopes are never assumed to identify the same bytes. Signed-URL renewal
     # can conservatively refuse a resume, but cannot adopt unrelated media.
-    return canonical_digest({"url": source_url(source["url"]), "headers": headers(source.get("http_headers")),
+    if not isinstance(source, dict) or not isinstance(evidence, dict):
+        raise ArteError("Source identity metadata is invalid")
+    return canonical_digest({"url": source_url(source.get("url")), "headers": headers(source.get("http_headers")),
                              "format_id": source.get("format_id"), "evidence": evidence,
                              "hls_manifest": canonical_digest(source["hls_media_playlist_data"]) if source.get("hls_media_playlist_data") else None})
 
@@ -337,8 +353,10 @@ def subtitle_language_issue(entry: dict) -> str | None:
     lang = language(entry.get("language"))
     if lang.partition("-")[0] in ("und", "mul", "zxx"):
         return "unidentified_language"
-    evidence = entry.get("evidence") or {}
-    hls = evidence.get("hls") or {}
+    evidence = entry.get("evidence", {})
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("hls", {}), dict):
+        raise ArteError("Subtitle language evidence is invalid")
+    hls = evidence.get("hls", {})
     languages = {lang.partition("-")[0]}
     for declared in (evidence.get("language"), hls.get("LANGUAGE")):
         if declared:
@@ -905,8 +923,10 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
     clean = {key: value for key, value in plan.items() if key != "_arte_expected"}
     if expected.get("policy") != POLICY or expected.get("plan_digest") != canonical_digest(clean):
         raise ArteError("Executed plan does not match the validation expectation")
-    binding = plan.get("arte_selection") or {}
-    sources = plan.get("_arte_sources") or {}
+    binding = plan.get("arte_selection")
+    sources = plan.get("_arte_sources")
+    if not isinstance(binding, dict) or not isinstance(sources, dict):
+        raise ArteError("Selection provenance is obsolete or invalid")
     if (binding.get("version") != 2 or binding.get("policy") != POLICY
             or canonical_digest(binding.get("selection")) != expected.get("selection_digest")
             or canonical_digest(binding.get("requested_selection")) != expected.get("requested_selection_digest")):
@@ -915,26 +935,37 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         raise ArteError("Catalogue admission policy is obsolete; analyse and select again")
     if binding.get("postprocess") != "srt-reference-copyts-mkv-v2" or binding.get("subtitle_policy") != "webvtt-source-cues-mpegts-v1":
         raise ArteError("Postprocessing provenance is obsolete; analyse and select again")
-    selection = binding["selection"]
-    requested = binding["requested_selection"]
+    selection = binding.get("selection")
+    requested = binding.get("requested_selection")
     if not isinstance(selection, dict) or not isinstance(requested, dict):
         raise ArteError("Selection provenance is invalid")
     aliases = binding.get("subtitle_aliases")
     removed = sources.get("subtitle_aliases")
     if (not isinstance(aliases, dict) or not isinstance(removed, list)
-            or len(aliases) != len(removed) or len(aliases) > MAX_TRACKS):
+            or len(aliases) != len(removed) or len(aliases) > MAX_TRACKS
+            or any(not isinstance(target, str) for target in aliases.values())):
         raise ArteError("Subtitle alias proof is invalid")
+    selected_audio = sources.get("audio")
+    selected_subtitles = sources.get("subtitles")
+    for entries in (selected_audio, selected_subtitles, removed):
+        if (not isinstance(entries, list) or len(entries) > MAX_TRACKS or
+                any(not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or
+                    not isinstance(entry.get("evidence"), dict) for entry in entries)):
+            raise ArteError("Selected track provenance is invalid")
     preserved = ("version", "catalogue_id", "audio_mode", "subtitle_mode", "audio", "default_audio")
     if any(selection.get(key) != requested.get(key) for key in preserved):
         raise ArteError("Resolved selection changed the requested audio or intent")
     requested_subtitles = requested.get("subtitles")
+    requested_default = requested.get("default_subtitle")
     if (not isinstance(requested_subtitles, list) or len(requested_subtitles) > MAX_TRACKS
+            or any(not isinstance(key, str) for key in requested_subtitles)
+            or (requested_default is not None and not isinstance(requested_default, str))
             or any(key not in requested_subtitles for key in aliases)
             or selection.get("subtitles") != [key for key in requested_subtitles if key not in aliases]
-            or selection.get("default_subtitle") != aliases.get(requested.get("default_subtitle"), requested.get("default_subtitle"))):
+            or selection.get("default_subtitle") != aliases.get(requested_default, requested_default)):
         raise ArteError("The resolved subtitles differ from the requested selection")
-    retained = {item.get("id"): item for item in sources.get("subtitles", [])}
-    if {item.get("id") for item in removed} != set(aliases):
+    retained = {item["id"]: item for item in selected_subtitles}
+    if {item["id"] for item in removed} != set(aliases):
         raise ArteError("Subtitle aliases lack exact removed-source evidence")
     for entry in removed:
         if subtitle_language_issue(entry):
@@ -945,15 +976,11 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             raise ArteError("A hearing-impaired track is forbidden by engine policy")
         if (not target or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
                 or entry["content_identity"] != target.get("content_identity")
-                or source_identity(entry["source"], entry["evidence"]) != entry.get("source_identity")):
+                or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
             raise ArteError("Subtitle alias identity proof changed")
     # Revalidate both intent and resolved data even when a checkpoint has
     # internally consistent digests. In particular, none must never acquire a
     # nonempty track list, and an obsolete selection schema cannot be revived.
-    selected_audio = sources.get("audio")
-    selected_subtitles = sources.get("subtitles")
-    if not isinstance(selected_audio, list) or not isinstance(selected_subtitles, list):
-        raise ArteError("Selected track provenance is invalid")
     projection = {"version": 1, "policy": POLICY, "id": selection.get("catalogue_id"),
                   "audio": selected_audio, "subtitles": selected_subtitles + removed}
     video = expected.get("video")
@@ -974,12 +1001,16 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
     validate_selection(projection, requested)
     validate_selection(projection, selection)
     selected = selected_root(plan)
-    formats = selected.get("requested_formats") or []
-    if len(formats) != len(expected.get("audio", [])) + 1:
+    formats = selected.get("requested_formats")
+    if not isinstance(formats, list) or len(formats) != len(expected["audio"]) + 1:
         raise ArteError("Executed component count changed")
-    video_source = sources.get("video") or {}
-    if source_identity(formats[0], video_source.get("evidence") or {}) != expected["video"]["source_identity"]:
+    video_source = sources.get("video")
+    if (not isinstance(video_source, dict) or
+            source_identity(formats[0], video_source.get("evidence")) != video.get("source_identity")):
         raise ArteError("Video provenance changed")
+    subtitles = selected.get("requested_subtitles", {})
+    if selected_subtitles and not isinstance(subtitles, dict):
+        raise ArteError("Requested subtitle provenance is invalid")
     for kind in ("audio", "subtitles"):
         originals = sources.get(kind)
         targets = expected.get(kind)
@@ -995,7 +1026,7 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             # alone cannot authorize changing a frozen track's public labels.
             if target.get("language") != entry.get("language") or target.get("title") != entry.get("label"):
                 raise ArteError("Expected track labels differ from frozen source metadata")
-            source = formats[index + 1] if kind == "audio" else selected.get("requested_subtitles", {}).get(target["id"], {})
+            source = formats[index + 1] if kind == "audio" else subtitles.get(target["id"])
             if source_identity(source, entry["evidence"]) != target.get("source_identity"):
                 raise ArteError("Requested track provenance changed")
 

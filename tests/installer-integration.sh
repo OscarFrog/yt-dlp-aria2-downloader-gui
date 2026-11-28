@@ -1812,6 +1812,98 @@ if not close_failure_injected:
 PYTHON_TRANSACTION_ROLLBACKS
 }
 
+test_installer_directory_descriptor_ownership() {
+    python3 -I -B - "${PROJECT_DIR}/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_DIRECTORY_OWNERSHIP'
+import errno
+import importlib.util
+import io
+import os
+from pathlib import Path
+import sys
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("launcher_ownership", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root = Path(sys.argv[2])
+(root / "owned-branch").mkdir(mode=0o700)
+real_open, real_dup, real_close = os.open, os.dup, os.close
+def register(fd):
+    owned.append(fd)
+    return fd
+
+
+def closing(fd):
+    attempts.append(fd)
+    real_close(fd)
+    if len(attempts) == 1:
+        raise first
+    raise OSError(errno.EBADF, "secondary close failure")
+
+
+closed_stderr = io.StringIO()
+closed_stderr.close()
+anchor = real_open(root, os.O_DIRECTORY)
+try:
+    for operation in ("root", "branch", "absent"):
+        owned, attempts = [], []
+        first = OSError(errno.EIO, "post-close failure")
+
+        try:
+            with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                  mock.patch.object(os, "dup", side_effect=lambda fd: register(real_dup(fd))),
+                  mock.patch.object(os, "close", side_effect=closing),
+                  mock.patch.object(sys, "stderr", closed_stderr)):
+                if operation == "root":
+                    module.open_data_home(str(root), create=False)
+                else:
+                    component = "owned-branch" if operation == "branch" else "absent"
+                    module.open_directory_branch(anchor, str(root), (component,), create=False)
+        except OSError as error:
+            if error is not first or sorted(attempts) != sorted(owned):
+                raise AssertionError("directory transfer lost ownership or primary failure") from error
+        else:
+            raise AssertionError("close failure was discarded")
+        finally:
+            for fd in set(owned) - set(attempts):
+                real_close(fd)
+        os.fstat(anchor)
+
+    child = root / "owned-branch"
+    original_stat = os.fstat
+    for fault in ("child-stat", "unsafe-child"):
+        child.chmod(0o777 if fault == "unsafe-child" else 0o700)
+        owned, attempts = [], []
+        stat_error = OSError(errno.EACCES, "child stat failure")
+        first = OSError(errno.EIO, "post-close failure")
+
+        def inspect(fd):
+            if fault == "child-stat" and fd in owned:
+                raise stat_error
+            return original_stat(fd)
+
+        try:
+            with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                  mock.patch.object(os, "fstat", side_effect=inspect),
+                  mock.patch.object(os, "close", side_effect=closing),
+                  mock.patch.object(sys, "stderr", closed_stderr)):
+                module.open_child_directory(anchor, child.name, str(child), create=False)
+        except (OSError, module.LauncherError) as error:
+            preserved = error is stat_error if fault == "child-stat" else isinstance(error, module.LauncherError)
+            if not preserved or len(owned) != 1 or attempts != owned:
+                raise AssertionError("failed child inspection lost ownership or primary failure") from error
+        else:
+            raise AssertionError("invalid directory passed inspection")
+        finally:
+            for fd in set(owned) - set(attempts):
+                real_close(fd)
+        os.fstat(anchor)
+    child.chmod(0o700)
+finally:
+    real_close(anchor)
+PY_DIRECTORY_OWNERSHIP
+}
+
 test_validator_descendant_quiescence() {
     python3 -I -B - "${PROJECT_DIR}/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_VALIDATOR_DESCENDANTS'
 import ctypes
@@ -2871,6 +2963,7 @@ test_installer_uninstall_lifecycle() {
 }
 
 main() {
+    test_installer_directory_descriptor_ownership
     test_installer_initial_installation
     test_installer_reinstallation
     test_installer_failure_modes

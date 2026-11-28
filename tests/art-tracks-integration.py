@@ -11,6 +11,7 @@ alias on a second origin. No external network or media tools are needed.
 from __future__ import annotations
 
 import copy
+import errno
 import contextlib
 import importlib.util
 import io
@@ -608,6 +609,68 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "schema is invalid or obsolete"):
             ARTE.validate_plan_provenance(selected, expected)
 
+    def test_private_checkpoint_receivers_require_their_produced_shapes(self):
+        catalogue = self.coherent_alias_catalogue()
+        initial, expectation, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        ARTE.validate_plan_provenance(initial, expectation)
+        binding = "arte_selection"
+        src = "_arte_sources"
+        download = ("requested_downloads", 0)
+        alias = next(iter(initial[binding]["subtitle_aliases"]))
+        subtitle = next(iter(initial["requested_subtitles"]))
+        paths = (
+            (binding,), (src,), (binding, "selection"), (binding, "requested_selection"),
+            (binding, "requested_selection", "default_subtitle"), (binding, "requested_selection", "subtitles", 0),
+            (binding, "subtitle_aliases"), (binding, "subtitle_aliases", alias),
+            (src, "subtitle_aliases"), (src, "subtitle_aliases", 0), (src, "subtitle_aliases", 0, "id"),
+            (src, "subtitle_aliases", 0, "source"), (src, "subtitle_aliases", 0, "evidence"),
+            (src, "subtitle_aliases", 0, "evidence", "hls"), (src, "audio"), (src, "audio", 0),
+            (src, "audio", 0, "evidence"), (src, "subtitles"), (src, "subtitles", 0),
+            (src, "subtitles", 0, "id"), (src, "subtitles", 0, "evidence"),
+            (src, "subtitles", 0, "evidence", "hls"), (src, "video"), (src, "video", "evidence"),
+            (*download, "requested_formats"), (*download, "requested_formats", 0),
+            (*download, "requested_formats", 1), (*download, "requested_subtitles"),
+            (*download, "requested_subtitles", subtitle),
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                plan, expected = copy.deepcopy(initial), copy.deepcopy(expectation)
+                parent = plan
+                for key in path[:-1]:
+                    parent = parent[key]
+                parent[path[-1]] = [1]
+                if isinstance(plan[binding], dict):
+                    for field in ("selection", "requested_selection"):
+                        expected[field + "_digest"] = ARTE.canonical_digest(plan[binding].get(field))
+                expected["plan_digest"] = ARTE.canonical_digest(plan)
+                with self.assertRaises(ARTE.ArteError):
+                    ARTE.validate_plan_provenance(plan, expected)
+        invalid_origin = copy.deepcopy(initial)
+        invalid_origin["requested_downloads"][0]["requested_formats"][0]["url"] = "https://[invalid"
+        with self.assertRaises(ARTE.ArteError):
+            ARTE.validate_plan_provenance(invalid_origin, dict(expectation, plan_digest=ARTE.canonical_digest(invalid_origin)))
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = {binding: [1]}
+            plan_path, expected_path = Path(temporary) / "plan", Path(temporary) / "expectation"
+            ARTE.write_json(plan_path, plan)
+            ARTE.write_json(expected_path, {"policy": ARTE.POLICY, "plan_digest": ARTE.canonical_digest(plan)})
+            result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "verified-summary",
+                                     "--plan", plan_path, "--expectation", expected_path], capture_output=True)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"[TRACK_SELECTION]", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_cached_payload_respects_each_requests_byte_limit(self):
+        fetch = ARTE.Fetcher()
+        with mock.patch.object(fetch.opener, "open", return_value=io.BytesIO(b"abc")) as opened:
+            self.assertEqual(fetch(MASTER, {}, 4), b"abc")
+            with self.assertRaisesRegex(ARTE.ArteError, "size limit"):
+                fetch(MASTER, {}, 2)
+            self.assertEqual(fetch(MASTER, {}, 3), b"abc")
+        self.assertEqual(fetch.total, 3)
+        opened.assert_called_once()
+
     def test_verified_summary_reports_resolved_counts_without_private_sources(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -828,6 +891,47 @@ class CatalogueTests(unittest.TestCase):
 
 
 class PrivateHandoffTests(unittest.TestCase):
+    def test_close_faults_release_owned_directory_and_json_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "input"
+            path.write_bytes(b"{}")
+            path.chmod(0o600)
+            real_open, real_close = os.open, os.close
+            for operation in ("directory", "file", "missing"):
+                with self.subTest(operation=operation), contextlib.ExitStack() as cleanup:
+                    owned, attempts = [], []
+                    primary = OSError(errno.EIO, "post-close failure")
+
+                    def opening(*args, **kwargs):
+                        fd = real_open(*args, **kwargs)
+                        owned.append(fd)
+                        return fd
+
+                    def closing(fd):
+                        attempts.append(fd)
+                        real_close(fd)
+                        if len(attempts) == 1:
+                            raise primary
+
+                    def release():
+                        for fd in set(owned) - set(attempts):
+                            real_close(fd)
+
+                    cleanup.callback(release)
+                    with (mock.patch.object(os, "open", side_effect=opening),
+                          mock.patch.object(os, "close", side_effect=closing), self.assertRaises(OSError) as caught):
+                        if operation == "directory":
+                            ARTE.private_parent(path)
+                        else:
+                            with mock.patch.object(ARTE, "private_parent",
+                                                   side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
+                                ARTE.read_json(path if operation == "file" else path.with_name("absent"))
+                    if operation == "missing":
+                        self.assertEqual(caught.exception.errno, errno.ENOENT)
+                    else:
+                        self.assertIs(caught.exception, primary)
+                    self.assertCountEqual(owned, attempts)
+
     def test_private_json_atomic_no_overwrite_and_symlink_refusal(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
             path = Path(directory) / "state.json"

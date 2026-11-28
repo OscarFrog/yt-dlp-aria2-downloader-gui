@@ -1362,6 +1362,51 @@ candidate = mkdir(root / "candidate")
 fallback = mkdir(root / "fallback")
 app = f"yt-dlp-aria2-downloader-{os.geteuid()}"
 
+# A failing Linux close may already have released the descriptor number.
+# Use real directory handles and inject the diagnostic only after their release.
+def check_directory_close_failure(also_fail_cleanup):
+    opened = []
+    closed = []
+    primary = OSError(errno.EIO, "injected parent close failure")
+    real_open, real_close = os.open, os.close
+
+    def open_directory(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    def close_directory(handle):
+        closed.append(handle)
+        real_close(handle)
+        if len(closed) == 1:
+            raise primary
+        if also_fail_cleanup:
+            raise OSError(errno.EIO, "injected cleanup failure")
+
+    try:
+        with patch.object(module.os, "open", open_directory), patch.object(module.os, "close", close_directory):
+            try:
+                with module.directory_descriptor(candidate):
+                    raise AssertionError("directory traversal continued after close failure")
+            except OSError as error:
+                assert error is primary, "directory cleanup replaced the primary error"
+                assert bool(getattr(error, "__notes__", ())) == also_fail_cleanup
+        assert len(opened) == 2 and closed == opened, "each owned descriptor must be closed exactly once"
+        for handle in opened:
+            try:
+                os.fstat(handle)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+            else:
+                raise AssertionError("directory handle remained open")
+    finally:
+        for handle in set(opened) - set(closed):
+            real_close(handle)
+
+
+for also_fail_cleanup in (False, True):
+    check_directory_close_failure(also_fail_cleanup)
+
 # Exercise the production fstatfs buffer decoding and local-storage decision
 # on real directory descriptors. CIFS may report either CIFS_SUPER_MAGIC or
 # SMB2_SUPER_MAGIC; Unix mode 0700 alone must never make either one local.
@@ -2491,6 +2536,59 @@ spec.loader.exec_module(module)
 
 target = case_root / "private-output"
 real_fsync = module.os.fsync
+
+# Close the authenticated parent after exclusive creation and optionally replace
+# the new directory entry. Cleanup must release the child and preserve a replacement.
+for replace_entry in (False, True):
+    real_close = os.close
+    real_open = os.open
+    child = []
+    refused = []
+
+    def track_new(name, flags, *args, **kwargs):
+        fd = real_open(name, flags, *args, **kwargs)
+        if name == target.name and flags & os.O_EXCL:
+            child.append((fd, os.fstat(fd)))
+        return fd
+
+    def refuse_parent_close(fd):
+        is_parent = child and not refused and os.path.samestat(os.fstat(fd), case_root.stat())
+        real_close(fd)
+        if is_parent:
+            refused.append(True)
+            if replace_entry:
+                target.unlink()
+                target.write_text("replacement")
+            raise OSError(errno.EIO, "injected parent close")
+
+    try:
+        with patch.object(module.os, "open", track_new), patch.object(module.os, "close", refuse_parent_close):
+            try:
+                module.write_private_new(target, "payload")
+            except module.PlanError as error:
+                assert error.diagnostic_id == "PRIVATE_STORAGE" and error.errno_number == errno.EIO
+            else:
+                raise AssertionError("injected parent close failure was not preserved")
+        assert refused and len(child) == 1
+        try:
+            os.fstat(child[0][0])
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("private writer retained its child after a parent close failure")
+        if replace_entry:
+            assert target.read_text() == "replacement"
+        else:
+            assert not target.exists(), "partial private output survived a failed creation"
+    finally:
+        if child:
+            try:
+                fd, original = child[0]
+                if os.path.samestat(original, os.fstat(fd)):
+                    real_close(fd)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+        target.unlink(missing_ok=True)
 
 
 def injected_fsync(_fd):
@@ -3707,6 +3805,21 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
     preflight = argparse.Namespace(plan=owner.plan, output_dir=str(output),
         final_output_dir=str(output), final_output_identity=owner.final_output_identity,
         mode='video', ownership=owner.state)
+    if foreign_name == name:
+        # The native preflight must reject malformed resume authority while
+        # retaining the foreign file and the transaction's revoked binding.
+        original_state = Path(owner.state).read_bytes()
+        Path(owner.state).write_text("[]")
+        rejected(module.PlanError, module.check_native_final, preflight)
+        assert file_snapshot(foreign) == before
+        for invalid_owned in (None, [], "invalid"):
+            malformed = json.loads(original_state)
+            malformed["owned"] = invalid_owned
+            Path(owner.state).write_text(json.dumps(malformed))
+            rejected(module.PlanError, module.check_native_final, preflight)
+            assert json.loads(Path(owner.state).read_text())["binding"] is None
+            assert file_snapshot(foreign) == before
+        Path(owner.state).write_bytes(original_state)
     rejected(module.DestinationExistsError, module.check_native_final, preflight)
     assert file_snapshot(foreign) == before
     both('save')

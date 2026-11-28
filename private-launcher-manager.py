@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 
 
 APP_ID = "yt-dlp-aria2-downloader"
@@ -267,17 +267,17 @@ def open_child_directory(
                 f"unable to open installation directory: {display_path}"
             ) from exc
 
-        descriptor_stat = os.fstat(directory_fd)
-        if (
-            descriptor_stat.st_dev == path_stat.st_dev
-            and descriptor_stat.st_ino == path_stat.st_ino
-        ):
-            try:
+        try:
+            descriptor_stat = os.fstat(directory_fd)
+            if (
+                descriptor_stat.st_dev == path_stat.st_dev
+                and descriptor_stat.st_ino == path_stat.st_ino
+            ):
                 validate_directory_ancestor(directory_fd, display_path)
-            except BaseException:
-                os.close(directory_fd)
-                raise
-            return directory_fd
+                return directory_fd
+        except BaseException:
+            close_fd_best_effort(directory_fd)
+            raise
         os.close(directory_fd)
 
     raise LauncherError(
@@ -287,30 +287,7 @@ def open_child_directory(
 
 def open_data_home(data_home: str, *, create: bool) -> int | None:
     components = data_home_components(data_home)
-    current_fd = os.open("/", directory_open_flags())
-    current_display = "/"
-
-    try:
-        for component in components:
-            next_display = child_display_path(current_display, component)
-            next_fd = open_child_directory(
-                current_fd,
-                component,
-                next_display,
-                create=create,
-                missing_ok=not create,
-            )
-            if next_fd is None:
-                os.close(current_fd)
-                return None
-            os.close(current_fd)
-            current_fd = next_fd
-            current_display = next_display
-    except Exception:
-        os.close(current_fd)
-        raise
-
-    return current_fd
+    return walk_directory_branch(os.open("/", directory_open_flags()), "/", components, create=create)
 
 
 def open_directory_branch(
@@ -320,9 +297,14 @@ def open_directory_branch(
     *,
     create: bool,
 ) -> int | None:
-    current_fd = os.dup(root_fd)
-    current_display = root_display.rstrip("/") or "/"
+    return walk_directory_branch(os.dup(root_fd), root_display.rstrip("/") or "/", components, create=create)
 
+
+def walk_directory_branch(
+    anchor: int, current_display: str, components: list[str] | tuple[str, ...], *, create: bool
+) -> int | None:
+    """Consume the initial anchor and return only the final owned directory."""
+    current_fd = anchor
     try:
         for component in components:
             next_display = child_display_path(current_display, component)
@@ -333,14 +315,14 @@ def open_directory_branch(
                 create=create,
                 missing_ok=not create,
             )
-            if next_fd is None:
-                os.close(current_fd)
+            previous_fd, current_fd = current_fd, next_fd
+            os.close(previous_fd)
+            if current_fd is None:
                 return None
-            os.close(current_fd)
-            current_fd = next_fd
             current_display = next_display
-    except Exception:
-        os.close(current_fd)
+    except BaseException:
+        if current_fd is not None:
+            close_fd_best_effort(current_fd)
         raise
 
     return current_fd
@@ -358,10 +340,11 @@ def close_fd_best_effort(descriptor: int) -> None:
     try:
         os.close(descriptor)
     except OSError as exc:
-        print(
-            f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
-            file=sys.stderr,
-        )
+        with suppress(OSError, ValueError):
+            print(
+                f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
+                file=sys.stderr,
+            )
 
 
 def validate_user_directory(descriptor: int, display_path: str) -> None:

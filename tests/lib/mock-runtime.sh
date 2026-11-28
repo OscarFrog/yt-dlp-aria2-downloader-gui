@@ -230,6 +230,26 @@ for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
     result = run(tail_probe)
     assert result.returncode == status and not result.stderr, ('packet parser', status, result)
 
+summary_probe = r'''
+PROBE_OUTPUT_FILE=$1/summary.json
+capture_media_probe() { return 0; }
+summary=unchanged
+if probe_media_summary summary unused; then status=0; else status=$?; fi
+printf '%s' "${summary}"
+exit "${status}"
+'''
+for payload, status, expected in (
+    ({"streams": [{"codec_type": "audio"}], "format": {"duration": "1.25"}},
+     0, "false true - 1250000"),
+    ([], 1, "unchanged"), (None, 1, "unchanged"), ("invalid", 1, "unchanged"),
+    (5, 1, "unchanged"), (True, 1, "unchanged"),
+):
+    (root / 'summary.json').write_text(json.dumps(payload))
+    result = run(summary_probe)
+    assert (result.returncode, result.stdout, result.stderr) == (status, expected, ""), (
+        'summary parser', type(payload).__name__, result.returncode, result.stdout,
+        'AttributeError' in result.stderr, 'Traceback' in result.stderr)
+
 terminal = r'''
 fixture_status=$2
 DOWNLOAD_STATUS=$2

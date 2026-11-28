@@ -274,36 +274,40 @@ pub struct Row {
 }
 impl Row {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let parse = || -> Option<Self> {
-            let p = bytes.iter().position(|b| *b == b' ')?;
-            let end = bytes.iter().rposition(|b| *b == b')')?;
-            if bytes.get(p + 1) != Some(&b'(') || end <= p + 1 {
-                return None;
-            }
-            let pid = std::str::from_utf8(&bytes[..p]).ok()?.parse().ok()?;
-            let tail = std::str::from_utf8(bytes.get(end + 1..)?).ok()?;
-            let mut f = tail.split_ascii_whitespace();
-            let state = f.next()?.as_bytes();
-            if state.len() != 1 || !b"RSDTtWXxKPIwZ".contains(&state[0]) {
-                return None;
-            }
-            let parent = f.next()?.parse().ok()?;
-            let group = f.next()?.parse().ok()?;
-            let session = f.next()?.parse().ok()?;
-            let flags = f.nth(2)?.parse().ok()?;
-            let _threads: u32 = f.nth(10)?.parse().ok()?;
-            let start = f.nth(1)?.parse().ok()?;
-            Some(Self {
-                pid,
-                state: state[0],
-                parent,
-                group,
-                session,
-                flags,
-                start,
-            })
+        fn number<T: std::str::FromStr>(field: Option<&str>, operation: &'static str) -> Result<T> {
+            field
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| Fault::new(operation, EIO))
+        }
+
+        let layout = || Fault::new("stat_parse", EIO);
+        let p = bytes.iter().position(|b| *b == b' ').ok_or_else(layout)?;
+        let end = bytes.iter().rposition(|b| *b == b')').ok_or_else(layout)?;
+        if bytes.get(p + 1) != Some(&b'(') || end <= p + 1 {
+            return Err(layout());
+        }
+        let pid = number(std::str::from_utf8(&bytes[..p]).ok(), "stat_pid")?;
+        let tail = std::str::from_utf8(&bytes[end + 1..]).map_err(|_| layout())?;
+        let mut fields = tail.split_ascii_whitespace();
+        let state = match fields.next().map(str::as_bytes) {
+            Some([s]) if b"RSDTtWXxKPIwZ".contains(s) => *s,
+            _ => return Err(Fault::new("stat_state", EIO)),
         };
-        parse().ok_or_else(|| Fault::new("stat_parse", EIO))
+        let parent = number(fields.next(), "stat_parent")?;
+        let group = number(fields.next(), "stat_group")?;
+        let session = number(fields.next(), "stat_session")?;
+        let flags = number(fields.nth(2), "stat_flags")?;
+        let _threads: u32 = number(fields.nth(10), "stat_threads")?;
+        let start = number(fields.nth(1), "stat_start")?;
+        Ok(Self {
+            pid,
+            state,
+            parent,
+            group,
+            session,
+            flags,
+            start,
+        })
     }
     pub fn zombie(self) -> bool {
         matches!(self.state, b'Z' | b'X' | b'x')
@@ -414,6 +418,46 @@ pub fn platform() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stat_refusals_identify_the_field_without_disclosing_its_content() {
+        let fields = [
+            "S", "1", "2", "3", "0", "-1", "4", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
+            "1", "0", "17",
+        ];
+        let format = |pid: &str, items: &[&str]| format!("{pid} (test ) name) {}", items.join(" "));
+        let valid = Row::parse(format("42", &fields).as_bytes()).unwrap();
+        assert_eq!(
+            (
+                valid.pid,
+                valid.parent,
+                valid.group,
+                valid.session,
+                valid.flags,
+                valid.start
+            ),
+            (42, 1, 2, 3, 4, 17)
+        );
+        for (index, op) in [
+            (0, "stat_state"),
+            (1, "stat_parent"),
+            (2, "stat_group"),
+            (3, "stat_session"),
+            (6, "stat_flags"),
+            (17, "stat_threads"),
+            (19, "stat_start"),
+        ] {
+            let mut changed = fields;
+            changed[index] = "-1";
+            let failure = Row::parse(format("42", &changed).as_bytes()).unwrap_err();
+            assert_eq!((failure.op, failure.errno), (op, EIO));
+        }
+        assert_eq!(
+            Row::parse(format("?", &fields).as_bytes()).unwrap_err().op,
+            "stat_pid"
+        );
+        assert_eq!(Row::parse(b"").unwrap_err().op, "stat_parse");
+    }
+
     #[test]
     fn fdinfo_refuses_aliases() {
         assert_eq!(fdinfo_pid(b"Pid:\t42\n"), Ok(42));

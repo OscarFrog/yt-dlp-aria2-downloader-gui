@@ -2797,6 +2797,43 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    def test_directory_close_failure_preserves_primary_and_releases_child(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for cleanup_failure in (False, True):
+                with self.subTest(cleanup_failure=cleanup_failure):
+                    real_open, real_close = os.open, os.close
+                    opened, closed = [], []
+                    primary = OSError(errno.EIO, "injected after closing the parent")
+
+                    def open_directory(*args, **kwargs):
+                        handle = real_open(*args, **kwargs)
+                        opened.append(handle)
+                        return handle
+
+                    def close_directory(handle):
+                        closed.append(handle)
+                        real_close(handle)
+                        if len(closed) == 1:
+                            raise primary
+                        if cleanup_failure:
+                            raise OSError(errno.EIO, "injected after closing the child")
+
+                    try:
+                        with patch.object(self.helper.os, "open", open_directory), \
+                                patch.object(self.helper.os, "close", close_directory), self.assertRaises(OSError) as failure:
+                            self.helper.private_directory(temporary)
+                        self.assertIs(failure.exception, primary)
+                        self.assertEqual(bool(getattr(primary, "__notes__", ())), cleanup_failure)
+                        self.assertEqual(len(opened), 2)
+                        self.assertEqual(closed, opened)
+                        for handle in opened:
+                            with self.assertRaises(OSError) as invalid:
+                                os.fstat(handle)
+                            self.assertEqual(invalid.exception.errno, errno.EBADF)
+                    finally:
+                        for handle in set(opened) - set(closed):
+                            real_close(handle)
+
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
         accepted = b"Mock scenario: config-crlf"
