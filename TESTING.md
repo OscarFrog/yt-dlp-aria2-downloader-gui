@@ -6,6 +6,7 @@ project. It is intentionally independent of a particular release date.
 ## Contents
 
 - [Codex session setup and task routing](#codex-session-setup-and-task-routing)
+- [Call contract review](#call-contract-review)
 - [Python changes](#python-changes)
 - [Workflow syntax qualification](#workflow-syntax-qualification)
 - [Environment diagnosis](#environment-diagnosis)
@@ -120,6 +121,50 @@ these gates. Retain the source branch and verify its SHA after the merge.
 Check the squash commit on `main` and the successful source-identity job of
 `promotion.yml` for that exact commit.
 
+## Call contract review
+
+Apply this procedure to both sides of a changed call, including indirect calls
+and behavior changes that preserve the signature.
+
+1. **Identify the target and affected uses before editing.** Read the
+   declaration and relevant implementation. Follow receiver construction,
+   callback registration, dispatch tables, CLI entry points and embedded code
+   as applicable. For an external command or API with an uncertain contract,
+   consult the interface for the version actually used. For a declaration
+   without a direct caller, record how it is reached or what remains unknown.
+2. **Bind actual inputs to the contract.** Trace expressions back to their
+   producers. Map each argument to its parameter, including order, names,
+   omitted defaults, variable arguments and expansions. For a command, map
+   the resulting argv to its options and operands. Check accepted and rejected
+   types, units, formats, bounds and conversions. Establish each precondition
+   on every path that reaches the use. Name units where helpful, use named
+   arguments or structured values where they clarify the interface, and
+   validate external data at the boundary that owns the decision. When a
+   result promises validation of a whole collection, check every required
+   element before returning that result.
+3. **Follow the result and the effects.** Define or read the guarantees for
+   success, absence, failure, partial completion and interruption. Trace them
+   to the consumer and its error handler. Check mutations, publication,
+   acquisition, transfer and cleanup on each relevant path, including
+   cancellation and an error during cleanup. Keep the original failure
+   identifiable. Read the producer, wire representation and consumer together
+   for argv, streams, JSON, process status and descriptor transfers.
+4. **Choose evidence for each claim.** Record the target, the argument binding,
+   the value and behavior constraints examined, and the paths actually
+   exercised. A source reference can establish an unambiguous binding. Use
+   the owning suite and an observable result for behavioral guarantees.
+   Where feasible, demonstrate a fix with the same test failing on the faulty
+   version and passing on the correction. Use a disposable copy for mutations
+   and derive the expected result from the contract. In the PR or qualification
+   report, identify the source version, tests or source locations, assumptions
+   and remaining gaps. Leave unresolved dispatches and unexercised paths explicit.
+
+| Interface | Checks specific to the changed boundary |
+| --- | --- |
+| Bash | Count arguments after `shift`, quoting, array expansion and `"$@"`, including empty values. Trace output variables, namerefs and shared globals. Follow stdout, stderr and status through pipelines, substitutions and contexts that suppress `errexit`. Check trap order, signals, child collection and the final status. |
+| Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
+| Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
+
 ## Python changes
 
 The production minimum is Fedora Python 3.15 with standard-library dependencies. Read
@@ -131,11 +176,19 @@ tests from the route table, including the Bash side when applicable.
 
 `test-static.sh` validates every `PYTHON_FILES` module's SPDX/docstring identity
 and parses it with Python 3.15's grammar. This detects newer syntax but does not
-prove runtime/API behavior under Python 3.15. The existing Bash integration
-suites and stdlib `unittest` tests are the behavioral test entry points; pytest
-and type checkers are not project requirements. Ruff provides the separate
-static check described below. Static analysis, compilation or typing alone
-cannot establish exception, subprocess or cancellation behavior.
+prove runtime/API behavior under Python 3.15. Use the existing Bash integration
+suites and stdlib `unittest` tests for runtime behavior. Ruff provides the
+separate lint check described below.
+
+The Fedora non-root CI job installs `ty-0.0.84-1.fc45.x86_64` from the Fedora
+45 base repository and runs `./test-static.sh --python-types`. To reproduce
+it locally, make that RPM's `ty` available on PATH and run the same entry point.
+It checks `private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py`
+and `tests/observer_build.py` against Python 3.15. This separate step keeps
+the offline FULL suite usable without the development RPM. The checker detects
+invalid argument bindings and incompatible annotated types in this scope.
+Arguments with the same static type can still have different units or owners.
+Use behavioral tests for process identity, exceptions, timeouts and cleanup.
 The Fedora checkout jobs run the complete suite on the native interpreters. The non-root job retains the passive diagnostics for timeouts and failed children. Each checkout suite has a seven-minute command budget within the ten-minute job. The Git-free archive exercises the packaged source separately.
 
 Fedora's seven-minute command leaves 170 seconds within its ten-minute job cap

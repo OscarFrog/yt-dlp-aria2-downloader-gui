@@ -524,6 +524,7 @@ class ResultWitness:
                             stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
                             'Invalid published GUI result identity')
                     payload = os.read(handle, 4097)
+                    require(len(payload) == info.st_size, 'Incomplete published GUI result record')
                     require(payload == os.fsencode(self.expected_final) + b'\n',
                             'Published GUI result does not name the selected media')
                     after = os.fstat(handle)
@@ -532,19 +533,25 @@ class ResultWitness:
                             'Published GUI result changed during observation')
                     require(self.expected_final.is_file() and not self.expected_final.is_symlink(),
                             'Published GUI result lacks regular media')
-                    if self.published_ns is None:
-                        self.published_ns = time.monotonic_ns()
-                        self.record_sha256 = hashlib.sha256(payload).hexdigest()
-                finally:
+                except BaseException as first:
+                    try:
+                        os.close(handle)
+                    except OSError as secondary:
+                        raise first from secondary
+                    raise
+                else:
                     os.close(handle)
+                if self.published_ns is None:
+                    self.published_ns, self.record_sha256 = time.monotonic_ns(), hashlib.sha256(payload).hexdigest()
         return dict(result_discovered=self.result_path is not None,
                     result_published=self.published_ns is not None,
                     published_ns=self.published_ns, record_sha256=self.record_sha256)
 
     def close(self):
         if self.parent_fd is not None:
-            os.close(self.parent_fd)
-            self.parent_fd = None
+            # Linux releases the descriptor even when close reports a late error.
+            handle, self.parent_fd = self.parent_fd, None
+            os.close(handle)
 
 
 class FailureDiagnostics:
@@ -934,6 +941,8 @@ class Watch:
                 except BaseException as error:
                     self.diagnose(operation, error)
                     captured = error
+                    if isinstance(error, Exception):
+                        self.error = error
                     raise
                 finally:
                     operation = 'lock-release'

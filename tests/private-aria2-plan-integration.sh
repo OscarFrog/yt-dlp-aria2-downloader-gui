@@ -2734,6 +2734,60 @@ for target in (plan, staging):
     assert not aria2_input.exists() and not manifest.exists()
     assert not (output / "final.mp4").exists()
 
+# A collision after preflight belongs to the other creator. Refusing either
+# write must preserve that entry and discard only this build's private input.
+real_open = os.open
+for collision in (aria2_input, manifest):
+    def collide(name, flags, *args, **kwargs):
+        if name == collision.name and flags & os.O_EXCL:
+            collision.write_bytes(b"other plan")
+        return real_open(name, flags, *args, **kwargs)
+
+    with patch.object(os, "open", collide):
+        try:
+            module.build_plan(args)
+        except module.PlanError as error:
+            assert isinstance(error.__cause__, FileExistsError)
+        else:
+            raise AssertionError("competing plan creation succeeded")
+    assert collision.read_bytes() == b"other plan", "unowned plan removed on failure"
+    remaining = manifest if collision == aria2_input else aria2_input
+    assert not remaining.exists()
+    collision.unlink()
+
+# A failed second output preserves the primary exception even if cleanup
+# also fails. A changed first output belongs to its replacement's owner.
+for replacement in (False, True):
+    primary = OSError("test write refused")
+
+    def refuse_manifest(path, _payload):
+        assert path == manifest and aria2_input.is_file()
+        if replacement:
+            aria2_input.unlink()
+            aria2_input.write_bytes(b"replacement")
+        raise primary
+
+    real_unlink = os.unlink
+
+    def refuse_rollback(name, *, dir_fd=None):
+        if name == aria2_input.name:
+            raise OSError("test cleanup refused")
+        return real_unlink(name, dir_fd=dir_fd)
+
+    with patch.object(module, "write_private_new", refuse_manifest), \
+            patch.object(os, "unlink", real_unlink if replacement else refuse_rollback):
+        try:
+            module.build_plan(args)
+        except OSError as error:
+            assert error is primary
+            assert bool(getattr(error, "__notes__", ())) == (not replacement)
+        else:
+            raise AssertionError("manifest write failure ignored")
+    assert not manifest.exists()
+    if replacement:
+        assert aria2_input.read_bytes() == b"replacement"
+    aria2_input.unlink()
+
 # Current-user state still builds. A foreign manifest cannot publish its source.
 assert module.build_plan(args) == 0
 source = staging / "item-000.download"

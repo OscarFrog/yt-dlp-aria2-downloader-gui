@@ -1196,6 +1196,86 @@ resolve_script_dir() {
                 self.run_gui_locale_callsite(source, target)
 
 
+class PublicationCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='zenity-result-close-')))
+        self.final = self.root / 'movie.mkv'
+        self.final.touch()
+        self.record = self.root / 'result.txt'
+        self.record.write_bytes(os.fsencode(self.final) + b'\n')
+        self.record.chmod(0o600)
+        self.witness = CHECK.ResultWitness(self.final, None)
+        self.witness.parent_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.witness.result_path = self.record
+        self.addCleanup(self.witness.close)
+        self.close_error = OSError(errno.EIO, 'private-close-sentinel')
+        self.real_close = os.close
+
+    def close_then_report_error(self, descriptor):
+        self.real_close(descriptor)
+        raise self.close_error
+
+    def test_result_close_error_cannot_commit_publication(self):
+        with mock.patch.object(os, 'close', side_effect=self.close_then_report_error):
+            with self.assertRaises(OSError) as raised:
+                self.witness.refresh()
+        self.assertIs(raised.exception, self.close_error)
+        self.record.unlink()
+        state = self.witness.refresh()
+        self.assertIsNone(state['published_ns'])
+        self.assertIsNone(state['record_sha256'])
+        self.assertFalse(state['result_published'])
+
+    def test_short_read_cannot_publish_a_record_with_a_valid_prefix(self):
+        expected = self.record.read_bytes()
+        self.record.write_bytes(expected + b'unexpected trailing bytes')
+        read = os.read
+        with mock.patch.object(os, 'read', side_effect=lambda fd, size: read(fd, min(len(expected), size))):
+            with self.assertRaises(ValueError):
+                self.witness.refresh()
+        self.assertIsNone(self.witness.published_ns)
+        self.record.write_bytes(expected)
+        self.assertTrue(self.witness.refresh()['result_published'])
+
+    def test_failed_refresh_remains_primary_through_cleanup_and_next_sample(self):
+        fault = OSError(errno.ESTALE, 'private-read-sentinel')
+        diagnostic = CHECK.FailureDiagnostics(self.root)
+        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(CHECK.Watch, 'run'):
+            watch = CHECK.Watch(None, self.root / 'success.topology.jsonl', self.witness)
+            watch.thread.join()
+        with mock.patch.object(os, 'read', side_effect=fault), \
+                mock.patch.object(os, 'close', side_effect=self.close_then_report_error):
+            with self.assertRaises(OSError) as raised:
+                watch.result_state()
+        self.assertIs(raised.exception, fault)
+        self.assertIs(raised.exception.__cause__, self.close_error)
+        for retry in (watch.result_state, watch.sample):
+            with self.assertRaises(OSError) as repeated:
+                retry()
+            self.assertIs(repeated.exception, fault)
+        with self.assertRaises(ValueError) as terminal:
+            watch.finish()
+        self.assertIs(terminal.exception.__cause__, fault)
+        initial = diagnostic.snapshot()['events'][0]
+        self.assertEqual((initial['kind'], initial['operation'], initial['errno']),
+                         ('initial', 'result-refresh', errno.ESTALE))
+        self.assertNotIn('sentinel', diagnostic.path.read_text())
+        self.assertIsNone(self.witness.published_ns)
+
+    def test_failed_parent_close_consumes_descriptor_once(self):
+        with mock.patch.object(os, 'close', side_effect=self.close_then_report_error) as closer:
+            handle = self.witness.parent_fd
+            try:
+                with self.assertRaises(OSError) as raised:
+                    self.witness.close()
+                self.assertIs(raised.exception, self.close_error)
+                self.witness.close()
+                closer.assert_called_once_with(handle)
+            finally:
+                # The injected close already released this test-owned descriptor.
+                self.witness.parent_fd = None
+
+
 class PublicationWitnessTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='zenity-publication-')

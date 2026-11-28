@@ -5336,12 +5336,20 @@ test_static_upgrade_and_supply_chain_contracts() {
 
 main() {
     local source_only=false
+    local ty_version=''
 
     case $#:${1:-} in
         0:) ;;
         1:--source-only) source_only=true ;;
+        1:--python-types)
+            ty_version=$(ty --version)
+            [[ ${ty_version} == 'ty 0.0.84' ]] || fail 'Python type checks require ty 0.0.84.'
+            exec ty check --config-file /dev/null --python /usr/bin/python3 --python-version 3.15 \
+                --error-on-warning "${SCRIPT_DIR}/private-process-supervisor.py" \
+                "${SCRIPT_DIR}/scripts/ci-validation-diagnostics.py" "${SCRIPT_DIR}/tests/observer_build.py"
+            ;;
         *)
-            printf 'Usage: test-static.sh [--source-only]\n' >&2
+            printf 'Usage: test-static.sh [--source-only | --python-types]\n' >&2
             printf 'The partial --source-only mode excludes separately scheduled Python replays.\n' >&2
             return 2
             ;;

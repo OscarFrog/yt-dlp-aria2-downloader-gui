@@ -103,8 +103,14 @@ Treat established safety, privacy, trust-boundary, packaging, release,
 installation, runtime-preservation, and cleanup behavior as intentional unless
 the task explicitly changes it.
 
-Across Bash, Python and Rust, document resource ownership and caller contracts,
-preserve primary errors and private data, and test observable behavior.
+For every new or changed function, method, callback, FFI declaration or call
+site, verify its contract and affected uses, including behavior changes with
+the same signature. Identify the actual target, bind arguments to parameters,
+and check value domains, units, results, errors, side effects and resource
+ownership. Follow the [call contract review](TESTING.md#call-contract-review)
+for production, tests, tools, scripts and code embedded in Bash or workflows.
+Preserve primary errors and private data. State unresolved questions and limit
+each verification claim to its supporting evidence.
 
 Prefer the smallest coherent change that satisfies the task and preserves
 behavior outside its scope.

@@ -13,14 +13,14 @@ import sys
 import time
 
 
-def process_stat(path):
+def process_stat(path: Path) -> list[str]:
     """Decode identity fields independently of locale and arbitrary comm bytes."""
     # Linux truncates comm at a byte boundary, including inside UTF-8. Its
     # uninterpreted bytes do not make the following ASCII identity unreadable.
     return path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
 
 
-def process_paths():
+def process_paths() -> list[Path]:
     """An explicit directory scan must fail, rather than silently match nothing."""
     paths = [entry / 'stat' for entry in Path('/proc').iterdir()
              if entry.name.isdecimal()]
@@ -29,7 +29,7 @@ def process_paths():
     return paths
 
 
-def process_quiescent(pid, start):
+def process_quiescent(pid: int | str, start: int | str) -> bool:
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
@@ -48,7 +48,7 @@ def process_quiescent(pid, start):
     return True
 
 
-def session_alive(session):
+def session_alive(session: int) -> bool:
     """Presence is independent of signaling authority and wait-status ownership."""
     previous = None
     try:
@@ -72,7 +72,7 @@ def session_alive(session):
     return False
 
 
-def signal_session(session, number):
+def signal_session(session: int, number: int) -> None:
     """The unreaped direct child pins this private SID, including subgroups."""
     try:
         paths = process_paths()
@@ -98,7 +98,7 @@ def signal_session(session, number):
                 os.close(descriptor)
 
 
-def check_capabilities():
+def check_capabilities() -> None:
     """Probe APIs and kernel permissions using only our own unreaped child."""
     for module, names in ((os, ('pidfd_open', 'waitid', 'WNOWAIT', 'WEXITED',
                                'WSTOPPED', 'waitstatus_to_exitcode')),
@@ -170,7 +170,7 @@ def check_capabilities():
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def report_capability_error(error):
+def report_capability_error(error: Exception) -> None:
     """Expose a bounded failure category, never exception text or private data."""
     kinds = (PermissionError, ProcessLookupError, FileNotFoundError,
              UnicodeDecodeError, AttributeError, IndexError, ValueError, OSError)
@@ -182,7 +182,7 @@ def report_capability_error(error):
           f'cause={kind} errno={number}', file=sys.stderr)
 
 
-def supervise(command, seconds, grace):
+def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     try:
         check_capabilities()
     except (AttributeError, OSError, ValueError, IndexError) as error:
@@ -289,7 +289,7 @@ def supervise(command, seconds, grace):
         time.sleep(0.02)
 
 
-def main():
+def main() -> int:
     if sys.argv[1:] == ['--check-capabilities']:
         try:
             check_capabilities()

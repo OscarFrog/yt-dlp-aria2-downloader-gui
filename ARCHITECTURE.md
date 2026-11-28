@@ -1215,7 +1215,7 @@ architecture document. The source ZIP contains the tracked source tree.
 
 | Workflow | Responsibility |
 | --- | --- |
-| `shell.yml` | Fedora 45 checkout identity, x86_64 root and non-root FULL, pinned actionlint and Ruff |
+| `shell.yml` | Fedora 45 checkout identity, x86_64 root and non-root FULL, pinned actionlint, Ruff and ty |
 | `packages.yml` | Git-free source archive, RPM construction, lifecycle, authentication, and previous-release upgrade |
 | `real-tools.yml` | Pinned real-tool behavior and shared-destination qualification on both the latest pin and scheduled current-stable yt-dlp |
 | `qualification.yml` | Fedora RPM Fusion FFmpeg/FFprobe media compatibility with the pinned wheel |
@@ -1237,11 +1237,11 @@ qualification. Historical content proof has no arbitrary calendar expiry; change
 new failure or missing evidence invalidates reuse. Current external inputs and
 explicit requalification/recovery are described in `TESTING.md`.
 
-The Fedora non-root shell job also checks every canonical Python source with hash-pinned
-Ruff in a disposable environment. The source-proof verifier requires that
-step explicitly; local/package archive suites remain offline, and Ruff is not
-installed with the application. Python 3.15 syntax and runtime qualification
-and CodeQL retain their separate roles.
+The Fedora non-root shell job checks every canonical Python source with hash-pinned
+Ruff in a disposable environment. A separate step checks the supervision modules
+listed in `test-static.sh --python-types` with the pinned Fedora ty package.
+The source-proof verifier requires both steps. The application and ordinary
+offline test suites require neither tool.
 
 The Fedora non-root shell job can collect passive validation diagnostics through
 `scripts/ci-validation-diagnostics.py`. Its optional private rendezvous identifies

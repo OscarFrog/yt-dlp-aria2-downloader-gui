@@ -657,9 +657,12 @@ def component_destination(
     return component
 
 
-def write_private_new(path: Path, payload: str) -> None:
+@contextmanager
+def private_output(path: Path, payload: str, *, hold_identity: bool):
+    """Undo this exclusive creation if writing it or the dependent action fails."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     descriptor = None
+    pin = None
     created = None
     try:
         try:
@@ -682,9 +685,14 @@ def write_private_new(path: Path, payload: str) -> None:
                 os.fsync(descriptor)
         except UnicodeError as exc:
             raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
+        if hold_identity:
+            # Pin the inode while the dependent output is created. The data
+            # descriptor must report writeback errors before control is yielded.
+            pin = os.open(f"/proc/self/fd/{descriptor}", os.O_PATH | os.O_CLOEXEC)
         # close consumes the descriptor number, including on a late Linux error.
         closing, descriptor = descriptor, None
         os.close(closing)
+        yield
     except BaseException as primary:
         if created is not None:
             try:
@@ -697,12 +705,21 @@ def write_private_new(path: Path, payload: str) -> None:
                 pass
             except (OSError, PlanError):
                 primary.add_note("Could not confirm removal of the private output.")
-        if descriptor is not None:
-            try:
-                os.close(descriptor)
-            except OSError as cleanup:
-                primary.add_note(f"Private file cleanup also failed (errno {cleanup.errno}).")
+        for owned in (descriptor, pin):
+            if owned is not None:
+                try:
+                    os.close(owned)
+                except OSError as cleanup:
+                    primary.add_note(f"Private file cleanup also failed (errno {cleanup.errno}).")
         raise
+    else:
+        if pin is not None:
+            os.close(pin)
+
+
+def write_private_new(path: Path, payload: str) -> None:
+    with private_output(path, payload, hold_identity=False):
+        pass
 
 
 def build_plan(args: argparse.Namespace) -> int:
@@ -845,12 +862,7 @@ def build_plan(args: argparse.Namespace) -> int:
         "items": manifest_items,
     }
 
-    try:
-        write_private_new(
-            aria2_input_path,
-            "\n".join(input_lines) + "\n",
-        )
-
+    with private_output(aria2_input_path, "\n".join(input_lines) + "\n", hold_identity=True):
         write_private_new(
             manifest_path,
             json.dumps(
@@ -860,10 +872,6 @@ def build_plan(args: argparse.Namespace) -> int:
             )
             + "\n",
         )
-    except Exception:
-        aria2_input_path.unlink(missing_ok=True)
-        manifest_path.unlink(missing_ok=True)
-        raise
 
     print(f"transfer_count={len(manifest_items)}")
     return 0

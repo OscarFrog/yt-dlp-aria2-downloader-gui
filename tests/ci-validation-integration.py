@@ -181,6 +181,7 @@ class ProofTests(unittest.TestCase):
     def test_minimum_shell_and_shared_destination_steps_cannot_be_missing_or_skipped(self):
         checks = (
             (1, "Fedora 45 non-root", "Check Python with reviewed Ruff"),
+            (1, "Fedora 45 non-root", "Check Python supervision contracts with ty"),
             (1, "Fedora 45 non-root", "Verify Fedora 45 userspace"),
             (1, "Fedora 45 non-root", "Run validation"),
             (4, "Fedora 45 shared destination (pinned yt-dlp)", "Install verified Deno for shared-destination qualification"),
