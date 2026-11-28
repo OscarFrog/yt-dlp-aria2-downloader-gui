@@ -1008,8 +1008,11 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
                      for item in original.get("requested_formats", [])]
     if replay.get("formats") != clean_formats:
         raise ArteError("Native replay format inventory differs from the selected plan")
+    components = executed.get("requested_formats")
+    if not isinstance(components, list) or any(not isinstance(item, dict) for item in components):
+        raise ArteError("Native replay components are invalid")
     executed_formats = [{key: value for key, value in item.items() if key not in forbidden}
-                        for item in executed.get("requested_formats", [])]
+                        for item in components]
     if executed_formats != clean_formats:
         raise ArteError("Native replay components differ from the selected plan")
     for key in ("subtitles", "requested_subtitles", "automatic_captions", "arte_selection", "_arte_sources"):

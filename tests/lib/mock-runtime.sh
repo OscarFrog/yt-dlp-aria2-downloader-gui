@@ -218,6 +218,18 @@ def run(program, *arguments):
     return subprocess.run(['bash', '-s', '--', str(root), *map(str, arguments)],
                           input=source + program, text=True, capture_output=True, timeout=5)
 
+tail_probe = r'''
+PROBE_OUTPUT_FILE=$1/packets.json
+capture_media_probe() { return 0; }
+validate_stream_tail_reaches_target unused V:0 0 5
+'''
+for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
+                        ({"packets": {}}, 2), ([], 2),
+                        ({"packets": [{"pts_time": "5"}, None]}, 2)):
+    (root / 'packets.json').write_text(json.dumps(payload))
+    result = run(tail_probe)
+    assert result.returncode == status and not result.stderr, ('packet parser', status, result)
+
 terminal = r'''
 fixture_status=$2
 DOWNLOAD_STATUS=$2

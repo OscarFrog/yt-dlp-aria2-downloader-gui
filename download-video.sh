@@ -2472,7 +2472,13 @@ try:
 except (TypeError, ValueError, json.JSONDecodeError):
     raise SystemExit(2)
 
-for packet in payload.get("packets", []):
+if not isinstance(payload, dict):
+    raise SystemExit(2)
+packets = payload.get("packets", [])
+if not isinstance(packets, list) or any(not isinstance(packet, dict) for packet in packets):
+    raise SystemExit(2)
+
+for packet in packets:
     raw_timestamp = packet.get("pts_time")
     if raw_timestamp in (None, "N/A"):
         raw_timestamp = packet.get("dts_time")

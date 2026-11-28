@@ -779,6 +779,18 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)
 
+    def test_replay_rejects_malformed_selected_components(self):
+        catalogue = self.catalogue()
+        plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        replay = copy.deepcopy(plan)
+        replay.pop("webpage_url", None)
+        replay.pop("original_url", None)
+        for malformed in (None, {}, [None]):
+            with self.subTest(components=malformed):
+                replay["requested_downloads"][0]["requested_formats"] = malformed
+                with self.assertRaisesRegex(ARTE.ArteError, "components"):
+                    ARTE.check_replay(plan, replay, expected)
+
     def test_replay_cannot_restore_subtitle_or_extraction_fallback(self):
         catalogue = self.catalogue()
         plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
