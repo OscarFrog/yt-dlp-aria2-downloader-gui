@@ -212,7 +212,8 @@ class IsolatedCampaignTests(unittest.TestCase):
                       'wrong-source', 'wrong-label', 'missing-observation', 'wrong-status', 'truncated',
                       'false-positive', 'false-complete', 'missing-cgroup', 'storage', 'negative-namespace',
                       'boolean-schema', 'occupied-unreported', 'empty-reported', 'full-url-unreported',
-                      'full-url-empty-reported', 'unknown-category'):
+                      'full-url-empty-reported', 'unknown-category', 'missing-post-fault',
+                      'qualifying-post-fault', 'private-post-fault', 'inconsistent-child', 'reversed-rescue'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 report, identity = copy.deepcopy(trial), copy.deepcopy(witness)
@@ -240,6 +241,17 @@ class IsolatedCampaignTests(unittest.TestCase):
                 CHECK.write_json(root / 'summary.json', report)
                 CHECK.write_json(root / 'trial-identity.json', identity)
                 CHECK.write_json(root / 'source-identity.json', {} if fault == 'wrong-source' else source)
+                measurement = dict(schema=1, qualifying=fault == 'qualifying-post-fault', scope_label=label,
+                                   phase='before-rescue', monotonic_ns=12, result='parent-not-acquired',
+                                   child=dict(state='running', status=0 if fault == 'inconsistent-child' else None))
+                if fault == 'private-post-fault':
+                    measurement['argv'] = 'private-sentinel'
+                if fault != 'missing-post-fault':
+                    CHECK.write_json(root / (label + '.fault-before-rescue.json'), measurement)
+                if fault == 'reversed-rescue':
+                    del measurement['result']
+                    CHECK.write_json(root / (label + '.after-rescue.json'),
+                                     dict(measurement, phase='after-rescue', monotonic_ns=11))
                 if fault != 'missing-observation':
                     terminal = dict(scope_label='success' if fault == 'wrong-label' else label,
                                     observation_complete=False, terminal_populated=fault == 'occupied-unreported')
@@ -1397,6 +1409,59 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertEqual(self.witness.refresh(), published)
         self.assertNotIn('argv-sentinel', json.dumps(published))
 
+    def test_fault_measurements_use_only_the_held_parent_and_do_not_commit(self):
+        with mock.patch.object(CHECK.Watch, 'run'):
+            watch = CHECK.Watch(None, self.root / 'error.topology.jsonl', self.witness)
+            watch.thread.join(timeout=3)
+        self.assertFalse(watch.thread.is_alive())
+        original = self.observer.ObservationError(errno.ESRCH)
+        watch.error = original
+
+        def measure(expected, child):
+            packet = CHECK.fault_before_rescue('error', self.child, watch)
+            CHECK.validate_fault_measurement(packet, 'error', 'before-rescue')
+            self.assertEqual((packet['result'], packet['child']), (expected, child))
+            self.assertIs(packet['qualifying'], False)
+            self.assertNotIn(str(self.root), json.dumps(packet))
+            self.assertNotIn('sentinel', json.dumps(packet))
+            self.assertIsNone(self.witness.published_ns)
+            self.assertIsNone(self.witness.record_sha256)
+            self.assertIs(watch.error, original)
+
+        live = dict(state='running', status=None)
+        with mock.patch.object(os, 'open', side_effect=AssertionError('reopened unacquired result parent')):
+            measure('parent-not-acquired', live)
+        self.witness.observe(self.state)
+        measure('record-absent', live)
+        with watch.lock:
+            measure('unknown', live)
+        self.publish(b'private-sentinel')
+        measure('unknown', live)
+        self.record.unlink()
+        # Replace the visible directory. Only the admitted original is readable.
+        saved = self.root / 'old'
+        self.parent.rename(saved)
+        self.parent.mkdir(mode=0o700)
+        self.publish()
+        measure('record-absent', live)
+        (saved / 'result.txt').write_bytes(os.fsencode(self.final) + b'\n')
+        (saved / 'result.txt').chmod(0o600)
+        measure('record-verified', live)
+        # Let the child exit by EOF and observe readiness without reaping it.
+        self.child.stdin.close()
+        self.child.stdin = None
+        handle = os.pidfd_open(self.child.pid)
+        try:
+            poller = select.poll()
+            poller.register(handle, select.POLLIN)
+            self.assertTrue(poller.poll(3000))
+            self.assertIsNone(self.child.returncode)
+        finally:
+            os.close(handle)
+        measure('record-verified', dict(state='exited', status=0))
+        with mock.patch.object(self.child, 'poll', side_effect=OSError(errno.EIO, 'private-sentinel')):
+            measure('record-verified', dict(state='unknown', status=None))
+
     def test_record_payload_mode_and_symlink_are_not_success_evidence(self):
         self.witness.observe(self.state)
         self.publish(b'/different/finished.mkv\n')
@@ -1429,6 +1494,10 @@ class PublicationWitnessTests(unittest.TestCase):
             ('native', {'error': dict(native, pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)},
              'native', errno.EIO),
             ('native-coordinates', {'error': native}, 'native', errno.EIO),
+            ('stat-open', {'error': dict(native, operation='generation_stat_open', errno=errno.ESRCH)},
+             'native', errno.ESRCH),
+            ('stat-read', {'error': dict(native, operation='generation_stat_read', errno=errno.ESRCH)},
+             'native', errno.ESRCH),
             ('truncated', b'{"error":"private-response-sentinel"', 'protocol', errno.EIO),
             ('invalid-error', {'error': dict(native, extra=sentinel)}, 'protocol', errno.EIO),
             ('invalid-row', {'ok': {'start': self.identity['start'], 'private': sentinel}}, 'protocol', errno.EIO),
@@ -1500,7 +1569,7 @@ class PublicationWitnessTests(unittest.TestCase):
                     first = saved['events'][0]
                     expected = dict(stage='after-argv', origin=origin, errno=number)
                     if origin == 'native':
-                        expected['native'] = public
+                        expected['native'] = dict(public, operation=response['error']['operation'], errno=number)
                     self.assertEqual(first['stat_failure'], expected)
                     self.assertEqual((first['kind'], first['operation'], first['errno']),
                                      ('initial', 'result-observe', number))
@@ -1564,7 +1633,7 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertIsNone(self.witness.published_ns)
 
     def test_first_stat_refusal_precedes_argv_and_respects_diagnostic_options(self):
-        wire = dict(errno=errno.EIO, operation='stat', phase='query', source='unknown',
+        wire = dict(errno=errno.ESRCH, operation='generation_stat_read', phase='query', source='unknown',
                     pid=self.child.pid, tid=self.child.pid, start=0, task_start=0)
         for enabled in (False, True):
             with self.subTest(primitive=enabled), tempfile.TemporaryDirectory() as directory:
@@ -1587,7 +1656,7 @@ class PublicationWitnessTests(unittest.TestCase):
                 first, = diagnostic.snapshot()['events']
                 if enabled:
                     self.assertEqual(first['stat_failure']['stage'], 'before-argv')
-                    self.assertEqual(first['stat_failure']['native']['operation'], 'stat')
+                    self.assertEqual(first['stat_failure']['native']['operation'], 'generation_stat_read')
                 else:
                     self.assertNotIn('stat_failure', first)
 
@@ -2025,6 +2094,7 @@ class TerminalVerdictTests(unittest.TestCase):
                 # Preserve only the records needed by the independent assertions.
                 if (path.name in ('summary.json', 'qualification-errors.json', 'main-return.json') or
                         path.name.endswith(('.before-rescue.json', '.final-before-rescue.json',
+                                            '.fault-before-rescue.json', '.after-rescue.json',
                                             '.observer-error.json'))):
                     artifacts[path.relative_to(fixture).as_posix()] = json.loads(path.read_text())
             notices = fixture / 'harness-events.json'
@@ -2101,6 +2171,17 @@ class TerminalVerdictTests(unittest.TestCase):
                     self.assertIn('private/summary.json', result['artifacts'])
                     self.assertIn('exported/summary.json', result['artifacts'])
                 summary = result['artifacts']['private/summary.json']
+                if case in ('final-live', 'eio', 'clean'):
+                    name = 'private/success.fault-before-rescue.json'
+                    if case == 'clean':
+                        self.assertNotIn(name, result['artifacts'])
+                    else:
+                        packet = result['artifacts'][name]
+                        self.assertEqual((packet['qualifying'], packet['phase'], packet['result']),
+                                         (False, 'before-rescue', 'unknown'))
+                        if case == 'final-live':
+                            after = result['artifacts']['private/success.after-rescue.json']
+                            self.assertEqual((after['qualifying'], after['phase']), (False, 'after-rescue'))
                 expected = (18 if case in ('clean', 'export-error', 'export-final-write', 'cleanup-error')
                             else 2 if case == 'second-trial-eio' else 1)
                 self.assertEqual(len(summary['scenarios']), expected)

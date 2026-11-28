@@ -513,39 +513,44 @@ class ResultWitness:
                 continue
         return self.refresh()
 
+    def read_record(self):
+        """Inspect one record from the held private parent without committing an observation."""
+        require(self.parent_fd is not None, 'Result parent was not acquired')
+        try:
+            handle = os.open('result.txt', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=self.parent_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(handle)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
+                    'Invalid published GUI result identity')
+            payload = os.read(handle, 4097)
+            require(len(payload) == info.st_size, 'Incomplete published GUI result record')
+            require(payload == os.fsencode(self.expected_final) + b'\n',
+                    'Published GUI result does not name the selected media')
+            after = os.fstat(handle)
+            require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                    'Published GUI result changed during observation')
+            require(self.expected_final.is_file() and not self.expected_final.is_symlink(),
+                    'Published GUI result lacks regular media')
+        except BaseException as first:
+            try:
+                os.close(handle)
+            except OSError as secondary:
+                raise first from secondary
+            raise
+        else:
+            os.close(handle)
+        return hashlib.sha256(payload).hexdigest()
+
     def refresh(self):
         if self.parent_fd is not None:
-            try:
-                handle = os.open('result.txt', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                 dir_fd=self.parent_fd)
-            except FileNotFoundError:
-                pass
-            else:
-                try:
-                    info = os.fstat(handle)
-                    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
-                            stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
-                            'Invalid published GUI result identity')
-                    payload = os.read(handle, 4097)
-                    require(len(payload) == info.st_size, 'Incomplete published GUI result record')
-                    require(payload == os.fsencode(self.expected_final) + b'\n',
-                            'Published GUI result does not name the selected media')
-                    after = os.fstat(handle)
-                    require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
-                            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
-                            'Published GUI result changed during observation')
-                    require(self.expected_final.is_file() and not self.expected_final.is_symlink(),
-                            'Published GUI result lacks regular media')
-                except BaseException as first:
-                    try:
-                        os.close(handle)
-                    except OSError as secondary:
-                        raise first from secondary
-                    raise
-                else:
-                    os.close(handle)
-                if self.published_ns is None:
-                    self.published_ns, self.record_sha256 = time.monotonic_ns(), hashlib.sha256(payload).hexdigest()
+            digest = self.read_record()
+            if digest is not None and self.published_ns is None:
+                self.published_ns, self.record_sha256 = time.monotonic_ns(), digest
         return dict(result_discovered=self.result_path is not None,
                     result_published=self.published_ns is not None,
                     published_ns=self.published_ns, record_sha256=self.record_sha256)
@@ -599,7 +604,7 @@ class FailureDiagnostics:
             self.identity = (info.st_dev, info.st_ino)
         finally:
             os.close(handle)
-        for name in ('observe', '_stat', 'refresh', 'close'):
+        for name in ('observe', '_stat', 'refresh', 'read_record', 'close'):
             self.sites[getattr(ResultWitness, name).__code__] = 'result.' + name
         for function in (main, wait_until, require, validate_scenario, validate_evidence,
                          validate_process_observation, write_json, export_evidence):
@@ -976,6 +981,63 @@ class Watch:
         finally:
             self.context.phase = previous
 
+    def result_after_fault(self):
+        """Read only through an already owned parent, without waiting for a failed sampler."""
+        if not self.lock.acquire(blocking=False):
+            return 'unknown'
+        try:
+            if self.result.parent_fd is None:
+                return 'parent-not-acquired'
+            return 'record-absent' if self.result.read_record() is None else 'record-verified'
+        finally:
+            self.lock.release()
+
+
+def child_observation(process):
+    """Poll the GUI's owned Popen once, keeping an unavailable status explicit."""
+    try:
+        status = process.poll()
+    except (OSError, ValueError):
+        return dict(state='unknown', status=None)
+    return dict(state='running' if status is None else 'exited', status=status)
+
+
+def fault_before_rescue(label, process, watch):
+    child = child_observation(process)
+    try:
+        result = watch.result_after_fault() if watch is not None else 'parent-not-acquired'
+    except (OSError, ValueError):
+        result = 'unknown'
+    return dict(schema=1, qualifying=False, scope_label=label, phase='before-rescue',
+                monotonic_ns=time.monotonic_ns(), child=child, result=result)
+
+
+def validate_fault_measurement(packet, label, phase):
+    fields = {'schema', 'qualifying', 'scope_label', 'phase', 'monotonic_ns', 'child'}
+    if phase == 'before-rescue':
+        fields.add('result')
+        require(packet.get('result') in ('parent-not-acquired', 'unknown', 'record-absent', 'record-verified'),
+                'Invalid result measurement after failure')
+    require(set(packet) == fields and type(packet['schema']) is int and packet['schema'] == 1 and
+            packet['qualifying'] is False and packet['scope_label'] == label and packet['phase'] == phase and
+            type(packet['monotonic_ns']) is int and packet['monotonic_ns'] > 0, 'Invalid failure measurement')
+    child = packet['child']
+    require(isinstance(child, dict) and set(child) == {'state', 'status'} and
+            ((child['state'] in ('running', 'unknown') and child['status'] is None) or
+             (child['state'] == 'exited' and type(child['status']) is int and -signal.NSIG < child['status'] <= 255)),
+            'Invalid owned GUI measurement')
+
+
+def read_fault_measurement(path, label, phase):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), 'Invalid failure measurement file')
+        payload = stream.read(1025)
+    require(0 < len(payload) <= 1024, 'Oversized or empty failure measurement')
+    packet = json.loads(payload)
+    validate_fault_measurement(packet, label, phase)
+    return packet
+
 
 def wait_until(predicate, message, watch=None, timeout=20):
     deadline = time.monotonic() + timeout
@@ -1177,7 +1239,10 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
             'Trial source, namespace or admission mismatch')
     terminal = json.loads((output / (label + '.final-before-rescue.json')).read_bytes())
     validate_worker_terminal(terminal, label, summary['errors'])
+    before = output / (label + '.fault-before-rescue.json')
+    after = output / (label + '.after-rescue.json')
     if summary['passed']:
+        require(not before.exists() and not after.exists(), 'Passing trial contains failure measurements')
         require(len(summary['scenarios']) == 1 and not summary['errors'] and summary['failure'] is None,
                 'Invalid passing trial evidence')
         row = summary['scenarios'][0]
@@ -1207,6 +1272,13 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
             all(entry['phase'] in allowed and entry.get('category') not in
                 ('InterruptedError', 'KeyboardInterrupt', 'SystemExit') for entry in errors),
             'Trial interruption or infrastructure failure')
+    measurement = None
+    if before.exists() or any(e['phase'] == 'Terminal process observation failed.' for e in errors):
+        measurement = read_fault_measurement(before, label, 'before-rescue')
+    if after.exists():
+        require(measurement is not None, 'Missing observation before rescue')
+        subsequent = read_fault_measurement(after, label, 'after-rescue')
+        require(subsequent['monotonic_ns'] >= measurement['monotonic_ns'], 'Unordered rescue observations')
     return None
 
 
@@ -1374,9 +1446,25 @@ def main():
             record_failure('Terminal cgroup observation failed.', error)
         record_cleanup(root / (label + '.final-before-rescue.json'), proof)
 
+    def save_fault_measurement(label, process, watch, *, after=False):
+        try:
+            if after:
+                packet = dict(schema=1, qualifying=False, scope_label=label, phase='after-rescue',
+                              monotonic_ns=time.monotonic_ns(), child=child_observation(process))
+                suffix = '.after-rescue.json'
+            else:
+                packet = fault_before_rescue(label, process, watch)
+                suffix = '.fault-before-rescue.json'
+            validate_fault_measurement(packet, label, packet['phase'])
+            record_cleanup(root / (label + suffix), packet)
+        except BaseException as error:
+            record_failure('Cleanup evidence write failed.', error)
+
     def finalize_trial(label, process, watch):
         nonlocal diagnostic_label
         diagnostic_label = label
+        rescue_attempted = False
+        fault_measured = False
         try:
             state = None
             try:
@@ -1405,7 +1493,11 @@ def main():
             if live_residue:
                 record_failure('Live process residue before rescue.')
             save_terminal(label, state, observed_exposures)
+            if errors:
+                save_fault_measurement(label, process, watch)
+                fault_measured = True
             if live_residue:
+                rescue_attempted = True
                 record_cleanup(root / (label + '.rescue.json'), dict(label=label,
                                monotonic_ns=time.monotonic_ns(), event='failure-before-rescue'))
                 if process.poll() is None:
@@ -1441,6 +1533,9 @@ def main():
             # failed pidfd interrupted the per-identity rescue above.
             if process.poll() is None:
                 record_failure('Direct child remained alive before rescue.')
+                if not fault_measured:
+                    save_fault_measurement(label, process, watch)
+                rescue_attempted = True
                 try:
                     process.kill()
                     process.wait(timeout=10)
@@ -1448,6 +1543,8 @@ def main():
                     record_failure('Direct child cleanup failed.', error)
                     record_cleanup(root / (label + '.parent-cleanup-error.json'),
                                    {'category': type(error).__name__})
+            if rescue_attempted:
+                save_fault_measurement(label, process, watch, after=True)
             try:
                 watch.observer.close()
             except BaseException as error:
@@ -1592,9 +1689,15 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 except BaseException as first:
                     record_failure('Scenario qualification failed.', first)
                     save_terminal(label, None)
+                    save_fault_measurement(label, process, None)
                     if process.poll() is None:
                         process.kill()
-                    process.wait(timeout=5)
+                        try:
+                            process.wait(timeout=5)
+                        finally:
+                            save_fault_measurement(label, process, None, after=True)
+                    else:
+                        process.wait(timeout=5)
                     raise
                 in_flight = (label, process, watch)
                 starting.pop_all()

@@ -231,7 +231,12 @@ impl Dir {
             result => result?,
         };
         let generation = group
-            .read(c"stat", "stat", "stat", 16384)
+            .read(
+                c"stat",
+                "generation_stat_open",
+                "generation_stat_read",
+                16384,
+            )
             .and_then(|bytes| parse_generation(&bytes, pid));
         checked(generation, group.close()).map(Some)
     }
@@ -610,6 +615,41 @@ mod tests {
         assert_eq!(parse_generation(&bytes, 42).unwrap(), 17);
         bytes[4] = 0;
         assert!(parse_generation(&bytes, 42).is_err());
+    }
+
+    #[test]
+    fn generation_distinguishes_stat_open_and_read_after_group_admission() {
+        use std::os::unix::fs::DirBuilderExt;
+        let pid = std::process::id();
+        let model = std::env::temp_dir().join(format!(
+            "observer-generation-{pid}-{}",
+            monotonic().unwrap()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&model).unwrap();
+        let root = Dir(File::open(&model).unwrap().into());
+        assert_eq!(root.generation(pid).unwrap(), None);
+        let group = model.join(pid.to_string());
+        fs::create_dir(&group).unwrap();
+        let path = group.join("stat");
+        let missing = root.generation(pid).unwrap_err();
+        assert_eq!(
+            (missing.op, missing.errno),
+            ("generation_stat_open", ENOENT)
+        );
+        // A directory opens read-only on Linux, but read(2) fails with EISDIR.
+        fs::create_dir(&path).unwrap();
+        let unreadable = root.generation(pid).unwrap_err();
+        assert_eq!(
+            (unreadable.op, unreadable.errno),
+            ("generation_stat_read", 21)
+        );
+        fs::remove_dir(&path).unwrap();
+        fs::copy("/proc/self/stat", &path).unwrap();
+        let proc = Dir::root().unwrap();
+        assert_eq!(root.generation(pid).unwrap(), proc.generation(pid).unwrap());
+        proc.close().unwrap();
+        root.close().unwrap();
+        fs::remove_dir_all(model).unwrap();
     }
 
     #[test]

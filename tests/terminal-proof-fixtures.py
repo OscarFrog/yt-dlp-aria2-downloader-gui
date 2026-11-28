@@ -187,6 +187,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         def result_state(self):
             return self.result.refresh()
 
+        def result_after_fault(self):
+            note('fault-result-read', label=self.label)
+            return 'unknown'
+
         def check(self):
             if self.error:
                 raise OSError(errno.EACCES, 'synthetic attributed observation error')

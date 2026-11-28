@@ -1997,6 +1997,20 @@ PASS. Fixture rescue is bounded, restricted to authenticated owned processes,
 and cannot repair a failing verdict. Individual application, event and
 shutdown deadlines remain unchanged.
 
+On the result witness's `STAT … GENERATION` route, native failures distinguish
+opening the admitted task's `stat` file (`generation_stat_open`) from reading
+its bytes (`generation_stat_read`). The diagnostic also identifies whether
+the generation check preceded or followed the command-line read. Protocol and
+transport errors keep their own origins. Other procfs operations retain their
+operation-specific disappearance rules.
+
+After a failure, the worker may poll its owned GUI process and inspect the
+result record through a previously acquired private parent descriptor. The
+before-rescue record reports a running, exited or unknown child and a result
+state of parent not acquired, record absent, record verified or unknown.
+The worker preserves the initial verdict. If rescue runs, a separate record
+labels the later child status. Both measurements have `qualifying=false`.
+
 `python3 -B tests/zenity-autonomous-integration.py` exercises the evidence
 validator with valid controls and rejected incomplete or contradictory
 records. This headless proof protects the oracle; only the complete real run
