@@ -216,6 +216,73 @@ class ObservationFailureTests(unittest.TestCase):
                     with self.assertRaises(ChildProcessError):
                         os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
+    def test_timeout_subgroup_refusal_keeps_owner_until_shutdown(self):
+        for finish_error in (None, OSError(errno.EIO, 'private test detail'),
+                             subprocess.TimeoutExpired('private test command', 10)):
+            with self.subTest(finish_error=type(finish_error).__name__), ExitStack() as handles:
+                method = 'test_gui_stops_timeout_subgroup_after_leader_exit'
+                case = ProcessTests(method)
+                case.setUp()
+                public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
+                              phase='attribution', source='descendant')
+                first = observer.ObservationError(errno.EIO, dict(public, pid=0, tid=0, start=0, task_start=0))
+                request = observer._Connection.request
+                descriptors = []
+
+                def reject_sample(connection, command):
+                    if command == 'SAMPLE' and not descriptors:
+                        consumer = int((case.root / 'ready').read_text())
+                        timeout, = case.adoptees
+                        for pid, start in ((case.processes[0].pid, None), (consumer, None), timeout):
+                            row = observer.current_process(pid)
+                            self.assertIsNotNone(row)
+                            if start is not None:
+                                self.assertEqual(row['start'], start)
+                            entries = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                            self.assertIn(case.observer.marker, entries)
+                            self.assertNotIn(b'YTDLP_QUALIFICATION_EXTERNAL=1', entries)
+                            descriptor = os.pidfd_open(pid)
+                            handles.callback(os.close, descriptor)
+                            self.assertTrue(observer.same_process(pid, row))
+                            descriptors.append(descriptor)
+                        raise first
+                    return request(connection, command)
+
+                def finish(owner, timeout):
+                    result = ProcessTests.finish(case, owner, timeout)
+                    if finish_error is not None:
+                        raise finish_error
+                    return result
+
+                output = io.StringIO()
+                try:
+                    with mock.patch.object(observer._Connection, 'request', new=reject_sample), \
+                            mock.patch.object(case, 'finish', side_effect=finish), redirect_stderr(output):
+                        with self.assertRaises(observer.ObservationError) as raised:
+                            getattr(case, method)()
+                    self.assertIs(raised.exception, first)
+                    self.assertEqual(json.loads(output.getvalue())['process_first_failure']['diagnostic'], public)
+                    notes = ['Timeout fixture owner collection incomplete'] if finish_error is not None else []
+                    self.assertEqual(getattr(first, '__notes__', []), notes)
+                    self.assertEqual(case.processes[0].returncode, 0, 'fixture owner was not collected before rescue')
+                    self.assertTrue((case.root / 'term').is_file())
+                    self.assertTrue((case.root / 'stopped').is_file())
+                finally:
+                    # A broken implementation may return before the owner finishes.
+                    # Let that same Popen collect its subtree before the test exits.
+                    for owner in case.processes:
+                        if owner.returncode is None:
+                            owner.communicate(timeout=10)
+                    with self.assertRaises(observer.ObservationError) as terminal:
+                        case.tearDown()
+                    self.assertIs(terminal.exception, first)
+                self.assertTrue(case.root.is_dir(), 'a refused observation must retain its fixture')
+                self.assertEqual(len(descriptors), 3)
+                for descriptor in descriptors:
+                    self.assertTrue(select.select([descriptor], [], [], 0)[0], 'fixture process still active')
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
     def test_failed_oracle_still_rescues_owned_child_and_preserves_unknown_root(self):
         for denied in (False, True):
             with self.subTest(terminal_observation_denied=denied):
@@ -4119,7 +4186,16 @@ printf stopped >"$2/stopped"
         status = self.wait_file('timeout.stat', p)
         pid, _, fields = status.rpartition(') ')
         self.adoptees.add((int(pid.split(' (', 1)[0]), int(fields.split()[19])))
-        self.sample_consumers()
+        try:
+            self.sample_consumers()
+        except observer.ObservationError as primary:
+            # The owner releases its own barrier, stops the timeout subgroup and
+            # waits without further input. Let it finish before teardown intervenes.
+            try:
+                self.finish(p, 10)
+            except (OSError, subprocess.TimeoutExpired):
+                primary.add_note('Timeout fixture owner collection incomplete')
+            raise
         out, err = self.finish(p, 10)
         self.assertEqual(p.returncode, 0, (out, err))
         self.assertFalse(self.sample_consumers()['live'], 'GUI claimed complete closure with a live timed probe')
