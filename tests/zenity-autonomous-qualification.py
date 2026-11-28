@@ -30,6 +30,8 @@ PROJECT = Path(__file__).resolve().parent.parent
 ORDINARY = ('success', 'error', 'cancel-transfer', 'cancel-ffmpeg',
             'signal-entry', 'signal-progress', 'new-download', 'open-folder')
 SCENARIOS = ORDINARY + ('cancel-success-race',)
+MATRIX = tuple((name, name) for name in ORDINARY) + tuple(
+    ('cancel-success-race', f'cancel-success-race-{index:02}') for index in range(10))
 DIAGNOSTICS = None
 
 
@@ -1041,6 +1043,203 @@ def make_media_handler(routes, active, event_log):
     return Handler
 
 
+def leaf_identity(label):
+    leaf = Path('/qualification/trials') / label
+    members, events = ((leaf / name).stat() for name in ('members', 'events'))
+    require(members.st_dev == events.st_dev, 'Application leaf device mismatch')
+    return dict(device=members.st_dev, members=members.st_ino, events=events.st_ino)
+
+
+def wait_empty_leaf(label, timeout=5):
+    leaf = Path('/qualification/trials') / label
+    start = time.monotonic_ns()
+    while True:
+        populated = application_leaf_populated(label)
+        members = (leaf / 'members').read_bytes()
+        if not populated and members == b'':
+            return dict(terminal_populated=False, members_bytes=0, elapsed_ns=time.monotonic_ns() - start)
+        require(time.monotonic_ns() - start < timeout * 1_000_000_000,
+                'Application leaf confinement could not be confirmed')
+        time.sleep(0.025)
+
+
+def isolated_trial(label, admission, output, options, campaign):
+    # The outer namespace already owns its display endpoint, filtered environment
+    # and read-only candidate. Shadow all writable fixture roots for each trial.
+    with tempfile.TemporaryDirectory(prefix='zenity-worker-', dir='/tmp') as staging:
+        base = Path(staging)
+        work = base / 'work'
+        work.mkdir(mode=0o700)
+        for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'fixtures', 'var-tmp', 'record'):
+            (work / name).mkdir(mode=0o700)
+        output.mkdir(mode=0o700)
+        command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--as-pid-1',
+                   '--new-session', '--die-with-parent', '--cap-drop', 'ALL', '--dev-bind', '/', '/',
+                   '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/run', '--bind', str(work), '/work',
+                   '--bind', str(work / 'fixtures'), '/tmp', '--perms', '01777', '--dir', '/tmp/.X11-unix',
+                   '--bind', str(work / 'var-tmp'), '/var/tmp', '--bind', str(output), '/work/record',
+                   '--', sys.executable, '-IB', str(Path(__file__).resolve()), '--isolated-trial', label,
+                   '--campaign-id', campaign, '--evidence-dir', '/work/record/export', *options]
+        sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with sender, receiver:
+            require(socket.send_fds(sender, [label.encode('ascii')], [admission.fileno()]) == len(label),
+                    'Incomplete worker admission')
+            # Direct child wait also joins the namespace lifetime. On interrupt
+            # subprocess.run kills and waits for the direct bubblewrap child.
+            return subprocess.run(command, stdin=receiver, timeout=300).returncode
+
+
+def validate_worker_terminal(terminal, label, errors):
+    require(isinstance(terminal, dict) and terminal.get('scope_label') == label,
+            'Invalid original terminal observation')
+    phases = {entry['phase'] for entry in errors}
+    if 'terminal_populated' in terminal:
+        require(type(terminal['terminal_populated']) is bool and terminal['terminal_populated'] ==
+                ('Application cgroup occupied before rescue.' in phases), 'Inconsistent terminal cgroup state')
+    else:
+        require('Terminal cgroup observation failed.' in phases and
+                terminal.get('observation_complete') is False, 'Missing terminal cgroup fault')
+    if 'observation_complete' not in terminal or 'monotonic_ns' in terminal:
+        validate_process_observation(terminal)
+        require(bool(terminal['url_in_argv']) == ('Terminal URL argument exposure.' in phases),
+                'Inconsistent terminal privacy finding')
+        require('observation_complete' not in terminal or
+                (terminal['observation_complete'] is False and 'Terminal cgroup observation failed.' in phases),
+                'Invalid terminal completeness claim')
+        return
+    require(terminal['observation_complete'] is False and
+            terminal.keys() <= {'scope_label', 'observation_complete', 'terminal_populated', 'url_in_argv'} and
+            'Terminal process observation failed.' in phases, 'Missing terminal process fault')
+    if 'url_in_argv' in terminal:
+        require(isinstance(terminal['url_in_argv'], list) and terminal['url_in_argv'] and
+                'URL argument exposure in incomplete observation.' in phases and
+                all(isinstance(identity, list) and len(identity) == 2 and
+                    type(identity[0]) is int and 0 < identity[0] <= (1 << 32) - 1 and
+                    type(identity[1]) is int and 0 <= identity[1] <= (1 << 64) - 1
+                    for identity in terminal['url_in_argv']), 'Invalid incomplete privacy finding')
+    else:
+        require('URL argument exposure in incomplete observation.' not in phases,
+                'Missing confirmed privacy finding')
+
+
+def read_worker(output, label, scenario, campaign, source, leaf, code):
+    summary = json.loads((output / 'summary.json').read_bytes())
+    require(summary.get('scope') == 'trial' and type(summary.get('schema')) is int and summary['schema'] == 1 and
+            type(summary.get('passed')) is bool and code == (0 if summary['passed'] else 1),
+            'Missing or inconsistent trial verdict')
+    witness = json.loads((output / 'trial-identity.json').read_bytes())
+    require(witness['label'] == label and witness['campaign'] == campaign and witness['leaf'] == leaf and
+            type(witness['pid_namespace']) is int and witness['pid_namespace'] > 0 and
+            witness['pid_namespace'] != Path('/proc/self/ns/pid').stat().st_ino
+            and json.loads((output / 'source-identity.json').read_bytes()) == source,
+            'Trial source, namespace or admission mismatch')
+    terminal = json.loads((output / (label + '.final-before-rescue.json')).read_bytes())
+    validate_worker_terminal(terminal, label, summary['errors'])
+    if summary['passed']:
+        require(len(summary['scenarios']) == 1 and not summary['errors'] and summary['failure'] is None,
+                'Invalid passing trial evidence')
+        row = summary['scenarios'][0]
+        require((row['label'], row['scenario']) == (label, scenario), 'Trial result was misattributed')
+        validate_scenario(row)
+        for event in row['events']:
+            if 'screenshot' in event:
+                image = output / event['screenshot']
+                require(image.parent == output and image.suffix == '.ppm' and image.is_file() and
+                        not image.is_symlink() and hashlib.sha256(image.read_bytes()).hexdigest() ==
+                        event['screenshot_sha256'], 'Invalid exported window evidence')
+        validate_process_observation(terminal)
+        require(terminal['terminal_populated'] is False and terminal['live'] == {} and
+                not terminal['url_in_argv'] and type(terminal['argv_exit_gaps']) is int and
+                terminal['argv_exit_gaps'] >= 0 and all(terminal[key] == row[key]
+                for key in ('result_published', 'result_discovered')), 'Invalid exported terminal evidence')
+        return row
+    errors = summary['errors']
+    allowed = {'Scenario qualification failed.', 'Terminal process observation failed.',
+               'Application cgroup occupied before rescue.', 'Terminal cgroup observation failed.',
+               'URL argument exposure in incomplete observation.', 'Terminal URL argument exposure.',
+               'Rescue observation is incomplete.', 'Live process residue before rescue.',
+               'Direct child remained alive before rescue.', 'First-failure diagnostic recorded an error.'}
+    require(errors and summary['failure'] == errors[0]['phase'] and
+            all(entry.get('category') in ('ValueError', 'AssertionError') for entry in errors
+                if entry['phase'] == 'Scenario qualification failed.') and
+            all(entry['phase'] in allowed and entry.get('category') not in
+                ('InterruptedError', 'KeyboardInterrupt', 'SystemExit') for entry in errors),
+            'Trial interruption or infrastructure failure')
+    return None
+
+
+def isolated_campaign(args, resources, evidence):
+    campaign = os.urandom(16).hex()
+    labels = [label for _, label in MATRIX]
+    verdicts = [dict(label=label, verdict='unexecuted') for label in labels]
+    rows = []
+    summary = dict(schema=1, scope='campaign', campaign=campaign, passed=False,
+                   failure=None, first_failed_trial=None, scenarios=rows, trials=verdicts)
+    step = 'admissions'
+    try:
+        admissions = trial_admissions(labels, resources)
+        source = source_identity()
+        original = {label: leaf_identity(label) for label in labels}
+        manifest = dict(campaign=campaign, source=source, admissions=[
+            dict(label=label, **original[label]) for label in labels])
+        write_json(evidence / 'campaign-manifest.json', manifest)
+        options = ['--' + key.replace('_', '-') for key in
+                   ('watch_diagnostics', 'observer_diagnostics', 'observer_identity_diagnostics')
+                   if getattr(args, key)]
+        for (scenario, label), verdict in zip(MATRIX, verdicts, strict=True):
+            step = 'initial-confinement'
+            wait_empty_leaf(label)
+            require(leaf_identity(label) == original[label], 'Application leaf changed before admission')
+            output = evidence / label
+            verdict['verdict'] = 'failed'
+            write_json(evidence / 'summary.json', summary)
+            step = 'worker'
+            with admissions.pop(label) as admission:
+                code = isolated_trial(label, admission, output, options, campaign)
+            verdict['code'] = code
+            if code and summary['first_failed_trial'] is None:
+                summary['first_failed_trial'] = dict(label=label, code=code)
+            step = 'post-rescue-confinement'
+            verdict['confinement'] = wait_empty_leaf(label)
+            require(leaf_identity(label) == original[label], 'Application leaf changed during trial')
+            step = 'worker-evidence'
+            row = read_worker(output / 'export', label, scenario, campaign, source, original[label], code)
+            if row is None and summary['first_failed_trial']['label'] == label:
+                summary['first_failed_trial']['report'] = f'{label}/export/summary.json'
+            if row is not None:
+                rows.append(row)
+                verdict['verdict'] = 'passed'
+            write_json(evidence / 'summary.json', summary)
+        step = 'final-identity'
+        require(source_identity() == source, 'Candidate source changed during qualification')
+        step = 'matrix'
+        require(all(verdict['verdict'] == 'passed' for verdict in verdicts), 'One or more graphical trials failed')
+        validate_evidence(dict(schema=1, scenarios=rows))
+        summary['passed'] = True
+    except (Exception, KeyboardInterrupt) as error:
+        summary['failure'] = dict(phase=step, category=type(error).__name__)
+        print('FAIL: isolated campaign: ' + type(error).__name__, file=sys.stderr, flush=True)
+    finally:
+        try:
+            resources.close()
+        except (Exception, KeyboardInterrupt) as error:
+            summary['passed'] = False
+            close_error = dict(phase='admission-close', category=type(error).__name__)
+            summary['cleanup_failure'] = close_error
+            if summary['failure'] is None:
+                summary['failure'] = close_error
+        # Keep the previously published, nonpassing checkpoint until the final
+        # bytes have been closed and their permissions set successfully.
+        final = evidence / '.final-summary.json'
+        try:
+            write_json(final, summary)
+            final.replace(evidence / 'summary.json')
+        except (Exception, KeyboardInterrupt) as error:
+            print('FAIL: campaign summary export: ' + type(error).__name__, file=sys.stderr, flush=True)
+            raise
+    return 0 if summary['passed'] else 1
+
+
 def main():
     global DIAGNOSTICS
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1051,7 +1250,15 @@ def main():
                         help='include closed primitive exception metadata in Watch diagnostics')
     parser.add_argument('--observer-identity-diagnostics', action='store_true',
                         help='correlate private task identities and export only qualification-local aliases')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--isolated-trials', action='store_true',
+                      help='run the complete matrix in independently confined PID namespaces')
+    mode.add_argument('--isolated-trial', choices=[label for _, label in MATRIX], help=argparse.SUPPRESS)
+    parser.add_argument('--campaign-id', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.isolated_trial or args.campaign_id:
+        if not args.isolated_trial or not re.fullmatch('[0-9a-f]{32}', args.campaign_id or '') or os.getpid() != 1:
+            parser.error('isolated worker requires the campaign namespace and identifier')
     if args.observer_diagnostics and not args.watch_diagnostics:
         parser.error('--observer-diagnostics requires --watch-diagnostics')
     if args.observer_identity_diagnostics and not (args.observer_diagnostics and args.watch_diagnostics):
@@ -1062,6 +1269,13 @@ def main():
     evidence = args.evidence_dir.resolve() if args.evidence_dir else root
     if evidence != root:
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.isolated_trials:
+        def interrupt(_number, _frame):
+            raise InterruptedError('Qualification interrupted')
+        with ExitStack() as handlers:
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                handlers.callback(signal.signal, number, signal.signal(number, interrupt))
+            return isolated_campaign(args, ExitStack(), evidence)
     print(f'Evidence: {evidence}\nPrivate fixture: {root}', flush=True)
     observer_module = load_module('autonomous_observer', 'process-observer.py')
     events_module = load_module('autonomous_events', 'zenity-x11-events.py')
@@ -1210,9 +1424,11 @@ def main():
                     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
 
     try:
-        matrix = [(name, name) for name in ORDINARY]
-        matrix += [('cancel-success-race', f'cancel-success-race-{index:02}') for index in range(10)]
+        matrix = [(name, label) for name, label in MATRIX if args.isolated_trial in (None, label)]
         admissions = trial_admissions([label for _, label in matrix], resources)
+        if args.isolated_trial:
+            write_json(root / 'trial-identity.json', dict(label=args.isolated_trial, campaign=args.campaign_id,
+                       leaf=leaf_identity(args.isolated_trial), pid_namespace=Path('/proc/self/ns/pid').stat().st_ino))
         if args.watch_diagnostics:
             DIAGNOSTICS = FailureDiagnostics(root)
             DIAGNOSTICS.register_observer(observer_module)
@@ -1474,7 +1690,11 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 break
         if errors:
             raise ValueError('Individual trial finalization failed')
-        validate_evidence(dict(schema=1, scenarios=rows))
+        if args.isolated_trial:
+            require(len(rows) == 1 and rows[0]['label'] == args.isolated_trial, 'Isolated trial is incomplete')
+            validate_scenario(rows[0])
+        else:
+            validate_evidence(dict(schema=1, scenarios=rows))
         for row in rows:
             label = row['label']
             saved = json.loads((root / (label + '.final-before-rescue.json')).read_bytes())
@@ -1553,7 +1773,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
                                                   errors=errors, scenarios=rows))
         try:
-            export_evidence(root, evidence, dict(schema=1, passed=passed, failure=failure,
+            export_evidence(root, evidence, dict(schema=1, scope='trial' if args.isolated_trial else 'campaign',
+                                                 passed=passed, failure=failure,
                                                  errors=errors, scenarios=rows))
         except BaseException as error:
             record_failure('Qualification evidence export failed.', error)
@@ -1566,7 +1787,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
     if passed:
         for row in rows:
             print(f"PASS: {row['label']}", flush=True)
-    print('PASS: autonomous Zenity qualification' if passed else 'FAIL: autonomous Zenity qualification', flush=True)
+    if not args.isolated_trial:
+        print('PASS: autonomous Zenity qualification' if passed else 'FAIL: autonomous Zenity qualification', flush=True)
     return 0 if passed else 1
 
 

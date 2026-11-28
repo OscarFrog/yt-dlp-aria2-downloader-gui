@@ -138,6 +138,130 @@ def complete_evidence():
     return {'schema': 1, 'scenarios': rows}
 
 
+class IsolatedCampaignTests(unittest.TestCase):
+    def test_sticky_verdict_and_stop_boundaries(self):
+        labels = [label for _, label in CHECK.MATRIX]
+        options = mock.Mock(watch_diagnostics=True, observer_diagnostics=True, observer_identity_diagnostics=True)
+        for failure in ('scenario', 'confinement', 'interrupted', 'missing-terminal', 'close'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                launches, reads = [], []
+
+                def launch(label, *_):
+                    launches.append(label)
+                    if failure == 'interrupted':
+                        raise InterruptedError()
+                    return 1
+
+                def confinement(label):
+                    if failure == 'confinement' and launches:
+                        raise ValueError('not confined')
+                    return {'terminal_populated': False, 'members_bytes': 0}
+
+                def read(output, label, *_):
+                    reads.append(label)
+                    if failure in ('missing-terminal', 'close'):
+                        raise FileNotFoundError()
+                    return None
+
+                admissions = {label: nullcontext() for label in labels}
+                with (mock.patch.object(CHECK, 'trial_admissions', return_value=admissions),
+                      mock.patch.object(CHECK, 'source_identity', return_value={}),
+                      mock.patch.object(CHECK, 'leaf_identity', side_effect=lambda label: dict(members=labels.index(label))),
+                      mock.patch.object(CHECK, 'wait_empty_leaf', side_effect=confinement),
+                      mock.patch.object(CHECK, 'isolated_trial', side_effect=launch),
+                      mock.patch.object(CHECK, 'read_worker', side_effect=read), redirect_stderr(io.StringIO())):
+                    resources = mock.Mock()
+                    if failure == 'close':
+                        resources.close.side_effect = OSError()
+                    self.assertEqual(CHECK.isolated_campaign(options, resources, root), 1)
+                summary = json.loads((root / 'summary.json').read_bytes())
+                manifest = json.loads((root / 'campaign-manifest.json').read_bytes())
+                self.assertFalse(summary['passed'])
+                self.assertEqual(summary['campaign'], manifest['campaign'])
+                self.assertEqual([entry['label'] for entry in manifest['admissions']], labels)
+                if failure != 'interrupted':
+                    first = dict(label='success', code=1)
+                    if failure == 'scenario':
+                        first['report'] = 'success/export/summary.json'
+                    self.assertEqual(summary['first_failed_trial'], first)
+                if failure == 'close':
+                    self.assertEqual(summary['failure']['phase'], 'worker-evidence')
+                    self.assertEqual(summary['cleanup_failure']['phase'], 'admission-close')
+                if failure == 'scenario':
+                    self.assertEqual(launches, labels)
+                    self.assertEqual(reads, labels)
+                    self.assertEqual([row['verdict'] for row in summary['trials']], ['failed'] * 18)
+                else:
+                    self.assertEqual(launches, labels[:1])
+                    self.assertEqual([row['verdict'] for row in summary['trials']], ['failed'] + ['unexecuted'] * 17)
+
+    def test_failure_requires_authentic_output_and_pre_rescue_observation(self):
+        label = 'error'
+        campaign = 'a' * 32
+        ns = Path('/proc/self/ns/pid').stat().st_ino
+        source = {'sample': dict(mode=420, sha256='a' * 64)}
+        leaf = dict(device=8, members=1, events=2)
+        trial = dict(schema=1, scope='trial', passed=False, failure='Scenario qualification failed.',
+                     errors=[dict(phase='Scenario qualification failed.', category='ValueError'),
+                             dict(phase='Terminal process observation failed.', category='ValueError')], scenarios=[])
+        witness = dict(label=label, campaign=campaign, leaf=leaf, pid_namespace=ns + 1)
+        for fault in ('none', 'signal', 'export', 'wrong-identifier', 'wrong-leaf', 'same-namespace',
+                      'wrong-source', 'wrong-label', 'missing-observation', 'wrong-status', 'truncated',
+                      'false-positive', 'false-complete', 'missing-cgroup', 'storage', 'negative-namespace',
+                      'boolean-schema', 'occupied-unreported', 'empty-reported', 'full-url-unreported',
+                      'full-url-empty-reported', 'unknown-category'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                report, identity = copy.deepcopy(trial), copy.deepcopy(witness)
+                if fault == 'boolean-schema':
+                    report['schema'] = True
+                if fault == 'negative-namespace':
+                    identity['pid_namespace'] = -1
+                if fault == 'unknown-category':
+                    report['errors'][0]['category'] = 'MemoryError'
+                if fault in ('empty-reported', 'full-url-empty-reported'):
+                    report['errors'].append(dict(phase='Application cgroup occupied before rescue.'
+                                                if fault == 'empty-reported' else 'Terminal URL argument exposure.'))
+                if fault == 'storage':
+                    report['errors'][0]['category'] = 'OSError'
+                if fault == 'signal':
+                    report['errors'][0]['category'] = 'InterruptedError'
+                if fault == 'export':
+                    report['errors'].append(dict(phase='Qualification evidence export failed.'))
+                if fault == 'wrong-identifier':
+                    identity['campaign'] = 'b' * 32
+                if fault == 'wrong-leaf':
+                    identity['leaf']['members'] += 1
+                if fault == 'same-namespace':
+                    identity['pid_namespace'] = ns
+                CHECK.write_json(root / 'summary.json', report)
+                CHECK.write_json(root / 'trial-identity.json', identity)
+                CHECK.write_json(root / 'source-identity.json', {} if fault == 'wrong-source' else source)
+                if fault != 'missing-observation':
+                    terminal = dict(scope_label='success' if fault == 'wrong-label' else label,
+                                    observation_complete=False, terminal_populated=fault == 'occupied-unreported')
+                    if fault.startswith('full-url-'):
+                        terminal = dict(scope_label=label, terminal_populated=False, monotonic_ns=1,
+                                        live={}, zombies=[], url_in_argv=[[3, 1]] if fault == 'full-url-unreported' else [])
+                    if fault == 'truncated':
+                        terminal = dict(scope_label=label)
+                    if fault == 'false-positive':
+                        terminal['url_in_argv'] = [[-1, 2]]
+                    if fault == 'false-complete':
+                        terminal['observation_complete'] = True
+                    if fault == 'missing-cgroup':
+                        del terminal['terminal_populated']
+                    CHECK.write_json(root / (label + '.final-before-rescue.json'), terminal)
+                code = 0 if fault == 'wrong-status' else 1
+                args = (root, label, label, campaign, source, leaf, code)
+                if fault == 'none':
+                    self.assertIsNone(CHECK.read_worker(*args))
+                else:
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        CHECK.read_worker(*args)
+
+
 class PlatformAdmissionTests(unittest.TestCase):
     def test_graphical_protocol_platforms(self):
         manual = PROJECT / 'tests/zenity-real-session-qualification.sh'

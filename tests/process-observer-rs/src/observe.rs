@@ -775,15 +775,31 @@ pub fn quiescent(root: &Dir, pid: u32, start: u64) -> Result<bool> {
 // Mounted by the native launcher from one delegated application leaf. The
 // qualification namespace exposes no other cgroup membership control.
 fn members(label: &str) -> Result<BTreeSet<u32>> {
-    let content = std::fs::read_to_string(format!("/qualification/trials/{label}/members"))
-        .map_err(|e| Fault::io("inventory", e))?;
-    content
-        .split_whitespace()
+    let mut file = std::fs::File::open(format!("/qualification/trials/{label}/members"))
+        .map_err(|e| Fault::io("members_open", e))?;
+    let mut bytes = Vec::new();
+    let read =
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| Fault::io("members_read", e));
+    let result = read.and_then(|_| parse_members(&bytes));
+    checked(result, crate::linux::finish(file.into()))
+}
+
+fn parse_members(bytes: &[u8]) -> Result<BTreeSet<u32>> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| Fault::new("members_utf8", EIO))?
+        .split_terminator('\n')
         .map(|word| {
-            word.parse::<u32>()
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| Fault::new("inventory", EIO))
+            if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Fault::new("members_integer", EIO));
+            }
+            let pid = word
+                .parse::<u32>()
+                .map_err(|_| Fault::new("members_integer", EIO))?;
+            if pid == 0 {
+                Err(Fault::new("members_zero", EIO))
+            } else {
+                Ok(pid)
+            }
         })
         .collect()
 }
@@ -797,6 +813,27 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn cgroup_members_preserve_incomplete_observations() {
+        assert!(parse_members(b"").unwrap().is_empty());
+        assert_eq!(
+            parse_members(b"7\n81\n7\n").unwrap(),
+            BTreeSet::from([7, 81])
+        );
+        for (bytes, operation) in [
+            (b"9\n0\n".as_slice(), "members_zero"),
+            (b"9\n\xff", "members_utf8"),
+            (b"9\nx\n", "members_integer"),
+            (b" \n", "members_integer"),
+            (b"\n", "members_integer"),
+            (b"+9\n", "members_integer"),
+            (b"9\n4294967296", "members_integer"),
+        ] {
+            let fault = parse_members(bytes).unwrap_err();
+            assert_eq!((fault.op, fault.errno), (operation, EIO));
+        }
+    }
 
     fn fixture() -> (Dir, Group, Child) {
         let (mut ready, announce) = UnixStream::pair().unwrap();

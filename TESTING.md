@@ -1831,6 +1831,24 @@ binary under the same admission checks. Run from the source checkout:
 python3 -B tests/zenity-autonomous-qualification.py
 ```
 
+For a campaign that collects subsequent verdicts after a failed scenario, pass
+`--isolated-trials --evidence-dir DIR` inside the same delegated launcher.
+The harness receives and authenticates all 18 admissions in canonical order
+before starting the first trial. Its manifest binds one random campaign ID to
+the ordered leaf identities and the complete source inventory. Each child runs
+the ordinary scenario, screenshot and pre-rescue checks as PID 1 of its own
+Bubblewrap PID namespace, with a private Xwayland, D-Bus, temporary and state
+roots, and only its own admission. On return the parent waits for an empty
+`cgroup.procs` and `populated 0`, rechecks both leaf inodes and verifies the
+original trial report. Every attempted failure remains in the campaign result.
+Interruption, inconsistent evidence, missing containment or incomplete setup
+stops the matrix. A PASS requires all 18 validated rows in this invocation.
+The per-trial JSON, JSONL, log and PPM exports survive removal of the private
+worker roots, including their synthetic media. The default invocation retains
+its stop-on-failure behavior. Leaf inventory
+faults report the failing open, read, UTF-8, integer or zero-member check.
+No failed read establishes an empty leaf.
+
 This entry point uses private HOME/XDG roots, loopback media fixtures, real
 download/remux tools and the isolated display adapter in
 `tests/zenity-x11-events.py`. It reports its local evidence directory. The

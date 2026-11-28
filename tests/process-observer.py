@@ -19,7 +19,8 @@ import time
 _OPERATIONS = frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
-                         'stat_parse', 'inventory_incomplete'))
+                         'stat_parse', 'inventory_incomplete', 'members_open', 'members_read',
+                         'members_utf8', 'members_integer', 'members_zero'))
 _PHASES = frozenset(('discovery', 'attribution', 'sample', 'query', 'protocol'))
 _SOURCES = frozenset(('unknown', 'marker', 'known_identity', 'descendant', 'registered'))
 _COORDINATES = ('pid', 'tid', 'start', 'task_start')
