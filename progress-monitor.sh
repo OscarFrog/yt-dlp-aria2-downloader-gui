@@ -92,18 +92,6 @@ parse_aria_size() {
     printf '%d' "${bytes}"
 }
 
-# Assign a saturated sum; both inputs must already satisfy the counter bounds.
-saturating_add() {
-    local sum_output=$1
-    local left=$2
-    local right=$3
-    if ((right > MAX_SAFE_COUNTER - left)); then
-        printf -v "${sum_output}" '%d' "${MAX_SAFE_COUNTER}"
-    else
-        printf -v "${sum_output}" '%d' "$((left + right))"
-    fi
-}
-
 sanitize_percent() {
     local percent_output=$1
     local value
@@ -453,8 +441,11 @@ calculate_download_percent() {
     local first_percent=0
     local second_percent=0
     local sum_percent=0
-    local sum_downloaded=0
+    local received_x100=0 received_blocks=0 total_blocks=0
     local sum_total=0
+    # Each input contributes at most 9e17 scaled bytes, less than one block.
+    local block=1000000000000000000
+    local -a keys=()
     local all_totals_known=true
     local value
 
@@ -467,37 +458,47 @@ calculate_download_percent() {
     fi
 
     if ((${#PLANNED_KEYS[@]} > 0)); then
-        for key in "${PLANNED_KEYS[@]}"; do
-            value=${ITEM_PERCENT[${key}]:-0}
-            saturating_add sum_percent "${sum_percent}" "${value}"
-            value=${ITEM_TOTAL[${key}]:-0}
-            if ((value <= 0)); then
-                all_totals_known=false
-            else
-                saturating_add sum_total "${sum_total}" "${value}"
-                saturating_add sum_downloaded "${sum_downloaded}" "${ITEM_DOWNLOADED[${key}]:-0}"
-            fi
-        done
+        keys=("${PLANNED_KEYS[@]}")
     else
-        for key in "${!ITEM_PERCENT[@]}"; do
-            saturating_add sum_percent "${sum_percent}" "${ITEM_PERCENT[${key}]}"
-            value=${ITEM_TOTAL[${key}]:-0}
-            if ((value <= 0)); then
-                all_totals_known=false
-            else
-                saturating_add sum_total "${sum_total}" "${value}"
-                saturating_add sum_downloaded "${sum_downloaded}" "${ITEM_DOWNLOADED[${key}]:-0}"
-            fi
-        done
+        keys=("${!ITEM_PERCENT[@]}")
     fi
+    for key in "${keys[@]}"; do
+        sum_percent=$((sum_percent + ${ITEM_PERCENT[${key}]:-0}))
+        value=${ITEM_TOTAL[${key}]:-0}
+        if ((value <= 0)); then
+            all_totals_known=false
+            continue
+        fi
+        sum_total=$((sum_total + value))
+        received_x100=$((received_x100 + 100 * ${ITEM_DOWNLOADED[${key}]:-0}))
+        if ((sum_total >= block)); then
+            sum_total=$((sum_total - block))
+            ((total_blocks += 1))
+        fi
+        if ((received_x100 >= block)); then
+            received_x100=$((received_x100 - block))
+            ((received_blocks += 1))
+        fi
+    done
 
-    if [[ ${all_totals_known} == true ]] && ((sum_total > 0)); then
-        if ((sum_downloaded >= sum_total)); then
-            value=100
-        elif ((sum_total <= MAX_SAFE_COUNTER / 100)); then
-            value=$((sum_downloaded * 100 / sum_total))
-        else
-            value=$((sum_downloaded / (sum_total / 100 + 1)))
+    if [[ ${all_totals_known} == true ]] && ((total_blocks || sum_total)); then
+        # Divide 100 * received by total. Only exceptionally large transfers
+        # need two-word subtraction, bounded by the displayed 100 percent.
+        value=0
+        while ((received_blocks > 0 && value < 100)); do
+            if ((received_blocks < total_blocks || (received_blocks == total_blocks && received_x100 < sum_total))); then
+                break
+            fi
+            received_blocks=$((received_blocks - total_blocks))
+            received_x100=$((received_x100 - sum_total))
+            if ((received_x100 < 0)); then
+                received_x100=$((received_x100 + block))
+                received_blocks=$((received_blocks - 1))
+            fi
+            ((value += 1))
+        done
+        if ((received_blocks == 0 && total_blocks == 0)); then
+            value=$((value + received_x100 / sum_total))
         fi
     elif [[ ${video_audio_fallback_plan} == true ]] \
         && ((${#PLANNED_KEYS[@]} == 2)); then
@@ -809,10 +810,8 @@ handle_ffmpeg_progress() {
     ffmpeg_out_time_us=${value}
     if ((value >= ffmpeg_duration_us)); then
         candidate=${POSTPROCESS_END}
-    elif ((ffmpeg_duration_us <= MAX_SAFE_COUNTER / 100)); then
-        candidate=$((POSTPROCESS_START + value * (POSTPROCESS_END - POSTPROCESS_START) / ffmpeg_duration_us))
     else
-        candidate=$((POSTPROCESS_START + value / (ffmpeg_duration_us / (POSTPROCESS_END - POSTPROCESS_START) + 1)))
+        candidate=$((POSTPROCESS_START + value * (POSTPROCESS_END - POSTPROCESS_START) / ffmpeg_duration_us))
     fi
     if ((candidate > POSTPROCESS_END)); then
         candidate=${POSTPROCESS_END}

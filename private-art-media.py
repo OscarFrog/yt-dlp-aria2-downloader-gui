@@ -309,7 +309,7 @@ def duration_from_stream(stream: dict) -> Decimal | None:
     duration = tags.get("DURATION", tags.get("duration")) if isinstance(tags, dict) else None
     if isinstance(duration, str) and len(duration) <= 32:
         fields = duration.split(":")
-        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+        if len(fields) == 3 and fields[0].isdecimal() and fields[1].isdecimal():
             seconds = decimal_value(fields[2])
             if seconds is not None and 0 <= seconds < 60 and int(fields[1]) < 60:
                 end = Decimal(fields[0]) * 3600 + Decimal(fields[1]) * 60 + seconds
@@ -786,7 +786,7 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
     for stream in (current, original):
         value = stream.get("time_base")
         fields = value.split("/") if isinstance(value, str) else []
-        if len(fields) != 2 or any(not part.isdigit() or len(part) > 12 for part in fields):
+        if len(fields) != 2 or any(len(part) > 12 or not part.isdecimal() for part in fields):
             raise MediaError("Stream time base is unavailable")
         numerator, denominator = map(Decimal, fields)
         if numerator <= 0 or denominator <= 0 or numerator / denominator > Decimal("0.001"):

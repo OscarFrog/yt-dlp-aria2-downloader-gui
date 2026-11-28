@@ -129,7 +129,7 @@ class Display:
             'XInternAtom': ([c.c_void_p, c.c_char_p, c.c_int], c.c_ulong),
             'XSendEvent': ([c.c_void_p, c.c_ulong, c.c_int, c.c_long, c.c_void_p], c.c_int),
             'XSetInputFocus': ([c.c_void_p, c.c_ulong, c.c_int, c.c_ulong], c.c_int),
-            'XKeysymToKeycode': ([c.c_void_p, c.c_ulong], c.c_uint),
+            'XKeysymToKeycode': ([c.c_void_p, c.c_ulong], c.c_ubyte),
             'XFlush': ([c.c_void_p], c.c_int),
             'XSync': ([c.c_void_p, c.c_int], c.c_int),
             'XFree': ([c.c_void_p], c.c_int),

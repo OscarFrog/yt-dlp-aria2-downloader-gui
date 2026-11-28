@@ -86,6 +86,28 @@ def aac_declared_end_matches_packets(before: dict, after: dict, packet_pts: list
 
 
 class DecimalValueTests(unittest.TestCase):
+    def test_duration_tag_decimal_fields_and_fallback(self) -> None:
+        for value in ("00:01:02", "٠٠:٠١:٠٢", "００:０１:０２"):
+            with self.subTest(value=value):
+                self.assertEqual(MEDIA.duration_from_stream({"tags": {"DURATION": value}}), Decimal(62))
+        for value in ("²:01:02", "00:²:02", "00:60:02", "00:01:60", "00::02",
+                      "99999999999:00:00", "", None, 123, []):
+            with self.subTest(value=value):
+                self.assertIsNone(MEDIA.duration_from_stream({"tags": {"DURATION": value}}))
+                self.assertEqual(MEDIA.duration_from_stream({"duration": "3", "tags": {"DURATION": value}}),
+                                 Decimal(3))
+
+    def test_time_base_decimal_fields_and_controlled_errors(self) -> None:
+        ordinary = {"time_base": "1/1000"}
+        for value in ("1/1000", "١/١٠٠٠", "１/１０００"):
+            self.assertEqual(MEDIA.clock_tolerance({"time_base": value}, ordinary), Decimal("0.001"))
+        for value in ("²/1000", "1/²", "", "/1000", "1/", "0/1000", "1/0", "1/999",
+                      "1/1000000000000", "1/1000/private-marker", None, 42, []):
+            for first, second in (({"time_base": value}, ordinary), (ordinary, {"time_base": value})):
+                with self.subTest(value=value, first=first):
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is (?:unavailable|too coarse for millisecond verification)$"):
+                        MEDIA.clock_tolerance(first, second)
+
     def test_extreme_exponents_are_controlled_refusals(self) -> None:
         for value in ("1e999999999", "-1e999999999", "NaN", "sNaN", "Infinity", "-Infinity"):
             with self.subTest(value=value):

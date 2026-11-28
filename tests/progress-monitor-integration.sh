@@ -990,7 +990,7 @@ test_monitor_composite_and_postprocess_progress() {
 # A stopped fixture worker makes the production monitor drain the complete
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
-    local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected
+    local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
     mkdir -- "${dir}"
     true &
     worker=$!
@@ -1001,6 +1001,8 @@ test_monitor_byte_estimates() {
         timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" audio "${dir}" >"${dir}/out"
         assert_file_has_line "${dir}/out" "# Downloading the audio track - ${expected}%" \
             "estimated bytes: ${downloaded}/${total}/${estimate}"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        assert_file_has_line "${dir}/out" "${expected_bar}" 'aggregate byte percentage'
         assert_file_has_no_line "${dir}/out" '100' 'byte estimate cannot confirm publication'
     done <<'ESTIMATES'
 600 0 1000 60
@@ -1015,10 +1017,29 @@ test_monitor_byte_estimates() {
 600 0 1000,0 20
 600 0 1e+25 20
 600 0 10000000000000000.0 20
+50000000000000 100000000000000 0 50
 4500000000000000 0 9000000000000000.0 50
 4500000000000000 0 9000000000000000.1 20
 4500000000000000 0 9000000000000001 20
 ESTIMATES
+    for topology in planned discovered; do
+        {
+            if [[ ${topology} == planned ]]; then
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a'
+            fi
+            for downloaded in 0 4500000000000000; do
+                for key in v a; do
+                    printf 'YTDLP_PROGRESS_V2|m|%s|downloading|%s|6000000000000000|0|0|0|||\n' "${key}" "${downloaded}"
+                done
+            done
+        } >"${dir}/log"
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+        assert_file_has_line "${dir}/out" '68' "75 percent across large ${topology} streams"
+        assert_file_has_no_line "${dir}/out" '90' 'partial inputs cannot complete the download phase'
+    done
+    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 }
 
 test_monitor_display_fields() {
