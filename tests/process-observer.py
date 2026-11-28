@@ -19,7 +19,7 @@ import time
 _OPERATIONS = frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
-                         'generation_stat_open', 'generation_stat_read', 'stat_pid', 'stat_state',
+                         'generation_stat_open', 'generation_stat_read', 'result_argv', 'stat_pid', 'stat_state',
                          'stat_parent', 'stat_group', 'stat_session',
                          'stat_flags', 'stat_threads', 'stat_start', 'stat_parse', 'inventory_incomplete', 'members_open', 'members_read',
                          'members_utf8', 'members_integer', 'members_zero'))
@@ -31,6 +31,12 @@ _DETAILS = {'schema', 'complete', 'errno', 'operation', 'phase', 'source'}
 
 def _number(value, lower=0):
     return type(value) is int and lower <= value <= (1 << 64) - 1
+
+
+def _valid_row(row):
+    return (isinstance(row, dict) and set(row) == {'state', 'start', 'parent', 'group', 'session'}
+            and row['state'] in tuple('RSDTtWXxKPIwZ') and _number(row['start'])
+            and all(_number(row[k]) and row[k] <= 0xffffffff for k in ('parent', 'group', 'session')))
 
 
 def copy_diagnostic(packet):
@@ -108,6 +114,54 @@ class ObservationError(OSError):
         self.cmdline_read = None
 
 
+def _identities(items):
+    """Validate native PID/start pairs before Python integer equality or hashing."""
+    if not isinstance(items, list):
+        raise ObservationError(errno.EIO, origin='protocol')
+    result = set()
+    for item in items:
+        if (not isinstance(item, list) or len(item) != 2 or not _number(item[0], 1) or
+                item[0] > 0x7fffffff or not _number(item[1]) or tuple(item) in result):
+            raise ObservationError(errno.EIO, origin='protocol')
+        result.add(tuple(item))
+    return result
+
+
+def _validate_sample(state, known, external, *, result_query):
+    fields = {'monotonic_ns', 'live', 'zombies', 'url_in_argv', 'known', 'external'}
+    if result_query:
+        fields.add('result_candidates')
+    if (not fields <= state.keys() <= fields | {'argv_exit_gaps'} or not _number(state['monotonic_ns']) or
+            ('argv_exit_gaps' in state and not _number(state['argv_exit_gaps'])) or
+            not isinstance(state['live'], dict) or not isinstance(state['zombies'], list)):
+        raise ObservationError(errno.EIO, origin='protocol')
+    for key, row in state['live'].items():
+        if (not isinstance(key, str) or not re.fullmatch(r'[1-9][0-9]{0,9}', key) or
+                not _valid_row(row) or (int(key), row['start']) not in known or (int(key), row['start']) in external):
+            raise ObservationError(errno.EIO, origin='protocol')
+    zombies = state['zombies']
+    if (any(not _number(pid, 1) or pid > 0x7fffffff or str(pid) in state['live'] for pid in zombies)
+            or len(zombies) != len(set(zombies))):
+        raise ObservationError(errno.EIO, origin='protocol')
+
+
+def _validate_result_candidates(state, has_operand):
+    candidates, live = state['result_candidates'], state['live']
+    if not isinstance(candidates, list):
+        raise ObservationError(errno.EIO, origin='protocol')
+    pids = set()
+    for item in candidates:
+        if (not isinstance(item, list) or len(item) != 3 or not _number(item[0], 1) or
+                not _number(item[1]) or type(item[2]) is not bool or (item[2] and not has_operand)):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pid, start, _ = item
+        row = live.get(str(pid))
+        if (pid in pids or row is None or row['state'] in ('Z', 'X', 'x') or
+                (row['start'], row['group'], row['session']) != (start, pid, pid)):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pids.add(pid)
+
+
 def copy_stat_failure(packet):
     """Validate the public part of a result-file STAT failure without process coordinates."""
     fields = {'stage', 'origin', 'errno'}
@@ -164,16 +218,14 @@ class _Connection:
         try:
             if not raw.endswith(b'\n'):
                 raise ValueError('Incomplete native response')
-            reply = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields) if stat else json.loads(raw)
+            reply = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
             if isinstance(reply, dict) and set(reply) == {'ok'}:
                 row = reply['ok']
                 if generation and row is not None:
                     if not _number(row, 1):
                         raise ValueError('Invalid native STAT generation')
                 elif stat and row is not None:
-                    if (not isinstance(row, dict) or set(row) != {'state', 'start', 'parent', 'group', 'session'}
-                            or row['state'] not in tuple('RSDTtWXxKPIwZ') or not _number(row['start'])
-                            or any(not _number(row[k]) or row[k] > 0xffffffff for k in ('parent', 'group', 'session'))):
+                    if not _valid_row(row):
                         raise ValueError('Invalid native STAT response')
                 return row
             if not isinstance(reply, dict) or set(reply) != {'error'}:
@@ -392,15 +444,30 @@ class Observer:
             self._channel().request('LEAF ' + label)
 
 
-    def sample(self):
+    def sample(self, *, result_engine=None, admitted_result=None):
         with self._lock:
             if self.error is not None:
                 raise self.error
             try:
-                state = self._channel().request('SAMPLE')
-                self.known = {tuple(identity) for identity in state.pop('known')}
-                self.external = {tuple(identity) for identity in state.pop('external')}
-                self.leaks = {tuple(identity) for identity in state['url_in_argv']}
+                command = 'SAMPLE'
+                if result_engine is not None:
+                    command = 'SAMPLE_RESULT ' + os.fsencode(result_engine).hex()
+                if admitted_result is not None:
+                    if result_engine is None:
+                        raise ValueError('A previously admitted result requires the engine query')
+                    command += ' ' + os.fsencode(admitted_result).hex()
+                if len(command) + 1 > 16384:
+                    raise ValueError('Observer request exceeds the native frame bound')
+                state = self._channel().request(command)
+                if not isinstance(state, dict):
+                    raise ObservationError(errno.EIO, origin='protocol')
+                self.leaks.update(_identities(state.get('url_in_argv')))
+                known, external = _identities(state.get('known')), _identities(state.get('external'))
+                _validate_sample(state, known, external, result_query=result_engine is not None)
+                if result_engine is not None:
+                    _validate_result_candidates(state, admitted_result is not None)
+                self.known, self.external = known, external
+                del state['known'], state['external']
                 state['url_in_argv'] = sorted(self.leaks)
                 return state
             except OSError as error:
@@ -419,17 +486,11 @@ class Observer:
                     # Keep positive observations across an incomplete sample. These
                     # identities convey neither a clean verdict nor signal authority.
                     try:
-                        findings = self._connection.request('URL_FINDINGS')
-                        if not isinstance(findings, list) or not all(
-                                isinstance(item, list) and len(item) == 2 and
-                                _number(item[0], 1) and _number(item[1]) for item in findings):
-                            raise ValueError('Invalid native URL findings')
-                        self.leaks.update(tuple(item) for item in findings)
+                        self.leaks.update(_identities(self._connection.request('URL_FINDINGS')))
                     except (OSError, ValueError, TypeError):
                         error.add_note('Native positive observation inventory unavailable')
                     try:
-                        identities = self._connection.request('KNOWN')
-                        self.known = {tuple(identity) for identity in identities}
+                        self.known = _identities(self._connection.request('KNOWN'))
                     except (OSError, ValueError, TypeError):
                         error.add_note('Native authenticated identity inventory unavailable')
                 raise

@@ -213,7 +213,9 @@ class IsolatedCampaignTests(unittest.TestCase):
                       'false-positive', 'false-complete', 'missing-cgroup', 'storage', 'negative-namespace',
                       'boolean-schema', 'occupied-unreported', 'empty-reported', 'full-url-unreported',
                       'full-url-empty-reported', 'unknown-category', 'missing-post-fault',
-                      'qualifying-post-fault', 'private-post-fault', 'inconsistent-child', 'reversed-rescue'):
+                      'qualifying-post-fault', 'private-post-fault', 'inconsistent-child', 'reversed-rescue',
+                      'rescue-complete', 'rescue-no-after', 'rescue-no-marker', 'rescue-no-files', 'after-only',
+                      'marker-before-observation', 'marker-late', 'marker-wrong-label', 'marker-private'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 report, identity = copy.deepcopy(trial), copy.deepcopy(witness)
@@ -238,6 +240,8 @@ class IsolatedCampaignTests(unittest.TestCase):
                     identity['leaf']['members'] += 1
                 if fault == 'same-namespace':
                     identity['pid_namespace'] = ns
+                if fault.startswith(('rescue-', 'marker-')):
+                    report['errors'].append({'phase': 'Live process residue before rescue.'})
                 CHECK.write_json(root / 'summary.json', report)
                 CHECK.write_json(root / 'trial-identity.json', identity)
                 CHECK.write_json(root / 'source-identity.json', {} if fault == 'wrong-source' else source)
@@ -248,10 +252,16 @@ class IsolatedCampaignTests(unittest.TestCase):
                     measurement['argv'] = 'private-sentinel'
                 if fault != 'missing-post-fault':
                     CHECK.write_json(root / (label + '.fault-before-rescue.json'), measurement)
-                if fault == 'reversed-rescue':
+                if fault in ('rescue-complete', 'reversed-rescue', 'rescue-no-after') or fault.startswith('marker-'):
+                    marker = dict(event='failure-before-rescue', label='success' if fault == 'marker-wrong-label' else label,
+                                  monotonic_ns={'marker-before-observation': 11, 'marker-late': 15}.get(fault, 13))
+                    if fault == 'marker-private':
+                        marker['argv'] = 'private-sentinel'
+                    CHECK.write_json(root / (label + '.rescue.json'), marker)
+                if fault in ('rescue-complete', 'reversed-rescue', 'rescue-no-marker', 'after-only') or fault.startswith('marker-'):
                     del measurement['result']
-                    CHECK.write_json(root / (label + '.after-rescue.json'),
-                                     dict(measurement, phase='after-rescue', monotonic_ns=11))
+                    CHECK.write_json(root / (label + '.after-rescue.json'), dict(measurement, phase='after-rescue',
+                                      monotonic_ns=11 if fault == 'reversed-rescue' else 14))
                 if fault != 'missing-observation':
                     terminal = dict(scope_label='success' if fault == 'wrong-label' else label,
                                     observation_complete=False, terminal_populated=fault == 'occupied-unreported')
@@ -269,7 +279,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                     CHECK.write_json(root / (label + '.final-before-rescue.json'), terminal)
                 code = 0 if fault == 'wrong-status' else 1
                 args = (root, label, label, campaign, source, leaf, code)
-                if fault == 'none':
+                if fault in ('none', 'rescue-complete'):
                     self.assertIsNone(CHECK.read_worker(*args))
                 else:
                     with self.assertRaises((ValueError, FileNotFoundError)):
@@ -1218,6 +1228,8 @@ class PublicationCleanupTests(unittest.TestCase):
         self.record.chmod(0o600)
         self.witness = CHECK.ResultWitness(self.final, None)
         self.witness.parent_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        info = os.fstat(self.witness.parent_fd)
+        self.witness.parent_identity = (info.st_dev, info.st_ino)
         self.witness.result_path = self.record
         self.addCleanup(self.witness.close)
         self.close_error = OSError(errno.EIO, 'private-close-sentinel')
@@ -1298,24 +1310,31 @@ class PublicationWitnessTests(unittest.TestCase):
         self.record = self.parent / 'result.txt'
         self.final = self.root / 'native-remux.mkv'
         self.final.write_bytes(b'unconfirmed native remux bytes')
+        self.engine = self.root / 'download-video.sh'
+        self.engine.write_text("#!/usr/bin/bash\nprintf 'publication-ready\\n'\nread -r unused\nexit 0\n")
+        self.engine.chmod(0o700)
+        self.enterContext(mock.patch.object(CHECK, 'PROJECT', self.root))
         self.observer = load_module('result_observer', PROJECT / 'tests/process-observer.py')
         self.addCleanup(self.observer.close_utilities)
         self.child = subprocess.Popen(
             self.child_command(),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
         self.addCleanup(self.stop_child)
         # Popen can return while exec still exposes an empty /proc cmdline.
         # Observe only after this attributed child has initialized itself.
         self.wait_child_message(self.child, b'publication-ready\n')
         self.identity = self.observer.process_row(Path(f'/proc/{self.child.pid}/stat'))
-        self.state = {'live': {str(self.child.pid): self.identity}}
+        self.reader = self.observer.Observer('owned-publication-fixture')
+        self.addCleanup(self.reader.close)
+        self.reader.child(self.child)
+        self.state = self.reader.sample(result_engine=self.engine)
+        self.assertEqual(self.state['result_candidates'], [[self.child.pid, self.identity['start'], False]])
         self.witness = CHECK.ResultWitness(self.final, self.observer)
         self.addCleanup(self.witness.close)
 
     def child_command(self):
-        code = "import os, sys; os.write(1, b'publication-ready\\n'); sys.stdin.buffer.read()"
-        return [sys.executable, '-I', '-B', '-c', code,
-                str(PROJECT / 'download-video.sh'), '--result-file', str(self.record), 'argv-sentinel']
+        return ['/usr/bin/bash', str(self.engine), '--output-dir', str(self.root), '--machine-progress',
+                '--result-file', str(self.record), '--url-file', str(self.root / 'argv-sentinel')]
 
     def wait_child_message(self, child, expected):
         readable, _, _ = select.select([child.stdout], [], [], 5)
@@ -1331,27 +1350,160 @@ class PublicationWitnessTests(unittest.TestCase):
             child.communicate(timeout=5)
 
     def test_initializing_child_is_observed_only_after_exec_acknowledgement(self):
-        code = ('import os, sys\n'
-                'os.write(1, b"initializing\\n")\n'
-                'assert sys.stdin.buffer.read(2) == b"go"\n'
-                f'os.execv(sys.executable, {self.child_command()!r})\n')
-        child = subprocess.Popen([sys.executable, '-I', '-B', '-c', code],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        wrapper = "shift; printf 'initializing\\n'; read -r go || exit 1; exec \"$@\""
+        child = subprocess.Popen(['/usr/bin/bash', '-c', wrapper, 'bash', str(self.root/'pgid'),
+                                  *self.child_command()[1:]], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, start_new_session=True)
         self.addCleanup(self.stop_child, child)
         self.wait_child_message(child, b'initializing\n')
         identity = self.observer.process_row(Path(f'/proc/{child.pid}/stat'))
-        state = {'live': {str(child.pid): identity}}
+        reader = self.observer.Observer('owned-exec-fixture')
+        self.addCleanup(reader.close)
+        reader.child(child)
+        state = reader.sample(result_engine=self.engine)
         witness = CHECK.ResultWitness(self.final, self.observer)
         self.addCleanup(witness.close)
         self.assertIsNone(child.poll())
-        self.assertFalse(witness.observe(state)['result_discovered'])
-        os.write(child.stdin.fileno(), b'go')
+        self.assertEqual(state['result_candidates'], [])
+        with mock.patch.object(witness, '_stat', side_effect=AssertionError('redundant wrapper query')):
+            self.assertFalse(witness.observe(state)['result_discovered'])
+        os.write(child.stdin.fileno(), b'go\n')
         self.wait_child_message(child, b'publication-ready\n')
         current = self.observer.process_row(Path(f'/proc/{child.pid}/stat'))
         self.assertEqual(current['start'], identity['start'])
+        state = reader.sample(result_engine=self.engine)
+        self.assertEqual(state['result_candidates'], [[child.pid, identity['start'], False]])
         observed = witness.observe(state)
         self.assertTrue(observed['result_discovered'])
         self.assertFalse(observed['result_published'])
+
+    def test_held_operand_requires_fresh_positive_evidence_from_the_same_generation(self):
+        self.assertTrue(self.witness.observe(self.state)['result_discovered'])
+        state = self.reader.sample(result_engine=self.engine, admitted_result=self.record)
+        self.assertEqual(state['result_candidates'], [[self.child.pid, self.identity['start'], True]])
+        with mock.patch.object(self.witness, '_stat', side_effect=AssertionError('repeated generation query')):
+            self.assertFalse(self.witness.observe(state)['result_published'])
+            self.publish()
+            self.assertTrue(self.witness.observe(state)['result_published'])
+        # A different result path in a new exec of the same generation must be seen.
+        wrapper = self.root / 'replacement'
+        wrapper.mkdir(mode=0o700)
+        self.engine.write_text("#!/usr/bin/bash\nprintf 'publication-ready\\n'\n"
+                               "if read -r again && [[ $again == again ]]; then exec \"$BASH\" \"$0\" "
+                               "--output-dir \"$2\" --machine-progress --result-file \"$2/replacement/result.txt\" "
+                               "--url-file \"$7\"; fi\n")
+        child = subprocess.Popen(self.child_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 start_new_session=True)
+        self.addCleanup(self.stop_child, child)
+        self.wait_child_message(child, b'publication-ready\n')
+        reader = self.observer.Observer('owned-result-cycle')
+        self.addCleanup(reader.close)
+        reader.child(child)
+        result = CHECK.ResultWitness(self.final, self.observer)
+        self.addCleanup(result.close)
+        before = reader.sample(result_engine=self.engine)
+        result.observe(before)
+        os.write(child.stdin.fileno(), b'again\n')
+        self.wait_child_message(child, b'publication-ready\n')
+        changed = reader.sample(result_engine=self.engine, admitted_result=self.record)
+        self.assertEqual(before['result_candidates'], changed['result_candidates'])
+        self.assertFalse(changed['result_candidates'][0][2])
+        with self.assertRaisesRegex(ValueError, 'changed its result-file boundary'):
+            result.observe(changed)
+
+    def test_same_operand_after_parent_exchange_cannot_publish_from_the_displaced_parent(self):
+        self.assertTrue(self.witness.observe(self.state)['result_discovered'])
+        state = self.reader.sample(result_engine=self.engine, admitted_result=self.record)
+        self.assertTrue(state['result_candidates'][0][2])
+        former = self.root / 'former'
+        self.parent.rename(former)
+        self.parent.mkdir(mode=0o700)
+        old_record = former / 'result.txt'
+        old_record.write_bytes(os.fsencode(self.final) + b'\n')
+        old_record.chmod(0o600)
+        self.assertFalse(self.record.exists())
+        for check in (lambda: self.witness.observe(state), self.witness.refresh):
+            with self.assertRaisesRegex(ValueError, 'GUI replaced its result parent'):
+                check()
+            self.assertIsNone(self.witness.published_ns)
+
+    def test_only_closed_native_fields_reach_the_topology_journal(self):
+        pid, start, _ = self.state['result_candidates'][0]
+        sentinel = 'private-native-annotation'
+        for projection in ('nominal', 'root', 'row', 'pid', 'state', 'zombie', 'clock', 'gaps'):
+            with self.subTest(projection=projection):
+                state = dict(copy.deepcopy(self.state), known=[[pid, start]], external=[], url_in_argv=[[pid, start]])
+                if projection == 'root':
+                    state['unexpected'] = sentinel
+                elif projection == 'row':
+                    state['live'][str(pid)]['unexpected'] = sentinel
+                elif projection == 'pid':
+                    state['live'][sentinel] = state['live'].pop(str(pid))
+                elif projection == 'state':
+                    state['live'][str(pid)]['state'] = sentinel
+                elif projection == 'zombie':
+                    state['zombies'] = [sentinel]
+                elif projection == 'clock':
+                    state['monotonic_ns'] = sentinel
+                elif projection == 'gaps':
+                    state['argv_exit_gaps'] = sentinel
+                reader = self.observer.Observer('closed-topology')
+                self.addCleanup(reader.close)
+                path = self.root / (projection + '.topology.jsonl')
+                reply = io.BytesIO((json.dumps({'ok': state}) + '\n').encode())
+                with mock.patch.object(reader._channel(), 'process', stdin=io.BytesIO(), stdout=reply), \
+                        mock.patch.object(CHECK.Watch, 'run'):
+                    watch = CHECK.Watch(reader, path, self.witness)
+                    watch.thread.join(timeout=3)
+                    if projection == 'nominal':
+                        watch.sample()
+                        logged = json.loads(path.read_bytes())
+                        self.assertEqual(logged['url_in_argv'], [[pid, start]])
+                        self.assertNotIn('result_candidates', logged)
+                    else:
+                        with self.assertRaises(self.observer.ObservationError) as caught:
+                            watch.sample()
+                        self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+                        self.assertIs(watch.error, caught.exception)
+                        self.assertFalse(path.exists())
+                    self.assertEqual(reader.leaks, {(pid, start)})
+
+    def test_decoded_identity_inventories_require_unique_bounded_integers(self):
+        pid, start, _ = self.state['result_candidates'][0]
+        for field in ('known', 'external', 'url_in_argv'):
+            for invalid in ([[pid, float(start)]], [[pid, True]], [[True, start]], [[1 << 31, start]],
+                            [[pid, 1 << 64]], [[pid, -1]], [[pid, start], [pid, start]], [[pid]]):
+                with self.subTest(field=field, invalid=invalid):
+                    reader = self.observer.Observer('typed-identities')
+                    self.addCleanup(reader.close)
+                    state = dict(self.state, known=[[pid, start]], external=[], url_in_argv=[[pid, start]])
+                    state[field] = invalid
+                    reply = io.BytesIO((json.dumps({'ok': state}) + '\n').encode())
+                    reader.leaks.add((1, 2))
+                    with mock.patch.object(reader._channel(), 'process', stdin=io.BytesIO(), stdout=reply):
+                        with self.assertRaises(self.observer.ObservationError) as error:
+                            reader.sample(result_engine=self.engine)
+                    self.assertEqual((error.exception.errno, error.exception.origin), (errno.EIO, 'protocol'))
+                    self.assertIs(reader.error, error.exception)
+                    self.assertIn((1, 2), reader.leaks)
+                    if field != 'url_in_argv':
+                        self.assertIn((pid, start), reader.leaks)
+
+    def test_rejects_unbound_or_malformed_native_candidates_with_positive_privacy_preserved(self):
+        pid, start, _ = self.state['result_candidates'][0]
+        for candidates in ([[pid, start + 1, False]], [[pid, start, True]], [[pid, start, 0]],
+                           [[pid, start, False], [pid, start, False]], [[pid, start, False, 'private']]):
+            with self.subTest(candidates=candidates):
+                reader = self.observer.Observer('candidate-refusal')
+                self.addCleanup(reader.close)
+                state = dict(self.state, result_candidates=candidates, known=[[pid, start]], external=[],
+                             url_in_argv=[[pid, start]])
+                with mock.patch.object(reader._channel(), 'request', return_value=state):
+                    with self.assertRaises(self.observer.ObservationError) as error:
+                        reader.sample(result_engine=self.engine)
+                self.assertEqual((error.exception.errno, error.exception.origin), (errno.EIO, 'protocol'))
+                self.assertEqual(reader.leaks, {(pid, start)})
+                self.assertIs(reader.error, error.exception)
 
     def publish(self, payload=None):
         temporary = self.parent / 'pending'
@@ -1529,7 +1681,7 @@ class PublicationWitnessTests(unittest.TestCase):
                                if sink_fails else nullcontext())
                     watched_argv = Path(f'/proc/{self.child.pid}/cmdline')
                     reads = []
-                    read_bytes = Path.read_bytes
+                    read_bytes = CHECK.read_engine_argv
 
                     def observe_read(path):
                         data = read_bytes(path)
@@ -1539,7 +1691,7 @@ class PublicationWitnessTests(unittest.TestCase):
 
                     with mock.patch.object(channel, 'process', stdin=request, stdout=reply), \
                             mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), storage, \
-                            mock.patch.object(Path, 'read_bytes', observe_read), \
+                            mock.patch.object(CHECK, 'read_engine_argv', observe_read), \
                             mock.patch.object(diagnostic, 'capture', wraps=diagnostic.capture) as captured:
                         watch = CHECK.Watch(state_reader, root / 'success.topology.jsonl', result)
                         watch.thread.join(timeout=3)
@@ -1645,7 +1797,7 @@ class PublicationWitnessTests(unittest.TestCase):
                 stream = io.BytesIO((json.dumps({'error': wire}) + '\n').encode())
                 sent = io.BytesIO()
                 with mock.patch.object(self.observer._utility(), 'process', stdin=sent, stdout=stream), \
-                        mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(Path, 'read_bytes') as read:
+                        mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(CHECK, 'read_engine_argv') as read:
                     watch = CHECK.Watch(reader, root / 'success.topology.jsonl', self.witness)
                     watch.thread.join(timeout=3)
                     self.assertFalse(watch.thread.is_alive())
@@ -1679,7 +1831,7 @@ class PublicationWitnessTests(unittest.TestCase):
         reader = mock.Mock()
         reader.sample.return_value = self.state
         refused = OSError(errno.EIO, 'private-argv-sentinel')
-        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(Path, 'read_bytes', side_effect=refused):
+        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), mock.patch.object(CHECK, 'read_engine_argv', side_effect=refused):
             watch = CHECK.Watch(reader, self.root / 'success.topology.jsonl', self.witness)
             watch.thread.join(timeout=3)
             self.assertIs(watch.error, refused)
@@ -1693,7 +1845,7 @@ class PublicationWitnessTests(unittest.TestCase):
         diagnostic = CHECK.FailureDiagnostics(self.root)
         diagnostic.register_observer(self.observer, include_result_stat=True)
         reader = mock.Mock()
-        reader.sample.side_effect = lambda: copy.deepcopy(self.state)
+        reader.sample.side_effect = lambda **_: copy.deepcopy(self.state)
         with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic):
             watch = CHECK.Watch(reader, self.root / 'success.topology.jsonl', self.witness)
             row = watch.finish()
@@ -1752,14 +1904,15 @@ class PublicationWitnessTests(unittest.TestCase):
     def test_pid_identity_mismatch_cannot_read_another_command_line(self):
         state = copy.deepcopy(self.state)
         state['live'][str(self.child.pid)]['start'] += 1
-        original = Path.read_bytes
+        state['result_candidates'][0][1] += 1
+        original = CHECK.read_engine_argv
 
         def read(path):
             if path == Path(f'/proc/{self.child.pid}/cmdline'):
                 raise AssertionError('unattributed argv was inspected')
             return original(path)
 
-        with mock.patch.object(Path, 'read_bytes', read):
+        with mock.patch.object(CHECK, 'read_engine_argv', read):
             observed = self.witness.observe(state)
         self.assertFalse(observed['result_discovered'])
         self.assertFalse(observed['result_published'])
@@ -1773,9 +1926,10 @@ spec.loader.exec_module(module)
 observer = module.load_module("observer", "process-observer.py")
 pid = sys.argv[3]
 identity = observer.process_row(pathlib.Path("/proc") / pid / "stat")
+module.PROJECT = pathlib.Path(sys.argv[2]).parent
 witness = module.ResultWitness(pathlib.Path(sys.argv[2]), observer)
 try:
-    witness.observe({"live": {pid: identity}})
+    witness.observe({"live": {pid: identity}, "result_candidates": [[int(pid), identity['start'], False]]})
 except ValueError:
     sys.exit(0)
 finally:
@@ -2123,6 +2277,22 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertIs(record['passed'], passed, name)
             if name.endswith('main-return.json'):
                 self.assertEqual(record['returned'], 0 if passed else 1)
+
+    def test_invalid_secondary_identity_inventories_preserve_the_native_refusal(self):
+        module = load_module('secondary_inventories', PROJECT / 'tests/process-observer.py')
+        observer = module.Observer('owned-inventory-fixture')
+        observer.leaks = {(42, 1)}
+        observer.known = {(44, 2)}
+        refused = module.ObservationError(errno.EIO, dict(operation='inventory'), origin='native')
+        channel = observer._connection = mock.Mock()
+        channel.request.side_effect = [refused, [[42, True]], [[44, 2.0]]]
+        with self.assertRaises(module.ObservationError) as error:
+            observer.sample()
+        self.assertIs(error.exception, refused)
+        self.assertIs(observer.error, refused)
+        self.assertEqual(observer.leaks, {(42, 1)})
+        self.assertEqual(observer.known, {(44, 2)})
+        self.assertEqual(len(refused.__notes__), 2)
 
     def test_positive_native_finding_survives_a_refused_sample(self):
         module = load_module('partial_cmdline_observer', PROJECT / 'tests/process-observer.py')

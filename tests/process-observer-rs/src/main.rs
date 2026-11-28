@@ -3,7 +3,7 @@
 mod linux;
 mod observe;
 use linux::{Dir, EINVAL, EIO, Fault, Result};
-use observe::{Session, quiescent, rows_json, snapshot, stat, token};
+use observe::{EngineQuery, Session, quiescent, rows_json, snapshot, stat, token};
 use std::io::{self, BufRead, Read, Write};
 
 fn invalid() -> Fault {
@@ -19,16 +19,7 @@ fn start(text: &str) -> Result<u64> {
     text.parse::<u64>().map_err(|_| invalid())
 }
 fn marker(hex: &str) -> Result<Vec<u8>> {
-    if !hex.len().is_multiple_of(2)
-        || hex.len() > 8192
-        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(invalid());
-    }
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("checked hexadecimal"))
-        .collect();
+    let bytes = unhex(hex)?;
     let Some(eq) = bytes.iter().position(|b| *b == b'=') else {
         return Err(invalid());
     };
@@ -36,6 +27,18 @@ fn marker(hex: &str) -> Result<Vec<u8>> {
         return Err(invalid());
     }
     Ok(bytes)
+}
+fn unhex(hex: &str) -> Result<Vec<u8>> {
+    if !hex.len().is_multiple_of(2)
+        || hex.len() > 8192
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    Ok((0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("checked hexadecimal"))
+        .collect())
 }
 fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<String> {
     match cmd {
@@ -61,6 +64,26 @@ fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<St
         ["URL_FINDINGS"] => Ok(session.as_ref().ok_or_else(invalid)?.url_findings_json()),
         ["KNOWN"] => Ok(session.as_ref().ok_or_else(invalid)?.known_json()),
         ["SAMPLE"] => session.as_mut().ok_or_else(invalid)?.sample(root),
+        ["SAMPLE_RESULT", path] | ["SAMPLE_RESULT", path, _] => {
+            let path = unhex(path)?;
+            let admitted = cmd.get(2).map(|raw| unhex(raw)).transpose()?;
+            if !path.starts_with(b"/")
+                || !path.ends_with(b"/download-video.sh")
+                || path.contains(&0)
+                || admitted.as_ref().is_some_and(|v| {
+                    !v.starts_with(b"/") || !v.ends_with(b"/result.txt") || v.contains(&0)
+                })
+            {
+                return Err(invalid());
+            }
+            session.as_mut().ok_or_else(invalid)?.sample_for_engine(
+                root,
+                Some(EngineQuery {
+                    script: &path,
+                    admitted: admitted.as_deref(),
+                }),
+            )
+        }
         ["SNAPSHOT"] => Ok(format!("{{{}}}", rows_json(&snapshot(root)?))),
         ["STAT", group, "GENERATION"] => {
             let id = pid(group)?;

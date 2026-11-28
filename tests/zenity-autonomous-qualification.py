@@ -452,6 +452,13 @@ def read_events(path, label, complete=False):
     return rows
 
 
+def read_engine_argv(path):
+    with path.open('rb') as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    require(len(raw) <= 8 * 1024 * 1024, 'Engine arguments exceed the native read bound')
+    return raw
+
+
 class ResultWitness:
     """Observe the GUI's real atomic result through its attributed engine argv.
 
@@ -463,35 +470,60 @@ class ResultWitness:
         self.observer_module = observer_module
         self.parent_fd = None
         self.parent_identity = None
+        self.engine_identity = None
         self.result_path = None
         self.published_ns = None
         self.record_sha256 = None
 
     def _stat(self, pid, stage):
         try:
-            return self.observer_module.process_generation(pid)
+            return self.observer_module.process_generation(str(pid))
         except self.observer_module.ObservationError as error:
             error.result_stat_stage = stage
             raise
 
+    def check_held_parent(self):
+        parent = self.result_path.parent
+        try:
+            current = parent.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            # A directory removed by normal GUI cleanup can hold no new record.
+            require(os.fstat(self.parent_fd).st_nlink == 0, 'GUI lost its named result parent')
+            return
+        require((current.st_dev, current.st_ino) == self.parent_identity and parent.resolve() == parent and
+                current.st_uid == os.getuid() and stat.S_IMODE(current.st_mode) == 0o700, 'GUI replaced its result parent')
+
     def observe(self, state):
         engine = os.fsencode(PROJECT / 'download-video.sh')
-        for pid, identity in state['live'].items():
+        for pid, start, same_operand in state['result_candidates']:
+            # A fresh complete argv from the bound generation names the same
+            # operand. Publication still needs a validated record at our held fd.
+            if same_operand and self.parent_fd is not None and self.engine_identity == (pid, start):
+                self.check_held_parent()
+                continue
             try:
                 current = self._stat(pid, 'before-argv')
-                if current != identity['start']:
+                if current != start:
                     continue
-                argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+                raw = read_engine_argv(Path(f'/proc/{pid}/cmdline'))
                 current = self._stat(pid, 'after-argv')
-                if current != identity['start'] or engine not in argv or b'--result-file' not in argv:
+                if current != start or not raw:
                     continue
-                index = argv.index(b'--result-file')
-                require(index + 1 < len(argv) and bool(argv[index + 1]), 'Missing observed result-file argument')
-                candidate = Path(os.fsdecode(argv[index + 1]))
+                require(raw.endswith(b'\0'), 'Truncated engine arguments')
+                argv = raw[:-1].split(b'\0')
+                if (len(argv) < 7 or argv[0] not in (b'bash', b'/usr/bin/bash', b'/bin/bash') or
+                        argv[1:3] != [engine, b'--output-dir'] or not argv[3] or
+                        argv[4:6] != [b'--machine-progress', b'--result-file']):
+                    continue
+                require(len(argv) >= 9 and argv[6] and argv[7] == b'--url-file' and argv[8] and
+                        b'--result-file' not in argv[9:], 'Invalid observed GUI result arguments')
+                candidate = Path(os.fsdecode(argv[6]))
                 require(candidate.is_absolute() and candidate.name == 'result.txt' and
                         candidate.parent.resolve() == candidate.parent, 'Unsafe observed GUI result path')
                 if self.result_path is not None:
                     require(candidate == self.result_path, 'GUI changed its result-file boundary')
+                    self.check_held_parent()
+                    self.engine_identity = (pid, start)
                     continue
                 handle = os.open(candidate.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
@@ -507,6 +539,7 @@ class ResultWitness:
                 self.parent_identity = (info.st_dev, info.st_ino)
                 self.parent_fd = handle
                 self.result_path = candidate
+                self.engine_identity = (pid, start)
             except (FileNotFoundError, ProcessLookupError):
                 # A vanished attributed engine does not manufacture a result;
                 # successful scenarios still require explicit prior admission.
@@ -550,6 +583,7 @@ class ResultWitness:
         if self.parent_fd is not None:
             digest = self.read_record()
             if digest is not None and self.published_ns is None:
+                self.check_held_parent()
                 self.published_ns, self.record_sha256 = time.monotonic_ns(), digest
         return dict(result_discovered=self.result_path is not None,
                     result_published=self.published_ns is not None,
@@ -874,7 +908,9 @@ class Watch:
                     raise captured
                 try:
                     operation = 'observer-sample'
-                    state = self.observer.sample()
+                    state = self.observer.sample(result_engine=PROJECT / 'download-video.sh',
+                                                 admitted_result=self.result.result_path if self.result.parent_fd is not None
+                                                 else None)
                     if self.diagnostics is not None:
                         try:
                             if (getattr(self.observer, 'diagnostics_enabled', False) is True
@@ -884,6 +920,8 @@ class Watch:
                             self.diagnostics.incomplete = True
                     operation = 'result-observe'
                     result = self.result.observe(state)
+                    # Only the in-process witness consumes generation-bound private candidates.
+                    state.pop('result_candidates')
                     operation = 'state-update'
                     state.update(result)
                     self.last = state
@@ -1035,7 +1073,12 @@ def read_fault_measurement(path, label, phase):
         payload = stream.read(1025)
     require(0 < len(payload) <= 1024, 'Oversized or empty failure measurement')
     packet = json.loads(payload)
-    validate_fault_measurement(packet, label, phase)
+    if phase == 'rescue-attempt':
+        require(isinstance(packet, dict) and set(packet) == {'event', 'label', 'monotonic_ns'} and
+                packet['event'] == 'failure-before-rescue' and packet['label'] == label and
+                type(packet['monotonic_ns']) is int and packet['monotonic_ns'] > 0, 'Invalid rescue marker')
+    else:
+        validate_fault_measurement(packet, label, phase)
     return packet
 
 
@@ -1241,8 +1284,10 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
     validate_worker_terminal(terminal, label, summary['errors'])
     before = output / (label + '.fault-before-rescue.json')
     after = output / (label + '.after-rescue.json')
+    marker = output / (label + '.rescue.json')
     if summary['passed']:
-        require(not before.exists() and not after.exists(), 'Passing trial contains failure measurements')
+        require(not any(p.exists(follow_symlinks=False) for p in (before, marker, after)),
+                'Passing trial contains failure or rescue measurements')
         require(len(summary['scenarios']) == 1 and not summary['errors'] and summary['failure'] is None,
                 'Invalid passing trial evidence')
         row = summary['scenarios'][0]
@@ -1272,13 +1317,18 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
             all(entry['phase'] in allowed and entry.get('category') not in
                 ('InterruptedError', 'KeyboardInterrupt', 'SystemExit') for entry in errors),
             'Trial interruption or infrastructure failure')
-    measurement = None
-    if before.exists() or any(e['phase'] == 'Terminal process observation failed.' for e in errors):
+    phases = {e['phase'] for e in errors}
+    attempted = marker.exists(follow_symlinks=False)
+    require(attempted or not phases.intersection({'Live process residue before rescue.',
+                                                 'Direct child remained alive before rescue.'}), 'Missing rescue marker')
+    require(attempted == after.exists(follow_symlinks=False), 'Incomplete rescue evidence')
+    if attempted or before.exists(follow_symlinks=False) or 'Terminal process observation failed.' in phases:
         measurement = read_fault_measurement(before, label, 'before-rescue')
-    if after.exists():
-        require(measurement is not None, 'Missing observation before rescue')
+    if attempted:
+        action = read_fault_measurement(marker, label, 'rescue-attempt')
         subsequent = read_fault_measurement(after, label, 'after-rescue')
-        require(subsequent['monotonic_ns'] >= measurement['monotonic_ns'], 'Unordered rescue observations')
+        require(measurement['monotonic_ns'] <= action['monotonic_ns'] <= subsequent['monotonic_ns'],
+                'Unordered rescue observations')
     return None
 
 
@@ -1446,6 +1496,10 @@ def main():
             record_failure('Terminal cgroup observation failed.', error)
         record_cleanup(root / (label + '.final-before-rescue.json'), proof)
 
+    def mark_rescue(label):
+        record_cleanup(root / (label + '.rescue.json'), dict(label=label, monotonic_ns=time.monotonic_ns(),
+                                                            event='failure-before-rescue'))
+
     def save_fault_measurement(label, process, watch, *, after=False):
         try:
             if after:
@@ -1498,8 +1552,7 @@ def main():
                 fault_measured = True
             if live_residue:
                 rescue_attempted = True
-                record_cleanup(root / (label + '.rescue.json'), dict(label=label,
-                               monotonic_ns=time.monotonic_ns(), event='failure-before-rescue'))
+                mark_rescue(label)
                 if process.poll() is None:
                     process.terminate()
                 for pid, identity in (rescue['live'].items() if rescue is not None else ()):
@@ -1535,6 +1588,8 @@ def main():
                 record_failure('Direct child remained alive before rescue.')
                 if not fault_measured:
                     save_fault_measurement(label, process, watch)
+                if not rescue_attempted:
+                    mark_rescue(label)
                 rescue_attempted = True
                 try:
                     process.kill()
@@ -1691,9 +1746,13 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     save_terminal(label, None)
                     save_fault_measurement(label, process, None)
                     if process.poll() is None:
-                        process.kill()
+                        record_failure('Direct child remained alive before rescue.')
+                        mark_rescue(label)
                         try:
+                            process.kill()
                             process.wait(timeout=5)
+                        except BaseException as secondary:
+                            record_failure('Direct child cleanup failed.', secondary)
                         finally:
                             save_fault_measurement(label, process, None, after=True)
                     else:

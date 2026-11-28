@@ -57,15 +57,21 @@ pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
     })
 }
 #[derive(Clone, Copy)]
+pub struct EngineQuery<'a> {
+    pub script: &'a [u8],
+    pub admitted: Option<&'a [u8]>,
+}
+#[derive(Clone, Copy)]
 enum Field<'a> {
     Marker(&'a [u8]),
-    Arguments(&'a Cell<bool>),
+    Arguments(&'a Cell<bool>, Option<EngineQuery<'a>>),
 }
 
 #[derive(Debug)]
 struct Seen {
     found: bool,
     external: bool,
+    result_match: Option<bool>,
 }
 
 impl Field<'_> {
@@ -78,31 +84,74 @@ impl Field<'_> {
                     && bytes
                         .split(|b| *b == 0)
                         .any(|item| item == b"YTDLP_QUALIFICATION_EXTERNAL=1");
-                Ok(Seen { found, external })
+                Ok(Seen {
+                    found,
+                    external,
+                    result_match: None,
+                })
             }
-            Self::Arguments(positive) => {
+            Self::Arguments(positive, engine) => {
                 // The common case fits this first buffer. A short read still
                 // requires a real EOF, even if the bound process has exited.
                 let mut bytes = Vec::with_capacity(4096);
                 let result = dir.cmdline(&mut bytes, MEMORY_MAX);
-                observe_arguments(&bytes, result, positive)
+                observe_arguments(&bytes, result, positive, engine)
             }
         }
     }
 }
 
 // A prefix can establish exposure. Only a complete read establishes its absence.
-fn observe_arguments(bytes: &[u8], result: Result<()>, positive: &Cell<bool>) -> Result<Seen> {
+fn observe_arguments(
+    bytes: &[u8],
+    result: Result<()>,
+    positive: &Cell<bool>,
+    engine: Option<EngineQuery<'_>>,
+) -> Result<Seen> {
     let found = bytes.windows(7).any(|v| v.eq_ignore_ascii_case(b"http://"))
         || bytes
             .windows(8)
             .any(|v| v.eq_ignore_ascii_case(b"https://"));
     positive.set(positive.get() || found);
     result?;
+    // The GUI starts the script as a Bash session leader. Its setsid wrapper
+    // carries all of the future command's arguments before exec as well.
+    let result_match = match engine {
+        Some(query) => engine_result(bytes, query)?,
+        None => None,
+    };
     Ok(Seen {
         found,
         external: false,
+        result_match,
     })
+}
+
+// The fixed prefix is assembled by the GUI before any profile-specific options.
+// An incomplete read or a missing operand cannot authenticate a publication.
+fn engine_result(bytes: &[u8], query: EngineQuery<'_>) -> Result<Option<bool>> {
+    let mut argv = bytes.split(|&v| v == 0);
+    if !matches!(argv.next(), Some(b"bash" | b"/usr/bin/bash" | b"/bin/bash"))
+        || argv.next() != Some(query.script)
+        || argv.next() != Some(b"--output-dir")
+        || !argv.next().is_some_and(|v| !v.is_empty())
+        || argv.next() != Some(b"--machine-progress")
+        || argv.next() != Some(b"--result-file")
+    {
+        return Ok(None);
+    }
+    let operand = argv
+        .next()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Fault::new("result_argv", EIO))?;
+    if !bytes.ends_with(&[0])
+        || argv.next() != Some(b"--url-file")
+        || !argv.next().is_some_and(|v| !v.is_empty())
+        || argv.any(|v| v == b"--result-file")
+    {
+        return Err(Fault::new("result_argv", EIO));
+    }
+    Ok(Some(query.admitted == Some(operand)))
 }
 
 // Only a disappearance at the named operation may use an authenticated
@@ -232,6 +281,7 @@ impl Group {
         sampled: Row,
         thread: Option<&PidFd>,
         retried: &Cell<bool>,
+        result_engine: Option<EngineQuery<'_>>,
     ) -> Result<Option<Seen>> {
         if first.op != "cmdline_open"
             || (thread.is_none() && self.key != (sampled.pid, sampled.start))
@@ -260,7 +310,7 @@ impl Group {
             if thread.is_some() {
                 task.thread_membership(self.key.0, sampled.pid)?;
             }
-            Field::Arguments(&self.url_observed).read(task)
+            Field::Arguments(&self.url_observed, result_engine).read(task)
         };
         recheck(
             first,
@@ -273,6 +323,7 @@ impl Group {
 
     fn inspect(
         &self,
+        result_engine: Option<EngineQuery<'_>>,
         mut field: impl FnMut(&Dir) -> Result<Seen>,
     ) -> Result<(State, Option<Seen>, bool)> {
         if let Some(state) = self.exit_state()? {
@@ -292,8 +343,14 @@ impl Group {
                                 // Diagnostic only: this poll cannot turn failed argv into EOF.
                                 read.pidfd = fd.unwrap_or(&self.fd).event().ok();
                             }
-                            let available =
-                                self.after_open_error(e.clone(), dir, row, fd, &retried)?;
+                            let available = self.after_open_error(
+                                e.clone(),
+                                dir,
+                                row,
+                                fd,
+                                &retried,
+                                result_engine,
+                            )?;
                             if available.is_none() {
                                 missed.get_or_insert(e);
                             }
@@ -541,7 +598,7 @@ impl Session {
             yes && !g.fd.ready()?
         } else {
             let m = g
-                .inspect(|dir| Field::Marker(&self.marker).read(dir))
+                .inspect(None, |dir| Field::Marker(&self.marker).read(dir))
                 .map_err(|e| {
                     let source = if self.known.contains(&g.key) {
                         "known_identity"
@@ -575,16 +632,23 @@ impl Session {
         Ok(current.parent == row.parent && !parent.fd.ready()?)
     }
     pub fn sample(&mut self, root: &Dir) -> Result<String> {
+        self.sample_for_engine(root, None)
+    }
+    pub fn sample_for_engine(
+        &mut self,
+        root: &Dir,
+        engine: Option<EngineQuery<'_>>,
+    ) -> Result<String> {
         if let Some(e) = &self.failure {
             return Err(e.clone());
         }
-        let result = self.collect(root);
+        let result = self.collect(root, engine);
         if let Err(e) = &result {
             self.failure = Some(e.clone());
         }
         result
     }
-    fn collect(&mut self, root: &Dir) -> Result<String> {
+    fn collect(&mut self, root: &Dir, engine: Option<EngineQuery<'_>>) -> Result<String> {
         let context = |mut e: Fault, pid, start, source, phase| {
             if e.pid == 0 {
                 e = e.at(pid, pid, start);
@@ -665,7 +729,9 @@ impl Session {
                 continue;
             }
             let report = g
-                .inspect(|dir| Field::Arguments(&g.url_observed).read(dir))
+                .inspect(engine, |dir| {
+                    Field::Arguments(&g.url_observed, engine).read(dir)
+                })
                 .map_err(|e| context(e, pid, g.key.1, g.source, "sample"));
             if g.url_observed.get() {
                 self.leaks.insert(g.key);
@@ -695,6 +761,7 @@ impl Session {
         let mut live = Census::new();
         let mut zombies = Vec::new();
         let mut gone = Vec::new();
+        let mut engines = Vec::new();
         for (&pid, g) in &mut self.groups {
             if g.external {
                 self.externals.insert(g.key);
@@ -706,7 +773,14 @@ impl Session {
             let Some(report) = reports.remove(&pid) else {
                 continue;
             };
-            let (state, _, _) = report?;
+            let (state, seen, _) = report?;
+            if let State::Live(row) | State::Exiting(row) = state
+                && row.session == pid
+                && row.group == pid
+                && let Some(same) = seen.and_then(|s| s.result_match)
+            {
+                engines.push(format!("[{pid},{},{same}]", g.key.1));
+            }
             match state {
                 State::Live(row) | State::Exiting(row) | State::LeaderZombie(row) => {
                     live.insert(pid, row);
@@ -724,9 +798,12 @@ impl Session {
         } else {
             String::new()
         };
+        let candidates = engine.map_or_else(String::new, |_| {
+            format!(",\"result_candidates\":[{}]", engines.join(","))
+        });
         let now = crate::linux::monotonic()?;
         Ok(format!(
-            "{{\"monotonic_ns\":{now},\"live\":{{{}}},\"zombies\":{zombies:?},\"url_in_argv\":[{}],\"known\":[{}],\"external\":[{}]{coverage}}}",
+            "{{\"monotonic_ns\":{now},\"live\":{{{}}},\"zombies\":{zombies:?},\"url_in_argv\":[{}],\"known\":[{}],\"external\":[{}]{coverage}{candidates}}}",
             rows_json(&live),
             pairs(&self.leaks),
             pairs(&self.known),
@@ -738,7 +815,7 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     let get = || -> Result<bool> {
         let row = stat(root, pid, None)?;
         let g = Group::bind(root, row, "registered")?;
-        let report = g.inspect(|dir| Field::Marker(marker).read(dir));
+        let report = g.inspect(None, |dir| Field::Marker(marker).read(dir));
         let ok = checked(report, g.close())?;
         Ok(matches!(
             ok.0,
@@ -813,6 +890,48 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn engine_projection_requires_complete_post_exec_arguments_and_preserves_positive_prefixes() {
+        let query = EngineQuery {
+            script: b"/scope/download-video.sh",
+            admitted: Some(b"/private/result.txt"),
+        };
+        let cmd = b"bash\0/scope/download-video.sh\0--output-dir\0/out\0--machine-progress\0--result-file\0/private/result.txt\0--url-file\0/in\0--mode\0video\0";
+        assert_eq!(engine_result(cmd, query).unwrap(), Some(true));
+        assert_eq!(
+            engine_result(
+                cmd,
+                EngineQuery {
+                    admitted: None,
+                    ..query
+                }
+            )
+            .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            engine_result(&[b"bash\0-c\0script\0".as_slice(), cmd].concat(), query).unwrap(),
+            None
+        );
+        assert_eq!(
+            engine_result(&cmd[..cmd.len() - 1], query).unwrap_err().op,
+            "result_argv"
+        );
+        assert_eq!(
+            engine_result(&[cmd.as_slice(), b"--result-file\0other\0"].concat(), query)
+                .unwrap_err()
+                .op,
+            "result_argv"
+        );
+        let partial = [cmd.as_slice(), b"https://fixture.invalid"].concat();
+        let positive = Cell::new(false);
+        let first = Fault::new("cmdline_read", ESRCH);
+        let refusal =
+            observe_arguments(&partial, Err(first.clone()), &positive, Some(query)).unwrap_err();
+        assert_eq!(refusal, first);
+        assert!(positive.get());
+    }
 
     #[test]
     fn cgroup_members_preserve_incomplete_observations() {
@@ -910,7 +1029,14 @@ mod tests {
         wrong.start += 1;
         assert_eq!(
             group
-                .after_open_error(first.clone(), &group.dir, wrong, None, &Cell::new(false))
+                .after_open_error(
+                    first.clone(),
+                    &group.dir,
+                    wrong,
+                    None,
+                    &Cell::new(false),
+                    None
+                )
                 .unwrap_err(),
             first
         );
@@ -922,13 +1048,13 @@ mod tests {
             ("environ_open", ESRCH),
         ] {
             let refusal = Fault::new(operation, errno);
-            let error = group.inspect(|_| Err(refusal.clone())).err().unwrap();
+            let error = group.inspect(None, |_| Err(refusal.clone())).err().unwrap();
             assert_eq!(
                 (error.sequence, error.op, error.errno),
                 (refusal.sequence, operation, errno)
             );
         }
-        let (state, seen, gap) = group.inspect(|_| Err(first.clone())).unwrap();
+        let (state, seen, gap) = group.inspect(None, |_| Err(first.clone())).unwrap();
         assert!(matches!(state, State::Live(_)));
         assert!(seen.unwrap().found);
         assert!(!gap);
@@ -936,7 +1062,7 @@ mod tests {
         // Only the fixture owner releases and reaps. The known pidfd was
         // acquired before this injected first-open error.
         let (state, seen, gap) = group
-            .inspect(|_| {
+            .inspect(None, |_| {
                 drop(child.stdin.take());
                 assert_eq!(child.wait().unwrap().code(), Some(37));
                 Err(first.clone())
@@ -979,9 +1105,9 @@ mod tests {
                 file.read(buf)
             });
             let failure = group
-                .inspect(|_| {
+                .inspect(None, |_| {
                     let result = crate::linux::read_arguments(&mut reader, &mut bytes, MEMORY_MAX);
-                    observe_arguments(&bytes, result, &group.url_observed)
+                    observe_arguments(&bytes, result, &group.url_observed, None)
                 })
                 .err()
                 .unwrap();
@@ -1040,7 +1166,7 @@ mod tests {
         // Put the owner-controlled exit between this sample's first poll and a
         // stat access on the pinned directory. The errno comes from procfs.
         let sampled = group
-            .inspect(|dir| {
+            .inspect(None, |dir| {
                 drop(child.stdin.take());
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while !ready().unwrap() {
@@ -1048,7 +1174,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 assert!(matches!(
-                    group.inspect(|_| unreachable!()).unwrap(),
+                    group.inspect(None, |_| unreachable!()).unwrap(),
                     (State::Terminated, None, false)
                 ));
                 assert_eq!(child.wait().unwrap().code(), Some(37));
@@ -1060,7 +1186,7 @@ mod tests {
             .unwrap();
         assert!(matches!(sampled, (State::Gone, None, true)));
         assert!(matches!(
-            group.inspect(|_| unreachable!()).unwrap(),
+            group.inspect(None, |_| unreachable!()).unwrap(),
             (State::Gone, None, false)
         ));
         group.close().unwrap();

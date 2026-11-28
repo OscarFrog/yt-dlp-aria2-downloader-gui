@@ -1966,6 +1966,21 @@ partials and records them as unconfirmed; it never promotes them to successful
 results or requires their deletion. A confirmed result must name the expected
 contained file and pass the content check.
 
+During process sampling, the result witness asks the native observer to
+recognize the GUI's engine command. A complete argument read must identify
+the Bash script and its fixed option prefix in an attributed session leader.
+The launching shell can carry those arguments before it executes the script,
+even with the same PID and start time. The native reply supplies the witness
+with the generation and whether the result operand matches its admitted path.
+These private candidates are removed before the sample is written.
+
+Initial discovery checks the generation on both sides of the argument read
+and opens the private result parent. A fresh positive sample for the same
+generation and operand can reuse that held parent. Publication still requires
+checking the named parent's identity and reading and validating the result
+record through its held descriptor. URL observation covers every
+attributed group, including positive findings from a partial read.
+
 Each scenario records source/environment identity, mapped-window and monotonic
 event evidence, dialog responses, GUI status, output assertions, privacy
 observations and attributed process topology. Captures contain only owned
@@ -2011,6 +2026,8 @@ before-rescue record reports a running, exited or unknown child and a result
 state of parent not acquired, record absent, record verified or unknown.
 The worker preserves the initial verdict. If rescue runs, a separate record
 labels the later child status. Both measurements have `qualifying=false`.
+Admission of a failed worker that attempted rescue requires the ordered
+before-rescue measurement, rescue marker and after-rescue measurement.
 
 `python3 -B tests/zenity-autonomous-integration.py` exercises the evidence
 validator with valid controls and rejected incomplete or contradictory
