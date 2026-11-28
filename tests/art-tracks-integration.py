@@ -11,6 +11,7 @@ alias on a second origin. No external network or media tools are needed.
 from __future__ import annotations
 
 import copy
+import hashlib
 import errno
 import contextlib
 import importlib.util
@@ -533,6 +534,36 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.coherent_alias_catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         selected["_arte_sources"]["subtitle_aliases"][0]["content_identity"] = "0" * 64
+        expected["plan_digest"] = ARTE.canonical_digest(selected)
+        with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
+            ARTE.validate_plan_provenance(selected, expected)
+
+    def test_subtitle_alias_requires_a_webvtt_signature(self):
+        catalogue = self.coherent_alias_catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        for payload, valid in ((b"WEBVTT\n\n", True), (b"\xef\xbb\xbfWEBVTT\tcomment\r\n", True),
+                               (b"\xefWEBVTT\n", False), (b"WEBVTTBAD\n", False),
+                               (b"WEBVTT\n\n\xff", False), (b"WEBVTT\n\0", False)):
+            with self.subTest(payload=payload):
+                self.resources[BASE + "text.vtt"] = self.resources[OTHER + "text.vtt"] = payload
+                direct = {"url": BASE + "text.vtt"}
+                if valid:
+                    self.assertEqual(ARTE.subtitle_content(direct, self.fetch), hashlib.sha256(payload).hexdigest())
+                    selected, expected, _options = self.apply(catalogue, selection)
+                    self.assertEqual(selected["arte_selection"]["subtitle_aliases"], {"ja-forced": "fr"})
+                    ARTE.validate_plan_provenance(selected, expected)
+                else:
+                    with self.assertRaisesRegex(ARTE.ArteError, "WebVTT"):
+                        ARTE.subtitle_content(direct, self.fetch)
+                    with self.assertRaisesRegex(ARTE.ArteError, "identity cannot be established"):
+                        self.apply(catalogue, selection)
+
+    def test_resume_refuses_aliases_proved_with_an_obsolete_header_check(self):
+        catalogue = self.coherent_alias_catalogue()
+        selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        for row in [*selected["_arte_sources"]["subtitles"], *selected["_arte_sources"]["subtitle_aliases"]]:
+            if "content_identity" in row:
+                row["content_identity"] = row["content_identity"].rsplit(":", 1)[-1]
         expected["plan_digest"] = ARTE.canonical_digest(selected)
         with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
             ARTE.validate_plan_provenance(selected, expected)

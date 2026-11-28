@@ -153,7 +153,7 @@ def parse_settings(value: str) -> dict:
 def parse_webvtt(payload: bytes | str) -> dict:
     value = normalized_input(payload)
     blocks = re.split(r"\n[ \t]*\n", value.rstrip("\n"))
-    if not blocks or not re.fullmatch(r"WEBVTT(?:[ \t].*)?", blocks[0].split("\n")[0]):
+    if not TRACKS.WEBVTT_HEADER.match(value):
         raise SubtitleError("Source is not a WebVTT file")
     mapping = None
     for line in blocks[0].split("\n")[1:]:

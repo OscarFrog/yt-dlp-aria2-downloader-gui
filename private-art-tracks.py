@@ -42,6 +42,8 @@ MAX_NETWORK = 32 * 1024 * 1024
 MAX_TRACKS = 32
 KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,95}$")
 FORMAT_RE = re.compile(r"^[\w.:-]{1,128}$")
+WEBVTT_HEADER = re.compile(r"WEBVTT(?:[ \t][^\r\n]*)?(?=[\r\n]|\Z)")
+WEBVTT_PROOF_PREFIX = "webvtt-v1:"
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)(?:,|$)')
 LANGUAGES = {"fr": "French", "de": "German", "ja": "Japanese", "en": "English",
              "es": "Spanish", "it": "Italian", "pl": "Polish", "pt": "Portuguese",
@@ -469,13 +471,22 @@ def subtitle_playlist_lines(manifest: str) -> list[str]:
     return lines
 
 
+def webvtt_resource(payload: bytes) -> bool:
+    """Admit UTF-8 text with a WebVTT signature for bytewise alias comparison."""
+    try:
+        text = payload.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    return "\0" not in text and WEBVTT_HEADER.match(text) is not None
+
+
 def subtitle_content(source: dict, fetch) -> str:
     url = source_url(source["url"])
     request_headers = headers(source.get("http_headers"))
     frozen = source.get("hls_media_playlist_data")
     payload = frozen.encode() if isinstance(frozen, str) else fetch(url, request_headers, MAX_SUBTITLE)
     if not payload.startswith(b"#EXTM3U"):
-        if not payload.lstrip(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
+        if not webvtt_resource(payload):
             raise ArteError("Subtitle alias identity is not a WebVTT resource")
         return hashlib.sha256(payload).hexdigest()
     lines = subtitle_playlist_lines(hls_text(payload))
@@ -489,7 +500,7 @@ def subtitle_content(source: dict, fetch) -> str:
     for segment in segments:
         payload = fetch(urllib.parse.urljoin(url, segment), request_headers, MAX_SUBTITLE)
         size += len(payload)
-        if size > MAX_SUBTITLE or not payload.lstrip(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
+        if size > MAX_SUBTITLE or not webvtt_resource(payload):
             raise ArteError("Subtitle alias identity cannot be established")
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
@@ -876,7 +887,7 @@ def resolve_subtitles(private: dict, selection: dict, fetch) -> tuple[dict, dict
             continue
         contents = {}
         for entry in candidates:
-            entry["content_identity"] = subtitle_content(entry["source"], fetch)
+            entry["content_identity"] = WEBVTT_PROOF_PREFIX + subtitle_content(entry["source"], fetch)
             contents.setdefault(entry["content_identity"], []).append(entry)
         for identical in contents.values():
             canonical = min(identical, key=lambda item: (item["role"] != "full", item["language"], item["id"]))
@@ -1048,7 +1059,7 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
         role, _original = role_of(entry.get("evidence") or {}, "subtitle")
         if role == "hearing_impaired":
             raise ArteError("A hearing-impaired track is forbidden by engine policy")
-        if (not target or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
+        if (not target or not re.fullmatch(WEBVTT_PROOF_PREFIX + r"[0-9a-f]{64}", str(entry.get("content_identity", "")))
                 or entry["content_identity"] != target.get("content_identity")
                 or source_identity(entry.get("source"), entry["evidence"]) != entry.get("source_identity")):
             raise ArteError("Subtitle alias identity proof changed")
