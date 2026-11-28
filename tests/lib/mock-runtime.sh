@@ -225,7 +225,10 @@ validate_stream_tail_reaches_target unused V:0 0 5
 '''
 for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
                         ({"packets": {}}, 2), ([], 2),
-                        ({"packets": [{"pts_time": "5"}, None]}, 2)):
+                        ({"packets": [{"pts_time": "5"}, None]}, 2),
+                        ({"packets": [{"pts_time": "1e1000000"}]}, 2),
+                        ({"packets": [{"pts_time": "4.99999999999999999999999999999"}]}, 1),
+                        ({"packets": [{"pts_time": "4.75", "duration_time": "0.25"}]}, 0)):
     (root / 'packets.json').write_text(json.dumps(payload))
     result = run(tail_probe)
     assert result.returncode == status and not result.stderr, ('packet parser', status, result)
@@ -241,6 +244,10 @@ exit "${status}"
 for payload, status, expected in (
     ({"streams": [{"codec_type": "audio"}], "format": {"duration": "1.25"}},
      0, "false true - 1250000"),
+    ({"format": {"start_time": "-1e1000000", "duration": "1e1000000"}}, 0, "false false - -"),
+    ({"format": {"duration": "9000000000000.000000000000000001"}}, 0, "false false - -"),
+    ({"format": {"start_time": "-2.99999999999999999999999999999",
+                 "duration": "2.99999999999999999999999999999"}}, 0, "false false -2999999 2999999"),
     ([], 1, "unchanged"), (None, 1, "unchanged"), ("invalid", 1, "unchanged"),
     (5, 1, "unchanged"), (True, 1, "unchanged"),
 ):

@@ -1161,11 +1161,8 @@ def replace_private_json(path: Path, payload: dict) -> None:
         if path.exists() or path.is_symlink():
             require_private_regular_file(path, 'resource ownership record')
         temporary = path.with_name('.ownership-' + secrets.token_hex(16))
-        write_private_new(temporary, json.dumps(payload, sort_keys=True))
-        try:
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with private_output(temporary, json.dumps(payload, sort_keys=True), hold_identity=True):
+            os.replace(temporary.name, path.name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
 
 
 def resource_registry(registry: Path, state: dict) -> Path:
@@ -1183,6 +1180,38 @@ def resource_registry(registry: Path, state: dict) -> Path:
     return registry
 
 
+def valid_resource_identity(value: object) -> bool:
+    return (isinstance(value, list) and len(value) == 2
+            and all(type(part) is int and part >= 0 for part in value))
+
+
+def checked_resource_location(state: object) -> dict:
+    """Validate the fields shared by reservation and native preflight."""
+    if not isinstance(state, dict) or not valid_resource_identity(state.get('identity')):
+        raise PlanError('invalid resource plan identity')
+    if not isinstance(state.get('owned'), dict):
+        raise PlanError('invalid resource ownership inventory')
+    for name in ('final', 'output'):
+        raw = state.get(name)
+        if not isinstance(raw, str) or not Path(raw).is_absolute() or '..' in Path(raw).parts or '\x00' in raw:
+            raise PlanError('invalid resource plan directory')
+        try:
+            os.fsencode(raw)
+        except UnicodeError as exc:
+            raise PlanError('invalid resource plan directory encoding') from exc
+    family = state.get('family')
+    if not isinstance(family, str) or not family or family.startswith('.') or '/' in family:
+        raise PlanError('invalid resource family')
+    name = state.get('final_name')
+    if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:
+        raise PlanError('invalid resource final basename')
+    reject_controls(name, 'resource final basename', reject_whitespace=False)
+    final_alias = normalized_resource_name(name)
+    if final_alias != family and not final_alias.startswith(family + '.'):
+        raise PlanError('final basename is outside the resource family')
+    return state
+
+
 def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
     """Only a confirmed missing name is an absent checkpoint."""
     try:
@@ -1194,15 +1223,22 @@ def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
     record = read_json(path, 'resource ownership')
     if (not isinstance(record, dict) or type(record.get('active')) is not bool
             or not isinstance(record.get('family'), str) or not record['family']
-            or not isinstance(record.get('identity'), list) or len(record['identity']) != 2
-            or any(type(value) is not int or value < 0 for value in record['identity'])):
+            or not valid_resource_identity(record.get('identity'))):
         raise PlanError('invalid resource ownership checkpoint')
     return record
 
 
 def resource_state(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
-    state = read_json(state_path, 'resource plan')
+    state = checked_resource_location(read_json(state_path, 'resource plan'))
+    transaction = state.get('transaction')
+    if (not isinstance(transaction, str) or not re.fullmatch(r'[a-f0-9]{64}', transaction)
+            or 'binding' not in state or 'key' not in state):
+        raise PlanError('invalid resource plan')
+    for binding in (state['binding'], state.get('legacy_binding')):
+        if binding is not None and (not isinstance(binding, str) or not re.fullmatch(r'[a-f0-9]{64}', binding)):
+            raise PlanError('invalid resource plan binding')
+    record_name = resource_record_name(state)
     roots = [args.registry] if isinstance(args.registry, str) else args.registry
     registries = []
     failure = None
@@ -1214,7 +1250,7 @@ def resource_state(args: argparse.Namespace) -> int:
             if identity in identities:
                 continue
             identities.add(identity)
-            record = registry / resource_record_name(state)
+            record = registry / record_name
             if args.action == 'save':
                 previous = read_resource_record(record)
                 # Partial activation is possible. Only this exact active nonce
@@ -1370,24 +1406,18 @@ def native_final_template(args: argparse.Namespace) -> str:
     output_dir = resolve_output_directory(args.output_dir)
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
-    if root.get('arte_selection') is not None and getattr(args, 'ownership', None):
-        ownership_path = Path(args.ownership)
-        state = read_json(ownership_path, 'resource admission')
-        try:
-            if resource_snapshot(state) != state.get('owned'):
-                raise DestinationExistsError('Resource family changed after admission; preserved')
-            if state['output'] != state['final']:
-                local_state = {**state, 'final': state['output'],
-                               'identity': list(directory_identity(Path(state['output'])))}
-                if resource_snapshot(local_state):
-                    raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
-        except DestinationExistsError:
-            # Cleanup must not turn a refused foreign subtitle/conversion file
-            # into an owned resume merely by recording the current directory.
-            state['binding'] = None
-            state['legacy_binding'] = None
-            replace_private_json(ownership_path, state)
-            raise
+    state = None
+    if getattr(args, 'ownership', None):
+        state = checked_resource_location(read_json(Path(args.ownership), 'resource admission'))
+    if root.get('arte_selection') is not None and state is not None:
+        # check_native_final revoked the binding before entering this preflight.
+        if resource_snapshot(state) != state.get('owned'):
+            raise DestinationExistsError('Resource family changed after admission; preserved')
+        if state['output'] != state['final']:
+            local_state = {**state, 'final': state['output'],
+                           'identity': list(directory_identity(Path(state['output'])))}
+            if resource_snapshot(local_state):
+                raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
     destination = resolve_destination(
         root.get("filename") or root.get("_filename"),
         output_dir,
@@ -1411,8 +1441,8 @@ def native_final_template(args: argparse.Namespace) -> str:
         try:
             final_name = (destination.with_suffix(".mkv").name
                           if args.mode == "video" else destination.name)
-            if args.ownership:
-                final_name = read_json(Path(args.ownership), 'resource admission')['final_name']
+            if state is not None:
+                final_name = state['final_name']
             os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass

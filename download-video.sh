@@ -2340,7 +2340,7 @@ probe_media_summary() {
     summary_value=$(python3 -c '
 import json
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 
 try:
     payload = json.load(sys.stdin)
@@ -2382,11 +2382,14 @@ def parse_microseconds(raw_value, *, require_positive):
         value = Decimal(str(raw_value))
     except (InvalidOperation, ValueError):
         return "-"
-    if not value.is_finite() or abs(value) > limit:
+    if not value.is_finite() or value.copy_abs() > limit:
         return "-"
     if require_positive and value <= 0:
         return "-"
-    return str(int(value * scale))
+    # The bounded result has at most 19 integer digits. Rounding towards zero
+    # preserves them even when the input has many more fractional digits.
+    with localcontext(rounding=ROUND_DOWN):
+        return str(int(value * scale))
 
 start_microseconds = parse_microseconds(
     format_info.get("start_time"),
@@ -2466,8 +2469,11 @@ validate_stream_tail_reaches_target() {
     python3 -c '
 import json
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_FLOOR, getcontext
 
+# The threshold has at most 19 significant digits. Rounding an endpoint up
+# could accept a packet ending strictly before that representable threshold.
+getcontext().rounding = ROUND_FLOOR
 threshold = Decimal(sys.argv[1])
 try:
     payload = json.load(sys.stdin)
@@ -2504,7 +2510,11 @@ for packet in packets:
         except (InvalidOperation, ValueError):
             pass
 
-    if timestamp + packet_duration >= threshold:
+    try:
+        endpoint = timestamp + packet_duration
+    except Overflow:
+        raise SystemExit(2)
+    if endpoint >= threshold:
         raise SystemExit(0)
 
 raise SystemExit(1)

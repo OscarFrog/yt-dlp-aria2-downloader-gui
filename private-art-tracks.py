@@ -202,14 +202,14 @@ def headers(value: object) -> dict:
 
 
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, response_headers, newurl):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         source_url(newurl)
-        old = urllib.parse.urlsplit(request.full_url)
+        old = urllib.parse.urlsplit(req.full_url)
         new = urllib.parse.urlsplit(newurl)
         safe = {"user-agent", "accept", "accept-language", "sec-fetch-mode"}
-        if (old.scheme, old.netloc) != (new.scheme, new.netloc) and any(key.lower() not in safe for key, _value in request.header_items()):
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc) and any(key.lower() not in safe for key, _value in req.header_items()):
             raise ArteError("Refused a cross-origin redirect carrying private headers")
-        return super().redirect_request(request, response, code, message, response_headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class Fetcher:
@@ -855,7 +855,8 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     if len(videos) != 1 or videos[0].get("acodec") not in (None, "none"):
         raise ArteError("Selection requires one separately selectable main video")
     video = copy.deepcopy(videos[0])
-    if not FORMAT_RE.fullmatch(str(video.get("format_id", ""))):
+    video_id = video.get("format_id")
+    if not isinstance(video_id, str) or not FORMAT_RE.fullmatch(video_id):
         raise ArteError("Video format identifier is not representable")
     video_evidence = own_evidence(video)
     selected_formats = [video]

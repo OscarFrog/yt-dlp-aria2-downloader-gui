@@ -100,6 +100,15 @@ class CatalogueTests(unittest.TestCase):
     def apply(self, catalogue, selection):
         return ARTE.apply_selection(self.plan, catalogue, selection, fetch=self.fetch)
 
+    def test_nontext_video_format_id_is_refused_before_assembly(self):
+        video = self.plan["requested_downloads"][0]["requested_formats"][0]
+        for value in (17, True, None):
+            with self.subTest(value=value):
+                video["format_id"] = value
+                catalogue = self.catalogue()
+                with self.assertRaisesRegex(ARTE.ArteError, "Video format identifier"):
+                    self.apply(catalogue, ARTE.choose(catalogue))
+
     def coherent_alias_catalogue(self):
         # This separate synthetic case has reliable Japanese metadata. A
         # shared path on another host must still be proved by content.
@@ -1012,7 +1021,8 @@ class PrivateHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "private headers"):
             handler.redirect_request(request, None, 302, "Found", {}, OTHER + "master.m3u8")
         public = urllib.request.Request(BASE + "master.m3u8", headers={"User-Agent": "test"})
-        redirected = handler.redirect_request(public, None, 302, "Found", {}, OTHER + "master.m3u8")
+        redirected = handler.redirect_request(req=public, fp=None, code=302, msg="Found",
+                                              headers={}, newurl=OTHER + "master.m3u8")
         self.assertEqual(redirected.full_url, OTHER + "master.m3u8")
 
 

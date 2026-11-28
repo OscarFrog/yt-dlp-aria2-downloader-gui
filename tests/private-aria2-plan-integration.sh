@@ -2788,6 +2788,25 @@ for replacement in (False, True):
         assert aria2_input.read_bytes() == b"replacement"
     aria2_input.unlink()
 
+# The temporary name is consumed by a successful replacement. On refusal,
+# a cleanup error must retain the original I/O error and the old record.
+record = plan.parent / "replacement.json"
+record.write_bytes(b"old record")
+record.chmod(0o600)
+primary = OSError(28, "injected replacement failure")
+with patch.object(os, "replace", side_effect=primary), \
+        patch.object(os, "unlink", side_effect=OSError(13, "injected cleanup failure")):
+    try:
+        module.replace_private_json(record, {"value": "new"})
+    except OSError as error:
+        assert error is primary and error.__notes__
+    else:
+        raise AssertionError("replacement failure ignored")
+assert record.read_bytes() == b"old record"
+with patch.object(os, "unlink", side_effect=AssertionError("published name already consumed")):
+    module.replace_private_json(record, {"value": "new"})
+assert record.read_bytes() == b'{"value": "new"}'
+
 # Current-user state still builds. A foreign manifest cannot publish its source.
 assert module.build_plan(args) == 0
 source = staging / "item-000.download"
@@ -3866,9 +3885,10 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
         Path(owner.state).write_text("[]")
         rejected(module.PlanError, module.check_native_final, preflight)
         assert file_snapshot(foreign) == before
-        for invalid_owned in (None, [], "invalid"):
+        for key, value in (("owned", None), ("owned", []), ("owned", "invalid"),
+                           ("final_name", "sub/file.mkv"), ("final_name", "unrelated.mkv")):
             malformed = json.loads(original_state)
-            malformed["owned"] = invalid_owned
+            malformed[key] = value
             Path(owner.state).write_text(json.dumps(malformed))
             rejected(module.PlanError, module.check_native_final, preflight)
             assert json.loads(Path(owner.state).read_text())["binding"] is None
@@ -3997,6 +4017,24 @@ for unsafe_id in ('../escape', 'a/b', 'a\\b', 'a\nheader=value', 'a\r', 'a\t',
     rejected(module.PlanError, plan, 'ordinary.mkv', 'one', output,
              [{'format_id': unsafe_id, 'ext': 'mp4'}])
 
+# A malformed resource plan is a data refusal on both operations. Even a save
+# with no active record must validate its input before creating a bucket.
+subject, _ = plan("shape.mp4")
+untrusted = Path(subject.state)
+valid = json.loads(untrusted.read_bytes())
+isolated_registry = root / "shape-registry"
+isolated_registry.mkdir(mode=0o700)
+for malformed in ([], {}, {**valid, "identity": [True, 1]}, {**valid, "final": 1},
+                  {**valid, "family": None}, {**valid, "family": "."}, {**valid, "binding": []},
+                  {**valid, "final_name": "sub/shape.mkv"}, {**valid, "final_name": "other.mkv"},
+                  {**valid, "transaction": None}, {**valid, "key": "../invalid"}):
+    untrusted.write_text(json.dumps(malformed))
+    for action in ("admit", "save"):
+        status, stdout, stderr = publish([sys.argv[1], "resource-state", "--state", subject.state,
+            "--registry", str(isolated_registry), "--action", action])
+        assert status == 65 and not stdout and "[PLAN_INVALID]" in stderr and "Traceback" not in stderr
+        assert not list(isolated_registry.iterdir()), "invalid plan changed the registry"
+
 # Upstream basenames remain private even on collisions observed by admission,
 # early build or final commit. Observe real CLI statuses and unchanged inodes.
 marker = 'PRIVATE_DESTINATION_TOKEN'
@@ -4079,6 +4117,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 helper, root = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('arte_resource_helper', helper)
@@ -4207,15 +4246,19 @@ state(late, 'admit')
 late_subtitle = output / 'Late été.fr.srt'
 late_subtitle.write_bytes(b'foreign translated text created after admission')
 before = snapshot(late_subtitle)
-try:
-    module.check_native_final(argparse.Namespace(
-        plan=late.plan, output_dir=str(output), final_output_dir=str(output),
-        final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video',
-        ownership=late.state))
-except module.DestinationExistsError:
-    pass
-else:
-    raise AssertionError('late foreign subtitle reached native yt-dlp')
+# The preflight revokes once. A collision must propagate without another
+# write that can replace its primary error or restore resume authority.
+with patch.object(module, "replace_private_json", wraps=module.replace_private_json) as replace:
+    try:
+        module.check_native_final(argparse.Namespace(
+            plan=late.plan, output_dir=str(output), final_output_dir=str(output),
+            final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video',
+            ownership=late.state))
+    except module.DestinationExistsError:
+        pass
+    else:
+        raise AssertionError('late foreign subtitle reached native yt-dlp')
+    assert replace.call_count == 1 and json.loads(Path(late.state).read_bytes())["binding"] is None
 assert snapshot(late_subtitle) == before
 state(late, 'save')
 refused(plan('Late été.mkv'), late_subtitle)

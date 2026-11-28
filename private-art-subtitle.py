@@ -28,6 +28,8 @@ from pathlib import Path
 
 
 SPEC = importlib.util.spec_from_file_location("art_tracks", Path(__file__).with_name("private-art-tracks.py"))
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("Cannot load the ARTE track helper")
 TRACKS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TRACKS)
 MAX_BYTES = 8 * 1024 * 1024

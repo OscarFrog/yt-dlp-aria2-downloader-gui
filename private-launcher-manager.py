@@ -66,7 +66,7 @@ EMBEDDED_ICON = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 AnchorHook = Callable[[], None]
 SHUTDOWN_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-SIGNAL_EXIT_STATUSES = {
+SIGNAL_EXIT_STATUSES: dict[int, int] = {
     signal.SIGHUP: 129,
     signal.SIGINT: 130,
     signal.SIGTERM: 143,
@@ -967,6 +967,9 @@ def descriptor_mount_id(descriptor: int) -> int | None:
 
 
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:
+    # Staging owners clear their name after a successful publication.
+    if not name:
+        return
     try:
         entry_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -1485,16 +1488,14 @@ def install_launcher(
                         cleanup_failures.append(
                             ("launcher staging descriptor", cleanup_error)
                         )
-                if desktop_temporary:
+                for label, directory_fd, temporary in (
+                    ("desktop staging file", applications_fd, desktop_temporary),
+                    ("icon staging file", icon_fd, icon_temporary),
+                ):
                     try:
-                        remove_nondirectory_at(applications_fd, desktop_temporary)
+                        remove_nondirectory_at(directory_fd, temporary)
                     except Exception as cleanup_error:
-                        cleanup_failures.append(("desktop staging file", cleanup_error))
-                if icon_temporary:
-                    try:
-                        remove_nondirectory_at(icon_fd, icon_temporary)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append(("icon staging file", cleanup_error))
+                        cleanup_failures.append((label, cleanup_error))
                 if launcher_temporary:
                     try:
                         remove_launcher_staging_directory(
@@ -1706,7 +1707,7 @@ def uninstall_launcher(
                     ("application icon", icon_fd, icon_backup),
                     ("launcher link", launcher_fd, launcher_backup),
                 ):
-                    if not backup_name or label in failed_rollback_labels:
+                    if directory_fd is None or not backup_name or label in failed_rollback_labels:
                         continue
                     try:
                         remove_nondirectory_at(directory_fd, backup_name)

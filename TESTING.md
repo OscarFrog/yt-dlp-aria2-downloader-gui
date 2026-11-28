@@ -183,9 +183,13 @@ separate lint check described below.
 The Fedora non-root CI job installs `ty-0.0.84-1.fc45.x86_64` from the Fedora
 45 base repository and runs `./test-static.sh --python-types`. To reproduce
 it locally, make that RPM's `ty` available on PATH and run the same entry point.
-It checks `private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py`
-and `tests/observer_build.py` against Python 3.15. This separate step keeps
-the offline FULL suite usable without the development RPM. The checker detects
+It checks `private-art-subtitle.py`, `private-launcher-manager.py`,
+`private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py` and
+`tests/observer_build.py` against Python 3.15. Methods accessed through the
+subtitle helper's dynamic module loader still need review at both ends.
+The evidence verifier requires success for the step named
+`Check Python supervision contracts with ty`. Keeping it separate lets the
+offline FULL suite run without the development RPM. The checker detects
 invalid argument bindings and incompatible annotated types in this scope.
 Arguments with the same static type can still have different units or owners.
 Use behavioral tests for process identity, exceptions, timeouts and cleanup.

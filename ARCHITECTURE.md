@@ -1238,7 +1238,7 @@ new failure or missing evidence invalidates reuse. Current external inputs and
 explicit requalification/recovery are described in `TESTING.md`.
 
 The Fedora non-root shell job checks every canonical Python source with hash-pinned
-Ruff in a disposable environment. A separate step checks the supervision modules
+Ruff in a disposable environment. A separate step checks the Python modules
 listed in `test-static.sh --python-types` with the pinned Fedora ty package.
 The source-proof verifier requires both steps. The application and ordinary
 offline test suites require neither tool.
