@@ -679,10 +679,20 @@ def private_output(path: Path, payload: str, *, hold_identity: bool):
                 or stat.S_IMODE(created.st_mode) != 0o600):
             raise PlanError("new private file does not enforce owner-only permissions")
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n", closefd=False) as handle:
+            handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n", closefd=False)
+            try:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(descriptor)
+            except BaseException as first:
+                # TextIOWrapper.close may retry a failed buffered write.
+                try:
+                    handle.close()
+                except OSError as secondary:
+                    first.add_note(f"Private stream cleanup also failed (errno {secondary.errno}).")
+                raise
+            else:
+                handle.close()
         except UnicodeError as exc:
             raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
         if hold_identity:

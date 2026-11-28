@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from decimal import Decimal, localcontext
+import errno
 import functools
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -514,6 +515,54 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "Output audio timestamps changed at the end \\(11300.000 ms"):
             MEDIA.compare_clocks([stream], after, [stream], before)
 
+    def test_terminal_presentation_clock_requires_measured_pts(self) -> None:
+        original = dict(index=0, codec_type="audio", codec_name="aac", sample_rate="48000", time_base="1/48000")
+        current = dict(original, time_base="1/1000")
+        tick = MEDIA.clock_tolerance(current, original)
+        digest = "SHA256:" + "a" * 64
+        tail = [dict(pts_time=pts, dts_time=pts, duration_time="0.020", size="40", data_hash=digest)
+                for pts in ("4.96", "4.98", "5")]
+        head = [dict(pts_time="0", dts_time="0", size="40")]
+
+        def observe(stream, packets, duration):
+            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": packets}, {"packets": head})):
+                return MEDIA.stream_evidence(Path("fixture"), dict(stream, duration=duration), {}, Decimal(duration))
+
+        old = copy.deepcopy(tail)
+        old[-1]["duration_time"] = "0.005"
+        reference = observe(original, old, "5.005")
+        remux = observe(current, tail, "5.020")
+        self.assertEqual(reference["terminal_packet"]["pts"], "5")
+        self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, reference, remux, tick))
+        MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+        for position in (0, -1):
+            for missing in (None, "N/A"):
+                with self.subTest(position=position, missing=missing):
+                    packets = copy.deepcopy(old)
+                    if missing is None:
+                        del packets[position]["pts_time"]
+                    else:
+                        packets[position]["pts_time"] = missing
+                    ambiguous = observe(original, packets, "5.005")
+                    self.assertIsNone(ambiguous["terminal_packet"])
+                    self.assertEqual((ambiguous["count"], ambiguous["end"]), (3, "5.005"))
+                    observed = ambiguous["unranked_packet"]
+                    self.assertIsNone(observed["pts"])
+                    self.assertEqual((observed["dts"], observed["size"], observed["data_hash"]),
+                                     (packets[position]["dts_time"], "40", digest))
+                    self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, ambiguous, remux, tick))
+                    for after in (reference, remux):
+                        with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
+                            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": ambiguous})
+        video = dict(index=0, codec_type="video", codec_name="h264", time_base="1/1000")
+        reordering = copy.deepcopy(tail)
+        del reordering[0]["pts_time"]
+        good_video = observe(video, tail, "5.020")
+        uncertain_video = observe(video, reordering, "5.020")
+        self.assertEqual(uncertain_video["unranked_packet"]["dts"], "4.96")
+        with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
+            MEDIA.compare_clocks([video], {"0": good_video}, [video], {"0": uncertain_video})
+
     def test_aac_partial_terminal_frame_requires_identity_and_bounded_duration(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
         current = dict(original, time_base="1/1000")
@@ -636,6 +685,44 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.cleanup_components(records, self.expected, {})
             self.assertFalse(selected.exists())
             self.assertEqual(external.read_text(), "preserve")
+
+    def test_component_directory_close_preserves_prior_refusal(self) -> None:
+        real_close = os.close
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root.stat()
+            for fault in ("identity", "unlink", "none"):
+                with self.subTest(fault=fault):
+                    path = root / fault
+                    path.write_bytes(b"component")
+                    records = {"files": [{"identity": MEDIA.file_identity(path.stat()),
+                                          "parent_identity": [parent.st_dev, parent.st_ino]}]}
+                    if fault == "identity":
+                        path.write_bytes(b"changed component")
+                    primary = PermissionError(errno.EACCES, "private-unlink-sentinel")
+                    secondary = OSError(errno.EIO, "private-close-sentinel")
+                    def late_close(fd):
+                        real_close(fd)
+                        raise secondary
+                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=[path]),
+                          mock.patch.object(os, "close", side_effect=late_close) as closed,
+                          mock.patch.object(os, "unlink", side_effect=primary if fault == "unlink" else os.unlink),
+                          self.assertRaises((MEDIA.MediaError, OSError)) as caught):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    closed.assert_called_once()
+                    if fault == "none":
+                        self.assertIs(caught.exception, secondary)
+                        self.assertFalse(path.exists())
+                    else:
+                        if fault == "identity":
+                            self.assertIsInstance(caught.exception, MEDIA.MediaError)
+                            self.assertIn("identity changed", str(caught.exception))
+                        else:
+                            self.assertIs(caught.exception, primary)
+                        self.assertTrue(path.exists())
+                        note, = caught.exception.__notes__
+                        self.assertIn(f"errno {errno.EIO}", note)
+                        self.assertNotIn("private-", note)
 
     def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]

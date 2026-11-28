@@ -376,35 +376,46 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     ]).get("packets", [])
     end = None
     terminal = None
+    last_pts = None
+    unranked = None
     packet_durations = []
     count = 0
     for packet in packets:
         if not isinstance(packet, dict):
             raise MediaError("Packet probe returned an invalid packet")
-        timestamp = decimal_value(packet.get("pts_time"))
-        if timestamp is None:
-            timestamp = decimal_value(packet.get("dts_time"))
         size = decimal_value(packet.get("size"), positive=True)
-        if timestamp is None or size is None:
+        if size is None:
             continue
+        pts = decimal_value(packet.get("pts_time"))
+        dts = decimal_value(packet.get("dts_time"))
         packet_duration = decimal_value(packet.get("duration_time"), positive=True) or Decimal(0)
+        if pts is None or last_pts is None or pts > last_pts:
+            observed = {"pts": str(pts) if pts is not None else None, "dts": str(dts) if dts is not None else None,
+                        "duration": str(packet_duration), "size": str(size), "data_hash": packet.get("data_hash")}
+            if pts is None:
+                # A payload without presentation time cannot be ranked against
+                # the others, even when its decode time is smaller.
+                unranked = observed
+            else:
+                terminal, last_pts = observed, pts
+        timestamp = pts if pts is not None else dts
+        if timestamp is None:
+            continue
         if packet_duration > 0:
             packet_durations.append(packet_duration)
         packet_end = timestamp + packet_duration
         end = packet_end if end is None else max(end, packet_end)
-        if terminal is None or timestamp > Decimal(terminal["pts"]):
-            dts = decimal_value(packet.get("dts_time"))
-            terminal = {"pts": str(timestamp), "dts": str(dts) if dts is not None else None,
-                        "duration": str(packet_duration), "size": str(size), "data_hash": packet.get("data_hash")}
         count += 1
     evidence = {
         "duration": str(duration), "start": str(start), "target": str(threshold),
         "end": str(end) if end is not None else None, "count": count,
         "tail_complete": True, "tail_seek": str(seek),
-        "terminal_packet": terminal, "declared_end": str(start + duration),
+        "terminal_packet": terminal if unranked is None else None, "declared_end": str(start + duration),
         "nominal_packet_duration": str(sorted(packet_durations)[len(packet_durations) // 2]) if packet_durations else None,
         "duration_packet_count": len(packet_durations),
     }
+    if unranked is not None:
+        evidence["unranked_packet"] = unranked
     head = run_probe([
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
@@ -512,8 +523,13 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
             if not stat.S_ISREG(current.st_mode) or file_identity(current) != entry["identity"]:
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
-    finally:
-        os.close(descriptor)
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError as secondary:
+            primary.add_note(f"Component directory cleanup also failed (errno {secondary.errno}).")
+        raise
+    os.close(descriptor)
 
 
 def probe_media(path: Path, expected: dict, *, source: bool = False, reference: Path | None = None) -> dict:

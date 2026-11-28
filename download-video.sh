@@ -4790,7 +4790,7 @@ finalize_download() {
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --records "${ARTE_COMPONENT_RECORDS}"; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            printf '%s\n' 'Warning: the validated MKV was published, but changed or ambiguous source components were preserved.' >&2
+            printf '%s\n' 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.' >&2
         fi
         ARTE_MEDIA_VALIDATION_PENDING=false
     fi

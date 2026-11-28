@@ -2537,6 +2537,35 @@ spec.loader.exec_module(module)
 target = case_root / "private-output"
 real_fsync = module.os.fsync
 
+# A text stream retries a buffered write when it closes. The first errno
+# remains the reason the output was refused, even if that retry also fails.
+first_write_error = OSError(errno.ENOSPC, "injected write failure")
+close_write_error = OSError(errno.EIO, "injected retry failure")
+attempts = []
+
+
+class FailingOutput(io.FileIO):
+    def write(self, data):
+        attempts.append(len(data))
+        raise first_write_error if len(attempts) == 1 else close_write_error
+
+
+def text_output(fd, mode, *, encoding, newline, closefd):
+    assert mode == "w" and not closefd
+    return io.TextIOWrapper(io.BufferedWriter(FailingOutput(fd, "wb", closefd=False)),
+                            encoding=encoding, newline=newline)
+
+
+with patch.object(os, "fdopen", text_output):
+    try:
+        module.write_private_new(target, "fixture")
+    except OSError as error:
+        assert error is first_write_error and len(attempts) >= 2
+        assert any(f"errno {errno.EIO}" in note for note in error.__notes__)
+    else:
+        raise AssertionError("private output accepted a failed write")
+assert not target.exists()
+
 # Close the authenticated parent after exclusive creation and optionally replace
 # the new directory entry. Cleanup must release the child and preserve a replacement.
 for replace_entry in (False, True):
