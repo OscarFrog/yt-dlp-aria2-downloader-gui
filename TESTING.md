@@ -183,7 +183,8 @@ separate lint check described below.
 The Fedora non-root CI job installs `ty-0.0.84-1.fc45.x86_64` from the Fedora
 45 base repository and runs `./test-static.sh --python-types`. To reproduce
 it locally, make that RPM's `ty` available on PATH and run the same entry point.
-It checks `private-art-subtitle.py`, `private-launcher-manager.py`,
+It checks `private-aria2-plan.py`, `private-art-media.py`,
+`private-art-subtitle.py`, `private-art-tracks.py`, `private-launcher-manager.py`,
 `private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py` and
 `tests/observer_build.py` against Python 3.15. Methods accessed through the
 subtitle helper's dynamic module loader still need review at both ends.

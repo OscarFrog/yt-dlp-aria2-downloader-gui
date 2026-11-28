@@ -30,6 +30,7 @@ import sys
 import unicodedata
 from pathlib import Path
 from contextlib import contextmanager
+from typing import Literal, TypeGuard, TypedDict
 from urllib.parse import urlsplit
 
 
@@ -619,7 +620,7 @@ def direct_headers_are_replay_safe(headers: dict[str, str]) -> bool:
     )
 
 
-def format_id_is_representable(value: object) -> bool:
+def format_id_is_representable(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str)
         and FORMAT_ID_RE.fullmatch(value) is not None
@@ -754,7 +755,7 @@ def build_plan(args: argparse.Namespace) -> int:
     final_output_identity = getattr(args, "final_output_identity", None)
     final_extension = getattr(args, "final_extension", None)
     if any(value is not None for value in (final_output_dir, final_output_identity, final_extension)):
-        if not all((final_output_dir, final_output_identity, final_extension)):
+        if not final_output_dir or not final_output_identity or not final_extension:
             raise PlanError("final media preflight requires a directory, identity and extension")
         expected_identity = parse_identity(final_output_identity)
         if not extension_is_representable(final_extension):
@@ -893,7 +894,14 @@ def normalized_resource_name(name: str) -> str:
     return unicodedata.normalize('NFKC', name).casefold()
 
 
-def valid_directory_incarnation(value: object) -> bool:
+class DirectoryIncarnation(TypedDict):
+    provider: Literal["linux-file-handle"]
+    schema: Literal[1]
+    type: int
+    handle: str
+
+
+def valid_directory_incarnation(value: object) -> TypeGuard[DirectoryIncarnation]:
     return (isinstance(value, dict) and
             set(value) == {'provider', 'schema', 'type', 'handle'} and
             value['provider'] == 'linux-file-handle' and
@@ -903,7 +911,7 @@ def valid_directory_incarnation(value: object) -> bool:
             re.fullmatch(r'(?:[a-f0-9]{2}){1,128}', value['handle']) is not None)
 
 
-def directory_incarnation(path: Path, expected: tuple[int, int]) -> dict | None:
+def directory_incarnation(path: Path, expected: tuple[int, int]) -> DirectoryIncarnation | None:
     """Observe an optional opaque kernel handle without reopening it by handle."""
     class FileHandle(ctypes.Structure):
         _fields_ = [('handle_bytes', ctypes.c_uint32), ('handle_type', ctypes.c_int32),
@@ -1020,8 +1028,8 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
 
 def selected_download(plan: object) -> dict:
     """Restore inherited fields omitted from yt-dlp's selected download delta."""
-    downloads = plan.get('requested_downloads') if isinstance(plan, dict) else None
-    if not isinstance(downloads, list) or len(downloads) != 1 or not isinstance(downloads[0], dict):
+    if (not isinstance(plan, dict) or not isinstance(downloads := plan.get('requested_downloads'), list)
+            or len(downloads) != 1 or not isinstance(downloads[0], dict)):
         raise PlanError('resource planning requires exactly one download')
     # yt-dlp removes fields equal to its root result from requested_downloads.
     # Preserve explicit overrides, including null, but not the unselected
@@ -1042,6 +1050,8 @@ def resource_plan(args: argparse.Namespace) -> int:
     incarnation = directory_incarnation(final, expected)
     plan = read_json(Path(args.plan), 'yt-dlp plan')
     root = selected_download(plan)
+    # selected_download validated the original object as well as its selected delta.
+    assert isinstance(plan, dict)
     destination = resolve_destination(root.get('filename') or root.get('_filename'), output, 'planned filename')
     formats = root.get('requested_formats') or [root]
     if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
@@ -1075,7 +1085,7 @@ def resource_plan(args: argparse.Namespace) -> int:
     # Requested downloads may inherit these fields from the plan root; explicit
     # per-download values take precedence, including explicit null values.
     # Signed transfer URLs can refresh without changing this stable identity.
-    media_identity = {key: root.get(key, plan.get(key))
+    media_identity = {key: root.get(key)
                       for key in ('id', 'extractor', 'extractor_key')}
     has_media_identity = (
         isinstance(media_identity['id'], str) and bool(media_identity['id'])

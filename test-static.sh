@@ -5345,7 +5345,8 @@ main() {
             ty_version=$(ty --version)
             [[ ${ty_version} == 'ty 0.0.84' ]] || fail 'Python type checks require ty 0.0.84.'
             exec ty check --config-file /dev/null --python /usr/bin/python3 --python-version 3.15 \
-                --error-on-warning "${SCRIPT_DIR}/private-art-subtitle.py" \
+                --error-on-warning "${SCRIPT_DIR}/private-aria2-plan.py" "${SCRIPT_DIR}/private-art-media.py" \
+                "${SCRIPT_DIR}/private-art-subtitle.py" "${SCRIPT_DIR}/private-art-tracks.py" \
                 "${SCRIPT_DIR}/private-launcher-manager.py" "${SCRIPT_DIR}/private-process-supervisor.py" \
                 "${SCRIPT_DIR}/scripts/ci-validation-diagnostics.py" "${SCRIPT_DIR}/tests/observer_build.py"
             ;;

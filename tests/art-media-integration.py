@@ -592,6 +592,36 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.compare_clocks([current], candidate, [original], before)
         with self.assertRaises(MEDIA.MediaError):
             MEDIA.compare_clocks([dict(current, sample_rate="48000")], after, [original], before)
+        for value in (True, 1.5, "0", "-1", "N/A", "0.5", "2147483648"):
+            with self.subTest(sample_rate=value), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(current, sample_rate=value)], after,
+                                     [dict(original, sample_rate=value)], before)
+            for source, result in ((value, value), ("50", value)):
+                left, right = copy.deepcopy(before), copy.deepcopy(after)
+                left["0"]["terminal_packet"]["size"] = source
+                right["0"]["terminal_packet"]["size"] = result
+                with self.subTest(source=source, result=result), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                    MEDIA.compare_clocks([current], right, [original], left)
+
+    def test_packet_clock_evidence_requires_whole_bytes(self) -> None:
+        valid = {"pts_time": "1", "dts_time": "1", "size": "40"}
+        empty = dict(valid, pts_time="0", size="0")
+        stream = {"index": 0, "duration": "1"}
+
+        def observe(tail, head):
+            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": tail}, {"packets": head})):
+                return MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        evidence = observe([empty, valid], [empty, valid])
+        self.assertEqual(evidence["count"], 1)
+        self.assertEqual(evidence["first_pts_time"], "1")
+        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
+        self.assertEqual(evidence["terminal_packet"]["size"], "40")
+        for invalid in (True, "0.5", None, "2147483648"):
+            malformed = dict(valid, size=invalid)
+            for tail, head in (([valid, malformed], [valid]), ([valid], [valid, malformed])):
+                with self.subTest(value=invalid), self.assertRaisesRegex(MEDIA.MediaError, "byte count"):
+                    observe(tail, head)
 
     def test_aac_partial_terminal_duration_can_remain_unchanged(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}

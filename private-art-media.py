@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from decimal import Decimal, InvalidOperation
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -89,6 +90,22 @@ def decimal_value(value: object, *, positive: bool = False) -> Decimal | None:
     if positive and parsed <= 0:
         return None
     return parsed
+
+
+def probe_count(value: object) -> int | None:
+    """Read an unsigned count emitted from an FFprobe signed int field."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        value = int(value)
+    if type(value) is int and 0 <= value <= 2_147_483_647:
+        return value
+    return None
+
+
+def packet_bytes(packet: object) -> int:
+    size = probe_count(packet.get("size")) if isinstance(packet, dict) else None
+    if size is None:
+        raise MediaError("Packet probe returned an invalid byte count")
+    return size
 
 
 def language(value: object) -> str:
@@ -242,14 +259,12 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
                    timeout: int = 15, output_file_limit: int | None = None,
                    watched_outputs: list[Path] | None = None) -> bytes:
     """Bound both output memory and child lifetime without creating a new group."""
-    def limit_child_files() -> None:
-        # This helper has no threads. Restrict only the child's regular-file
-        # writes; the parent and its supervised process group keep their limits.
-        resource.setrlimit(resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
-
+    # Restrict only the child's regular-file writes. This helper has no threads.
+    child_limit = (partial(resource.setrlimit, resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
+                   if output_file_limit is not None else None)
     process = subprocess.Popen([executable, "-v", "error", *arguments],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               preexec_fn=limit_child_files if output_file_limit is not None else None)
+                               preexec_fn=child_limit)
     data = bytearray()
     deadline = time.monotonic() + timeout
 
@@ -383,8 +398,8 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     for packet in packets:
         if not isinstance(packet, dict):
             raise MediaError("Packet probe returned an invalid packet")
-        size = decimal_value(packet.get("size"), positive=True)
-        if size is None:
+        size = packet_bytes(packet)
+        if size == 0:
             continue
         pts = decimal_value(packet.get("pts_time"))
         dts = decimal_value(packet.get("dts_time"))
@@ -420,9 +435,9 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
     ]).get("packets", [])
+    head = [packet for packet in head if packet_bytes(packet) > 0]
     for field in ("pts_time", "dts_time"):
-        values = [decimal_value(packet.get(field)) for packet in head if isinstance(packet, dict)
-                  and decimal_value(packet.get("size"), positive=True) is not None]
+        values = [decimal_value(packet.get(field)) for packet in head]
         values = [value for value in values if value is not None]
         if not values and field == "pts_time":
             raise MediaError("Stream has no initial packet timestamp")
@@ -430,7 +445,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     evidence["head_timestamps"] = [
         {"pts": str(decimal_value(packet.get("pts_time"))),
          "dts": str(decimal_value(packet.get("dts_time"))) if decimal_value(packet.get("dts_time")) is not None else None}
-        for packet in head if isinstance(packet, dict) and decimal_value(packet.get("pts_time")) is not None
+        for packet in head if decimal_value(packet.get("pts_time")) is not None
     ]
     return evidence
 
@@ -557,14 +572,15 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             "-select_streams", str(stream["index"]), "-read_intervals", "%+#1",
             "-show_packets", "-show_entries", "packet=pts_time,size", str(path),
         ]).get("packets", [])
-        present = any(isinstance(packet, dict) and decimal_value(packet.get("size"), positive=True)
-                      is not None for packet in packets)
+        present = any(packet_bytes(packet) > 0 for packet in packets)
         result["packet_evidence"][str(stream["index"])] = {"count": int(present)}
     if not source:
         prepared = read_subtitle_reference(reference, expected)
         parser = subtitle_parser() if subtitles else None
         result["subtitle_cues"] = {}
         if subtitles:
+            # check_counts and read_subtitle_reference established this for every selected subtitle.
+            assert reference is not None
             if any(stream.get("codec_name") != "subrip" for stream in subtitles):
                 raise MediaError("Final subtitle is not the verified SubRip stream")
             # Read a feature-length container once for all subtitles. The input
@@ -777,16 +793,17 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
     does not prove identical decoder padding/trimming, and is never authority
     to change presentation/decode timestamps or accept a missing final packet.
     """
+    frequency = probe_count(original.get("sample_rate"))
     if (original.get("codec_name") != "aac" or current.get("codec_name") != "aac"
-            or not original.get("sample_rate") or original["sample_rate"] != current.get("sample_rate")):
+            or not frequency or frequency != probe_count(current.get("sample_rate"))):
         return False
     old = before.get("terminal_packet") or {}
     new = after.get("terminal_packet") or {}
     digest = old.get("data_hash")
+    size = probe_count(old.get("size"))
     if (not isinstance(digest, str) or not digest.startswith("SHA256:") or len(digest) != 71
             or any(character not in "0123456789abcdefABCDEF" for character in digest[7:])
-            or digest != new.get("data_hash") or old.get("size") != new.get("size")
-            or decimal_value(old.get("size"), positive=True) is None):
+            or digest != new.get("data_hash") or not size or size != probe_count(new.get("size"))):
         return False
     old_duration = decimal_value(old.get("duration"), positive=True)
     new_duration = decimal_value(new.get("duration"), positive=True)
@@ -796,9 +813,9 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
     old_declared, new_declared = decimal_value(before.get("declared_end")), decimal_value(after.get("declared_end"))
     old_pts, new_pts = decimal_value(old.get("pts")), decimal_value(new.get("pts"))
     old_dts, new_dts = decimal_value(old.get("dts")), decimal_value(new.get("dts"))
-    values = (old_duration, new_duration, nominal, new_nominal, old_end, new_end,
-              old_declared, new_declared, old_pts, new_pts, old_dts, new_dts)
-    if any(value is None for value in values):
+    if (old_duration is None or new_duration is None or nominal is None or new_nominal is None
+            or old_end is None or new_end is None or old_declared is None or new_declared is None
+            or old_pts is None or new_pts is None or old_dts is None or new_dts is None):
         return False
     if (type(before.get("duration_packet_count")) is not int or before["duration_packet_count"] < 3
             or type(after.get("duration_packet_count")) is not int or after["duration_packet_count"] < 3):

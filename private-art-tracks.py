@@ -12,6 +12,7 @@ It is deliberately non-executable; invoke it with python3.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import suppress
 import copy
 import ctypes
@@ -29,6 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 
 POLICY = "arte-no-hearing-impaired-v1"
@@ -66,6 +68,22 @@ MESSAGE_TEXT = {
 
 class ArteError(Exception):
     """A controlled diagnostic, never containing a private source URL."""
+
+
+class DiscoveredTrack(TypedDict):
+    language: str
+    role: str
+    source: dict[str, object]
+    evidence: dict[str, object]
+    source_identity: str
+    language_reliable: NotRequired[bool]
+    original: NotRequired[bool]
+    forced: NotRequired[bool]
+    default: NotRequired[bool]
+    quarantine_reason: NotRequired[str]
+    base: NotRequired[str]
+    id: NotRequired[str]
+    label: NotRequired[str]
 
 
 def canonical_digest(value: object) -> str:
@@ -382,7 +400,7 @@ def track_title(lang: str, role: str, original: bool = False) -> str:
     return f"{LANGUAGES.get(lang, lang)} — {suffix}"
 
 
-def subtitle_language_issue(entry: dict) -> str | None:
+def subtitle_language_issue(entry: Mapping[str, object]) -> str | None:
     """Reject unknown or contradictory track-local language evidence."""
     if entry.get("language_uncertain") or entry.get("quarantined") or entry.get("quarantine_reason"):
         return "unreliable_language"
@@ -512,9 +530,8 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
     if any(len(items) > MAX_TRACKS * 4 for items in renditions.values()):
         raise ArteError("Rendition inventory exceeds its limit")
 
-    audio = []
     excluded = []
-    groups = {}
+    groups: dict[tuple[object, ...], DiscoveredTrack] = {}
     for item in formats:
         if item.get("vcodec") != "none":
             continue
@@ -545,7 +562,7 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
         group = (lang, role, original, semantic, name) if semantic or name else (source_identity(source, evidence),)
         explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
                             or source.get("default") is True)
-        value = {"language": lang, "language_reliable": audio_language_reliable(lang, evidence),
+        value: DiscoveredTrack = {"language": lang, "language_reliable": audio_language_reliable(lang, evidence),
                  "role": role, "original": original, "default": explicit_default, "source": source,
                  "evidence": evidence, "source_identity": source_identity(source, evidence)}
         # yt-dlp's sorted inventory is authoritative for technical quality.
@@ -584,7 +601,7 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
                                 if source.get("url") not in represented)
     else:
         subtitle_entries = [(key, copy.deepcopy(source), None) for key, source in raw_sources]
-    subtitles = []
+    subtitles: list[DiscoveredTrack] = []
     seen = set()
     for raw_key, source, rendition in subtitle_entries:
         source["http_headers"] = headers(source.get("http_headers") or request_headers)
@@ -639,9 +656,8 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
     subtitles = [item for item in subtitles if not item.get("quarantine_reason")]
     if not 1 <= len(audio) <= 15 or len(subtitles) > MAX_TRACKS:
         raise ArteError("Track selection requires between one and fifteen admissible audios and bounded subtitles")
-    private = {"audio": {}, "subtitles": {}, "excluded": excluded, "quarantined": quarantined,
-               "catalogue_policy": CATALOGUE_POLICY, "raw_plan_digest": canonical_digest(plan)}
-    public = {"version": 1, "policy": POLICY, "audio": [], "subtitles": []}
+    private_tracks: dict[str, dict[str, DiscoveredTrack]] = {"audio": {}, "subtitles": {}}
+    public_tracks = {}
     for kind, items in (("audio", audio), ("subtitles", subtitles)):
         counts = {}
         for item in items:
@@ -663,19 +679,20 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
                 raise ArteError("Normalized track identifier is invalid")
             item["id"] = key
             item["label"] = title
-            private[kind][key] = item
-            public[kind].append(public_track(item))
-    for items in (public["audio"], public["subtitles"]):
-        items.sort(key=lambda item: (not item.get("original", False), item["language"], item["role"], item["id"]))
+            private_tracks[kind][key] = item
+        ordered = sorted(items, key=lambda item: (not item.get("original", False), item["language"], item["role"], item["id"]))
+        public_tracks[kind] = [public_track(item) for item in ordered]
+    public = {"version": 1, "policy": POLICY, **public_tracks}
     public["id"] = canonical_digest({"catalogue_policy": CATALOGUE_POLICY,
                                      "media": {key: plan.get(key) for key in ("id", "extractor", "extractor_key")},
                                      "tracks": public,
-                                     "sources": {kind: {key: value["source_identity"] for key, value in private[kind].items()} for kind in ("audio", "subtitles")}})
-    public["_private"] = private
+                                     "sources": {kind: {key: value["source_identity"] for key, value in rows.items()} for kind, rows in private_tracks.items()}})
+    public["_private"] = {**private_tracks, "excluded": excluded, "quarantined": quarantined,
+                          "catalogue_policy": CATALOGUE_POLICY, "raw_plan_digest": canonical_digest(plan)}
     return public
 
 
-def public_track(item: dict) -> dict:
+def public_track(item: Mapping[str, object]) -> dict[str, object]:
     return {field: item[field] for field in ("id", "label", "language", "language_reliable",
             "role", "original", "forced", "default") if field in item}
 
@@ -910,9 +927,11 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     video_evidence = own_evidence(video)
     selected_formats = [video]
     selected_subs = {}
-    sources = {"video": {"source": video, "evidence": video_evidence}, "audio": [], "subtitles": [], "subtitle_aliases": removed}
+    source_tracks: dict[str, list[dict[str, object]]] = {"audio": [], "subtitles": []}
+    expected_tracks: dict[str, list[dict[str, object]]] = {"audio": [], "subtitles": []}
+    sources = {"video": {"source": video, "evidence": video_evidence}, **source_tracks, "subtitle_aliases": removed}
     expected = {"version": 1, "policy": POLICY, "video": {"format_id": video["format_id"], "source_identity": source_identity(video, video_evidence),
-                "duration": duration(video.get("duration")) or duration(plan.get("duration"))}, "audio": [], "subtitles": [],
+                "duration": duration(video.get("duration")) or duration(plan.get("duration"))}, **expected_tracks,
                 "selection_digest": canonical_digest(selection), "requested_selection_digest": canonical_digest(requested_selection)}
     for kind in ("audio", "subtitles"):
         for key in selection[kind]:
@@ -932,8 +951,8 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
                 target["forced"] = role == "forced"
                 source["name"] = entry["label"]
                 selected_subs[key] = [source]
-            expected[kind].append(target)
-            sources[kind].append(entry)
+            expected_tracks[kind].append(target)
+            source_tracks[kind].append(entry)
     if len({item["format_id"] for item in selected_formats}) != len(selected_formats):
         raise ArteError("Selected formats do not have distinct identifiers")
     # Build one complete root: stale selected-download delta fields must not
@@ -954,8 +973,8 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
                                 "catalogue_policy": CATALOGUE_POLICY,
                                 "requested_selection": requested_selection, "subtitle_aliases": aliases,
                                 "sources": {"video": expected["video"]["source_identity"],
-                                            "audio": [item["source_identity"] for item in expected["audio"]],
-                                            "subtitles": [item["source_identity"] for item in expected["subtitles"]]},
+                                            "audio": [item["source_identity"] for item in expected_tracks["audio"]],
+                                            "subtitles": [item["source_identity"] for item in expected_tracks["subtitles"]]},
                                 "postprocess": "srt-reference-copyts-mkv-v2",
                                 "subtitle_policy": "webvtt-source-cues-mpegts-v1"}
     result["requested_downloads"] = [{"format_id": result["format_id"], "requested_formats": selected_formats,
