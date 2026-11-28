@@ -846,7 +846,11 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     resolved, selection, removed, aliases = resolve_subtitles(private, selection, fetch or Fetcher())
     private["subtitles"] = resolved
     root = selected_root(plan)
-    original_formats = root.get("requested_formats") or [root]
+    original_formats = root.get("requested_formats")
+    if original_formats is not None and (
+            not isinstance(original_formats, list) or any(not isinstance(item, dict) for item in original_formats)):
+        raise ArteError("Selected formats must be an array of objects.")
+    original_formats = original_formats or [root]
     videos = [item for item in original_formats if item.get("vcodec") not in (None, "none")]
     if len(videos) != 1 or videos[0].get("acodec") not in (None, "none"):
         raise ArteError("Selection requires one separately selectable main video")

@@ -947,6 +947,49 @@ class PrivateHandoffTests(unittest.TestCase):
                 ARTE.read_json(alias)
             self.assertFalse(list(Path(directory).glob(".arte-state-*")))
 
+    def test_apply_validates_selected_format_objects_before_video_filter(self):
+        plan, _ = raw_fixture()
+        video, audio = plan["requested_downloads"][0]["requested_formats"]
+        for source in (video, audio):
+            source.pop("manifest_url")
+        plan["formats"] = [video, audio]
+        plan["subtitles"] = {}
+        cases = [
+            ("objects", {"requested_formats": [video, audio]}, True),
+            ("omitted", {}, True),
+            ("null", {"requested_formats": None}, True),
+            ("empty-list", {"requested_formats": []}, True),
+            ("first-integer", {"requested_formats": [1]}, False),
+            ("last-integer", {"requested_formats": [video, 1]}, False),
+            ("object", {"requested_formats": {"bad": 1}}, False),
+            ("empty-text", {"requested_formats": ""}, False),
+        ]
+        for label, selected, valid in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="arte-delta.") as directory:
+                root = Path(directory)
+                plan["requested_downloads"] = [{**video, **selected}]
+                ARTE.write_json(root / "plan", plan)
+                command = [sys.executable, "-IB", str(ROOT / "private-art-tracks.py")]
+                for step in (["catalogue", "--plan", "plan", "--output", "catalogue"],
+                             ["select", "--catalogue", "catalogue", "--audio-mode", "auto",
+                              "--subtitle-mode", "none", "--output", "selection"]):
+                    prepared = subprocess.run(command + step, cwd=root, capture_output=True)
+                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                result = subprocess.run(command + [
+                    "apply", "--plan", "plan", "--catalogue", "catalogue", "--selection", "selection",
+                    "--output", "applied", "--expectation", "expected", "--options", "options",
+                ], cwd=root, capture_output=True)
+                outputs = [root / name for name in ("applied", "expected", "options")]
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(all(path.is_file() for path in outputs))
+                    self.assertEqual(ARTE.read_json(outputs[1])["video"]["format_id"], video["format_id"])
+                else:
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertEqual(result.stderr, b"[TRACK_SELECTION] Selected formats must be an array of objects.\n")
+                    self.assertFalse(any(path.exists() for path in outputs))
+
     def test_duplicate_json_fields_rejected(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
             path = Path(directory) / "state.json"
