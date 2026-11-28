@@ -3312,6 +3312,7 @@ def stopped(_number, _frame):
     if mode == 'success-message': print('Download completed successfully.')
     raise SystemExit(143)
 signal.signal(signal.SIGTERM, stopped)
+(root / 'engine-term-ready').write_text('ready')
 if mode == 'absent': (root / 'ready').write_text(str(child.pid))
 while True: signal.pause()
 ''')
@@ -3369,6 +3370,8 @@ while True: signal.pause()
             self.observer.child(process)
             if mode == 'premature':
                 return process
+            # The consumer and the engine publish readiness independently.
+            self.wait_file('engine-term-ready', process)
             consumer = int(self.wait_file('ready', process))
             row = self.observer.stat(consumer)
             if row is not None and mode != 'absent':
@@ -3942,11 +3945,15 @@ while ! recover_worker_pgid "$WORKER_PID"; do
     sleep .01
 done
 trap 'stop_worker || exit 125; exit 143' TERM
+printf ready >"$FIXTURE_ROOT/gui-term-ready"
 wait "$WORKER_PID"
 ''')
             arguments = ['bash', str(wrapper), str(source), str(self.root), *arguments]
         p = self.launch(arguments)
         self.wait_file('ready', p)
+        if gui:
+            # The probe consumer can start before the GUI wrapper installs its trap.
+            self.wait_file('gui-term-ready', p)
         self.assertTrue((self.root / 'probe.json').exists())
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
