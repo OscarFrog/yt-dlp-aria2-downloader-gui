@@ -3707,6 +3707,10 @@ while True: signal.pause()
         witness.before_signal = corrupt_signal
         try:
             with ExitStack() as patches:
+                terminal = None
+                if mode in ('published', 'success-message'):
+                    terminal = patches.enter_context(mock.patch.object(
+                        witness, 'verify_completed', wraps=witness.verify_completed))
                 if late_inventory:
                     patches.enter_context(mock.patch.object(
                         module, 'direct_children', side_effect=lambda: original_children() & {
@@ -3746,6 +3750,21 @@ while True: signal.pause()
             else:
                 self.assertIsNotNone(failure, 'HLS witness accepted an invalid cancellation')
                 self.assertFalse(witness.completed)
+                if terminal is not None:
+                    terminal.assert_called_once()
+                    engine_process, stdout, _stderr = terminal.call_args.args
+                    self.assertIs(engine_process, process_holder[0])
+                    self.assertEqual(engine_process.returncode, 143)
+                    self.assertTrue(observed)
+                    self.assertIs(type(failure), AssertionError)
+                    if mode == 'published':
+                        self.assertEqual(str(failure), 'HLS cancellation published a successful result')
+                        self.assertTrue(witness.result.is_file(), 'HLS fixture result was not published')
+                        self.assertEqual(witness.result.read_bytes(), b'unexpected successful publication')
+                    else:
+                        self.assertEqual(str(failure), 'HLS cancellation reported a successful download')
+                        self.assertIn(b'Download completed successfully.', stdout.splitlines(),
+                                      'HLS fixture success message was not emitted')
                 if mode == 'premature':
                     engine_process, = process_holder
                     self.assertEqual(int((self.root / 'ready').read_text()), engine_process.pid)
@@ -4358,20 +4377,47 @@ REUSE_CURRENT_SESSION=false
 trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
 trap 'signal_download_worker KILL' USR1
-kill() {
-    builtin kill "$@"
-    if [[ $1 == -KILL && ${3:-} == "-${DOWNLOAD_WORKER_PGID}" ]]; then
-        # Let Bash reap the main sentinel before another authorization check.
-        # Escalation of other groups must already have happened at this point.
-        sleep .1
-    fi
-}
-run_supervised_command python3 "$3" --timeout 30 --grace 20 -- python3 "$2/consumer.py"
+run_supervised_command python3 "$2/observe-force.py" "$3" --timeout 30 --grace 20 -- python3 "$2/consumer.py"
 exit "$DOWNLOAD_STATUS"
+''')
+        # Pin the outer sentinel before the timed helper starts its private
+        # consumer. Record its state on both sides of the first successful
+        # KILL of that exact consumer, while the timed helper is still alive.
+        (self.root / 'observe-force.py').write_text(r'''import os, re, runpy, select, signal, sys
+from pathlib import Path
+from unittest import mock
+root = Path(__file__).parent
+source = sys.argv.pop(1)
+sentinel = os.getsid(0)
+sentinel_fd = os.pidfd_open(sentinel)
+send = signal.pidfd_send_signal
+
+def observe(descriptor, number, *args):
+    evidence = root / 'force-order'
+    if number == signal.SIGKILL and not evidence.exists() and (root / 'ready').exists():
+        fields = Path(f'/proc/self/fdinfo/{descriptor}').read_text()
+        target = re.search(r'^Pid:[ \t]+([0-9]+)$', fields, re.M)
+        if target and target[1] == (root / 'ready').read_text():
+            before = not select.select([sentinel_fd], [], [], 0)[0]
+            result = send(descriptor, number, *args)
+            after = not select.select([sentinel_fd], [], [], 0)[0]
+            evidence.write_text(f'{sentinel} {target[1]} {int(before)} {int(after)}')
+            return result
+    return send(descriptor, number, *args)
+
+try:
+    with mock.patch.object(signal, 'pidfd_send_signal', observe):
+        runpy.run_path(source, run_name='__main__')
+finally:
+    os.close(sentinel_fd)
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root),
                          str(PROJECT / 'private-process-supervisor.py')])
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
+        supervisor = observer.current_process(consumer)['parent']
+        sentinel = os.getsid(supervisor)
+        self.assertNotEqual(sentinel, os.getsid(consumer))
+        self.assertNotEqual(sentinel, os.getsid(p.pid))
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
@@ -4379,6 +4425,12 @@ exit "$DOWNLOAD_STATUS"
         out, err = self.finish(p)
         self.assertEqual(p.returncode, 143, (out, err))
         self.assertFalse(self.sample_consumers()['live'], 'CLI lost subgroup authority before escalation')
+        evidence = self.root / 'force-order'
+        self.assertTrue(evidence.is_file(), 'timed KILL of the admitted consumer was not observed')
+        identity, target, before, after = evidence.read_text().split()
+        self.assertEqual((identity, target), (str(sentinel), str(consumer)))
+        self.assertEqual(before, '1', 'outer sentinel had already exited before consumer escalation')
+        self.assertEqual(after, '1', 'outer sentinel exited during observation of consumer escalation')
 
     def test_gui_stops_timeout_subgroup_after_leader_exit(self):
         self.child(resistant=True)

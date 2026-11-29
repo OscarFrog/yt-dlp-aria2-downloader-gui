@@ -465,10 +465,19 @@ test_oversized_marker() {
         "${custom_data}/${APP_ID}/runtime/valuable"
     touch "${custom_data}/${APP_ID}/runtime/valuable/keep"
     printf -v oversized_marker '%*s' 5000 ''
+    # A syntactically valid absolute marker distinguishes the size refusal
+    # from ordinary path rejection when the producer exceeds the byte limit.
+    oversized_marker="${custom_data}/${oversized_marker// /x}"
     printf '%s\n' "${oversized_marker}" >"${marker}"
     chmod 600 -- "${marker}"
 
-    bash "${HELPER}" --user-home "${home}"
+    assert_status_split 0 'oversized marker cleanup completes' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        "ignoring invalid or multi-line runtime location marker: ${marker}" \
+        'oversized marker is rejected before its path is admitted'
+    assert_text_not_contains "${ASSERT_STDERR}" "${oversized_marker}" \
+        'oversized marker contents are excluded from diagnostics'
     assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
 }
 

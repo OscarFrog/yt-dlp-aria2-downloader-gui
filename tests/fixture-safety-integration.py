@@ -67,6 +67,51 @@ class FixtureSafetyTests(unittest.TestCase):
     def root(self):
         return Path(self.observed.read_text())
 
+    def test_media_fixture_admission_and_failed_setup_leave_no_scratch(self):
+        fixtures = (
+            ('ffmpeg-real-progress', 'FFMPEG_REAL_PROGRESS_WAIT_SECONDS', 120),
+            ('hls-remux-duration', 'HLS_ENGINE_TIMEOUT_SECONDS', 300),
+        )
+        # These checks stop before decoding any media, including on a host
+        # using stand-ins for the two optional media executables.
+        binary = self.base / 'media-admission-bin'
+        binary.mkdir()
+        for tool in ('ffmpeg', 'ffprobe'):
+            executable = binary / tool
+            executable.write_text('#!/bin/sh\nexit 97\n')
+            executable.chmod(0o700)
+        for suite, name, maximum in fixtures:
+            entry = SOURCE_ROOT / 'tests' / f'{suite}-integration.sh'
+            for value in ('invalid', str(maximum + 1)):
+                with self.subTest(suite=suite, value=value), tempfile.TemporaryDirectory(dir=self.tmp) as scratch:
+                    env = dict(self.environment, TMPDIR=scratch, PATH=f"{binary}:{os.defpath}")
+                    env[name] = value
+                    result = subprocess.run(['bash', str(entry)], env=env, capture_output=True,
+                                            text=True, timeout=5)
+                    self.assertEqual(result.returncode, 64)
+                    reason = (f'{name} must be an integer between' if value == 'invalid'
+                              else f'{name} must be between')
+                    self.assertIn(reason, result.stderr)
+                    self.assertEqual(list(Path(scratch).iterdir()), [])
+
+        # The first HLS setup command follows mktemp. Refuse it there and
+        # require both its own status and the caller's removal of the root.
+        mkdir = binary / 'mkdir'
+        mkdir.write_text('#!/bin/sh\n[ "$#" = 5 ] && [ "$1" = -p ] && [ "$2" = -- ] || exit 97\n'
+                         'root=${3%/bin}\n[ "${root%/*}" = "$TMPDIR" ] && [ -d "$root" ] '
+                         '&& [ ! -L "$root" ] && [ "$3" = "$root/bin" ] '
+                         '&& [ "$4" = "$root/runtime" ] && [ "$5" = "$root/source" ] || exit 98\n'
+                         'printf "%s\\n" "injected HLS setup failure" >&2\nexit 72\n')
+        mkdir.chmod(0o700)
+        with tempfile.TemporaryDirectory(dir=self.tmp) as scratch:
+            env = dict(self.environment, TMPDIR=scratch, PATH=f"{binary}:{os.defpath}",
+                       HLS_ENGINE_TIMEOUT_SECONDS='5')
+            result = subprocess.run(['bash', str(SOURCE_ROOT / 'tests/hls-remux-duration-integration.sh')],
+                                    env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 72)
+            self.assertEqual(result.stderr, 'injected HLS setup failure\n')
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
     def assert_foreign_preserved(self):
         self.assertEqual(self.sentinel.read_bytes(), b"unrelated data\x00\xff\n")
         current = self.sentinel.stat()

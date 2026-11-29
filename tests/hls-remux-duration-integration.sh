@@ -19,8 +19,7 @@ for command_name in cp ffmpeg ffprobe find grep mktemp realpath setsid stat time
     }
 done
 
-TEST_ROOT=$(mktemp -d)
-readonly TEST_ROOT
+TEST_ROOT=''
 ENGINE_TIMEOUT_SECONDS=${HLS_ENGINE_TIMEOUT_SECONDS:-60}
 [[ ${ENGINE_TIMEOUT_SECONDS} =~ ^[0-9]{1,3}$ ]] || {
     printf 'Error: HLS_ENGINE_TIMEOUT_SECONDS must be an integer between 1 and 300.\n' >&2
@@ -32,14 +31,12 @@ ENGINE_TIMEOUT_SECONDS=$((10#${ENGINE_TIMEOUT_SECONDS}))
     exit 64
 }
 readonly ENGINE_TIMEOUT_SECONDS
-MOCK_BIN="${TEST_ROOT}/bin"
-RUNTIME_DIR="${TEST_ROOT}/runtime"
-mkdir -p -- "${MOCK_BIN}" "${RUNTIME_DIR}" "${TEST_ROOT}/source"
-chmod 700 -- "${RUNTIME_DIR}"
 
 cleanup() {
     trap - EXIT HUP INT TERM
-    rm -rf -- "${TEST_ROOT}" || true
+    if [[ -n ${TEST_ROOT} ]]; then
+        rm -rf -- "${TEST_ROOT}" || true
+    fi
 }
 
 run_case() {
@@ -371,6 +368,13 @@ main() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
+    TEST_ROOT=$(mktemp -d)
+    readonly TEST_ROOT
+    MOCK_BIN="${TEST_ROOT}/bin"
+    RUNTIME_DIR="${TEST_ROOT}/runtime"
+    mkdir -p -- "${MOCK_BIN}" "${RUNTIME_DIR}" "${TEST_ROOT}/source"
+    chmod 700 -- "${RUNTIME_DIR}"
 
     prepare_hls_media_fixtures
     prepare_hls_runtime_mocks

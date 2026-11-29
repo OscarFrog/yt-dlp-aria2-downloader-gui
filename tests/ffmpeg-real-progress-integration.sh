@@ -20,8 +20,7 @@ for command_name in awk ffmpeg ffprobe grep mktemp sleep tail; do
     }
 done
 
-TEST_ROOT=$(mktemp -d)
-readonly TEST_ROOT
+TEST_ROOT=''
 WORKER_PID=''
 MONITOR_PID=''
 WAIT_SECONDS=${FFMPEG_REAL_PROGRESS_WAIT_SECONDS:-20}
@@ -46,7 +45,9 @@ cleanup() {
         kill -TERM -- "${WORKER_PID}" 2>/dev/null || true
         wait "${WORKER_PID}" 2>/dev/null || true
     fi
-    rm -rf -- "${TEST_ROOT}" || true
+    if [[ -n ${TEST_ROOT} ]]; then
+        rm -rf -- "${TEST_ROOT}" || true
+    fi
 }
 
 create_real_ffmpeg_fixture() {
@@ -262,6 +263,9 @@ main() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
+    TEST_ROOT=$(mktemp -d)
+    readonly TEST_ROOT
 
     # The three stability runs consume the same immutable input. Building and
     # probing that fixture once preserves three independent FFmpeg/monitor

@@ -222,6 +222,86 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
 
 
 
+# The real-event launcher selects these paths independently of its event file.
+# A TERM can reach stopping-owner before its progress process starts.
+NATIVE_DIALOG_ACTIONS = {
+    'entry-window-close': {'entry': 'window-close'}, 'entry-cancel': {'entry': 'cancel'},
+    'cycle0-A': {'info': 'window-close'}, 'cycle1-A': {'info': 'window-close'},
+    'cycle0-B': {'question': 'window-close'}, 'cycle0-C': {'question': 'window-close'},
+    'cycle1-C': {'question': 'window-close'},
+    'new-download': {'question': 'new-download', 'entry': 'window-close'},
+    'stopping-owner': {},
+}
+NATIVE_PROGRESS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', 'new-download'}
+NATIVE_PROGRESS_ACTIONS = {'cycle0-A': 'window-close', 'cycle1-A': 'cancel'}
+
+
+def validate_native_dialogs(rows, labels):
+    """Reconcile native requests, responses and post-cleanup receipts after the selected GUIs exit."""
+    expected = {f'qualification:{label}:{kind}': action for label in labels
+                for kind, action in NATIVE_DIALOG_ACTIONS[label].items()}
+    progress = {f'qualification:{label}:progress' for label in labels & NATIVE_PROGRESS}
+    optional = {'qualification:stopping-owner:progress'} if 'stopping-owner' in labels else set()
+    gestures = {f'qualification:{label}:progress': action for label, action in NATIVE_PROGRESS_ACTIONS.items()
+                if label in labels}
+    steps = ('dialog-request', 'input-action', 'dialog-action-complete', 'dialog-result', 'adapter-completed')
+    require(rows and isinstance(rows[0], dict) and rows[0].get('event') == 'keyboard-readiness-before-dialogs',
+            'native keyboard readiness missing')
+    keyboard = rows[0]
+    pairs, attempts = keyboard.get('completed_pairs'), keyboard.get('attempts')
+    require(keyboard.get('title') == 'qualification:keyboard-readiness' and
+            type(pairs) is int and type(attempts) is int and 2 <= pairs <= attempts,
+            'native keyboard readiness incomplete')
+    owners, chains, targets, execs, inputs = {}, {}, {}, {}, {}
+    for row in rows[1:]:
+        require(isinstance(row, dict), 'invalid native dialog event')
+        ev, title, stamp = row.get('event'), row.get('title'), row.get('monotonic_ns')
+        require(type(title) is str and type(stamp) is int and stamp > 0, 'invalid native dialog identity')
+        require(ev not in ('adapter-failed-before-rescue', 'adapter-cleanup-failed'),
+                'native adapter reported a failure')
+        if ev == 'input-action':
+            require(type(row.get('window')) is int and row['window'] > 0 and row.get('real_window') is True
+                    and row.get('human_gesture') is False, 'native action target')
+            if 'invocation' not in row:
+                require(title in gestures and title not in inputs and row.get('action') == gestures[title],
+                        'unexpected native progress gesture')
+                inputs[title] = stamp
+                continue
+        token = row.get('invocation')
+        require(type(token) is str and re.fullmatch('[0-9a-f]{32}', token), 'invalid native invocation')
+        if ev in ('dialog-request', 'dialog-exec-request'):
+            require(token not in owners, 'duplicate native invocation')
+            owners[token] = title
+        if ev == 'dialog-exec-request':
+            require(title in progress | optional and title not in execs, 'unexpected native exec request')
+            execs[title] = stamp
+            continue
+        require(title in expected, 'unexpected native dialog')
+        chain = chains.setdefault(title, [])
+        require(len(chain) < len(steps) and ev == steps[len(chain)] and owners.get(token) == title
+                and (not chain or chain[-1][0] == token and chain[-1][1] <= stamp),
+                'native dialog event sequence')
+        if ev in ('dialog-request', 'input-action', 'dialog-action-complete'):
+            require(row.get('action') == expected[title], 'native dialog action')
+        if ev == 'input-action':
+            targets[title] = row['window']
+        elif ev == 'dialog-action-complete':
+            require(type(row.get('window')) is int and row['window'] == targets[title], 'native action target')
+        elif ev == 'dialog-result':
+            new_download = expected[title] == 'new-download'
+            require(type(row.get('status')) is int and row['status'] in ((0, 1) if new_download else (1,))
+                    and row.get('selected_new_download') is new_download, 'native dialog response')
+        chain.append((token, stamp))
+    require(chains.keys() == expected.keys(), 'expected native dialog request missing')
+    require(all(len(chain) == len(steps) for chain in chains.values()), 'native dialog acknowledgement missing')
+    require(progress <= execs.keys(), 'expected native progress request missing')
+    require(inputs.keys() == gestures.keys() and all(execs[title] <= stamp for title, stamp in inputs.items()),
+            'native progress gesture missing or out of order')
+    if 'new-download' in labels:
+        require(chains['qualification:new-download:question'][-1][1] <=
+                chains['qualification:new-download:entry'][0][1], 'native restart dialog order')
+
+
 # The CI fixture has two coordination roots and the scripted-dialog matrix.
 # Enumerate the expected children independently of whichever files survived.
 CI_CHILDREN = {
@@ -821,14 +901,12 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             terminal_observation(obs.sample())
 
         if dialogs is not None:
+            completed_gui = set()
             for label in ('entry-window-close', 'entry-cancel'):
                 finish(launch(label, gui=True), check_media=False)
+                completed_gui.add(label)
                 outcomes = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-                require(any(row.get('event') == 'dialog-result' and row['status'] == 1
-                            and row['title'] == f'qualification:{label}:entry' for row in outcomes),
-                        f'{label} did not return a real dialog cancellation result')
-                require(not any(row.get('event') == 'adapter-failed-before-rescue' for row in outcomes),
-                        'event injection failed before the graphical verdict')
+                validate_native_dialogs(outcomes, completed_gui)
 
         # GUI/GUI and GUI/CLI share every HOME/XDG/runtime root, plus destination.
         for cycle, modes in enumerate(((True, True, True), (True, False, True), (False, False, False))):
@@ -877,10 +955,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             require((root / 'new-download.new-download').is_file(),
                     'real completion dialog did not restart the GUI')
             dialog_events = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-            require(any(row['title'] == 'qualification:new-download:entry'
-                        and row.get('event') == 'dialog-result' and row['status'] == 1
-                        for row in dialog_events),
-                    'New download did not present a new real entry dialog')
+            validate_native_dialogs(dialog_events, set(NATIVE_DIALOG_ACTIONS) - {'stopping-owner'})
 
         # Distinct URLs with identical reserved filenames conflict in two CLIs;
         # a path alias and a different XDG_RUNTIME_DIR still use the same inode.
@@ -1029,8 +1104,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns), 'external identity changed')
         if dialogs is not None:
             outcomes = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-            require(not any(row.get('event') == 'adapter-failed-before-rescue' for row in outcomes),
-                    'an event adapter failure cannot be converted into a passing graphical verdict')
+            validate_native_dialogs(outcomes, set(NATIVE_DIALOG_ACTIONS))
         else:
             for label, *_ in processes:
                 trace = root / (label + '.dialogs.log')

@@ -11,23 +11,11 @@ const MEMORY_MAX: usize = 8 * 1024 * 1024;
 pub fn snapshot(root: &Dir) -> Result<Census> {
     let mut rows = Census::new();
     for pid in root.ids()? {
-        match stat(root, pid, None) {
-            Ok(row) => {
-                rows.insert(pid, row);
-            }
-            Err(e) if e.vanished() => {
-                // A stale stat read is not an absence proof. Resolve the numeric
-                // entry once, without replacing the missing observation.
-                match root.id(pid, "group_open") {
-                    Err(gone) if gone.vanished() => (),
-                    Ok(dir) => {
-                        let _ = dir.close();
-                        return Err(e.at(pid, pid, 0));
-                    }
-                    Err(_) => return Err(e.at(pid, pid, 0)),
-                }
-            }
-            Err(e) => return Err(e.at(pid, pid, 0)),
+        let row = snapshot_row(pid, stat(root, pid, None), || {
+            root.id(pid, "group_open").and_then(Dir::close)
+        })?;
+        if let Some(row) = row {
+            rows.insert(pid, row);
         }
     }
     if !rows.contains_key(&std::process::id()) {
@@ -35,6 +23,32 @@ pub fn snapshot(root: &Dir) -> Result<Census> {
     }
     Ok(rows)
 }
+// A missing read is confirmed only by a clean second disappearance. A
+// successful reopen still means that the original observation is missing.
+fn confirm_disappearance(mut first: Fault, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+    if first.vanished() {
+        match confirm() {
+            Err(second) if second.vanished() => return Ok(()),
+            Err(second) => first.secondary_close |= second.secondary_close || second.op == "close",
+            Ok(()) => (),
+        }
+    }
+    Err(first)
+}
+
+fn snapshot_row(
+    pid: u32,
+    row: Result<Row>,
+    reopen: impl FnOnce() -> Result<()>,
+) -> Result<Option<Row>> {
+    match row {
+        Ok(row) => Ok(Some(row)),
+        Err(first) => confirm_disappearance(first, reopen)
+            .map(|()| None)
+            .map_err(|e| e.at(pid, pid, 0)),
+    }
+}
+
 pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
     let group = root.id(pid, "group_open")?;
     let r = match tid {
@@ -178,7 +192,14 @@ fn recheck<T>(
     }
     match read() {
         Ok(value) => Ok(Some(value)),
-        Err(e) if eligible(&e) && ended() == Ok(true) => Ok(None),
+        Err(e) if eligible(&e) => match ended() {
+            Ok(true) => Ok(None),
+            Ok(false) => Err(first),
+            Err(last) => {
+                first.secondary_close |= last.secondary_close || last.op == "close";
+                Err(first)
+            }
+        },
         Err(e) => {
             first.secondary_close |= e.secondary_close || e.op == "close";
             Err(first)
@@ -833,20 +854,31 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     }
 }
 pub fn quiescent(root: &Dir, pid: u32, start: u64) -> Result<bool> {
-    let row = match stat(root, pid, None) {
+    quiescent_after_stat(
+        start,
+        stat(root, pid, None),
+        |row| Group::bind(root, row, "registered"),
+        || stat(root, pid, None),
+    )
+}
+
+fn quiescent_after_stat(
+    start: u64,
+    row: Result<Row>,
+    bind: impl FnOnce(Row) -> Result<Group>,
+    read_again: impl FnOnce() -> Result<Row>,
+) -> Result<bool> {
+    let row = match row {
         Err(e) if e.vanished() => return Ok(true),
         r => r?,
     };
     if row.start != start {
         return Ok(true);
     }
-    let g = match Group::bind(root, row, "registered") {
-        Err(e) if e.vanished() && stat(root, pid, None).is_err_and(|f| f.vanished()) => {
-            return Ok(true);
-        }
-        r => r?,
-    };
-    checked(g.fd.ready(), g.close())
+    match bind(row) {
+        Ok(g) => checked(g.fd.ready(), g.close()),
+        Err(first) => confirm_disappearance(first, || read_again().map(|_| ())).map(|()| true),
+    }
 }
 
 // Mounted by the native launcher from one delegated application leaf. The
@@ -890,6 +922,123 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn last_exit_check_keeps_the_first_fault_and_failed_cleanup() {
+        let first = Fault::new("cmdline_open", ENOENT);
+        let operations = ["cmdline_open", "stat"];
+        for second in [
+            Err(Fault::new("close", EIO)),
+            checked::<bool>(
+                Err(Fault::new("stat", ESRCH)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let calls = Cell::new(0);
+            let retried = Cell::new(false);
+            let error = recheck(
+                first.clone(),
+                &operations,
+                &retried,
+                || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        Ok(false)
+                    } else {
+                        second.clone()
+                    }
+                },
+                || Err::<(), _>(Fault::new("stat", ESRCH)),
+            )
+            .unwrap_err();
+            assert_eq!(calls.get(), 2);
+            assert!(retried.get());
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno), ("cmdline_open", ENOENT));
+            assert!(error.secondary_close);
+            assert!(!error.vanished());
+        }
+    }
+
+    #[test]
+    fn snapshot_refuses_a_close_error_while_confirming_absence() {
+        let pid = 17;
+        let first = Fault::new("stat", ESRCH);
+        let flagged = checked::<Row>(Err(first.clone()), Err(Fault::new("close", EIO)));
+        let error =
+            snapshot_row(pid, flagged, || panic!("failed cleanup cannot be retried")).unwrap_err();
+        assert_eq!(error.sequence, first.sequence);
+        assert_eq!((error.op, error.errno, error.pid), ("stat", ESRCH, pid));
+        assert!(error.secondary_close);
+
+        for confirmation in [
+            Err(Fault::new("close", EIO)),
+            Err(Fault::new("close", ENOENT)),
+            checked::<()>(
+                Err(Fault::new("group_open", ENOENT)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let first = Fault::new("stat", ESRCH);
+            let error = snapshot_row(pid, Err(first.clone()), || confirmation).unwrap_err();
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno, error.pid), ("stat", ESRCH, pid));
+            assert!(error.secondary_close);
+        }
+        assert_eq!(
+            snapshot_row(pid, Err(first), || Err(Fault::new("group_open", ENOENT))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn quiescence_refuses_a_close_error_while_confirming_absence() {
+        let row = Row {
+            pid: 17,
+            state: b'S',
+            parent: 1,
+            group: 17,
+            session: 17,
+            start: 42,
+            flags: 0,
+        };
+        let first = Fault::new("stat", ENOENT);
+        let flagged = checked::<Row>(Err(first.clone()), Err(Fault::new("close", EIO)));
+        let error = quiescent_after_stat(
+            row.start,
+            flagged,
+            |_| panic!("failed cleanup cannot bind"),
+            || panic!("failed cleanup cannot be retried"),
+        )
+        .unwrap_err();
+        assert_eq!(error.sequence, first.sequence);
+        assert!(error.secondary_close);
+
+        for second in [
+            Err(Fault::new("close", EIO)),
+            Err(Fault::new("close", ESRCH)),
+            checked::<Row>(
+                Err(Fault::new("stat", ESRCH)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let first = Fault::new("pidfd_open", ENOENT);
+            let error = quiescent_after_stat(row.start, Ok(row), |_| Err(first.clone()), || second)
+                .unwrap_err();
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno), ("pidfd_open", ENOENT));
+            assert!(error.secondary_close);
+        }
+        assert_eq!(
+            quiescent_after_stat(
+                row.start,
+                Ok(row),
+                |_| Err(first),
+                || Err(Fault::new("stat", ESRCH))
+            ),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn engine_projection_requires_complete_post_exec_arguments_and_preserves_positive_prefixes() {

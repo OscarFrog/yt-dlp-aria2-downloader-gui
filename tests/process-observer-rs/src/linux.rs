@@ -84,7 +84,7 @@ impl Fault {
         Self::new(op, e.raw_os_error().unwrap_or(EIO))
     }
     pub fn vanished(&self) -> bool {
-        matches!(self.errno, ENOENT | ESRCH)
+        self.op != "close" && !self.secondary_close && matches!(self.errno, ENOENT | ESRCH)
     }
     pub fn at(mut self, pid: u32, tid: u32, start: u64) -> Self {
         self.pid = pid;
@@ -733,6 +733,21 @@ mod tests {
     fn incomplete_reads_and_denials_are_never_exit_open_gaps() {
         assert!(Fault::new("group_open", ESRCH).vanished());
         assert!(!Fault::new("cmdline_open", EIO).vanished());
+    }
+    #[test]
+    fn disappearance_requires_successful_cleanup() {
+        for errno in [ENOENT, ESRCH] {
+            assert!(!Fault::new("close", errno).vanished());
+            let first = Fault::new("stat", errno);
+            let clean = checked::<()>(Err(first.clone()), Ok(())).unwrap_err();
+            assert!(clean.vanished());
+            let double =
+                checked::<()>(Err(first.clone()), Err(Fault::new("close", EIO))).unwrap_err();
+            assert_eq!(double.sequence, first.sequence);
+            assert_eq!((double.op, double.errno), ("stat", errno));
+            assert!(double.secondary_close);
+            assert!(!double.vanished());
+        }
     }
     #[test]
     fn first_error_survives_close() {

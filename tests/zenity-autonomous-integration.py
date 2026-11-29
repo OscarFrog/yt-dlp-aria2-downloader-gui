@@ -21,6 +21,8 @@ import sys
 import tempfile
 import threading
 import time
+import re
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -723,6 +725,67 @@ class AdapterFailureTests(unittest.TestCase):
     def success_args(self):
         return ['--question', '--no-markup', '--text=The download is complete.\n\nFile: ' + str(self.final)]
 
+    def test_capture_disposes_only_the_image_allocated_before_xsync_failed(self):
+        for allocated in (True, False):
+            with self.subTest(allocated=allocated):
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.display = object()
+                display.wait_window = mock.Mock(return_value=17)
+                display.x = mock.Mock(spec_set=['XGetWindowAttributes', 'XGetImage', 'XDestroyImage'])
+                image = ctypes.pointer(ADAPTER.Image()) if allocated else ctypes.POINTER(ADAPTER.Image)()
+                display.x.XGetImage.return_value = image
+                primary = RuntimeError('controlled X error')
+                display.synchronize = mock.Mock(side_effect=primary)
+
+                def dimensions(handle, window, pointer):
+                    self.assertIs(handle, display.display)
+                    self.assertEqual(window, 17)
+                    pointer._obj.width = pointer._obj.height = 2
+                    return 1
+
+                display.x.XGetWindowAttributes.side_effect = dimensions
+                with self.assertRaises(RuntimeError) as caught:
+                    display.capture('qualification:fixture:progress', self.record)
+                self.assertIs(caught.exception, primary)
+                display.synchronize.assert_called_once_with()
+                self.assertEqual(display.x.XGetImage.call_count, 1)
+                if allocated:
+                    display.x.XDestroyImage.assert_called_once_with(image)
+                else:
+                    display.x.XDestroyImage.assert_not_called()
+                self.assertEqual(list(self.root.glob('*.ppm')), [])
+
+    def test_session_reaps_all_own_children_if_rescue_evidence_fails(self):
+        receipt = self.root / 'fixture-cleanup.jsonl'
+        receipt.mkdir()
+        for rescue_fails in (False, True):
+            with self.subTest(rescue_fails=rescue_fails):
+                session = ADAPTER.Session.__new__(ADAPTER.Session)
+                session.root = self.root
+                session.original_display = ':previous'
+                session.display = None
+                timed, other = (mock.create_autospec(subprocess.Popen, instance=True, spec_set=True)
+                                for _ in range(2))
+                session.children = [other, timed]
+                timed.poll.return_value = other.poll.return_value = None
+                primary = subprocess.TimeoutExpired(['fixture'], 10)
+                timed.wait.side_effect = [primary, OSError(errno.EIO, 'private rescue') if rescue_fails else 0]
+                other.wait.return_value = 0
+                with mock.patch.dict(os.environ, DISPLAY=':fixture'):
+                    with self.assertRaisesRegex(RuntimeError, 'Dedicated graphical fixture cleanup failed') as caught:
+                        session.close()
+                    self.assertEqual(os.environ['DISPLAY'], ':previous')
+                self.assertIs(caught.exception.__cause__, primary)
+                phases = ['rescue evidence'] + (['child rescue'] if rescue_fails else [])
+                self.assertEqual(caught.exception.__notes__,
+                                 ['Secondary graphical cleanup failure during ' + phase for phase in phases])
+                timed.terminate.assert_called_once_with()
+                timed.kill.assert_called_once_with()
+                self.assertEqual(timed.wait.call_args_list, [mock.call(timeout=10)] * 2)
+                other.terminate.assert_called_once_with()
+                other.wait.assert_called_once_with(timeout=10)
+                other.kill.assert_not_called()
+
     def test_real_live_child_failure_is_recorded_before_rescue(self):
         # The child is genuinely alive until the adapter rescues it. Capturing
         # evidence after terminate would miss the original failing state.
@@ -1104,6 +1167,256 @@ class WindowTitleTests(unittest.TestCase):
         display.x.XGetWindowProperty.side_effect = property_read
         display.x.XFetchName.side_effect = legacy_read
         return display
+
+    def test_multi_dialog_correlates_repeated_titles_and_preserves_missing_results(self):
+        title = 'qualification:cycle0-C:question'
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / 'events.jsonl'
+            env = dict(FIXTURE_AUTONOMOUS='0', FIXTURE_LABEL='cycle0-C',
+                       FIXTURE_REAL_ZENITY='/fixture/zenity', FIXTURE_X11_EVENTS=str(record))
+            for phase in ('window-lookup', 'action-send', 'action-sync', 'response-wait', None):
+                child = mock.create_autospec(subprocess.Popen, instance=True)
+                child.returncode = 1
+                child.communicate.return_value = (b'', None)
+                child.poll.return_value = 1
+                child.stdout = io.BytesIO()
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.display = 11
+                display.x = mock.Mock(spec_set=['XInternAtom', 'XSendEvent', 'XFlush'])
+                display.x.XInternAtom.return_value = 5
+                display.x.XSendEvent.return_value = 1
+                display.wait_window = mock.Mock(return_value=17)
+                display.synchronize = mock.Mock()
+                display.close = mock.Mock()
+                primary = RuntimeError('private injected diagnostic')
+                if phase == 'window-lookup':
+                    display.wait_window.side_effect = primary
+                elif phase == 'action-send':
+                    display.x.XSendEvent.side_effect = primary
+                elif phase == 'action-sync':
+                    display.synchronize.side_effect = primary
+                elif phase == 'response-wait':
+                    child.communicate.side_effect = primary
+                with (mock.patch.dict(os.environ, env),
+                      mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      mock.patch.object(sys, 'stdout', SimpleNamespace(buffer=io.BytesIO()))):
+                    if phase is None:
+                        self.assertEqual(ADAPTER.dialog(['--question']), 1)
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            ADAPTER.dialog(['--question'])
+                        self.assertIs(caught.exception, primary)
+                display.close.assert_called_once_with()
+            content = record.read_text()
+            self.assertNotIn('private injected diagnostic', content)
+            events = [json.loads(line) for line in content.splitlines()]
+            starts = [row for row in events if row['event'] == 'dialog-request']
+            self.assertEqual(len(starts), 5)
+            ids = [row['invocation'] for row in starts]
+            self.assertEqual(len(set(ids)), 5)
+            self.assertTrue(all(re.fullmatch(r'[0-9a-f]{32}', value) for value in ids))
+            for identifier, phase in zip(ids, ('window-lookup', 'action-send', 'action-sync', 'response-wait', None)):
+                rows = [row for row in events if row['invocation'] == identifier]
+                kinds = [row['event'] for row in rows]
+                expected = ['dialog-request']
+                if phase != 'window-lookup':
+                    expected.append('input-action')
+                if phase in ('response-wait', None):
+                    expected.append('dialog-action-complete')
+                expected.append('dialog-result' if phase is None else 'adapter-failed-before-rescue')
+                if phase is None:
+                    expected.append('adapter-completed')
+                self.assertEqual(kinds, expected)
+                self.assertTrue(all(row['title'] == title for row in rows))
+                if phase is not None:
+                    self.assertEqual(rows[-1]['phase'], phase)
+                else:
+                    self.assertEqual(rows[-2]['status'], 1)
+                for row in rows:
+                    if row['event'] in ('input-action', 'dialog-action-complete'):
+                        self.assertEqual(row['window'], 17)
+
+    def test_multi_dialog_retains_primary_reaps_owned_child_and_closes_stdout(self):
+        for mode in ('action', 'poll', 'display-only'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                record = Path(directory) / 'events.jsonl'
+                env = dict(FIXTURE_AUTONOMOUS='0', FIXTURE_LABEL='cycle0-C',
+                           FIXTURE_REAL_ZENITY='/fixture/zenity', FIXTURE_X11_EVENTS=str(record))
+                child = mock.create_autospec(subprocess.Popen, instance=True)
+                child.stdout = mock.Mock(spec_set=['close', 'closed'])
+                child.stdout.closed = False
+                child.returncode = 1
+                child.communicate.return_value = (b'', None)
+                display = mock.create_autospec(ADAPTER.Display, instance=True, spec_set=True)
+                primary = RuntimeError('private-action')
+                close_error = OSError('private-display-close')
+                display.close.side_effect = close_error
+
+                def action(title, choice, path, *, invocation, extra_buttons):
+                    self.assertEqual((title, choice, path, extra_buttons),
+                                     ('qualification:cycle0-C:question', 'window-close', str(record), 0))
+                    if mode == 'action':
+                        invocation['phase'] = 'window-lookup'
+                        raise primary
+                    ADAPTER.record_event(path, event='input-action', title=title, invocation=invocation['id'],
+                                         action=choice, window=17, real_window=True, human_gesture=False)
+                    return 17
+
+                display.action.side_effect = action
+                expected = ['display-close']
+                if mode == 'display-only':
+                    child.poll.return_value = 1
+                    child.stdout.closed = True
+                else:
+                    if mode == 'poll':
+                        child.poll.side_effect = OSError('private-poll')
+                        expected.append('child-poll')
+                    else:
+                        child.poll.return_value = None
+                        child.terminate.side_effect = PermissionError('private-terminate')
+                        expected.append('child-terminate')
+                    child.wait.side_effect = [subprocess.TimeoutExpired(['private'], 10),
+                                              OSError('private-final-wait')]
+                    child.kill.side_effect = PermissionError('private-kill')
+                    child.stdout.close.side_effect = OSError('private-stdout')
+                    expected.extend(['child-wait', 'child-kill', 'child-final-wait', 'stdout-close'])
+                with (mock.patch.dict(os.environ, env),
+                      mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      mock.patch.object(sys, 'stdout', SimpleNamespace(buffer=io.BytesIO()))):
+                    with self.assertRaises((RuntimeError, OSError)) as caught:
+                        ADAPTER.dialog(['--question'])
+                self.assertIs(caught.exception, primary if mode == 'action' else close_error)
+                notes = expected if mode == 'action' else expected[1:]
+                self.assertEqual(getattr(caught.exception, '__notes__', []),
+                                 ['Secondary graphical adapter cleanup failure during ' + phase for phase in notes])
+                display.close.assert_called_once_with()
+                child.poll.assert_called_once_with()
+                if mode == 'display-only':
+                    child.wait.assert_not_called()
+                    child.kill.assert_not_called()
+                    child.stdout.close.assert_not_called()
+                else:
+                    self.assertEqual(child.wait.call_args_list, [mock.call(timeout=10)] * 2)
+                    child.kill.assert_called_once_with()
+                    child.stdout.close.assert_called_once_with()
+                if mode == 'action':
+                    child.terminate.assert_called_once_with()
+                else:
+                    child.terminate.assert_not_called()
+                content = record.read_text()
+                self.assertNotIn('private-', content)
+                rows = [json.loads(line) for line in content.splitlines()]
+                ids = {row['invocation'] for row in rows}
+                self.assertEqual(len(ids), 1)
+                self.assertEqual(rows[-1]['event'], 'adapter-cleanup-failed')
+                self.assertEqual(rows[-1]['phases'], expected)
+                if mode == 'action':
+                    self.assertEqual(rows[-2]['event'], 'adapter-failed-before-rescue')
+                    self.assertEqual(rows[-2]['phase'], 'window-lookup')
+                    self.assertFalse(any(row['event'] == 'dialog-result' for row in rows))
+                else:
+                    self.assertEqual((rows[-2]['event'], rows[-2]['status']), ('dialog-result', 1))
+
+    def test_multi_dialog_acknowledges_clean_resources_before_return(self):
+        for fault in (False, True):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                record = Path(directory) / 'events.jsonl'
+                env = dict(FIXTURE_AUTONOMOUS='0', FIXTURE_LABEL='entry-window-close',
+                           FIXTURE_REAL_ZENITY='/fixture/zenity', FIXTURE_X11_EVENTS=str(record))
+                child = mock.create_autospec(subprocess.Popen, instance=True)
+                child.returncode = 1
+                child.stdout = io.BytesIO()
+                child.communicate.return_value = (b'', None)
+                child.poll.return_value = 1
+                display = mock.create_autospec(ADAPTER.Display, instance=True, spec_set=True)
+                close_error = OSError('private display')
+                if fault:
+                    display.close.side_effect = close_error
+                original = ADAPTER.record_event
+
+                def emit(path, **row):
+                    if row['event'] == 'adapter-completed':
+                        self.assertTrue(child.stdout.closed)
+                        display.close.assert_called_once_with()
+                        child.poll.assert_called_once_with()
+                    if fault and row['event'] == 'adapter-cleanup-failed':
+                        raise OSError('private evidence')
+                    original(path, **row)
+
+                def action(title, choice, path, *, invocation, extra_buttons):
+                    original(path, event='input-action', title=title, action=choice, window=3,
+                             real_window=True, human_gesture=False, invocation=invocation['id'])
+                    return 3
+
+                display.action.side_effect = action
+                with (mock.patch.dict(os.environ, env),
+                      mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      mock.patch.object(ADAPTER, 'record_event', side_effect=emit),
+                      mock.patch.object(sys, 'stdout', SimpleNamespace(buffer=io.BytesIO()))):
+                    if fault:
+                        with self.assertRaises(OSError) as caught:
+                            ADAPTER.dialog(['--entry'])
+                        self.assertIs(caught.exception, close_error)
+                        self.assertEqual(caught.exception.__notes__,
+                                         ['Could not record the private graphical adapter cleanup failure'])
+                    else:
+                        self.assertEqual(ADAPTER.dialog(['--entry']), 1)
+                records = [json.loads(line) for line in record.read_text().splitlines()]
+                self.assertEqual(records[-1]['event'], 'dialog-result' if fault else 'adapter-completed')
+                self.assertEqual(len({row['invocation'] for row in records}), 1)
+                driver = load_module('multi_native_verdict', PROJECT / 'tests/multi-instance-real.py')
+                keyboard = dict(event='keyboard-readiness-before-dialogs',
+                                title='qualification:keyboard-readiness', window=2, attempts=2,
+                                completed_pairs=2, monotonic_ns=1)
+                if fault:
+                    with self.assertRaisesRegex(AssertionError, 'native dialog acknowledgement missing'):
+                        driver.validate_native_dialogs([keyboard, *records], {'entry-window-close'})
+                else:
+                    driver.validate_native_dialogs([keyboard, *records], {'entry-window-close'})
+
+    def test_multi_native_dialog_verdict_refuses_missing_or_crossed_records(self):
+        driver = load_module('multi_native_dialogs', PROJECT / 'tests/multi-instance-real.py')
+        self.assertTrue(hasattr(driver, 'validate_native_dialogs'), 'native dialog acknowledgement consumer missing')
+        token = 'a' * 32
+        title = 'qualification:cycle0-A:info'
+        action = dict(action='window-close')
+        common = dict(invocation=token, title=title)
+        keyboard = dict(event='keyboard-readiness-before-dialogs', title='qualification:keyboard-readiness',
+                        window=9, attempts=3, completed_pairs=2, monotonic_ns=1)
+        progress = dict(event='dialog-exec-request', title='qualification:cycle0-A:progress', invocation='b' * 32,
+                        monotonic_ns=2)
+        gesture = dict(event='input-action', title=progress['title'], **action, real_window=True,
+                       window=17, human_gesture=False, monotonic_ns=3)
+        stream = [keyboard, progress, gesture, dict(event='dialog-request', monotonic_ns=4, **common, **action),
+                  dict(event='input-action', monotonic_ns=5, **common, **action, window=11,
+                       real_window=True, human_gesture=False),
+                  dict(event='dialog-action-complete', monotonic_ns=6, **common, **action, window=11),
+                  dict(event='dialog-result', monotonic_ns=7, **common, status=1, selected_new_download=False),
+                  dict(event='adapter-completed', monotonic_ns=8, **common)]
+        driver.validate_native_dialogs(stream, {'cycle0-A'})
+        cases = [(stream[:3], 'expected native dialog request missing'),
+                 (stream[:-1], 'native dialog acknowledgement missing'),
+                 (stream + [stream[-1]], 'native dialog event sequence'),
+                 ([*stream[:1], *stream[2:]], 'expected native progress request'),
+                 ([*stream[:2], *stream[3:]], 'native progress gesture missing'),
+                 (stream + [dict(stream[-1], invocation=progress['invocation'], title=progress['title'])],
+                  'unexpected native dialog'),
+                 ([*stream[:4], dict(stream[4], invocation='c' * 32), *stream[5:]], 'native dialog event sequence'),
+                 ([*stream[:5], dict(stream[5], window=12), *stream[6:]], 'native action target'),
+                 ([*stream[:6], dict(stream[6], status=0), stream[7]], 'native dialog response'),
+                 ([*stream[:6], dict(stream[6], status=True), stream[7]], 'native dialog response'),
+                 ([*stream[:5], dict(stream[5], monotonic_ns=2), *stream[6:]], 'native dialog event sequence'),
+                 (stream + [dict(stream[-1], event='adapter-cleanup-failed', phases=['stdout-close'])],
+                  'native adapter reported a failure')]
+        for rows, expected in cases:
+            with self.subTest(reason=expected), self.assertRaisesRegex(AssertionError, expected):
+                driver.validate_native_dialogs(rows, {'cycle0-A'})
+        driver.validate_native_dialogs([keyboard], {'stopping-owner'})
+        driver.validate_native_dialogs([keyboard, dict(progress, title='qualification:stopping-owner:progress')],
+                                       {'stopping-owner'})
 
     def test_utf8_accent_is_exact_and_absent_property_uses_legacy(self):
         current = self.display()

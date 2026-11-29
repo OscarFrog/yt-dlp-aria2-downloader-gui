@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -40,16 +41,27 @@ def workflow_step(name):
     """Read the actual literal run block without a YAML parsing dependency."""
     lines = (PROJECT / ".github/workflows/release-docs.yml").read_text().splitlines()
     marker = "      - name: " + name
-    start = lines.index(marker) + 1
-    while lines[start] != "        run: |":
-        start += 1
-    result = []
-    for line in lines[start + 1:]:
-        if line and not line.startswith("          "):
+    matches = [index for index, line in enumerate(lines) if line == marker]
+    if len(matches) != 1:
+        raise AssertionError("expected exactly one workflow step: " + name)
+    block = iter(lines[matches[0] + 1:])
+    for line in block:
+        if line == "        run: |":
             break
-        result.append(line[10:] if line else "")
-    if not result:
-        raise AssertionError("workflow shell block is empty")
+        if line.strip() and not line.lstrip().startswith("#") and not line.startswith("        "):
+            raise AssertionError("step has no literal shell block: " + name)
+    else:
+        raise AssertionError("step has no literal shell block: " + name)
+    result = []
+    for line in block:
+        if not line.strip() and not line.startswith("          "):
+            result.append("")
+            continue
+        if not line.startswith("          "):
+            break
+        result.append(line[10:])
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in result):
+        raise AssertionError("empty workflow shell block: " + name)
     return "\n".join(result) + "\n"
 
 
@@ -153,6 +165,33 @@ elif route == "git/trees/" + "d" * 40 + "?recursive=true":
 else:
     raise AssertionError("unexpected simulated GitHub API route")
 '''
+
+
+class WorkflowSelectionTests(unittest.TestCase):
+    def test_only_the_named_step_supplies_the_replayed_block(self):
+        target = "      - name: Target\n"
+        other = "      - name: Next\n        run: |\n          echo other\n"
+        wanted = target + "        if: always()\n        run: |\n          echo first\n  \n          echo second\n"
+        action = target + "        uses: local/fixture\n"
+        with tempfile.TemporaryDirectory() as directory:
+            workflow = Path(directory) / ".github/workflows/release-docs.yml"
+            workflow.parent.mkdir(parents=True)
+            with mock.patch(f"{__name__}.PROJECT", Path(directory)):
+                workflow.write_text(wanted + other)
+                self.assertEqual(workflow_step("Target"), "echo first\n\necho second\n")
+                for label, source, reason in (
+                    ("absent", other, "exactly one"),
+                    ("duplicate", wanted + wanted, "exactly one"),
+                    ("next step", action + other, "no literal shell block"),
+                    ("next job", action + "  next-job:\n    steps:\n" + other, "no literal shell block"),
+                    ("final step", action, "no literal shell block"),
+                    ("blank", target + "        run: |\n          \n" + other, "empty workflow shell block"),
+                    ("comments", target + "        run: |\n          # no command\n" + other, "empty workflow shell block"),
+                ):
+                    with self.subTest(case=label):
+                        workflow.write_text(source)
+                        with self.assertRaisesRegex(AssertionError, reason):
+                            workflow_step("Target")
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("jq"), "Git and jq are required for workflow replay")

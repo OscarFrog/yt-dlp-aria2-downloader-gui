@@ -563,18 +563,21 @@ class SourceVersionPreparationTests(unittest.TestCase):
     def test_staging_disk_full_preserves_all_originals_and_cleans_temporaries(self):
         before = self.snapshot()
         real_stage = PREPARE.CHECK.PUBLISHED.stage_text
+        failure = OSError(errno.ENOSPC, "synthetic full disk")
         calls = 0
 
         def stage(path, text):
             nonlocal calls
             calls += 1
             if calls == 5:
-                raise OSError(errno.ENOSPC, "synthetic full disk")
+                raise failure
             return real_stage(path, text)
 
         with patch.object(PREPARE.CHECK.PUBLISHED, "stage_text", side_effect=stage):
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as caught:
                 self.prepare()
+        self.assertEqual(calls, 5, "staging did not reach its configured failure")
+        self.assertIs(caught.exception, failure)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(list(self.root.rglob(".*")))
 
@@ -583,18 +586,25 @@ class SourceVersionPreparationTests(unittest.TestCase):
             with self.subTest(failure=type(failure).__name__):
                 before = self.snapshot()
                 real_replace = os.replace
-                calls = 0
+                destinations = []
+                changed_before_failure = set()
 
                 def replace(source, destination):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 3:
+                    destinations.append(destination)
+                    if len(destinations) == 3:
+                        changed_before_failure.update(self.root / path for path, data in self.snapshot().items()
+                                                      if data != before[path])
                         raise failure
                     return real_replace(source, destination)
 
                 with patch.object(PREPARE.os, "replace", side_effect=replace):
-                    with self.assertRaises(type(failure)):
+                    with self.assertRaises(type(failure)) as caught:
                         self.prepare()
+                self.assertGreaterEqual(len(destinations), 3, "publication did not reach its configured failure")
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(len(set(destinations[:3])), 3)
+                self.assertEqual(changed_before_failure, set(destinations[:2]))
+                self.assertCountEqual(destinations[3:], destinations[:2])
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse(list(self.root.rglob(".*")))
 

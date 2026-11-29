@@ -1899,6 +1899,54 @@ try:
                 real_close(fd)
         os.fstat(anchor)
     child.chmod(0o700)
+
+    # Staging inspection owns the child as soon as open returns. Measure its
+    # release before rescuing an unclosed descriptor in the test fixture.
+    real_fstat = os.fstat
+    for fault in ("child", "parent", "list"):
+        for fail_close in (False, True):
+            stage = root / f"stage-{fault}-{fail_close}"
+            stage.mkdir(mode=0o700)
+            witness = stage / "keep"
+            witness.write_bytes(b"keep")
+            owned, attempts = [], []
+            primary = OSError(errno.ESTALE, "injected staging inspection error")
+
+            def inspect_staging(fd):
+                if (fault == "child" and fd in owned) or (fault == "parent" and fd == anchor):
+                    raise primary
+                return real_fstat(fd)
+
+            def list_staging(fd):
+                if fault == "list" and fd in owned:
+                    raise primary
+                raise AssertionError("reached enumeration after stat injection")
+
+            def close_staging(fd):
+                attempts.append(fd)
+                real_close(fd)
+                if fail_close:
+                    raise OSError(errno.EIO, "injected late close")
+
+            try:
+                with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                      mock.patch.object(os, "fstat", side_effect=inspect_staging),
+                      mock.patch.object(os, "close", side_effect=close_staging),
+                      mock.patch.object(os, "listdir", side_effect=list_staging),
+                      mock.patch.object(sys, "stderr", closed_stderr)):
+                    try:
+                        module.remove_launcher_staging_directory(anchor, stage.name)
+                    except OSError as error:
+                        if error is not primary:
+                            raise AssertionError("staging cleanup lost the first failure") from error
+                    else:
+                        raise AssertionError("staging inspection fault was not reached")
+                if len(owned) != 1 or attempts != owned or witness.read_bytes() != b"keep":
+                    raise AssertionError(f"staging ownership failed: {fault} / {fail_close}")
+                real_fstat(anchor)
+            finally:
+                for fd in set(owned) - set(attempts):
+                    real_close(fd)
 finally:
     real_close(anchor)
 PY_DIRECTORY_OWNERSHIP

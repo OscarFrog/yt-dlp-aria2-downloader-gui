@@ -40,27 +40,57 @@ CODEX_RULE_MUTATION_FILE=''
 
 assert_forbidden_source_name_absent() {
     local forbidden_name=''
-    local matched_path=''
     local project_path=''
+    local grep_status=0
+    local scan_status=0
+    local saw_validator=false
+    local -a pipeline_status=()
 
     forbidden_name=$(printf '\170\150\141\155\163\164\145\162')
-    while IFS= read -r -d '' project_path; do
-        if LC_ALL=C grep -I -i -q -- "${forbidden_name}" "${project_path}"; then
-            matched_path=${project_path#"${SCRIPT_DIR}/"}
-            break
+    if find "${SCRIPT_DIR}" \
+        -path "${SCRIPT_DIR}/.git" -prune -o \
+        -type f -print0 | (
+        while true; do
+            project_path=''
+            if ! IFS= read -r -d '' project_path; then
+                if [[ -n ${project_path} ]]; then
+                    printf 'FAIL: source inventory ends with an incomplete path.\n' >&2
+                    scan_status=65
+                fi
+                break
+            fi
+            if [[ ${project_path} == "${SCRIPT_DIR}/test-static.sh" ]]; then
+                saw_validator=true
+            fi
+            # Drain the inventory after a refusal so find can report its own status.
+            ((scan_status == 0)) || continue
+            if LC_ALL=C grep -I -i -q -- "${forbidden_name}" "${project_path}"; then
+                printf 'FAIL: forbidden source name is present in %s.\n' \
+                    "${project_path#"${SCRIPT_DIR}/"}" >&2
+                scan_status=65
+            else
+                grep_status=$?
+                if ((grep_status != 1)); then
+                    printf 'FAIL: unable to scan a source file (grep status %d).\n' "${grep_status}" >&2
+                    scan_status=65
+                fi
+            fi
+        done
+        if [[ ${saw_validator} != true && ${scan_status} == 0 ]]; then
+            printf 'FAIL: source inventory is missing the validator itself.\n' >&2
+            scan_status=65
         fi
-    done < <(
-        # The process substitution is consumed completely by the loop.
-        # shellcheck disable=SC2312
-        find "${SCRIPT_DIR}" \
-            -path "${SCRIPT_DIR}/.git" -prune -o \
-            -type f -print0
-    )
-    [[ -z ${matched_path} ]] || {
-        printf 'FAIL: forbidden source name is present in %s.\n' \
-            "${matched_path}" >&2
-        return 65
-    }
+        exit "${scan_status}"
+    ); then
+        return 0
+    else
+        pipeline_status=("${PIPESTATUS[@]}")
+    fi
+    if ((pipeline_status[0] != 0)); then
+        printf 'FAIL: unable to enumerate source files (find status %d).\n' \
+            "${pipeline_status[0]}" >&2
+    fi
+    return 65
 }
 
 assert_standard_shell_header() {
@@ -1177,6 +1207,7 @@ project = Path(sys.argv[1])
 source = (project / "test-static.sh").read_text(encoding="utf-8")
 functions = {}
 for name in (
+    "assert_forbidden_source_name_absent",
     "cleanup_static_test",
     "assert_repository_file_inventory_is_canonical",
     "assert_standard_python_header",
@@ -1385,6 +1416,37 @@ with tempfile.TemporaryDirectory(prefix="static-harness-") as temporary:
     scratch = root / "scratch"
     scratch.mkdir()
     environment["TMPDIR"] = str(scratch)
+
+    # Use the actual validator at its entry. A partial or empty inventory and
+    # a file read error must not turn unknown source contents into a pass.
+    scan_root = root / "source-scan"
+    scan_root.mkdir()
+    (scan_root / "test-static.sh").write_text("static fixture\n")
+    clean = scan_root / "clean file"
+    clean.write_text("ordinary fixture\n")
+    validate(scan_root, "assert_forbidden_source_name_absent", 0)
+    flagged = scan_root / "mixed-case file"
+    flagged.write_bytes(bytes.fromhex("58 48 61 6d 53 74 45 72"))
+    expected_match = f"forbidden source name is present in {flagged.name}."
+    result = validate(scan_root, "assert_forbidden_source_name_absent", 65)
+    if expected_match not in result.stderr:
+        raise AssertionError("source scan missed the mixed-case match")
+    flagged.unlink()
+    for fault, overrides, message in (
+        ("empty enumeration", {"find": "find() { return 7; }\n"}, "find status 7"),
+        ("partial enumeration", {"find": 'find() { printf "%s\\0" "$1/clean file"; return 8; }\n'},
+         "find status 8"),
+        ("empty successful enumeration", {"find": "find() { return 0; }\n"}, "missing the validator"),
+        ("incomplete successful enumeration", {"find": 'find() { printf "%s\\0" "$1/clean file"; }\n'},
+         "missing the validator"),
+        ("unterminated final path", {"find": 'find() { printf "%s\\0%s" "$1/test-static.sh" partial; }\n'},
+         "incomplete path"),
+        ("failed read", {"grep": "grep() { return 2; }\n"}, "grep status 2"),
+    ):
+        result = validate(scan_root, "assert_forbidden_source_name_absent", 65, overrides=overrides)
+        if message not in result.stderr:
+            raise AssertionError(f"source scan accepted or misattributed {fault}")
+    print("Source scan: clean and matched files, failed reads and incomplete inventories distinguished.")
 
     validate_static_dispatch(root)
     validate_application_dispatch(root)

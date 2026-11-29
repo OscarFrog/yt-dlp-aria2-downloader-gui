@@ -28,6 +28,8 @@ import signal
 import stat
 import sys
 import unicodedata
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Literal, TypeGuard, TypedDict
@@ -310,6 +312,21 @@ def private_root_candidates(*, disk: bool, no_runtime: bool) -> list[tuple[Path,
     return candidates
 
 
+@contextmanager
+def private_root_cleanup(operation: str, release: Callable[[], None]) -> Iterator[None]:
+    """Attempt the owned release once and preserve any earlier admission error."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError as secondary:
+            primary.add_note(f"Private-root {operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
+        raise
+    else:
+        release()
+
+
 def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
     """Create only our own leaf, then prove its privacy before any secret write."""
     leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
@@ -326,7 +343,7 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
             leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_fd,
         )
-        try:
+        with private_root_cleanup("directory close", partial(os.close, root_fd)):
             require_private_directory_descriptor(root_fd)
             require_local_filesystem(root_fd, disk=disk)
             probe_name = f".probe-{secrets.token_hex(16)}"
@@ -335,7 +352,10 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o600, dir_fd=root_fd,
             )
-            try:
+            with (
+                private_root_cleanup("probe unlink", partial(os.unlink, probe_name, dir_fd=root_fd)),
+                private_root_cleanup("probe close", partial(os.close, probe_fd)),
+            ):
                 probe_stat = os.fstat(probe_fd)
                 if (
                     not stat.S_ISREG(probe_stat.st_mode)
@@ -343,11 +363,13 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
                     or stat.S_IMODE(probe_stat.st_mode) != 0o600
                 ):
                     raise PlanError("filesystem does not enforce private file permissions")
-                os.write(probe_fd, b"private storage probe\n")
+                remaining = memoryview(b"private storage probe\n")
+                while remaining:
+                    written = os.write(probe_fd, remaining)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "private storage probe made no write progress")
+                    remaining = remaining[written:]
                 os.fsync(probe_fd)
-            finally:
-                os.close(probe_fd)
-                os.unlink(probe_name, dir_fd=root_fd)
             root_stat = os.fstat(root_fd)
             visible = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
             if (visible.st_dev, visible.st_ino) != (root_stat.st_dev, root_stat.st_ino):
@@ -355,8 +377,6 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
             if directory_identity(parent / leaf) != (root_stat.st_dev, root_stat.st_ino):
                 raise PlanError("private directory path changed during validation")
             return parent / leaf
-        finally:
-            os.close(root_fd)
 
 
 def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path:

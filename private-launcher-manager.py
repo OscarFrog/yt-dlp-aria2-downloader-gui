@@ -347,6 +347,18 @@ def close_fd_best_effort(descriptor: int) -> None:
             )
 
 
+@contextmanager
+def owned_directory_descriptor(descriptor: int) -> Iterator[None]:
+    """Close exactly once, retaining an inspection failure if close also fails."""
+    try:
+        yield
+    except BaseException:
+        close_fd_best_effort(descriptor)
+        raise
+    else:
+        os.close(descriptor)
+
+
 def validate_user_directory(descriptor: int, display_path: str) -> None:
     directory_stat = os.fstat(descriptor)
     if directory_stat.st_uid != os.geteuid():
@@ -1068,20 +1080,19 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 return
             raise
 
-        child_stat = os.fstat(child_fd)
-        parent_stat = os.fstat(parent_fd)
-        parent_mount_id = descriptor_mount_id(parent_fd)
-        child_mount_id = descriptor_mount_id(child_fd)
-        mount_identity_known = (
-            parent_mount_id is not None and child_mount_id is not None
-        )
-        safe_to_inspect = (
-            child_stat.st_dev == parent_stat.st_dev
-            and mount_identity_known
-            and child_mount_id == parent_mount_id
-        )
-
-        try:
+        with owned_directory_descriptor(child_fd):
+            child_stat = os.fstat(child_fd)
+            parent_stat = os.fstat(parent_fd)
+            parent_mount_id = descriptor_mount_id(parent_fd)
+            child_mount_id = descriptor_mount_id(child_fd)
+            mount_identity_known = (
+                parent_mount_id is not None and child_mount_id is not None
+            )
+            safe_to_inspect = (
+                child_stat.st_dev == parent_stat.st_dev
+                and mount_identity_known
+                and child_mount_id == parent_mount_id
+            )
             if safe_to_inspect:
                 child_names = os.listdir(child_fd)
                 if child_names:
@@ -1099,8 +1110,6 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                         os.unlink("launch", dir_fd=child_fd)
                     except FileNotFoundError:
                         continue
-        finally:
-            os.close(child_fd)
 
         try:
             current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)

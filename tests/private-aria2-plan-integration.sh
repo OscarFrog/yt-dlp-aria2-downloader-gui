@@ -1407,6 +1407,99 @@ def check_directory_close_failure(also_fail_cleanup):
 for also_fail_cleanup in (False, True):
     check_directory_close_failure(also_fail_cleanup)
 
+
+def check_probe_cleanup(fail_sync, fail_close, fail_unlink):
+    phases = []
+    first = OSError(errno.ENOSPC, "injected primary")
+    close_error = OSError(errno.EIO, "injected close")
+    unlink_error = OSError(errno.EPERM, "injected unlink")
+    parent = mkdir(root / f"probe-errors-{fail_sync}-{fail_close}-{fail_unlink}")
+    real_fsync, real_close, real_unlink = os.fsync, os.close, os.unlink
+
+    def sync(descriptor):
+        assert Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        phases.append("sync")
+        if fail_sync:
+            raise first
+        real_fsync(descriptor)
+
+    def close(descriptor):
+        is_probe = Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        real_close(descriptor)
+        if is_probe:
+            phases.append("close")
+            if fail_close:
+                raise close_error
+
+    def unlink(name, *, dir_fd):
+        assert name.startswith(".probe-")
+        phases.append("unlink")
+        if fail_unlink:
+            raise unlink_error
+        real_unlink(name, dir_fd=dir_fd)
+
+    with (patch.object(module.os, "fsync", sync), patch.object(module.os, "close", close),
+          patch.object(module.os, "unlink", unlink)):
+        try:
+            module.prepare_private_root(parent, runtime=True, disk=False)
+        except OSError as error:
+            assert error is (first if fail_sync else close_error if fail_close else unlink_error)
+            notes = getattr(error, "__notes__", ())
+            assert ("Private-root probe close also failed (errno 5)." in notes) == (fail_sync and fail_close)
+            assert ("Private-root probe unlink also failed (errno 1)." in notes) == (fail_unlink and (fail_sync or fail_close))
+        else:
+            raise AssertionError("private-root admission ignored a probe failure")
+    assert phases == ["sync", "close", "unlink"], phases
+    # Observe the private root before the containing test fixture removes it.
+    assert len(list((parent / app).iterdir())) == int(fail_unlink)
+
+
+for faults in ((False, True, False), (True, True, False), (True, False, True),
+               (True, True, True), (False, True, True), (False, False, True)):
+    check_probe_cleanup(*faults)
+
+
+def check_probe_writes(limits, expected_errno):
+    parent = mkdir(root / ("write-counts-" + "-".join(map(str, limits))))
+    requests, committed, synced = [], [], []
+    real_write, real_fsync = os.write, os.fsync
+
+    def write(descriptor, data):
+        assert Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        position = len(requests)
+        requests.append(bytes(data))
+        limit = limits[position] if position < len(limits) else len(data)
+        count = real_write(descriptor, data[:limit]) if limit else 0
+        committed.append(count)
+        return count
+
+    def sync(descriptor):
+        synced.append(Path(f"/proc/self/fd/{descriptor}").read_bytes())
+        real_fsync(descriptor)
+
+    with patch.object(module.os, "write", write), patch.object(module.os, "fsync", sync):
+        try:
+            selected = module.prepare_private_root(parent, runtime=True, disk=False)
+        except OSError as error:
+            assert expected_errno is not None and expected_errno == error.errno
+            assert error.strerror == "private storage probe made no write progress"
+        else:
+            assert expected_errno is None, "a zero-progress write admitted the private root"
+            assert selected == parent / app
+    assert requests and requests[0]
+    assert synced == ([] if expected_errno else [requests[0]])
+    assert len(requests) == len(limits) + int(expected_errno is None)
+    offset = 0
+    for requested, count in zip(requests, committed, strict=True):
+        assert requested == requests[0][offset:]
+        offset += count
+    assert not list((parent / app).iterdir())
+
+
+for limits, expected_errno in (((), None), ((0,), errno.EIO), ((3,), None),
+                              ((3, 2), None), ((3, 0), errno.EIO)):
+    check_probe_writes(limits, expected_errno)
+
 # Exercise the production fstatfs buffer decoding and local-storage decision
 # on real directory descriptors. CIFS may report either CIFS_SUPER_MAGIC or
 # SMB2_SUPER_MAGIC; Unix mode 0700 alone must never make either one local.
