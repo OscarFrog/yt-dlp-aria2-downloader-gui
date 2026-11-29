@@ -137,6 +137,156 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_capability_probe_restores_mask_and_preserves_first_failure(self):
+        module = ProcessTests.supervisor_module()
+        command = ['supervisor', '--check-capabilities']
+        target = Path('/fixture/101/stat')
+        row = ['S', '0', '101', '101', *(['0'] * 15), '14']
+        old_mask = {signal.SIGUSR1}
+        blocked = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        for mode in ('nominal', 'send-close', 'close', 'close-restore',
+                     'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
+                     'send-reap-close-restore', 'supervise-send-close',
+                     'send-kill-close-restore', 'kill', 'interrupt-restore',
+                     'send-interrupt-restore', 'interrupt-send-close',
+                     'child-complete', 'child-interrupted'):
+            with self.subTest(mode=mode), ExitStack() as patches:
+                events = []
+                denied = PermissionError(errno.EACCES, 'private probe marker')
+                close_fault = OSError(errno.EIO, 'private close marker')
+                restore_fault = OSError(errno.EINVAL, 'private mask marker')
+                reap_fault = OSError(errno.ECHILD, 'private reap marker')
+                kill_fault = OSError(errno.EPERM, 'private kill marker')
+                interrupt = KeyboardInterrupt()
+                child = mode.startswith('child-')
+                interrupted_restore = mode in ('interrupt-restore', 'send-interrupt-restore')
+
+                def operation(name, expected, value=None, error=None):
+                    def call(*args):
+                        self.assertEqual(args, expected, name)
+                        events.append(name)
+                        if error is not None:
+                            raise error
+                        return value
+                    return call
+
+                def mask(how, values):
+                    if how == signal.SIG_BLOCK:
+                        return operation('block', (blocked,), old_mask)(values)
+                    self.assertEqual(how, signal.SIG_SETMASK)
+                    self.assertIs(values, old_mask)
+                    return operation('restore', (old_mask,), error=(
+                        interrupt if interrupted_restore else restore_fault if 'restore' in mode else None))(values)
+
+                def send(descriptor, number):
+                    return operation(f'send-{int(number)}', (912, number), error=(
+                        interrupt if mode == 'interrupt-send-close' and number == 0 else
+                        denied if number == 0 and 'send' in mode else None))(descriptor, number)
+
+                def waitid(kind, pid, options):
+                    self.assertEqual((kind, pid), (os.P_PID, 813))
+                    replies = {os.WSTOPPED | os.WNOWAIT: SimpleNamespace(si_code=os.CLD_STOPPED),
+                               os.WEXITED | os.WNOHANG | os.WNOWAIT: None,
+                               os.WEXITED | os.WNOWAIT: SimpleNamespace()}
+                    events.append('waitid')
+                    return replies[options]
+
+                # Only these process APIs exist on the injected modules.
+                fake_os = SimpleNamespace(
+                    getpid=lambda: 101, fork=operation('fork', (), 0 if child else 813,
+                                                      denied if 'fork' in mode else None),
+                    pidfd_open=operation('open', (813,), 912),
+                    kill=operation('kill', (813, signal.SIGKILL), error=kill_fault if 'kill' in mode else None),
+                    waitpid=operation('reap', (813, 0), (813, 0), reap_fault if 'reap' in mode else None),
+                    waitid=waitid,
+                    close=operation('close', (912,), error=close_fault if 'close' in mode else None),
+                    waitstatus_to_exitcode=os.waitstatus_to_exitcode,
+                    **{name: getattr(os, name) for name in
+                       ('P_PID', 'WEXITED', 'WSTOPPED', 'WNOWAIT', 'WNOHANG', 'CLD_STOPPED')})
+                fake_signal = SimpleNamespace(
+                    pthread_sigmask=mask, pidfd_send_signal=send,
+                    **{name: getattr(signal, name) for name in
+                       ('SIG_BLOCK', 'SIG_SETMASK', 'SIGHUP', 'SIGINT', 'SIGTERM',
+                        'SIGCONT', 'SIGKILL', 'SIGSTOP')})
+                patches.enter_context(mock.patch.object(module, 'os', fake_os))
+                patches.enter_context(mock.patch.object(module, 'signal', fake_signal))
+                patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[target]))
+                patches.enter_context(mock.patch.object(module, 'process_stat', return_value=row))
+                read = patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True,
+                                                               return_value=''))
+                if child:
+                    exit_status = 1 if mode == 'child-interrupted' else 0
+                    terminated = SystemExit(exit_status)
+                    fake_os._exit = operation('exit', (exit_status,), error=terminated)
+                    sleep = operation('sleep', (2,), error=interrupt if exit_status else None)
+                    patches.enter_context(mock.patch.object(module, 'time', SimpleNamespace(sleep=sleep)))
+                    # The mock never exits this Python interpreter.
+                    with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
+                        module.check_capabilities()
+                    self.assertEqual(events, ['block', 'fork', 'sleep', 'exit'])
+                    self.assertIs(stopped.exception, terminated)
+                    continue
+                if 'interrupt' in mode:
+                    patches.enter_context(mock.patch.object(sys, 'argv', command))
+                    output = patches.enter_context(redirect_stderr(io.StringIO()))
+                    with self.assertRaises((OSError, KeyboardInterrupt)) as interrupted:
+                        module.main()
+                elif mode.startswith(('cli', 'supervise')):
+                    patches.enter_context(mock.patch.object(sys, 'argv', command))
+                    output = patches.enter_context(redirect_stderr(io.StringIO()))
+                    status = module.main() if mode.startswith('cli') else module.supervise(['unstarted'], 1, .1)
+                    self.assertEqual(status, 69)
+                elif mode == 'nominal':
+                    self.assertIsNone(module.check_capabilities())
+                else:
+                    with self.assertRaises(OSError) as caught:
+                        module.check_capabilities()
+
+                read.assert_called_once_with(Path('/proc/101/task/101/children'))
+                expected = ['block', 'fork']
+                if 'fork' not in mode:
+                    expected.extend(('open', 'send-0'))
+                    if 'send' not in mode:
+                        expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
+                                         f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
+                                         'waitid'))
+                    expected.append('kill')
+                    if 'kill' not in mode:
+                        expected.append('reap')
+                    expected.append('close')
+                with self.subTest(observation='owned cleanup phases and injections'):
+                    self.assertEqual(events, expected + ['restore'])
+                if 'interrupt' in mode:
+                    self.assertIs(interrupted.exception, interrupt)
+                    self.assertEqual(output.getvalue(), '')
+                    if mode == 'send-interrupt-restore':
+                        self.assertIs(interrupt.__context__, denied)
+                        self.assertTrue(interrupt.__suppress_context__)
+                    elif mode == 'interrupt-send-close':
+                        self.assertEqual(interrupt.__notes__, ['capability probe pidfd close failed'])
+                elif mode.startswith(('cli', 'supervise')):
+                    self.assertEqual(output.getvalue(),
+                                     'Error: required Linux process supervision capabilities are unavailable. '
+                                     f'cause=PermissionError errno={errno.EACCES}\n')
+                elif mode != 'nominal':
+                    if 'fork' in mode or 'send' in mode:
+                        primary = denied
+                    elif 'kill' in mode:
+                        primary = kill_fault
+                    elif 'close' in mode:
+                        primary = close_fault
+                    else:
+                        primary = restore_fault
+                    self.assertIs(caught.exception, primary)
+                    notes = []
+                    if ('reap' in mode or 'kill' in mode) and primary is not kill_fault:
+                        notes.append('capability probe child retirement failed')
+                    if 'send' in mode and 'close' in mode:
+                        notes.append('capability probe pidfd close failed')
+                    if 'restore' in mode and primary is not restore_fault:
+                        notes.append('capability probe mask restore failed')
+                    self.assertEqual(getattr(primary, '__notes__', []), notes)
+
     def test_session_presence_requires_a_valid_identity_for_each_census_row(self):
         module = ProcessTests.supervisor_module()
         anchor, other = Path('/fixture/101/stat'), Path('/fixture/102/stat')

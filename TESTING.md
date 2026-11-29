@@ -2238,6 +2238,11 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
+The disposable capability probe retires its child, attempts pidfd closure and
+restores the caller's signal mask even after a failed close. A cleanup OS error
+keeps an earlier failure primary. A Python interrupt delivered while restoring
+the mask propagates without printing a preceding private exception. If the
+probe child's sleep raises, it exits immediately without running caller code.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,
@@ -2348,7 +2353,12 @@ YTDLP_QUALIFY_ZENITY_EVENTS=1 ./tests/repeat-qualification.sh --runs 1 --jobs 1 
 
 `tests/zenity-x11-events.py` starts a dedicated X11 server and a private bus
 without service activation. Startup reads the complete newline-terminated
-Xwayland display reply before closing its pipe. A canonical headless regression
+Xwayland display reply before closing its pipe. The private bus must also
+return a newline-terminated Unix address within ten seconds and 4096 bytes
+including the newline. It requires one Unix path or abstract endpoint from
+the daemon configured for this fixture. Startup retains ownership of each
+child before closing its log and preserves its first error during cleanup.
+A canonical headless regression
 uses a real pipe with a separately gated newline and rejects the premature-read
 control, incomplete EOF, malformed replies and oversized frames. Before semantic keyboard actions,
 a disposable private window must receive two complete KeyPress/KeyRelease pairs

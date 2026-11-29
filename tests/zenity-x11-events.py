@@ -8,6 +8,7 @@ gesture is claimed. The dedicated display never selects personal windows.
 """
 
 import ast
+from contextlib import contextmanager
 import ctypes as c
 import ctypes.util
 import hashlib
@@ -43,6 +44,48 @@ def read_display_number(read_fd):
     if not number.isdigit():
         raise RuntimeError('Invalid dedicated Xwayland display')
     return number
+
+
+def read_bus_address(read_fd):
+    """Read one newline-terminated address from the private daemon's startup pipe."""
+    frame = bytearray()
+    deadline = time.monotonic() + 10
+    # The private Unix socket path and its GUID fit within a single 4 KiB frame.
+    while len(frame) < 4096:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+            raise RuntimeError('Private D-Bus readiness timeout')
+        chunk = os.read(read_fd, 4096 - len(frame))
+        if not chunk:
+            break
+        prefix, newline, _ = chunk.partition(b'\n')
+        frame.extend(prefix)
+        if newline:
+            address = frame.decode()
+            if address.startswith('unix:') and ';' not in address and '\x00' not in address:
+                endpoints = [value for key, _, value in (field.partition('=') for field in address[5:].split(','))
+                             if key in ('path', 'abstract')]
+                if len(endpoints) == 1 and endpoints[0]:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('Private D-Bus readiness timeout')
+                    return address
+            break
+    raise RuntimeError('Invalid private D-Bus address')
+
+
+@contextmanager
+def startup_cleanup(release, label):
+    """Release an owned startup resource once, retaining an earlier failure."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except BaseException:
+            primary.add_note(f'Closing the {label} also failed')
+        raise
+    else:
+        release()
 
 
 class Attributes(c.Structure):
@@ -425,29 +468,23 @@ class Session:
                               '<auth>EXTERNAL</auth><policy context="default"><allow own="*"/>'
                               '<allow send_destination="*"/><allow receive_sender="*"/>'
                               '</policy></busconfig>')
-            with (root / 'events-bus.log').open('wb') as log:
+            log = (root / 'events-bus.log').open('wb')
+            with startup_cleanup(log.close, 'private D-Bus log'):
                 bus = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file=' + str(config),
                                         '--print-address=1'], stdout=subprocess.PIPE, stderr=log)
-            self.children.append(bus)
-            if not select.select([bus.stdout], [], [], 10)[0]:
-                raise RuntimeError('Private D-Bus readiness timeout')
-            address = bus.stdout.readline().decode().strip()
-            if not address.startswith('unix:'):
-                raise RuntimeError('Invalid private D-Bus address')
+                self.children.append(bus)
+                with startup_cleanup(bus.stdout.close, 'private D-Bus readiness pipe'):
+                    address = read_bus_address(bus.stdout.fileno())
             read_fd, write_fd = os.pipe()
-            try:
-                with (root / 'events-xwayland.log').open('wb') as log:
-                    server = subprocess.Popen(['Xwayland', '-rootless', '-noreset', '-nolisten', 'tcp',
-                                               '-displayfd', str(write_fd)], pass_fds=(write_fd,),
-                                              stdout=log, stderr=log)
-                self.children.append(server)
-                os.close(write_fd)
-                write_fd = None
+            with startup_cleanup(lambda: os.close(read_fd), 'Xwayland readiness reader'):
+                with startup_cleanup(lambda: os.close(write_fd), 'Xwayland readiness writer'):
+                    log = (root / 'events-xwayland.log').open('wb')
+                    with startup_cleanup(log.close, 'private Xwayland log'):
+                        server = subprocess.Popen(['Xwayland', '-rootless', '-noreset', '-nolisten', 'tcp',
+                                                   '-displayfd', str(write_fd)], pass_fds=(write_fd,),
+                                                  stdout=log, stderr=log)
+                        self.children.append(server)
                 number = read_display_number(read_fd)
-            finally:
-                os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
             self.env = dict(DISPLAY=':' + number.decode(), DBUS_SESSION_BUS_ADDRESS=address,
                             GDK_BACKEND='x11', GTK_USE_PORTAL='0', NO_AT_BRIDGE='1', GTK_A11Y='none',
                             FIXTURE_REAL_ZENITY=self.real_zenity,
@@ -455,8 +492,11 @@ class Session:
             os.environ['DISPLAY'] = self.env['DISPLAY']
             self.display = Display()
             self.display.prepare_keyboard(self.env['FIXTURE_X11_EVENTS'])
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException:
+                primary.add_note('Dedicated graphical fixture cleanup also failed')
             raise
 
     def progress_action(self, label, action):

@@ -6,6 +6,7 @@ The caller supervises this process in its own session; no daemon or subreaper.
 """
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
@@ -100,6 +101,25 @@ def signal_session(session: int, number: int) -> None:
                 os.close(descriptor)
 
 
+@contextmanager
+def probe_cleanup(phase, release):
+    """Keep the first OS failure and propagate an interruption during cleanup."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError:
+            primary.add_note(f'capability probe {phase} failed')
+        except KeyboardInterrupt as interrupt:
+            # A pending SIGINT may run as the mask is restored. Its CLI traceback
+            # must not print the preceding probe exception or private context.
+            raise interrupt from None
+        raise
+    else:
+        release()
+
+
 def check_capabilities() -> None:
     """Probe APIs and kernel permissions using only our own unreaped child."""
     for module, names in ((os, ('pidfd_open', 'waitid', 'WNOWAIT', 'WEXITED',
@@ -134,42 +154,48 @@ def check_capabilities() -> None:
     descriptor = None
     managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, managed)
-    try:
+    pid = None
+
+    def restore_mask():
+        if pid != 0:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    with probe_cleanup('mask restore', restore_mask):
         pid = os.fork()
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        raise
-    if pid == 0:
-        # This disposable probe never opens media or runtime resources.
-        time.sleep(2)
-        os._exit(0)
-    try:
-        descriptor = os.pidfd_open(pid)
-        signal.pidfd_send_signal(descriptor, 0)
-        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-        stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
-        if stopped is None or stopped.si_code != os.CLD_STOPPED:
-            raise OSError('unable to observe the supervision probe stop')
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-            raise OSError('the stopped supervision probe unexpectedly exited')
-        signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-        exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-        if exited is None:
-            raise OSError('unable to retain the supervision probe status')
-    finally:
-        # The direct child cannot be recycled before this sole parent reaps it.
-        # This rescue is limited to the empty capability probe, never consumers.
-        try:
+        if pid == 0:
+            # This disposable probe never opens media or runtime resources.
+            try:
+                time.sleep(2)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+
+        def close_descriptor():
+            if descriptor is not None:
+                os.close(descriptor)
+
+        def retire_child():
+            # Only this parent may reap the probe; until then its PID is pinned.
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             os.waitpid(pid, 0)
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+        with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
+            descriptor = os.pidfd_open(pid)
+            signal.pidfd_send_signal(descriptor, 0)
+            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+            if stopped is None or stopped.si_code != os.CLD_STOPPED:
+                raise OSError('unable to observe the supervision probe stop')
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                raise OSError('the stopped supervision probe unexpectedly exited')
+            signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            if exited is None:
+                raise OSError('unable to retain the supervision probe status')
 
 
 def report_capability_error(error: Exception) -> None:

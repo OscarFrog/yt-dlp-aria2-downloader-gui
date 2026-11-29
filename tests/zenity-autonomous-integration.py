@@ -908,6 +908,146 @@ class AdapterFailureTests(unittest.TestCase):
     def success_args(self):
         return ['--question', '--no-markup', '--text=The download is complete.\n\nFile: ' + str(self.final)]
 
+    def test_private_bus_refuses_an_unterminated_or_oversized_address_before_xwayland(self):
+        for frame in (b'unix:path=/partial', b'unix:path=/' + b'a' * (4096 - len(b'unix:path=/')) + b'\n',
+                      b'unix:\n', b'unix:path=/bad\x00address\n', b'unix:path=/one;unix:path=/two\n'):
+            with self.subTest(length=len(frame)), tempfile.TemporaryFile() as pipe:
+                pipe.write(frame)
+                pipe.seek(0)
+                bus = mock.Mock(stdout=pipe)
+                bus.poll.return_value = 0
+                with (mock.patch.object(ADAPTER.shutil, 'which', side_effect=lambda name: '/unused/' + name),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen',
+                                        side_effect=[bus, AssertionError('Xwayland reached')]) as launch):
+                    with self.assertRaisesRegex(RuntimeError, '^Invalid private D-Bus address$'):
+                        ADAPTER.Session(self.root)
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(launch.call_args.args[0][0], 'dbus-daemon')
+                bus.wait.assert_called_once_with(timeout=10)
+
+    def test_private_bus_accepts_a_complete_frame_at_the_size_limit(self):
+        address = b'unix:path=/' + b'a' * (4095 - len(b'unix:path=/'))
+        with tempfile.TemporaryFile() as stream:
+            stream.write(address + b'\n')
+            stream.seek(0)
+            self.assertEqual(ADAPTER.read_bus_address(stream.fileno()), address.decode())
+
+    def test_log_close_failure_keeps_each_launched_child_owned(self):
+        for failed_name in ('events-bus.log', 'events-xwayland.log'):
+            with self.subTest(log=failed_name), tempfile.TemporaryFile() as stream:
+                stream.write(b'unix:path=/fixture\n')
+                stream.seek(0)
+                bus = mock.Mock(stdout=stream)
+                server = mock.Mock()
+                bus.poll.return_value = server.poll.return_value = None
+                primary = OSError(errno.EIO, 'controlled log close')
+                original = Path.open
+                def open_log(path, *args, **kwargs):
+                    if path.name != failed_name:
+                        return original(path, *args, **kwargs)
+                    log = mock.MagicMock()
+                    log.close.side_effect = primary
+                    log.__exit__.side_effect = primary
+                    return log
+                with (mock.patch.object(Path, 'open', open_log),
+                      mock.patch.object(ADAPTER.shutil, 'which', side_effect=lambda name: '/unused/' + name),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', side_effect=[bus, server]) as launch):
+                    with self.assertRaises(OSError) as caught:
+                        ADAPTER.Session(self.root)
+                self.assertIs(caught.exception, primary)
+                expected = [bus] if failed_name == 'events-bus.log' else [bus, server]
+                self.assertEqual(launch.call_count, len(expected))
+                self.assertTrue(stream.closed)
+                for child in expected:
+                    child.terminate.assert_called_once_with()
+                    child.wait.assert_called_once_with(timeout=10)
+
+    def test_xwayland_startup_retains_launch_error_when_both_pipe_closes_fail(self):
+        primary = OSError(errno.EACCES, 'controlled Xwayland startup refusal')
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b'unix:abstract=/fixture,guid=0123456789abcdef0123456789abcdef\n')
+            stream.seek(0)
+            bus = mock.Mock(stdout=stream)
+            bus.poll.return_value = None
+            with (mock.patch.object(ADAPTER.shutil, 'which', side_effect=lambda name: '/unused/' + name),
+                  mock.patch.object(ADAPTER.subprocess, 'Popen', side_effect=[bus, primary]) as launch,
+                  mock.patch.object(ADAPTER.os, 'pipe', return_value=(91, 92)) as pipe,
+                  mock.patch.object(ADAPTER.os, 'close', side_effect=OSError(errno.EIO, 'controlled close')) as close):
+                with self.assertRaises(OSError) as caught:
+                    ADAPTER.Session(self.root)
+            self.assertIs(caught.exception, primary)
+            self.assertEqual(primary.__notes__, ['Closing the Xwayland readiness writer also failed',
+                                                'Closing the Xwayland readiness reader also failed'])
+            self.assertEqual([entry.args[0][0] for entry in launch.call_args_list], ['dbus-daemon', 'Xwayland'])
+            self.assertEqual(launch.call_args.kwargs['pass_fds'], (92,))
+            pipe.assert_called_once_with()
+            self.assertEqual(close.call_args_list, [mock.call(92), mock.call(91)])
+            bus.terminate.assert_called_once_with()
+            bus.wait.assert_called_once_with(timeout=10)
+            self.assertTrue(stream.closed)
+
+    def test_private_bus_frame_uses_one_deadline_across_partial_reads(self):
+        for replies in ((b'unix:', b'path=/fixture\n'), (b'unix:', None)):
+            with self.subTest(replies=replies):
+                # The first five bytes were delivered. The next readiness
+                # check either supplies the terminator or expires the deadline.
+                ready = [([32], [], []), ([32] if replies[1] is not None else [], [], [])]
+                with (mock.patch.object(ADAPTER.time, 'monotonic', side_effect=[100.0, 100.25, 106.0, 106.1]),
+                      mock.patch.object(ADAPTER.select, 'select', side_effect=ready) as wait,
+                      mock.patch.object(ADAPTER.os, 'read', side_effect=replies) as read):
+                    if replies[1] is None:
+                        with self.assertRaisesRegex(RuntimeError, '^Private D-Bus readiness timeout$'):
+                            ADAPTER.read_bus_address(32)
+                    else:
+                        self.assertEqual(ADAPTER.read_bus_address(32), 'unix:path=/fixture')
+                self.assertEqual(wait.call_args_list, [mock.call([32], [], [], 9.75), mock.call([32], [], [], 4.0)])
+                self.assertEqual(read.call_count, 1 if replies[1] is None else 2)
+                self.assertTrue(all(args.args[0] == 32 and 0 < args.args[1] <= 4096 for args in read.call_args_list))
+
+    def test_private_bus_refuses_a_complete_address_observed_after_its_deadline(self):
+        with (mock.patch.object(ADAPTER.time, 'monotonic', side_effect=[11.0, 11.0, 21.25]),
+              mock.patch.object(ADAPTER.select, 'select', return_value=([32], [], [])) as wait,
+              mock.patch.object(ADAPTER.os, 'read', return_value=b'unix:path=/fixture\n') as read):
+            with self.assertRaisesRegex(RuntimeError, '^Private D-Bus readiness timeout$'):
+                ADAPTER.read_bus_address(32)
+        wait.assert_called_once_with([32], [], [], 10.0)
+        read.assert_called_once()
+        fd, size = read.call_args.args
+        self.assertEqual(fd, 32)
+        self.assertGreater(size, 0)
+        self.assertLessEqual(size, 4096)
+
+    def test_failed_session_setup_preserves_first_error_during_cleanup(self):
+        primary = OSError(errno.EACCES, 'fixture privately refused launch')
+        secondary = RuntimeError('fixture private cleanup detail')
+        with (mock.patch.object(ADAPTER.shutil, 'which', side_effect=lambda name: '/unused/' + name),
+              mock.patch.object(ADAPTER.subprocess, 'Popen', side_effect=primary) as launch,
+              mock.patch.object(ADAPTER.Session, 'close', side_effect=secondary) as close):
+            with self.assertRaises(OSError) as caught:
+                ADAPTER.Session(self.root)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(primary.__notes__, ['Dedicated graphical fixture cleanup also failed'])
+        launch.assert_called_once()
+        close.assert_called_once_with()
+
+    def test_private_bus_pipe_close_keeps_the_failed_read_as_primary(self):
+        primary = OSError(errno.EIO, 'controlled address read')
+        bus = mock.Mock()
+        bus.stdout.fileno.return_value = 71
+        bus.stdout.close.side_effect = KeyboardInterrupt()
+        bus.poll.return_value = 0
+        with (mock.patch.object(ADAPTER.shutil, 'which', side_effect=lambda name: '/unused/' + name),
+              mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=bus) as launch,
+              mock.patch.object(ADAPTER, 'read_bus_address', side_effect=primary) as read):
+            with self.assertRaises(OSError) as caught:
+                ADAPTER.Session(self.root)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(primary.__notes__, ['Closing the private D-Bus readiness pipe also failed'])
+        launch.assert_called_once()
+        read.assert_called_once_with(71)
+        bus.stdout.close.assert_called_once_with()
+        bus.wait.assert_called_once_with(timeout=10)
+
     def test_failed_adapter_receipt_preserves_the_operation_that_failed(self):
         for route in ('dialog', 'folder', 'dialog-signal'):
             for journal_fails in (False, True):
