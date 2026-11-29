@@ -446,6 +446,53 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertIs(raised.exception, failure)
                 self.assertEqual([json.loads(note) for note in failure.__notes__], [dict(snapshot_failure=public)])
 
+
+    def test_snapshot_group_refusal_codes_cross_only_the_public_projection(self):
+        public = dict(schema=3, complete=True, errno=errno.EIO, phase='query', source='unknown')
+        coordinates = dict(pid=321, tid=321, start=0, task_start=0)
+        for operation in ('snapshot_group_missing', 'snapshot_group_syntax', 'snapshot_group_range',
+                          'snapshot_group_negative', 'snapshot_group_sentinel'):
+            with self.subTest(operation=operation):
+                detail = dict(public, operation=operation)
+                wire = {k: detail[k] for k in ('errno', 'operation', 'phase', 'source')}
+                def connection(response, coords=coordinates):
+                    conn = object.__new__(observer._Connection)
+                    conn.lock = observer.threading.Lock()
+                    payload = (json.dumps({'error': dict(response, **coords)}) + '\n').encode()
+                    conn.process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(payload))
+                    self.addCleanup(conn.process.stdin.close)
+                    self.addCleanup(conn.process.stdout.close)
+                    return conn
+
+                conn = connection(wire)
+                with mock.patch.object(observer, '_utility', return_value=conn):
+                    with self.assertRaises(observer.ObservationError) as reported:
+                        observer.snapshot()
+                self.assertEqual(conn.process.stdin.getvalue(), b'SNAPSHOT\n')
+                self.assertEqual((reported.exception.errno, reported.exception.origin), (errno.EIO, 'native'))
+                self.assertEqual([json.loads(v) for v in reported.exception.__notes__],
+                                 [{'snapshot_failure': detail}])
+                for altered, command in ((wire, 'STAT 321'), (dict(wire, phase='sample'), 'SNAPSHOT'),
+                                         (dict(wire, source='descendant'), 'SNAPSHOT'), (dict(wire, errno=errno.ESRCH), 'SNAPSHOT'),
+                                         (dict(wire, operation='snapshot_group_unregistered'), 'SNAPSHOT')):
+                    with self.assertRaises(observer.ObservationError) as rejected:
+                        connection(altered).request(command)
+                    self.assertEqual((rejected.exception.errno, rejected.exception.origin, rejected.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+
+                for invalid in (dict(tid=320), dict(pid=0, tid=0), dict(pid=1 << 32, tid=1 << 32),
+                                dict(start=5), dict(task_start=5)):
+                    with self.assertRaises(observer.ObservationError) as rejected:
+                        connection(wire, dict(coordinates, **invalid)).request('SNAPSHOT')
+                    self.assertEqual((rejected.exception.errno, rejected.exception.origin, rejected.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+                with self.assertRaisesRegex(ValueError, '^Invalid snapshot group diagnostic$'):
+                    observer.copy_diagnostic(dict(detail, complete=False))
+                with self.assertRaisesRegex(ValueError, '^Invalid public snapshot group alias$'):
+                    observer.copy_identity_export(dict(detail, group='g1', task=None))
+                self.assertEqual(observer.copy_identity_export(dict(detail, group=None, task=None)),
+                                 dict(detail, group=None, task=None))
+
     def test_failed_snapshot_in_gui_and_hls_collects_owned_children(self):
         scenarios = (
             ('test_gui_kill_before_pgid_registration_preserves_child_owner', ('ready', 'owner')),

@@ -44,7 +44,14 @@ unsafe extern "C" {
 pub struct CmdlineRead {
     pub attempt: u32,
     pub prefix_bytes: usize,
+    pub sampled: Option<(u8, bool)>,
     pub pidfd: Option<PidEvent>,
+}
+
+impl CmdlineRead {
+    pub fn record_sample(&mut self, row: Row) {
+        self.sampled = Some((row.state, row.exiting()));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +248,10 @@ impl Dir {
         checked(generation, group.close()).map(Some)
     }
     pub fn row(&self) -> Result<Row> {
-        Row::parse(&self.read(c"stat", "stat", "stat", 16384)?)
+        self.read_row(None)
+    }
+    pub fn read_row(&self, snapshot_pid: Option<u32>) -> Result<Row> {
+        Row::parse_fields(&self.read(c"stat", "stat", "stat", 16384)?, snapshot_pid)
     }
     pub fn close(self) -> Result<()> {
         finish(self.0)
@@ -270,6 +280,7 @@ pub fn read_arguments(reader: &mut impl Read, bytes: &mut Vec<u8>, max: usize) -
                 fault.cmdline = Some(Box::new(CmdlineRead {
                     attempt,
                     prefix_bytes: bytes.len(),
+                    sampled: None,
                     pidfd: None,
                 }));
                 return Err(fault);
@@ -289,7 +300,11 @@ pub struct Row {
     pub flags: u64,
 }
 impl Row {
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_fields(bytes, None)
+    }
+    fn parse_fields(bytes: &[u8], snapshot_pid: Option<u32>) -> Result<Self> {
         fn number<T: std::str::FromStr>(field: Option<&str>, operation: &'static str) -> Result<T> {
             field
                 .and_then(|value| value.parse().ok())
@@ -310,7 +325,15 @@ impl Row {
             _ => return Err(Fault::new("stat_state", EIO)),
         };
         let parent = number(fields.next(), "stat_parent")?;
-        let group = number(fields.next(), "stat_group")?;
+        let field = fields.next();
+        let group = field
+            .and_then(|text| text.parse::<u32>().ok())
+            .ok_or_else(|| {
+                let operation = snapshot_pid.map_or("stat_group", |pid| {
+                    snapshot_group_operation(field, bytes, pid)
+                });
+                Fault::new(operation, EIO)
+            })?;
         let session = number(fields.next(), "stat_session")?;
         let flags = number(fields.nth(2), "stat_flags")?;
         let _threads: u32 = number(fields.nth(10), "stat_threads")?;
@@ -338,6 +361,31 @@ impl Row {
         )
     }
 }
+/// Classify a failed census conversion from its original record. No membership
+/// or disappearance is inferred, even for a complete no-sighand record.
+fn snapshot_group_operation(field: Option<&str>, bytes: &[u8], pid: u32) -> &'static str {
+    let Some(token) = field else {
+        return "snapshot_group_missing";
+    };
+    if token == "-1" && parse_generation(bytes, pid).is_ok() {
+        return "snapshot_group_sentinel";
+    }
+    if let Some(digits) = token.strip_prefix('-') {
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.bytes().any(|b| b != b'0')
+        {
+            return "snapshot_group_negative";
+        }
+    } else {
+        let digits = token.strip_prefix('+').unwrap_or(token);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return "snapshot_group_range";
+        }
+    }
+    "snapshot_group_syntax"
+}
+
 /// Validate a complete Linux x86_64 do_task_stat record before projecting field 22.
 /// The opaque comm can contain arbitrary non-NUL bytes, including LF and ') '.
 fn parse_generation(bytes: &[u8], pid: u32) -> Result<u64> {
@@ -557,6 +605,167 @@ mod tests {
             "stat_pid"
         );
         assert_eq!(Row::parse(b"").unwrap_err().op, "stat_parse");
+    }
+
+    fn snapshot_model_path(purpose: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::path::PathBuf::from(
+            std::env::var_os("CARGO_TARGET_DIR")
+                .expect("the qualification builder provides its private target directory"),
+        );
+        let info = fs::symlink_metadata(&base).unwrap();
+        assert!(base.is_absolute() && base.canonicalize().unwrap() == base && info.is_dir());
+        assert_eq!(info.mode() & 0o7777, 0o700);
+        assert_eq!(info.uid(), fs::metadata("/proc/self").unwrap().uid());
+        let pid = std::process::id();
+        base.join(format!("snapshot-{purpose}-{pid}-{}", monotonic().unwrap()))
+    }
+
+    // Catch unwinding before creating any entry below this private, exclusive
+    // path. On cleanup follow only the model's anchored directory, then remove
+    // its original name only if it still denotes that directory.
+    fn with_snapshot_directory(path: &Path, body: impl FnOnce(&Dir, &Path)) {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let pid = std::process::id();
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        let opened = File::open(path);
+        let root = match opened {
+            Ok(file) => Dir(file.into()),
+            Err(primary) => {
+                // Nothing has been created inside the private directory.
+                let _ = fs::remove_dir(path);
+                panic!("cannot open the private fixture directory: {primary}");
+            }
+        };
+        let anchor = std::path::PathBuf::from(format!("/proc/self/fd/{}", root.0.as_raw_fd()));
+        let group = anchor.join(pid.to_string());
+        let result = catch_unwind(AssertUnwindSafe(|| body(&root, &group)));
+        let cleanup = (|| -> io::Result<()> {
+            if let Ok(info) = fs::symlink_metadata(&group)
+                && !info.is_dir()
+            {
+                return Err(io::Error::other("unexpected fixture group"));
+            }
+            let stat = group.join("stat");
+            match fs::symlink_metadata(&stat) {
+                Ok(info) if info.is_dir() => fs::remove_dir(stat)?,
+                Ok(info) if info.is_file() => fs::remove_file(stat)?,
+                Ok(_) => return Err(io::Error::other("unexpected fixture entry")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            match fs::remove_dir(&group) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            let expected = fs::metadata(&anchor)?;
+            let found = fs::symlink_metadata(path)?;
+            if (expected.dev(), expected.ino()) != (found.dev(), found.ino()) {
+                return Err(io::Error::other("private fixture directory replaced"));
+            }
+            fs::remove_dir(path)
+        })();
+        let closed = root.close();
+        if let Err(primary) = result {
+            if cleanup.is_err() || closed.is_err() {
+                eprintln!("snapshot fixture cleanup also failed");
+            }
+            resume_unwind(primary);
+        }
+        cleanup.unwrap();
+        closed.unwrap();
+    }
+
+    #[test]
+    fn snapshot_fixture_cleans_its_known_entries_when_the_witness_panics() {
+        let path = snapshot_model_path("cleanup");
+        let result = std::panic::catch_unwind(|| {
+            with_snapshot_directory(&path, |_, group| {
+                fs::create_dir(group).unwrap();
+                fs::write(group.join("stat"), b"inert").unwrap();
+                std::panic::panic_any(17_u32);
+            });
+        });
+        assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&17));
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn snapshot_group_refusals_use_only_the_first_record() {
+        let pid = std::process::id();
+        let path = snapshot_model_path("group");
+        with_snapshot_directory(&path, |root, group| {
+            fs::create_dir(group).unwrap();
+            let stat_path = group.join("stat");
+            let record = |group: &str, session: &str, count: &str, owner: u32| {
+                let mut fields = ["0"; 50];
+                fields[0] = "S";
+                fields[2] = group;
+                fields[3] = session;
+                fields[5] = "-1";
+                fields[17] = count;
+                fields[19] = "17";
+                format!("{owner} (fake ) name) {}\n", fields.join(" "))
+            };
+            let cases = [
+                (format!("{pid} (fake) S 0\n"), "snapshot_group_missing"),
+                (
+                    record("not-a-number", "41", "1", pid),
+                    "snapshot_group_syntax",
+                ),
+                (record("-1x", "41", "1", pid), "snapshot_group_syntax"),
+                (record("-0", "41", "1", pid), "snapshot_group_syntax"),
+                (record("4294967296", "41", "1", pid), "snapshot_group_range"),
+                (
+                    record("+4294967296", "41", "1", pid),
+                    "snapshot_group_range",
+                ),
+                (record("-2", "41", "1", pid), "snapshot_group_negative"),
+                (record("-1", "41", "1", pid), "snapshot_group_negative"),
+                (record("-1", "-1", "1", pid), "snapshot_group_negative"),
+                (record("-1", "-1", "0", pid + 1), "snapshot_group_negative"),
+                (
+                    record("-1", "-1", "0", pid).trim_end().to_owned(),
+                    "snapshot_group_negative",
+                ),
+                (
+                    record("-1", "-1", "0", pid).replace(" 0\n", " ?\n"),
+                    "snapshot_group_negative",
+                ),
+                (record("-1", "-1", "0", pid), "snapshot_group_sentinel"),
+            ];
+            let mut observed = Vec::new();
+            for (bytes, expected) in cases {
+                fs::write(&stat_path, bytes).unwrap();
+                let census = crate::command(&["SNAPSHOT"], root, &mut None).unwrap_err();
+                let stat =
+                    crate::command(&["STAT", &pid.to_string()], root, &mut None).unwrap_err();
+                observed.push((expected, census, stat));
+            }
+            fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
+            let admitted = crate::observe::snapshot(root).unwrap();
+            fs::remove_file(&stat_path).unwrap();
+            fs::create_dir(&stat_path).unwrap();
+            let io_fault = crate::observe::snapshot(root).unwrap_err();
+            assert_eq!((admitted[&pid].group, admitted[&pid].start), (41, 17));
+            assert_eq!((io_fault.op, io_fault.errno), ("stat", 21));
+            for (expected, census, stat) in observed {
+                assert_eq!(
+                    (census.op, census.errno, census.phase, census.source),
+                    (expected, EIO, "query", "unknown")
+                );
+                assert_eq!(
+                    (census.pid, census.tid, census.start, census.task_start),
+                    (pid, pid, 0, 0)
+                );
+                assert_eq!((stat.op, stat.errno), ("stat_group", EIO));
+            }
+        });
     }
 
     #[test]

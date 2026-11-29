@@ -11,9 +11,11 @@ const MEMORY_MAX: usize = 8 * 1024 * 1024;
 pub fn snapshot(root: &Dir) -> Result<Census> {
     let mut rows = Census::new();
     for pid in root.ids()? {
-        let row = snapshot_row(pid, stat(root, pid, None), || {
-            root.id(pid, "group_open").and_then(Dir::close)
-        })?;
+        let row = snapshot_row(
+            pid,
+            read_stat(root, pid, None, |dir| dir.read_row(Some(pid))),
+            || root.id(pid, "group_open").and_then(Dir::close),
+        )?;
         if let Some(row) = row {
             rows.insert(pid, row);
         }
@@ -50,9 +52,17 @@ fn snapshot_row(
 }
 
 pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
+    read_stat(root, pid, tid, Dir::row)
+}
+fn read_stat(
+    root: &Dir,
+    pid: u32,
+    tid: Option<u32>,
+    leader: impl FnOnce(&Dir) -> Result<Row>,
+) -> Result<Row> {
     let group = root.id(pid, "group_open")?;
     let r = match tid {
-        None => group.row(),
+        None => leader(&group),
         Some(tid) => (|| {
             let tasks = group.dir(c"task", "inventory")?;
             let result = (|| {
@@ -345,6 +355,25 @@ impl Group {
     fn inspect(
         &self,
         result_engine: Option<EngineQuery<'_>>,
+        field: impl FnMut(&Dir) -> Result<Seen>,
+    ) -> Result<(State, Option<Seen>, bool)> {
+        self.inspect_with_leader_row(result_engine, || self.row(), true, field)
+    }
+
+    fn inspect_marker(&self, marker: &[u8]) -> Result<(State, Option<Seen>, bool)> {
+        self.inspect_with_leader_row(
+            None,
+            || self.row(),
+            false,
+            |dir| Field::Marker(marker).read(dir),
+        )
+    }
+
+    fn inspect_with_leader_row(
+        &self,
+        result_engine: Option<EngineQuery<'_>>,
+        mut leader_row: impl FnMut() -> Result<Row>,
+        check_leader_before_open: bool,
         mut field: impl FnMut(&Dir) -> Result<Seen>,
     ) -> Result<(State, Option<Seen>, bool)> {
         if let Some(state) = self.exit_state()? {
@@ -354,6 +383,8 @@ impl Group {
         let retried = Cell::new(false);
         let mut observe = |missed: &mut Option<Fault>| {
             self.inspect_live(
+                leader_row()?,
+                check_leader_before_open,
                 |dir: &Dir, row: Row, fd: Option<&PidFd>| -> Result<Option<Seen>> {
                     match field(dir) {
                         Ok(seen) => Ok(Some(seen)),
@@ -362,6 +393,7 @@ impl Group {
                             e.task_start = row.start;
                             if let Some(read) = &mut e.cmdline {
                                 // Diagnostic only: this poll cannot turn failed argv into EOF.
+                                read.record_sample(row);
                                 read.pidfd = fd.unwrap_or(&self.fd).event().ok();
                             }
                             let available = self.after_open_error(
@@ -432,10 +464,16 @@ impl Group {
 
     fn inspect_live(
         &self,
+        mut row: Row,
+        check_leader_before_open: bool,
         mut read: impl FnMut(&Dir, Row, Option<&PidFd>) -> Result<Option<Seen>>,
     ) -> Result<(State, Option<Seen>)> {
-        let mut row = self.row()?;
         if !row.zombie() {
+            // The authenticated leader row can outlive the thread group. The
+            // same bound pidfd decides before starting an argv read.
+            if check_leader_before_open && let Some(state) = self.exit_state()? {
+                return Ok((state, None));
+            }
             if let Some(seen) = read(&self.dir, row, None)? {
                 return Ok((
                     if row.exiting() {
@@ -479,7 +517,7 @@ impl Group {
                         if fd.ready()? {
                             return Ok(None);
                         }
-                        read(&task, thread, Some(&fd))
+                        read(&task, current, Some(&fd))
                     })();
                     checked(result, fd.close())
                 })();
@@ -564,8 +602,17 @@ impl Session {
             Some(PidEvent::HungUp) => "hung_up",
             None => "unavailable",
         };
+        // A legacy record can lack the authenticated row sampled before the read.
+        let sampled = read
+            .sampled
+            .map_or_else(String::new, |(task_state, exiting)| {
+                format!(
+                    ",\"sampled_state\":\"{}\",\"sampled_exiting\":{exiting}",
+                    char::from(task_state)
+                )
+            });
         format!(
-            "{{\"attempt\":{},\"prefix_bytes\":{},\"task\":\"{task}\",\"pidfd\":\"{state}\"}}",
+            "{{\"attempt\":{},\"prefix_bytes\":{},\"task\":\"{task}\",\"pidfd\":\"{state}\"{sampled}}}",
             read.attempt, read.prefix_bytes
         )
     }
@@ -619,7 +666,7 @@ impl Session {
             yes && !g.fd.ready()?
         } else {
             let m = g
-                .inspect(None, |dir| Field::Marker(&self.marker).read(dir))
+                .inspect_marker(&self.marker)
                 .map_err(|e| {
                     let source = if self.known.contains(&g.key) {
                         "known_identity"
@@ -836,7 +883,7 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     let get = || -> Result<bool> {
         let row = stat(root, pid, None)?;
         let g = Group::bind(root, row, "registered")?;
-        let report = g.inspect(None, |dir| Field::Marker(marker).read(dir));
+        let report = g.inspect_marker(marker);
         let ok = checked(report, g.close())?;
         Ok(matches!(
             ok.0,
@@ -1135,6 +1182,79 @@ mod tests {
     }
 
     #[test]
+    fn terminal_after_leader_stat_is_an_unread_gap_before_attribute_open() {
+        for (end_before_open, reap_before_open, exiting_bit) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let (root, group, mut child) = fixture();
+            let mut sampled = 0;
+            let mut opens = 0;
+            let (state, seen, gap) = group
+                .inspect_with_leader_row(
+                    None,
+                    || {
+                        let mut row = group.row()?;
+                        assert_eq!((row.pid, row.start), group.key);
+                        assert!(!row.zombie());
+                        sampled += 1;
+                        if end_before_open {
+                            drop(child.stdin.take());
+                            if reap_before_open {
+                                assert_eq!(child.wait().unwrap().code(), Some(37));
+                            } else {
+                                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                while !group.fd.ready()? {
+                                    assert!(
+                                        std::time::Instant::now() < deadline,
+                                        "owned child did not exit"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                                assert!(matches!(group.exit_state()?, Some(State::Terminated)));
+                            }
+                        }
+                        if exiting_bit {
+                            row.flags |= 4;
+                        }
+                        Ok(row)
+                    },
+                    true,
+                    |dir| {
+                        opens += 1;
+                        Field::Arguments(&group.url_observed, None).read(dir)
+                    },
+                )
+                .unwrap();
+            assert_eq!(sampled, 1);
+            assert_eq!(opens, usize::from(!end_before_open));
+            assert_eq!(gap, end_before_open);
+            if end_before_open {
+                if reap_before_open {
+                    assert!(matches!(state, State::Gone));
+                } else {
+                    assert!(matches!(state, State::Terminated));
+                    assert_eq!(child.wait().unwrap().code(), Some(37));
+                }
+                assert!(seen.is_none() && !group.url_observed.get());
+            } else {
+                assert!(if exiting_bit {
+                    matches!(state, State::Exiting(_))
+                } else {
+                    matches!(state, State::Live(_))
+                });
+                assert!(seen.unwrap().found && group.url_observed.get());
+                drop(child.stdin.take());
+                assert_eq!(child.wait().unwrap().code(), Some(37));
+            }
+            group.close().unwrap();
+            root.close().unwrap();
+        }
+    }
+
+    #[test]
     fn leaf_admission_and_known_reply_exclude_only_exact_external_identities() {
         let root = Dir::root().unwrap();
         let external = (17, 2);
@@ -1232,6 +1352,7 @@ mod tests {
             let mut file = std::fs::File::open(format!("/proc/{}/cmdline", child.id())).unwrap();
             let mut bytes = Vec::new();
             let key = group.key;
+            let mut sampled_row = group.row().unwrap();
             let mut session = Session::default();
             session.groups.insert(key.0, group);
             let group = &session.groups[&key.0];
@@ -1283,6 +1404,30 @@ mod tests {
                     .cmdline_failure_json()
                     .contains("\"pidfd\":\"hung_up\"")
             );
+            let packet = session.cmdline_failure_json();
+            assert!(packet.contains("\"sampled_exiting\":false"));
+            assert!(b"RSD".iter().any(|state| {
+                packet.contains(&format!("\"sampled_state\":\"{}\"", char::from(*state)))
+            }));
+            for (task_state, flags, expected) in [
+                (
+                    b'D',
+                    4 | 0x400,
+                    "\"sampled_state\":\"D\",\"sampled_exiting\":true",
+                ),
+                (
+                    b'T',
+                    0x400,
+                    "\"sampled_state\":\"T\",\"sampled_exiting\":false",
+                ),
+            ] {
+                sampled_row.state = task_state;
+                sampled_row.flags = flags;
+                let mut changed = failure.clone();
+                changed.cmdline.as_mut().unwrap().record_sample(sampled_row);
+                session.failure = Some(changed);
+                assert!(session.cmdline_failure_json().contains(expected));
+            }
             session.close().unwrap();
             root.close().unwrap();
         }

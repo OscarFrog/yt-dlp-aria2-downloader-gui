@@ -255,7 +255,7 @@ test_real_ffmpeg_progress_run() {
 }
 
 main() {
-    local input="${TEST_ROOT}/input.mp4"
+    local input
     local duration_us
     local run
 
@@ -266,6 +266,7 @@ main() {
 
     TEST_ROOT=$(mktemp -d)
     readonly TEST_ROOT
+    input="${TEST_ROOT}/input.mp4"
 
     # The three stability runs consume the same immutable input. Building and
     # probing that fixture once preserves three independent FFmpeg/monitor

@@ -2637,9 +2637,21 @@ exception when the observer supplied validated detail. Its public fields are
 `stat_parse` identifies a malformed stat record. Invalid PID, state, parent,
 group, session, flags, thread count and start time each have a field-specific
 operation. Every such refusal preserves EIO and omits the field value.
+On a refused group field, `SNAPSHOT` distinguishes a missing field, invalid
+syntax, an unsigned overflow, a negative value, and the complete Linux
+no-sighand tuple. The last category requires the original record to match
+the enumerated PID and the full stat layout. All five refuse the census. The
+public packet carries no PID, field value or start tick. Other commands retain
+their existing stat diagnostics.
 `inventory_incomplete` identifies a census missing the observer itself. The system operations retain
 their own labels. The GUI registration and detached HLS regressions exercise
 this failure path with owned children and check collection through held pidfds.
+
+Before opening a sampled leader's cmdline, the observer polls the pidfd bound
+to that group's generation. A terminal event at this point increments
+`argv_exit_gaps` by one and leaves the sample without an argv observation. A running
+group still requires the read even when the sampled leader has PF_EXITING set.
+The environment-marker lookup retains its own admission path.
 
 A successful cmdline open can be followed by ESRCH on the first read or after
 a prefix. The native qualification observer retains positive URL detections
@@ -2647,6 +2659,9 @@ from that prefix and propagates the original read error. The terminal evidence
 records the incomplete observation separately from its positive findings.
 When available, the separate read diagnostic reports the failed read's ordinal,
 the number of bytes already received, the task role and the bound pidfd state.
+The optional paired fields `sampled_state` and `sampled_exiting` describe the
+authenticated task row already read before the failed argument read. The latter
+records the PF_EXITING bit. The pidfd observation is taken after the failure.
 Collecting a child or seeing its pidfd become readable cannot establish the
 contents of the unread portion.
 

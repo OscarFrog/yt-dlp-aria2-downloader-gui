@@ -16,7 +16,9 @@ import threading
 import time
 
 
-_OPERATIONS = frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
+_SNAPSHOT_GROUP = frozenset(('snapshot_group_missing', 'snapshot_group_syntax', 'snapshot_group_range',
+                             'snapshot_group_negative', 'snapshot_group_sentinel'))
+_OPERATIONS = _SNAPSHOT_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
                          'generation_stat_open', 'generation_stat_read', 'result_argv', 'stat_pid', 'stat_state',
@@ -46,17 +48,25 @@ def copy_diagnostic(packet):
             or packet['errno'] > 4095 or packet['operation'] not in _OPERATIONS
             or packet['phase'] not in _PHASES or packet['source'] not in _SOURCES):
         raise ValueError('Invalid native observation diagnostic')
+    if packet['operation'] in _SNAPSHOT_GROUP and (packet['complete'], packet['errno'], packet['phase'], packet['source']) != (
+            True, errno.EIO, 'query', 'unknown'):
+        raise ValueError('Invalid snapshot group diagnostic')
     return dict(packet)
 
 
 def copy_cmdline_read(packet):
     """Closed metadata for the failing read on the already authenticated task."""
-    if (not isinstance(packet, dict) or set(packet) != {'attempt', 'prefix_bytes', 'task', 'pidfd'}
+    fields = {'attempt', 'prefix_bytes', 'task', 'pidfd'}
+    sampled = {'sampled_state', 'sampled_exiting'}
+    if (not isinstance(packet, dict) or set(packet) not in (fields, fields | sampled)
             or not _number(packet['attempt'], 1) or packet['attempt'] > (1 << 32) - 1
             or not _number(packet['prefix_bytes']) or packet['prefix_bytes'] > 8 * 1024 * 1024
             or packet['prefix_bytes'] > (packet['attempt'] - 1) * 4096
             or packet['task'] not in ('leader', 'thread')
-            or packet['pidfd'] not in ('running', 'exited', 'hung_up', 'unavailable')):
+            or packet['pidfd'] not in ('running', 'exited', 'hung_up', 'unavailable')
+            or ('sampled_state' in packet and (
+                packet['sampled_state'] not in tuple('RSDTtWXxKPIwZ')
+                or type(packet['sampled_exiting']) is not bool))):
         raise ValueError('Invalid native command-line read diagnostic')
     return dict(packet)
 
@@ -64,6 +74,9 @@ def copy_cmdline_read(packet):
 def copy_identity_diagnostic(packet):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
+    if packet['operation'] in _SNAPSHOT_GROUP and not (
+            0 < packet['pid'] <= 0xffffffff and packet['pid'] == packet['tid'] and packet['start'] == packet['task_start'] == 0):
+        raise ValueError('Invalid snapshot group coordinates')
     return dict(copy_diagnostic({k: packet[k] for k in _DETAILS}), **{k: packet[k] for k in _COORDINATES})
 
 
@@ -71,6 +84,8 @@ def copy_identity_export(packet):
     if set(packet) != _DETAILS.union(('group', 'task')):
         raise ValueError('Invalid public observation coordinates')
     result = copy_diagnostic({k: packet[k] for k in _DETAILS})
+    if result['operation'] in _SNAPSHOT_GROUP and (packet['group'] is not None or packet['task'] is not None):
+        raise ValueError('Invalid public snapshot group alias')
     for name, prefix in (('group', 'g'), ('task', 't')):
         alias = packet[name]
         if alias is not None and not (isinstance(alias, str) and re.fullmatch(prefix + '[1-9][0-9]{0,3}', alias)):
@@ -208,7 +223,7 @@ class _Connection:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _reply(raw, *, stat=False, generation=False):
+    def _reply(raw, *, stat=False, generation=False, snapshot=False):
         def unique_fields(pairs):
             row = dict(pairs)
             if len(row) != len(pairs):
@@ -234,6 +249,8 @@ class _Connection:
             if not isinstance(wire, dict) or set(wire) != {'errno', 'operation', 'phase', 'source', *_COORDINATES}:
                 raise ValueError('Invalid native refusal')
             detail = copy_identity_diagnostic(dict(wire, schema=3, complete=True))
+            if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
+                raise ValueError('Unexpected snapshot group diagnostic')
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise ObservationError(errno.EIO, origin='protocol') from None
         raise ObservationError(detail['errno'], detail, origin='native')
@@ -247,7 +264,7 @@ class _Connection:
             except (ValueError, OSError) as error:
                 raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
             generation = re.fullmatch(r'STAT [1-9][0-9]* GENERATION', command) is not None
-            return self._reply(raw, stat=command.startswith('STAT '), generation=generation)
+            return self._reply(raw, stat=command.startswith('STAT '), generation=generation, snapshot=command == 'SNAPSHOT')
 
     def close(self):
         # QUIT reports checked close errors before reaping only our own child.

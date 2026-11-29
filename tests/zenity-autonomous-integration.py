@@ -2738,7 +2738,8 @@ class TerminalVerdictTests(unittest.TestCase):
         refused = module.ObservationError(3, dict(schema=3, complete=True, operation='cmdline_read',
                                                   phase='sample', source='registered', errno=3,
                                                   pid=70000, tid=70000, start=41, task_start=41))
-        metadata = dict(attempt=2, prefix_bytes=128, task='leader', pidfd='hung_up')
+        metadata = dict(attempt=2, prefix_bytes=128, task='leader', pidfd='hung_up',
+                        sampled_state='S', sampled_exiting=True)
         channel = observer._connection = mock.Mock()
         channel.request.side_effect = [refused, metadata, [[70000, 41]], []]
         with self.assertRaises(module.ObservationError) as caught:
@@ -2757,9 +2758,16 @@ class TerminalVerdictTests(unittest.TestCase):
             self.assertEqual(json.loads(log.path.read_text())['cmdline_read'], metadata)
             self.assertNotIn('pid', saved['events'][0]['observer_detail'])
         for changes in (dict(attempt=1), dict(raw='private'), dict(prefix_bytes=1 << 24),
-                        dict(attempt=False), dict(task='unknown'), dict(pidfd='clean')):
+                        dict(attempt=False), dict(task='unknown'), dict(pidfd='clean'),
+                        dict(sampled_state='private'), dict(sampled_state=''), dict(sampled_state=None),
+                        dict(sampled_exiting=1), dict(sampled_exiting=None)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 module.copy_cmdline_read(dict(metadata, **changes))
+        historical = {key: metadata[key] for key in ('attempt', 'prefix_bytes', 'task', 'pidfd')}
+        self.assertEqual(module.copy_cmdline_read(historical), historical)
+        for only, value in (('sampled_state', 'S'), ('sampled_exiting', False)):
+            with self.subTest(only=only), self.assertRaises(ValueError):
+                module.copy_cmdline_read(dict(historical, **{only: value}))
         self.assertEqual(observer.leaks, {(70000, 41)})
         self.assertFalse(observer.known)
         with self.assertRaises(module.ObservationError) as repeated:

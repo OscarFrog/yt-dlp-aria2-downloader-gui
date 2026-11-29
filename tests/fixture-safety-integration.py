@@ -9,6 +9,7 @@ import errno
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,40 @@ class FixtureSafetyTests(unittest.TestCase):
 
     def root(self):
         return Path(self.observed.read_text())
+
+    def test_real_progress_creates_media_inside_its_private_fixture(self):
+        binary = self.base / 'ffmpeg-bin'
+        binary.mkdir()
+        encoder = binary / 'ffmpeg'
+        encoder.write_text('''#!/usr/bin/python3 -I
+import os
+from pathlib import Path
+import sys
+
+target = Path(sys.argv[-1])
+parent = target.parent.lstat()
+with Path(os.environ['OBSERVED_ROOT']).open('x') as report:
+    print(target, parent.st_uid, parent.st_mode, target.exists(), sep='\\n', file=report)
+print('injected FFmpeg fixture-creation failure', file=sys.stderr)
+sys.exit(72)
+''')
+        encoder.chmod(0o700)
+        probe = binary / 'ffprobe'
+        probe.write_text('#!/bin/sh\nexit 97\n')
+        probe.chmod(0o700)
+        result = subprocess.run(['bash', str(SOURCE_ROOT / 'tests/ffmpeg-real-progress-integration.sh')],
+                                env=dict(self.environment, PATH=f'{binary}:{os.defpath}'),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 72, result.stderr)
+        self.assertEqual(result.stderr, 'injected FFmpeg fixture-creation failure\n')
+        output, uid, mode, existed = self.observed.read_text().splitlines()
+        target = Path(output)
+        self.assertEqual(target.name, 'input.mp4')
+        self.assertEqual(target.parent.parent, self.tmp)
+        self.assertEqual(int(uid), os.geteuid())
+        self.assertEqual(int(mode), stat.S_IFDIR | 0o700)
+        self.assertEqual(existed, 'False')
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_media_fixture_admission_and_failed_setup_leave_no_scratch(self):
         fixtures = (
