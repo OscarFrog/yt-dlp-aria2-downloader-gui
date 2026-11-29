@@ -17,6 +17,7 @@ from contextlib import suppress
 import copy
 import ctypes
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -281,10 +282,23 @@ def resource_headers(source: dict, parent_url: str | None, parent_headers: dict)
     return dict(parent_headers)
 
 
+def close_failed_response(response, primary: BaseException) -> None:
+    if response is not None:
+        try:
+            response.close()
+        except BaseException:
+            primary.add_note("Could not close the private track response")
+
+
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        source_url(newurl)
-        check_header_origin(req.full_url, newurl, (key for key, _value in req.header_items()))
+        try:
+            source_url(newurl)
+            check_header_origin(req.full_url, newurl, (key for key, _value in req.header_items()))
+        except BaseException as primary:
+            # urllib only releases this intermediate response after our admission.
+            close_failed_response(fp, primary)
+            raise
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -296,6 +310,33 @@ class Fetcher:
         self.deadline = time.monotonic() + 120
         self.cache = {}
         self.opener = urllib.request.build_opener(SafeRedirect())
+
+    def _read_body(self, response, limit: int) -> bytes:
+        data = bytearray()
+        while True:
+            capacity = min(limit - len(data), MAX_NETWORK - self.total)
+            if capacity < 0:
+                raise ArteError("Manifest or subtitle identity proof exceeds the size limit")
+            if time.monotonic() >= self.deadline:
+                raise ArteError("Manifest analysis exceeded its deadline; retry the analysis")
+            try:
+                chunk = response.read(min(65536, capacity + 1))
+            except http.client.IncompleteRead as error:
+                self.total += len(error.partial)
+                raise
+            if not isinstance(chunk, bytes):
+                raise ArteError("Rendition is unavailable during analysis; retry or select again")
+            self.total += len(chunk)
+            if len(chunk) > capacity:
+                raise ArteError("Manifest or subtitle identity proof exceeds the size limit")
+            if not chunk:
+                # HTTPResponse.read(n) can return EOF with an unmet Content-Length.
+                if isinstance(response, http.client.HTTPResponse) and response.length not in (None, 0):
+                    raise ArteError("Rendition is unavailable during analysis; retry or select again")
+                if time.monotonic() >= self.deadline:
+                    raise ArteError("Manifest analysis exceeded its deadline; retry the analysis")
+                return bytes(data)
+            data.extend(chunk)
 
     def __call__(self, url: str, request_headers: dict, limit: int) -> bytes:
         key = (source_url(url), tuple(sorted(headers(request_headers).items())))
@@ -309,13 +350,19 @@ class Fetcher:
             raise ArteError("Manifest analysis exceeded its deadline; retry the analysis")
         try:
             request = urllib.request.Request(url, headers=request_headers)
-            with self.opener.open(request, timeout=min(20, remaining)) as response:
-                payload = response.read(limit + 1)
-        except (OSError, ValueError, urllib.error.URLError) as error:
+            response = None
+            try:
+                response = self.opener.open(request, timeout=min(20, remaining))
+                payload = self._read_body(response, limit)
+            except BaseException as primary:
+                if response is None and isinstance(primary, urllib.error.HTTPError):
+                    # The opener transfers ownership of the error response too.
+                    response = primary
+                close_failed_response(response, primary)
+                raise
+            response.close()
+        except (OSError, ValueError, http.client.HTTPException, urllib.error.URLError) as error:
             raise ArteError("Rendition is unavailable during analysis; retry or select again") from error
-        self.total += len(payload)
-        if len(payload) > limit or self.total > MAX_NETWORK:
-            raise ArteError("Manifest or subtitle identity proof exceeds the size limit")
         self.cache[key] = payload
         return payload
 

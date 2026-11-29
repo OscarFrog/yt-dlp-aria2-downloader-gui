@@ -808,6 +808,12 @@ forced subtitles remain separate; `transcribes-spoken-dialog` alone is not
 an exclusion. Explicit provider-specific rendition roles take precedence over
 a narrowly scoped resource-name fallback, including `_st_VA-MAL_` in a raw
 `de-forced` key.
+For each metadata body returned by the HTTP opener, the fetcher reads to EOF
+within the request and aggregate byte limits. It refuses incomplete bodies and
+charges bytes delivered to its reader, including partial data reported on error.
+It caches a complete body only after its stream closes successfully. The opener
+handles intermediate redirect bodies separately. A refusal by the track header
+or URL policy closes its intermediate response without consuming its body.
 Equal URLs with equal request headers can establish resource identity before
 display. Cross-host subtitle aliases require content identity, not equal paths
 alone. Entries whose language remains unknown or contradictory are retained

@@ -419,6 +419,53 @@ assert_readable_file() {
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
 
+    def test_blocked_zenity_receipt_requires_exact_signal_bytes(self):
+        load = (
+            'source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
+            'source "${SOURCE_ROOT}/tests/lib/mock-signals.sh"\n'
+        )
+        check = 'assert_zenity_term_receipt "${OBSERVED_ROOT}" "blocked dialog"'
+        for content in (b"TERM", b"HUP", b"INT", b"", b"NOTERM", b"TERM-corrupt", b"TERMTERM", b"TERM\n", b"INT\x00TERM"):
+            with self.subTest(content=content):
+                self.observed.write_bytes(content)
+                result = self.shell(load + check)
+                self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+        dash = self.checkout / "-"
+        for content in (b"TERM", b"INT"):
+            with self.subTest(relative_dash=content):
+                dash.write_bytes(content)
+                result = self.shell(load + 'assert_zenity_term_receipt - "blocked dialog"')
+                self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+        self.observed.unlink()
+        result = self.shell(load + check)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (2, "", "TEST ERROR: blocked dialog: no regular Zenity termination receipt.\n"))
+        self.observed.write_bytes(b"TERM")
+        result = self.shell(load + """
+cmp() {
+    [[ $# == 4 && $1 == -s && $2 == -- && $3 == - && $4 == "${OBSERVED_ROOT}" ]] || return 96
+    command cmp -s -- - "${OBSERVED_ROOT}" || return 97
+    return 37
+}
+""" + check)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 0, cmp 37).\n"))
+        self.observed.write_bytes(b"")
+        result = self.shell(load + """
+set +o pipefail
+printf() {
+    if [[ $# == 2 && $1 == %s && $2 == TERM ]]; then
+        return 38
+    fi
+    builtin printf "$@"
+}
+""" + check)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 38, cmp 0).\n"))
+
     def test_symbolic_link_assertion_compares_every_target_byte(self):
         link = os.fsencode(self.base / 'link')
         all_bytes = bytes(range(1, 256)) + b'.\n'

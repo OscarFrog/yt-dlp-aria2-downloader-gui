@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import http.client
 import errno
 import contextlib
 import importlib.util
@@ -795,6 +796,205 @@ class CatalogueTests(unittest.TestCase):
         calls.assert_called_once_with(MASTER, {}, ARTE.MAX_MANIFEST)
         self.assertTrue(all(entry["source"]["http_headers"] == {}
                             for entry in catalogue["_private"]["subtitles"].values()))
+
+    def test_fetch_caches_only_a_complete_bounded_response(self):
+        class Segments(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.reads = []
+                self.closes = 0
+
+            def read(self, limit):
+                if limit <= 0:
+                    raise AssertionError("The response read must be bounded")
+                chunk = super().read(min(2, limit))
+                self.reads.append((limit, len(chunk)))
+                return chunk
+
+            def close(self):
+                self.closes += 1
+                super().close()
+
+        for name, size, available in (("below", 5, 6), ("exact", 6, 6), ("over-request", 7, 6),
+                                      ("over-total", 7, 8)):
+            with self.subTest(name=name):
+                body = b"abcdefg"[:size]
+                response = Segments(body)
+                fetch = ARTE.Fetcher()
+                initial = ARTE.MAX_NETWORK - 6 if name == "over-total" else 0
+                fetch.total = initial
+                with mock.patch.object(fetch.opener, "open", return_value=response) as opened:
+                    if name.startswith("over"):
+                        with self.assertRaisesRegex(ARTE.ArteError, "^Manifest or subtitle identity proof exceeds the size limit$"):
+                            fetch(MASTER, {}, available)
+                        self.assertFalse(fetch.cache)
+                    else:
+                        self.assertEqual(fetch(MASTER, {}, available), body)
+                        self.assertEqual(fetch(MASTER, {}, available), body)
+                        self.assertEqual(response.reads[-1][1], 0)
+                opened.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertEqual(response.closes, 1)
+                self.assertEqual(fetch.total - initial, size)
+                delivered = 0
+                for requested, count in response.reads:
+                    self.assertGreater(requested, 0)
+                    self.assertLessEqual(requested, min(available, ARTE.MAX_NETWORK - initial) - delivered + 1)
+                    delivered += count
+                self.assertEqual(delivered, size)
+
+    def test_fetch_refusals_preserve_first_error_and_close_each_response(self):
+        for name in ("would-block", "no-data", "read-close", "first-read-close", "close", "incomplete"):
+            with self.subTest(name=name):
+                fetch = ARTE.Fetcher()
+                response = io.BytesIO()
+                self.addCleanup(io.BytesIO.close, response)
+                first = BlockingIOError(errno.EAGAIN, "read fixture")
+                close_error = OSError(errno.EIO, "close fixture")
+                incomplete = http.client.IncompleteRead(b"b", 1)
+                reads = {"would-block": [b"a", first], "no-data": [b"a", None], "read-close": [b"a", first],
+                         "first-read-close": [first],
+                         "close": [b"a", b""], "incomplete": [b"a", incomplete]}[name]
+                def close():
+                    io.BytesIO.close(response)
+                    if name in ("close", "read-close", "first-read-close"):
+                        raise close_error
+                with (mock.patch.object(fetch.opener, "open", return_value=response),
+                      mock.patch.object(response, "read", side_effect=reads) as read,
+                      mock.patch.object(response, "close", side_effect=close) as closed):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$") as raised:
+                        fetch(MASTER, {}, 6)
+                    self.assertTrue(response.closed)
+                    closed.assert_called_once_with()
+                self.assertEqual(read.call_count, len(reads))
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, {"incomplete": 2, "first-read-close": 0}.get(name, 1))
+                cause = {"would-block": first, "read-close": first, "first-read-close": first, "no-data": None, "close": close_error,
+                         "incomplete": incomplete}[name]
+                self.assertIs(raised.exception.__cause__, cause)
+                if name in ("read-close", "first-read-close"):
+                    self.assertEqual(first.__notes__, ["Could not close the private track response"])
+
+    def test_fetch_closes_http_error_responses_without_losing_the_http_failure(self):
+        for close_fails in (False, True):
+            with self.subTest(close_fails=close_fails):
+                fetch = ARTE.Fetcher()
+                body = io.BytesIO(b"fixture")
+                self.addCleanup(io.BytesIO.close, body)
+                first = urllib.error.HTTPError(MASTER, 404, "fixture", {}, body)
+                secondary = OSError(errno.EIO, "fixture")
+                def close():
+                    io.BytesIO.close(body)
+                    if close_fails:
+                        raise secondary
+                with (mock.patch.object(fetch.opener, "open", side_effect=first) as opened,
+                      mock.patch.object(body, "close", side_effect=close) as closed,
+                      mock.patch.object(body, "read", side_effect=AssertionError("HTTP error body must not be consumed")) as reader):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$") as raised:
+                        fetch(MASTER, {}, 8)
+                    opened.assert_called_once()
+                    closed.assert_called_once_with()
+                    reader.assert_not_called()
+                    self.assertTrue(body.closed)
+                self.assertIs(raised.exception.__cause__, first)
+                self.assertEqual(getattr(first, "__notes__", []),
+                                 ["Could not close the private track response"] if close_fails else [])
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, 0)
+
+    def test_redirect_admission_releases_only_the_response_it_refuses(self):
+        for mode in ("reject", "reject-close", "accept", "stdlib-http-error"):
+            with self.subTest(mode=mode), io.BytesIO(b"fixture") as body:
+                handler = ARTE.SafeRedirect()
+                request = urllib.request.Request(MASTER, method="PUT" if mode == "stdlib-http-error" else "GET")
+                request.timeout = 3
+                handler.parent = mock.Mock()
+                first = ARTE.ArteError("fixture refusal")
+                secondary = OSError(errno.EIO, "fixture")
+                def close():
+                    io.BytesIO.close(body)
+                    if mode == "reject-close":
+                        raise secondary
+                with (mock.patch.object(ARTE, "check_header_origin",
+                                        side_effect=first if mode.startswith("reject") else None) as admission,
+                      mock.patch.object(body, "read", wraps=body.read) as read,
+                      mock.patch.object(body, "close", side_effect=close) as closed):
+                    if mode.startswith("reject"):
+                        with self.assertRaises(ARTE.ArteError) as refused:
+                            handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        admission.assert_called_once()
+                        read.assert_not_called()
+                        handler.parent.open.assert_not_called()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+                        self.assertIs(refused.exception, first)
+                        self.assertEqual(getattr(first, "__notes__", []),
+                                         ["Could not close the private track response"] if mode == "reject-close" else [])
+                    elif mode == "accept":
+                        result = handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        admission.assert_called_once()
+                        self.assertIs(result, handler.parent.open.return_value)
+                        handler.parent.open.assert_called_once()
+                        read.assert_called_once_with()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError) as http_refused:
+                            handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        with http_refused.exception:
+                            admission.assert_called_once()
+                            self.assertIs(http_refused.exception.fp, body)
+                            self.assertEqual(http_refused.exception.code, 302)
+                            read.assert_not_called()
+                            closed.assert_not_called()
+                            handler.parent.open.assert_not_called()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+
+    def test_fetch_deadline_rejects_late_data_or_eof_before_caching(self):
+        for chunk in (b"x", b""):
+            with self.subTest(chunk=chunk):
+                fetch = ARTE.Fetcher()
+                fetch.deadline = 12
+                now = 10
+                response = io.BytesIO()
+                self.addCleanup(io.BytesIO.close, response)
+                def read(limit):
+                    nonlocal now
+                    self.assertGreater(limit, 0)
+                    now = 13
+                    return chunk
+                with (mock.patch.object(ARTE.time, "monotonic", side_effect=lambda: now),
+                      mock.patch.object(fetch.opener, "open", return_value=response) as opened,
+                      mock.patch.object(response, "read", side_effect=read) as reader):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Manifest analysis exceeded its deadline; retry the analysis$"):
+                        fetch(MASTER, {}, 6)
+                opened.assert_called_once()
+                reader.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, len(chunk))
+
+    def test_fetch_refuses_http_eof_before_the_declared_length(self):
+        for size in (4, 6):
+            with self.subTest(declared=size):
+                stream = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode() + b"abcd")
+                with stream:
+                    sock = mock.Mock()
+                    sock.makefile.return_value = stream
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    fetch = ARTE.Fetcher()
+                    with mock.patch.object(fetch.opener, "open", return_value=response):
+                        if size == 4:
+                            self.assertEqual(fetch(MASTER, {}, 8), b"abcd")
+                            self.assertEqual(len(fetch.cache), 1)
+                        else:
+                            with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$"):
+                                fetch(MASTER, {}, 8)
+                            self.assertFalse(fetch.cache)
+                    self.assertTrue(response.isclosed())
+                    self.assertEqual(fetch.total, 4)
 
     def test_cached_payload_respects_each_requests_byte_limit(self):
         fetch = ARTE.Fetcher()
