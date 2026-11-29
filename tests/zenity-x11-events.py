@@ -94,8 +94,13 @@ def record_event(record, **fields):
     try:
         if os.write(fd, encoded) != len(encoded):
             raise RuntimeError('Incomplete graphical evidence record')
-    finally:
-        os.close(fd)
+    except BaseException as primary:
+        try:
+            os.close(fd)
+        except OSError:
+            primary.add_note('graphical evidence descriptor close also failed')
+        raise
+    os.close(fd)
 
 
 class DialogSignal(BaseException):

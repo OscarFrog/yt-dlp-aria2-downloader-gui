@@ -700,7 +700,9 @@ def run_multi(source, case, root):
     def run(args, **kwargs):
         if args[0] != 'ffmpeg':
             raise AssertionError('Unexpected synthetic subprocess.run')
-        Path(args[-1]).write_bytes(str(args[args.index('-i') + 1]).encode())
+        # One complete, distinctive RGB24 frame per modelled source.
+        color = hashlib.sha256(args[args.index('-i') + 1].encode()).digest()[:3]
+        Path(args[-1]).write_bytes(color * (160 * 90))
         return SimpleNamespace(returncode=0)
 
 

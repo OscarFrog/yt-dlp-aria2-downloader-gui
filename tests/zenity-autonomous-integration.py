@@ -8,6 +8,7 @@ witnesses. These headless controls qualify the verdict, not desktop gestures.
 import copy
 import ctypes
 import errno
+import hashlib
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -1205,6 +1206,84 @@ sys.exit(module.autonomous_dialog(['--entry']))
 
 
 class EvidenceStreamTests(unittest.TestCase):
+    def test_graphical_record_preserves_write_failure_and_closes_its_fd(self):
+        for case in ('complete', 'open', 'short', 'write', 'close', 'short-close', 'write-close'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / 'events.jsonl'
+                existing = b'{"prior":true}\n'
+                path.write_bytes(existing)
+                primary = PermissionError(errno.EACCES, 'controlled refusal')
+                secondary = OSError(errno.EIO, 'controlled close failure')
+                phases = []
+                descriptor = None
+                released = False
+                encoded = None
+
+                def open_record(target, flags, mode):
+                    nonlocal descriptor
+                    phases.append('open')
+                    self.assertEqual((target, flags, mode), (path, os.O_WRONLY | os.O_CREAT |
+                                                            os.O_APPEND | os.O_NOFOLLOW, 0o600))
+                    if case == 'open':
+                        raise primary
+                    descriptor = os.open(target, flags, mode)
+                    return descriptor
+
+                def write_record(fd, data):
+                    nonlocal encoded
+                    phases.append('write')
+                    self.assertEqual(fd, descriptor)
+                    encoded = data
+                    if case.startswith('write'):
+                        raise primary
+                    return os.write(fd, data[:4] if case.startswith('short') else data)
+
+                def close_record(fd):
+                    nonlocal released
+                    phases.append('close')
+                    self.assertEqual(fd, descriptor)
+                    os.close(fd)
+                    released = True
+                    if case.endswith('close'):
+                        raise secondary
+
+                fixture_os = SimpleNamespace(open=open_record, write=write_record, close=close_record,
+                                             O_WRONLY=os.O_WRONLY, O_CREAT=os.O_CREAT,
+                                             O_APPEND=os.O_APPEND, O_NOFOLLOW=os.O_NOFOLLOW)
+                failure = None
+                try:
+                    with mock.patch.object(ADAPTER, 'os', fixture_os):
+                        try:
+                            ADAPTER.record_event(path, event='controlled')
+                        except (OSError, RuntimeError) as error:
+                            failure = error
+                    self.assertEqual(phases, ['open'] if case == 'open' else ['open', 'write', 'close'])
+                    if descriptor is not None:
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(descriptor)
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
+                        self.assertIsNotNone(encoded)
+                        row = json.loads(encoded)
+                        self.assertEqual(row['event'], 'controlled')
+                        self.assertIs(type(row['monotonic_ns']), int)
+                        self.assertTrue(encoded.endswith(b'\n'))
+                    if case == 'complete':
+                        self.assertIsNone(failure)
+                    elif case.startswith('short'):
+                        self.assertIs(type(failure), RuntimeError)
+                        self.assertEqual(str(failure), 'Incomplete graphical evidence record')
+                    else:
+                        self.assertIs(failure, secondary if case == 'close' else primary)
+                    notes = getattr(failure, '__notes__', [])
+                    self.assertEqual(notes, ['graphical evidence descriptor close also failed']
+                                     if case in ('write-close', 'short-close') else [])
+                    appended = (encoded if case in ('complete', 'close') else
+                                encoded[:4] if case.startswith('short') else b'')
+                    self.assertEqual(path.read_bytes(), existing + appended)
+                finally:
+                    if descriptor is not None and not released:
+                        os.close(descriptor)
+
     def test_final_partial_failure_record_is_not_silently_discarded(self):
         with tempfile.TemporaryDirectory(prefix='zenity-stream-') as temporary:
             path = Path(temporary) / 'events.jsonl'
@@ -1261,6 +1340,48 @@ class MediaRouteTests(unittest.TestCase):
         request = Request(None, ('127.0.0.1', 12345), object())
         head, body = request.wfile.getvalue().split(b'\r\n\r\n', 1)
         return int(head.split(b' ', 2)[1]), head, body
+
+    def test_decoded_content_requires_complete_rgb_frames_in_both_drivers(self):
+        multi = load_module('multi_frame_witness', PROJECT / 'tests/multi-instance-real.py')
+        first = bytes((64, 0, 0)) * (160 * 90)
+        second = bytes((0, 64, 0)) * (160 * 90)
+        for driver in (multi, CHECK):
+            path = self.root / 'input.mp4'
+            args = (path,) if driver is multi else (path, 'qualified-ffmpeg')
+            command = (['ffmpeg', '-v', 'error'] if driver is multi else
+                       ['qualified-ffmpeg', '-v', 'error', '-nostdin'])
+            command += ['-i', str(path), '-map', '0:v:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
+            keywords = {} if driver is multi else dict(timeout=20, stderr=subprocess.PIPE)
+            failure = subprocess.CalledProcessError(17, 'controlled decoder')
+            refusal = AssertionError if driver is multi else ValueError
+            for name, output, message in (
+                ('two-complete', first + second, None), ('one-complete', first, None),
+                ('empty', b'', 'Media decoder returned no video frames'),
+                ('partial-first', first[:-1], 'Media decoder returned an incomplete RGB frame'),
+                ('partial-final', first + second[:3], 'Media decoder returned an incomplete RGB frame'),
+                ('decoder-error', failure, None),
+            ):
+                with self.subTest(driver=driver.__name__, case=name):
+                    def decode(actual, **options):
+                        self.assertEqual(actual, command)
+                        self.assertEqual(options, keywords)
+                        if isinstance(output, BaseException):
+                            raise output
+                        return output
+
+                    with mock.patch.object(driver.subprocess, 'check_output', side_effect=decode) as invoke:
+                        if output is failure:
+                            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                                driver.decoded_hash(*args)
+                            self.assertIs(caught.exception, failure)
+                        elif message:
+                            with self.assertRaises(refusal) as caught:
+                                driver.decoded_hash(*args)
+                            self.assertIs(type(caught.exception), refusal)
+                            self.assertEqual(str(caught.exception), message)
+                        else:
+                            self.assertEqual(driver.decoded_hash(*args), hashlib.sha256(output).hexdigest())
+                    invoke.assert_called_once()
 
     def test_registered_media_and_range_use_the_preconstructed_record(self):
         # BaseHTTPRequestHandler reduces a leading // to / before dispatch.

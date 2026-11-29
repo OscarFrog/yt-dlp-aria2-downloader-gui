@@ -74,26 +74,44 @@ trap 'exit 143' TERM
 FAST_MONITOR="${TEST_ROOT}/progress-monitor-fast.sh"
 readonly FAST_MONITOR
 
-fast_poll_count=$(
-    grep -Fxc -- '            sleep 0.4' "${MONITOR}" || true
-)
+# grep -c may publish a partial count on a read failure. The zero-match
+# status supplies zero independently of any bytes written in that case.
+count_progress_lines() {
+    local output_name=$1
+    local mode=$2
+    local pattern=$3
+    local file=$4
+    local observed=''
+    local status=0
+
+    observed=$(grep "${mode}" -- "${pattern}" "${file}") || status=$?
+    case ${status} in
+        0)
+            [[ ${observed} =~ ^(0|[1-9][0-9]*)$ ]] \
+                || test_error 'grep returned an invalid line count.'
+            ;;
+        1) observed=0 ;;
+        *) test_error "grep failed with status ${status} while counting progress lines." ;;
+    esac
+    printf -v "${output_name}" '%s' "${observed}"
+}
+
+fast_poll_count=0
+short_poll_count_before=0
+fast_poll_count_after=0
+short_poll_count_after=0
+count_progress_lines fast_poll_count -Fxc '            sleep 0.4' "${MONITOR}"
 assert_equals '1' "${fast_poll_count}" \
     'production progress monitor has one expected idle-poll sleep'
 
-short_poll_count_before=$(
-    grep -Fxc -- '            sleep 0.05' "${MONITOR}" || true
-)
+count_progress_lines short_poll_count_before -Fxc '            sleep 0.05' "${MONITOR}"
 
 sed \
     's/^            sleep 0[.]4$/            sleep 0.05/' \
     "${MONITOR}" >"${FAST_MONITOR}"
 
-fast_poll_count_after=$(
-    grep -Fxc -- '            sleep 0.4' "${FAST_MONITOR}" || true
-)
-short_poll_count_after=$(
-    grep -Fxc -- '            sleep 0.05' "${FAST_MONITOR}" || true
-)
+count_progress_lines fast_poll_count_after -Fxc '            sleep 0.4' "${FAST_MONITOR}"
+count_progress_lines short_poll_count_after -Fxc '            sleep 0.05' "${FAST_MONITOR}"
 
 assert_equals '0' "${fast_poll_count_after}" \
     'fast progress monitor contains no production idle-poll sleep'
@@ -234,8 +252,8 @@ wait_for_numeric_occurrences() {
     local count=0
 
     for ((attempt = 0; attempt < 300; attempt++)); do
-        count=$(grep -Fxc -- "${value}" "${file}" 2>/dev/null || true)
-        if [[ ${count} =~ ^[0-9]+$ ]] && ((count >= expected)); then
+        count_progress_lines count -Fxc "${value}" "${file}"
+        if ((count >= expected)); then
             return 0
         fi
         sleep 0.05
@@ -375,6 +393,32 @@ assert_percentages_never_decrease() {
     fi
 }
 
+test_progress_count_read_failure() {
+    local capture="${TEST_ROOT}/numeric-count-probe"
+    local receipt="${TEST_ROOT}/numeric-count-reader-receipt"
+    local probe="${TEST_ROOT}/numeric-count-probe.sh"
+
+    : >"${capture}"
+    declare -f count_progress_lines wait_for_numeric_occurrences test_error fail >"${probe}"
+    cat >>"${probe}" <<'EOF_COUNT_READER'
+set -euo pipefail
+capture=$1
+receipt=$2
+grep() {
+    [[ $# == 4 && $1 == -Fxc && $2 == -- && $3 == 98 && $4 == "${capture}" ]] || return 99
+    printf '%s\n' observed >"${receipt}"
+    printf '%s\n' 3
+    return 2
+}
+wait_for_numeric_occurrences "${capture}" 98 3 'failed numeric read'
+EOF_COUNT_READER
+    assert_status_split 2 'an incomplete count cannot satisfy the plateau' \
+        bash "${probe}" "${capture}" "${receipt}"
+    assert_file_has_line "${receipt}" observed 'the failing count reader was called'
+    assert_text_contains "${ASSERT_STDERR}" 'grep failed with status 2' \
+        'the observer preserves the reason for the count failure'
+}
+
 test_monitor_reader_lifecycle() {
     local partial_capture_lines pipe_log pipe_result pipe_scenario_dir
     local pipe_status pipe_worker reader_value_count
@@ -446,8 +490,7 @@ test_monitor_reader_lifecycle() {
         'Progress information is unavailable; the download continues...' \
         'missing progress log diagnostic'
     sleep 1
-    reader_value_count=$(grep -Ec '^[0-9]+$' "${CAPTURE_FILE}" || true)
-    [[ ${reader_value_count} =~ ^[0-9]+$ ]] || reader_value_count=0
+    count_progress_lines reader_value_count -Ec '^[0-9]+$' "${CAPTURE_FILE}"
     ((reader_value_count <= 8)) \
         || fail "missing progress log produced an unbounded loop: ${reader_value_count} values"
     finish_failure
@@ -1276,6 +1319,7 @@ test_monitor_multistream_unicode_plan() {
 main() {
     trap 'stop_active_processes; rm -rf -- "${TEST_ROOT}" || true' EXIT
 
+    test_progress_count_read_failure
     test_monitor_reader_lifecycle
     test_monitor_planning_progress
     test_monitor_direct_transfer_progress

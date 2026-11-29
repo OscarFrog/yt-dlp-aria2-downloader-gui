@@ -27,6 +27,7 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
+FIXTURE_FRAME_WIDTH, FIXTURE_FRAME_HEIGHT = 160, 90
 ORDINARY = ('success', 'error', 'cancel-transfer', 'cancel-ffmpeg',
             'signal-entry', 'signal-progress', 'new-download', 'open-folder')
 SCENARIOS = ORDINARY + ('cancel-success-race',)
@@ -1123,6 +1124,9 @@ def decoded_hash(path, ffmpeg):
     data = subprocess.check_output([ffmpeg, '-v', 'error', '-nostdin', '-i', str(path),
                                     '-map', '0:v:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
                                    timeout=20, stderr=subprocess.PIPE)
+    require(bool(data), 'Media decoder returned no video frames')
+    require(len(data) % (FIXTURE_FRAME_WIDTH * FIXTURE_FRAME_HEIGHT * 3) == 0,
+            'Media decoder returned an incomplete RGB frame')
     return hashlib.sha256(data).hexdigest()
 
 
@@ -1933,7 +1937,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         shared.update(PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'], FIXTURE_REAL_FFMPEG=ffmpeg)
         source = root / 'source.mp4'
         subprocess.run([ffmpeg, '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
-                        'color=c=blue:s=160x90:r=10,noise=alls=20:allf=t+u:all_seed=7',
+                        f'color=c=blue:s={FIXTURE_FRAME_WIDTH}x{FIXTURE_FRAME_HEIGHT}:r=10,noise=alls=20:allf=t+u:all_seed=7',
                         '-f', 'lavfi', '-i', 'sine=frequency=880', '-t', '4', '-c:v', 'libx264',
                         '-preset', 'ultrafast', '-crf', '0', '-c:a', 'aac', '-movflags', '+faststart',
                         str(source)], check=True, timeout=20, env=shared)

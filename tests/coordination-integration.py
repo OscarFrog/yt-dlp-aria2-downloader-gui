@@ -15,7 +15,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -188,8 +190,16 @@ class CoordinationTests(unittest.TestCase):
         process = actor['process']
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            self.assertTrue(selector.select(10), f'fixture barrier absent: {prefix}')
-        line = process.stdout.readline().decode()
+            deadline = time.monotonic() + 10
+            raw = bytearray()
+            while not raw.endswith(b'\n'):
+                remaining = deadline - time.monotonic()
+                self.assertTrue(remaining > 0 and selector.select(remaining), f'fixture barrier absent: {prefix}')
+                chunk = process.stdout.read1(1)
+                self.assertTrue(chunk, f'fixture barrier ended before newline: {prefix}')
+                raw.extend(chunk)
+            self.assertLessEqual(time.monotonic(), deadline, f'fixture barrier absent: {prefix}')
+        line = raw.decode()
         actor['lines'].append(line)
         self.assertTrue(line.startswith(prefix), (line, actor['diagnostic'].read_text()))
         return line.rstrip('\n')
@@ -229,6 +239,92 @@ class CoordinationTests(unittest.TestCase):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr.decode())
         return result
+
+    def test_barrier_requires_its_complete_line_before_the_deadline(self):
+        # A selector can report the first byte while a BufferedReader still
+        # needs another delivery for LF. Model both delivery times explicitly.
+        for case in ('on-time', 'late', 'late-read', 'unterminated', 'unavailable', 'wrong-prefix'):
+            with self.subTest(case=case):
+                now = 0.0
+                due = None
+                prefix = b'WRONG|7' if case == 'wrong-prefix' else b'ACTIVATED|7'
+                remaining = bytearray(prefix)
+                first_budget = None
+                consumed = []
+
+                def pending(timeout):
+                    nonlocal first_budget, now, due
+                    self.assertGreater(timeout, 0)
+                    if first_budget is None:
+                        first_budget = timeout
+                        if case == 'unavailable':
+                            now += timeout
+                            return []
+                        now += timeout / 2
+                        due = timeout * (1.25 if case == 'late' else .75)
+                    if remaining or case == 'unterminated':
+                        return [True]
+                    if now + timeout < due:
+                        now += timeout
+                        return []
+                    now = due
+                    remaining.extend(b'\n')
+                    return [True]
+
+                def read_one(count):
+                    nonlocal now
+                    self.assertEqual(count, 1)
+                    result = bytes(remaining[:1])
+                    del remaining[:1]
+                    consumed.append(result)
+                    if result == b'\n' and case == 'late-read':
+                        now += first_budget / 2
+                    return result
+
+                def buffered_line():
+                    nonlocal now
+                    # One unbounded call waits for the late LF or returns an
+                    # unterminated prefix on EOF, exactly like BufferedReader.
+                    now = first_budget * 1.25 if case == 'late-read' else due
+                    return prefix + (b'' if case == 'unterminated' else b'\n')
+
+                reader = mock.Mock(read1=read_one, readline=buffered_line)
+                actor = {'process': mock.Mock(stdout=reader), 'lines': [],
+                         'diagnostic': self.root / 'diagnostic'}
+                actor['diagnostic'].touch()
+                with mock.patch.object(selectors, 'DefaultSelector') as make_selector, \
+                        mock.patch.object(time, 'monotonic', side_effect=lambda: now):
+                    selector = make_selector.return_value.__enter__.return_value
+                    selector.select.side_effect = pending
+                    if case in ('late', 'late-read', 'unavailable'):
+                        with self.assertRaisesRegex(AssertionError, 'fixture barrier absent: ACTIVATED'):
+                            self.line(actor, 'ACTIVATED|')
+                    elif case == 'unterminated':
+                        with self.assertRaisesRegex(AssertionError, 'fixture barrier ended before newline: ACTIVATED'):
+                            self.line(actor, 'ACTIVATED|')
+                    elif case == 'wrong-prefix':
+                        with self.assertRaisesRegex(AssertionError, 'WRONG'):
+                            self.line(actor, 'ACTIVATED|')
+                    else:
+                        self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
+                selector.register.assert_called_once_with(reader, selectors.EVENT_READ)
+                if case == 'late':
+                    self.assertTrue(consumed, 'late suffix was not preceded by a real prefix')
+                    self.assertLess(now, due, 'the timeout consumed the late LF')
+                if case == 'late-read':
+                    self.assertEqual(consumed[-1:], [b'\n'], 'late LF was not inspected')
+                if case == 'unterminated':
+                    self.assertEqual(consumed[-1:], [b''], 'EOF was not inspected')
+
+        first, second = os.pipe()
+        with os.fdopen(first, 'rb') as source, os.fdopen(second, 'wb') as writer:
+            writer.write(b'ACTIVATED|7\nADMITTED|ok\n')
+            writer.flush()
+            diagnostic = self.root / 'actual-pipe.stderr'
+            diagnostic.touch()
+            actor = {'process': mock.Mock(stdout=source), 'lines': [], 'diagnostic': diagnostic}
+            self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
+            self.assertEqual(self.line(actor, 'ADMITTED|'), 'ADMITTED|ok')
 
     def test_legacy_exclusive_locks_in_both_roots_and_launch_orders(self):
         for index in (0, 1):

@@ -27,6 +27,7 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
+FIXTURE_FRAME_WIDTH, FIXTURE_FRAME_HEIGHT = 160, 90
 spec = importlib.util.spec_from_file_location('observer', PROJECT / 'tests/process-observer.py')
 observer_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(observer_module)
@@ -49,6 +50,9 @@ def wait_until(predicate, message, timeout=20):
 def decoded_hash(path):
     data = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(path),
                                     '-map', '0:v:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+    require(bool(data), 'Media decoder returned no video frames')
+    require(len(data) % (FIXTURE_FRAME_WIDTH * FIXTURE_FRAME_HEIGHT * 3) == 0,
+            'Media decoder returned an incomplete RGB frame')
     return hashlib.sha256(data).hexdigest()
 
 
@@ -828,7 +832,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         for index, color in enumerate(('red', 'green', 'blue', 'yellow')):
             path = root / f'source-{index}.mp4'
             subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
-                            f'color=c={color}:s=160x90:r=10,noise=alls=20:allf=t+u:all_seed={index + 1}', '-f', 'lavfi', '-i',
+                            f'color=c={color}:s={FIXTURE_FRAME_WIDTH}x{FIXTURE_FRAME_HEIGHT}:r=10,noise=alls=20:allf=t+u:all_seed={index + 1}', '-f', 'lavfi', '-i',
                             f'sine=frequency={440 + index * 220}', '-t', '4', '-c:v', 'libx264',
                             '-preset', 'ultrafast', '-crf', '0', '-c:a', 'aac', '-movflags', '+faststart', str(path)], check=True)
         expected = [decoded_hash(root / f'source-{i}.mp4') for i in range(4)]
