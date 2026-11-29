@@ -18,7 +18,10 @@ import time
 
 _SNAPSHOT_GROUP = frozenset(('snapshot_group_missing', 'snapshot_group_syntax', 'snapshot_group_range',
                              'snapshot_group_negative', 'snapshot_group_sentinel'))
-_OPERATIONS = _SNAPSHOT_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
+_REGISTERED_GROUP = frozenset(('registered_group_missing', 'registered_group_syntax', 'registered_group_range',
+                               'registered_group_negative', 'registered_group_sentinel'))
+_CLASSIFIED_GROUP = _SNAPSHOT_GROUP | _REGISTERED_GROUP
+_OPERATIONS = _CLASSIFIED_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
                          'generation_stat_open', 'generation_stat_read', 'result_argv', 'stat_pid', 'stat_state',
@@ -51,7 +54,25 @@ def copy_diagnostic(packet):
     if packet['operation'] in _SNAPSHOT_GROUP and (packet['complete'], packet['errno'], packet['phase'], packet['source']) != (
             True, errno.EIO, 'query', 'unknown'):
         raise ValueError('Invalid snapshot group diagnostic')
+    if packet['operation'] in _REGISTERED_GROUP and (packet['complete'], packet['errno'], packet['phase'], packet['source']) != (
+            True, errno.EIO, 'attribution', 'registered'):
+        raise ValueError('Invalid registered group diagnostic')
     return dict(packet)
+
+
+def _is_sample_command(command):
+    if command == 'SAMPLE':
+        return True
+    fields = command.split(' ')
+    if len(fields) not in (2, 3) or fields[0] != 'SAMPLE_RESULT':
+        return False
+    for field, suffix in zip(fields[1:], (b'/download-video.sh', b'/result.txt')):
+        if not 0 < len(field) <= 8192 or len(field) % 2 or re.fullmatch(r'[0-9a-fA-F]+', field) is None:
+            return False
+        path = bytes.fromhex(field)
+        if not path.startswith(b'/') or not path.endswith(suffix) or 0 in path:
+            return False
+    return True
 
 
 def copy_cmdline_read(packet):
@@ -74,9 +95,10 @@ def copy_cmdline_read(packet):
 def copy_identity_diagnostic(packet):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
-    if packet['operation'] in _SNAPSHOT_GROUP and not (
+    if packet['operation'] in _CLASSIFIED_GROUP and not (
             0 < packet['pid'] <= 0xffffffff and packet['pid'] == packet['tid'] and packet['start'] == packet['task_start'] == 0):
-        raise ValueError('Invalid snapshot group coordinates')
+        scope = 'snapshot' if packet['operation'] in _SNAPSHOT_GROUP else 'registered'
+        raise ValueError(f'Invalid {scope} group coordinates')
     return dict(copy_diagnostic({k: packet[k] for k in _DETAILS}), **{k: packet[k] for k in _COORDINATES})
 
 
@@ -84,8 +106,9 @@ def copy_identity_export(packet):
     if set(packet) != _DETAILS.union(('group', 'task')):
         raise ValueError('Invalid public observation coordinates')
     result = copy_diagnostic({k: packet[k] for k in _DETAILS})
-    if result['operation'] in _SNAPSHOT_GROUP and (packet['group'] is not None or packet['task'] is not None):
-        raise ValueError('Invalid public snapshot group alias')
+    if result['operation'] in _CLASSIFIED_GROUP and (packet['group'] is not None or packet['task'] is not None):
+        scope = 'snapshot' if result['operation'] in _SNAPSHOT_GROUP else 'registered'
+        raise ValueError(f'Invalid public {scope} group alias')
     for name, prefix in (('group', 'g'), ('task', 't')):
         alias = packet[name]
         if alias is not None and not (isinstance(alias, str) and re.fullmatch(prefix + '[1-9][0-9]{0,3}', alias)):
@@ -223,7 +246,7 @@ class _Connection:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _reply(raw, *, stat=False, generation=False, snapshot=False):
+    def _reply(raw, *, stat=False, generation=False, snapshot=False, sample_command=''):
         def unique_fields(pairs):
             row = dict(pairs)
             if len(row) != len(pairs):
@@ -251,6 +274,8 @@ class _Connection:
             detail = copy_identity_diagnostic(dict(wire, schema=3, complete=True))
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
+            if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
+                raise ValueError('Unexpected registered group diagnostic')
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise ObservationError(errno.EIO, origin='protocol') from None
         raise ObservationError(detail['errno'], detail, origin='native')
@@ -264,7 +289,8 @@ class _Connection:
             except (ValueError, OSError) as error:
                 raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
             generation = re.fullmatch(r'STAT [1-9][0-9]* GENERATION', command) is not None
-            value = self._reply(raw, stat=command.startswith('STAT '), generation=generation, snapshot=command == 'SNAPSHOT')
+            value = self._reply(raw, stat=command.startswith('STAT '), generation=generation,
+                                snapshot=command == 'SNAPSHOT', sample_command=command)
             verb = command.partition(' ')[0]
             if verb in ('INIT', 'LEAF') and value is not True:
                 raise ObservationError(errno.EIO, origin='protocol')

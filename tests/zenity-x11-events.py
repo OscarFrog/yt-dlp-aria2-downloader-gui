@@ -103,6 +103,13 @@ def record_event(record, **fields):
     os.close(fd)
 
 
+def record_adapter_failure(record, primary, **fields):
+    try:
+        record_event(record, event='adapter-failed-before-rescue', **fields)
+    except BaseException:
+        primary.add_note('Could not record the private graphical adapter failure')
+
+
 class DialogSignal(BaseException):
     def __init__(self, number):
         self.number = number
@@ -616,10 +623,7 @@ def dialog(args):
         return process.returncode
     except BaseException as first:
         primary_error = first
-        try:
-            record_event(record, event='adapter-failed-before-rescue', phase=invocation['phase'], **common)
-        except BaseException:
-            first.add_note('Could not record the private graphical adapter failure')
+        record_adapter_failure(record, first, phase=invocation['phase'], **common)
         raise
     finally:
         failures = close_multi_dialog(display, process)
@@ -782,8 +786,8 @@ def autonomous_dialog(args):
     except DialogSignal as stopped:
         record_event(record, event='dialog-signal', signal=stopped.number, **common)
         return 128 + stopped.number
-    except BaseException:
-        record_event(record, event='adapter-failed-before-rescue', **common)
+    except BaseException as first:
+        record_adapter_failure(record, first, **common)
         raise
     finally:
         try:
@@ -890,11 +894,10 @@ def autonomous_open_folder(args):
         record_event(record, event='folder-closed', title=title,
                      viewer_status=process.returncode, quit_client_status=quit_status)
         return 0
-    except BaseException:
-        # Preserve only the failed operation and any statuses already observed.
+    except BaseException as first:
         # Cleanup below can terminate or reap the viewer after this record.
-        record_event(record, event='adapter-failed-before-rescue', title=title, viewer_phase=phase,
-                     viewer_status=None if process is None else process.returncode, quit_client_status=quit_status)
+        record_adapter_failure(record, first, title=title, viewer_phase=phase,
+                               viewer_status=None if process is None else process.returncode, quit_client_status=quit_status)
         raise
     finally:
         try:

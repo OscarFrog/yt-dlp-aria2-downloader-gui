@@ -828,6 +828,55 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(observer.copy_identity_export(dict(detail, group=None, task=None)),
                                  dict(detail, group=None, task=None))
 
+    def test_registered_group_refusal_remains_scoped_to_failed_sample(self):
+        coords = dict(pid=321, tid=321, start=0, task_start=0)
+        scope = dict(errno=errno.EIO, phase='attribution', source='registered')
+
+        def connection(detail, coordinates):
+            conn = object.__new__(observer._Connection)
+            conn.lock = observer.threading.Lock()
+            payload = (json.dumps({'error': dict(detail, **coordinates)}) + '\n').encode()
+            conn.process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(payload))
+            self.addCleanup(conn.process.stdin.close)
+            self.addCleanup(conn.process.stdout.close)
+            return conn
+
+        for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel'):
+            wire = dict(scope, operation='registered_group_' + reason)
+            expected = dict(wire, schema=3, complete=True)
+            with self.subTest(reason=reason):
+                script = b'/fixture/download-video.sh'.hex()
+                result = b'/fixture/result.txt'.hex()
+                for cmd in ('SAMPLE', 'SAMPLE_RESULT ' + script, 'SAMPLE_RESULT ' + script + ' ' + result):
+                    with self.assertRaises(observer.ObservationError) as caught:
+                        connection(wire, coords).request(cmd)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'native'))
+                    self.assertEqual(caught.exception.detail, dict(expected, **coords))
+                    public = observer.IdentityProjection().project(caught.exception.detail)
+                    self.assertEqual(observer.copy_identity_export(public), dict(expected, group=None, task=None))
+                for cmd, change, private in (
+                        ('STAT 321', {}, {}), ('SNAPSHOT', {}, {}), ('REGISTER 321 0', {}, {}),
+                        ('SAMPLE ignored', {}, {}), ('SAMPLE_RESULT ', {}, {}), ('SAMPLE_RESULT abc', {}, {}),
+                        ('SAMPLE_RESULT zz', {}, {}), ('SAMPLE_RESULT ' + '41' * 4097, {}, {}),
+                        ('SAMPLE_RESULT ' + b'relative/download-video.sh'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + b'/wrong'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + b'/a\x00/download-video.sh'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + script + ' ' + script, {}, {}),
+                        ('SAMPLE_RESULT ' + script + ' ' + result + ' ' + result, {}, {}),
+                        ('SAMPLE', {'source': 'known_identity'}, {}), ('SAMPLE', {'phase': 'query'}, {}),
+                        ('SAMPLE', {'errno': errno.ESRCH}, {}), ('SAMPLE', {}, {'tid': 322}),
+                        ('SAMPLE', {}, {'start': 5}), ('SAMPLE', {}, {'task_start': 5}),
+                        ('SAMPLE', {}, {'pid': 0, 'tid': 0}),
+                        ('SAMPLE', {'operation': 'registered_group_other'}, {})):
+                    with self.assertRaises(observer.ObservationError) as bad:
+                        connection(dict(wire, **change), dict(coords, **private)).request(cmd)
+                    self.assertEqual((bad.exception.errno, bad.exception.origin, bad.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+                with self.assertRaisesRegex(ValueError, '^Invalid registered group diagnostic$'):
+                    observer.copy_diagnostic(dict(expected, complete=False))
+                with self.assertRaisesRegex(ValueError, '^Invalid public registered group alias$'):
+                    observer.copy_identity_export(dict(expected, group='g1', task=None))
+
     def test_failed_snapshot_in_gui_and_hls_collects_owned_children(self):
         scenarios = (
             ('test_gui_kill_before_pgid_registration_preserves_child_owner', ('ready', 'owner')),

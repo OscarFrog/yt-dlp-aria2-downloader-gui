@@ -908,6 +908,54 @@ class AdapterFailureTests(unittest.TestCase):
     def success_args(self):
         return ['--question', '--no-markup', '--text=The download is complete.\n\nFile: ' + str(self.final)]
 
+    def test_failed_adapter_receipt_preserves_the_operation_that_failed(self):
+        for route in ('dialog', 'folder', 'dialog-signal'):
+            for journal_fails in (False, True):
+                with self.subTest(route=route, journal_fails=journal_fails):
+                    primary = (ADAPTER.DialogSignal(signal.SIGTERM) if route == 'dialog-signal'
+                               else PermissionError(errno.EACCES, 'private display details'))
+                    secondary = OSError(errno.EIO, 'private journal details')
+                    child = SimpleNamespace(returncode=9, poll=mock.Mock(return_value=9))
+                    result = None
+                    observed_error = None
+                    with (mock.patch.object(ADAPTER.shutil, 'which', return_value='/unused/nautilus'),
+                          mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child) as launch,
+                          mock.patch.object(ADAPTER.signal, 'signal', return_value=signal.SIG_DFL),
+                          mock.patch.object(ADAPTER, 'Display', side_effect=primary) as display,
+                          mock.patch.object(ADAPTER, 'record_event',
+                                            side_effect=secondary if journal_fails else None) as journal):
+                        if route == 'dialog-signal' and not journal_fails:
+                            result = ADAPTER.autonomous_dialog(['--error'])
+                        else:
+                            with self.assertRaises(OSError) as caught:
+                                if route == 'folder':
+                                    ADAPTER.autonomous_open_folder([str(self.destination)])
+                                else:
+                                    ADAPTER.autonomous_dialog(['--error'])
+                            observed_error = caught.exception
+                    launch.assert_called_once()
+                    display.assert_called_once_with()
+                    child.poll.assert_called_once_with()
+                    if route == 'folder':
+                        journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue',
+                                                        title='qualification:new-download:folder', viewer_phase='window-map',
+                                                        viewer_status=9, quit_client_status=None)
+                    else:
+                        fields = dict(title='qualification:new-download:error', dialog='error', classification='error')
+                        if route == 'dialog-signal':
+                            journal.assert_called_once_with(str(self.record), event='dialog-signal',
+                                                            signal=signal.SIGTERM, **fields)
+                        else:
+                            journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue', **fields)
+                    if route == 'dialog-signal' and not journal_fails:
+                        self.assertEqual(result, 143)
+                    else:
+                        expected = secondary if route == 'dialog-signal' else primary
+                        self.assertIs(observed_error, expected)
+                        notes = (['Could not record the private graphical adapter failure']
+                                 if route != 'dialog-signal' and journal_fails else [])
+                        self.assertEqual(getattr(observed_error, '__notes__', []), notes)
+
     def test_capture_disposes_only_the_image_allocated_before_xsync_failed(self):
         for allocated in (True, False):
             with self.subTest(allocated=allocated):

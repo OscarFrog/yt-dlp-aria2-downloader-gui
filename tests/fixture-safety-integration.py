@@ -367,6 +367,58 @@ exit "$status"
                 else:
                     self.assertEqual((case / "private.saved" / owned.name / "original").read_text(), "original")
 
+    def test_literal_file_fragments_preserve_newline_boundaries(self):
+        data = self.base / 'fragment'
+        for content, needle, present in (
+            (b'prefix-A\nB-suffix', 'A\nB', True),
+            (b'A', 'A\nB', False),
+            (b'A\nother\nB', 'A\nB', False),
+            (b'B\nA', 'A\nB', False),
+            (b'x' * 65535 + b'A\nB', 'A\nB', True),
+            (b'A\x00B', 'A\nB', False),
+            (b'A\n', 'A\n', True),
+            (b'A', 'A\n', False),
+            (b'', '\n', False),
+            (b'\n', '\n', True),
+        ):
+            data.write_bytes(content)
+            for name, expected, diagnostic in (
+                ('assert_file_contains', 0 if present else 1, 'Missing text:'),
+                ('assert_file_not_contains', 1 if present else 0, 'Unexpected text:'),
+            ):
+                with self.subTest(size=len(content), needle=needle, present=present, assertion=name):
+                    result = self.shell(
+                        'source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
+                        '"${ASSERTION}" "${DATA}" "${NEEDLE}" probe',
+                        env={'ASSERTION': name, 'DATA': str(data), 'NEEDLE': needle},
+                    )
+                    self.assertEqual(result.returncode, expected)
+                    self.assertEqual(result.stdout, '')
+                    if expected:
+                        self.assertIn(f'FAIL: probe\n{diagnostic}', result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, '')
+
+    def test_literal_search_observation_failure_is_a_harness_error(self):
+        data = self.base / 'fragment'
+        for name in ('assert_file_contains', 'assert_file_not_contains'):
+            with self.subTest(assertion=name):
+                data.write_bytes(b'A\nB')
+                self.observed.unlink(missing_ok=True)
+                result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+assert_readable_file() {
+    [[ $# == 2 && $1 == "${DATA}" && $2 == probe && -r $1 && -f $1 ]] || exit 89
+    mv -- "$1" "${OBSERVED_ROOT}"
+}
+"${ASSERTION}" "${DATA}" $'A\nB' probe
+""", env={'ASSERTION': name, 'DATA': str(data)})
+                self.assertEqual(self.observed.read_bytes(), b'A\nB')
+                self.assertFalse(data.exists())
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
+
     def test_symbolic_link_assertion_compares_every_target_byte(self):
         link = os.fsencode(self.base / 'link')
         all_bytes = bytes(range(1, 256)) + b'.\n'

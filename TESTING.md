@@ -2667,6 +2667,12 @@ no-sighand tuple. The last category requires the original record to match
 the enumerated PID and the full stat layout. All five refuse the census. The
 public packet carries no PID, field value or start tick. Other commands retain
 their existing stat diagnostics.
+During SAMPLE or SAMPLE_RESULT, binding a new member of the trial cgroup uses
+the same original stat bytes and expected leader PID to distinguish a missing,
+malformed, out-of-range or negative pgrp and a strictly validated kernel
+sentinel. These five registered_group diagnoses retain EIO, attribution phase
+and registered source. The candidate has no established generation or public
+alias. None of the five grants disappearance, group membership or argv coverage.
 `inventory_incomplete` identifies a census missing the observer itself. On a
 successful wire reply, the Python client also requires the native child's PID
 in the table and checks each canonical positive Linux PID and stat row before

@@ -38,6 +38,15 @@ fn confirm_disappearance(mut first: Fault, confirm: impl FnOnce() -> Result<()>)
     Err(first)
 }
 
+#[cfg(test)]
+pub(super) fn check_leaf_member(root: &Dir, pid: u32, before_read: impl Fn()) -> Result<()> {
+    Group::leaf_member(root, pid, |dir, candidate| {
+        before_read();
+        dir.registered_row(candidate)
+    })
+    .and_then(Group::close)
+}
+
 fn snapshot_row(
     pid: u32,
     row: Result<Row>,
@@ -236,15 +245,31 @@ enum State {
 impl Group {
     fn bind(root: &Dir, row: Row, source: &'static str) -> Result<Self> {
         let dir = root.id(row.pid, "group_open")?;
-        Self::from_dir(dir, row, source)
+        Self::from_dir(dir, row, source, Dir::row)
     }
-    fn from_dir(dir: Dir, row: Row, source: &'static str) -> Result<Self> {
-        let before = dir.row()?;
+    fn leaf_member(
+        root: &Dir,
+        pid: u32,
+        row_for_pid: impl Fn(&Dir, u32) -> Result<Row>,
+    ) -> Result<Self> {
+        // The original three reads retain their order and the expected numeric PID.
+        let read = |dir: &Dir| row_for_pid(dir, pid);
+        let row = read_stat(root, pid, None, read)?;
+        let dir = root.id(pid, "group_open")?;
+        Self::from_dir(dir, row, "registered", read)
+    }
+    fn from_dir(
+        dir: Dir,
+        row: Row,
+        source: &'static str,
+        read: impl Fn(&Dir) -> Result<Row>,
+    ) -> Result<Self> {
+        let before = read(&dir)?;
         if row.start != before.start || row.pid != before.pid {
             return Err(Fault::new("identity", EIO));
         }
         let fd = PidFd::bind(row.pid, false)?;
-        let after = dir.row()?;
+        let after = read(&dir)?;
         if row.start != after.start || row.pid != after.pid {
             return Err(Fault::new("identity", EIO));
         }
@@ -731,8 +756,7 @@ impl Session {
                 if self.groups.contains_key(&pid) {
                     continue;
                 }
-                let candidate =
-                    stat(root, pid, None).and_then(|r| Group::bind(root, r, "registered"));
+                let candidate = Group::leaf_member(root, pid, Dir::registered_row);
                 match candidate {
                     Ok(g) if members(label)?.contains(&pid) => {
                         self.groups.insert(pid, g);

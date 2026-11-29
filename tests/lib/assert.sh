@@ -242,6 +242,52 @@ assert_text_not_contains() {
     fi
 }
 
+# grep treats newlines in one argument as separators between alternative
+# patterns. Keep the single-line fast path and compare multiline fragments
+# as contiguous bytes, including across reads.
+_file_contains_literal() {
+    local file=$1
+    local needle=$2
+    local result=''
+
+    if [[ ${needle} != *$'\n'* ]]; then
+        grep -Fq -- "${needle}" "${file}"
+        return
+    fi
+
+    result=$(
+        python3 -I -B - "${file}" "${needle}" <<'PY_LITERAL_FRAGMENT'
+import os
+import sys
+
+
+def contains(stream, needle):
+    overlap = len(needle) - 1
+    previous = b''
+    while block := stream.read(65536):
+        window = previous + block
+        if needle in window:
+            return True
+        previous = window[-overlap:] if overlap else b''
+    return False
+
+
+try:
+    with open(sys.argv[1], 'rb') as stream:
+        found = contains(stream, os.fsencode(sys.argv[2]))
+except OSError:
+    sys.exit(2)
+print('present' if found else 'absent')
+PY_LITERAL_FRAGMENT
+    ) || return 2
+
+    case ${result} in
+        present) return 0 ;;
+        absent) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 # Require a readable file to contain a literal fragment.
 assert_file_contains() {
     (($# == 3)) || test_error "assert_file_contains requires 3 arguments; got $#."
@@ -254,7 +300,7 @@ assert_file_contains() {
         || test_error "${label}: assert_file_contains requires a non-empty needle."
 
     assert_readable_file "${file}" "${label}"
-    grep -Fq -- "${needle}" "${file}" || status=$?
+    _file_contains_literal "${file}" "${needle}" || status=$?
     case ${status} in
         0) ;;
         1)
@@ -262,7 +308,7 @@ assert_file_contains() {
                 "${label}" "${needle}" "${file}" >&2
             exit 1
             ;;
-        *) test_error "${label}: grep failed with status ${status}: ${file}" ;;
+        *) test_error "${label}: literal search failed with status ${status}: ${file}" ;;
     esac
 }
 
@@ -278,7 +324,7 @@ assert_file_not_contains() {
         || test_error "${label}: assert_file_not_contains requires a non-empty needle."
 
     assert_readable_file "${file}" "${label}"
-    grep -Fq -- "${needle}" "${file}" || status=$?
+    _file_contains_literal "${file}" "${needle}" || status=$?
     case ${status} in
         0)
             printf 'FAIL: %s\nUnexpected text: %s\nFile: %s\n' \
@@ -286,7 +332,7 @@ assert_file_not_contains() {
             exit 1
             ;;
         1) ;;
-        *) test_error "${label}: grep failed with status ${status}: ${file}" ;;
+        *) test_error "${label}: literal search failed with status ${status}: ${file}" ;;
     esac
 }
 

@@ -250,6 +250,19 @@ impl Dir {
     pub fn row(&self) -> Result<Row> {
         self.read_row(None)
     }
+    pub fn registered_row(&self, pid: u32) -> Result<Row> {
+        self.read_row(Some(pid)).map_err(|mut first| {
+            first.op = match first.op {
+                "snapshot_group_missing" => "registered_group_missing",
+                "snapshot_group_syntax" => "registered_group_syntax",
+                "snapshot_group_range" => "registered_group_range",
+                "snapshot_group_negative" => "registered_group_negative",
+                "snapshot_group_sentinel" => "registered_group_sentinel",
+                other => other,
+            };
+            first
+        })
+    }
     pub fn read_row(&self, snapshot_pid: Option<u32>) -> Result<Row> {
         Row::parse_fields(&self.read(c"stat", "stat", "stat", 16384)?, snapshot_pid)
     }
@@ -745,16 +758,37 @@ mod tests {
                 let census = crate::command(&["SNAPSHOT"], root, &mut None).unwrap_err();
                 let stat =
                     crate::command(&["STAT", &pid.to_string()], root, &mut None).unwrap_err();
-                observed.push((expected, census, stat));
+                let member = crate::observe::check_leaf_member(root, pid, || {}).unwrap_err();
+                observed.push((expected, census, stat, member));
             }
             fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
             let admitted = crate::observe::snapshot(root).unwrap();
+            // Use only the test process's own pidfd when the first two reads pass.
+            let mut staged = Vec::new();
+            for stage in 1..=3 {
+                fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
+                let count = std::cell::Cell::new(0);
+                let observed = crate::observe::check_leaf_member(root, pid, || {
+                    count.set(count.get() + 1);
+                    if count.get() == stage {
+                        fs::write(&stat_path, record("-1", "-1", "0", pid)).unwrap();
+                    }
+                });
+                staged.push((stage, count.get(), observed.err()));
+            }
             fs::remove_file(&stat_path).unwrap();
             fs::create_dir(&stat_path).unwrap();
             let io_fault = crate::observe::snapshot(root).unwrap_err();
             assert_eq!((admitted[&pid].group, admitted[&pid].start), (41, 17));
             assert_eq!((io_fault.op, io_fault.errno), ("stat", 21));
-            for (expected, census, stat) in observed {
+            let member_io = crate::observe::check_leaf_member(root, pid, || {}).unwrap_err();
+            assert_eq!((member_io.op, member_io.errno), ("stat", 21));
+            for (stage, reached, failure) in staged {
+                assert_eq!(reached, stage, "registered stat read {stage} did not run");
+                let first = failure.expect("invalid registered stat granted a group");
+                assert_eq!((first.op, first.errno), ("registered_group_sentinel", EIO));
+            }
+            for (expected, census, stat, member) in observed {
                 assert_eq!(
                     (census.op, census.errno, census.phase, census.source),
                     (expected, EIO, "query", "unknown")
@@ -764,6 +798,9 @@ mod tests {
                     (pid, pid, 0, 0)
                 );
                 assert_eq!((stat.op, stat.errno), ("stat_group", EIO));
+                let expected_member = expected.replacen("snapshot_", "registered_", 1);
+                assert_eq!(member.op, expected_member);
+                assert_eq!(member.errno, EIO);
             }
         });
     }
