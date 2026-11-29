@@ -1917,6 +1917,15 @@ roots, and only its own admission. On return the parent waits for an empty
 original trial report. Every attempted failure remains in the campaign result.
 Interruption, inconsistent evidence, missing containment or incomplete setup
 stops the matrix. A PASS requires all 18 validated rows in this invocation.
+An admitted isolated worker writes a bounded, non-qualifying progress journal
+to its fresh export. On its first failure it records a closed category, errno
+when available and candidate source line numbers. Later entries identify
+cleanup operations reached and successfully acquired before/after measurements.
+If the worker or its evidence is unavailable, the parent retains the validated
+prefix and independently samples the original leaf after failure. Missing
+observations remain unknown. These diagnostics never admit another trial or
+establish the child's natural status, privacy or functional result.
+
 The per-trial JSON, JSONL, log and PPM exports survive removal of the private
 worker roots, including their synthetic media. The default invocation retains
 its stop-on-failure behavior. Leaf inventory

@@ -148,6 +148,188 @@ def complete_evidence():
 
 
 class IsolatedCampaignTests(unittest.TestCase):
+    def test_worker_progress_writer_rejects_unbounded_inputs_before_export(self):
+        label, campaign = 'success', 'c' * 32
+        private = 'private-fixture-marker'
+        for fault in ('label', 'campaign', 'phase', 'measurement', 'terminal'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if fault in ('label', 'campaign'):
+                    with self.assertRaisesRegex(ValueError, 'Invalid worker diagnostic admission'):
+                        CHECK.WorkerFailureTrace(root, private if fault == 'campaign' else campaign,
+                                                 private if fault == 'label' else label)
+                    self.assertEqual(list(root.iterdir()), [])
+                    continue
+                trace = CHECK.WorkerFailureTrace(root, campaign, label)
+                trace.failure(True, ValueError(private))
+                first = trace.path.read_bytes()
+                if fault == 'phase':
+                    trace.phase(private)
+                elif fault == 'measurement':
+                    trace.measurement(dict(phase='before-rescue', extra=private))
+                else:
+                    for sample in (private, {}, {'url_in_argv': None}):
+                        trace.terminal(private, sample, None)
+                data = trace.path.read_bytes()
+                self.assertNotIn(private.encode(), data)
+                if fault == 'terminal':
+                    terminal = CHECK.read_worker_progress(root, campaign, label)['records'][2:]
+                    self.assertEqual([(r['populated'], r['argv_exit_gaps'], r['exposure_count']) for r in terminal],
+                                     [(None, None, None)] * 3)
+                    trace.terminal(False, None, {(2, 7)})
+                    trace.terminal(False, {'argv_exit_gaps': 3, 'url_in_argv': []}, ())
+                    tail = CHECK.read_worker_progress(root, campaign, label)['records'][-2:]
+                    self.assertEqual([(r['argv_exit_gaps'], r['exposure_count']) for r in tail], [(None, 1), (3, 0)])
+                else:
+                    self.assertTrue(trace.broken)
+                    self.assertEqual(data, first)
+
+    def test_worker_progress_releases_raw_descriptors_and_preserves_partial_prefix(self):
+        label, campaign = 'success', 'a' * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            opened, read_fds = set(), set()
+            real_write, real_read = os.write, os.read
+            def short_write(fd, data):
+                opened.add(fd)
+                return real_write(fd, data[:7])
+            def short_read(fd, limit):
+                read_fds.add(fd)
+                return real_read(fd, min(7, limit))
+            with mock.patch.object(CHECK.os, 'write', side_effect=short_write):
+                trace = CHECK.WorkerFailureTrace(root, campaign, label)
+                trace.failure(True, ValueError('private-value'))
+            with mock.patch.object(CHECK.os, 'read', side_effect=short_read):
+                initial = CHECK.read_worker_progress(root, campaign, label)
+            self.assertEqual(initial['state'], 'available')
+            self.assertEqual([r['event'] for r in initial['records']], ['admitted', 'first-failure'])
+            self.assertTrue(opened and read_fds)
+            for fd in opened | read_fds:
+                with self.assertRaises(OSError) as unavailable:
+                    os.fstat(fd)
+                self.assertEqual(unavailable.exception.errno, errno.EBADF)
+            writes = []
+            def no_progress(fd, data):
+                writes.append(fd)
+                return real_write(fd, data[:5]) if len(writes) == 1 else 0
+            with mock.patch.object(CHECK.os, 'write', side_effect=no_progress):
+                trace.phase('finish-observer')
+            self.assertTrue(trace.broken)
+            self.assertEqual(len(writes), 2)
+            with self.assertRaises(OSError) as unavailable:
+                os.fstat(writes[0])
+            self.assertEqual(unavailable.exception.errno, errno.EBADF)
+            self.assertEqual(CHECK.read_worker_progress(root, campaign, label),
+                             dict(qualifying=False, state='incomplete', records=initial['records']))
+
+    def test_worker_progress_rejects_unbound_and_incomplete_records(self):
+        label, campaign = 'cancel-ffmpeg', 'a' * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = CHECK.WorkerFailureTrace(root, campaign, label)
+            with self.assertRaisesRegex(ValueError, 'diagnostic admission'):
+                CHECK.WorkerFailureTrace(root, campaign, label)
+            try:
+                CHECK.require(False, 'private-test-marker')
+            except ValueError as primary:
+                site = primary.__traceback__.tb_next.tb_lineno
+                trace.failure(True, primary)
+            trace.failure(False, OSError(errno.EIO, 'later-private-error'))
+            trace.phase('finish-observer')
+            packet = dict(schema=1, qualifying=False, scope_label=label, phase='before-rescue',
+                          monotonic_ns=5, child=dict(state='running', status=None), result='unknown')
+            trace.measurement(packet)
+            trace.phase('rescue-attempt')
+            trace.measurement(dict(schema=1, qualifying=False, scope_label=label, phase='after-rescue',
+                                   monotonic_ns=8, child=dict(state='exited', status=143)))
+            accepted = CHECK.read_worker_progress(root, campaign, label)
+            self.assertEqual(accepted['state'], 'available')
+            self.assertIs(accepted['qualifying'], False)
+            self.assertEqual([r['event'] for r in accepted['records']],
+                             ['admitted', 'first-failure', 'cleanup', 'measurement', 'cleanup', 'measurement'])
+            first = accepted['records'][1]
+            self.assertEqual((first['origin'], first['category'], first['lines']), ('scenario', 'ValueError', [site]))
+            self.assertEqual(accepted['records'][3]['packet'], packet)
+            self.assertNotIn(b'private', trace.path.read_bytes())
+            self.assertEqual(CHECK.read_worker_progress(root, campaign, 'success')['records'], [])
+            self.assertEqual(CHECK.read_worker_progress(root, 'b' * 32, label)['records'], [])
+            initial = trace.path.read_bytes()
+            for tail in (b'{"event":', b'{"event":"cleanup","phase":"private-test-marker","at_ns":9223372036854775807}\n',
+                         b'{"event":"cleanup","phase":"export","phase":"export","at_ns":9223372036854775807}\n'):
+                with self.subTest(tail=tail):
+                    trace.path.write_bytes(initial + tail)
+                    rejected = CHECK.read_worker_progress(root, campaign, label)
+                    self.assertEqual(rejected, dict(qualifying=False, state='incomplete', records=accepted['records']))
+            trace.path.write_bytes(initial)
+            trace.path.chmod(0o644)
+            self.assertEqual(CHECK.read_worker_progress(root, campaign, label)['records'], [])
+            trace.path.unlink()
+            trace.path.symlink_to(root / 'unrelated')
+            self.assertEqual(CHECK.read_worker_progress(root, campaign, label)['state'], 'incomplete')
+
+    def test_worker_timeout_and_short_launch_retain_only_diagnostic_recovery(self):
+        labels = [label for _, label in CHECK.MATRIX]
+        options = SimpleNamespace(watch_diagnostics=False, observer_diagnostics=False, observer_identity_diagnostics=False)
+        for stage in ('timeout', 'bwrap-unavailable', 'short-worker', 'changed-leaf'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                leaves, output = root / 'leaves', root / 'campaign'
+                leaves.mkdir()
+                output.mkdir()
+                for label in labels:
+                    leaf = leaves / label
+                    leaf.mkdir()
+                    (leaf / 'members').write_bytes(b'')
+                    (leaf / 'events').write_text('populated 0\n')
+                admissions = {label: nullcontext() for label in labels}
+                launches = []
+                def launch(label, _admission, directory, _options, campaign):
+                    launches.append(label)
+                    if stage == 'bwrap-unavailable':
+                        raise FileNotFoundError(errno.ENOENT, 'private-launch')
+                    if stage == 'short-worker':
+                        return 2
+                    (directory / 'export').mkdir(mode=0o700, parents=True)
+                    trace = CHECK.WorkerFailureTrace(directory / 'export', campaign, label)
+                    trace.failure(True, OSError(errno.ENOSPC, 'private-failure'))
+                    trace.phase('finish-observer')
+                    members = leaves / label / 'members'
+                    if stage == 'changed-leaf':
+                        members.rename(members.with_suffix('.previous'))
+                    members.write_bytes(b'12345\n')
+                    (leaves / label / 'events').write_text('populated 1\n')
+                    raise subprocess.TimeoutExpired('private-timeout-command', 300)
+                with (mock.patch.object(CHECK, 'trial_admissions', return_value=admissions),
+                      mock.patch.object(CHECK, 'source_identity', return_value={}),
+                      mock.patch.object(CHECK, 'Path', side_effect=lambda path: leaves if path == '/qualification/trials' else Path(path)),
+                      mock.patch.object(CHECK, 'isolated_trial', side_effect=launch),
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(CHECK.isolated_campaign(options, mock.Mock(), output), 1)
+                summary = json.loads((output / 'summary.json').read_bytes())
+                self.assertEqual(launches, [labels[0]])
+                self.assertEqual([s['verdict'] for s in summary['trials']], ['failed'] + ['unexecuted'] * 17)
+                row = summary['trials'][0]
+                recovered = row['recovery']
+                self.assertIs(recovered['qualifying'], False)
+                self.assertNotIn('private', json.dumps(summary))
+                self.assertEqual(summary['failure']['phase'], 'worker-evidence' if stage == 'short-worker' else 'worker')
+                if stage == 'short-worker':
+                    self.assertEqual(row['code'], 2)
+                    self.assertEqual(summary['first_failed_trial']['code'], 2)
+                else:
+                    self.assertNotIn('code', row)
+                    self.assertIsNone(summary['first_failed_trial'])
+                if stage in ('timeout', 'changed-leaf'):
+                    self.assertEqual(summary['failure']['category'], 'TimeoutExpired')
+                    progress = recovered['worker_progress']['records']
+                    self.assertEqual((progress[1]['category'], progress[1]['errno']), ('OSError', errno.ENOSPC))
+                    self.assertEqual(progress[-1]['phase'], 'finish-observer')
+                    self.assertNotIn('12345', json.dumps(summary))
+                else:
+                    self.assertEqual(recovered['worker_progress']['state'], 'absent')
+                self.assertEqual(recovered['leaf_after_failure'], dict(state='unavailable') if stage == 'changed-leaf'
+                                 else dict(state='observed', populated=stage == 'timeout', members_present=stage == 'timeout'))
+
     def test_sticky_verdict_and_stop_boundaries(self):
         labels = [label for _, label in CHECK.MATRIX]
         options = mock.Mock(watch_diagnostics=True, observer_diagnostics=True, observer_identity_diagnostics=True)
@@ -2753,8 +2935,47 @@ class TerminalVerdictTests(unittest.TestCase):
             events = json.loads(notices.read_text()) if notices.is_file() else []
             outcome = dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
                            artifacts=artifacts, events=events, retained=root.is_dir())
+            if case.startswith('checkpoint-worker-'):
+                journal = fixture / 'exported/worker-progress.jsonl'
+                outcome['worker_progress'] = ([json.loads(line) for line in journal.read_bytes().splitlines()]
+                                              if journal.is_file() else [])
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
+
+    def test_isolated_worker_first_failure_survives_interrupted_finalization(self):
+        label = 'cancel-ffmpeg'
+        lines = DRIVER.read_text().splitlines()
+        for case, expected in [('checkpoint-worker-completed', 1), ('checkpoint-worker-interrupted', 86)]:
+            with self.subTest(case=case):
+                result = self.run_terminal('zenity', case)
+                self.assertEqual(result['returncode'], expected, result['stderr'])
+                self.assertIn('FAIL: Scenario qualification failed.', result['stderr'])
+                self.assertFalse(any(line.startswith('PASS:') for line in result['stdout'].splitlines()))
+                rows = result['worker_progress']
+                self.assertTrue(rows, 'The worker did not publish its admitted checkpoint')
+                self.assertEqual((rows[0]['label'], rows[0]['campaign'], rows[0]['qualifying']),
+                                 (label, 'a' * 32, False))
+                first = [r for r in rows if r['event'] == 'first-failure']
+                self.assertEqual(len(first), 1)
+                self.assertEqual((first[0]['origin'], first[0]['category'], first[0]['errno']),
+                                 ('scenario', 'OSError', errno.ENOSPC))
+                self.assertTrue(any('Real remux was not reached' in lines[n - 1] for n in first[0]['lines']))
+                self.assertNotIn('fixture-private-value', json.dumps(rows) + result['stdout'] + result['stderr'])
+                phases = [r['phase'] for r in rows if r['event'] == 'cleanup']
+                self.assertEqual(phases[:1], ['finish-observer'], 'Finalization started without a published phase')
+                receipts = [r['packet'] for r in rows if r['event'] == 'measurement']
+                if case == 'checkpoint-worker-interrupted':
+                    self.assertEqual(phases, ['finish-observer'])
+                    self.assertEqual(receipts, [])
+                    self.assertNotIn('exported/summary.json', result['artifacts'])
+                    self.assertIn(dict(kind='interrupt-at-finish', label=label), result['events'])
+                else:
+                    self.assertEqual(phases[-1], 'export')
+                    self.assertEqual([r['phase'] for r in receipts], ['before-rescue', 'after-rescue'])
+                    self.assertEqual(receipts[0]['child'], dict(state='running', status=None))
+                    self.assertEqual(receipts[1]['child'], dict(state='exited', status=143))
+                    self.assertEqual([r['argv_exit_gaps'] for r in rows if r['event'] == 'terminal'], [0])
+                    self.assertIs(result['artifacts']['exported/summary.json']['passed'], False)
 
     def assert_terminal_verdict(self, result, passed):
         self.assertEqual(result['returncode'], 0 if passed else 1,

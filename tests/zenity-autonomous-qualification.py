@@ -1357,6 +1357,204 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
     return None
 
 
+class WorkerFailureTrace:
+    """Append bounded diagnostic checkpoints in the fresh per-worker export."""
+    PHASES = frozenset(('finish-observer', 'close-admissions', 'close-utilities', 'release-gates',
+                        'close-server', 'close-session', 'rescue-attempt', 'export'))
+    LIMIT = 16384
+    NAME = 'worker-progress.jsonl'
+
+    def __init__(self, evidence, campaign, label):
+        require(type(campaign) is str and re.fullmatch('[0-9a-f]{32}', campaign) and
+                type(label) is str and label in FailureDiagnostics.LABELS, 'Invalid worker diagnostic admission')
+        self.label = label
+        self.path = evidence / self.NAME
+        self.identity = None
+        self.size = 0
+        self.broken = False
+        self.failed = False
+        self._append(dict(event='admitted', schema=1, qualifying=False, campaign=campaign, label=label))
+        require(not self.broken, 'Worker diagnostic admission could not be written')
+
+    def _append(self, record):
+        if self.broken:
+            return
+        try:
+            data = (json.dumps(dict(record, at_ns=time.monotonic_ns()), separators=(',', ':')) + '\n').encode('ascii')
+            require(self.size + len(data) <= self.LIMIT, 'Worker diagnostic exceeds bound')
+            flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            if self.identity is None:
+                flags |= os.O_CREAT | os.O_EXCL
+            with ExitStack() as held:
+                fd = os.open(self.path, flags, 0o600)
+                held.callback(os.close, fd)
+                info = os.fstat(fd)
+                identity = (info.st_dev, info.st_ino)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                        stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and
+                        info.st_size == self.size and (self.identity is None or self.identity == identity),
+                        'Worker diagnostic identity changed')
+                self.identity = identity
+                while data:
+                    written = os.write(fd, data)
+                    require(type(written) is int and 0 < written <= len(data), 'Worker diagnostic write failed')
+                    self.size += written
+                    data = data[written:]
+        except (OSError, ValueError):
+            # The authoritative verdict and all subsequent cleanup still run.
+            self.broken = True
+
+    def failure(self, scenario_failure, error):
+        if self.failed:
+            return
+        self.failed = True
+        category = next((cls.__name__ for cls in FailureDiagnostics.CATEGORIES if type(error) is cls),
+                        'OSError' if isinstance(error, OSError) else 'OtherException')
+        number = OSError.errno.__get__(error) if isinstance(error, OSError) else None
+        lines = []
+        frame = BaseException.__traceback__.__get__(error) if isinstance(error, BaseException) else None
+        for _ in range(32):
+            if frame is None:
+                break
+            if frame.tb_frame.f_code.co_filename == __file__:
+                lines.append(frame.tb_lineno)
+            frame = frame.tb_next
+        self._append(dict(event='first-failure', origin='scenario' if scenario_failure else 'cleanup',
+                         category=category, errno=number if type(number) is int and 0 < number < 4096 else None,
+                         lines=lines))
+
+    def phase(self, name):
+        if self.failed:
+            if type(name) is not str or name not in self.PHASES:
+                self.broken = True
+                return
+            self._append(dict(event='cleanup', phase=name))
+
+    def measurement(self, packet):
+        if self.failed:
+            try:
+                require(isinstance(packet, dict) and packet.get('phase') in ('before-rescue', 'after-rescue'),
+                        'Invalid worker measurement')
+                validate_fault_measurement(packet, self.label, packet['phase'])
+            except (TypeError, ValueError, KeyError):
+                self.broken = True
+                return
+            self._append(dict(event='measurement', packet=packet))
+
+    def terminal(self, populated, state, known_exposures):
+        if not self.failed:
+            return
+        gaps = state.get('argv_exit_gaps') if type(state) is dict else None
+        findings = state.get('url_in_argv') if type(state) is dict else None
+        if type(findings) is list:
+            count = len(findings)
+        elif type(known_exposures) in (set, frozenset, tuple, list) and known_exposures:
+            count = len(known_exposures)
+        else:
+            count = None
+        self._append(dict(event='terminal', populated=populated if type(populated) is bool else None,
+                          argv_exit_gaps=gaps if type(gaps) is int and 0 <= gaps < 2**64 else None,
+                          exposure_count=count))
+
+
+def read_worker_progress(output, campaign, label):
+    """Accept only a closed prefix; never copy unvalidated worker bytes to the campaign."""
+    result = dict(qualifying=False, state='absent', records=[])
+    try:
+        with ExitStack() as stack:
+            directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            parent = os.fstat(directory)
+            require(parent.st_uid == os.getuid() and stat.S_IMODE(parent.st_mode) == 0o700,
+                    'Invalid worker diagnostic directory')
+            fd = os.open(WorkerFailureTrace.NAME, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and
+                    info.st_uid == os.getuid() and info.st_nlink == 1 and
+                    info.st_size > 0, 'Invalid diagnostic file')
+            payload = bytearray()
+            while len(payload) <= WorkerFailureTrace.LIMIT:
+                chunk = os.read(fd, WorkerFailureTrace.LIMIT + 1 - len(payload))
+                if not chunk:
+                    break
+                payload.extend(chunk)
+        short = len(payload) != info.st_size or len(payload) > WorkerFailureTrace.LIMIT
+        payload = payload[:WorkerFailureTrace.LIMIT]
+        first = False
+        last_ns = 0
+        categories = {cls.__name__ for cls in FailureDiagnostics.CATEGORIES} | {'OtherException'}
+        def unique(pairs):
+            values = dict(pairs)
+            require(len(pairs) == len(values), 'Duplicate worker diagnostic field')
+            return values
+        for i, line in enumerate(payload.splitlines(keepends=True)):
+            require(line.endswith(b'\n') and i < 32, 'Incomplete or excessive worker diagnostics')
+            row = json.loads(line, object_pairs_hook=unique)
+            require(isinstance(row, dict), 'Invalid worker diagnostic row')
+            timestamp = row.pop('at_ns', None)
+            require(type(timestamp) is int and last_ns <= timestamp <= 2**63 - 1 and timestamp > 0,
+                    'Invalid worker diagnostic clock')
+            last_ns = timestamp
+            event = row.get('event')
+            if i == 0:
+                require(row == dict(event='admitted', schema=1, qualifying=False, campaign=campaign, label=label)
+                        and type(row['schema']) is int and row['qualifying'] is False,
+                        'Wrong worker diagnostic admission')
+            elif event == 'first-failure' and not first:
+                require(set(row) == {'event', 'origin', 'category', 'errno', 'lines'} and
+                        row['origin'] in ('scenario', 'cleanup') and row['category'] in categories and
+                        (row['errno'] is None or type(row['errno']) is int and 0 < row['errno'] < 4096) and
+                        isinstance(row['lines'], list) and len(row['lines']) <= 32 and
+                        all(type(n) is int and 0 < n < 1_000_000 for n in row['lines']),
+                        'Invalid worker diagnostic failure')
+                first = True
+            elif first and event == 'cleanup':
+                require(set(row) == {'event', 'phase'} and row['phase'] in WorkerFailureTrace.PHASES,
+                        'Invalid worker diagnostic phase')
+            elif first and event == 'terminal':
+                require(set(row) == {'event', 'populated', 'argv_exit_gaps', 'exposure_count'} and
+                        (row['populated'] is None or type(row['populated']) is bool) and
+                        all(n is None or type(n) is int and 0 <= n <= 2**64 - 1
+                            for n in (row['argv_exit_gaps'], row['exposure_count'])),
+                        'Invalid terminal worker diagnostic')
+            elif first and event == 'measurement':
+                require(set(row) == {'event', 'packet'} and isinstance(row['packet'], dict)
+                        and row['packet'].get('phase') in ('before-rescue', 'after-rescue'),
+                        'Invalid worker diagnostic measurement')
+                validate_fault_measurement(row['packet'], label, row['packet']['phase'])
+            else:
+                raise ValueError('Unexpected worker diagnostic row')
+            result['records'].append(dict(row, at_ns=timestamp))
+        result['state'] = 'incomplete' if short else 'available'
+    except FileNotFoundError:
+        return result
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        result['state'] = 'incomplete'
+    return result
+
+
+def recover_worker_failure(output, campaign, label, leaf):
+    """Collect the surviving checkpoint and independently sample the original leaf after failure."""
+    result = dict(qualifying=False)
+    try:
+        result['worker_progress'] = read_worker_progress(output, campaign, label)
+    except (OSError, ValueError):
+        result['worker_progress'] = dict(qualifying=False, state='unavailable', records=[])
+    try:
+        require(leaf_identity(label) == leaf, 'Recovery leaf changed')
+        populated = application_leaf_populated(label)
+        with (Path('/qualification/trials') / label / 'members').open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            require((info.st_dev, info.st_ino) == (leaf['device'], leaf['members']), 'Wrong recovery members')
+            has_members = bool(stream.read(1))
+        require(leaf_identity(label) == leaf, 'Recovery leaf identity changed')
+        result['leaf_after_failure'] = dict(state='observed', populated=populated, members_present=has_members)
+    except (OSError, ValueError):
+        result['leaf_after_failure'] = dict(state='unavailable')
+    return result
+
+
 def isolated_campaign(args, resources, evidence):
     campaign = os.urandom(16).hex()
     labels = [label for _, label in MATRIX]
@@ -1407,6 +1605,11 @@ def isolated_campaign(args, resources, evidence):
         summary['passed'] = True
     except (Exception, KeyboardInterrupt) as error:
         summary['failure'] = dict(phase=step, category=type(error).__name__)
+        if step in ('worker', 'worker-evidence', 'post-rescue-confinement'):
+            try:
+                verdict['recovery'] = recover_worker_failure(output / 'export', campaign, label, original[label])
+            except (Exception, KeyboardInterrupt):
+                verdict['recovery'] = dict(qualifying=False, state='unavailable')
         print('FAIL: isolated campaign: ' + type(error).__name__, file=sys.stderr, flush=True)
     finally:
         try:
@@ -1478,9 +1681,17 @@ def main():
     errors = []
     diagnostic_label = 'unknown'
 
+    worker_trace = None
+
+    def trace_phase(name):
+        if worker_trace is not None:
+            worker_trace.phase(name)
+
     def record_failure(phase, error=None):
         nonlocal passed, failure
         passed = False
+        if worker_trace is not None:
+            worker_trace.failure(phase == 'Scenario qualification failed.', error)
         if DIAGNOSTICS is not None:
             cleanup = phase != 'Scenario qualification failed.'
             try:
@@ -1520,8 +1731,11 @@ def main():
             proof['observation_complete'] = False
             record_failure('Terminal cgroup observation failed.', error)
         record_cleanup(root / (label + '.final-before-rescue.json'), proof)
+        if worker_trace is not None:
+            worker_trace.terminal(proof.get('terminal_populated'), state, observed_exposures)
 
     def mark_rescue(label):
+        trace_phase('rescue-attempt')
         record_cleanup(root / (label + '.rescue.json'), dict(label=label, monotonic_ns=time.monotonic_ns(),
                                                             event='failure-before-rescue'))
 
@@ -1535,6 +1749,8 @@ def main():
                 packet = fault_before_rescue(label, process, watch)
                 suffix = '.fault-before-rescue.json'
             validate_fault_measurement(packet, label, packet['phase'])
+            if worker_trace is not None:
+                worker_trace.measurement(packet)
             record_cleanup(root / (label + suffix), packet)
         except BaseException as error:
             record_failure('Cleanup evidence write failed.', error)
@@ -1648,6 +1864,7 @@ def main():
         if args.isolated_trial:
             write_json(root / 'trial-identity.json', dict(label=args.isolated_trial, campaign=args.campaign_id,
                        leaf=leaf_identity(args.isolated_trial), pid_namespace=Path('/proc/self/ns/pid').stat().st_ino))
+            worker_trace = WorkerFailureTrace(evidence, args.campaign_id, args.isolated_trial)
         if args.watch_diagnostics:
             DIAGNOSTICS = FailureDiagnostics(root)
             DIAGNOSTICS.register_observer(observer_module, include_result_stat=args.observer_diagnostics)
@@ -1948,20 +2165,25 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
                                                   errors=errors, scenarios=rows))
         if in_flight is not None:
+            trace_phase('finish-observer')
             finalize_trial(*in_flight)
+        trace_phase('close-admissions')
         try:
             resources.close()
         except OSError as error:
             record_failure('Cgroup admission cleanup failed.', error)
+        trace_phase('close-utilities')
         try:
             observer_module.close_utilities()
         except BaseException as error:
             record_failure('Native identity helper cleanup failed.', error)
+        trace_phase('release-gates')
         for gate in gates.values():
             try:
                 gate.set()
             except BaseException as error:
                 record_failure('Fixture barrier cleanup failed.', error)
+        trace_phase('close-server')
         try:
             if server:
                 server.shutdown()
@@ -1970,6 +2192,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             record_failure('Fixture server cleanup failed.', error)
             record_cleanup(root / 'server-cleanup-error.json', {'category': type(error).__name__})
         finally:
+            trace_phase('close-session')
             if session:
                 try:
                     session.close()
@@ -2001,6 +2224,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 record_failure('First-failure diagnostic snapshot failed.', error)
         record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
                                                   errors=errors, scenarios=rows))
+        trace_phase('export')
         try:
             export_evidence(root, evidence, dict(schema=1, scope='trial' if args.isolated_trial else 'campaign',
                                                  passed=passed, failure=failure,

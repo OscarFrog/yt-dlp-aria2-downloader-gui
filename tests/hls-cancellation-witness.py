@@ -236,14 +236,18 @@ class CancellationWitness:
                 connection, _ = self.listener.accept()
             except BlockingIOError:
                 return False
-            peer_pid, _, _ = struct.unpack('3i', connection.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
-            current = identity(peer_pid)
-            if (peer_pid != self.server_pid or current is None
-                    or current['start'] != self.server_start):
-                connection.close()
-                raise AssertionError('HLS retry barrier has an unexpected peer')
-            connection.setblocking(False)
+            try:
+                peer_pid, _, _ = struct.unpack('3i', connection.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+                current = identity(peer_pid)
+                if (peer_pid != self.server_pid or current is None
+                        or current['start'] != self.server_start):
+                    raise AssertionError('HLS retry barrier has an unexpected peer')
+                connection.setblocking(False)
+            except BaseException as primary:
+                with cleanup_steps(primary) as attempt:
+                    attempt('unadmitted connection', connection.close)
+                raise
             self.connection = connection
         if self.request_time is None:
             try:

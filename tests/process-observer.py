@@ -264,7 +264,13 @@ class _Connection:
             except (ValueError, OSError) as error:
                 raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
             generation = re.fullmatch(r'STAT [1-9][0-9]* GENERATION', command) is not None
-            return self._reply(raw, stat=command.startswith('STAT '), generation=generation, snapshot=command == 'SNAPSHOT')
+            value = self._reply(raw, stat=command.startswith('STAT '), generation=generation, snapshot=command == 'SNAPSHOT')
+            verb = command.partition(' ')[0]
+            if verb in ('INIT', 'LEAF') and value is not True:
+                raise ObservationError(errno.EIO, origin='protocol')
+            if verb in ('TOKEN', 'QUIESCENT', 'REGISTER', 'ROOT', 'CHILD') and type(value) is not bool:
+                raise ObservationError(errno.EIO, origin='protocol')
+            return value
 
     def close(self):
         # QUIT reports checked close errors before reaping only our own child.

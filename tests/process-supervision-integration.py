@@ -137,6 +137,116 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
+        module = ProcessTests.hls_witness_module()
+        for phase in ('credentials', 'observation', 'blocking', 'wrong-peer', 'accepted'):
+            with self.subTest(phase=phase), tempfile.TemporaryFile() as owned:
+                witness = module.CancellationWitness.__new__(module.CancellationWitness)
+                witness.listener = mock.Mock()
+                witness.connection = None
+                witness.server_pid, witness.server_start = 101, 9
+                witness.request_time = None
+                connection = mock.Mock()
+                descriptor = owned.fileno()
+                witness.listener.accept.return_value = (connection, None)
+                first = OSError(errno.EACCES, 'private peer fixture')
+                second = OSError(errno.EIO, 'private close fixture')
+                peer = 202 if phase == 'wrong-peer' else 101
+                connection.getsockopt.return_value = module.struct.pack('3i', peer, 1, 1)
+                if phase == 'credentials':
+                    connection.getsockopt.side_effect = first
+                if phase == 'blocking':
+                    connection.setblocking.side_effect = first
+                connection.recv.side_effect = BlockingIOError()
+
+                def close():
+                    owned.close()
+                    if phase != 'accepted':
+                        raise second
+
+                connection.close.side_effect = close
+                who = mock.Mock(return_value={'start': 9}, side_effect=first if phase == 'observation' else None)
+                with mock.patch.object(module, 'identity', who):
+                    if phase == 'accepted':
+                        self.assertFalse(witness.ready())
+                        self.assertIs(witness.connection, connection)
+                        connection.close.assert_not_called()
+                        connection.recv.assert_called_once_with(64)
+                        witness.connection.close()
+                    else:
+                        with self.assertRaises((OSError, AssertionError)) as caught:
+                            witness.ready()
+                        if phase == 'wrong-peer':
+                            self.assertIs(type(caught.exception), AssertionError)
+                            self.assertEqual(str(caught.exception), 'HLS retry barrier has an unexpected peer')
+                        else:
+                            self.assertIs(caught.exception, first)
+                        self.assertEqual(getattr(caught.exception, '__notes__', []),
+                                         [f'HLS cleanup also failed (unadmitted connection, errno {errno.EIO})'])
+                        self.assertIsNone(witness.connection)
+                        connection.recv.assert_not_called()
+                witness.listener.accept.assert_called_once_with()
+                connection.getsockopt.assert_called_once_with(
+                    module.socket.SOL_SOCKET, module.socket.SO_PEERCRED, module.struct.calcsize('3i'))
+                self.assertEqual(who.call_args_list, [] if phase == 'credentials' else [mock.call(peer)])
+                self.assertEqual(connection.setblocking.call_args_list,
+                                 [mock.call(False)] if phase in ('blocking', 'accepted') else [])
+                connection.close.assert_called_once_with()
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(descriptor)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_native_boolean_verdicts_require_the_exact_wire_type(self):
+        module = ProcessTests.hls_witness_module()
+        native = module.observer
+        channel = native._Connection.__new__(native._Connection)
+        channel.lock = native.threading.Lock()
+        channel.process = mock.Mock()
+
+        def reply(value):
+            channel.process.stdout.readline.return_value = json.dumps({'ok': value}).encode() + b'\n'
+
+        commands = ('TOKEN 27 41', 'QUIESCENT 27 5', 'REGISTER 27 5', 'ROOT 27 5', 'CHILD 27 5')
+        acknowledgements = ('INIT 41 0', 'LEAF fixture')
+        for command in (*commands, *acknowledgements):
+            for invalid in (None, 0, 1, 'false', [], {}):
+                with self.subTest(command=command, payload=type(invalid).__name__, value=invalid):
+                    reply(invalid)
+                    with self.assertRaises(native.ObservationError) as caught:
+                        channel.request(command)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+                    channel.process.stdin.write.assert_called_with(command.encode('ascii') + b'\n')
+            with self.subTest(command=command, value=True):
+                reply(True)
+                self.assertIs(channel.request(command), True)
+            with self.subTest(command=command, value=False):
+                reply(False)
+                if command in commands:
+                    self.assertIs(channel.request(command), False)
+                else:
+                    with self.assertRaises(native.ObservationError) as caught:
+                        channel.request(command)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+
+        row = dict(state='S', start=5, parent=1, group=27, session=27)
+        witness = module.CancellationWitness.__new__(module.CancellationWitness)
+        witness.records, witness.descriptors = {}, {}
+        witness.descendants_at_signal = ((27, 5),)
+        witness.sample = mock.Mock(return_value={})
+        with mock.patch.object(module, 'identity', return_value=row) as identity, \
+                mock.patch.object(native, '_utility', return_value=channel):
+            for value, expected in ((False, False), (True, True), ('false', None)):
+                with self.subTest(verdict=value):
+                    reply(value)
+                    if expected is None:
+                        with self.assertRaises(native.ObservationError) as refusal:
+                            witness.quiescent()
+                        self.assertEqual((refusal.exception.errno, refusal.exception.origin), (errno.EIO, 'protocol'))
+                    else:
+                        self.assertIs(witness.quiescent(), expected)
+                    identity.assert_called_with(27)
+                    channel.process.stdin.write.assert_called_with(b'QUIESCENT 27 5\n')
+
     def test_hls_generation_admission_owns_each_pidfd_once(self):
         module = ProcessTests.hls_witness_module()
         for state in ('accepted', 'absent', 'replaced', 'observation-error', 'observation-and-close-error'):
@@ -1536,6 +1646,84 @@ os.execve(sys.argv[1], [sys.argv[1]], {'YTDLP_QUALIFICATION_TOKEN':token})
         finally:
             target.close()
             observer.close_utilities()
+
+
+@contextmanager
+def observe_foreign_hls_process(foreign, marker):
+    """Read both independent observations before rescue and preserve child failure."""
+    primary = None
+    try:
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            status = foreign.poll()
+            process_state = 'running' if status is None else f'exited({status})'
+        except OSError:
+            process_state = 'unknown'
+        try:
+            marker.lstat()
+            signal_marker = 'present'
+        except FileNotFoundError:
+            signal_marker = 'absent'
+        except OSError:
+            signal_marker = 'unknown'
+        observation = f'foreign HLS process {process_state}, signal marker {signal_marker}'
+        if primary is not None:
+            primary.add_note(observation)
+        elif process_state != 'running' or signal_marker != 'absent':
+            raise AssertionError(observation)
+
+
+HLS_FRAME_SOURCES = {
+    os.fsencode(Path(__file__).resolve()): 'test',
+    os.fsencode(PROJECT / 'tests/hls-cancellation-witness.py'): 'witness',
+    os.fsencode(PROJECT / 'tests/process-observer.py'): 'observer',
+    b'real-hls-capture': 'capture',
+}
+
+
+def hls_witness_refusal(error):
+    """Project the original capture refusal without its text, argv or frame locals."""
+    kind = ('timeout' if isinstance(error, subprocess.TimeoutExpired) else
+            'permission' if isinstance(error, PermissionError) else
+            'assertion' if isinstance(error, AssertionError) else 'other')
+    number = error.errno if isinstance(error, OSError) else None
+    number = number if type(number) is int and 0 < number <= 4095 else 0
+    locations = []
+    frame = error.__traceback__
+    while frame:
+        source = HLS_FRAME_SOURCES.get(os.fsencode(frame.tb_frame.f_code.co_filename))
+        if source and 0 < frame.tb_lineno < 1_000_000:
+            locations.append(f'{source}:{frame.tb_lineno}')
+        frame = frame.tb_next
+    return f'HLS witness refused {kind} errno={number} at ' + (','.join(locations[-6:]) or 'unavailable')
+
+
+def check_isolated_hls_control(result):
+    """Admit a completed positive witness and keep child diagnostics private."""
+    if result.returncode == 0:
+        if result.stdout != b'HLS positive control completed\n':
+            raise AssertionError('isolated HLS positive control did not confirm completion')
+        return
+
+    locations = []
+    refusal = None
+    for line in result.stderr.splitlines():
+        safe = re.fullmatch(
+            rb'AssertionError: (HLS witness refused (?:assertion|permission|timeout|other) errno=([0-9]{1,4}) at '
+            rb'(?:unavailable|(?:test|witness|observer|capture):[1-9][0-9]{0,5}'
+            rb'(?:,(?:test|witness|observer|capture):[1-9][0-9]{0,5}){0,5}))', line)
+        if refusal is None and safe and int(safe[2]) <= 4095:
+            refusal = safe[1].decode('ascii')
+        frame = re.fullmatch(rb'  File "([^"]+)", line ([1-9][0-9]{0,5}), in [\w.<>]+', line)
+        if frame and frame[1] in HLS_FRAME_SOURCES:
+            locations.append(f'{HLS_FRAME_SOURCES[frame[1]]}:{int(frame[2])}')
+    where = ', '.join(locations[-6:]) or 'unavailable'
+    detail = f', {refusal}' if refusal is not None else ''
+    raise AssertionError(f'isolated HLS positive control exited {result.returncode}, frames {where}{detail}')
 
 
 class ProcessTests(unittest.TestCase):
@@ -4004,7 +4192,8 @@ while True: signal.pause()
             preservation = (self.root / 'preserve-active-engine').exists()
             # Verdicts precede witness close, rescue, harvesting or fixture removal.
             if mode == 'normal' and corruption is None:
-                self.assertIsNone(failure)
+                if failure is not None:
+                    self.fail(hls_witness_refusal(failure))
                 self.assertEqual(result.returncode, 143)
                 self.assertTrue(observed)
                 self.assertTrue(witness.completed)
@@ -4081,6 +4270,8 @@ while True: signal.pause()
 
     def test_hls_cancellation_active_native_consumer(self):
         self.exercise_hls_witness('normal')
+        if sys.argv[1:] == ['ProcessTests.test_hls_cancellation_active_native_consumer']:
+            print('HLS positive control completed', flush=True)
 
     def test_hls_cancellation_rejects_surviving_consumer(self):
         self.exercise_hls_witness('survivor')
@@ -4162,14 +4353,58 @@ while True: signal.pause()
         self.wait_file('foreign-ready', foreign)
         # The HLS controller is a sibling of this separately marked process,
         # so neither ancestry nor subreaping can grant authority over it.
-        result = subprocess.run(
-            [sys.executable, '-I', '-B', str(PROJECT / 'tests/process-supervision-integration.py'),
-             'ProcessTests.test_hls_cancellation_active_native_consumer'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
-        self.assertEqual(result.returncode, 0, 'isolated HLS positive control failed')
-        self.assertIsNone(foreign.poll(), 'HLS witness terminated an unrelated process')
-        self.assertFalse((self.root / 'foreign-signalled').exists(),
-                         'HLS witness signalled an unrelated process')
+        with observe_foreign_hls_process(foreign, self.root / 'foreign-signalled'):
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', str(PROJECT / 'tests/process-supervision-integration.py'),
+                 'ProcessTests.test_hls_cancellation_active_native_consumer'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+            check_isolated_hls_control(result)
+
+    def test_isolated_hls_result_checks_completion_and_exports_only_known_frames(self):
+        marker = b'HLS positive control completed\n'
+        check_isolated_hls_control(subprocess.CompletedProcess([], 0, marker, b''))
+        for absent in (b'', marker + marker, b'private child output'):
+            with self.subTest(receipt=len(absent)), self.assertRaisesRegex(
+                    AssertionError, '^isolated HLS positive control did not confirm completion$'):
+                check_isolated_hls_control(subprocess.CompletedProcess([], 0, absent, b''))
+        diagnostic = (b'  File "real-hls-capture", line 34, in capture_engine\n'
+                      b'  File "/private/fixture", line 99, in secret\nPRIVATE_FIXTURE\n')
+        with self.assertRaisesRegex(AssertionError, '^isolated HLS positive control exited 1, frames capture:34$'):
+            check_isolated_hls_control(subprocess.CompletedProcess([], 1, marker, diagnostic))
+
+    def test_hls_child_failure_retains_both_foreign_observations_before_rescue(self):
+        process = mock.Mock()
+        marker = self.root / 'foreign-signalled'
+        marker.touch()
+        process.poll.return_value = -signal.SIGTERM
+        child = subprocess.TimeoutExpired(['controlled-child'], 8)
+        with self.assertRaises(subprocess.TimeoutExpired) as observed:
+            with observe_foreign_hls_process(process, marker):
+                raise child
+        self.assertIs(observed.exception, child)
+        process.poll.assert_called_once_with()
+        self.assertEqual(child.__notes__, ['foreign HLS process exited(-15), signal marker present'])
+        process.poll.side_effect = OSError(errno.EIO, 'private process refusal')
+        with mock.patch.object(Path, 'lstat', side_effect=PermissionError('private marker refusal')) as read:
+            with self.assertRaisesRegex(AssertionError, '^foreign HLS process unknown, signal marker unknown$'):
+                with observe_foreign_hls_process(process, marker):
+                    pass
+            read.assert_called_once_with()
+
+    def test_hls_witness_refusal_projection(self):
+        try:
+            raise PermissionError(errno.EACCES, 'PRIVATE_SENTINEL')
+        except PermissionError as denied:
+            public = hls_witness_refusal(denied)
+        self.assertRegex(public, r'^HLS witness refused permission errno=13 at test:[1-9][0-9]{0,5}$')
+        record = ('AssertionError: ' + public).encode()
+        child = subprocess.CompletedProcess([], 1, b'', record)
+        with self.assertRaises(AssertionError) as observed:
+            check_isolated_hls_control(child)
+        self.assertEqual(str(observed.exception), f'isolated HLS positive control exited 1, frames unavailable, {public}')
+        child.stderr = record + b' PRIVATE_SENTINEL'
+        with self.assertRaisesRegex(AssertionError, '^isolated HLS positive control exited 1, frames unavailable$'):
+            check_isolated_hls_control(child)
 
     def test_hls_cancellation_preserves_uncertain_cleanup(self):
         self.exercise_hls_witness('normal', corruption='persistent-unreadable')

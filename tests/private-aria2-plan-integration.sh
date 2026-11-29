@@ -2762,6 +2762,70 @@ assert failures == [], failures
 assert source.exists()
 assert (source.lstat().st_dev, source.lstat().st_ino) == original_identity
 assert not os.path.lexists(destination)
+
+# An error removing the source remains the primary result if verification or
+# removal of the new hard link also fails. The registered transaction can
+# retry its own rollback; it must preserve a replacement at the destination.
+from unittest.mock import patch
+import errno
+
+real_unlink = Path.unlink
+real_lstat = Path.lstat
+outcomes = {}
+for fault in ('none', 'verification', 'removal', 'replacement', 'absent', 'replacement-verification'):
+    first = OSError(errno.EACCES, 'fixture source removal')
+    second = OSError(errno.EIO, 'fixture destination cleanup')
+    events = []
+    moved = []
+
+    def inspect(path, *args, **kwargs):
+        if path == destination and 'source' in events:
+            events.append('inspect')
+            if fault in ('verification', 'replacement-verification'):
+                raise second
+        return real_lstat(path, *args, **kwargs)
+
+    def unlink(path, missing_ok=False):
+        if path == source:
+            assert not missing_ok
+            events.append('source')
+            if fault in ('replacement', 'replacement-verification', 'absent'):
+                real_unlink(destination)
+            if fault in ('replacement', 'replacement-verification'):
+                destination.write_bytes(b'replacement')
+            raise first
+        assert path == destination and missing_ok
+        events.append('remove')
+        if fault == 'removal':
+            raise second
+        return real_unlink(path, missing_ok=missing_ok)
+
+    with patch.object(Path, 'lstat', inspect), patch.object(Path, 'unlink', unlink):
+        try:
+            module.publish_without_overwrite(source, destination, moved)
+        except OSError as error:
+            notes = getattr(error, '__notes__', [])
+            outcomes[fault] = (error is first, error.errno, notes)
+        else:
+            raise AssertionError('source-removal fault did not stop publication')
+    assert moved == [(source, destination, original_identity)]
+    assert events == (['source', 'inspect'] if fault in ('verification', 'replacement', 'replacement-verification', 'absent')
+                      else ['source', 'inspect', 'remove']), (fault, events)
+    assert real_match(source, original_identity)
+    assert real_match(destination, original_identity) == (fault in ('verification', 'removal'))
+    assert module.rollback_publication(moved) == []
+    assert real_match(source, original_identity)
+    if fault in ('replacement', 'replacement-verification'):
+        assert destination.read_bytes() == b'replacement'
+        destination.unlink()
+    else:
+        assert not os.path.lexists(destination)
+expected_note = [f'Component cleanup also failed (errno {errno.EIO}).']
+assert outcomes == {
+    fault: (True, errno.EACCES, expected_note if fault in ('verification', 'removal', 'replacement-verification') else [])
+    for fault in ('none', 'verification', 'removal', 'replacement', 'absent', 'replacement-verification')
+}, outcomes
+
 PY_POST_LINK
 
     # Rollback failure is no longer silent: callers receive the list of final

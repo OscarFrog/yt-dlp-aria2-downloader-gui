@@ -2039,10 +2039,13 @@ def publish_without_overwrite(
             if not path_matches_identity(source, source_identity):
                 raise PlanError("staging source changed after publication")
             source.unlink()
-    except OSError:
+    except OSError as primary:
         # Never remove a path that another process replaced after publication.
-        if path_matches_identity(destination, source_identity):
-            destination.unlink(missing_ok=True)
+        try:
+            if path_matches_identity(destination, source_identity):
+                destination.unlink(missing_ok=True)
+        except OSError as cleanup:
+            primary.add_note(f"Component cleanup also failed (errno {diagnostic_errno(cleanup.errno)}).")
         raise
 
     return source_identity

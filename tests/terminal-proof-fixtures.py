@@ -201,6 +201,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 raise OSError(errno.EACCES, 'synthetic attributed observation error')
 
         def finish(self):
+            if case == 'checkpoint-worker-interrupted':
+                assert self.label == 'cancel-ffmpeg'
+                note('interrupt-at-finish', label=self.label)
+                os._exit(86)
             self.finished += 1
             value = self.sample()
             value['live'] = {}
@@ -335,6 +339,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         original_wait = namespace['wait_until']
 
         def wait(predicate, message, watch=None, timeout=20):
+            if case.startswith('checkpoint-worker-') and message == 'Real remux was not reached':
+                assert current['label'] == 'cancel-ffmpeg'
+                raise OSError(errno.ENOSPC, 'fixture-private-value')
             caller = sys._getframe(1)
             current['gates'] = caller.f_locals['gates']
             return original_wait(predicate, message, watch, timeout)
@@ -403,6 +410,11 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                                            lambda _handle, _number: note('identity-rescue')}),
         )
 
+        if case.startswith('checkpoint-worker-'):
+            # The inert worker admission models PID 1, the campaign and the held cgroup leaf.
+            namespace['os'].getpid = lambda: 1
+            namespace['leaf_identity'] = lambda _label: dict(device=1, members=2, events=3)
+
     def trace(frame, what, _arg):
         if what == 'call' and frame.f_code.co_name == 'main' and Path(frame.f_code.co_filename) == target:
             install(frame)
@@ -416,6 +428,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     # The target's entry point is executed verbatim. SystemExit propagates to
     # this child interpreter; the parent observes its real returncode.
     sys.argv = [str(target), '--evidence-dir', str(exported)]
+    if case.startswith('checkpoint-worker-'):
+        sys.argv.extend(['--isolated-trial', 'cancel-ffmpeg', '--campaign-id', 'a' * 32])
     with mock.patch.object(Path, 'read_text', read):
         sys.settrace(trace)
         sys.setprofile(returned)
