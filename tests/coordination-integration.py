@@ -7,16 +7,20 @@ real Bash actors, flock descriptors and deterministic checkpoint barriers.
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
-from pathlib import Path
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -131,6 +135,78 @@ printf 'ADMITTED|%s\\n' "${RESOURCE_STATE_FILE}"
 IFS= read -r action
 [[ ${action} == exit ]]
 '''
+
+
+class CheckpointVersionTests(unittest.TestCase):
+    def test_positive_resume_authority_requires_a_known_json_integer_version(self):
+        spec = importlib.util.spec_from_file_location('checkpoint_version_plan', HELPER)
+        assert spec is not None and spec.loader is not None
+        plan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan)
+        token = {'provider': 'linux-file-handle', 'schema': 1, 'type': 1, 'handle': '01'}
+        snapshot = {'film.webm.part': [7, 9, 8, 20, 21]}
+        state = dict(final='/fixture/media', output='/fixture/media', final_name='film.webm',
+                     family='film', identity=[7, 8], incarnation=token, key='a' * 64,
+                     transaction='b' * 64, binding='c' * 64, legacy_binding='d' * 64, owned={})
+        roots = [Path('/fixture/first'), Path('/fixture/second')]
+        state_path = Path('/fixture/plan')
+        args = SimpleNamespace(state=str(state_path), registry=list(map(str, roots)), action='admit')
+        name = plan.resource_record_name(state)
+        legacy_name = state['key'] + '.resume.json'
+        common = dict(active=False, family='film', identity=[7, 8], owned=snapshot)
+        current = dict(common, incarnation=token, binding=state['binding'], version=2)
+        legacy = dict(common, binding=state['legacy_binding'], version=1)
+
+        def examine(records, outcome):
+            before = {path: json.dumps(value, sort_keys=True) for path, value in records.items()}
+            with ExitStack() as stack:
+                def patch(obj, attr, **kwargs):
+                    return stack.enter_context(mock.patch.object(obj, attr, **kwargs))
+
+                patch(plan, 'read_json', return_value=dict(state))
+                patch(plan, 'resource_registry', side_effect=lambda root, _state: root)
+                patch(plan, 'directory_identity', side_effect=lambda root: (7, 20 + roots.index(root)))
+                patch(plan, 'directory_descriptor', side_effect=lambda path, **_kwargs: nullcontext(path))
+                patch(plan, 'require_private_directory_descriptor', return_value=None)
+                patch(plan.os, 'fstat', return_value=SimpleNamespace(st_dev=7, st_ino=8, st_mode=stat.S_IFDIR))
+                patch(plan, 'directory_incarnation', return_value=token)
+                patch(plan.os, 'listdir', side_effect=lambda root: [p.name for p in records if p.parent == root])
+                patch(plan, 'read_resource_record', side_effect=lambda path, **_kwargs: records.get(path, {}))
+                patch(plan, 'resource_snapshot', return_value=snapshot)
+                write = patch(plan, 'replace_private_json')
+                if outcome == 'admit':
+                    self.assertEqual(plan.resource_state(args), 0)
+                    self.assertEqual([call.args[0] for call in write.call_args_list],
+                                     [state_path, roots[0] / name, roots[1] / name])
+                    self.assertEqual(write.call_args_list[0].args[1]['owned'], snapshot)
+                else:
+                    exc, message = {
+                        'ambiguous': (plan.DestinationExistsError, 'pre-existing or ambiguous media resources'),
+                        'completed': (plan.DestinationExistsError, 'final media destination already exists'),
+                        'active': (plan.ResourceBusyError, 'media resources remain reserved'),
+                    }[outcome]
+                    with self.assertRaisesRegex(exc, message):
+                        plan.resource_state(args)
+                    write.assert_not_called()
+            self.assertEqual({path: json.dumps(value, sort_keys=True) for path, value in records.items()}, before)
+
+        for key, model, accepted in ((legacy_name, legacy, (1, 2)), (name, current, (2,))):
+            for wire in ('{}', '{"version":null}', '{"version":false}', '{"version":true}',
+                         '{"version":1.0}', '{"version":2.0}', '{"version":"2"}', '{"version":3}'):
+                with self.subTest(key=key, wire=wire):
+                    row = {k: v for k, v in model.items() if k != 'version'}
+                    examine({roots[0] / key: {**row, **json.loads(wire)}}, 'ambiguous')
+            for version in accepted:
+                with self.subTest(key=key, version=version):
+                    examine({roots[0] / key: dict(model, version=version)}, 'admit')
+        for shape, fields in (('current incarnation', {'incarnation': token}),
+                              ('different owner', {'identity': [7, 18]}),
+                              ('different family', {'family': 'other'})):
+            with self.subTest(version=1, shape=shape):
+                examine({roots[0] / name: dict(legacy, binding=state['binding'], **fields)}, 'ambiguous')
+        for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
+            with self.subTest(veto=kind):
+                examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)
 
 
 class CoordinationTests(unittest.TestCase):

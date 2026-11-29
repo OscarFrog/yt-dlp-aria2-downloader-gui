@@ -449,8 +449,12 @@ class ReleaseDocsReplay(unittest.TestCase):
         for scenario in ("ref-race", "ambiguous"):
             with self.subTest(scenario=scenario):
                 self.prepare(followup=True, scenario=scenario)
-                result, _state = self.run_publisher()
-                self.assertNotEqual(result.returncode, 0)
+                result, state = self.run_publisher()
+                ref_writes = [entry for entry in state["writes"] if entry[1].startswith("git/refs")]
+                self.assertEqual(ref_writes, [["PATCH", "git/refs/heads/" + BRANCH,
+                                               {"sha": "2" * 40, "force": False}]])
+                self.assertEqual(state["target_sha"], TARGET if scenario == "ref-race" else "2" * 40)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("Prepared exact", result.stdout)
 
     def test_release_platform_links_match_the_immutable_rpm_before_any_write(self):

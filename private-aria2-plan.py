@@ -1376,11 +1376,15 @@ def resource_state(args: argparse.Namespace) -> int:
             # record or uses legacy metadata to dismiss an uncertain active owner.
             resumable = False
             for previous in previous_records:
-                legacy_resume = (previous.get('version') in (1, 2) and
-                                 previous.get('incarnation') is None and
+                version = previous.get('version')
+                if type(version) is not int or version not in (1, 2):
+                    continue
+                legacy_resume = (previous.get('incarnation') is None and
                                  previous.get('active') is False and
                                  previous.get('identity') == state['identity'] and
                                  previous.get('family') == state['family'])
+                if version == 1 and not legacy_resume:
+                    continue
                 expected_binding = state.get('legacy_binding', state['binding']) if legacy_resume else state['binding']
                 if (previous.get('active') is False and
                         previous.get('binding') == expected_binding and

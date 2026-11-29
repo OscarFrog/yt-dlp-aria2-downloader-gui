@@ -320,6 +320,9 @@ an inode reused for a newly created directory is not the older destination.
 Neither directory timestamps nor disappearance of the old path supplies that
 proof. Missing or denied handle support and older active records without this
 identity remain uncertain; they cannot authorize clearing a reservation.
+Only the integer checkpoint versions 1 and 2 can authorize a resume. Version 1
+uses the original binding and carries no directory incarnation. Records of other
+or missing versions still supply active-owner and completed-file vetoes.
 A passive legacy checkpoint still needs the complete media binding and unchanged
 file snapshots to authorize resumption. No file handle is used to open a file
 or bypass path, permission, publication or ownership checks.

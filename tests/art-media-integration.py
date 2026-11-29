@@ -1480,9 +1480,13 @@ if REAL_TOOLS:
             truncated = self.root / "truncated-clock.mkv"
             command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(final), "-t", "50",
                      "-map", "0:v:0", "-c", "copy", "-avoid_negative_ts", "disabled", str(truncated)])
-            self.assertLess(self.full_video_end(truncated), actual_end - 20)
-            with self.assertRaises(MEDIA.MediaError):
-                truncated_stream, truncated_evidence = self.video_observation(truncated, 91)
+            truncated_end = self.full_video_end(truncated)
+            self.assertLess(truncated_end, actual_end - 20)
+            truncated_stream, truncated_evidence = self.video_observation(truncated, 91)
+            self.assertEqual(MEDIA.Decimal(truncated_evidence["end"]), truncated_end)
+            self.assertLess(MEDIA.Decimal(truncated_evidence["terminal_packet"]["pts"]),
+                            MEDIA.Decimal(source_evidence["terminal_packet"]["pts"]) - 20)
+            with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet presentation timestamps changed"):
                 MEDIA.compare_clocks([truncated_stream], {str(truncated_stream["index"]): truncated_evidence},
                                      [source_stream], {str(source_stream["index"]): source_evidence})
 

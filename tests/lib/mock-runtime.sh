@@ -218,6 +218,65 @@ def run(program, *arguments):
     return subprocess.run(['bash', '-s', '--', str(root), *map(str, arguments)],
                           input=source + program, text=True, capture_output=True, timeout=5)
 
+capture_probe = r'''
+case_root=$1/$2
+PRIVATE_ARIA2_METADATA=$case_root/private-probe
+PROCESS_SUPERVISOR=fixture-supervisor
+DOWNLOAD_STATUS=$3
+worker_status=$4
+dispatch_status=$5
+REQUESTED_EXIT_STATUS=$6
+operation=$7
+run_supervised_command() {
+    printf '%s\0' "$@" >"$case_root/called"
+    printf 'fixture output\n'
+    DOWNLOAD_STATUS=$worker_status
+    return "$dispatch_status"
+}
+status=0
+case $operation in
+    raw) capture_media_probe -v error 'local media' || status=$? ;;
+    summary) probe_media_summary value 'local media' || status=$? ;;
+    duration)
+        value=old
+        probe_duration_microseconds value 'local media' || status=$?
+        printf '<%s>\n' "$value"
+        ;;
+    tail) validate_stream_tail_reaches_target 'local media' a:0 0 5 || status=$? ;;
+esac
+exit "$status"
+'''
+for label, prepare, previous, worker, dispatch, signal_status, operation, expected in (
+    ('missing-output', False, 0, 0, 0, '', 'raw', 1),
+    ('missing-with-old-failure', False, 124, 0, 0, '', 'raw', 1),
+    ('missing-and-cancelled', False, 0, 0, 0, '143', 'raw', 143),
+    ('success', True, 125, 0, 0, '', 'raw', 0),
+    ('worker', True, 0, 124, 0, '', 'raw', 124),
+    ('dispatch', True, 0, 0, 23, '', 'raw', 23),
+    ('cancelled', True, 0, 124, 0, '130', 'raw', 130),
+    ('summary-missing', False, 0, 0, 0, '', 'summary', 1),
+    ('duration-missing', False, 0, 0, 0, '', 'duration', 0),
+    ('tail-missing', False, 0, 0, 0, '', 'tail', 2),
+):
+    case_root = root / label
+    case_root.mkdir(mode=0o700)
+    output = case_root / 'private-probe' / 'probe.json'
+    if prepare:
+        output.parent.mkdir(mode=0o700)
+    result = run(capture_probe, label, previous, worker, dispatch, signal_status, operation)
+    called = case_root / 'called'
+    assert result.returncode == expected, (label, result.returncode, expected)
+    assert result.stdout == ('<>\n' if operation == 'duration' else ''), label
+    assert str(output) not in result.stderr, (label, 'capture pathname was printed')
+    if prepare:
+        assert called.read_bytes().split(b'\0') == [
+            b'python3', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
+            b'--', b'ffprobe', b'-v', b'error', b'local media', b'',
+        ], label
+        assert output.read_bytes() == b'fixture output\n', label
+    else:
+        assert not called.exists() and not output.exists(), label
+
 tail_probe = r'''
 PROBE_OUTPUT_FILE=$1/packets.json
 capture_media_probe() { return 0; }

@@ -2318,12 +2318,16 @@ report_abandoned_private_aria2_staging() {
 
 capture_media_probe() {
     local capture_file="${PRIVATE_ARIA2_METADATA}/probe.json"
+    local capture_status=0
     PROBE_OUTPUT_FILE=${capture_file}
+    # A redirection can fail before supervision records a new worker status.
+    # shellcheck disable=SC2310
     LC_ALL=C run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 15 --grace 2 -- ffprobe "$@" >"${capture_file}" 2>/dev/null
+        --timeout 15 --grace 2 -- ffprobe "$@" 2>/dev/null >"${capture_file}" || capture_status=$?
     if [[ -n ${REQUESTED_EXIT_STATUS} ]]; then
         exit "${REQUESTED_EXIT_STATUS}"
     fi
+    ((capture_status == 0)) || return "${capture_status}"
     if ((DOWNLOAD_STATUS != 0)); then
         return "${DOWNLOAD_STATUS}"
     fi
