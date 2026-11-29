@@ -478,6 +478,59 @@ class SourceVersionPreparationTests(unittest.TestCase):
         self.assertEqual((self.root / "download-video.sh").stat().st_mode & 0o777, 0o755)
         self.assertFalse(list(self.root.rglob(".*")))
 
+    def test_staging_preserves_sync_error_if_temporary_unlink_fails(self):
+        published = PREPARE.CHECK.PUBLISHED
+        target = self.root / "README.md"
+        original = target.read_bytes()
+        primary = OSError("fixture fsync refused")
+        secondary = OSError("fixture unlink refused")
+        with patch.object(published.os, "fsync", side_effect=primary) as sync:
+            with patch.object(Path, "unlink", autospec=True, side_effect=secondary) as unlink:
+                with self.assertRaisesRegex(published.VersionUpdateError, "unable to stage README.md") as failure:
+                    published.stage_text(target, "fixture replacement")
+        self.assertIs(failure.exception.__cause__, primary)
+        sync.assert_called_once()
+        unlink.assert_called_once()
+        temporary = unlink.call_args.args[0]
+        self.assertEqual(temporary.parent, target.parent)
+        self.assertNotEqual(temporary, target)
+        self.assertEqual(temporary.read_text(), "fixture replacement")
+        self.assertEqual(target.read_bytes(), original)
+        self.assertTrue(any("fixture unlink refused" in note for note in primary.__notes__))
+        temporary.unlink()
+
+    def test_staging_attempts_close_and_unlink_after_write_or_close_error(self):
+        published = PREPARE.CHECK.PUBLISHED
+        target = self.root / "README.md"
+        original = target.read_bytes()
+        for sync_failed in (True, False):
+            with self.subTest(sync_failed=sync_failed):
+                primary = KeyboardInterrupt("fixture interrupted")
+                close_error = OSError("fixture close refused")
+                stream = tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False)
+                path = Path(stream.name)
+                real_close = stream.close
+                def close_owned():
+                    real_close()
+                    raise close_error
+                with (patch.object(published.tempfile, "NamedTemporaryFile", return_value=stream),
+                      patch.object(stream, "close", side_effect=close_owned) as close,
+                      patch.object(published.os, "fsync", side_effect=primary if sync_failed else None) as sync):
+                    if sync_failed:
+                        with self.assertRaises(KeyboardInterrupt) as failure:
+                            published.stage_text(target, "replacement")
+                        self.assertIs(failure.exception, primary)
+                        self.assertTrue(any("fixture close refused" in note for note in primary.__notes__))
+                    else:
+                        with self.assertRaises(published.VersionUpdateError) as error:
+                            published.stage_text(target, "replacement")
+                        self.assertIs(error.exception.__cause__, close_error)
+                close.assert_called_once()
+                sync.assert_called_once()
+                self.assertTrue(stream.closed)
+                self.assertFalse(path.exists())
+                self.assertEqual(target.read_bytes(), original)
+
     def test_unpublished_target_is_retained_and_results_are_deterministic(self):
         originals = PREPARE.read_sources(self.root)
         first = PREPARE.prepare_texts(originals, "2.3.12", "Prepare accumulated corrections.", "2026-09-12")

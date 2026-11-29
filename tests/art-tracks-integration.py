@@ -701,6 +701,99 @@ class CatalogueTests(unittest.TestCase):
             self.assertIn(b"[TRACK_SELECTION]", result.stderr)
             self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_request_header_scope_and_explicit_empty_table(self):
+        scoped = {"X-Test-Scope": "fixture"}
+        safe = {"Accept": "text/vtt"}
+        for inherited, target, own_headers, expected in (
+            (scoped, BASE + "track.vtt", None, scoped),
+            (scoped, OTHER + "track.vtt", {}, {}),
+            (scoped, OTHER + "track.vtt", safe, safe),
+            (safe, OTHER + "track.vtt", None, safe),
+        ):
+            with self.subTest(target=target, own=own_headers):
+                item = {"url": target}
+                if own_headers is not None:
+                    item["http_headers"] = own_headers
+                self.assertEqual(ARTE.resource_headers(item, MASTER, inherited), expected)
+        for parent in (None, MASTER):
+            with self.subTest(parent=parent), self.assertRaisesRegex(ARTE.ArteError, "change of origin"):
+                ARTE.resource_headers({"url": OTHER + "track.vtt"}, parent, scoped)
+
+    def test_private_subtitle_headers_are_refused_before_native_handoff(self):
+        catalogue = self.catalogue()
+        fr = catalogue["_private"]["subtitles"]["fr"]
+        for table, reason in ((None, "origin is unavailable"),
+                              ({"X-Test-Scope": "fixture"}, "cannot confine private request headers")):
+            for protocol in ("https", "m3u8_native"):
+                with self.subTest(table=table, protocol=protocol):
+                    fr["source"]["protocol"] = protocol
+                    if table is None:
+                        fr["source"].pop("http_headers", None)
+                    else:
+                        fr["source"]["http_headers"] = table
+                    fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+                    selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+                    with self.assertRaisesRegex(ARTE.ArteError, reason):
+                        self.apply(catalogue, selection)
+                    self.assertEqual(self.fetch.calls, [MASTER])
+        fr["source"]["http_headers"] = {"Accept": "text/vtt"}
+        fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+        selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+        plan, expected, _ = self.apply(catalogue, selection)
+        self.assertEqual(plan["requested_subtitles"]["fr"]["http_headers"], {"Accept": "text/vtt"})
+        ARTE.validate_plan_provenance(plan, expected)
+        for field, changed, error in (
+                ("requested_subtitles", {}, "Requested subtitle provenance is invalid"),
+                ("both", None, "origin is unavailable"),
+                ("both", {"X-Test-Scope": "fixture"}, "cannot confine private request headers")):
+            with self.subTest(field=field, changed=changed):
+                checkpoint = json.loads(json.dumps(plan))
+                request = copy.deepcopy(checkpoint["requested_subtitles"]["fr"])
+                if changed is None:
+                    del request["http_headers"]
+                else:
+                    request["http_headers"] = changed
+                checkpoint["requested_subtitles"]["fr"] = request
+                checkpoint["requested_downloads"][0]["requested_subtitles"]["fr"] = copy.deepcopy(request)
+                if field == "both":
+                    checkpoint["subtitles"]["fr"] = [copy.deepcopy(request)]
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(checkpoint))
+                with self.assertRaisesRegex(ARTE.ArteError, error):
+                    ARTE.validate_plan_provenance(checkpoint, updated)
+        for level in ("root", "download"):
+            for field in ("subtitles", "requested_subtitles"):
+                with self.subTest(level=level, field=field):
+                    checkpoint = json.loads(json.dumps(plan))
+                    owner = checkpoint if level == "root" else checkpoint["requested_downloads"][0]
+                    if field == "subtitles" and level == "root":
+                        checkpoint["requested_downloads"][0][field] = copy.deepcopy(checkpoint[field])
+                    owner[field] = {}
+                    updated = dict(expected, plan_digest=ARTE.canonical_digest(checkpoint))
+                    with self.assertRaisesRegex(ARTE.ArteError, "Root and selected subtitle tables disagree"):
+                        ARTE.validate_plan_provenance(checkpoint, updated)
+        # A checkpoint is a separate admission even if its plan digest agrees.
+        plan["_arte_sources"]["subtitles"][0]["source"]["http_headers"] = {"X-Test-Scope": "fixture"}
+        expected["plan_digest"] = ARTE.canonical_digest(plan)
+        with self.assertRaisesRegex(ARTE.ArteError, "cannot confine private request headers"):
+            ARTE.validate_plan_provenance(plan, expected)
+
+    def test_master_request_uses_agreed_resource_scopes(self):
+        fetch = mock.Mock(side_effect=AssertionError("admission must precede network access"))
+        self.plan["formats"][0]["http_headers"] = {"X-Test-Scope": "fixture"}
+        with self.assertRaisesRegex(ARTE.ArteError, "conflicting request header scopes"):
+            ARTE.build_catalogue(self.plan, fetch)
+        fetch.assert_not_called()
+        for fmt in self.plan["formats"]:
+            fmt["http_headers"] = {}
+        self.plan["http_headers"] = {"X-Test-Scope": "fixture"}
+        self.plan["webpage_url"] = BASE + "page"
+        # The empty format tables override the global table at the master.
+        calls = mock.Mock(wraps=self.fetch)
+        catalogue = ARTE.build_catalogue(self.plan, calls)
+        calls.assert_called_once_with(MASTER, {}, ARTE.MAX_MANIFEST)
+        self.assertTrue(all(entry["source"]["http_headers"] == {}
+                            for entry in catalogue["_private"]["subtitles"].values()))
+
     def test_cached_payload_respects_each_requests_byte_limit(self):
         fetch = ARTE.Fetcher()
         with mock.patch.object(fetch.opener, "open", return_value=io.BytesIO(b"abc")) as opened:
@@ -983,6 +1076,13 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "must not re-extract"):
             ARTE.check_replay(plan, replay, expected)
         replay.pop("webpage_url")
+        for field in ("requested_subtitles", "subtitles"):
+            with self.subTest(root_field=field):
+                changed = json.loads(json.dumps(replay))
+                changed["requested_downloads"][0][field] = copy.deepcopy(changed[field])
+                changed[field] = {}
+                with self.assertRaisesRegex(ARTE.ArteError, "subtitle or selection provenance changed"):
+                    ARTE.check_replay(plan, changed, expected)
         replay["requested_downloads"][0]["requested_subtitles"]["de-acc"] = {"url": BASE + "film_st_VA-MAL_id.m3u8"}
         with self.assertRaisesRegex(ARTE.ArteError, "provenance changed"):
             ARTE.check_replay(plan, replay, expected)

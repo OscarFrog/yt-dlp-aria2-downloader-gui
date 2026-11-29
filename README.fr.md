@@ -223,6 +223,8 @@ La disponibilité dépend du programme, du territoire et des droits.
 
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
+Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
+
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne
 et les horaires. Les positions de la source ne sont pas conservées ; la présentation
 dépend du lecteur. Une mise en forme/horloge non prise en charge ou une piste

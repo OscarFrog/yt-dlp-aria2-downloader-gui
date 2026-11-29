@@ -274,12 +274,54 @@ def wait_signal_guard(runner: subprocess.Popen[bytes]) -> None:
 
 
 def terminate_if_needed(pid: int, identity_token: str) -> None:
-    if not running(pid, identity_token):
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
         return
     try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        # A numeric PID may be reused during observation. The signal always
+        # targets the descriptor opened before checking the fixture marker.
+        if running(pid, identity_token):
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    except BaseException as first:
+        try:
+            os.close(descriptor)
+        except OSError as close_error:
+            first.add_note(f"Rescue pidfd close also failed (errno {close_error.errno}).")
+        raise
+    else:
+        os.close(descriptor)
+
+
+def finish_case(runner, identity_token, *pids):
+    primary = sys.exception()
+    first = primary
+    unavailable = object()
+
+    def attempt(label, operation, *arguments, **options):
+        nonlocal first
+        try:
+            return operation(*arguments, **options)
+        except Exception as error:
+            if first is None:
+                first = error
+            else:
+                first.add_note(f"Runner fixture cleanup failed: {label}.")
+            return unavailable
+
+    if attempt("runner poll", runner.poll) is None:
+        attempt("runner kill", runner.kill)
+        attempt("runner wait", runner.wait, timeout=5)
+    for pid in pids:
+        if pid:
+            attempt("descendant rescue", terminate_if_needed, pid, identity_token)
+    if runner.stderr is not None:
+        attempt("stderr close", runner.stderr.close)
+    if primary is None and first is not None:
+        raise first
 
 
 # Establish actual capture backpressure before waiting: a wait-then-read
@@ -480,15 +522,7 @@ for name, sig, expected, python_suite in (
                     print("Python-HUP diagnostic: unavailable", file=sys.stderr, flush=True)
                 except OSError:
                     pass
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait(timeout=5)
-        if immediate_pid:
-            terminate_if_needed(immediate_pid, identity_token)
-        if descendant_pid:
-            terminate_if_needed(descendant_pid, identity_token)
-        if runner.stderr is not None:
-            runner.stderr.close()
+        finish_case(runner, identity_token, immediate_pid, descendant_pid)
 
 # A second fatal signal during the grace period must not interrupt cleanup.
 # The synthetic child and descendant ignore TERM/INT so run-all must reach its
@@ -553,15 +587,7 @@ try:
             f"{descendant_pid}"
         )
 finally:
-    if runner.poll() is None:
-        runner.kill()
-        runner.wait(timeout=5)
-    if immediate_pid:
-        terminate_if_needed(immediate_pid, identity_token)
-    if descendant_pid:
-        terminate_if_needed(descendant_pid, identity_token)
-    if runner.stderr is not None:
-        runner.stderr.close()
+    finish_case(runner, identity_token, immediate_pid, descendant_pid)
 
 # Generic os.execvp OSError handling is defensive hardening. Do not qualify it with an ENOEXEC text fixture: POSIX execvp falls back to a shell interpreter for that case.
 

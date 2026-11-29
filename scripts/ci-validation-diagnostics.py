@@ -6,12 +6,15 @@ source-only observer never controls, enumerates or inspects workload processes.
 """
 
 import argparse
+from contextlib import ExitStack, contextmanager
+import errno
 import json
 import os
 import re
 import stat
 import sys
 import time
+from typing import TypedDict
 
 
 LOG_NAMES = ("mock-gui-state.log", "packaging.log")
@@ -50,6 +53,28 @@ COUNTERS = (
 OPEN_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
+def close_descriptor(descriptor, primary=None):
+    try:
+        os.close(descriptor)
+    except BaseException as cleanup:
+        if primary is None:
+            raise
+        number = cleanup.errno if isinstance(cleanup, OSError) else None
+        primary.add_note(f"Descriptor cleanup also failed (errno {number}).")
+
+
+@contextmanager
+def owned_descriptor(descriptor):
+    """Consume a Linux descriptor once, preserving an active operation failure."""
+    try:
+        yield descriptor
+    except BaseException as primary:
+        close_descriptor(descriptor, primary)
+        raise
+    else:
+        os.close(descriptor)
+
+
 def private_directory(path):
     """Open an absolute private directory without following any path symlink."""
     if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
@@ -68,15 +93,17 @@ def private_directory(path):
             raise ValueError("directory is not private and owned")
         return descriptor
     except BaseException as primary:
-        try:
-            os.close(descriptor)
-        except OSError as cleanup:
-            primary.add_note(f"Directory cleanup also failed (errno {cleanup.errno}).")
+        close_descriptor(descriptor, primary)
         raise
 
 
-def private_file(directory, name):
-    descriptor = os.open(name, OPEN_READ, dir_fd=directory)
+def private_file(directory, name, *, missing_ok=False):
+    try:
+        descriptor = os.open(name, OPEN_READ, dir_fd=directory)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
     try:
         metadata = os.fstat(descriptor)
         # Atomic publication links logs.pending to logs.json before removing
@@ -86,17 +113,15 @@ def private_file(directory, name):
                 or metadata.st_nlink not in ((1, 2) if name == "logs.json" else (1,))):
             raise ValueError("file is not private, regular and owned")
         return descriptor
-    except BaseException:
-        os.close(descriptor)
+    except BaseException as primary:
+        close_descriptor(descriptor, primary)
         raise
 
 
 def publish(directory, logs):
     """Publish the runner's directory identity once, before starting children."""
-    target = private_directory(directory)
-    source = None
-    try:
-        source = private_directory(logs)
+    with (owned_descriptor(private_directory(directory)) as target,
+          owned_descriptor(private_directory(logs)) as source):
         metadata = os.fstat(source)
         # Early empty files let the observer retain their inodes across normal
         # runner cleanup. Later log redirections reuse these same regular files.
@@ -110,25 +135,22 @@ def publish(directory, logs):
             raise ValueError("rendezvous exceeds bound")
         descriptor = os.open("logs.pending", os.O_WRONLY | os.O_CREAT | os.O_EXCL
                              | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=target)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
+        with owned_descriptor(descriptor):
+            while payload:
+                written = os.write(descriptor, payload)
+                if written <= 0:
+                    raise OSError(errno.EIO, "rendezvous write made no progress")
+                payload = payload[written:]
         os.link("logs.pending", "logs.json", src_dir_fd=target,
                 dst_dir_fd=target, follow_symlinks=False)
         os.unlink("logs.pending", dir_fd=target)
-    finally:
-        if source is not None:
-            os.close(source)
-        os.close(target)
 
 
 def counter(path):
     """Retain aggregate fields only, including explicit unavailable readings."""
     try:
-        descriptor = os.open(path, OPEN_READ)
-        try:
+        with owned_descriptor(os.open(path, OPEN_READ)) as descriptor:
             data = os.read(descriptor, MAX_READ + 1)
-        finally:
-            os.close(descriptor)
         # /proc/stat contains per-CPU rows too: only the aggregate first row is
         # needed. loadavg's last field is a PID, so never retain that field.
         if path == "/proc/stat":
@@ -159,48 +181,65 @@ def selected_line(line):
     return None
 
 
+class LogState(TypedDict):
+    fd: int
+    pending: bytes
+    discard: bool
+    last_event: str | None
+    bytes: int
+
+
 class LogReader:
     """Keep exactly two read descriptors; never reopen a replaced log inode."""
 
     def __init__(self, directory):
         self.directory = directory
-        self.logs = {}
+        self.logs: dict[str, LogState] = {}
         self.attached = False
+        self.resources = ExitStack()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *details):
+        self.logs.clear()
+        return self.resources.__exit__(*details)
 
     def close(self):
-        for record in self.logs.values():
-            os.close(record["fd"])
-        self.logs.clear()
+        self.__exit__(None, None, None)
 
     def attach(self):
         if self.attached:
             return
-        try:
-            descriptor = private_file(self.directory, "logs.json")
-        except FileNotFoundError:
+        descriptor = private_file(self.directory, "logs.json", missing_ok=True)
+        if descriptor is None:
             return
-        try:
-            payload = os.read(descriptor, MAX_READ + 1)
-        finally:
-            os.close(descriptor)
+        payload = bytearray()
+        with owned_descriptor(descriptor):
+            while len(payload) <= MAX_READ:
+                chunk = os.read(descriptor, MAX_READ + 1 - len(payload))
+                if not chunk:
+                    break
+                payload.extend(chunk)
         if len(payload) > MAX_READ:
             raise ValueError("rendezvous exceeds bound")
         record = json.loads(payload)
         if (not isinstance(record, dict) or set(record) != {"directory", "device", "inode"}
                 or type(record["device"]) is not int or type(record["inode"]) is not int):
             raise ValueError("invalid rendezvous")
-        source = private_directory(record["directory"])
-        try:
-            metadata = os.fstat(source)
-            if (metadata.st_dev, metadata.st_ino) != (record["device"], record["inode"]):
-                raise ValueError("runner directory identity changed")
-            for name in LOG_NAMES:
-                descriptor = private_file(source, name)
-                self.logs[name] = {"fd": descriptor, "bytes": 0, "pending": b"",
-                                   "discard": False, "last_event": None}
-            self.attached = True
-        finally:
-            os.close(source)
+        logs: dict[str, LogState] = {}
+        with ExitStack() as pending:
+            with owned_descriptor(private_directory(record["directory"])) as source:
+                metadata = os.fstat(source)
+                if (metadata.st_dev, metadata.st_ino) != (record["device"], record["inode"]):
+                    raise ValueError("runner directory identity changed")
+                for name in LOG_NAMES:
+                    descriptor = pending.enter_context(owned_descriptor(private_file(source, name)))
+                    logs[name] = {"fd": descriptor, "bytes": 0, "pending": b"",
+                                  "discard": False, "last_event": None}
+            self.resources = pending.pop_all()
+        self.logs = logs
+        self.attached = True
 
     def sample(self, final=False):
         self.attach()
@@ -235,19 +274,14 @@ class LogReader:
 
 
 def observe(directory):
-    descriptor = private_directory(directory)
-    reader = LogReader(descriptor)
-    started = time.monotonic()
-    try:
+    with owned_descriptor(private_directory(directory)) as descriptor, LogReader(descriptor) as reader:
+        started = time.monotonic()
         for sample in range(MAX_SAMPLES):
             now = time.monotonic()
-            try:
-                finished = private_file(descriptor, "done")
-            except FileNotFoundError:
-                done = False
-            else:
+            finished = private_file(descriptor, "done", missing_ok=True)
+            done = finished is not None
+            if done:
                 os.close(finished)
-                done = True
             logs = reader.sample(final=done)
             limited = any(record["size_bound"] for record in logs.values())
             complete = done and reader.attached and not limited
@@ -268,9 +302,6 @@ def observe(directory):
                 return 70
             time.sleep(max(0, min(1, started + sample + 1 - time.monotonic())))
         return 70
-    finally:
-        reader.close()
-        os.close(descriptor)
 
 
 def main():

@@ -131,7 +131,14 @@ if [[ ${1:-} == -qp ]]; then
         [[ ${argument} == --qf ]] && previous=--qf
     done
     if [[ ${query_format} == *OPENPGP* ]]; then
-        printf '%s\n' signed
+        if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+            [[ $# == 5 && $2 == --qf && $3 == '%|OPENPGP?{signed}:{unsigned}|\n' &&
+                $4 == -- && $5 == /tmp/yt-dlp-aria2-downloader-rpmfusion.*/rpmfusion-release.rpm ]] || exit 64
+            printf 'metadata %s\n' "${MOCK_FUSION_SIGNATURE:?}" >>"${MOCK_FUSION_EVENTS}"
+            printf '%s\n' "${MOCK_FUSION_SIGNATURE}"
+        else
+            printf '%s\n' signed
+        fi
         exit 0
     fi
     if [[ ${*: -1} == */application.rpm ]]; then
@@ -153,6 +160,16 @@ EOF_RPM
     cat >"${mock_bin}/rpmkeys" <<'EOF_RPMKEYS'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+    case ${*: -2:1} in
+        --checksig) event=verify ;;
+        --import)
+            if [[ $1 == --define ]]; then event=isolated-import; else event=system-import; fi
+            ;;
+        *) exit 64 ;;
+    esac
+    printf '%s\n' "${event}" >>"${MOCK_FUSION_EVENTS}"
+fi
 if [[ " $* " == *' --checksig '* && ${MOCK_RPMKEYS_CHECK_FAIL:-0} == 1 ]]; then
     exit 1
 fi
@@ -185,6 +202,9 @@ EOF_RPMKEYS
 #!/usr/bin/env bash
 set -euo pipefail
 : "${MOCK_DNF_LOG:?}"
+if [[ -n ${MOCK_FUSION_EVENTS:-} && ${*: -1} == */rpmfusion-release.rpm ]]; then
+    printf 'dnf\n' >>"${MOCK_FUSION_EVENTS}"
+fi
 printf '%q ' "$@" >>"${MOCK_DNF_LOG}"
 printf '\n' >>"${MOCK_DNF_LOG}"
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */application.rpm ]]; then
@@ -516,9 +536,25 @@ main() {
     assert_status 65 'wrong RPM Fusion NEVRA is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
-    assert_status 65 'unsigned RPM Fusion package is rejected' \
+    local signature_events="${TEST_ROOT}/rpmfusion-signature-events"
+    : >"${signature_events}"
+    assert_status 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPMKEYS_CHECK_FAIL=1
+        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=unsigned
+    assert_text_contains "${ASSERT_OUTPUT}" 'RPM Fusion bootstrap package has no OpenPGP signature.' \
+        'unsigned RPM Fusion refusal reason'
+    assert_equals 'metadata unsigned' "$(<"${signature_events}")" \
+        'unsigned RPM Fusion bootstrap stops before keyring operations and DNF'
+
+    : >"${signature_events}"
+    assert_status 65 'RPM Fusion bootstrap rejects a failing isolated signature check' \
+        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
+        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=signed MOCK_RPMKEYS_CHECK_FAIL=1
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'RPM OpenPGP signature verification failed against the isolated pinned certificate.' \
+        'invalid RPM Fusion signature refusal reason'
+    assert_equals $'metadata signed\nisolated-import\nverify' "$(<"${signature_events}")" \
+        'invalid RPM Fusion signature stops before system key import and DNF'
     assert_status 69 'RPM Fusion network failure is bounded' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_CURL_FAIL=1

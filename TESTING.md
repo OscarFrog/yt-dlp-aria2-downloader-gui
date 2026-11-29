@@ -1253,6 +1253,7 @@ The automated suite checks, among other things:
 - real two-origin aria2 qualification proving that replay-safe direct
   headers can stay on private aria2 while `Referer`, `Cookie`, `Authorization`,
   proxy authorization and non-allowlisted custom headers force native yt-dlp;
+- an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - an unsafe helper mutation proving the cross-origin credential-replay risk when
   that native-fallback guard is removed, while protected runs keep secrets out
   of aria2 argv and captured output;

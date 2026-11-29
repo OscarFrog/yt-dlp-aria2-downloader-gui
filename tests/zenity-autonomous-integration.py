@@ -2338,8 +2338,7 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertFalse(observed['result_published'])
 
     def test_fifo_result_is_refused_without_waiting_for_a_writer(self):
-        os.mkfifo(self.record, 0o600)
-        code = '''import importlib.util, pathlib, sys
+        code = '''import importlib.util, os, pathlib, sys
 spec = importlib.util.spec_from_file_location("qualification", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -2349,12 +2348,31 @@ identity = observer.process_row(pathlib.Path("/proc") / pid / "stat")
 module.PROJECT = pathlib.Path(sys.argv[2]).parent
 witness = module.ResultWitness(pathlib.Path(sys.argv[2]), observer)
 try:
-    witness.observe({"live": {pid: identity}, "result_candidates": [[int(pid), identity['start'], False]]})
-except ValueError:
-    sys.exit(0)
+    baseline = witness.observe({"live": {pid: identity}, "result_candidates": [[int(pid), identity['start'], False]]})
+    if not baseline['result_discovered'] or baseline['result_published'] or witness.parent_fd is None:
+        raise AssertionError('FIFO fixture did not acquire the unpublished result parent')
+    os.mkfifo('result.txt', 0o600, dir_fd=witness.parent_fd)
+    try:
+        witness.refresh()
+    except ValueError as error:
+        if str(error) != 'Invalid published GUI result identity':
+            raise
+    else:
+        raise AssertionError('FIFO was accepted as a published GUI result')
+    if witness.published_ns is not None or witness.record_sha256 is not None:
+        raise AssertionError('FIFO refusal committed publication')
 finally:
-    witness.close()
-sys.exit(1)
+    active = first = sys.exception()
+    for phase, close in (('result witness', witness.close), ('observer utilities', observer.close_utilities)):
+        try:
+            close()
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                first.add_note('Secondary FIFO fixture cleanup failure during ' + phase)
+    if active is None and first is not None:
+        raise first
 '''
         completed = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(DRIVER),
                                     str(self.final), str(self.child.pid)],

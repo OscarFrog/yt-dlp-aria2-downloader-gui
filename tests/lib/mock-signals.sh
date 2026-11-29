@@ -3585,7 +3585,7 @@ test_mock_signal_cli_pre_env_registration() {
 
 test_mock_signal_registration_handoff() {
     local source_copy="${TEST_ROOT}/download-video-registration-handoff.sh"
-    local handoff_status=0
+    local handoff_status=0 handoff_evidence=''
     local late_first_status=0
 
     write_mock_signal_functions download-video.sh >"${source_copy}"
@@ -3594,7 +3594,8 @@ test_mock_signal_registration_handoff() {
     # The DEBUG trap injects TERM after the critical-section flag is cleared.
     # HUP must already own the requested status at that exact handoff boundary.
     # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
-    bash -c '
+    handoff_evidence=$(
+        bash -c '
         set -euo pipefail
         set -T
         source "$1"
@@ -3605,15 +3606,22 @@ test_mock_signal_registration_handoff() {
             if [[ ${SIGNAL_REGISTRATION_ACTIVE} == false &&
                 ${BASH_COMMAND} == "REGISTRATION_ESCALATION_REQUESTED=false" ]]; then
                 trap - DEBUG
-                request_shutdown TERM 143
+                set -- TERM 143
+                printf "%s %s %s %s\n" "${DEFERRED_SIGNAL_NAME}" "${DEFERRED_SIGNAL_STATUS}" "$@"
+                request_shutdown "$@"
+                # With no worker, the handler exits with the first request.
+                exit 70
             fi
         }
 
         trap inject_second_signal DEBUG
         finish_signal_registration
-    ' bash "${source_copy}" || handoff_status=$?
+    ' bash "${source_copy}"
+    ) || handoff_status=$?
     assert_equals 129 "${handoff_status}" \
         'registration handoff preserves the first HUP status'
+    assert_equals 'HUP 129 TERM 143' "${handoff_evidence}" \
+        'registration handoff observes the deferred HUP and the second TERM request'
 
     # Inject the first signal after finish_signal_registration has initialized
     # its local state but immediately before it closes the registration flag.

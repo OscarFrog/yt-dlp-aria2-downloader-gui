@@ -555,6 +555,125 @@ class ObservationFailureTests(unittest.TestCase):
             # The synthetic Popen never created a process or inherited an FD.
             shutil.rmtree(root)
 
+    def test_run_all_rescue_binds_the_owned_pidfd_before_observation(self):
+        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text()
+        controller = source.split("<<'PY_CONTROLLER'\n", 1)[1].split('\nPY_CONTROLLER\n', 1)[0]
+        [function] = [node for node in ast.parse(controller).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'terminate_if_needed']
+        for case in ('owned', 'wrong-token', 'absent', 'exited', 'observer-error', 'send-error', 'close-error'):
+            with self.subTest(case=case), subprocess.Popen([sys.executable, '-I', '-B', '-c',
+                                                            'import time; time.sleep(10)']) as child:
+                opened = []
+                events = []
+                problem = OSError(errno.EIO, 'controlled observation or send failure')
+                close_error = OSError(errno.EBADF, 'controlled close failure')
+
+                def open_pidfd(pid):
+                    self.assertEqual(pid, child.pid)
+                    events.append('open')
+                    if case == 'absent':
+                        raise ProcessLookupError(errno.ESRCH, 'fixture disappeared before pinning')
+                    handle = os.pidfd_open(child.pid)
+                    opened.append(handle)
+                    return handle
+
+                def observe(pid, token):
+                    self.assertEqual((pid, token), (child.pid, 'owned-fixture'))
+                    events.append('observe')
+                    if case == 'exited':
+                        child.terminate()
+                        child.wait(timeout=2)
+                    if case == 'observer-error':
+                        raise problem
+                    return case != 'wrong-token'
+
+                def send(handle, number):
+                    self.assertEqual((opened, number), ([handle], signal.SIGKILL))
+                    events.append('send')
+                    if case == 'send-error':
+                        raise problem
+                    signal.pidfd_send_signal(handle, number)
+
+                def close(handle):
+                    self.assertEqual(opened, [handle])
+                    events.append('close')
+                    os.close(handle)
+                    if case in ('observer-error', 'close-error'):
+                        raise close_error
+
+                namespace = {'os': SimpleNamespace(pidfd_open=open_pidfd, close=close,
+                                                   kill=lambda *_: self.fail('numeric rescue signal')),
+                             'signal': SimpleNamespace(SIGKILL=signal.SIGKILL, pidfd_send_signal=send),
+                             'running': observe}
+                exec(compile(ast.Module([function], []), str(PROJECT), 'exec'), namespace)
+                try:
+                    if case in ('observer-error', 'send-error', 'close-error'):
+                        with self.assertRaises(OSError) as caught:
+                            namespace['terminate_if_needed'](child.pid, 'owned-fixture')
+                        self.assertIs(caught.exception, close_error if case == 'close-error' else problem)
+                        if case == 'observer-error':
+                            self.assertEqual(getattr(caught.exception, '__notes__', []), ['Rescue pidfd close also failed (errno 9).'])
+                    else:
+                        namespace['terminate_if_needed'](child.pid, 'owned-fixture')
+                    if case == 'absent':
+                        self.assertEqual(events, ['open'])
+                        self.assertIsNone(child.poll())
+                        continue
+                    sent = case not in ('wrong-token', 'observer-error')
+                    self.assertEqual(events, ['open', 'observe'] + (['send'] if sent else []) + ['close'])
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(opened[0])
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                    if case in ('owned', 'close-error'):
+                        self.assertEqual(child.wait(timeout=2), -signal.SIGKILL)
+                    elif case == 'exited':
+                        self.assertEqual(child.returncode, -signal.SIGTERM)
+                    else:
+                        self.assertIsNone(child.poll())
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=2)
+
+    def test_run_all_rescue_attempts_both_children_and_keeps_the_primary(self):
+        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text()
+        controller = source.split("<<'PY_CONTROLLER'\n", 1)[1].split('\nPY_CONTROLLER\n', 1)[0]
+        [function] = [node for node in ast.parse(controller).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'finish_case']
+        for previous, failed_poll in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(previous=previous, failed_poll=failed_poll):
+                first = AssertionError('original functional failure')
+                poll_error = OSError(errno.EIO, 'controlled poll failure')
+                rescue_error = OSError(errno.EIO, 'controlled rescue failure')
+                rescue = mock.Mock(side_effect=[rescue_error, None])
+                runner = mock.Mock()
+                runner.poll.return_value = 0
+                if failed_poll:
+                    runner.poll.side_effect = poll_error
+                namespace = {'sys': sys, 'terminate_if_needed': rescue}
+                exec(compile(ast.Module([function], []), str(PROJECT), 'exec'), namespace)
+                try:
+                    try:
+                        if previous:
+                            raise first
+                    finally:
+                        namespace['finish_case'](runner, 'private-fixture', 7, 9)
+                except (AssertionError, OSError) as error:
+                    primary = first if previous else poll_error if failed_poll else rescue_error
+                    self.assertIs(error, primary)
+                    expected_notes = []
+                    if previous and failed_poll:
+                        expected_notes.append('Runner fixture cleanup failed: runner poll.')
+                    if previous or failed_poll:
+                        expected_notes.append('Runner fixture cleanup failed: descendant rescue.')
+                    self.assertEqual(getattr(error, '__notes__', []), expected_notes)
+                else:
+                    self.fail('cleanup accepted a failed rescue')
+                self.assertEqual(rescue.call_args_list, [mock.call(7, 'private-fixture'), mock.call(9, 'private-fixture')])
+                runner.kill.assert_not_called()
+                runner.wait.assert_not_called()
+                runner.stderr.close.assert_called_once_with()
+
     def test_each_runner_oracle_propagates_unreadable_environment(self):
         examined = 0
         for relative in ('tests/run-all-signal-integration.sh', 'tests/test-runner-integration.sh'):

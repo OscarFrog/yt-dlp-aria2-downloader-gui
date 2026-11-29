@@ -313,15 +313,15 @@ def private_root_candidates(*, disk: bool, no_runtime: bool) -> list[tuple[Path,
 
 
 @contextmanager
-def private_root_cleanup(operation: str, release: Callable[[], None]) -> Iterator[None]:
-    """Attempt the owned release once and preserve any earlier admission error."""
+def release_private_resource(operation: str, release: Callable[[], None]) -> Iterator[None]:
+    """Release the resource once and preserve an earlier failure."""
     try:
         yield
     except BaseException as primary:
         try:
             release()
         except OSError as secondary:
-            primary.add_note(f"Private-root {operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
+            primary.add_note(f"{operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
         raise
     else:
         release()
@@ -343,7 +343,7 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
             leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_fd,
         )
-        with private_root_cleanup("directory close", partial(os.close, root_fd)):
+        with release_private_resource("Private-root directory close", partial(os.close, root_fd)):
             require_private_directory_descriptor(root_fd)
             require_local_filesystem(root_fd, disk=disk)
             probe_name = f".probe-{secrets.token_hex(16)}"
@@ -353,8 +353,8 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
                 0o600, dir_fd=root_fd,
             )
             with (
-                private_root_cleanup("probe unlink", partial(os.unlink, probe_name, dir_fd=root_fd)),
-                private_root_cleanup("probe close", partial(os.close, probe_fd)),
+                release_private_resource("Private-root probe unlink", partial(os.unlink, probe_name, dir_fd=root_fd)),
+                release_private_resource("Private-root probe close", partial(os.close, probe_fd)),
             ):
                 probe_stat = os.fstat(probe_fd)
                 if (
@@ -540,15 +540,18 @@ def read_json(path: Path, label: str) -> object:
             descriptor = os.open(
                 path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd
             )
-            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-                metadata = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(metadata.st_mode)
-                    or metadata.st_uid != os.geteuid()
-                    or stat.S_IMODE(metadata.st_mode) & 0o077
-                ):
-                    raise PlanError(f"{label} changed or is not private")
-                return json.load(handle)
+            with release_private_resource("Private JSON descriptor close", partial(os.close, descriptor)):
+                # The descriptor remains owned even if stream construction fails.
+                handle = os.fdopen(descriptor, "r", encoding="utf-8", closefd=False)
+                with release_private_resource("Private JSON stream close", handle.close):
+                    metadata = os.fstat(descriptor)
+                    if (
+                        not stat.S_ISREG(metadata.st_mode)
+                        or metadata.st_uid != os.geteuid()
+                        or stat.S_IMODE(metadata.st_mode) & 0o077
+                    ):
+                        raise PlanError(f"{label} changed or is not private")
+                    return json.load(handle)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PlanError(f"unable to read valid JSON from {label}") from exc
 
@@ -1657,6 +1660,26 @@ def publish_media(args: argparse.Namespace) -> int:
         if requested_signal:
             raise publication_error(PublicationInterrupted(requested_signal))
 
+    def close_media_descriptor(descriptor: int, operation: str, primary: BaseException | None) -> bool:
+        nonlocal stage
+        try:
+            os.close(descriptor)
+        except OSError as secondary:
+            if primary is None:
+                stage = operation
+                raise
+            primary.add_note(f"Media publication {operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
+            return False
+        return True
+
+    def warn_temporary(primary: BaseException | None) -> None:
+        try:
+            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+        except OSError as report_error:
+            if primary is None:
+                raise
+            primary.add_note(f"Temporary preservation warning also failed (errno {diagnostic_errno(report_error.errno)}).")
+
     previous_handlers = {}
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -1680,6 +1703,7 @@ def publish_media(args: argparse.Namespace) -> int:
                     source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                     dir_fd=source_dir_fd,
                 )
+                source_error = None
                 try:
                     stage = "source-validation"
                     original = os.fstat(source_fd)
@@ -1698,6 +1722,7 @@ def publish_media(args: argparse.Namespace) -> int:
                         0o600, dir_fd=output_fd,
                     )
                     temporary_identity = None
+                    temporary_error = None
                     try:
                         stage = "temporary-validation"
                         temporary_stat = os.fstat(temporary_fd)
@@ -1783,28 +1808,26 @@ def publish_media(args: argparse.Namespace) -> int:
                             or directory_identity(output) != expected_output
                         ):
                             raise PlanError("media publication outcome is uncertain")
+                    except BaseException as error:
+                        temporary_error = error
+                        raise
                     finally:
-                        try:
-                            os.close(temporary_fd)
-                        except OSError:
-                            stage = "close-temporary"
-                            raise
+                        closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
                         # An ambiguous network publication may have completed.
-                        # Preserve its remaining name and always retain source.
-                        if temporary_identity is None:
-                            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+                        # An uncertain close also precludes removal of the temporary.
+                        if not closed or temporary_identity is None:
+                            warn_temporary(temporary_error)
                         elif not publication_attempted or published:
                             try:
                                 if anchored_file_matches(output_fd, temporary_name, temporary_identity):
                                     os.unlink(temporary_name, dir_fd=output_fd)
                             except OSError:
-                                render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+                                warn_temporary(temporary_error)
+                except BaseException as error:
+                    source_error = error
+                    raise
                 finally:
-                    try:
-                        os.close(source_fd)
-                    except OSError:
-                        stage = "close-source"
-                        raise
+                    close_media_descriptor(source_fd, "close-source", source_error)
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.

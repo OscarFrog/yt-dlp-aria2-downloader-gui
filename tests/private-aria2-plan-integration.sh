@@ -1347,11 +1347,11 @@ def fail_with(error_number):
     return injected
 
 
-def failure(args, expected=Exception):
+def failure(args, expected):
     try:
         module.publish_media(args)
-    except expected:
-        return
+    except expected as error:
+        return error
     raise AssertionError("publication unexpectedly succeeded")
 
 
@@ -1499,6 +1499,90 @@ def check_probe_writes(limits, expected_errno):
 for limits, expected_errno in (((), None), ((0,), errno.EIO), ((3,), None),
                               ((3, 2), None), ((3, 0), errno.EIO)):
     check_probe_writes(limits, expected_errno)
+
+# Validate the reader's two owners separately. A failed fdopen of a real
+# directory leaves its input descriptor open on the supported platform.
+json_input = root / "private-read.json"
+json_input.write_text("{}", encoding="utf-8")
+json_input.chmod(0o600)
+real_open = os.open
+opened_directories = []
+
+
+def open_directory_for_stream(path, flags, *args, **options):
+    if path == json_input.name:
+        descriptor = real_open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=options["dir_fd"])
+        opened_directories.append(descriptor)
+        return descriptor
+    return real_open(path, flags, *args, **options)
+
+
+try:
+    with patch.object(os, "open", open_directory_for_stream):
+        try:
+            module.read_json(json_input, "fixture")
+        except module.PlanError as error:
+            assert isinstance(error.__cause__, IsADirectoryError) and error.__cause__.errno == errno.EISDIR
+        else:
+            raise AssertionError("JSON reader admitted a directory")
+    assert len(opened_directories) == 1
+    try:
+        os.fstat(opened_directories[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError("JSON reader retained a descriptor after failed stream construction")
+finally:
+    for descriptor in opened_directories:
+        try:
+            current = os.fstat(descriptor)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            assert os.path.samestat(current, json_input.parent.stat())
+            os.close(descriptor)
+
+
+def check_json_read_close(valid):
+    json_input.write_text("{}" if valid else "{", encoding="utf-8")
+    close_error = OSError(errno.EIO, "injected stream close")
+    closed = []
+
+    class FailingClose(io.TextIOWrapper):
+        def close(self):
+            if self.closed:
+                return
+            closed.append(self.fileno())
+            super().close()
+            raise close_error
+
+    def reader(descriptor, mode, *, encoding, closefd=True):
+        assert mode == "r" and encoding == "utf-8"
+        return FailingClose(io.FileIO(descriptor, mode, closefd=closefd), encoding=encoding)
+
+    with patch.object(os, "fdopen", reader):
+        try:
+            module.read_json(json_input, "fixture")
+        except module.PlanError as error:
+            primary = error.__cause__
+            if valid:
+                assert primary is close_error
+            else:
+                assert isinstance(primary, json.JSONDecodeError) and primary.pos == 1
+                assert primary.__notes__ == ["Private JSON stream close also failed (errno 5)."]
+        else:
+            raise AssertionError("JSON reader ignored a failed stream close")
+    assert len(closed) == 1
+    try:
+        os.fstat(closed[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError("JSON reader retained the underlying descriptor")
+
+
+for valid_document in (True, False):
+    check_json_read_close(valid_document)
 
 # Exercise the production fstatfs buffer decoding and local-storage decision
 # on real directory descriptors. CIFS may report either CIFS_SUPER_MAGIC or
@@ -1772,8 +1856,11 @@ assert source.exists() and not list(output.iterdir())
 
 for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync", errno.EIO)):
     source, output, args = prepare(f"copy-failure-{operation}")
-    with patch.object(module.os, operation, fail_with(number)):
-        failure(args, OSError)
+    injected_error = OSError(number, "injected copy failure")
+    with patch.object(module.os, operation, side_effect=injected_error) as injected:
+        error = failure(args, OSError)
+    injected.assert_called_once()
+    assert error.errno == number and error.__cause__ is injected_error, "copy fault identity or errno changed"
     assert source.exists() and not list(output.iterdir())
 
 source, output, args = prepare("copy-create-permission-denied")
@@ -1824,7 +1911,9 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
 
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     with patch.object(module.os, "write", interrupt_copy):
-        failure(args, module.PublicationInterrupted)
+        interruption = failure(args, module.PublicationInterrupted)
+    assert signaled, "copy write did not send its signal"
+    assert interruption.signal_number == number, "publication reported a different signal"
     assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
     assert source.exists() and not list(output.iterdir())
 
@@ -1861,6 +1950,106 @@ def guarded_case(name):
     unrelated.write_bytes(b"never replace or remove this user file")
     snapshots = [(path, path.read_bytes(), path.stat()) for path in (source, unrelated)]
     return source, output, arguments, snapshots
+
+
+def check_publication_cleanup(fault, temporary_close, source_close):
+    source, output, args, snapshots = guarded_case(f"cleanup-{fault}-{temporary_close}-{source_close}")
+    first = OSError(errno.ENOSPC if fault == "write" else errno.ESTALE, "controlled I/O failure")
+    close_errors = {"temporary": OSError(errno.EIO, "controlled temporary close"),
+                    "source": OSError(errno.EBADF, "controlled source close")}
+    opened, identities, closes, reached = {}, {}, [], []
+    real_open, real_close, real_write = os.open, os.close, os.write
+
+    def record_open(path, flags, *values, **options):
+        descriptor = real_open(path, flags, *values, **options)
+        if path == source.name or str(path).startswith(".yt-dlp-publish."):
+            role = "source" if path == source.name else "temporary"
+            assert role not in opened
+            opened[role] = descriptor
+            identities[role] = os.fstat(descriptor)
+        return descriptor
+
+    def close(descriptor):
+        for role, current in opened.items():
+            if current == descriptor:
+                assert role not in closes, "publication retried an uncertain close"
+                closes.append(role)
+                if role == "temporary" and temporary_close == "still-open":
+                    raise close_errors[role]
+                real_close(descriptor)
+                if (role == "temporary" and temporary_close) or (role == "source" and source_close):
+                    raise close_errors[role]
+                return
+        real_close(descriptor)
+
+    def write(descriptor, value):
+        if fault == "write" and descriptor == opened["temporary"]:
+            reached.append("write")
+            raise first
+        return real_write(descriptor, value)
+
+    def ambiguous(old, new, *, source_fd, destination_fd):
+        reached.append("rename")
+        if fault == "committed":
+            os.rename(old, new, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        raise first
+
+    expected = first if fault else close_errors["temporary" if temporary_close else "source"]
+    expected_stage = "copy-write" if fault == "write" else "rename"
+    if not fault:
+        expected_stage = "close-temporary" if temporary_close else "close-source"
+    expected_notes = []
+    if fault and temporary_close:
+        expected_notes.append(f"Media publication close-temporary also failed (errno {errno.EIO}).")
+    if source_close and expected is not close_errors["source"]:
+        expected_notes.append(f"Media publication close-source also failed (errno {errno.EBADF}).")
+    try:
+        with ExitStack() as mocks:
+            for operation, double in (("open", record_open), ("close", close), ("write", write)):
+                mocks.enter_context(patch.object(os, operation, double))
+            if fault in ("ambiguous", "committed"):
+                mocks.enter_context(patch.object(module, "rename_without_overwrite", ambiguous))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    module.publish_media(args)
+                except OSError as error:
+                    assert error.__cause__ is expected and error.errno == expected.errno
+                    assert error.publication_diagnostic[0] == expected_stage
+                    assert getattr(expected, "__notes__", []) == expected_notes
+                else:
+                    raise AssertionError("publication ignored controlled I/O failure")
+        assert stdout.getvalue() == "" and "controlled" not in stderr.getvalue()
+        assert closes == ["temporary", "source"]
+        assert reached == ([] if not fault else ["write" if fault == "write" else "rename"])
+        for path, original, metadata in snapshots:
+            assert path.read_bytes() == original and os.path.samestat(metadata, path.stat())
+        final = output / source.name
+        assert final.exists() == (fault in ("", "committed"))
+        if final.exists():
+            assert final.read_bytes() == source.read_bytes()
+        temporary = list(output.glob(".yt-dlp-publish.*.partial"))
+        assert len(temporary) == int(fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        if temporary_close == "still-open":
+            assert os.path.samestat(os.fstat(opened["temporary"]), temporary[0].stat())
+    finally:
+        if temporary_close == "still-open" and "temporary" in closes:
+            descriptor = opened["temporary"]
+            try:
+                observed = os.fstat(descriptor)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+            else:
+                if os.path.samestat(observed, identities["temporary"]):
+                    real_close(descriptor)
+
+
+for primary_fault, temporary_fault, source_fault in (
+    ("write", "", True), ("write", "closed", False), ("write", "still-open", True),
+    ("ambiguous", "closed", True), ("committed", "closed", True),
+    ("", "closed", True), ("", "", True),
+):
+    check_publication_cleanup(primary_fault, temporary_fault, source_fault)
 
 
 def unchanged(snapshots):

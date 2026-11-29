@@ -215,6 +215,8 @@ on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
+If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
+
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.

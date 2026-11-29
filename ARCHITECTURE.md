@@ -813,6 +813,8 @@ resources with reliable language metadata remain selectable; any subsequent
 content comparison is deferred until a nonempty selection is confirmed.
 Excluded subtitle content is never fetched to establish alias identity.
 
+The catalogue binds inherited HTTP headers to the originating resource and preserves an explicit empty header table. A native subtitle request can follow redirects through several backends. Initial selection and resumed plans require an explicit subtitle header table containing only the replayable header names allowed for cross-origin catalogue requests. These names are User-Agent, Accept, Accept-Language and Sec-Fetch-Mode. This policy assumes their values are ordinary request metadata. The catalogue rejects conflicting master scopes and cannot infer a private header’s origin when its parent has no identified URL. Cached selections made before origin binding require fresh analysis.
+
 The private catalogue retains source/provenance data. A separate public-field
 catalogue contains only bounded labels, track IDs and roles, published
 atomically into the GUI's private session. The engine waits up to 30 minutes

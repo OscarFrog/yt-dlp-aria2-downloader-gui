@@ -159,30 +159,37 @@ def stage_text(path: Path, text: str) -> Path:
     temporary_path: Path | None = None
 
     try:
-        with tempfile.NamedTemporaryFile(
+        temporary = tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
             newline="",
             prefix=f".{path.name}.",
             dir=path.parent,
             delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
+        )
+        temporary_path = Path(temporary.name)
+        try:
             os.chmod(temporary_path, original_mode)
             temporary.write(text)
             temporary.flush()
             os.fsync(temporary.fileno())
-        staged_path = temporary_path
-        temporary_path = None
-        return staged_path
-    except OSError as exc:
-        raise VersionUpdateError(f"unable to stage {path.name}: {exc}") from exc
-    finally:
+        except BaseException as primary:
+            try:
+                temporary.close()
+            except BaseException as close_error:
+                primary.add_note(f"Unable to close staged {path.name}: {close_error}")
+            raise
+        temporary.close()
+        return temporary_path
+    except BaseException as primary:
         if temporary_path is not None:
             try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
+                temporary_path.unlink(missing_ok=True)
+            except BaseException as unlink_error:
+                primary.add_note(f"Unable to remove staged {path.name}: {unlink_error}")
+        if isinstance(primary, OSError):
+            raise VersionUpdateError(f"unable to stage {path.name}: {primary}") from primary
+        raise
 
 
 def resolve_root(requested_root: Path | None) -> Path:
