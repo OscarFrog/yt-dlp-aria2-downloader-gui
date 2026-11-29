@@ -1245,6 +1245,7 @@ def fail_install_publication(
 ) -> None:
     original_replace = module.os.replace
     publication_count = 0
+    injected_error = OSError(errno.EIO, "injected publication failure")
 
     def failing_replace(*args: object, **kwargs: object) -> None:
         nonlocal publication_count
@@ -1252,7 +1253,7 @@ def fail_install_publication(
         if destination in {"launch", module.ICON_NAME, module.DESKTOP_NAME}:
             publication_count += 1
             if publication_count == failure_step:
-                raise OSError(errno.EIO, "injected publication failure")
+                raise injected_error
         original_replace(*args, **kwargs)
 
     module.os.replace = failing_replace
@@ -1261,7 +1262,7 @@ def fail_install_publication(
             str(data_home), str(launcher_target), str(icon_source)
         )
     except OSError as error:
-        if error.errno != errno.EIO:
+        if error is not injected_error:
             raise
     else:
         raise SystemExit(1)
@@ -1292,20 +1293,21 @@ for failure_step in (1, 2, 3):
     state_before = launcher_state(data_home)
     original_unlink = module.os.unlink
     removal_count = [0]
+    injected_error = OSError(errno.EIO, "injected removal failure")
 
     def failing_unlink(*args: object, **kwargs: object) -> None:
         target_name = args[0]
         if target_name in {module.DESKTOP_NAME, "launch", module.ICON_NAME}:
             removal_count[0] += 1
             if removal_count[0] == failure_step:
-                raise OSError(errno.EIO, "injected removal failure")
+                raise injected_error
         original_unlink(*args, **kwargs)
 
     module.os.unlink = failing_unlink
     try:
         module.uninstall_launcher(str(data_home))
     except OSError as error:
-        if error.errno != errno.EIO:
+        if error is not injected_error:
             raise
     else:
         raise SystemExit(1)

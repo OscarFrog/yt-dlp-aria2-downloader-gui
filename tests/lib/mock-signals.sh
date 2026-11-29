@@ -1648,9 +1648,12 @@ def parse_stat(data, target):
         reject("malformed", "task-state", 3)
     if complete and len(fields) != 50:
         reject("malformed", "field-count")
+    # do_task_stat can lose sighand after sampling the state. It then emits
+    # these four defaults together, while start_boottime remains independent.
+    no_sighand = complete and fields[1:4] == [b"0", b"-1", b"-1"] and fields[17] == b"0"
     for number, field in enumerate(fields[1:], 4):
         tail = not complete and number == len(fields) + 2
-        if number in (4, 5, 6, 20) and field.startswith(b"-"):
+        if number in (4, 5, 6, 20) and field.startswith(b"-") and not (no_sighand and number in (5, 6)):
             reject("malformed", "negative-field", number)
         if number in (21, 36, 37) and field not in ((b"", b"0") if tail else (b"0",)):
             reject("malformed", "obsolete-field", number)
@@ -1675,6 +1678,9 @@ def parse_stat(data, target):
         # recovery; eligibility derives exclusively from the prior launch pin.
         reject("partial" if len(fields) >= 3 else "ambiguous")
     start, ppid, pgid, sid = (int(fields[index]) for index in (19, 1, 2, 3))
+    if no_sighand and start > 0:
+        # This record identifies neither a parent nor a process group.
+        return dict(start=start, record_issue="sighand-unavailable", error="UnavailableIdentity")
     if start <= 0 or min(ppid, pgid, sid) < 0:
         reject("malformed", "identity-range")
     return dict(state=fields[0].decode("ascii"), ppid=ppid, pgid=pgid, sid=sid, start=start)
@@ -2185,6 +2191,17 @@ def observe(group):
             if gap is not None and not saw_live:
                 raise EvidenceError("stat_recheck", "no-prior-matching-child")
             group_done = group.retired()
+        elif (current.get("record_issue") == "sighand-unavailable" and
+              observation in ("exit", "reap", "harvest")):
+            if current["start"] != expected_start:
+                report("identity-rejected", [current])
+                raise SystemExit(65)
+            if group.bind():
+                group_done = ready(group.fd)
+                if not group_done:
+                    raise EvidenceError("pidfd_poll", "group-still-live")
+            else:
+                group_done = group.retired()
         elif "error" in current:
             report("process-record-unavailable-or-invalid", [current])
             raise SystemExit(65)
@@ -2593,6 +2610,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 parent += 1
             def owner_stat(path, *args, **kwargs):
                 if path == Path(proc_path).parent:
+                    if control == 'retiring-hidden' and reads:
+                        raise FileNotFoundError(errno.ENOENT, 'controlled hidden process directory')
                     if control == 'cleanup-root-pin-EIO' and observed_fd is not None:
                         raise OSError(errno.EIO, 'controlled cleanup binding failure')
                     if last_missing:
@@ -2621,7 +2640,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     raise PermissionError('controlled diagnostic read denial')
                 if control == 'cleanup-partial-inventory' and str(path).endswith('/children'):
                     raise OSError(errno.EIO, 'controlled incomplete children inventory')
-                if str(path) != proc_path:
+                anchored_stat = control in ('retiring-capture', 'retiring-signal') and path == Path(f'/proc/self/fd/{anchor}/stat')
+                if str(path) != proc_path and not anchored_stat:
                     return real_path_open(path, *args, **kwargs)
                 reads.append(str(path))
                 if control.startswith('cleanup-root-') and len(reads) >= 2:
@@ -2672,6 +2692,24 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 prefix, body = raw.rsplit(') ', 1)
                 fields = body.split()
                 states.append(fields[0])
+                if step and step.startswith('retiring-'):
+                    # Model the complete do_task_stat record when lock_task_sighand fails.
+                    # Kernel task-state sampling precedes acquisition of that lock.
+                    fields[1:4] = ['0', '-1', '-1']
+                    fields[17] = '0'
+                    if step == 'retiring-wrong-start':
+                        fields[19] = str(expected_start + 1)
+                    if step == 'retiring-corrupt':
+                        fields[8] = 'FIXTURE_PRIVATE_STAT'
+                    if step in ('retiring-terminal', 'retiring-reaped', 'retiring-late', 'retiring-marker',
+                                'retiring-reap-late', 'retiring-harvest-late'):
+                        release()
+                        await_terminal(worker)
+                    if step == 'retiring-reaped':
+                        assert worker.wait(timeout=1) == status
+                    if step in ('retiring-late', 'retiring-reap-late', 'retiring-harvest-late'):
+                        namespace['clock_ns'] = lambda: started_ns + duration_ns
+                    return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step == 'empty-at-reap':
                     last_missing = True
                     release()
@@ -2759,7 +2797,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     raise PermissionError(errno.EACCES, 'controlled group open')
                 if control == 'pidfd-open-error':
                     raise PermissionError('controlled pidfd acquisition error')
-                fd = real_pidfd_open(os.getpid() if control in ('unbound-fd', 'cleanup-foreign-fd', 'cleanup-close-error') else target, *args, **kwargs)
+                fd = real_pidfd_open(os.getpid() if control in ('unbound-fd', 'cleanup-foreign-fd', 'cleanup-close-error', 'retiring-foreign') else target, *args, **kwargs)
                 observed_fd = fd
                 if control in ('cleanup-record-error', 'pidfd-pin-race'):
                     cleanup_fault = 'read-error' if control == 'cleanup-record-error' else 'changed-start'
@@ -2801,6 +2839,10 @@ def run_case(control, wanted, status=7, stat_steps=()):
                         drift = {'just-before': -10_000_000, 'at-limit': 0}.get(control, 10_000_000)
                         namespace['clock_ns'] = lambda: started_ns + duration_ns + drift
                     events = self.poller.poll(timeout)
+                    if control.startswith('retiring-'):
+                        assert observed_fd is not None
+                        assert int(Path(f'/proc/self/fdinfo/{observed_fd}').read_text().split('Pid:\t')[1].splitlines()[0]) == worker.pid
+                        pending_polls.append(bool(events))
                     if thread_pipe:
                         if not pending_polls:
                             assert not events and not os.waitid(os.P_PID, worker.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT)
@@ -2830,7 +2872,11 @@ def run_case(control, wanted, status=7, stat_steps=()):
             if control == 'cut-matches-expected':
                 expected_start //= 10   # Simulate an older identity with the same PID.
                 receipt = receipt.replace(str(before) + ':', str(expected_start) + ':', 1)
-            mode = 'marker' if control == 'marker-gap' else 'exit'
+            mode = {'marker-gap': 'marker', 'retiring-marker': 'marker', 'retiring-capture': 'capture',
+                    'retiring-signal': 'signal-TERM', 'retiring-reap-late': 'reap',
+                    'retiring-harvest-late': 'harvest'}.get(control, 'exit')
+            if control == 'retiring-marker':
+                (root/'absent').touch()
             arguments = ['observer', mode, str(anchor), receipt, str(worker.pid), str(expected_start), str(parent),
                          str(started_ns), str(duration_ns), control, str(log), str(root/'absent')]
             out, err = io.StringIO(), io.StringIO()
@@ -2867,6 +2913,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 finally:
                     os.close(fd)
                 assert closes == [observed_fd] and len(reads) == 3 and not signals
+            if control in ('retiring-terminal', 'retiring-reaped'):
+                assert Path(proc_path).parent.exists() == (control == 'retiring-terminal')
             if control in ('expired-cleanup-130', 'capture-error', 'cleanup-root-missing'):
                 await_terminal(worker)
                 child_status = worker.wait(timeout=1)
@@ -2883,10 +2931,18 @@ def run_case(control, wanted, status=7, stat_steps=()):
             if thread_pipe:
                 assert pending_polls == [False, True], (control, pending_polls)
                 assert len(closes) == 1, (control, closes)
+            if control.startswith('retiring-'):
+                expected_polls = {'retiring-terminal': [True], 'retiring-late': [True],
+                                  'retiring-live': [False], 'retiring-reap-late': [True],
+                                  'retiring-harvest-late': [True]}.get(control, [])
+                assert pending_polls == expected_polls, (control, pending_polls)
+                assert not signals and 'FIXTURE_PRIVATE_STAT' not in err.getvalue(), control
             if stat_steps:
                 assert len(reads) == len(stat_steps), (control, len(reads))
                 if not wanted:
-                    if stat_steps[-1] == 'absent':
+                    if control in ('retiring-terminal', 'retiring-reaped', 'retiring-harvest-late'):
+                        assert namespace['group_done'] and namespace['current']['record_issue'] == 'sighand-unavailable'
+                    elif stat_steps[-1] == 'absent':
                         assert namespace['group_done'] and not Path(proc_path).parent.exists()
                     else:
                         seen = namespace['current']
@@ -2928,6 +2984,35 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     'signed-unsigned': ('number-format', 9), 'out-of-range': ('number-range', 8),
                     'zero-start': ('identity-range', None), 'corrupt-short-no-reopen': ('number-format', 7),
                 }
+                if control.startswith('retiring-'):
+                    assert initial.get('record_issue') == {
+                        'retiring-live': 'sighand-unavailable', 'retiring-marker': 'sighand-unavailable',
+                        'retiring-late': 'sighand-unavailable', 'retiring-wrong-start': 'sighand-unavailable',
+                        'retiring-corrupt': 'malformed', 'retiring-foreign': 'sighand-unavailable',
+                        'retiring-hidden': 'sighand-unavailable', 'retiring-signal': 'sighand-unavailable',
+                        'retiring-capture': 'sighand-unavailable', 'retiring-reap-late': 'sighand-unavailable'}[control], control
+                    if control == 'retiring-live':
+                        assert initial['evidence_error']['record_issue'] == 'group-still-live'
+                    if control in ('retiring-hidden', 'retiring-foreign'):
+                        expected_operation, expected_issue = {
+                            'retiring-hidden': ('launch_signal_zero', 'still-exists'),
+                            'retiring-foreign': ('fdinfo_identity', 'unbound-pidfd')}[control]
+                        evidence = initial['evidence_error']
+                        assert (evidence['operation'], evidence['record_issue']) == (expected_operation, expected_issue)
+                    if control == 'retiring-wrong-start':
+                        assert reports[0]['phase'] == 'identity-rejected'
+                    if control == 'retiring-corrupt':
+                        assert (initial['stat_rule'], initial['stat_field']) == ('number-format', 11)
+                    if control == 'retiring-capture':
+                        assert reads == [f'/proc/self/fd/{anchor}/stat']
+                        assert initial['evidence_error']['record_issue'] == 'live-child-not-authenticated'
+                    if control == 'retiring-signal':
+                        assert reads == [f'/proc/self/fd/{anchor}/stat']
+                        assert reports[0]['phase'] == 'signal-source-unavailable'
+                    if control in ('retiring-late', 'retiring-reap-late'):
+                        assert reports[0]['phase'] == 'functional-deadline-expired-after-exit'
+                    if control == 'retiring-marker':
+                        assert reports[0]['phase'] == 'process-record-unavailable-or-invalid'
                 if control in expected_rules:
                     assert initial['operation'] == 'stat_parse' and initial['record_issue'] == 'malformed', control
                     assert (initial.get('stat_rule'), initial.get('stat_field')) == expected_rules[control], control
@@ -3013,6 +3098,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 if control in ('cleanup-record-error', 'pidfd-open-error', 'pidfd-pin-race', 'cleanup-foreign-fd', 'cleanup-close-error'):
                     assert reports[-1]['phase'] == 'cleanup-incomplete-or-uncertain'
                     assert reports[-1]['limits']
+            elif control == 'retiring-harvest-late':
+                assert not out.getvalue(), (control, 'diagnostic harvest emitted a functional duration')
             else:
                 assert out.getvalue().strip().isdigit(), (control, out.getvalue())
             if 'owner' in control and control != 'owner-metadata-error':
@@ -3243,6 +3330,13 @@ try:
         ('poll-unexpected', 65, 130, ('terminal',)), ('unbound-fd', 65, 130, ('terminal',)),
         ('close-error', 65, 130, ('terminal',)), ('poll-and-close', 65, 130, ('terminal',)),
         ('replaced-directory', 65, 130, ('empty', 'terminal')),
+        ('retiring-terminal', 0, 143, ('retiring-terminal',)), ('retiring-reaped', 0, 143, ('retiring-reaped',)),
+        ('retiring-live', 65, 143, ('retiring-live',)), ('retiring-marker', 65, 143, ('retiring-marker',)),
+        ('retiring-wrong-start', 65, 143, ('retiring-wrong-start',)), ('retiring-corrupt', 65, 143, ('retiring-corrupt',)),
+        ('retiring-late', 124, 143, ('retiring-late',)),
+        ('retiring-hidden', 65, 143, ('retiring-hidden',)), ('retiring-foreign', 65, 143, ('retiring-foreign',)),
+        ('retiring-capture', 65, 143, ('retiring-capture',)), ('retiring-signal', 65, 143, ('retiring-signal',)),
+        ('retiring-reap-late', 124, 143, ('retiring-reap-late',)), ('retiring-harvest-late', 0, 143, ('retiring-harvest-late',)),
         ('thread-direct', 0, 130, ('valid', 'valid')), ('thread-gap', 0, 130, ('empty', 'valid', 'valid')),
         ('thread-late', 124, 130, ('valid', 'valid')),
         ('thread-late-nondumpable', 124, 130, ('valid', 'valid')))

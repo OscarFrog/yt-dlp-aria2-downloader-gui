@@ -3958,20 +3958,40 @@ def plan(name, request='one', directory=output, formats=None, mode='video', *,
 
 def acquire(keys):
     opened = []
+    conflict = None
     try:
         for mode, key in keys:
             fd = os.open(registry / (key + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
             opened.append(fd)
-            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX))
+            except BlockingIOError as error:
+                if error.errno == errno.EWOULDBLOCK:
+                    conflict = error
+                raise
         return opened
-    except BlockingIOError:
-        for fd in opened:
-            os.close(fd)
-        return None
+    except BaseException as error:
+        release(opened, primary=error)
+        if error is conflict:
+            return None
+        raise
 
-def release(opened):
+def release(opened, *, primary=None):
+    # Finish every owned close before raising. Busy is a normal outcome only
+    # when release itself completed successfully.
+    failed = False
     for fd in opened:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError as error:
+            failed = True
+            if primary is None:
+                primary = error
+            else:
+                number = error.errno if type(error.errno) is int else 'unknown'
+                primary.add_note(f'Reservation close failed (errno={number}).')
+    if failed:
+        raise primary
 
 def state(args, action):
     return module.resource_state(argparse.Namespace(state=args.state, registry=str(registry), action=action))

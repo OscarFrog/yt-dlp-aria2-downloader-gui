@@ -277,6 +277,79 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertTrue(any('listener' in note for note in primary.__notes__))
                     self.assertTrue(any('subreaper' in note for note in primary.__notes__))
 
+
+    def test_hls_final_descendant_verdict_requires_an_observed_identity(self):
+        module = ProcessTests.hls_witness_module()
+        pid, start, descriptor = 321, 87, 18
+        for case, reply in (
+            ('absent', FileNotFoundError(errno.ENOENT, 'fixture absent')),
+            ('reused', {'state': 'S', 'start': start + 1}),
+            ('quiescent', {'state': 'Z', 'start': start}),
+            ('survived', {'state': 'S', 'start': start}),
+            ('zombie-live-thread', {'state': 'Z', 'start': start}),
+            ('thread-error', {'state': 'Z', 'start': start}),
+            ('permission', PermissionError(errno.EACCES, 'fixture denied')),
+            ('io', OSError(errno.EIO, 'fixture stat failure')),
+            ('malformed', ValueError('fixture malformed observation')),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                saved, missing = root / 'saved', root / 'missing'
+                saved.write_bytes(b'fixture')
+                witness = object.__new__(module.CancellationWitness)
+                witness.result, witness.output = root / 'result', root
+                witness.completed = False
+                engine_pid = pid - 1
+                engine = SimpleNamespace(pid=engine_pid, returncode=143)
+                engine_row = dict(start=11, parent=4, group=engine_pid, session=engine_pid)
+                consumer_row = dict(start=start, parent=engine_pid, group=pid, session=pid)
+                witness.engine = engine_pid, engine_row['start']
+                witness.executable = b'/fixture/native'
+                witness.marker = b'YTDLP_QUALIFICATION_TOKEN=fixture'
+                witness.ready = mock.Mock(return_value=True)
+                witness.sample = mock.Mock(return_value={engine_pid: engine_row, pid: consumer_row})
+                fixtures = {f'/proc/{engine_pid}/cmdline': b'engine\0',
+                            f'/proc/{pid}/cmdline': witness.executable + b'\0--load-info-json\0',
+                            f'/proc/{pid}/environ': witness.marker + b'\0'}
+                with (mock.patch.object(Path, 'open', autospec=True,
+                                        side_effect=lambda path, mode: io.BytesIO(fixtures[str(path)])),
+                      mock.patch.object(module, 'identity', side_effect=[consumer_row, consumer_row])):
+                    self.assertEqual(witness.before_signal(engine), [(pid, str(start))])
+                self.assertEqual(witness.consumer, (pid, start))
+                witness.records = {witness.consumer: {}}
+                witness.descriptors = {witness.consumer: descriptor}
+                witness.sample = mock.Mock(side_effect=[{}, {}])
+                poller = mock.Mock()
+                poller.poll.return_value = [(descriptor, select.POLLIN)]
+                thread_error = OSError(errno.EIO, 'fixture thread observation failed')
+                failed = case not in ('absent', 'reused', 'quiescent')
+                with (mock.patch.object(module.select, 'poll', return_value=poller),
+                      mock.patch.object(module.observer, 'process_row', side_effect=[reply]) as read,
+                      mock.patch.object(module.observer, 'threads_are_quiescent', side_effect=[
+                          thread_error if case == 'thread-error' else case == 'quiescent']) as quiet):
+                    if isinstance(reply, (PermissionError, ValueError)) or case in ('io', 'thread-error'):
+                        error = thread_error if case == 'thread-error' else reply
+                        with self.assertRaises(type(error)) as caught:
+                            witness.verify_completed(engine, b'', b'')
+                        self.assertIs(caught.exception, error)
+                    elif failed:
+                        with self.assertRaisesRegex(AssertionError, 'active or uncertain consumer'):
+                            witness.verify_completed(engine, b'', b'')
+                    else:
+                        witness.verify_completed(engine, b'', b'')
+                self.assertEqual(witness.sample.call_count, 2)
+                poller.register.assert_called_once_with(descriptor, select.POLLIN)
+                poller.poll.assert_called_once_with(0)
+                read.assert_called_once_with(Path(f'/proc/{pid}/stat'))
+                if case in ('quiescent', 'survived', 'zombie-live-thread', 'thread-error'):
+                    quiet.assert_called_once_with(pid, reply)
+                else:
+                    quiet.assert_not_called()
+                self.assertIs(witness.completed, not failed)
+                witness.restore_fragment(saved, missing)
+                self.assertEqual(saved.exists(), failed)
+                self.assertEqual(missing.exists(), not failed)
+
     def test_hls_terminal_cleanup_keeps_first_error_and_attempts_all_owned_resources(self):
         module = ProcessTests.hls_witness_module()
         script = (PROJECT / 'tests/real-tools-integration.sh').read_text()

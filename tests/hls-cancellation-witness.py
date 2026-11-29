@@ -100,7 +100,7 @@ class CancellationWitness:
         self.descriptors = {}
         self.engine = None
         self.consumer = None
-        self.signalled = False
+        self.descendants_at_signal = ()
         self.completed = False
         self.request_time = None
         self.connection = None
@@ -317,8 +317,9 @@ class CancellationWitness:
         if len(consumers) != 1:
             raise AssertionError('HLS cancellation requires one active native consumer')
         self.consumer = consumers[0]
-        self.signalled = True
-        return [(pid, str(row['start'])) for pid, row in live.items() if pid != process.pid]
+        self.descendants_at_signal = tuple((pid, row['start']) for pid, row in live.items()
+                                           if pid != process.pid)
+        return [(pid, str(start)) for pid, start in self.descendants_at_signal]
 
     def quiescent(self):
         # Reparenting is complete when a parent exits; the second full sample
@@ -339,10 +340,16 @@ class CancellationWitness:
                                   or mask & (select.POLLERR | select.POLLNVAL)
                                   for _, mask in events)):
                 return False
+        # Reconcile the generations captured at the retry before admitting
+        # completion or releasing the preservation marker after a failure.
+        for pid, start in self.descendants_at_signal:
+            row = identity(pid)
+            if row is not None and row['start'] == start and not observer.threads_are_quiescent(pid, row):
+                return False
         return True
 
     def verify_completed(self, process, stdout, stderr):
-        if not self.signalled or self.consumer is None:
+        if not self.descendants_at_signal or self.consumer is None:
             raise AssertionError('HLS engine ended before an observed retry cancellation')
         if process.returncode != 143:
             raise AssertionError('HLS cancellation did not preserve status 143')

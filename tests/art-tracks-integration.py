@@ -10,6 +10,7 @@ alias on a second origin. No external network or media tools are needed.
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import errno
@@ -18,6 +19,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1089,6 +1091,89 @@ class CatalogueTests(unittest.TestCase):
 
 
 class PrivateHandoffTests(unittest.TestCase):
+
+    def test_gui_private_track_state_reads_to_eof_and_preserves_read_error(self):
+        source = (ROOT / "download-video-gui.sh").read_text()
+        start = "<<'PY_ARTE_GUI'\n"
+        self.assertEqual(source.count(start), 1)
+        fragment = source.split(start, 1)[1].split("\nPY_ARTE_GUI\n", 1)[0]
+        declaration, = [node for node in ast.parse(fragment).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "read_private"]
+        namespace = {"os": os, "stat": stat}
+        exec(compile(ast.Module(body=[declaration], type_ignores=[]), "PY_ARTE_GUI", "exec"), namespace)
+        read_private = namespace["read_private"]
+        real_read, real_close = os.read, os.close
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection"
+            text = '{"langue":"français","choix":["fr"]}'
+            path.write_text(text, encoding="utf-8")
+            path.chmod(0o600)
+            for failure in ("none", "read", "close", "both"):
+                with self.subTest(failure=failure):
+                    calls, closes = [], []
+                    first = OSError(errno.EIO, "controlled read error")
+                    last = OSError(errno.EBADF, "controlled close error")
+                    def reading(fd, count):
+                        calls.append(fd)
+                        if failure in ("read", "both"):
+                            raise first
+                        return real_read(fd, min(count, 5))
+                    def closing(fd):
+                        closes.append(fd)
+                        real_close(fd)
+                        if failure in ("close", "both"):
+                            raise last
+                    with (mock.patch.object(os, "read", side_effect=reading),
+                          mock.patch.object(os, "close", side_effect=closing)):
+                        if failure == "none":
+                            self.assertEqual(read_private(path), text)
+                        else:
+                            with self.assertRaises(OSError) as caught:
+                                read_private(path)
+                            self.assertIs(caught.exception, last if failure == "close" else first)
+                            self.assertEqual(getattr(caught.exception, "__notes__", []),
+                                             [f"Private track close also failed (errno {errno.EBADF})."]
+                                             if failure == "both" else [])
+                    self.assertTrue(calls)
+                    self.assertEqual(set(calls), set(closes))
+                    self.assertEqual(len(closes), 1)
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(closes[0])
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+            pending = ValueError("already handled by the caller")
+            close_error = OSError(errno.EIO, "controlled close in existing handler")
+            def close_after_success(fd):
+                real_close(fd)
+                raise close_error
+            try:
+                raise pending
+            except ValueError:
+                with (mock.patch.object(os, "close", side_effect=close_after_success),
+                      self.assertRaises(OSError) as caught):
+                    read_private(path)
+                self.assertIs(caught.exception, close_error)
+                self.assertFalse(hasattr(pending, "__notes__"))
+
+            for size in (65536, 65537):
+                with self.subTest(growing_to=size):
+                    path.write_bytes(b"")
+                    reads = []
+                    def growing(fd, requested):
+                        if not reads:
+                            path.write_bytes(b"x" * size)
+                        chunk = real_read(fd, min(4096, requested))
+                        reads.append((requested, len(chunk)))
+                        return chunk
+                    with mock.patch.object(os, "read", side_effect=growing):
+                        if size == 65536:
+                            self.assertEqual(read_private(path), "x" * size)
+                            self.assertEqual(reads[-1], (1, 0))
+                        else:
+                            with self.assertRaisesRegex(ValueError, "^oversized private track state$"):
+                                read_private(path)
+                            self.assertEqual(reads[-1], (1, 1))
+
     def test_json_nonce_and_collision_cleanup_keep_the_primary_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "existing"
