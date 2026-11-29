@@ -367,6 +367,44 @@ exit "$status"
                 else:
                     self.assertEqual((case / "private.saved" / owned.name / "original").read_text(), "original")
 
+    def test_file_assertions_read_the_named_dash_independently_of_stdin(self):
+        (self.checkout / '-').write_bytes(b'file word\n')
+        for helper, positive in (('assert_file_contains', True), ('assert_file_not_contains', False),
+                                 ('assert_file_has_line', True), ('assert_file_has_no_line', False)):
+            for needle, present in (('file word', True), ('input word', False)):
+                with self.subTest(helper=helper, needle=needle):
+                    result = self.shell('source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
+                                        '"${ASSERTION}" - "${NEEDLE}" probe <<<"input word"',
+                                        env={'ASSERTION': helper, 'NEEDLE': needle})
+                    self.assertEqual(result.returncode, int(positive != present))
+                    self.assertEqual(result.stdout, '')
+                    if positive == present:
+                        self.assertEqual(result.stderr, '')
+                    else:
+                        self.assertTrue(result.stderr.startswith('FAIL: probe\n'), result.stderr)
+
+    def test_complete_line_assertions_use_only_lf_as_record_separator(self):
+        for helper, positive, word in (('assert_file_has_line', True, 'expected'),
+                                       ('assert_file_has_no_line', False, 'unexpected')):
+            for data, needle, present in ((b'A\x00B\nC\n', 'A', False), (b'A\x00B\nC\n', 'B', False),
+                                          (b'A\x00B\nC\n', 'C', True), (b'C', 'C', True),
+                                          (b'\n', '', True), (b'', '', False), (b'A\n', 'A\nB', None)):
+                with self.subTest(helper=helper, data=data, needle=needle):
+                    self.observed.write_bytes(data)
+                    result = self.shell('source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
+                                        '"${ASSERTION}" "${OBSERVED_ROOT}" "${NEEDLE}" probe',
+                                        env={'ASSERTION': helper, 'NEEDLE': needle})
+                    self.assertEqual(result.stdout, '')
+                    if present is None:
+                        self.assertEqual(result.returncode, 2)
+                        self.assertEqual(result.stderr, f'TEST ERROR: probe: {word} line contains a newline.\n')
+                    else:
+                        self.assertEqual(result.returncode, int(positive != present))
+                        if positive == present:
+                            self.assertEqual(result.stderr, '')
+                        else:
+                            self.assertTrue(result.stderr.startswith('FAIL: probe\n'), result.stderr)
+
     def test_literal_file_fragments_preserve_newline_boundaries(self):
         data = self.base / 'fragment'
         for content, needle, present in (
@@ -465,6 +503,78 @@ printf() {
 """ + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 38, cmp 0).\n"))
+
+    def literal_assertion(self, setting, name, *arguments):
+        command = r"""
+set -eu
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+shopt "$1" nocasematch
+shift
+trap 'if shopt -q nocasematch; then printf "on\n"; else printf "off\n"; fi' EXIT
+"$@"
+"""
+        result = subprocess.run(
+            ['bash', '-c', command, 'assertion-test', setting, name, *arguments],
+            cwd=self.checkout, env=self.environment, capture_output=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.stdout, b'on\n' if setting == '-s' else b'off\n')
+        return result.returncode, result.stderr
+
+    def test_exact_string_assertion_preserves_case_bytes_and_shell_option(self):
+        all_bytes = bytes(range(1, 256))
+        for setting in ('-s', '-u'):
+            for arguments in (
+                (b'A', b'a', b'probe'), (b'', b'', b'probe'), (b'', b'a', b'probe'),
+                (b'*', b'a', b'probe'), (b'-n', b'-n', b'probe'), (b'!', b'(', b'probe'),
+                (all_bytes, all_bytes, b'probe'), (b'line\n', b'line', b'probe'), (b'one', b'two'),
+            ):
+                with self.subTest(setting=setting, arguments=arguments):
+                    if len(arguments) != 3:
+                        status, error = 2, b'TEST ERROR: assert_equals requires 3 arguments; got 2.\n'
+                    else:
+                        expected, actual, label = arguments
+                        status = int(expected != actual)
+                        error = (b'FAIL: ' + label + b'\nExpected: ' + expected + b'\nActual:   '
+                                 + actual + b'\n') if status else b''
+                    self.assertEqual(self.literal_assertion(setting, 'assert_equals', *arguments),
+                                     (status, error))
+
+    def test_literal_text_assertions_preserve_case_bytes_and_shell_option(self):
+        all_bytes = bytes(range(1, 256))
+        for setting in ('-s', '-u'):
+            for name in ('assert_text_contains', 'assert_text_not_contains'):
+                for text, needle in (
+                    (b'BEGIN A END', b'a'), (b'BEGIN A END', b'A'),
+                    (b'', b'-n'), (b'abc', b''), (b'abc', b'*'), (b'[*]', b'*'),
+                    (b'begin' + all_bytes + b'end', all_bytes), (b'line\nnext', b'e\nn'),
+                    (b'line\n', b'line\n'), (b'line', b'line\n'),
+                ):
+                    with self.subTest(setting=setting, name=name, needle=needle):
+                        if not needle:
+                            status = 2
+                            error = b'TEST ERROR: probe: ' + name.encode() + b' requires a non-empty needle.\n'
+                        else:
+                            require = name == 'assert_text_contains'
+                            status = int((needle in text) != require)
+                            category = b'Missing text' if require else b'Unexpected text'
+                            error = (b'FAIL: probe\n' + category + b': ' + needle
+                                     + b'\nText:\n' + text + b'\n') if status else b''
+                        self.assertEqual(self.literal_assertion(setting, name, text, needle, b'probe'),
+                                         (status, error))
+
+    def test_link_assertion_preserves_case_and_shell_option(self):
+        link = os.fsencode(self.base / 'case-sensitive-link')
+        actual = b'A.\n\xff'
+        os.symlink(actual, link)
+        self.assertEqual(os.readlink(link), actual)
+        for setting in ('-s', '-u'):
+            for expected in (actual, b'a.\n\xff', b'A.\n'):
+                with self.subTest(setting=setting, expected=expected):
+                    status = int(actual != expected)
+                    error = (b'FAIL: probe: expected ' + expected + b', found '
+                             + actual + b'\n') if status else b''
+                    self.assertEqual(self.literal_assertion(setting, 'assert_link_target', link, expected, b'probe'),
+                                     (status, error))
 
     def test_symbolic_link_assertion_compares_every_target_byte(self):
         link = os.fsencode(self.base / 'link')

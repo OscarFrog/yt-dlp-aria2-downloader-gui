@@ -69,7 +69,7 @@ assert_link_target() {
     else
         fail "${label}: unable to read link ${link_path} (status $?)"
     fi
-    [[ ${actual_target} == "${expected_target}" ]] \
+    builtin test "${actual_target}" = "${expected_target}" \
         || fail "${label}: expected ${expected_target}, found ${actual_target}"
 }
 
@@ -201,10 +201,20 @@ assert_equals() {
     local actual=$2
     local label=$3
 
-    if [[ ${actual} != "${expected}" ]]; then
+    # The test builtin compares literal strings regardless of nocasematch.
+    if builtin test "${actual}" != "${expected}"; then
         printf 'FAIL: %s\nExpected: %s\nActual:   %s\n' \
             "${label}" "${expected}" "${actual}" >&2
         exit 1
+    fi
+}
+
+# Keep the caller's matching options intact while comparing an admitted non-empty needle.
+_text_contains_literal() {
+    if shopt -q nocasematch; then
+        (shopt -u nocasematch && [[ $1 == *"$2"* ]])
+    else
+        [[ $1 == *"$2"* ]]
     fi
 }
 
@@ -218,7 +228,7 @@ assert_text_contains() {
     [[ -n ${needle} ]] \
         || test_error "${label}: assert_text_contains requires a non-empty needle."
 
-    if [[ ${text} != *"${needle}"* ]]; then
+    if ! _text_contains_literal "${text}" "${needle}"; then
         printf 'FAIL: %s\nMissing text: %s\nText:\n%s\n' \
             "${label}" "${needle}" "${text}" >&2
         exit 1
@@ -235,7 +245,7 @@ assert_text_not_contains() {
     [[ -n ${needle} ]] \
         || test_error "${label}: assert_text_not_contains requires a non-empty needle."
 
-    if [[ ${text} == *"${needle}"* ]]; then
+    if _text_contains_literal "${text}" "${needle}"; then
         printf 'FAIL: %s\nUnexpected text: %s\nText:\n%s\n' \
             "${label}" "${needle}" "${text}" >&2
         exit 1
@@ -251,6 +261,7 @@ _file_contains_literal() {
     local result=''
 
     if [[ ${needle} != *$'\n'* ]]; then
+        [[ ${file} != - ]] || file=./-
         grep -Fq -- "${needle}" "${file}"
         return
     fi
@@ -336,6 +347,13 @@ assert_file_not_contains() {
     esac
 }
 
+# Compare a single LF-delimited record, including when the file contains NUL.
+_file_has_exact_line() {
+    local file=$1
+    [[ ${file} != - ]] || file=./-
+    LC_ALL=C grep -aFxq -- "$2" "${file}"
+}
+
 # Require a readable file to contain one exact complete line.
 assert_file_has_line() {
     (($# == 3)) || test_error "assert_file_has_line requires 3 arguments; got $#."
@@ -345,7 +363,8 @@ assert_file_has_line() {
     local status=0
 
     assert_readable_file "${file}" "${label}"
-    grep -Fxq -- "${expected}" "${file}" || status=$?
+    [[ ${expected} != *$'\n'* ]] || test_error "${label}: expected line contains a newline."
+    _file_has_exact_line "${file}" "${expected}" || status=$?
     case ${status} in
         0) ;;
         1)
@@ -366,7 +385,8 @@ assert_file_has_no_line() {
     local status=0
 
     assert_readable_file "${file}" "${label}"
-    grep -Fxq -- "${unexpected}" "${file}" || status=$?
+    [[ ${unexpected} != *$'\n'* ]] || test_error "${label}: unexpected line contains a newline."
+    _file_has_exact_line "${file}" "${unexpected}" || status=$?
     case ${status} in
         0)
             printf 'FAIL: %s\nUnexpected complete line: %s\nFile: %s\n' \

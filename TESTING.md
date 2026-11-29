@@ -893,6 +893,9 @@ functions without changing shell state:
 | `mock-runtime.sh` | `runtime-compat`, `runtime-validation` and the historical interleaved `runtime` aggregate |
 
 The `test_mock_*` functions retain their assertions and parameterized cases.
+Shared file assertions accept a relative filename of `-`. Whole-line
+assertions take one LF-free expected value, including an empty value. Only LF
+separates records in the file. A last record may end at EOF.
 The crash/residue scenario shares one dedicated destination for its crash,
 conflicting retry and independent-media control; its active checkpoint cannot
 contaminate unrelated scenarios. The isolated `engine-staging` group additionally
