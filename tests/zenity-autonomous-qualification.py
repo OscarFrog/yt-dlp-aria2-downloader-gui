@@ -109,6 +109,26 @@ def application_leaf_populated(label):
     return events['populated'] == '1'
 
 
+def validate_progress_cancel(row, mapped):
+    # X11 records the intended target before sending the key pair. The real
+    # Zenity child's subsequent response completes the evidence for the action.
+    title = f"qualification:{row['label']}:progress"
+    actions = [event for event in row['events'] if event.get('action') == 'cancel']
+    windows = [event for event in mapped if event.get('dialog') == 'progress' and event.get('title') == title]
+    responses = [event for event in row['events'] if event.get('event') == 'dialog-result' and
+                 event.get('dialog') == 'progress' and event.get('title') == title]
+    reason = 'Cancel action and response do not match the mapped progress window'
+    require(len(actions) == len(windows) == len(responses) == 1, reason)
+    action, window, response = actions[0], windows[0], responses[0]
+    require(action.get('event') == 'input-action' and action.get('real_window') is True and
+            action.get('title') == title and
+            type(action.get('window')) is int and action['window'] == window['window'] and
+            type(response.get('status')) is int and response['status'] == 1 and
+            window['monotonic_ns'] <= row['closure_ns'] <= action['monotonic_ns'] <=
+            response['monotonic_ns'] <= row['exit_ns'], reason)
+    return action['monotonic_ns']
+
+
 def validate_scenario(row):
     """Check only explicit observations; absent data never means quiescence."""
     required = {'scenario', 'label', 'status', 'events', 'output_present', 'output_verified',
@@ -213,8 +233,7 @@ def validate_scenario(row):
             require(any(event.get('event') == 'progress-rendered' and
                         5 <= event.get('value', 0) < 99 and event['monotonic_ns'] < row['closure_ns']
                         for event in events), 'Cancellation preceded visibly rendered transfer progress')
-        require(any(event.get('action') == 'cancel' and event.get('real_window') is True
-                    for event in events), 'No real Cancel action')
+        validate_progress_cancel(row, mapped)
     elif scenario == 'cancel-success-race':
         attempts = [event for event in events if event.get('event') == 'race-attempt']
         require(len(attempts) == 1 and type(attempts[0].get('mapped')) is bool and
@@ -234,8 +253,7 @@ def validate_scenario(row):
             require(row['status'] == 0 and attempt.get('final_present') is True and
                     attempt.get('result_published') is True and attempt.get('final_verified') is True,
                     'Published completion was misclassified')
-        require(any(event.get('action') == 'cancel' and event.get('real_window') is True and
-                    event['monotonic_ns'] >= attempt['monotonic_ns'] for event in events),
+        require(validate_progress_cancel(row, mapped) >= attempt['monotonic_ns'],
                 'Race never attempted a real Cancel action')
     if scenario == 'new-download':
         selected = [event for event in events if event.get('event') == 'dialog-result' and

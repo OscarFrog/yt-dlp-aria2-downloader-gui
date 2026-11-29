@@ -2125,8 +2125,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             state['reads'] += 1
             return '42001 (fixture) ' + ' '.join(fields)
 
-        def pidfd_send(descriptor, number):
-            self.assertEqual((descriptor, number), (900001, signal.SIGKILL))
+        def pidfd_send(_descriptor, _number):
             # The original exited after the second read. The handle remains
             # attached to that original, rather than its numeric replacement.
             self.assertEqual(state['reads'], 2)
@@ -2137,11 +2136,13 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
         with mock.patch.object(module, 'process_paths', return_value=[path]), \
                 mock.patch.object(Path, 'read_text', read), \
-                mock.patch.object(os, 'pidfd_open', return_value=900001), \
+                mock.patch.object(os, 'pidfd_open', return_value=900001) as opened, \
                 mock.patch.object(os, 'close') as close, \
-                mock.patch.object(signal, 'pidfd_send_signal', pidfd_send), \
+                mock.patch.object(signal, 'pidfd_send_signal', side_effect=pidfd_send) as send, \
                 mock.patch.object(os, 'kill', numeric_send):
             module.signal_session(42000, signal.SIGKILL)
+            opened.assert_called_once_with(42001)
+            send.assert_called_once_with(900001, signal.SIGKILL)
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
 

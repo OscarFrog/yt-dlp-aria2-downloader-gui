@@ -42,11 +42,25 @@ read_arguments() {
     local file=$1
     local output_array=$2
     local -n output_ref=${output_array}
+    # Bash character lengths must count bytes for this binary fixture protocol.
+    local LC_ALL=C
+    local argument='' recorded_size decoded_size=0
     output_ref=()
     [[ -f ${file} ]] || fail "Argument log is missing: ${file}"
     [[ -s ${file} ]] || fail "Argument log is empty: ${file}"
-    # shellcheck disable=SC2034 # Assigned through a nameref to the caller array.
-    mapfile -d '' -t output_ref <"${file}"
+    {
+        # The producer has finished. Measure and decode the same opened log.
+        recorded_size=$(stat -Lc '%s' -- /proc/self/fd/0) || fail "Cannot measure argument log: ${file}"
+        while IFS= read -r -d '' argument; do
+            # shellcheck disable=SC2034 # Return each complete argument through the nameref.
+            output_ref+=("${argument}")
+            decoded_size=$((decoded_size + ${#argument} + 1))
+        done
+    } <"${file}" || fail "Cannot open argument log: ${file}"
+    # EOF also ends a partial read. Every byte of this finished mock capture
+    # must belong to a complete NUL-terminated argument.
+    ((recorded_size > 0 && decoded_size == recorded_size)) \
+        || fail "Incomplete argument log: ${file}"
 }
 
 assert_array_contains() {
@@ -437,8 +451,10 @@ assert_directory_empty() {
     local label=$2
     local unexpected_path=''
 
+    [[ -d ${directory} && ! -L ${directory} ]] \
+        || fail "${label}: expected a physical directory: ${directory}"
     unexpected_path=$(find "${directory}" -mindepth 1 -maxdepth 1 \
-        -print -quit)
+        -print -quit) || fail "${label}: cannot inspect directory: ${directory}"
     [[ -z ${unexpected_path} ]] \
         || fail "${label}: unexpected path remains: ${unexpected_path}"
 }

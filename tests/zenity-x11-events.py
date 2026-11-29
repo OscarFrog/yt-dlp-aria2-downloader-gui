@@ -326,10 +326,8 @@ class Display:
 
     def action(self, title, action, record, *, extra_buttons=2):
         window = self.wait_window(title)
-        event = {'monotonic_ns': time.monotonic_ns(), 'window': window, 'title': title,
-                 'action': action, 'real_window': True, 'human_gesture': False}
-        with Path(record).open('a') as stream:
-            stream.write(json.dumps(event) + '\n')
+        record_event(record, event='input-action', window=window, title=title,
+                     action=action, real_window=True, human_gesture=False)
         if action == 'window-close':
             value = Event()
             value.client.type, value.client.display, value.client.window = 33, self.display, window

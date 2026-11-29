@@ -109,6 +109,8 @@ the same signature. Identify the actual target, bind arguments to parameters,
 and check value domains, units, results, errors, side effects and resource
 ownership. Follow the [call contract review](TESTING.md#call-contract-review)
 for production, tests, tools, scripts and code embedded in Bash or workflows.
+For a changed test, fixture or oracle, trace its selection by the runner and
+verify which observation establishes its verdict.
 Preserve primary errors and private data. State unresolved questions and limit
 each verification claim to its supporting evidence.
 

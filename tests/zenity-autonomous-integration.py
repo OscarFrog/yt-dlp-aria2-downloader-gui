@@ -85,6 +85,8 @@ def evidence(scenario='success', label=None, race_side='after-publication'):
         row['events'].append(event('input-action', 5_000_000_000, action='cancel',
                                    real_window=True, window=101,
                                    title=f'qualification:{label}:progress'))
+        row['events'].append(event('dialog-result', 5_200_000_000, dialog='progress', status=1,
+                                   title=f'qualification:{label}:progress'))
     elif scenario in ('signal-entry', 'signal-progress'):
         row['status'] = 143
         if scenario == 'signal-entry':
@@ -120,6 +122,9 @@ def evidence(scenario='success', label=None, race_side='after-publication'):
             row.update(status=130, output_present=False, output_verified=False, result_published=False)
             row['stage']['ffmpeg_active'] = True
             row['events'] = [item for item in row['events'] if item.get('classification') != 'success']
+        row['closure_ns'] = 3_500_000_000
+        row['events'].append(event('dialog-result', 3_800_000_000, dialog='progress', status=1,
+                                   title=f'qualification:{label}:progress'))
         row['events'].append(event('race-attempt', 3_500_000_000,
                                    mapped=True, action_after_complete=False,
                                    final_present=not before, final_verified=not before,
@@ -448,6 +453,39 @@ class EvidenceTests(unittest.TestCase):
                 row = evidence(scenario)
                 row['output_present'] = True
                 self.reject(row)
+
+    def test_cancel_requires_causal_progress_window_and_dialog_response(self):
+        for scenario in ('cancel-transfer', 'cancel-ffmpeg', 'cancel-success-race'):
+            for mutation in ('wrong-event', 'boolean-window', 'wrong-window', 'wrong-title', 'before-closure', 'after-exit',
+                             'missing-response', 'wrong-response-title', 'false-status', 'stale-response'):
+                with self.subTest(scenario=scenario, mutation=mutation):
+                    row = evidence(scenario)
+                    action = next(item for item in row['events'] if item.get('action') == 'cancel')
+                    response = next(item for item in row['events'] if item.get('event') == 'dialog-result')
+                    if mutation == 'wrong-event':
+                        action['event'] = 'window-close'
+                    elif mutation == 'boolean-window':
+                        window = next(item for item in row['events'] if item.get('event') == 'window-mapped')
+                        window['window'] = 1
+                        action['window'] = True
+                    elif mutation == 'wrong-window':
+                        action['window'] = 103
+                    elif mutation == 'wrong-title':
+                        action['title'] = 'qualification:other:progress'
+                    elif mutation == 'before-closure':
+                        action['monotonic_ns'] = row['closure_ns'] - 1
+                    elif mutation == 'after-exit':
+                        response['monotonic_ns'] = row['exit_ns'] + 1
+                    elif mutation == 'missing-response':
+                        row['events'].remove(response)
+                    elif mutation == 'wrong-response-title':
+                        response['title'] = 'qualification:other:progress'
+                    elif mutation == 'false-status':
+                        response['status'] = True
+                    else:
+                        response['monotonic_ns'] = action['monotonic_ns'] - 1
+                    with self.assertRaisesRegex(ValueError, 'Cancel action and response'):
+                        CHECK.validate_scenario(row)
 
     def test_signals_require_the_target_dialog_and_expected_status(self):
         for scenario in ('signal-entry', 'signal-progress'):

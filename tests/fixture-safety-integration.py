@@ -79,6 +79,55 @@ class FixtureSafetyTests(unittest.TestCase):
         self.assertIn("test-root cleanup refused", result.stderr)
         self.assert_foreign_preserved()
 
+    def check_argument_capture(self, content):
+        capture = self.base / "argv"
+        capture.write_bytes(content)
+        return self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+declare -a captured=()
+read_arguments "${CAPTURE}" captured
+printf '%s\0' "${captured[@]}"
+""", env={"CAPTURE": str(capture)})
+
+    def test_argument_capture_preserves_empty_and_multiline_arguments(self):
+        content = b"\0two words\0line1\nline2\0\0"
+        result = self.check_argument_capture(content)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.encode(), content)
+
+    def test_argument_capture_refuses_unterminated_record(self):
+        for content in (b"partial", b"valid\0partial"):
+            with self.subTest(content=content):
+                result = self.check_argument_capture(content)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Incomplete argument log", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_directory_observation_requires_a_physical_empty_directory(self):
+        empty = self.base / "empty"
+        empty.mkdir()
+        link = self.base / "alias"
+        link.symlink_to(empty)
+        for path, status, diagnostic in (
+            (empty, 0, ""),
+            (self.sentinel, 1, "expected a physical directory"),
+            (link, 1, "expected a physical directory"),
+            (self.foreign, 1, "unexpected path remains"),
+        ):
+            with self.subTest(path=path.name):
+                result = self.shell("""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+assert_directory_empty "${TARGET}" probe
+""", env={"TARGET": str(path)})
+                self.assertEqual(result.returncode, status, result.stderr)
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+        self.assert_foreign_preserved()
+
     def test_owned_root_removes_nested_files_fifo_and_internal_symlink(self):
         result = self.shell(ADMIT_ROOT + """
 mkdir -p "${TEST_ROOT}/nested/deeper"

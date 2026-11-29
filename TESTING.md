@@ -159,6 +159,14 @@ and behavior changes that preserve the signature.
    report, identify the source version, tests or source locations, assumptions
    and remaining gaps. Leave unresolved dispatches and unexercised paths explicit.
 
+For a new or changed test function, fixture, call or oracle, follow its actual
+runner selection (including parameters and generated cases) through setup,
+injection, observation, verdict and cleanup. Verify that the intended action
+occurred and the assertion ran against fresh evidence. For a demonstrated
+false pass, retain a negative control that fails for the expected reason.
+Record worker status, observed application status, observer failures and
+cleanup after rescue separately whenever they affect the verdict.
+
 | Interface | Checks specific to the changed boundary |
 | --- | --- |
 | Bash | Count arguments after `shift`, quoting, array expansion and `"$@"`, including empty values. Trace output variables, namerefs and shared globals. Follow stdout, stderr and status through pipelines, substitutions and contexts that suppress `errexit`. Check trap order, signals, child collection and the final status. |
@@ -1939,6 +1947,11 @@ renderers are outside this qualification.
 | `open-folder` | The actual Open folder control starts isolated Nautilus; its `OpenLocations` D-Bus property equals the selected directory URI, its window is captured and survives GUI exit, and its owned primary later exits with status 0. |
 | `signal-entry` | TERM is sent only to the GUI PID after the real entry window is mapped; status is 143 with no residual application process or window. |
 | `signal-progress` | TERM is sent only to the GUI PID after a real progress window and active transfer are observed; status is 143 with no residual application process or window. |
+
+For each Cancel action, match the mapped progress window ID and trial title.
+Check the event order through the progress dialog's cancellation response
+and the GUI's exit. The dialog's response and the application's final status
+are separate observations, especially after publication.
 
 The five pre-publication races require progress of at least 97%, a live real
 FFmpeg remux and absence of the engine's confirmed result record before the
