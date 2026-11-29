@@ -338,7 +338,7 @@ size_file=$3
 started_file=$4
 finished_file=$5
 test_runner_initialize
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 noise_interrupt() {
     size=$(<"${size_file}")
     printf '%s\n' "${size}" >"${started_file}"

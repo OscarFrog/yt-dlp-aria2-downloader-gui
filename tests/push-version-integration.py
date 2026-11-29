@@ -319,6 +319,21 @@ class OfflineCoherenceTests(unittest.TestCase):
         self.root = Path(temporary.name)
         write_version_sources(self.root, "2.3.13")
 
+    def test_published_version_fields_must_be_convertible(self):
+        helper = PROJECT / "scripts/update-published-version.py"
+        command = [sys.executable, "-IB", "-X", "int_max_str_digits=640", str(helper),
+                   "--root", str(self.root), "--check"]
+        ordinary = subprocess.run([*command, "2.3.11"], capture_output=True, timeout=5)
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        for part in range(3):
+            with self.subTest(part=part):
+                fields = ["2", "3", "11"]
+                fields[part] = "8" * 641
+                refused = subprocess.run([*command, ".".join(fields)], capture_output=True, timeout=5)
+                self.assertEqual(refused.returncode, 65, refused.stderr)
+                self.assertEqual(refused.stdout, b"")
+                self.assertEqual(refused.stderr, b"Error: version field exceeds Python's decimal conversion limit.\n")
+
     def test_coherent_source_archive_needs_no_git_or_network(self):
         with patch.object(CHECK, "git", side_effect=AssertionError("Git must not run")):
             self.assertEqual(CHECK.worktree_version(self.root), (2, 3, 13))

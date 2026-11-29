@@ -22,11 +22,6 @@ source "${SCRIPT_DIR}/lib/project-files.sh"
 # shellcheck source=lib/test-runner.sh
 source "${SCRIPT_DIR}/lib/test-runner.sh"
 
-cleanup() {
-    trap - EXIT HUP INT TERM
-    test_runner_cleanup
-}
-
 test_startup_signal_registration_stress() {
     python3 -I -B - "${SCRIPT_DIR}/lib/test-runner.sh" <<'PY_STARTUP_STRESS'
 import json
@@ -373,7 +368,7 @@ fixture = r'''
 set -euo pipefail
 source "$1"
 trap 'test_runner_handle_signal TERM 143' TERM
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' python3 -I -B "$2" "$3" "$4" "$5"
 status=0
@@ -689,7 +684,7 @@ test_runner_read_start_time() {
     _test_runner_original_read_start_time "$@"
 }
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' bash -c 'exit 0'
 [[ ${TEST_RUNNER_CHILD_START_TIMES[0]:-} =~ ^[1-9][0-9]*$ ]]
@@ -756,7 +751,7 @@ _test_runner_launch_child() {
         >"${identity_file}"
 }
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' bash -c 'exit 0'
 [[ ${TEST_RUNNER_CHILD_START_TIMES[0]:-} =~ ^[1-9][0-9]*$ ]]
@@ -886,7 +881,7 @@ source "$1"
 marker=$2
 sleep_path=$3
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=2
 test_runner_start_child 0 '' \
@@ -1015,7 +1010,10 @@ finish_fixture() {
     trap - EXIT
     printf '%s %s\n' "$status" "$TEST_RUNNER_STARTING_CHILD" >"$STARTUP_CASE/state"
     ((status != 130)) || signal_name=INT
-    test_runner_cleanup "$signal_name"
+    if ! test_runner_cleanup "$signal_name"; then
+        ((status != 0)) || status=70
+        exit "$status"
+    fi
     [[ -z $TEST_RUNNER_LOG_DIR && ${#TEST_RUNNER_CHILD_PIDS[@]} == 0 ]]
     printf 'clean\n' >"$STARTUP_CASE/clean"
     exit "$status"
@@ -1431,7 +1429,7 @@ set -m
 umask 077
 source "$1"
 test_runner_initialize
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 trap 'test_runner_handle_signal HUP 129' HUP
 trap 'test_runner_handle_signal INT 130' INT
 trap 'test_runner_handle_signal TERM 143' TERM
@@ -4268,7 +4266,7 @@ main() {
         require_test_command "${command_name}"
     done
 
-    trap cleanup EXIT
+    trap test_runner_exit_cleanup EXIT
     trap 'return 129' HUP
     trap 'return 130' INT
     trap 'return 143' TERM

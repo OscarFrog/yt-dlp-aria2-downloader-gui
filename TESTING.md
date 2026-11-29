@@ -707,6 +707,14 @@ handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner reports a failed removal of its log directory and retains the
+path for inspection or retry. It checks the device and inode of the parent
+and scratch leaf before removal, then verifies the leaf is absent under the
+same parent. An identity check that fails just after allocation leaves the
+leaf in place and reports its generated basename for recovery under the
+selected temporary directory. Its EXIT handler keeps a prior command or signal
+status, and reports infrastructure status 70 on cleanup failure after a
+successful run. A supervisor that cannot confirm shutdown keeps its logs.
 The startup stress records monotonic failure time, barrier states and the
 fixture parent/child procfs state before watchdog rescue. A timeout remains a
 failure even if that rescue succeeds. The GUI progress mock similarly retains

@@ -3365,7 +3365,7 @@ parse_arguments() { DOCTOR_ONLY=false; LIST_ONLY=false; PROFILE=full; JOBS=4; }
 validate_shell_file_arrays() { :; }
 validate_suite_manifest() { :; }
 test_runner_initialize() { TEST_RUNNER_LOG_DIR=${CHECK_LOGS}; }
-cleanup() { :; }
+test_runner_exit_cleanup() { printf 'runner EXIT fixture reached\n'; }
 test_runner_now_ms() { printf '1\n'; }
 test_runner_format_duration() { printf -v "$2" '0.000s'; }
 run_static_validation() {
@@ -3383,6 +3383,7 @@ run_integration_suites() { run_static_validation; }
                                              YTDLP_ARIA2_CI_DIAGNOSTICS_DIR=str(diagnostics)),
                                     capture_output=True, text=True, timeout=5, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines().count("runner EXIT fixture reached"), 1)
             self.assertEqual(result.stdout.count("child environment clean"), 2)
             self.assertEqual(json.loads((diagnostics / "logs.json").read_text())["directory"], str(logs))
 

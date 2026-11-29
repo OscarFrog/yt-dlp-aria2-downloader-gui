@@ -147,19 +147,6 @@ parse_arguments() {
     fi
 }
 
-cleanup() {
-    local status=$?
-    local signal_name=TERM
-
-    # Monitor mode can deliver terminal INT only to a foreground utility.
-    # Bash then exits 130 without dispatching our INT trap.
-    trap '' HUP INT TERM
-    trap - EXIT
-    ((status != 130)) || signal_name=INT
-    test_runner_cleanup "${signal_name}"
-    exit "${status}"
-}
-
 start_iteration() {
     (($# == 2)) || return 2
     local iteration=$1
@@ -267,7 +254,7 @@ main() {
         }
     done
 
-    trap cleanup EXIT
+    trap test_runner_exit_cleanup EXIT
     trap 'test_runner_handle_signal HUP 129' HUP
     trap 'test_runner_handle_signal INT 130' INT
     trap 'test_runner_handle_signal TERM 143' TERM

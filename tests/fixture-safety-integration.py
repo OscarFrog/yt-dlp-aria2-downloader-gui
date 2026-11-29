@@ -213,7 +213,7 @@ assert_directory_empty "${TARGET}" probe
         command = r"""
 source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
 test_runner_initialize
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 receipt="${TEST_RUNNER_LOG_DIR}/command.completed"
 log="${TEST_RUNNER_LOG_DIR}/command.log"
 test_runner_start_timed_child 0 "${log}" "${receipt}" bash -c '
@@ -245,6 +245,127 @@ exit "${status}"
                     self.assertEqual(result.stdout, expected if receipt == "collision" else "")
                     self.assertEqual(result.stderr, "")
                     self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_runner_log_removal_keeps_the_first_status_and_observes_the_leaf(self):
+        body = r"""
+source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
+test_runner_initialize
+owned=$TEST_RUNNER_LOG_DIR
+printf '%s' "$owned" >"$OBSERVED_ROOT"
+printf sentinel >"$owned/sentinel"
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- && $3 == "$owned" ]] || return 92
+    printf attempted >>"$CALLS"
+    case $FAULT in
+        fail) return 75 ;;
+        remain) return 0 ;;
+    esac
+    command rm "$@"
+}
+trap test_runner_exit_cleanup EXIT
+if [[ $SIGNAL == yes ]]; then test_runner_handle_signal INT 130; fi
+exit "$PRIMARY"
+"""
+        errors = {
+            "ok": "",
+            "fail": "Error: unable to remove runner log directory (rm status 75).\n",
+            "remain": "Error: runner log directory remains after cleanup.\n",
+        }
+        for fault, primary, signal_route in (("ok", 0, False), ("fail", 0, False),
+                                            ("remain", 0, False), ("fail", 23, False),
+                                            ("fail", 130, False), ("fail", 130, True)):
+            with self.subTest(fault=fault, primary=primary, signal_route=signal_route):
+                calls = self.base / "removal-calls"
+                calls.unlink(missing_ok=True)
+                result = self.shell(body, env=dict(FAULT=fault, PRIMARY=str(primary), CALLS=str(calls),
+                                                   SIGNAL="yes" if signal_route else "no"))
+                self.assertEqual(calls.read_text(), "attempted")
+                owned = self.root()
+                self.assertEqual(owned.parent, self.tmp)
+                self.assertEqual(result.returncode, primary or (0 if fault == "ok" else 70))
+                self.assertEqual(result.stderr, errors[fault])
+                if fault == "ok":
+                    self.assertFalse(owned.exists())
+                else:
+                    self.assertEqual((owned / "sentinel").read_text(), "sentinel")
+                    (owned / "sentinel").unlink()
+                    owned.rmdir()
+                self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_runner_admission_failure_reports_the_created_leaf_for_recovery(self):
+        command = r"""
+source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
+_test_runner_log_state() {
+    [[ $# == 2 && $1 == "$TEST_RUNNER_LOG_DIR" && -d $1 && -z $2 ]] || return 92
+    printf '%s' "$1" >"$OBSERVED_ROOT"
+    printf 'observation refused\n' >&2
+    return 75
+}
+rm() { printf 'unexpected removal\n' >&2; return 93; }
+status=0
+test_runner_initialize || status=$?
+[[ -n $TEST_RUNNER_LOG_DIR && -z $TEST_RUNNER_LOG_IDENTITY ]]
+exit "$status"
+"""
+        result = self.shell(command)
+        owned = self.root()
+        self.assertEqual(result.returncode, 70)
+        self.assertEqual(owned.parent, self.tmp)
+        self.assertEqual(list(self.tmp.iterdir()), [owned])
+        self.assertEqual(list(owned.iterdir()), [])
+        self.assertRegex(owned.name, r"^tmp\.[a-zA-Z0-9]{10}$")
+        self.assertEqual(result.stderr, "observation refused\n" +
+                         f"Error: runner log admission failed; inspect {owned.name} under the selected temporary directory.\n")
+        self.assertEqual(result.stdout, "")
+        owned.rmdir()
+
+    def test_runner_cleanup_observes_the_original_parent_and_leaf(self):
+        command = r"""
+source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
+test_runner_initialize
+owned=$TEST_RUNNER_LOG_DIR
+printf '%s' "$owned" >"$OBSERVED_ROOT"
+printf original >"$owned/original"
+case $FAULT in
+    absent) command rm -- "$owned/original"; rmdir -- "$owned" ;;
+    missing-parent) mv -- "$TMPDIR" "$TMPDIR.saved" ;;
+    replaced-parent) mv -- "$TMPDIR" "$TMPDIR.saved"; mkdir -- "$TMPDIR" ;;
+    nondirectory-parent) mv -- "$TMPDIR" "$TMPDIR.saved"; touch -- "$TMPDIR" ;;
+    replaced-leaf) mv -- "$owned" "$owned.saved"; mkdir -- "$owned"; touch -- "$owned/replacement" ;;
+    dangling) mv -- "$owned" "$owned.saved"; ln -s -- unused "$owned" ;;
+esac
+rm() { printf called >>"$CALLS"; return 93; }
+status=0
+test_runner_cleanup || status=$?
+if [[ $TEST_RUNNER_LOG_DIR == "$owned" ]]; then printf retained; fi
+exit "$status"
+"""
+        changed = "Error: refusing a changed runner log directory or parent.\n"
+        failed = "Error: runner log directory observation failed (errno {}).\n"
+        for fault, expected in (("absent", ""), ("missing-parent", failed.format(errno.ENOENT)),
+                                ("nondirectory-parent", failed.format(errno.ENOTDIR)),
+                                ("replaced-parent", changed), ("replaced-leaf", changed), ("dangling", changed)):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.tmp) as temporary:
+                case = Path(temporary)
+                parent = case / "private"
+                parent.mkdir(mode=0o700)
+                result = self.shell(command, env=dict(FAULT=fault, TMPDIR=str(parent), CALLS=str(case / "calls")))
+                owned = self.root()
+                self.assertEqual(owned.parent, parent)
+                self.assertEqual(result.returncode, 70 if expected else 0)
+                self.assertEqual(result.stderr, expected)
+                self.assertEqual(result.stdout, "retained" if expected else "")
+                self.assertFalse((case / "calls").exists())
+                if not expected:
+                    self.assertEqual(list(parent.iterdir()), [])
+                elif fault in {"replaced-leaf", "dangling"}:
+                    self.assertEqual((Path(str(owned) + ".saved") / "original").read_text(), "original")
+                    if fault == "replaced-leaf":
+                        self.assertTrue((owned / "replacement").is_file())
+                    else:
+                        self.assertEqual(os.readlink(owned), "unused")
+                else:
+                    self.assertEqual((case / "private.saved" / owned.name / "original").read_text(), "original")
 
     def test_symbolic_link_assertion_compares_every_target_byte(self):
         link = os.fsencode(self.base / 'link')

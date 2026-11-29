@@ -75,7 +75,10 @@ def parse_version(value: str) -> tuple[int, int, int]:
         raise VersionUpdateError(
             f"version must contain exactly three decimal fields: {value!r}"
         )
-    return tuple(int(field) for field in value.split("."))  # type: ignore[return-value]
+    try:
+        return tuple(int(field) for field in value.split("."))  # type: ignore[return-value]
+    except ValueError:
+        raise VersionUpdateError("version field exceeds Python's decimal conversion limit.") from None
 
 
 def read_regular_text(root: Path, relative_path: Path) -> str:

@@ -11,6 +11,8 @@
 # interruption, or timeout can terminate the supervised process group.
 
 TEST_RUNNER_LOG_DIR=''
+TEST_RUNNER_LOG_IDENTITY=''
+TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED=false
 TEST_RUNNER_CHILD_PIDS=()
 TEST_RUNNER_CHILD_PGIDS=()
 TEST_RUNNER_CHILD_COMPLETIONS=()
@@ -60,8 +62,59 @@ test_runner_format_duration() {
         "$((runner_duration_ms / 1000))" "$((runner_duration_ms % 1000))"
 }
 
+# Resolve a leaf under its current parent and distinguish an absent name from
+# an observation error. The private parent is controlled by the caller.
+_test_runner_log_state() {
+    python3 -I -B - "$1" "$2" <<'PY_LOG_STATE'
+import os
+import stat
+import sys
+
+path, expected = sys.argv[1:]
+parent, name = os.path.split(path)
+
+def inspect():
+    descriptor = os.open(parent or ".", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        directory = os.fstat(descriptor)
+        parent_identity = f"{directory.st_dev}:{directory.st_ino}"
+        if expected and parent_identity != expected.rsplit("/", 1)[0]:
+            raise ValueError
+        try:
+            leaf = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            if not expected:
+                raise
+            return "absent"
+        identity = f"{parent_identity}/{leaf.st_dev}:{leaf.st_ino}"
+        if (not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != os.geteuid()
+                or (expected and expected != identity)):
+            raise ValueError
+        return identity
+    finally:
+        primary = sys.exception()
+        try:
+            os.close(descriptor)
+        except OSError as cause:
+            if primary is None:
+                raise
+            print(f"Error: runner log parent close failed (errno {cause.errno}).", file=sys.stderr)
+
+try:
+    print(inspect())
+except ValueError:
+    print("Error: refusing a changed runner log directory or parent.", file=sys.stderr)
+    sys.exit(70)
+except OSError as cause:
+    print(f"Error: runner log directory observation failed (errno {cause.errno}).", file=sys.stderr)
+    sys.exit(70)
+PY_LOG_STATE
+}
+
 # Create the private directory used for deterministic parallel-suite logs.
 test_runner_initialize() {
+    local log_leaf
+
     ((${#TEST_RUNNER_CHILD_PIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_PGIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_COMPLETIONS[@]} == 0)) || return 70
@@ -76,6 +129,18 @@ test_runner_initialize() {
 
     test_runner_validate_termination_poll_attempts || return
     TEST_RUNNER_LOG_DIR=$(mktemp -d) || return 70
+    if ! TEST_RUNNER_LOG_IDENTITY=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" ''); then
+        log_leaf=${TEST_RUNNER_LOG_DIR##*/}
+        # GNU mktemp supplies this opaque basename. Do not print unchecked
+        # environment paths or remove a directory whose identity is unknown.
+        if [[ ${log_leaf} =~ ^tmp\.[a-zA-Z0-9]{10}$ ]]; then
+            printf 'Error: runner log admission failed; inspect %s under the selected temporary directory.\n' \
+                "${log_leaf}" >&2
+        else
+            printf '%s\n' 'Error: runner log admission failed; its unverified path is retained.' >&2
+        fi
+        return 70
+    fi
 }
 
 # Replace the background Bash subshell with a Python session supervisor. The
@@ -826,6 +891,8 @@ test_runner_terminate_children() {
 # shellcheck disable=SC2120
 test_runner_cleanup() {
     local signal_name=${1:-TERM}
+    local removal_status=0
+    local state
 
     if ((${#TEST_RUNNER_CHILD_PIDS[@]} > 0)); then
         test_runner_terminate_children "${signal_name}" || true
@@ -835,11 +902,27 @@ test_runner_cleanup() {
         return 0
     fi
 
-    if [[ -n ${TEST_RUNNER_LOG_DIR} && -d ${TEST_RUNNER_LOG_DIR} &&
-        ! -L ${TEST_RUNNER_LOG_DIR} ]]; then
-        rm -rf -- "${TEST_RUNNER_LOG_DIR}" || true
+    if [[ -n ${TEST_RUNNER_LOG_DIR} ]]; then
+        if [[ -z ${TEST_RUNNER_LOG_IDENTITY} ]]; then
+            printf '%s\n' 'Error: runner log directory identity is unavailable.' >&2
+            return 70
+        fi
+        state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
+        if [[ ${state} != absent ]]; then
+            rm -rf -- "${TEST_RUNNER_LOG_DIR}" || removal_status=$?
+            if ((removal_status != 0)); then
+                printf 'Error: unable to remove runner log directory (rm status %d).\n' "${removal_status}" >&2
+                return 70
+            fi
+            state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
+            if [[ ${state} != absent ]]; then
+                printf '%s\n' 'Error: runner log directory remains after cleanup.' >&2
+                return 70
+            fi
+        fi
     fi
     TEST_RUNNER_LOG_DIR=''
+    TEST_RUNNER_LOG_IDENTITY=''
     TEST_RUNNER_CHILD_TOKENS=()
     TEST_RUNNER_CHILD_START_TIMES=()
     TEST_RUNNER_KILLED_GROUPS=()
@@ -847,6 +930,23 @@ test_runner_cleanup() {
     TEST_RUNNER_STARTING_CHILD=false
     TEST_RUNNER_DEFERRED_SIGNAL=''
     TEST_RUNNER_DEFERRED_STATUS=''
+}
+
+# EXIT retains an earlier application or signal status. A cleanup failure
+# becomes the verdict only when the rest of the run succeeded.
+test_runner_exit_cleanup() {
+    local status=$?
+    local signal_name=TERM
+
+    trap '' HUP INT TERM
+    trap - EXIT
+    ((status != 130)) || signal_name=INT
+    # Cleanup reports its own error and explicitly handles child and rm status.
+    # shellcheck disable=SC2310
+    if [[ ${TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED} == false ]] && ! test_runner_cleanup "${signal_name}"; then
+        ((status != 0)) || status=70
+    fi
+    exit "${status}"
 }
 
 # Complete non-reentrant child cleanup and preserve the conventional signal
@@ -871,6 +971,9 @@ test_runner_handle_signal() {
 
     trap '' HUP INT TERM
     test_runner_terminate_children "${signal_name}" || true
-    test_runner_cleanup
+    # The selected signal status remains primary if cleanup also reports an error.
+    # shellcheck disable=SC2310
+    test_runner_cleanup || true
+    TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED=true
     exit "${exit_status}"
 }
