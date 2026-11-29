@@ -173,10 +173,6 @@ assert_status_split() {
     ("$@") >"${stdout_file}" 2>"${stderr_file}" || actual=$?
     ASSERT_STDOUT=$(<"${stdout_file}")
     ASSERT_STDERR=$(<"${stderr_file}")
-    if ! rm -rf -- "${temporary_dir}"; then
-        test_error "${label}: unable to remove output-capture directory: ${temporary_dir}"
-    fi
-
     if ((actual != expected)); then
         printf 'FAIL: %s\n' "${label}" >&2
         printf 'Expected status: %d\n' "${expected}" >&2
@@ -185,8 +181,13 @@ assert_status_split() {
         printf ' %q' "$@" >&2
         printf '\nStdout:\n%s\nStderr:\n%s\n' \
             "${ASSERT_STDOUT}" "${ASSERT_STDERR}" >&2
-        exit 1
     fi
+    # Retain the observed command mismatch even when capture cleanup also
+    # fails. An unusable capture directory keeps its harness error status.
+    if ! rm -rf -- "${temporary_dir}"; then
+        test_error "${label}: unable to remove output-capture directory: ${temporary_dir}"
+    fi
+    ((actual == expected)) || exit 1
 }
 
 # Require exact string equality.

@@ -128,6 +128,45 @@ assert_directory_empty "${TARGET}" probe
                     self.assertEqual(result.stderr, "")
         self.assert_foreign_preserved()
 
+    def test_split_capture_reports_command_and_cleanup_failures(self):
+        for command_status, cleanup_fails in ((0, False), (17, False), (0, True), (17, True)):
+            with self.subTest(command_status=command_status, cleanup_fails=cleanup_fails):
+                self.observed.unlink(missing_ok=True)
+                result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- && $3 == "${TMPDIR}"/tmp.* ]] || exit 89
+    printf '%s' "$3" >"${CAPTURE_PATH}"
+    if [[ ${CLEANUP_FAILS} == yes ]]; then return 73; fi
+    command rm "$@"
+}
+capture_witness() {
+    printf 'stdout witness\n'
+    printf 'stderr witness\n' >&2
+    return "${COMMAND_STATUS}"
+}
+assert_status_split 0 probe capture_witness
+printf '%s\n%s\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
+""", env={"COMMAND_STATUS": str(command_status), "CLEANUP_FAILS": "yes" if cleanup_fails else "no",
+          "CAPTURE_PATH": str(self.observed)})
+                expected = 2 if cleanup_fails else int(command_status != 0)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                capture = Path(self.observed.read_text())
+                self.assertEqual(capture.parent, self.tmp)
+                self.assertEqual(capture.exists(), cleanup_fails)
+                self.assertEqual("unable to remove output-capture directory" in result.stderr, cleanup_fails)
+                if command_status:
+                    self.assertIn("Expected status: 0", result.stderr)
+                    self.assertIn("Actual status:   17", result.stderr)
+                    self.assertIn("Stdout:\nstdout witness\nStderr:\nstderr witness", result.stderr)
+                    if cleanup_fails:
+                        self.assertLess(result.stderr.index("Actual status:"), result.stderr.index("TEST ERROR:"))
+                elif cleanup_fails:
+                    self.assertNotIn("Actual status:", result.stderr)
+                else:
+                    self.assertEqual(result.stdout, "stdout witness\nstderr witness\n")
+                    self.assertEqual(result.stderr, "")
+
     def test_owned_root_removes_nested_files_fifo_and_internal_symlink(self):
         result = self.shell(ADMIT_ROOT + """
 mkdir -p "${TEST_ROOT}/nested/deeper"
