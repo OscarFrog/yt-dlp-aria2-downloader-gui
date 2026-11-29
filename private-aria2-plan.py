@@ -1912,7 +1912,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_fd,
         )
-        try:
+        with release_private_resource("workspace directory close", partial(os.close, workspace_fd)):
             root_stat = os.fstat(workspace_fd)
             if (root_stat.st_dev, root_stat.st_ino) != expected:
                 raise PlanError("workspace identity changed; preserving its contents")
@@ -1957,7 +1957,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                             dir_fd=descriptor,
                         )
-                        try:
+                        with release_private_resource("workspace child close", partial(os.close, child_fd)):
                             child_stat = os.fstat(child_fd)
                             if (child_stat.st_dev, child_stat.st_ino) != (metadata.st_dev, metadata.st_ino):
                                 raise PlanError("workspace directory changed; preserving contents")
@@ -1973,8 +1973,6 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                                 if (visible.st_dev, visible.st_ino) != (metadata.st_dev, metadata.st_ino):
                                     raise PlanError("workspace directory changed during cleanup")
                                 os.rmdir(name, dir_fd=descriptor)
-                        finally:
-                            os.close(child_fd)
                     elif stat.S_ISREG(metadata.st_mode):
                         if remove:
                             if not anchored_file_matches(descriptor, name, (metadata.st_dev, metadata.st_ino)):
@@ -1991,8 +1989,6 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                 raise PlanError("workspace changed during cleanup")
             if not kept:
                 os.rmdir(path.name, dir_fd=parent_fd)
-        finally:
-            os.close(workspace_fd)
     return 0
 
 

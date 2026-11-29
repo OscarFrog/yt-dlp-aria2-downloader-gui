@@ -5,9 +5,11 @@ Exercise cross-registry reservation compatibility, admission and cleanup with
 real Bash actors, flock descriptors and deterministic checkpoint barriers.
 """
 
+import errno
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import selectors
@@ -18,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -135,6 +137,128 @@ printf 'ADMITTED|%s\\n' "${RESOURCE_STATE_FILE}"
 IFS= read -r action
 [[ ${action} == exit ]]
 '''
+
+
+class WorkspaceCleanupTests(unittest.TestCase):
+    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+        spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
+        assert spec is not None and spec.loader is not None
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+
+        for level in ('child', 'workspace'):
+            for invalid, close_error in ((False, False), (True, False), (False, True), (True, True)):
+                with (self.subTest(level=level, invalid=invalid, close_error=close_error),
+                      tempfile.TemporaryDirectory() as area, ExitStack() as rescue):
+                    workspace = Path(area) / 'work'
+                    child = workspace / 'nested'
+                    workspace.mkdir(mode=0o700)
+                    child.mkdir(mode=0o700)
+                    marker = child / 'owned'
+                    marker.write_bytes(b'workspace evidence')
+                    if invalid:
+                        child.chmod(0o500)
+                    root_stat = workspace.stat()
+                    objects = {(root_stat.st_dev, root_stat.st_ino): 'workspace',
+                               (child.stat().st_dev, child.stat().st_ino): 'child'}
+                    original_open, original_close = os.open, os.close
+                    inspect_directory = helper.require_private_directory_descriptor
+                    live, opened, closed, duplicates, released = {}, [], [], [], set()
+                    refusals, injected = [], []
+                    close_fault = OSError(errno.EIO, 'injected close')
+
+                    def close_fixture_residue():
+                        for fd, stage in live.items():
+                            try:
+                                current = os.fstat(fd)
+                            except OSError as error:
+                                if error.errno == errno.EBADF:
+                                    continue
+                                raise
+                            if objects.get((current.st_dev, current.st_ino)) == stage:
+                                original_close(fd)
+
+                    rescue.callback(close_fixture_residue)
+
+                    def opening(*args, **kwargs):
+                        fd = original_open(*args, **kwargs)
+                        released.discard(fd)
+                        try:
+                            stat_result = os.fstat(fd)
+                        except BaseException as first:
+                            try:
+                                original_close(fd)
+                            except OSError as secondary:
+                                first.add_note(f'Fixture descriptor close failed (errno {secondary.errno}).')
+                            raise
+                        stage = objects.get((stat_result.st_dev, stat_result.st_ino))
+                        if stage is not None:
+                            live[fd] = stage
+                            opened.append(stage)
+                        return fd
+
+                    def closing(fd):
+                        if fd in released:
+                            duplicates.append(fd)
+                        stage = live.pop(fd, None)
+                        original_close(fd)
+                        if stage is None:
+                            return
+                        released.add(fd)
+                        closed.append(stage)
+                        if close_error and stage == level and not injected:
+                            with self.assertRaises(OSError) as gone:
+                                os.fstat(fd)
+                            self.assertEqual(gone.exception.errno, errno.EBADF)
+                            injected.append(stage)
+                            raise close_fault
+
+                    def inspect(fd):
+                        try:
+                            inspect_directory(fd)
+                        except helper.PlanError as error:
+                            refusals.append(error)
+                            raise
+
+                    argv = [str(HELPER), 'cleanup-workspace', '--path', str(workspace),
+                            '--identity', f'{root_stat.st_dev}:{root_stat.st_ino}']
+                    stderr = io.StringIO()
+                    with (mock.patch.object(os, 'open', side_effect=opening),
+                          mock.patch.object(os, 'close', side_effect=closing),
+                          mock.patch.object(helper, 'require_private_directory_descriptor', side_effect=inspect),
+                          mock.patch.object(helper, 'report_error', wraps=helper.report_error) as report,
+                          mock.patch.object(sys, 'argv', argv), redirect_stderr(stderr)):
+                        status = helper.main()
+                    self.assertEqual(injected, [level] if close_error else [])
+                    self.assertEqual(len(refusals), int(invalid))
+                    self.assertEqual(duplicates, [])
+                    self.assertEqual(live, {})
+                    self.assertCountEqual(closed, opened)
+                    self.assertTrue({'child', 'workspace'} <= set(opened))
+                    preserved = invalid or (close_error and level == 'child')
+                    self.assertEqual(workspace.exists(), preserved)
+                    self.assertEqual(child.exists(), preserved)
+                    self.assertEqual(marker.exists(), preserved)
+                    if preserved:
+                        self.assertEqual(marker.read_bytes(), b'workspace evidence')
+                    if invalid:
+                        self.assertEqual(str(refusals[0]), 'private directory must belong to the current user with mode 0700')
+                        self.assertEqual(status, 65, 'the CLI must preserve the inspection refusal')
+                        report.assert_called_once_with(refusals[0], 'cleanup-workspace')
+                        self.assertIn('CLEANUP_PRESERVED', stderr.getvalue())
+                        notes = getattr(refusals[0], '__notes__', [])
+                        if close_error:
+                            phase = 'workspace child close' if level == 'child' else 'workspace directory close'
+                            self.assertEqual(notes, [f'{phase} also failed (errno {errno.EIO}).'])
+                        else:
+                            self.assertEqual(notes, [])
+                    elif close_error:
+                        self.assertEqual(status, 70)
+                        report.assert_called_once_with(close_fault, 'cleanup-workspace')
+                        self.assertIn('IO_ERROR', stderr.getvalue())
+                    else:
+                        self.assertEqual(status, 0)
+                        report.assert_not_called()
 
 
 class CheckpointVersionTests(unittest.TestCase):
