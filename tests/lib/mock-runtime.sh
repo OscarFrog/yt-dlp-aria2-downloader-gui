@@ -557,6 +557,56 @@ test_mock_runtime_dependencies() {
     local managed_deno_args managed_deno_output
     local -a managed_deno_arguments tls_transport_arguments
 
+    python3 -I -B - "${PROJECT_DIR}/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
+from pathlib import Path
+import subprocess
+import sys
+
+engine = Path(sys.argv[1]).read_text()
+entry = '\nmain "$@"\n'
+assert engine.endswith(entry), "cannot isolate the engine's runtime admission"
+script = engine[:-len(entry)] + r"""
+exec 3>&2
+fixture_version=$1 fixture_backend=$2 fixture_detector=$3 fixture_status=$4
+aria2c() {
+    [[ $# == 1 && $1 == --version ]] || return 97
+    printf '%s\n' version-probe >&3
+    ((fixture_status == 0)) || return "${fixture_status}"
+    printf 'aria2 version %s\nLibraries: %s\n' "${fixture_version}" "${fixture_backend}"
+}
+grep() {
+    if [[ ${fixture_detector} == unavailable ]]; then
+        printf '%s\n' detector-refused >&3
+        return 2
+    fi
+    command grep "$@"
+}
+check_aria2_runtime || exit $?
+printf '%s\n' "${ARIA2_HTTPS_DIRECT_SAFE}"
+"""
+for version, backend, detector, status, expected in (
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.37.0', 'OpenSSL/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0-rc.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
+    ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
+):
+    result = subprocess.run(['bash', '-s', '--', version, backend, detector, str(status)],
+                            input=script, capture_output=True, text=True, timeout=5)
+    case = (version, backend, detector, status)
+    assert result.stderr.count('version-probe\n') == 1, (case, result.stderr)
+    if expected is None:
+        assert result.returncode == 1 and result.stdout == '', (case, result)
+        assert result.stderr == 'version-probe\nError: unable to determine the aria2c version.\n', (case, result.stderr)
+    else:
+        assert (result.returncode, result.stdout) == (0, expected + '\n'), (case, result)
+        permitted = {'version-probe\n'}
+        if detector == 'unavailable':
+            permitted.add('version-probe\ndetector-refused\n')
+        assert result.stderr in permitted, (case, result.stderr)
+PY_ARIA2_VERSION_TEXT
+
     prepare_argument_log 'aria2-gnutls-https-native-fallback'
     assert_status 0 'affected aria2 GnuTLS HTTPS uses native transport' \
         env MOCK_ARIA2_TLS_LIBRARY='GnuTLS/3.8.11' \

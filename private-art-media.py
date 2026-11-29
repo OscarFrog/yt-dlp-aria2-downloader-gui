@@ -255,6 +255,39 @@ def remux_arguments(expected: dict, plan: dict, reference: Path | None = None) -
     return result
 
 
+def finish_media_probe(process, selector, primary: BaseException | None) -> None:
+    failure = primary
+
+    def attempt(phase, operation):
+        nonlocal failure
+        try:
+            operation()
+            return True
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                number = error.errno if isinstance(error, OSError) and type(error.errno) is int else 'unknown'
+                failure.add_note(f'Media probe cleanup also failed during {phase} (errno {number}).')
+            return False
+
+    if selector is not None:
+        attempt('selector-close', selector.close)
+    if process.returncode is None:
+        attempt('kill', process.kill)
+    # The owned Popen may have reported a transient wait or failed first
+    # termination. Keep both reap attempts bounded even if signaling failed.
+    wait = partial(process.wait, timeout=3)
+    if not attempt('wait', wait):
+        if process.returncode is None:
+            attempt('rescue-kill', process.kill)
+        attempt('rescue-wait', wait)
+    if process.stdout is not None:
+        attempt('stdout-close', process.stdout.close)
+    if primary is None and failure is not None:
+        raise failure
+
+
 def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PROBE_BYTES,
                    timeout: int = 15, output_file_limit: int | None = None,
                    watched_outputs: list[Path] | None = None) -> bytes:
@@ -262,12 +295,6 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
     # Restrict only the child's regular-file writes. This helper has no threads.
     child_limit = (partial(resource.setrlimit, resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
                    if output_file_limit is not None else None)
-    process = subprocess.Popen([executable, "-v", "error", *arguments],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               preexec_fn=child_limit)
-    data = bytearray()
-    deadline = time.monotonic() + timeout
-
     def check_output_files() -> None:
         if watched_outputs is not None:
             total = 0
@@ -279,25 +306,32 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
             if total > 64 * 1024 * 1024:
                 raise MediaError("Extracted subtitles exceed the total size limit")
 
+    selector = None
+    primary = None
+    process = subprocess.Popen([executable, "-v", "error", *arguments],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               preexec_fn=child_limit)
     try:
+        data = bytearray()
+        deadline = time.monotonic() + timeout
         if process.stdout is None:
             raise MediaError("Media probe could not be opened")
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while selector.get_map():
-                check_output_files()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise MediaError("Media probe timed out")
-                events = selector.select(min(remaining, 0.5))
-                for key, _ in events:
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise MediaError("Media probe exceeds the size limit")
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while selector.get_map():
+            check_output_files()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MediaError("Media probe timed out")
+            events = selector.select(min(remaining, 0.5))
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise MediaError("Media probe exceeds the size limit")
         try:
             status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as exc:
@@ -305,12 +339,11 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
         if status != 0:
             raise MediaError("Media probe failed")
         check_output_files()
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        if process.stdout is not None:
-            process.stdout.close()
+        finish_media_probe(process, selector, primary)
     return bytes(data)
 
 

@@ -936,7 +936,13 @@ cue count and start/end milliseconds are compared with the independent
 reference after all postprocessing. One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent
 60–1800-second deadline. FFprobe output and time are bounded, with per-stream
-15-second probes under an overall supervised deadline. A/V comparisons use
+15-second probes under an overall supervised deadline. Once probing ends,
+the helper closes its selector and output pipe and attempts to collect its
+direct child. If the first bounded wait fails, it can signal the still-owned
+child again and wait once more. Together these waits may request up to six
+seconds, so a persistent collection failure leaves time for the supervising
+engine to act. Such a failure remains explicit, with any earlier probe error
+preserved. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
 by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
 Tail probes read to EOF from a position near the expected end. Their endpoint

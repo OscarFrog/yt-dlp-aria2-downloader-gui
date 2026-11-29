@@ -227,6 +227,107 @@ class SubtitleReferenceTests(unittest.TestCase):
 
 
 class MediaValidationTests(unittest.TestCase):
+    def test_media_tool_preserves_primary_and_reaps_owned_resources(self):
+        for stage in ('selector-close', 'kill', 'wait', 'stdout-close', 'cleanup-only', 'unconfirmed-wait', 'unconfirmed-live'):
+            with self.subTest(stage=stage), tempfile.TemporaryFile() as owned:
+                first = OSError(errno.ENOSPC, 'private probe input')
+                cleanup_error = OSError(errno.EIO, 'private cleanup input')
+                process = mock.Mock(stdout=mock.Mock(), returncode=None)
+                selector = mock.MagicMock()
+                selector.__enter__.return_value = selector
+                selector.__exit__.side_effect = lambda *_: selector.close()
+                selector.get_map.return_value = {}
+                calls = []
+                waits = []
+                resource = {'alive': True, 'reaped': False, 'selector_closed': False}
+
+                def register(actual, operation):
+                    self.assertIs(actual, process.stdout)
+                    self.assertEqual(operation, MEDIA.selectors.EVENT_READ)
+                    calls.append('register')
+                    if stage != 'cleanup-only':
+                        raise first
+
+                def close_selector():
+                    resource['selector_closed'] = True
+                    calls.append('selector-close')
+                    if stage == 'selector-close':
+                        raise cleanup_error
+
+                def kill():
+                    calls.append('kill')
+                    if stage == 'unconfirmed-live' or (stage == 'kill' and calls.count('kill') == 1):
+                        raise cleanup_error
+                    resource['alive'] = False
+
+                def wait(timeout=None):
+                    calls.append('wait')
+                    waits.append(timeout)
+                    if stage == 'cleanup-only':
+                        resource['alive'] = False
+                    if stage == 'unconfirmed-wait' or (stage == 'wait' and calls.count('wait') == 1):
+                        raise cleanup_error
+                    if resource['alive']:
+                        raise subprocess.TimeoutExpired('owned fixture', timeout)
+                    process.returncode = 0
+                    resource['reaped'] = True
+                    return 0
+
+                def close_stdout():
+                    calls.append('stdout-close')
+                    owned.close()
+                    if stage in ('stdout-close', 'cleanup-only'):
+                        raise cleanup_error
+
+                selector.register.side_effect = register
+                selector.close.side_effect = close_selector
+                process.poll.side_effect = lambda: process.returncode
+                process.kill.side_effect = kill
+                process.wait.side_effect = wait
+                process.stdout.close.side_effect = close_stdout
+                descriptor = owned.fileno()
+                with mock.patch.object(MEDIA.subprocess, 'Popen', return_value=process) as spawn, \
+                        mock.patch.object(MEDIA.selectors, 'DefaultSelector', return_value=selector):
+                    with self.assertRaises(OSError) as result:
+                        MEDIA.run_media_tool('ffprobe', ['-show_streams'])
+                spawn.assert_called_once_with(['ffprobe', '-v', 'error', '-show_streams'],
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=None)
+                self.assertEqual(calls.count('register'), 1)
+                observed = dict(primary=result.exception is (cleanup_error if stage == 'cleanup-only' else first),
+                                selector_closed=resource['selector_closed'], pipe_closed=owned.closed,
+                                child_alive=resource['alive'], reaped=resource['reaped'])
+                self.assertEqual(observed, dict(primary=True, selector_closed=True, pipe_closed=True,
+                                                child_alive=stage == 'unconfirmed-live',
+                                                reaped=stage not in ('unconfirmed-wait', 'unconfirmed-live')))
+                self.assertEqual(calls.count('selector-close'), 1)
+                self.assertEqual(calls.count('stdout-close'), 1)
+                self.assertTrue(owned.closed)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(descriptor)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                cleanup_waits = waits[1:] if stage == 'cleanup-only' else waits
+                self.assertTrue(cleanup_waits)
+                self.assertTrue(all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                                    for value in cleanup_waits), 'An owned-child collection attempt lacks a finite positive deadline')
+                self.assertLessEqual(sum(cleanup_waits), 6, 'Owned-child collection exceeds the total cleanup budget')
+                if stage == 'cleanup-only':
+                    self.assertEqual(calls.count('kill'), 0)
+                    self.assertEqual(len(waits), 2)
+                    self.assertGreater(waits[0], 0)
+                    self.assertLessEqual(waits[0], 15)
+                else:
+                    notes = result.exception.__notes__
+                    phase = {'unconfirmed-wait': 'wait', 'unconfirmed-live': 'kill'}.get(stage, stage)
+                    self.assertIn(f'Media probe cleanup also failed during {phase} (errno {errno.EIO}).', notes)
+                    self.assertNotIn('private', ' '.join(notes))
+                    if stage == 'unconfirmed-live':
+                        self.assertEqual(notes, [f'Media probe cleanup also failed during {p} (errno {e}).'
+                                                 for p, e in [('kill', errno.EIO), ('wait', 'unknown'),
+                                                              ('rescue-kill', errno.EIO), ('rescue-wait', 'unknown')]])
+                if stage in ('kill', 'wait', 'unconfirmed-wait', 'unconfirmed-live'):
+                    self.assertEqual(calls.count('wait'), 2)
+                    self.assertEqual(calls.count('kill'), 2)
+
     def setUp(self) -> None:
         # Provenance is exercised through the real catalogue in the end-to-end
         # qualification. These controls isolate final media validation decisions.

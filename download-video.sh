@@ -677,8 +677,8 @@ check_aria2_runtime() {
     # routing HTTPS through yt-dlp's native transport on affected builds.
     ARIA2_HTTPS_DIRECT_SAFE=true
     compare_versions "${aria2_version}" '1.38.0'
-    if [[ ${VERSION_PARSE_VALID} == true && ${VERSION_AT_LEAST} != true ]] \
-        && grep -Fq 'GnuTLS/' <<<"${aria2_version_output}"; then
+    if [[ ${VERSION_PARSE_VALID} == true && ${VERSION_AT_LEAST} != true &&
+        ${aria2_version_output} == *GnuTLS/* ]]; then
         ARIA2_HTTPS_DIRECT_SAFE=false
     fi
 }
