@@ -2705,7 +2705,8 @@ class PublicationWitnessTests(unittest.TestCase):
                 else:
                     self.assertEqual(channel.request(command), packet['ok'])
                 self.assertEqual(sent.getvalue(), command.encode('ascii') + b'\n')
-                decode.assert_called_once_with(wire, stat=stat_query, generation=generation, snapshot=snapshot)
+                decode.assert_called_once_with(wire, stat=stat_query, generation=generation,
+                                             snapshot=snapshot, sample_command=command)
 
     def test_stat_wire_refuses_ambiguous_or_invalid_shapes(self):
         decode = self.observer._Connection._reply
