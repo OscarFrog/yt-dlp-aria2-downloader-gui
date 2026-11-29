@@ -944,18 +944,25 @@ class Watch:
                     state.update(result)
                     self.last = state
                     operation = 'observation-open'
-                    with self.path.open('a') as stream:
+                    stream = self.path.open('a')
+                    try:
+                        operation = 'observation-serialize'
+                        payload = json.dumps(state) + '\n'
+                        operation = 'observation-write'
+                        stream.write(payload)
+                    except BaseException as error:
+                        self.diagnose(operation, error)
+                        captured = error
+                        raise
+                    finally:
+                        operation = 'observation-close'
                         try:
-                            operation = 'observation-serialize'
-                            payload = json.dumps(state) + '\n'
-                            operation = 'observation-write'
-                            stream.write(payload)
-                        except BaseException as error:
-                            self.diagnose(operation, error)
-                            captured = error
-                            raise
-                        finally:
-                            operation = 'observation-close'
+                            stream.close()
+                        except BaseException as secondary:
+                            if captured is None:
+                                raise
+                            self.diagnose(operation, secondary)
+                            raise captured from secondary
                     operation = 'lock-release'
                 except BaseException as error:
                     if error is not captured:

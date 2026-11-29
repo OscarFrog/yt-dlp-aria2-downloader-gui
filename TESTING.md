@@ -2671,7 +2671,14 @@ The optional paired fields `sampled_state` and `sampled_exiting` describe the
 authenticated task row already read before the failed argument read. The latter
 records the PF_EXITING bit. The pidfd observation is taken after the failure.
 Collecting a child or seeing its pidfd become readable cannot establish the
-contents of the unread portion.
+contents of the unread portion. The deterministic fixtures cover EOF, a read failure
+before any byte, and failures after neutral and URL-bearing prefixes. After
+an observer refusal, the driver polls the owned child and attempts a fresh,
+non-qualifying result observation through its previously admitted directory.
+An unavailable observation stays explicit before rescue.
+A pre-publication cancellation still requires the live remux observation.
+Failure to close the topology stream after a failed write is a secondary
+diagnostic. The first write error remains available to the caller.
 
 The runtime-manager job runs each hardening group once: `validation`,
 `rollback-admission`, `recovery`, `cache-identity` and `transactions`. Each group

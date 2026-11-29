@@ -1670,6 +1670,42 @@ class PublicationCleanupTests(unittest.TestCase):
         self.assertIsNone(state['record_sha256'])
         self.assertFalse(state['result_published'])
 
+    def test_topology_write_and_close_preserve_first_failure(self):
+        first = OSError(errno.ENOSPC, 'private write sentinel')
+        second = OSError(errno.EIO, 'private close sentinel')
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = stream
+        stream.__exit__.side_effect = lambda *_: stream.close()
+        stream.write.side_effect = first
+        stream.close.side_effect = second
+        reader = mock.Mock()
+        reader.sample.return_value = {'result_candidates': []}
+        witness = mock.Mock(parent_fd=None)
+        witness.observe.return_value = {'result_discovered': False, 'result_published': False}
+        diagnostics = CHECK.FailureDiagnostics(self.root)
+        with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostics), mock.patch.object(CHECK.Watch, 'run'):
+            watch = CHECK.Watch(reader, self.root / 'error.topology.jsonl', witness)
+            watch.thread.join(timeout=3)
+        self.assertFalse(watch.thread.is_alive())
+        with mock.patch.object(Path, 'open', autospec=True, return_value=stream) as opened:
+            with self.assertRaises(OSError) as raised:
+                watch.sample()
+            opened.assert_called_once_with(watch.path, 'a')
+        stream.write.assert_called_once()
+        stream.close.assert_called_once_with()
+        self.assertIs(raised.exception, first)
+        self.assertIs(watch.error, first)
+        self.assertIs(raised.exception.__cause__, second)
+        with self.assertRaises(OSError) as sticky:
+            watch.sample()
+        self.assertIs(sticky.exception, first)
+        reader.sample.assert_called_once()
+        events = diagnostics.snapshot()['events']
+        self.assertEqual([(row['kind'], row['operation'], row['errno']) for row in events],
+                         [('initial', 'observation-write', errno.ENOSPC),
+                          ('secondary', 'observation-close', errno.EIO)])
+        self.assertNotIn('sentinel', diagnostics.path.read_text())
+
     def test_short_read_cannot_publish_a_record_with_a_valid_prefix(self):
         expected = self.record.read_bytes()
         self.record.write_bytes(expected + b'unexpected trailing bytes')
@@ -1982,12 +2018,18 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertNotIn('argv-sentinel', json.dumps(published))
 
     def test_fault_measurements_use_only_the_held_parent_and_do_not_commit(self):
+        reader = mock.Mock()
         with mock.patch.object(CHECK.Watch, 'run'):
-            watch = CHECK.Watch(None, self.root / 'error.topology.jsonl', self.witness)
+            watch = CHECK.Watch(reader, self.root / 'error.topology.jsonl', self.witness)
             watch.thread.join(timeout=3)
         self.assertFalse(watch.thread.is_alive())
         original = self.observer.ObservationError(errno.ESRCH)
-        watch.error = original
+        reader.sample.side_effect = original
+        with self.assertRaises(self.observer.ObservationError) as refused:
+            watch.sample()
+        reader.sample.assert_called_once_with(result_engine=self.engine, admitted_result=None)
+        self.assertIs(refused.exception, original)
+        self.assertIs(watch.error, original)
 
         def measure(expected, child):
             packet = CHECK.fault_before_rescue('error', self.child, watch)
@@ -2003,7 +2045,22 @@ class PublicationWitnessTests(unittest.TestCase):
         live = dict(state='running', status=None)
         with mock.patch.object(os, 'open', side_effect=AssertionError('reopened unacquired result parent')):
             measure('parent-not-acquired', live)
-        self.witness.observe(self.state)
+        # A new observation lifetime admits the still-absent record before the
+        # injected error. Later measurements can only use that owned parent.
+        with mock.patch.object(CHECK.Watch, 'run'):
+            watch = CHECK.Watch(self.reader, self.root / 'error.topology.jsonl', self.witness)
+            watch.thread.join(timeout=3)
+        self.assertFalse(watch.thread.is_alive())
+        initial = watch.sample()
+        self.assertIs(initial['result_discovered'], True)
+        self.assertIs(initial['result_published'], False)
+        original = self.observer.ObservationError(errno.ESRCH)
+        with mock.patch.object(self.reader, 'sample', side_effect=original) as injection:
+            with self.assertRaises(self.observer.ObservationError) as refused:
+                watch.sample()
+            injection.assert_called_once_with(result_engine=self.engine, admitted_result=self.record)
+        self.assertIs(refused.exception, original)
+        self.assertIs(watch.last, initial)
         measure('record-absent', live)
         with watch.lock:
             measure('unknown', live)
@@ -2718,6 +2775,27 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertIs(record['passed'], passed, name)
             if name.endswith('main-return.json'):
                 self.assertEqual(record['returned'], 0 if passed else 1)
+
+    def test_missing_current_remux_prevents_cancel_and_preserves_pre_rescue_status(self):
+        label = 'cancel-success-race-00'
+        result = self.run_terminal('zenity', 'race-missing-remux')
+        events = [e for e in result['events'] if e.get('label') == label]
+        self.assertEqual([e for e in events if e['kind'] == 'remux-withheld'],
+                         [dict(kind='remux-withheld', label=label)], 'The remux withdrawal was not injected exactly once')
+        self.assertEqual([e for e in events if e['kind'] == 'remux-precondition'],
+                         [dict(kind='remux-precondition', label=label, admitted=False)],
+                         'The driver must reject the missing live remux before cancellation')
+        self.assertNotIn('unexpected-progress-action', [e['kind'] for e in events],
+                         'The driver attempted cancellation without the live remux')
+        self.assert_terminal_verdict(result, False)
+        summary = result['artifacts']['private/summary.json']
+        self.assertEqual(summary['failure'], 'Scenario qualification failed.')
+        before = result['artifacts'][f'private/{label}.fault-before-rescue.json']
+        after = result['artifacts'][f'private/{label}.after-rescue.json']
+        self.assertEqual((before['qualifying'], before['child']), (False, dict(state='running', status=None)))
+        self.assertEqual((after['qualifying'], after['child']), (False, dict(state='exited', status=143)))
+        self.assertEqual([e for e in events if e['kind'] == 'parent-rescue'], [dict(kind='parent-rescue', label=label)])
+        self.assertLessEqual(before['monotonic_ns'], after['monotonic_ns'])
 
     def test_invalid_secondary_identity_inventories_preserve_the_native_refusal(self):
         module = load_module('secondary_inventories', PROJECT / 'tests/process-observer.py')

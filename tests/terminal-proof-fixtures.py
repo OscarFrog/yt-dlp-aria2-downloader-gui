@@ -134,6 +134,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             return []
 
         def progress_action(self, label, _action):
+            if case == 'race-missing-remux' and label == 'cancel-success-race-00':
+                note('unexpected-progress-action', label=label)
             process = processes[label]
             process.cancelled = True
             process.returncode = process.row['status']
@@ -177,6 +179,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             if (scenario in ('cancel-ffmpeg', 'cancel-success-race') and
                     not process.cancelled and process.row['status'] != 0):
                 live['70000'] = dict(snapshot)
+            if case == 'race-missing-remux' and label == 'cancel-success-race-00' and self.finished == 0:
+                del live['70000']
+                note('remux-withheld', label=label)
             if label == 'open-folder' and not (root / (label + '.viewer-release')).exists():
                 live['70000'] = dict(snapshot)
             value = dict(monotonic_ns=6_000_000_000, live=live, zombies=[], url_in_argv=[], argv_exit_gaps=0)
@@ -343,7 +348,18 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             return process.row['closure_ns'] if process.returncode is None else process.row['exit_ns']
 
         def events(_path, label, complete=False):
-            return events_for(label)
+            rows = events_for(label)
+            if case == 'race-missing-remux' and label == 'cancel-success-race-00' and not processes[label].cancelled:
+                rows = [row for row in rows if row.get('event') not in ('input-action', 'dialog-result', 'race-attempt')]
+            return rows
+
+        if case == 'race-missing-remux':
+            original_require = namespace['require']
+            def require_for_race(value, reason):
+                if current['label'] == 'cancel-success-race-00' and reason == 'Pre-publication race missed live unconfirmed remux':
+                    note('remux-precondition', label=current['label'], admitted=bool(value))
+                return original_require(value, reason)
+            namespace['require'] = require_for_race
 
         def which(name):
             return '/synthetic/' + name

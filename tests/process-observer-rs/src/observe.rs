@@ -1088,6 +1088,55 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_argument_reads_keep_the_refusal_and_only_confirmed_exposure() {
+        use std::io::Cursor;
+        struct End {
+            calls: usize,
+            fault: bool,
+        }
+        impl Read for End {
+            fn read(&mut self, _block: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.fault {
+                    Err(io::Error::from_raw_os_error(ESRCH))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        for (prefix, fault, exposed, expected_attempt) in [
+            (b"fixture\0--flag\0".as_slice(), false, false, 0),
+            (b"".as_slice(), true, false, 1),
+            (b"fixture\0--f".as_slice(), true, false, 2),
+            (b"fixture\0httPs://".as_slice(), true, true, 2),
+        ] {
+            let positive = Cell::new(false);
+            let mut tail = End { calls: 0, fault };
+            let mut bytes = Vec::new();
+            let result = crate::linux::read_arguments(
+                &mut Cursor::new(prefix).chain(&mut tail),
+                &mut bytes,
+                MEMORY_MAX,
+            );
+            assert_eq!(tail.calls, 1, "required EOF or failure was never read");
+            assert_eq!(bytes, prefix);
+            let seen = observe_arguments(&bytes, result, &positive, None);
+            assert_eq!(positive.get(), exposed);
+            if fault {
+                let first = seen.unwrap_err();
+                assert_eq!((first.op, first.errno), ("cmdline_read", ESRCH));
+                let detail = first.cmdline.unwrap();
+                assert_eq!(
+                    (detail.attempt, detail.prefix_bytes),
+                    (expected_attempt, prefix.len())
+                );
+            } else {
+                assert!(!seen.unwrap().found);
+            }
+        }
+    }
+
+    #[test]
     fn engine_projection_requires_complete_post_exec_arguments_and_preserves_positive_prefixes() {
         let query = EngineQuery {
             script: b"/scope/download-video.sh",
