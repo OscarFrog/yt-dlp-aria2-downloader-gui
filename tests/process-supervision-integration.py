@@ -3947,6 +3947,8 @@ while True: signal.pause()
         original_children = module.direct_children
         original_signal = witness.before_signal
         persistent_patches = []
+        unreadable = PermissionError(errno.EACCES, 'controlled HLS census refusal')
+        refused_snapshot = mock.Mock(side_effect=unreadable)
         if corruption == 'peer':
             witness.server_pid += 1
 
@@ -3969,7 +3971,7 @@ while True: signal.pause()
                 persistent_patches.append(patcher)
                 return original_signal(process)
             if corruption == 'unreadable':
-                with mock.patch.object(module.observer, 'snapshot', side_effect=PermissionError('controlled')):
+                with mock.patch.object(module.observer, 'snapshot', refused_snapshot):
                     return original_signal(process)
             return original_signal(process)
 
@@ -4019,6 +4021,10 @@ while True: signal.pause()
             else:
                 self.assertIsNotNone(failure, 'HLS witness accepted an invalid cancellation')
                 self.assertFalse(witness.completed)
+                if corruption == 'unreadable':
+                    refused_snapshot.assert_called_once_with()
+                    self.assertIs(failure, unreadable)
+                    self.assertFalse(observed)
                 if terminal is not None:
                     terminal.assert_called_once()
                     engine_process, stdout, _stderr = terminal.call_args.args

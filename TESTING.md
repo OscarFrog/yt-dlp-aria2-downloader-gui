@@ -771,6 +771,9 @@ required before releasing the fixture-preservation guard. The engine's Popen
 status stays with its owner; orphan collection occurs only after the verdict
 and is not evidence of application reaping. The helper is source-only and does
 not change the engine, retries, FFmpeg generation or production supervision.
+The transient unreadable-identity regression injects a single census refusal
+at the authenticated retry. It checks the exact permission exception and
+that the observer saw no completed cancellation before the refusal.
 Adversarial controls in the existing process-supervision suite cover survivors,
 detached orphans, missing or prematurely stopped producers, omitted signals,
 late inventories and uncertain or replaced identities, alongside valid
