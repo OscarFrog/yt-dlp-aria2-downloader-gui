@@ -1636,7 +1636,10 @@ def parse_identity(value: str) -> tuple[int, int]:
     if not re.fullmatch(r"[0-9]+:[0-9]+", value):
         raise PlanError("invalid recorded filesystem identity")
     device, inode = value.split(":")
-    return int(device), int(inode)
+    try:
+        return int(device), int(inode)
+    except ValueError as exc:
+        raise PlanError("invalid recorded filesystem identity") from exc
 
 
 def publish_media(args: argparse.Namespace) -> int:

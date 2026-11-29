@@ -337,9 +337,8 @@ def owned_descriptor(descriptor: int) -> Iterator[int]:
     """Close once, propagating a close error only when processing succeeded."""
     try:
         yield descriptor
-    except BaseException:
-        with suppress(OSError):
-            os.close(descriptor)
+    except BaseException as primary:
+        TRACKS.close_after_error(descriptor, primary)
         raise
     else:
         os.close(descriptor)
@@ -368,13 +367,15 @@ def read_private_bytes(path: Path) -> bytes:
 def write_private_bytes(path: Path, payload: bytes) -> None:
     if len(payload) > MAX_BYTES:
         raise SubtitleError("Prepared subtitle exceeds the byte limit")
-    parent = TRACKS.private_parent(path)
-    try:
-        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
-    finally:
-        os.close(parent)
+    with owned_descriptor(TRACKS.private_parent(path)) as parent:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with owned_descriptor(os.open(path.name, flags, 0o600, dir_fd=parent)) as descriptor:
+            remaining = memoryview(payload)
+            while remaining:
+                count = os.write(descriptor, remaining)
+                if not count:
+                    raise SubtitleError("Prepared subtitle write made no progress")
+                remaining = remaining[count:]
 
 
 def ffmpeg_convert(binary: str, source: Path, destination: Path) -> bool:

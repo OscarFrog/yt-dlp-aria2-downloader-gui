@@ -389,6 +389,104 @@ else:
                          (before.st_dev, before.st_ino, before.st_mtime_ns))
 
 
+    @staticmethod
+    def close_test_fds(owned, close):
+        while owned:
+            close(owned.pop())
+
+    def test_private_write_keeps_create_refusal_on_parent_close_error(self):
+        target = self.directory / "existing"
+        target.write_bytes(b"untouched")
+        parent = os.open(self.directory, os.O_DIRECTORY)
+        real_open, real_close = os.open, os.close
+        owned = {parent}
+        self.addCleanup(self.close_test_fds, owned, real_close)
+        refusals = []
+        attempts = []
+
+        def opening(*args, **kwargs):
+            try:
+                return real_open(*args, **kwargs)
+            except FileExistsError as error:
+                refusals.append(error)
+                raise
+
+        def closing(fd):
+            attempts.append(fd)
+            real_close(fd)
+            owned.remove(fd)
+            raise OSError(errno.EIO, "secondary")
+
+        with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+              mock.patch.object(os, "open", side_effect=opening),
+              mock.patch.object(os, "close", side_effect=closing),
+              self.assertRaises(OSError) as caught):
+            SUBS.write_private_bytes(target, b"new")
+        self.assertEqual(len(refusals), 1)
+        self.assertIs(caught.exception, refusals[0])
+        self.assertEqual((caught.exception.errno, caught.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(attempts, [parent])
+        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(caught.exception, "__notes__", ())))
+        with self.assertRaises(OSError) as closed:
+            os.fstat(parent)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
+    def test_private_write_observes_short_zero_and_failed_progress(self):
+        for mode in ("short", "zero", "error"):
+            with self.subTest(mode=mode):
+                target = self.directory / mode
+                source = b"abcdef"
+                first = OSError(errno.ENOSPC, "write refused")
+                real_write, real_close = os.write, os.close
+                parent = os.open(self.directory, os.O_DIRECTORY)
+                owned = {parent}
+                self.addCleanup(self.close_test_fds, owned, real_close)
+                writes, attempts = [], []
+
+                def write(fd, data):
+                    owned.add(fd)
+                    writes.append((fd, bytes(data)))
+                    if len(writes) == 1:
+                        return real_write(fd, data[:2])
+                    if mode == "zero":
+                        return 0
+                    if mode == "error":
+                        raise first
+                    return real_write(fd, data)
+
+                def close(fd):
+                    real_close(fd)
+                    owned.remove(fd)
+                    attempts.append(fd)
+                    if fd != parent:
+                        if mode == "error":
+                            raise OSError(errno.EIO, "secondary")
+
+                with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+                      mock.patch.object(os, "write", side_effect=write),
+                      mock.patch.object(os, "close", side_effect=close)):
+                    if mode == "short":
+                        SUBS.write_private_bytes(target, source)
+                    elif mode == "zero":
+                        with self.assertRaisesRegex(SUBS.SubtitleError, "^Prepared subtitle write made no progress$"):
+                            SUBS.write_private_bytes(target, source)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            SUBS.write_private_bytes(target, source)
+                        self.assertIs(caught.exception, first)
+                        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(first, "__notes__", ())))
+                self.assertEqual([data for _, data in writes], [source, source[2:]])
+                fd = writes[0][0]
+                self.assertEqual([number for number, _ in writes], [fd, fd])
+                self.assertNotEqual(fd, parent)
+                self.assertEqual(attempts, [fd, parent])
+                for number in (fd, parent):
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(number)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(target.read_bytes(), source if mode == "short" else source[:2])
+
     def test_zero_exit_empty_srt_is_not_success(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
         self.assertFalse(reference["ffmpeg_webvtt_capable"])

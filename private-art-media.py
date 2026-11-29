@@ -10,6 +10,7 @@ This module is deliberately non-executable and is invoked with python3.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from functools import partial
 import hashlib
@@ -52,9 +53,38 @@ class MediaError(Exception):
     """A public, controlled validation reason without media URLs or paths."""
 
 
+@contextmanager
+def release_media_resource(release, phase: str):
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError as secondary:
+            number = secondary.errno
+            if type(number) is not int or not 1 <= number <= 4095:
+                number = "unknown"
+            primary.add_note(f"Media {phase} close also failed (errno {number}).")
+        raise
+    else:
+        release()
+
+
+@contextmanager
+def private_media_stream(path: Path | str, flags: int, mode: str):
+    """Keep ownership of the descriptor across stream admission and final flush."""
+    if flags & os.O_CREAT:
+        descriptor = os.open(path, flags, 0o600)
+    else:
+        descriptor = os.open(path, flags)
+    with release_media_resource(partial(os.close, descriptor), "descriptor"):
+        handle = os.fdopen(descriptor, mode, closefd=False)
+        with release_media_resource(handle.close, "stream"):
+            yield handle
+
+
 def read_private_json(path: Path) -> dict:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(descriptor, "rb") as handle:
+    with private_media_stream(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
         metadata = os.fstat(handle.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
                 or stat.S_IMODE(metadata.st_mode) & 0o077
@@ -73,8 +103,7 @@ def write_private_json(path: Path, value: dict) -> None:
     data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
     if len(data) > MAX_JSON_BYTES:
         raise MediaError("Probe result exceeds the size limit")
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
+    with private_media_stream(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, "wb") as handle:
         handle.write(data)
 
 
@@ -212,8 +241,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
                 or Path(subtitle_path) != path.parent / f"prepared.{selected['id']}.srt"
                 or entry.get("source_identity") != selected.get("source_identity")):
             raise MediaError("Prepared subtitle path is invalid")
-        descriptor = os.open(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(descriptor, "rb") as handle:
+        with private_media_stream(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
             metadata = os.fstat(handle.fileno())
             if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
                     or stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_size > MAX_JSON_BYTES):
@@ -631,8 +659,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                                watched_outputs=outputs)
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
-                    descriptor = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(descriptor, "rb") as handle:
+                    with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
                         observed = os.fstat(handle.fileno())
                         if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != os.geteuid()
                                 or stat.S_IMODE(observed.st_mode) & 0o077 or observed.st_size > MAX_SUBTITLE_BYTES):

@@ -137,6 +137,49 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_session_presence_requires_a_valid_identity_for_each_census_row(self):
+        module = ProcessTests.supervisor_module()
+        anchor, other = Path('/fixture/101/stat'), Path('/fixture/102/stat')
+        anchor_row = ['Z', '1', '101', '101', *(['0'] * 15), '14']
+        foreign = ['S', '1', '102', '102', *(['0'] * 15), '15']
+        sentinel = ['R', '0', '-1', '-1', *(['0'] * 15), '15']
+        cases = {
+            'foreign': ([foreign, foreign], False),
+            'namespace-zero': ([['S', '0', '0', '0', *foreign[4:]]] * 2, False),
+            'terminal-sentinel': ([sentinel] * 2, True),
+            'sentinel-in-second-scan': ([foreign, sentinel], True),
+            'negative-session': ([[*foreign[:3], '-2', *foreign[4:]]] * 2, True),
+            'missing-start': ([foreign[:4]] * 2, True),
+            'invalid-start': ([[*foreign[:19], 'invalid']] * 2, True),
+        }
+        for case, (rows, must_wait) in cases.items():
+            with self.subTest(case=case):
+                consumed, anchor_events = [], []
+                def read(path):
+                    if path == anchor:
+                        anchor_events.append(("read", anchor_row[19]))
+                        return anchor_row
+                    self.assertEqual(path, other)
+                    self.assertLess(len(consumed), len(rows), 'unexpected extra census read')
+                    value = rows[len(consumed)]
+                    consumed.append(value)
+                    return value
+                def quiescent(pid, start):
+                    self.assertEqual((pid, start), ('101', '14'))
+                    anchor_events.append(('quiescent', start))
+                    return True
+                with (mock.patch.object(module, 'process_paths', return_value=[anchor, other]),
+                      mock.patch.object(module, 'process_stat', side_effect=read),
+                      mock.patch.object(module, 'process_quiescent', side_effect=quiescent)):
+                    observed = module.session_alive(101)
+                self.assertTrue(consumed, 'the controlled foreign row was never reached')
+                if case == 'sentinel-in-second-scan' or not must_wait:
+                    self.assertEqual(consumed, rows, 'the second census was never reached')
+                if not must_wait:
+                    self.assertEqual(anchor_events, [('read', '14'), ('quiescent', '14')] * 2,
+                                     'absence requires both observations of the pinned generation')
+                self.assertEqual(observed, must_wait, 'malformed census must keep the owner waiting')
+
     def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
         module = ProcessTests.hls_witness_module()
         for phase in ('credentials', 'observation', 'blocking', 'wrong-peer', 'accepted'):
@@ -2158,7 +2201,8 @@ while True:
 ''')
         return script
 
-    def supervisor_module(self):
+    @staticmethod
+    def supervisor_module():
         spec = importlib.util.spec_from_file_location(
             'process_supervisor', PROJECT / 'private-process-supervisor.py')
         module = importlib.util.module_from_spec(spec)
@@ -4816,6 +4860,35 @@ exit "$?"
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.sample_consumers()['live'])
 
+    def release_engine_producer(self, engine, consumer):
+        """Bind the command producer while gated, then witness its exit before signaling the engine."""
+        pid = int(self.wait_file('producer', engine))
+        before = self.observer.stat(pid)
+        self.assertIsNotNone(before, 'producer vanished before admission')
+        descriptor = os.pidfd_open(pid)
+        try:
+            current = self.observer.stat(pid)
+            child = self.observer.stat(consumer)
+            self.assertIsNotNone(current, 'producer vanished during admission')
+            self.assertIsNotNone(child, 'consumer vanished during producer admission')
+            self.assertEqual(current['start'], before['start'], 'producer generation changed')
+            self.assertEqual(child['parent'], pid, 'fixture consumer belongs to another producer')
+            self.assertTrue(self.observer.register(pid, before['start']), 'producer marker did not authenticate')
+            self.assertFalse(self.timeout_pidfd_terminal(descriptor), 'producer exited before release')
+            (self.root / 'release-producer').touch(exist_ok=False)
+            self.assertTrue(select.select([descriptor], [], [], 5)[0], 'producer did not exit after release')
+            self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'producer exit was not confirmed')
+            self.assertEqual((self.root / 'producer-released').read_bytes(), b'released',
+                             'producer did not acknowledge its release')
+        except BaseException as primary:
+            try:
+                os.close(descriptor)
+            except OSError as secondary:
+                primary.add_note(f'Producer pidfd close failed: errno={secondary.errno}')
+            raise
+        else:
+            os.close(descriptor)
+
     def engine_case(self, reuse):
         self.child(slow=True)
         source = self.root / 'engine-functions.sh'
@@ -4829,7 +4902,16 @@ trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
 exec {OUTPUT_LOCK_FD}>"$2/lock"
 flock -x "$OUTPUT_LOCK_FD"
-run_supervised_command bash -c 'python3 "$1" & while [[ ! -s $2/ready ]]; do sleep .01; done' bash "$2/consumer.py" "$2"
+run_supervised_command bash -c '
+    printf "%s" "$BASHPID" >"$2/producer.tmp" && mv -T -- "$2/producer.tmp" "$2/producer" || exit 125
+    python3 "$1" &
+    deadline=$((SECONDS + 15))
+    while [[ ! -e $2/release-producer ]]; do
+        ((SECONDS < deadline)) || exit 125
+        sleep .01
+    done
+    printf released >"$2/producer-released" || exit 125
+' bash "$2/consumer.py" "$2"
 status=$DOWNLOAD_STATUS
 # This marker represents the first resource mutation allowed by quiescence.
 rm -- "$2/resource"
@@ -4837,10 +4919,9 @@ printf '%s\\n' "$status" >"$2/cleaned"
 exit "$status"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(reuse).lower()])
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
         self.sample_consumers()
-        # The producer wrapper exited; the consumer still owns its descriptor.
-        time.sleep(.15)
+        self.release_engine_producer(p, consumer)
         self.assertIsNone(p.poll(), 'wrapper exit incorrectly authorized engine cleanup')
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)

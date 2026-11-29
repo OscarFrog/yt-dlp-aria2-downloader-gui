@@ -1500,6 +1500,28 @@ for limits, expected_errno in (((), None), ((0,), errno.EIO), ((3,), None),
                               ((3, 2), None), ((3, 0), errno.EIO)):
     check_probe_writes(limits, expected_errno)
 
+# A decimal spelling can satisfy the identity grammar and still exceed the
+# interpreter's conversion limit. The CLI must reject either component before
+# changing the source file or creating a destination entry.
+identity_source, identity_output, identity_args = prepare("decimal-identity")
+source_contents = identity_source.read_bytes()
+source_inode = identity(identity_source)
+digit_limit = sys.int_info.str_digits_check_threshold
+long_field = "9" * (digit_limit + 1)
+for option, invalid in (("--output-identity", long_field + ":1"),
+                        ("--source-identity", "1:" + long_field)):
+    argv = [sys.executable, "-I", "-B", "-X", f"int_max_str_digits={digit_limit}",
+            str(Path(sys.argv[1]).resolve()), "publish-media",
+            "--source", str(identity_source), "--source-identity", identity_args.source_identity,
+            "--output-dir", str(identity_output), "--output-identity", identity_args.output_identity]
+    argv[argv.index(option) + 1] = invalid
+    result = subprocess.run(argv, capture_output=True, timeout=10)
+    assert result.returncode == 65 and not result.stdout, option
+    assert b"invalid recorded filesystem identity" in result.stderr and b"Traceback" not in result.stderr, option
+    assert identity(identity_source) == source_inode and identity_source.read_bytes() == source_contents
+    assert not list(identity_output.iterdir())
+assert module.parse_identity("0007:0009") == (7, 9)
+
 # Validate the reader's two owners separately. A failed fdopen of a real
 # directory leaves its input descriptor open on the supported platform.
 json_input = root / "private-read.json"

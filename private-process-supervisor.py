@@ -59,6 +59,8 @@ def session_alive(session: int) -> bool:
                     fields = process_stat(path)
                 except FileNotFoundError:
                     continue
+                if not fields[3].isdecimal() or not fields[19].isdecimal():
+                    return True
                 if int(fields[3]) == session:
                     if not process_quiescent(path.parent.name, fields[19]):
                         return True

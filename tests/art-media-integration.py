@@ -86,6 +86,20 @@ def aac_declared_end_matches_packets(before: dict, after: dict, packet_pts: list
     return any(abs(declared - candidate) <= allowance for candidate in candidates)
 
 
+def close_test_media_residue(descriptor: int, acquired: os.stat_result) -> bool:
+    """Only reclaim this fixture's recorded object when it still occupies the slot."""
+    try:
+        current = os.fstat(descriptor)
+    except OSError as error:
+        if error.errno == errno.EBADF:
+            return False
+        raise
+    if not os.path.samestat(acquired, current):
+        return False
+    os.close(descriptor)
+    return True
+
+
 class DecimalValueTests(unittest.TestCase):
     def test_duration_tag_decimal_fields_and_fallback(self) -> None:
         for value in ("00:01:02", "٠٠:٠١:٠٢", "００:０１:０２"):
@@ -773,6 +787,124 @@ class MediaValidationTests(unittest.TestCase):
         self.assertFalse(aac_declared_end_matches_packets(before, normalized, timestamps, allowance))
         for declared_end in ("1", "1.021"):
             self.assertTrue(aac_declared_end_matches_packets(before, dict(normalized, declared_end=declared_end), timestamps, allowance))
+
+    def test_directory_refusal_releases_the_media_input_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_open = os.open
+            claimed = []
+
+            def owned_open(path, flags, *args):
+                self.assertEqual(Path(path), root)
+                descriptor = real_open(path, flags, *args)
+                claimed.append((descriptor, os.fstat(descriptor)))
+                return descriptor
+
+            try:
+                with mock.patch.object(MEDIA.os, "open", side_effect=owned_open):
+                    with self.assertRaises(IsADirectoryError) as caught:
+                        MEDIA.read_private_json(root)
+                self.assertEqual(caught.exception.errno, errno.EISDIR)
+                self.assertEqual(len(claimed), 1)
+                with self.assertRaises(OSError) as released:
+                    os.fstat(claimed[0][0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for descriptor, acquired in claimed:
+                    close_test_media_residue(descriptor, acquired)
+
+    def test_media_fixture_preserves_a_reused_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            other = root / "other"
+            other.write_bytes(b"fixture")
+            with other.open("rb") as replacement:
+                descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                original = os.fstat(descriptor)
+                cleanup_identity = original
+                try:
+                    updated = os.fstat(replacement.fileno())
+                    os.dup2(replacement.fileno(), descriptor)
+                    cleanup_identity = updated
+                    self.assertFalse(close_test_media_residue(descriptor, original))
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), os.fstat(replacement.fileno())))
+                finally:
+                    close_test_media_residue(descriptor, cleanup_identity)
+
+    def test_media_stream_preserves_io_and_close_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for operation, faults in (("read", {"io", "stream", "descriptor"}),
+                                      ("write", {"io", "stream", "descriptor"}),
+                                      ("write", {"stream", "descriptor"}),
+                                      ("read", {"descriptor"}),
+                                      ("write", {"io", "stream"})):
+                with self.subTest(operation=operation, faults=sorted(faults)):
+                    path = Path(directory) / f"{operation}-{'-'.join(sorted(faults))}"
+                    if operation == "read":
+                        path.write_bytes(b"{}")
+                        path.chmod(0o600)
+                    real_fdopen, real_close = os.fdopen, os.close
+                    claimed, observed = [], []
+                    errors = {"io": OSError(errno.ENOSPC, "fixture"),
+                              "stream": OSError(errno.EIO, "fixture"),
+                              "descriptor": OSError(errno.EBUSY, "fixture")}
+
+                    if faults == {"io", "stream"}:
+                        errors["stream"] = OSError("untrusted fixture", "must stay private")
+
+                    def stream(fd, mode, **kwargs):
+                        claimed.append((fd, os.fstat(fd)))
+                        self.assertEqual(mode, "rb" if operation == "read" else "wb")
+                        handle = real_fdopen(fd, mode, **kwargs)
+                        owner = mock.MagicMock(wraps=handle)
+                        owner.__enter__.return_value = owner
+
+                        def close_stream():
+                            observed.append("stream")
+                            handle.close()
+                            if "stream" in faults:
+                                raise errors["stream"]
+
+                        def do_io(*args):
+                            observed.append("io")
+                            if "io" in faults:
+                                raise errors["io"]
+                            return getattr(handle, operation)(*args)
+
+                        owner.close.side_effect = close_stream
+                        owner.__exit__.side_effect = lambda *_exc: close_stream()
+                        getattr(owner, operation).side_effect = do_io
+                        return owner
+
+                    def close_descriptor(fd):
+                        self.assertEqual([entry[0] for entry in claimed], [fd])
+                        observed.append("descriptor")
+                        real_close(fd)
+                        if "descriptor" in faults:
+                            raise errors["descriptor"]
+
+                    try:
+                        with mock.patch.object(MEDIA.os, "fdopen", side_effect=stream), \
+                                mock.patch.object(MEDIA.os, "close", side_effect=close_descriptor):
+                            with self.assertRaises(OSError) as caught:
+                                if operation == "read":
+                                    MEDIA.read_private_json(path)
+                                else:
+                                    MEDIA.write_private_json(path, {})
+                        phases = [phase for phase in ("io", "stream", "descriptor") if phase in faults]
+                        self.assertIs(caught.exception, errors[phases[0]])
+                        self.assertEqual(observed, ["io", "stream", "descriptor"])
+                        notes = {"stream": "unknown" if faults == {"io", "stream"} else errno.EIO,
+                                 "descriptor": errno.EBUSY}
+                        self.assertEqual(getattr(caught.exception, "__notes__", []), [
+                            f"Media {phase} close also failed (errno {notes[phase]})." for phase in phases[1:]
+                        ])
+                        with self.assertRaises(OSError) as released:
+                            os.fstat(claimed[0][0])
+                        self.assertEqual(released.exception.errno, errno.EBADF)
+                    finally:
+                        for descriptor, acquired in claimed:
+                            close_test_media_residue(descriptor, acquired)
 
     def test_private_json_refuses_symlinks_and_public_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
