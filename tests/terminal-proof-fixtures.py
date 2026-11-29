@@ -334,6 +334,14 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             current['gates'] = caller.f_locals['gates']
             return original_wait(predicate, message, watch, timeout)
 
+        def monotonic_ns():
+            # The injected events share a per-trial clock with the coordinator.
+            # Advancing to exit depends on the synthetic child actually stopping.
+            process = processes.get(current['label'])
+            if process is None:
+                return 0
+            return process.row['closure_ns'] if process.returncode is None else process.row['exit_ns']
+
         def events(_path, label, complete=False):
             return events_for(label)
 
@@ -371,7 +379,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             shutil=types.SimpleNamespace(which=which, copyfileobj=shutil.copyfileobj),
             http=types.SimpleNamespace(server=types.SimpleNamespace(ThreadingHTTPServer=Server)),
             threading=types.SimpleNamespace(Thread=Thread, Event=Gate),
-            time=types.SimpleNamespace(monotonic=time.monotonic, monotonic_ns=lambda: 6_000_000_000,
+            time=types.SimpleNamespace(monotonic=time.monotonic, monotonic_ns=monotonic_ns,
                                        sleep=sleep),
             os=types.SimpleNamespace(**{**vars(os), 'environ': {'PATH': '/usr/bin:/bin'},
                                        'pidfd_open': lambda _pid: 70000, 'close': close}),
