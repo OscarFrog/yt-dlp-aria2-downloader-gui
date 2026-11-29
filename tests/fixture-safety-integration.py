@@ -246,6 +246,56 @@ exit "${status}"
                     self.assertEqual(result.stderr, "")
                     self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_symbolic_link_assertion_compares_every_target_byte(self):
+        link = os.fsencode(self.base / 'link')
+        all_bytes = bytes(range(1, 256)) + b'.\n'
+        command = 'source "$1"; assert_link_target "$2" "$3" probe'
+        for actual, expected, status in (
+            (b'one', b'one', 0), (b'other', b'one', 1),
+            (b'one\n', b'one', 1), (b'one\n\n', b'one', 1),
+            (b'one\n', b'one\n', 0), (b'one.', b'one.', 0),
+            (all_bytes, all_bytes, 0), (all_bytes, all_bytes[:-1], 1),
+            (None, b'one', 1),
+        ):
+            with self.subTest(actual=actual, expected=expected):
+                if actual is not None:
+                    os.symlink(actual, link)
+                    self.assertEqual(os.readlink(link), actual)
+                try:
+                    result = subprocess.run(
+                        ['bash', '-c', command, 'test', SOURCE_ROOT / 'tests/lib/assert.sh', link, expected],
+                        cwd=self.checkout, env=self.environment, capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stdout, b'')
+                    if status == 0:
+                        self.assertEqual(result.stderr, b'')
+                    elif actual is None:
+                        self.assertIn(b'probe: unable to read link', result.stderr)
+                    else:
+                        self.assertIn(b'probe: expected ', result.stderr)
+                finally:
+                    if actual is not None:
+                        os.unlink(link)
+
+    def test_symbolic_link_assertion_retains_a_read_failure_after_output(self):
+        link = self.base / 'link'
+        link.symlink_to('one')
+        result = self.shell(r'''
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+readlink() {
+    command readlink "$@" || return
+    printf '%s' invoked >"${OBSERVED_ROOT}"
+    return 37
+}
+assert_link_target "${LINK}" one probe
+''', env={'LINK': str(link)})
+        self.assertEqual(self.observed.read_text(), 'invoked')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('probe: unable to read link ', result.stderr)
+        self.assertIn('(status 37)', result.stderr)
+
     def test_split_capture_reports_command_and_cleanup_failures(self):
         for command_status, cleanup_fails in ((0, False), (17, False), (0, True), (17, True)):
             with self.subTest(command_status=command_status, cleanup_fails=cleanup_fails):

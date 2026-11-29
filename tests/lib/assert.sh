@@ -62,8 +62,12 @@ assert_link_target() {
     local label=$3
     local actual_target=''
 
-    if ! actual_target=$(readlink -- "${link_path}"); then
-        fail "${label}: unable to read link ${link_path}"
+    # Command substitution strips trailing newlines. Append a non-newline byte
+    # only after a successful read and remove that one byte before comparing.
+    if actual_target=$(readlink -n -- "${link_path}" && printf '.'); then
+        actual_target=${actual_target%.}
+    else
+        fail "${label}: unable to read link ${link_path} (status $?)"
     fi
     [[ ${actual_target} == "${expected_target}" ]] \
         || fail "${label}: expected ${expected_target}, found ${actual_target}"

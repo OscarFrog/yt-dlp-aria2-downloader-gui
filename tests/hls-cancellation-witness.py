@@ -359,7 +359,15 @@ class CancellationWitness:
             raise AssertionError('HLS cancellation did not preserve status 143')
         if not self.quiescent():
             raise AssertionError('HLS cancellation left an active or uncertain consumer')
-        if self.result.exists() or list(self.output.glob('*.mkv')):
+        try:
+            self.result.lstat()
+        except FileNotFoundError:
+            # A failed directory observation cannot prove that no media exists.
+            with os.scandir(self.output) as entries:
+                published = any(entry.name.endswith('.mkv') for entry in entries)
+        else:
+            published = True
+        if published:
             raise AssertionError('HLS cancellation published a successful result')
         if b'Download completed successfully.' in stdout + stderr:
             raise AssertionError('HLS cancellation reported a successful download')

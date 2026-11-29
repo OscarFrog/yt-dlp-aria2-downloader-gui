@@ -247,6 +247,158 @@ class ObservationFailureTests(unittest.TestCase):
                     identity.assert_called_with(27)
                     channel.process.stdin.write.assert_called_with(b'QUIESCENT 27 5\n')
 
+    def test_hls_cancellation_requires_observed_absence_of_publication(self):
+        module = ProcessTests.hls_witness_module()
+        for case in ('clear', 'result', 'dangling-result', 'media', 'result-unreadable', 'output-unreadable', 'output-partial', 'missing-output'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                witness = module.CancellationWitness.__new__(module.CancellationWitness)
+                witness.completed = False
+                witness.consumer = (72, 4)
+                witness.descendants_at_signal = (witness.consumer,)
+                witness.quiescent = mock.Mock(return_value=True)
+                witness.result = root / 'result'
+                witness.output = root / 'output'
+                if case != 'missing-output':
+                    witness.output.mkdir(mode=0o700)
+                if case in ('result', 'result-unreadable'):
+                    witness.result.write_bytes(b'fixture result')
+                if case == 'dangling-result':
+                    witness.result.symlink_to('absent-fixture')
+                if case in ('media', 'output-unreadable', 'output-partial'):
+                    (witness.output / 'final.mkv').write_bytes(b'fixture media')
+                if case == 'output-partial':
+                    (witness.output / 'first.partial').touch()
+                saved, missing = root / 'saved', root / 'missing'
+                saved.write_bytes(b'fixture fragment')
+                denied = OSError(errno.EIO, 'private fixture read')
+                calls = []
+
+                def checked(original, kind):
+                    def observe(path, *args, **kwargs):
+                        if ((case == 'result-unreadable' and kind == 'result' and Path(path) == witness.result)
+                                or (case == 'output-unreadable' and kind == 'output' and Path(path) == witness.output)):
+                            calls.append(kind)
+                            raise denied
+                        if case == 'output-partial' and kind == 'output' and Path(path) == witness.output:
+                            @contextmanager
+                            def partial():
+                                with original(path, *args, **kwargs) as entries:
+                                    first = next(entry for entry in entries if entry.name == 'first.partial')
+                                    def remaining():
+                                        calls.append('first entry')
+                                        yield first
+                                        calls.append('read refused')
+                                        raise denied
+                                    yield remaining()
+                            return partial()
+                        return original(path, *args, **kwargs)
+                    return observe
+
+                with mock.patch.object(os, 'stat', checked(os.stat, 'result')), \
+                        mock.patch.object(os, 'lstat', checked(os.lstat, 'result')), \
+                        mock.patch.object(os, 'scandir', checked(os.scandir, 'output')):
+                    def finish():
+                        witness.verify_completed(SimpleNamespace(returncode=143), b'', b'')
+
+                    if case == 'clear':
+                        finish()
+                    elif case in ('result-unreadable', 'output-unreadable', 'output-partial'):
+                        with self.assertRaises(OSError) as caught:
+                            finish()
+                        self.assertIs(caught.exception, denied)
+                    elif case == 'missing-output':
+                        with self.assertRaises(FileNotFoundError) as caught:
+                            finish()
+                        self.assertEqual((caught.exception.errno, caught.exception.filename),
+                                         (errno.ENOENT, str(witness.output)))
+                    else:
+                        with self.assertRaisesRegex(AssertionError, '^HLS cancellation published a successful result$'):
+                            finish()
+                expected_calls = [case.split('-')[0]] if case.endswith('unreadable') else []
+                if case == 'output-partial':
+                    expected_calls = ['first entry', 'read refused']
+                self.assertEqual(calls, expected_calls)
+                self.assertIs(witness.completed, case == 'clear')
+                witness.quiescent.assert_called_once_with()
+                witness.restore_fragment(saved, missing)
+                self.assertEqual(saved.exists(), case != 'clear')
+                self.assertEqual(missing.exists(), case == 'clear')
+
+    def test_observer_build_directory_close_preserves_the_build_verdict(self):
+        module_spec = importlib.util.spec_from_file_location('observer_build_case', PROJECT / 'tests/observer_build.py')
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+        for case in ('cached', 'open', 'lock', 'lock-close', 'cargo', 'cargo-close', 'close'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as private:
+                module.observer_binary.cache_clear()
+                target = Path(private)
+                binary = target / 'release' / module.OUTPUT
+                if not case.startswith('cargo'):
+                    binary.parent.mkdir()
+                    binary.touch(mode=0o700)
+                phases = []
+                handles = []
+                primary = PermissionError(errno.EACCES, 'controlled qualification operation')
+                secondary = OSError(errno.EIO, 'controlled directory close')
+
+                def open_target(path, flags):
+                    phases.append('open')
+                    self.assertEqual((path, flags), (target, os.O_DIRECTORY | os.O_NOFOLLOW))
+                    if case == 'open':
+                        raise primary
+                    handles.append(os.open(path, flags))
+                    return handles[-1]
+
+                def lock_target(descriptor, operation):
+                    phases.append('lock')
+                    self.assertEqual((descriptor, operation), (handles[-1], module.fcntl.LOCK_EX))
+                    if case.startswith('lock'):
+                        raise primary
+
+                def build(*args):
+                    phases.append('cargo')
+                    self.assertEqual(args, ('build', '--frozen', '--release', '--manifest-path',
+                                            str(module.CRATE / 'Cargo.toml')))
+                    raise primary
+
+                def close_target(descriptor):
+                    phases.append('close')
+                    self.assertEqual(handles, [descriptor])
+                    os.close(descriptor)
+                    if case.endswith('close'):
+                        raise secondary
+
+                controlled_os = SimpleNamespace(open=open_target, close=close_target, access=os.access,
+                                                geteuid=os.geteuid, X_OK=os.X_OK,
+                                                O_DIRECTORY=os.O_DIRECTORY, O_NOFOLLOW=os.O_NOFOLLOW)
+                try:
+                    with mock.patch.object(module, 'os', controlled_os), \
+                            mock.patch.object(module, 'build_directory', return_value=target), \
+                            mock.patch.object(module, 'cargo', side_effect=build), \
+                            mock.patch.object(module.fcntl, 'flock', side_effect=lock_target):
+                        if case == 'cached':
+                            self.assertEqual(module.observer_binary(), binary)
+                        else:
+                            with self.assertRaises(OSError) as caught:
+                                module.observer_binary()
+                            self.assertIs(caught.exception, secondary if case == 'close' else primary)
+                            expected = ['qualification build directory close also failed'] if case in ('lock-close', 'cargo-close') else []
+                            self.assertEqual(getattr(caught.exception, '__notes__', []), expected)
+                    expected_steps = ['open'] if case == 'open' else ['open', 'lock']
+                    if case.startswith('cargo'):
+                        expected_steps.append('cargo')
+                    if case != 'open':
+                        expected_steps.append('close')
+                    self.assertEqual(phases, expected_steps)
+                    if handles:
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(handles[0])
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
+                finally:
+                    if handles and 'close' not in phases:
+                        os.close(handles[0])
+
     def test_hls_generation_admission_owns_each_pidfd_once(self):
         module = ProcessTests.hls_witness_module()
         for state in ('accepted', 'absent', 'replaced', 'observation-error', 'observation-and-close-error'):
@@ -4075,6 +4227,7 @@ while True: signal.pause()
             return children
 
         module.direct_children = engine_children
+        (self.root / 'output').mkdir(mode=0o700)
         witness = module.CancellationWitness(
             self.root, '/hls/missing.ts', str(native), os.getpid(), token=self.token)
         stopping = threading.Event()
@@ -4134,9 +4287,16 @@ while True: signal.pause()
         observed, failure, result = [], None, None
         original_children = module.direct_children
         original_signal = witness.before_signal
-        persistent_patches = []
         unreadable = PermissionError(errno.EACCES, 'controlled HLS census refusal')
         refused_snapshot = mock.Mock(side_effect=unreadable)
+        shutdown_error = PermissionError(errno.EACCES, 'controlled HLS shutdown census refusal')
+        refused_shutdown = mock.Mock(side_effect=shutdown_error)
+        real_quiescent = mock.Mock(wraps=witness.quiescent)
+
+        def observe_shutdown():
+            with mock.patch.object(module.observer, 'snapshot', refused_shutdown):
+                return real_quiescent()
+
         if corruption == 'peer':
             witness.server_pid += 1
 
@@ -4153,10 +4313,8 @@ while True: signal.pause()
                 with mock.patch.object(module, 'identity', side_effect=changed):
                     return original_signal(process)
             if corruption == 'persistent-unreadable':
-                patcher = mock.patch.object(module.observer, 'snapshot',
-                                            side_effect=PermissionError('controlled'))
-                patcher.start()
-                persistent_patches.append(patcher)
+                patches.enter_context(mock.patch.object(module.observer, 'snapshot', refused_snapshot))
+                patches.enter_context(mock.patch.object(witness, 'quiescent', observe_shutdown))
                 return original_signal(process)
             if corruption == 'unreadable':
                 with mock.patch.object(module.observer, 'snapshot', refused_snapshot):
@@ -4182,9 +4340,6 @@ while True: signal.pause()
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
                     failure = error
-            for patcher in persistent_patches:
-                patcher.stop()
-            persistent_patches.clear()
             if restore_mutation:
                 witness.restore_fragment = lambda saved, missing: Path(saved).rename(missing)
             witness.restore_fragment(self.root / 'saved-fragment', self.root / 'restored-fragment')
@@ -4239,6 +4394,11 @@ while True: signal.pause()
                     self.assertTrue(alive, 'negative control was rescued before its verdict')
                     self.assertTrue(preservation, 'live consumer lost fixture preservation')
             if corruption == 'persistent-unreadable':
+                self.assertTrue(refused_snapshot.called, 'initial census injection was not reached')
+                self.assertIs(failure, unreadable, 'initial census refusal did not remain primary')
+                self.assertTrue(real_quiescent.called, 'bounded engine cleanup never reached the quiescence check')
+                self.assertTrue(refused_shutdown.called, 'the shutdown quiescence check did not sample the refused census')
+                self.assertEqual(observed, [], 'cancellation was reported after the refused census')
                 self.assertTrue(preservation, 'uncertain identity lost fixture preservation')
             if mode == 'unforwarded':
                 self.assertFalse((self.root / 'consumer-term').exists())
@@ -4260,8 +4420,6 @@ while True: signal.pause()
         finally:
             prior = sys.exception()
             with module.cleanup_steps(prior) as attempt:
-                for patcher in persistent_patches:
-                    attempt('observer patch', patcher.stop)
                 attempt('barrier stop', stopping.set)
                 attempt('witness close', lambda: witness.close(primary=prior))
                 attempt('barrier join', server.join, 3)
