@@ -2279,14 +2279,16 @@ class PublicationWitnessTests(unittest.TestCase):
         pid = self.child.pid
         refusal = dict(errno=errno.EINVAL, operation='protocol', phase='protocol',
                        source='unknown', pid=0, tid=0, start=0, task_start=0)
-        for command, packet, stat_query, generation in (
-                (f'STAT {pid} GENERATION', {'ok': self.identity['start']}, True, True),
-                (f'STAT {pid}', {'ok': self.identity}, True, False),
-                (f'TOKEN {pid} 583d79', {'ok': False}, False, False),
-                (f'TOKEN {pid} GENERATION', {'error': refusal}, False, False)):
-            stream = io.BytesIO((json.dumps(packet) + '\n').encode())
-            with self.subTest(command=command), \
-                    mock.patch.object(channel, 'process', stdin=io.BytesIO(), stdout=stream), \
+        for command, packet, stat_query, generation, snapshot in (
+                (f'STAT {pid} GENERATION', {'ok': self.identity['start']}, True, True, False),
+                (f'STAT {pid}', {'ok': self.identity}, True, False, False),
+                (f'TOKEN {pid} 583d79', {'ok': False}, False, False, False),
+                (f'TOKEN {pid} GENERATION', {'error': refusal}, False, False, False),
+                ('SNAPSHOT', {'ok': {str(pid): self.identity}}, False, False, True),
+                (f'TOKEN {pid} SNAPSHOT', {'error': refusal}, False, False, False)):
+            wire = (json.dumps(packet) + '\n').encode()
+            with self.subTest(command=command), io.BytesIO(wire) as stream, io.BytesIO() as sent, \
+                    mock.patch.object(channel, 'process', stdin=sent, stdout=stream), \
                     mock.patch.object(channel, '_reply', wraps=channel._reply) as decode:
                 if 'error' in packet:
                     with self.assertRaises(self.observer.ObservationError) as caught:
@@ -2294,7 +2296,8 @@ class PublicationWitnessTests(unittest.TestCase):
                     self.assertEqual(caught.exception.errno, errno.EINVAL)
                 else:
                     self.assertEqual(channel.request(command), packet['ok'])
-                self.assertEqual(decode.call_args.kwargs, dict(stat=stat_query, generation=generation))
+                self.assertEqual(sent.getvalue(), command.encode('ascii') + b'\n')
+                decode.assert_called_once_with(wire, stat=stat_query, generation=generation, snapshot=snapshot)
 
     def test_stat_wire_refuses_ambiguous_or_invalid_shapes(self):
         decode = self.observer._Connection._reply
