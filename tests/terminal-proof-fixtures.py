@@ -451,6 +451,29 @@ def run_multi(source, case, root):
     binary = root / 'tool'
     binary.write_bytes(b'synthetic-tool')
     processes = {}
+    startup = case in ('launch-observer-error', 'launch-log-error', 'launch-popen-and-log-error',
+                       'launch-register-error', 'launch-register-and-log-error')
+    launch_trace = dict(faults=[], direct_rescues=0, primary_identity=False, secondary_close_identity=False)
+    saved_fd = None
+    observer_fault = OSError(errno.EMFILE, 'fixture observer')
+    popen_fault = PermissionError(errno.EACCES, 'fixture spawn')
+    log_fault = OSError(errno.EIO, 'fixture close')
+    register_fault = OSError(errno.ENOSPC, 'fixture registration')
+    original_open = Path.open
+
+    def open_log(path, *args, **kwargs):
+        nonlocal saved_fd
+        stream = original_open(path, *args, **kwargs)
+        if not startup or path.name != 'cycle0-A.log' or args != ('wb',):
+            return stream
+        saved_fd = stream.fileno()
+        class Log:
+            def close(self):
+                stream.close()
+                if case in ('launch-log-error', 'launch-popen-and-log-error', 'launch-register-and-log-error'):
+                    launch_trace['faults'].append('log')
+                    raise log_fault
+        return Log()
     server = None
     child_pid = 900001
     child_start = 222
@@ -515,6 +538,9 @@ def run_multi(source, case, root):
     class Process:
         def __init__(self, args, *, env, **kwargs):
             self.label = env['FIXTURE_LABEL']
+            if case == 'launch-popen-and-log-error':
+                launch_trace['faults'].append('popen')
+                raise popen_fault
             self.pid = 810000 + len(processes)
             self.env = env
             self.returncode = None
@@ -538,6 +564,9 @@ def run_multi(source, case, root):
         def poll(self):
             return self.returncode
         def release(self):
+            if startup:
+                # Opening a transfer gate is independent of stopping this owned actor.
+                return
             if self.returncode is not None:
                 return
             if self.env.get('FIXTURE_SLOW_REMUX'):
@@ -547,6 +576,9 @@ def run_multi(source, case, root):
             self.returncode = 0
             server.values['active'].discard(self.label)
         def send_signal(self, number):
+            if startup:
+                assert number == signal.SIGTERM and self.returncode is None
+                launch_trace['direct_rescues'] += 1
             if self.label == 'stopping-owner' and child_state == 'T':
                 self.cancel_pending = True
                 return
@@ -560,18 +592,31 @@ def run_multi(source, case, root):
 
     class Observer:
         def __init__(self, token):
-            self.process = next(reversed(processes.values()))
-            self.known = {self.process.pid: 111}
+            if case == 'launch-observer-error':
+                launch_trace['faults'].append('observer')
+                raise observer_fault
+            self.token = token
+            self.process = None
+            self.known = {}
             self.external = set()
             self.error = None
             self.leaks = set()
             self.finished_samples = 0
         def child(self, process):
-            if process is not self.process:
+            if (self.process is not None or processes.get(process.label) is not process or
+                    process.env['YTDLP_QUALIFICATION_TOKEN'] != self.token):
                 raise AssertionError('Wrong fixture child')
+            if case in ('launch-register-error', 'launch-register-and-log-error'):
+                launch_trace['faults'].append('register')
+                self.error = register_fault
+                raise register_fault
+            self.process = process
+            self.known = {process.pid: 111}
         def close(self):
             pass
         def sample(self):
+            if self.error is register_fault:
+                raise register_fault
             p = self.process
             # Normal scenario state is deterministic; no OS process is represented.
             if p.returncode is None:
@@ -714,6 +759,17 @@ def run_multi(source, case, root):
             values['fixture_roots'] = lambda: (root, evidence)
             values['wait_until'] = lambda predicate, message, timeout=20: values['require'](predicate(), message)
             values['observer_module'].Observer = Observer
+            if startup:
+                record = values['qualification_failure']
+                def observed_failure(failures, phase, label=None, error=None):
+                    if phase == 'scenario':
+                        primary = {'launch-observer-error': observer_fault, 'launch-log-error': log_fault,
+                                   'launch-popen-and-log-error': popen_fault, 'launch-register-error': register_fault,
+                                   'launch-register-and-log-error': register_fault}[case]
+                        launch_trace['primary_identity'] = error is primary
+                        launch_trace['secondary_close_identity'] = error.__cause__ is log_fault
+                    return record(failures, phase, label, error)
+                values['qualification_failure'] = observed_failure
             values['observer_module'].current_process = lambda pid: snapshot().get(pid)
             if case in ('initial-error', 'initial-and-cleanup'):
                 values['record_fixture_environment'] = lambda *args: (_ for _ in ()).throw(OSError(errno.EIO, 'synthetic initial'))
@@ -730,7 +786,19 @@ def run_multi(source, case, root):
 
     def returned(frame, event, value):
         if event == 'return' and frame.f_code.co_name == 'main' and frame.f_code.co_filename == str(source):
-            (root / 'main-return.json').write_text(json.dumps({'returned': value}))
+            outcome = {'returned': value}
+            if startup:
+                launch_trace['started'] = len(processes)
+                launch_trace['active'] = sum(p.returncode is None for p in processes.values())
+                closed = saved_fd is None
+                if saved_fd is not None:
+                    try:
+                        os.fstat(saved_fd)
+                    except OSError as error:
+                        closed = error.errno == errno.EBADF
+                launch_trace['log_fd_released'] = closed
+                outcome['launch_observations'] = launch_trace
+            (root / 'main-return.json').write_text(json.dumps(outcome))
 
     # All substituted identities/events are inert data. Any unexpected process I/O
     # raises, rather than falling through to the host.
@@ -741,6 +809,7 @@ def run_multi(source, case, root):
          mock.patch('subprocess.Popen', Process), mock.patch('subprocess.run', run), \
          mock.patch('subprocess.check_output', check_output), \
          mock.patch('shutil.which', lambda name: str(binary) if name != 'deno' else str(root / 'deno')), \
+         mock.patch.object(Path, 'open', open_log), \
          mock.patch.object(Path, 'read_text', read_text), mock.patch.object(Path, 'write_text', write_text), \
          mock.patch.object(Path, 'iterdir', iterdir), \
          mock.patch('os.readlink', readlink), mock.patch('fcntl.flock', flock), \

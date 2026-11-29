@@ -685,7 +685,8 @@ file-mode inspection, and transactional manifest handling are clearer there
 than in Bash. JSON shape and transfer-count checks follow `json.load`; there
 is no explicit pre-parse byte or nesting-depth bound. Large metadata can
 therefore consume substantial memory, and transfer-count limits must not be
-described as a parsing-memory limit.
+described as a parsing-memory limit. When the JSON decoder refuses a numeric
+field or nesting depth, the helper reports a controlled data-validation error.
 Its SPDX-plus-module-docstring header is the project-wide Python identity
 contract; `SHELL_STYLE.md`'s Bash banner does not apply.
 

@@ -592,23 +592,30 @@ class SourceVersionPreparationTests(unittest.TestCase):
 
     def test_release_target_cannot_reuse_a_tag_or_lower_the_prepared_version(self):
         before = self.snapshot()
-        for arguments in ({"target": "2.3.20"}, {"target": "2.3.19"},
-                          {"floor": "2.3.11", "target": "2.3.12"}):
-            with self.subTest(arguments=arguments), self.assertRaises(PREPARE.CHECK.CheckError):
+        for arguments, expected in (
+            ({"target": "2.3.20"}, "must exceed the verified release-tag floor"),
+            ({"target": "2.3.19"}, "must exceed the verified release-tag floor"),
+            ({"floor": "2.3.11", "target": "2.3.12"}, "must not lower the current source version"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(PREPARE.CHECK.CheckError, expected):
                 self.prepare(**arguments)
             self.assertEqual(self.snapshot(), before)
 
     def test_invalid_reason_date_floor_or_source_causes_no_mutation(self):
         before = self.snapshot()
-        for arguments in ({"reason": "bad\nreason"}, {"reason": "%post"},
-                          {"date": "2026-02-30"}, {"date": "2026-9-02"},
-                          {"floor": "2.3.999999999"}):
-            with self.subTest(arguments=arguments), self.assertRaises(PREPARE.CHECK.CheckError):
+        for arguments, expected in (
+            ({"reason": "bad\nreason"}, "source-version reason"),
+            ({"reason": "%post"}, "source-version reason"),
+            ({"date": "2026-02-30"}, "valid calendar date"),
+            ({"date": "2026-9-02"}, "date must use YYYY-MM-DD"),
+            ({"floor": "2.3.999999999"}, "bounded numeric MAJOR[.]MINOR[.]PATCH"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(PREPARE.CHECK.CheckError, expected):
                 self.prepare(**arguments)
             self.assertEqual(self.snapshot(), before)
         (self.root / "README.md").write_text("unexpected source")
         invalid = self.snapshot()
-        with self.assertRaises(PREPARE.CHECK.CheckError):
+        with self.assertRaisesRegex(PREPARE.CHECK.CheckError, r"README[.]md must describe development version"):
             self.prepare()
         self.assertEqual(self.snapshot(), invalid)
 

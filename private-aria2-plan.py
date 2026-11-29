@@ -551,7 +551,13 @@ def read_json(path: Path, label: str) -> object:
                         or stat.S_IMODE(metadata.st_mode) & 0o077
                     ):
                         raise PlanError(f"{label} changed or is not private")
-                    return json.load(handle)
+                    try:
+                        return json.load(handle)
+                    except (UnicodeError, json.JSONDecodeError):
+                        # Keep existing decode failures primary throughout resource cleanup.
+                        raise
+                    except (ValueError, RecursionError) as exc:
+                        raise PlanError(f"unable to read valid JSON from {label}") from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PlanError(f"unable to read valid JSON from {label}") from exc
 

@@ -3375,6 +3375,47 @@ class TerminalVerdictTests(unittest.TestCase):
                 observer.close.assert_called_once_with()
                 server.server_close.assert_called_once_with()
 
+    def test_multi_launch_owns_process_before_a_setup_failure(self):
+        cases = {'launch-observer-error': (errno.EMFILE, 0),
+                 'launch-log-error': (errno.EIO, 1),
+                 'launch-popen-and-log-error': (errno.EACCES, 0),
+                 'launch-register-error': (errno.ENOSPC, 1),
+                 'launch-register-and-log-error': (errno.ENOSPC, 1)}
+        for case, (number, launches) in cases.items():
+            with self.subTest(case=case):
+                result = self.run_terminal('multi', case)
+                proof = result['artifacts']['main-return.json']['launch_observations']
+                self.assertEqual(proof['faults'], {'launch-observer-error': ['observer'],
+                                                   'launch-log-error': ['log'],
+                                                   'launch-popen-and-log-error': ['popen', 'log'],
+                                                   'launch-register-error': ['register'],
+                                                   'launch-register-and-log-error': ['register', 'log']}[case],
+                                 'The selected admission failure was not reached')
+                self.assertEqual(proof['started'], launches, 'A child was started before the observer could be created')
+                self.assertEqual(proof['active'], 0, 'The unregistered fixture child survived finalization')
+                self.assertEqual(proof['direct_rescues'], launches, 'The owner failed to rescue its direct child')
+                self.assertTrue(proof['log_fd_released'], 'A log descriptor acquired by this trial remained open')
+                self.assert_terminal_verdict(result, False)
+                primary = result['artifacts']['qualification-errors.json'][0]
+                self.assertEqual((primary['phase'], primary['errno']), ('scenario', number))
+                self.assertEqual(proof['primary_identity'], True)
+                self.assertEqual(proof['secondary_close_identity'], case.endswith('-and-log-error'))
+                errors = result['artifacts']['qualification-errors.json']
+                secondary = [row for row in errors if row['phase'] == 'launch-log-close']
+                if case.endswith('-and-log-error'):
+                    expected_close = dict(phase='launch-log-close', label='cycle0-A',
+                                          category='operating-system-error', errno=errno.EIO)
+                    self.assertEqual(secondary, [expected_close], 'The secondary launch-log failure was lost')
+                    self.assertEqual(errors[1], expected_close)
+                else:
+                    self.assertEqual(secondary, [])
+                if case.startswith('launch-register'):
+                    phases = [row['phase'] for row in result['artifacts']['qualification-errors.json']]
+                    self.assertIn('terminal-observation', phases)
+                    self.assertIn('terminal-parent', phases)
+                    self.assertNotIn('cycle0-A.final-before-rescue.json', result['artifacts'])
+
+
     def test_multi_complete_program_terminal_matrix(self):
         for case in ('clean', 'final-live', 'final-url', 'previous-url', 'eacces', 'eio',
                      'missing', 'empty', 'identity-mismatch', 'initial-error',

@@ -319,7 +319,7 @@ CI_CHILDREN = {
 }
 CI_DIALOGS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', 'stopping-owner'}
 CI_PHASES = {
-    'scenario', 'events-write', 'terminal-observation', 'terminal-live', 'terminal-url',
+    'scenario', 'launch-log-close', 'events-write', 'terminal-observation', 'terminal-live', 'terminal-url',
     'terminal-evidence', 'parent-evidence', 'parent-evidence-mode', 'terminal-parent',
     'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'descendant-rescue-close', 'parent-wait',
     'observer-close', 'observer-utilities-close',
@@ -521,13 +521,17 @@ def stage_evidence(source, output, *, partial=False, current_stable=False):
                     'Unexpected runtime identity')
         elif name == 'qualification-errors.json':
             require(isinstance(row, list) and (partial or not row), 'Fixture recorded qualification errors')
-            for error in row:
+            for index, error in enumerate(row):
                 require(isinstance(error, dict) and {'phase','label'} <= set(error) <= {'phase','label','category','errno'}
                         and error['phase'] in CI_PHASES and error['label'] in (None, *CI_CHILDREN)
                         and error.get('category') in (None, 'operating-system-error', 'assertion', 'interrupt',
                                                       'system-exit', 'exception') and
                         ('errno' not in error or type(error['errno']) is int and 0 < error['errno'] < 4096),
                         'Invalid diagnostic record')
+                if error['phase'] == 'launch-log-close':
+                    require(index == 1 and row[0]['phase'] == 'scenario' and row[0]['label'] is None
+                            and row[0].get('category') is not None and error['label'] in CI_CHILDREN
+                            and error.get('category') == 'operating-system-error', 'Unbound launch close diagnostic')
         elif name.endswith('.status.log'):
             label = name.removesuffix('.status.log')
             require(isinstance(row, dict) and set(row) == {'monotonic_ns', 'label', 'parent_status', 'event'}
@@ -686,6 +690,7 @@ def main():
     expected_final = {}
     succeeded = False
     failures = []
+    launch_log_failure = None
     dialogs = None
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -841,6 +846,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         def launch(label, index=0, *, gui=False, title=None, ident=None, native=False, slow=False,
                    plan_gate=False, destination=None, request_label=None, mode='video', alternate_runtime=False,
                    engine=None):
+            nonlocal launch_log_failure
             media[label] = root / f'source-{index}.mp4'
             gates.setdefault(label, threading.Event())
             seed = root / f'{label}.json'
@@ -869,13 +875,21 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 url_file.chmod(0o600)
                 args += ['--url-file', str(url_file), '--output-dir', str(destination or output),
                          '--result-file', str(result), '--mode', mode]
-            log = (root / f'{label}.log').open('wb')
-            process = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
-            log.close()
             obs = observer_module.Observer(token)
-            entry = (label, process, obs, index)
-            processes.append(entry)
-            obs.child(process)
+            log = (root / f'{label}.log').open('wb')
+            try:
+                process = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+                entry = (label, process, obs, index)
+                processes.append(entry)
+                obs.child(process)
+            except BaseException as first:
+                try:
+                    log.close()
+                except OSError as close_error:
+                    launch_log_failure = (label, close_error)
+                    raise first from close_error
+                raise
+            log.close()
             expected_final[process.pid] = output / f'{title or label} [{ident or label}].mkv'
             events.append((time.monotonic_ns(), label, 'launched'))
             return entry
@@ -1119,6 +1133,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         succeeded = True
     except BaseException as error:
         qualification_failure(failures, 'scenario', error=error)
+        if launch_log_failure is not None:
+            qualification_failure(failures, 'launch-log-close', *launch_log_failure)
     finally:
         # An earlier error and every adverse terminal result survive successful rescue.
         # Fixtures are always retained; uncertain consumers never authorize deletion.

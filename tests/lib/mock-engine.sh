@@ -2263,6 +2263,40 @@ def snapshot(path):
             metadata.st_mtime_ns, metadata.st_ctime_ns,
             hashlib.sha256(path.read_bytes()).hexdigest())
 
+# Exercise framing without invoking any removal path.
+for ending, expected in (("terminated", "0 1"), ("unterminated", "1 0")):
+    with tempfile.TemporaryDirectory(dir=test_root) as raw:
+        root = Path(raw)
+        staging = root / ".yt-dlp-aria2.ABCDef12"
+        staging.mkdir(mode=0o700)
+        harness = source + r'''
+OUTPUT_DIR=$1
+candidate=$2
+ending=$3
+marker="${candidate}/${PRIVATE_ARIA2_STAGING_MARKER}"
+printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" >"${marker}"
+chmod 600 -- "${marker}"
+find() {
+    [[ $# == 6 && $1 == "${candidate}" && $2 == -mindepth && $3 == 1 &&
+        $4 == -maxdepth && $5 == 1 && $6 == -print0 ]] || return 96
+    printf called >"${OUTPUT_DIR}/framing-call"
+    printf '%s' "${marker}"
+    if [[ ${ending} == terminated ]]; then printf '\0'; fi
+}
+status=0
+declare -a entries=()
+private_aria2_staging_candidate_is_safe "${candidate}" entries || status=$?
+if ((${#entries[@]})); then [[ ${entries[0]} == "${marker}" ]] || exit 97; fi
+printf '%s %s\n' "${status}" "${#entries[@]}"
+'''
+        result = subprocess.run(["bash", "-s", "--", str(root), str(staging), ending],
+                                input=harness, text=True, capture_output=True, timeout=10, check=False)
+        assert result.returncode == 0, (ending, result.stderr)
+        assert (root / "framing-call").read_bytes() == b"called", ending
+        assert result.stdout == expected + "\n" and not result.stderr, (ending, result)
+        marker, = staging.iterdir()
+        assert marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", ending
+
 for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
         root = Path(raw)

@@ -2242,11 +2242,15 @@ private_aria2_staging_candidate_is_safe() {
     # entry before granting any deletion authority. Never rescan for deletion.
     # shellcheck disable=SC2312 # The producer's $! is explicitly waited below, separately from mapfile.
     mapfile -d '' -t inventory < <(
-        find "${candidate}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null
+        find "${candidate}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null && printf '\0'
     ) || inventory_status=$?
     inventory_pid=$!
     wait "${inventory_pid}" || inventory_status=$?
-    ((inventory_status == 0)) || return 1
+    ((inventory_status == 0 && ${#inventory[@]} > 0)) || return 1
+    # The producer appends an empty record after find succeeds. A partial
+    # final pathname consumes that delimiter and leaves no empty record.
+    [[ -z ${inventory[-1]} ]] || return 1
+    unset 'inventory[-1]'
 
     for entry in "${inventory[@]}"; do
         entry_name=${entry##*/}

@@ -371,6 +371,24 @@ else:
                         for fd in set(owned) - set(attempts):
                             real_close(fd)
 
+    def test_controlled_preparation_refuses_an_existing_output(self):
+        target = self.directory / "prepared.fr.srt"
+        stale = b"1\n00:00:00,000 --> 00:00:01,000\nold text\n\n"
+        SUBS.write_private_bytes(target, stale)
+        before = target.stat()
+        actual_cues = SUBS.normalized_cues(SUBS.parse_webvtt(VTT)["cues"])
+        self.assertNotEqual(SUBS.parse_srt(stale), actual_cues)
+        with mock.patch.object(SUBS, "ffmpeg_capability", wraps=SUBS.ffmpeg_capability) as capability:
+            with self.assertRaises(FileExistsError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        capability.assert_called_once()
+        self.assertEqual((refused.exception.errno, refused.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(target.read_bytes(), stale)
+        after = target.stat()
+        self.assertEqual((after.st_dev, after.st_ino, after.st_mtime_ns),
+                         (before.st_dev, before.st_ino, before.st_mtime_ns))
+
+
     def test_zero_exit_empty_srt_is_not_success(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
         self.assertFalse(reference["ffmpeg_webvtt_capable"])

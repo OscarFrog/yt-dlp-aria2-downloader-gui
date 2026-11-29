@@ -2092,6 +2092,10 @@ cannot qualify an unsuccessful export. Multi-instance records ordered, controlle
 failure categories in `qualification-errors.json` and preserves its private
 fixture when observation or cleanup is uncertain.
 
+The multi-instance driver registers a launched child before closing its log.
+If launch admission and log closure both fail, the partial report retains the
+admission error first and the log-close category and errno second.
+
 Multi-instance rescue opens a pidfd, rechecks the observed generation, sends
 through that descriptor and closes it. The partial evidence record retains
 signal-delivery and close failures in their observed order. If the validation

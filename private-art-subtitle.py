@@ -483,7 +483,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 raise SubtitleError("FFmpeg subtitle conversion is empty, partial or changed source text/timing despite its exit status")
             write_private_bytes(prepared, candidate_bytes)
             conversion = "ffmpeg-validated"
-        if not prepared.exists():
+        else:
             controlled = serialize_srt(cues)
             if parse_srt(controlled) != expected_cues:
                 raise SubtitleError("Controlled SRT conversion changed a source cue")

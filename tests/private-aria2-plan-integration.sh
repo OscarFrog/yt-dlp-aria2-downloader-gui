@@ -1505,6 +1505,38 @@ for limits, expected_errno in (((), None), ((0,), errno.EIO), ((3,), None),
 json_input = root / "private-read.json"
 json_input.write_text("{}", encoding="utf-8")
 json_input.chmod(0o600)
+# The decoder controls its own nesting limit. Preserve its primary error
+# and close the borrowed stream without assuming a particular decoder depth.
+depth_failure = RecursionError("synthetic decoder refusal")
+with patch.object(module.json, "load", side_effect=depth_failure) as decode:
+    try:
+        module.read_json(json_input, "fixture")
+    except module.PlanError as error:
+        assert str(error) == "unable to read valid JSON from fixture"
+        assert error.__cause__ is depth_failure
+    else:
+        raise AssertionError("private JSON reader admitted a refused decode")
+decode.assert_called_once()
+assert decode.call_args.args[0].closed
+
+# Inject a distinct ValueError at stream acquisition. It must retain its
+# own identity rather than being attributed to the JSON decoder.
+setup_failure = ValueError("synthetic stream setup refusal")
+with patch.object(module.os, "fdopen", side_effect=setup_failure) as setup:
+    try:
+        module.read_json(json_input, "fixture")
+    except ValueError as error:
+        assert error is setup_failure
+    else:
+        raise AssertionError("private JSON reader admitted a failed stream setup")
+setup.assert_called_once()
+try:
+    os.fstat(setup.call_args.args[0])
+except OSError as closed:
+    assert closed.errno == errno.EBADF
+else:
+    raise AssertionError("private JSON reader retained the failed setup descriptor")
+
 real_open = os.open
 opened_directories = []
 
@@ -4665,6 +4697,29 @@ assert result.returncode == 0, result.stderr
 assert result.stdout == 'YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n'
 assert 'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
 assert 'https://' not in result.stdout + result.stderr
+# The plan reader exposes the same controlled CLI refusal for syntactically
+# invalid JSON and for a document the interpreter cannot represent.
+json_command = [sys.executable, '-I', '-B', '-X', 'int_max_str_digits=640',
+                str(helper), 'progress-plan', '--plan']
+for label, value, status in (
+        ('integer-limit', '7' * 640, 0),
+        ('integer-over-limit', '7' * 641, 65),
+        ('syntax', '?', 65),
+):
+    document = root / f'progress-json-{label}.json'
+    payload = '{"requested_downloads":[{"format_id":"23"}],"unused":' + value + '}\n'
+    document.write_text(payload, encoding='ascii')
+    document.chmod(0o600)
+    observed = subprocess.run([*json_command, str(document)], capture_output=True, timeout=5)
+    assert observed.returncode == status, (label, observed.returncode, observed.stderr)
+    assert document.read_text(encoding='ascii') == payload
+    if status == 0:
+        assert observed.stdout == b'YTDLP_PLAN_V2|1|23\n' and not observed.stderr
+    else:
+        assert not observed.stdout
+        assert observed.stderr.splitlines()[:1] == [b'Error: [PLAN_INVALID] unable to read valid JSON from yt-dlp plan']
+        assert b'Traceback' not in observed.stderr
+
 valid = json.loads(source.read_text())
 for index, selected in enumerate((
         [{'format_id': 'same'}, {'format_id': 'same'}],

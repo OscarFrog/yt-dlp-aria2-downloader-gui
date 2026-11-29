@@ -3676,10 +3676,41 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         self.write_fixture('events.json', [*rows, [5, 'truncated-other', 'bytes-served-barrier']])
         self.require_rejection()
 
+    def test_partial_export_binds_launch_close_to_the_original_scenario(self):
+        primary = dict(phase='scenario', label=None, category='operating-system-error', errno=13)
+        close = dict(phase='launch-log-close', label='cycle0-A', category='operating-system-error')
+        later = dict(phase='terminal-observation', label='cycle0-A')
+        cases = {
+            'no-errno': ([primary, close], True),
+            'orphan': ([close], False),
+            'wrong-parent': ([later, close], False),
+            'late': ([primary, later, close], False),
+            'parent-label': ([dict(primary, label='cycle0-A'), close], False),
+            'no-primary-category': ([{'phase': 'scenario', 'label': None}, close], False),
+            'no-label': ([primary, dict(close, label=None)], False),
+            'no-category': ([primary, {'phase': 'launch-log-close', 'label': 'cycle0-A'}], False),
+            'repeated': ([primary, close, close], False),
+        }
+        (self.private / 'qualification.log').write_text(
+            'Evidence: ' + str(self.fixture) + '\nQualification FAILED; evidence preserved.\n'
+            'Shared-destination real tools 1/1: FAIL (status 1, 2.124s)\n')
+        for case, (rows, admitted) in cases.items():
+            with self.subTest(case=case):
+                self.write_fixture('qualification-errors.json', rows)
+                output = self.root / ('public-launch-' + case)
+                self.driver.stage_evidence(self.private, output, partial=True)
+                published = output / self.fixture.name / 'qualification-errors.json'
+                self.assertTrue((output / 'qualification.log').is_file())
+                self.assertEqual(published.exists(), admitted)
+                if admitted:
+                    self.assertEqual(json.loads(published.read_bytes()), rows)
+
+
     def test_partial_export_keeps_actual_failure_and_excludes_invalid_bytes(self):
-        phases = [('terminal-observation', 5), ('descendant-rescue', 1), ('descendant-rescue-close', 5),
+        phases = [('scenario', 13), ('launch-log-close', 5), ('terminal-observation', 5),
+                  ('descendant-rescue', 1), ('descendant-rescue-close', 5),
                   ('observer-close', 5), ('observer-utilities-close', 9)]
-        records = [dict(phase=phase, label=None if phase == 'observer-utilities-close' else 'stopping-owner',
+        records = [dict(phase=phase, label=None if phase in ('scenario', 'observer-utilities-close') else 'stopping-owner',
                         category='operating-system-error', errno=number)
                    for phase, number in phases]
         self.write_fixture('qualification-errors.json', records)
