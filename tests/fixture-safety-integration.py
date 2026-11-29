@@ -5,6 +5,7 @@ Exercise fixture ownership, anchored cleanup, and isolated relative-XDG probes.
 Every filesystem target is synthetic; no test cleans a real checkout path.
 """
 
+import errno
 import os
 from pathlib import Path
 import signal
@@ -127,6 +128,43 @@ assert_directory_empty "${TARGET}" probe
                 else:
                     self.assertEqual(result.stderr, "")
         self.assert_foreign_preserved()
+
+    def test_runner_completion_failure_preserves_observed_child_outcome(self):
+        command = r"""
+source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
+test_runner_initialize
+trap test_runner_cleanup EXIT
+receipt="${TEST_RUNNER_LOG_DIR}/command.completed"
+log="${TEST_RUNNER_LOG_DIR}/command.log"
+test_runner_start_timed_child 0 "${log}" "${receipt}" bash -c '
+    printf "%s\n" "$3" >"$4"
+    if [[ $1 == collision ]]; then : >"$2"; fi
+    if [[ $3 == signal ]]; then kill -TERM -- "$BASHPID"; fi
+    exit "$3"' witness "${RECEIPT_STATE}" "${receipt}" "${OUTCOME}" "${OBSERVED_ROOT}"
+status=0
+test_runner_wait_child 0 || status=$?
+if [[ ${RECEIPT_STATE} == collision ]]; then
+    [[ -f ${receipt} && ! -s ${receipt} ]] || exit 96
+else
+    test_runner_read_completion "${receipt}" ended || exit 97
+fi
+cat -- "${log}"
+exit "${status}"
+"""
+        outcomes = (("0", 0, "exited with status 0"), ("23", 23, "exited with status 23"),
+                    ("signal", 143, f"terminated by signal {signal.SIGTERM.value}"))
+        for outcome, natural, detail in outcomes:
+            for receipt in ("available", "collision"):
+                with self.subTest(outcome=outcome, receipt=receipt):
+                    self.observed.unlink(missing_ok=True)
+                    result = self.shell(command, env={"RECEIPT_STATE": receipt, "OUTCOME": outcome})
+                    self.assertEqual(self.observed.read_text(), outcome + "\n")
+                    expected = (f"Error: validation completion record could not be published "
+                                f"(errno {errno.EEXIST}); command {detail}.\n")
+                    self.assertEqual(result.returncode, 70 if receipt == "collision" else natural)
+                    self.assertEqual(result.stdout, expected if receipt == "collision" else "")
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_split_capture_reports_command_and_cleanup_failures(self):
         for command_status, cleanup_fails in ((0, False), (17, False), (0, True), (17, True)):

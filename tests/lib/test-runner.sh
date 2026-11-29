@@ -233,8 +233,20 @@ if completion_path:
     try:
         with open(completion_path, "x", encoding="ascii") as completion_file:
             completion_file.write(f"{time.monotonic_ns() // 1_000_000}\n")
-    except OSError:
-        os._exit(70)
+    except OSError as error:
+        # An unusable receipt is a harness failure. Keep the separately
+        # observed command outcome in the worker log before returning 70.
+        if os.WIFEXITED(wait_status):
+            outcome = f"exited with status {os.WEXITSTATUS(wait_status)}"
+        elif os.WIFSIGNALED(wait_status):
+            outcome = f"terminated by signal {os.WTERMSIG(wait_status)}"
+        else:
+            outcome = "has an unknown wait status"
+        try:
+            print(f"Error: validation completion record could not be published "
+                  f"(errno {error.errno}); command {outcome}.", file=sys.stderr, flush=True)
+        finally:
+            os._exit(70)
 
 if os.WIFEXITED(wait_status):
     command_status = os.WEXITSTATUS(wait_status)

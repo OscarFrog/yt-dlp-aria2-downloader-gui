@@ -358,9 +358,18 @@ class ProofTests(unittest.TestCase):
 
     def test_forged_or_missing_identity_is_rejected(self):
         job = next(job for job in self.jobs() if job["name"].startswith(CHECK.IDENTITY_PREFIX))
-        for identity in ("Source identity refs/pull/23/merge", "Source identity " + OTHER, "Other identity"):
+        # The other commit exists. Its tree, rather than a missing mock response,
+        # must cause the verifier to reject the well-formed object identity.
+        self.api.responses[f"git/commits/{OTHER}"] = {
+            "sha": OTHER, "tree": {"sha": "1" * 40}, "parents": [{"sha": BASE}, {"sha": HEAD}],
+        }
+        for identity, reason in (
+            ("Source identity refs/pull/23/merge", "Invalid Git object identity"),
+            ("Source identity " + OTHER, "Qualified Git tree differs"),
+            ("Other identity", "Exactly one GitHub source identity job is required"),
+        ):
             job["name"] = identity
-            with self.subTest(identity=identity), self.assertRaises((CHECK.Refusal, KeyError)):
+            with self.subTest(identity=identity), self.assertRaisesRegex(CHECK.Refusal, reason):
                 self.verify()
 
     def test_successful_job_cannot_hide_missing_failed_or_skipped_qualification_steps(self):
@@ -3362,17 +3371,12 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         self.require_rejection()
 
     def test_partial_export_keeps_actual_failure_and_excludes_invalid_bytes(self):
-        self.write_fixture(
-            'qualification-errors.json',
-            [
-                {
-                    'phase': 'terminal-observation',
-                    'label': 'stopping-owner',
-                    'category': 'operating-system-error',
-                    'errno': 5,
-                }
-            ],
-        )
+        phases = [('terminal-observation', 5), ('descendant-rescue', 1), ('descendant-rescue-close', 5),
+                  ('observer-close', 5), ('observer-utilities-close', 9)]
+        records = [dict(phase=phase, label=None if phase == 'observer-utilities-close' else 'stopping-owner',
+                        category='operating-system-error', errno=number)
+                   for phase, number in phases]
+        self.write_fixture('qualification-errors.json', records)
         self.write_fixture('cycle0-A.log', self.raw_lines)
         (self.fixture / 'events.json').write_text(self.raw_lines)
         (self.private / 'qualification.log').write_text(
@@ -3381,7 +3385,12 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         )
         self.driver.stage_evidence(self.private, self.output, partial=True)
         public = self.output / self.fixture.name
-        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes())[0]['errno'], 5)
+        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes()), records)
+        self.write_fixture('qualification-errors.json', [*records, dict(phase='unknown', label=None)])
+        other = self.root / 'unknown-phase-export'
+        self.driver.stage_evidence(self.private, other, partial=True)
+        self.assertFalse((other / self.fixture.name / 'qualification-errors.json').exists())
+        self.assertIn('FAIL (status 1', (other / 'qualification.log').read_text())
         self.assertFalse((public / 'events.json').exists())
         self.assertFalse((public / 'cycle0-A.log').exists())
         self.assertIn('FAIL (status 1', (self.output / 'qualification.log').read_text())

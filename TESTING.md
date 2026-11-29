@@ -2071,6 +2071,14 @@ cannot qualify an unsuccessful export. Multi-instance records ordered, controlle
 failure categories in `qualification-errors.json` and preserves its private
 fixture when observation or cleanup is uncertain.
 
+Multi-instance rescue opens a pidfd, rechecks the observed generation, sends
+through that descriptor and closes it. The partial evidence record retains
+signal-delivery and close failures in their observed order. If the validation
+runner cannot publish a child's completion time, it returns infrastructure
+status 70 and records the child's collected exit code or signal in the worker
+log. For the native file-manager trial, the failure event records the current
+phase and any known viewer or quit-client status before rescue.
+
 The optional `--watch-diagnostics` records the first failure. Add
 `--observer-diagnostics` for the native operation, phase, attribution and
 errno. The result witness requests the process leader's start tick on both

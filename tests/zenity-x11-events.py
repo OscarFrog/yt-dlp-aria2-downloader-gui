@@ -721,6 +721,8 @@ def autonomous_open_folder(args):
     title = f'qualification:{label}:folder'
     display = None
     process = None
+    phase = 'destination'
+    quit_status = None
     manager = shutil.which('nautilus')
     try:
         expected = Path(os.environ['FIXTURE_OUTPUT'])
@@ -728,10 +730,13 @@ def autonomous_open_folder(args):
             raise AssertionError('Open folder did not name the exact selected directory')
         if not manager:
             raise RuntimeError('Autonomous Open folder requires Nautilus')
+        phase = 'viewer-launch'
         process = subprocess.Popen([manager, '--new-window', str(expected)],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        phase = 'window-map'
         display = Display()
         display.wait_window(expected.name)
+        phase = 'location-property'
         deadline = time.monotonic() + 10
         while True:
             remaining = deadline - time.monotonic()
@@ -758,17 +763,21 @@ def autonomous_open_folder(args):
         if (location.scheme != 'file' or location.netloc or location.query or location.fragment
                 or unquote(location.path, errors='strict') != str(expected)):
             raise AssertionError('File manager did not navigate to the selected destination')
+        phase = 'location-capture'
         proof = display.capture(expected.name, record)
         record_event(record, event='folder-mapped', title=title, destination_exact=True,
                      location_property_exact=True,
                      destination_sha256=hashlib.sha256(os.fsencode(expected)).hexdigest(), **proof)
+        phase = 'gui-release'
         release = Path(record).parent / f'{label}.viewer-release'
         deadline = time.monotonic() + 10
         while not release.exists():
             if process.poll() is not None or time.monotonic() >= deadline:
                 raise AssertionError('Folder viewer did not survive until the GUI exit observation')
             time.sleep(.02)
+        phase = 'window-close-x11'
         display.action(expected.name, 'window-close', record)
+        phase = 'window-disappearance'
         deadline = time.monotonic() + 10
         while any(row['title'] == expected.name for row in display.mapped_windows()):
             if time.monotonic() >= deadline:
@@ -776,21 +785,27 @@ def autonomous_open_folder(args):
             time.sleep(.02)
         # Nautilus may keep its private application alive after its last window.
         # This shutdown addresses only the service-free bus owned by this fixture.
-        quit_status = None
+        phase = 'quit-client'
         if process.poll() is None:
             quit_status = subprocess.run([manager, '--quit'], timeout=10,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        phase = 'primary-wait'
         process.wait(timeout=10)
+        phase = 'primary-status'
         if process.returncode != 0:
             raise AssertionError('Isolated file manager failed')
         # The remote --quit client can return 255 after delivering the request.
         # The owned primary's successful exit and absence of its window, rather
         # than that client's convention, are the actual viewer shutdown proof.
+        phase = 'close-receipt'
         record_event(record, event='folder-closed', title=title,
                      viewer_status=process.returncode, quit_client_status=quit_status)
         return 0
     except BaseException:
-        record_event(record, event='adapter-failed-before-rescue', title=title)
+        # Preserve only the failed operation and any statuses already observed.
+        # Cleanup below can terminate or reap the viewer after this record.
+        record_event(record, event='adapter-failed-before-rescue', title=title, viewer_phase=phase,
+                     viewer_status=None if process is None else process.returncode, quit_client_status=quit_status)
         raise
     finally:
         try:

@@ -44,16 +44,6 @@ map_download_to_zenity() {
     download_percent * (DOWNLOAD_END_VALUE - DOWNLOAD_START_VALUE) / 100))"
 }
 
-video_audio_fallback_percent() {
-    local video_percent=$1
-    local audio_percent=$2
-
-    printf '%d' "$(((\
-    video_percent * VIDEO_FALLBACK_WEIGHT_VALUE + \
-    audio_percent * AUDIO_FALLBACK_WEIGHT_VALUE) / (\
-    VIDEO_FALLBACK_WEIGHT_VALUE + AUDIO_FALLBACK_WEIGHT_VALUE)))"
-}
-
 DOWNLOAD_START_VALUE=$(read_monitor_integer_constant DOWNLOAD_START)
 readonly DOWNLOAD_START_VALUE
 DOWNLOAD_END_VALUE=$(read_monitor_integer_constant DOWNLOAD_END)
@@ -475,7 +465,7 @@ test_monitor_reader_lifecycle() {
 }
 
 test_monitor_planning_progress() {
-    local fallback_video_complete fallback_video_internal
+    local fallback_video_complete
     local generic_three_expected generic_three_max
     local metadata_capture_lines metadata_download_max metadata_preprocess_max
     local private_after_second_max private_first_max
@@ -539,9 +529,7 @@ test_monitor_planning_progress() {
         'malformed storage notice is ignored'
     finish_success '/tmp/local-disk-storage-malformed.mkv'
 
-    fallback_video_internal=$(video_audio_fallback_percent 100 0)
-    fallback_video_complete=$(map_download_to_zenity \
-        "${fallback_video_internal}")
+    fallback_video_complete=$(map_download_to_zenity 80)
 
     # Regression guard: --parse-metadata creates a MetadataParser postprocessor
     # at yt-dlp's pre_process stage. The generic postprocess progress hook fires
@@ -763,18 +751,18 @@ test_monitor_native_transfer_progress() {
 }
 
 test_monitor_video_audio_weighting() {
-    local audio_half_expected audio_half_internal audio_half_max
+    local audio_half_expected audio_half_max
     local download_complete_expected download_complete_max
     local known_audio_half_expected known_audio_half_max
     local known_video_complete_expected known_video_complete_max
-    local transition_max video_complete_expected video_complete_internal
+    local transition_max video_complete_expected video_partial_expected
     local video_complete_max
 
-    video_complete_internal=$(video_audio_fallback_percent 100 0)
-    video_complete_expected=$(map_download_to_zenity \
-        "${video_complete_internal}")
-    audio_half_internal=$(video_audio_fallback_percent 100 50)
-    audio_half_expected=$(map_download_to_zenity "${audio_half_internal}")
+    # Compute the display checkpoints from the documented 80/20 fallback.
+    # At 99% video progress the internal percentage is floor(99 * 0.8).
+    video_partial_expected=$(map_download_to_zenity 79)
+    video_complete_expected=$(map_download_to_zenity 80)
+    audio_half_expected=$(map_download_to_zenity 90)
     download_complete_expected=$(map_download_to_zenity 100)
 
     # Regression guard: when neither stream has a reliable total yet, the
@@ -782,6 +770,13 @@ test_monitor_video_audio_weighting() {
     start_scenario native-video-audio-unknown-sizes video
     printf '%s\n' \
         'YTDLP_PLAN|media|137+140|137|140' \
+        'YTDLP_PROGRESS_V2|media|137|downloading|0|0|0|0|0|99.0%||Unknown' \
+        >>"${LOG_FILE}"
+    wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 99%' \
+        'unknown-size video near completion'
+    assert_equals "${video_partial_expected}" "$(max_percentage "${CAPTURE_FILE}")" \
+        '99% of the unknown-size video occupies 79% of the download phase'
+    printf '%s\n' \
         'YTDLP_PROGRESS_V2|media|137|finished|0|0|0|0|0|100.0%||Unknown' \
         >>"${LOG_FILE}"
     wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 100%' \

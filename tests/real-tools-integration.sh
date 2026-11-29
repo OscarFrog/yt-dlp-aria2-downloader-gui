@@ -1199,10 +1199,7 @@ try:
         cancellation=witness,
     )
 finally:
-    try:
-        witness.restore_fragment(saved, missing)
-    finally:
-        witness.close()
+    witness.close(primary=sys.exception(), restore=(saved, missing))
 assert completed.returncode == 143, ("cancellation status", completed.returncode)
 assert observed, "no descendant observed during fragment transfer"
 for pid, start in observed:

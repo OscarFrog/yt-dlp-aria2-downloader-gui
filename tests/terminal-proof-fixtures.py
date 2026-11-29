@@ -611,8 +611,26 @@ def run_multi(source, case, root):
         return rows
 
 
+    handles = {}
+
+    def pidfd_open(pid):
+        if pid != child_pid and pid not in {p.pid for p in processes.values()}:
+            raise AssertionError('Foreign synthetic pidfd target')
+        fd = os.open('/dev/null', os.O_RDONLY)
+        handles[fd] = pid
+        return fd
+
     def pidfd_signal(fd, number):
         nonlocal child_state
+        pid = handles[fd]
+        if number == signal.SIGKILL:
+            if pid not in {p.pid for p in processes.values()}:
+                raise AssertionError('Foreign synthetic rescue target')
+            with (root / 'rescue-record.jsonl').open('a') as stream:
+                stream.write(json.dumps({'pid': pid, 'signal': number}) + '\n')
+            return
+        if pid != child_pid:
+            raise AssertionError('Unexpected synthetic transfer target')
         if number == signal.SIGSTOP:
             child_state = 'T'
         elif number == signal.SIGCONT:
@@ -627,10 +645,7 @@ def run_multi(source, case, root):
 
 
     def kill(pid, number):
-        if pid not in {p.pid for p in processes.values()}:
-            raise AssertionError('Foreign synthetic target')
-        with (root / 'rescue-record.jsonl').open('a') as stream:
-            stream.write(json.dumps({'pid': pid, 'signal': number}) + '\n')
+        raise AssertionError('Numeric signaling is forbidden in the synthetic fixture')
 
 
     def flock(fd, operation):
@@ -697,7 +712,7 @@ def run_multi(source, case, root):
          mock.patch.object(Path, 'read_text', read_text), mock.patch.object(Path, 'write_text', write_text), \
          mock.patch.object(Path, 'iterdir', iterdir), \
          mock.patch('os.readlink', readlink), mock.patch('fcntl.flock', flock), \
-         mock.patch('os.kill', kill), mock.patch('os.pidfd_open', lambda pid: os.open('/dev/null', os.O_RDONLY)), \
+         mock.patch('os.kill', kill), mock.patch('os.pidfd_open', pidfd_open), \
          mock.patch('signal.pidfd_send_signal', pidfd_signal):
         (root / 'deno').write_bytes(b'synthetic deno')
         os.environ.pop('YTDLP_LEGACY_ENGINE', None)

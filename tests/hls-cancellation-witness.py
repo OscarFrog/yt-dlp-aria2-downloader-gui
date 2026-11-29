@@ -7,12 +7,14 @@ No argument or environment contents are retained in evidence or diagnostics.
 """
 
 import ctypes
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
 from pathlib import Path
 import select
 import socket
+import stat
 import struct
 import time
 
@@ -47,6 +49,43 @@ def direct_children():
     return children
 
 
+def cleanup_note(primary, phase, secondary):
+    number = getattr(secondary, 'errno', None)
+    number = number if type(number) is int and 1 <= number <= 4095 else None
+    primary.add_note(f'HLS cleanup also failed ({phase}, errno {number})')
+
+
+@contextmanager
+def cleanup_steps(primary=None):
+    first = primary
+
+    def attempt(phase, operation, *args):
+        nonlocal first
+        try:
+            operation(*args)
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                cleanup_note(first, phase, error)
+
+    yield attempt
+    if first is not primary:
+        raise first
+
+
+def remove_created(path, identity):
+    if identity is None:
+        return
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if not os.path.samestat(identity, current):
+        raise AssertionError('HLS fixture entry was replaced')
+    path.unlink()
+
+
 class CancellationWitness:
     """One engine invocation; no concurrent launches share this controller."""
 
@@ -78,29 +117,47 @@ class CancellationWitness:
         if self.libc.prctl(37, ctypes.byref(previous), 0, 0, 0):
             raise OSError('HLS witness cannot inspect subreaper state')
         self.previous_subreaper = previous.value
-        if self.libc.prctl(36, 1, 0, 0, 0):
-            raise OSError('HLS witness cannot establish subreaping')
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.address = self.root / 'hls-cancel.sock'
         self.configuration = self.root / 'hls-cancel.json'
-        bound = False
+        self.listener = None
+        self.closed = False
+        self.address_identity = self.configuration_identity = None
+        descriptor = stream = None
+        if self.libc.prctl(36, 1, 0, 0, 0):
+            raise OSError('HLS witness cannot establish subreaping')
         try:
+            self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.listener.bind(str(self.address))
-            bound = True
-            self.address.chmod(0o600)
+            bound = self.address.lstat()
+            if not stat.S_ISSOCK(bound.st_mode):
+                raise AssertionError('HLS socket identity changed during admission')
+            self.address_identity = bound
+            self.address.chmod(0o600, follow_symlinks=False)
             self.listener.listen(1)
             self.listener.setblocking(False)
             descriptor = os.open(self.configuration, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, 'w') as stream:
-                json.dump({'fragment': fragment, 'socket': str(self.address)}, stream)
-        except BaseException:
-            self.listener.close()
-            if bound:
-                self.address.unlink()
-            if not self.previous_subreaper:
-                self.libc.prctl(36, 0, 0, 0, 0)
+            self.configuration_identity = os.fstat(descriptor)
+            stream = os.fdopen(descriptor, 'w', closefd=False)
+            json.dump({'fragment': fragment, 'socket': str(self.address)}, stream)
+            closing_stream, stream = stream, None
+            closing_stream.close()
+            self.started = time.monotonic_ns()
+            closing_fd, descriptor = descriptor, None
+            os.close(closing_fd)
+        except BaseException as primary:
+            # Keep the live descriptors through the path identity checks.
+            with cleanup_steps(primary) as attempt:
+                if stream is not None:
+                    attempt('configuration stream', stream.close)
+                attempt('configuration entry', remove_created, self.configuration, self.configuration_identity)
+                if descriptor is not None:
+                    attempt('configuration descriptor', os.close, descriptor)
+                attempt('socket entry', remove_created, self.address, self.address_identity)
+                if self.listener is not None:
+                    attempt('listener', self.listener.close)
+                if not self.previous_subreaper:
+                    attempt('subreaper', self.restore_subreaper)
             raise
-        self.started = time.monotonic_ns()
 
     def environment(self, environment):
         return dict(environment, YTDLP_QUALIFICATION_TOKEN=self.token)
@@ -123,13 +180,19 @@ class CancellationWitness:
                 if identity(pid) is None:
                     return
                 raise AssertionError('HLS process identity changed during acquisition') from None
-            current = identity(pid)
+            try:
+                current = identity(pid)
+                if current is not None and current['start'] != row['start']:
+                    raise AssertionError('HLS process identity changed during acquisition')
+            except BaseException as primary:
+                try:
+                    os.close(descriptor)
+                except OSError as secondary:
+                    cleanup_note(primary, 'identity handle close', secondary)
+                raise
             if current is None:
                 os.close(descriptor)
                 return
-            if current['start'] != row['start']:
-                os.close(descriptor)
-                raise AssertionError('HLS process identity changed during acquisition')
             self.descriptors[key] = descriptor
         self.records[key] = dict(row)
 
@@ -295,24 +358,37 @@ class CancellationWitness:
         if self.completed:
             Path(saved).rename(missing)
 
-    def close(self):
-        # EOF releases the fixture server even on failure. Media restoration
-        # and preservation removal remain forbidden until quiescence succeeds.
-        if self.connection is not None:
-            self.connection.close()
-        self.listener.close()
-        if self.completed:
-            for (pid, _), descriptor in self.descriptors.items():
-                if self.engine is not None and pid == self.engine[0]:
-                    continue
-                try:
-                    os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
-                except ChildProcessError:
-                    pass
-            self.configuration.unlink()
-            self.address.unlink()
-            if not self.previous_subreaper and self.libc.prctl(36, 0, 0, 0, 0):
-                raise OSError('HLS witness cannot restore subreaper state')
-        for descriptor in self.descriptors.values():
-            os.close(descriptor)
-        observer.close_utilities()
+    def restore_subreaper(self):
+        if self.libc.prctl(36, 0, 0, 0, 0):
+            raise OSError(ctypes.get_errno(), 'HLS witness cannot restore subreaper state')
+
+    def close(self, *, primary=None, restore=None):
+        # A retained fragment, configuration and subreaper protect an uncertain
+        # fixture. Even then our socket and pidfds must close exactly once.
+        if self.closed:
+            return
+        self.closed = True
+        with cleanup_steps(primary) as attempt:
+            if restore is not None:
+                attempt('fragment restoration', self.restore_fragment, *restore)
+            if self.connection is not None:
+                attempt('connection', self.connection.close)
+            attempt('listener', self.listener.close)
+            if self.completed:
+                def reap(descriptor):
+                    try:
+                        os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+
+                for (pid, _), descriptor in self.descriptors.items():
+                    if self.engine is None or pid != self.engine[0]:
+                        attempt('child wait', reap, descriptor)
+                attempt('configuration entry', remove_created, self.configuration, self.configuration_identity)
+                attempt('socket entry', remove_created, self.address, self.address_identity)
+                if not self.previous_subreaper:
+                    attempt('subreaper', self.restore_subreaper)
+            for descriptor in self.descriptors.values():
+                attempt('identity handle close', os.close, descriptor)
+            self.descriptors.clear()
+            attempt('observer utilities', observer.close_utilities)

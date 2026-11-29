@@ -806,6 +806,75 @@ class AdapterFailureTests(unittest.TestCase):
                 popen.assert_not_called()
                 self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
 
+    def test_folder_closure_failure_identifies_operation_before_rescue(self):
+        release = self.root / 'new-download.viewer-release'
+        release.touch()
+        marker = 'private-probe-value'
+        for phase in ('window-close-x11', 'window-disappearance', 'quit-client', 'primary-wait', 'primary-status'):
+            with self.subTest(phase=phase):
+                self.record.unlink(missing_ok=True)
+                process = mock.Mock(returncode=None)
+                process.poll.side_effect = lambda: process.returncode
+                display = mock.Mock()
+                display.capture.return_value = {'real_window': True}
+
+                def fail():
+                    raise OSError(errno.EIO, marker)
+
+                def action(*_):
+                    if phase == 'window-close-x11':
+                        fail()
+
+                def mapped():
+                    if phase == 'window-disappearance':
+                        fail()
+                    return []
+
+                def run(command, **_):
+                    if command[0] == 'gdbus':
+                        return subprocess.CompletedProcess(command, 0, stdout='(<[' + repr(self.destination.as_uri()) + ']>,)')
+                    self.assertEqual(command, ['/unused/nautilus', '--quit'])
+                    if phase == 'quit-client':
+                        fail()
+                    return subprocess.CompletedProcess(command, 255)
+
+                def wait(*, timeout):
+                    if phase == 'primary-wait' and not process.terminate.called:
+                        fail()
+                    process.returncode = 19 if phase == 'primary-status' else 0
+
+                before_cleanup = []
+                def terminate():
+                    before_cleanup.append(self.events()[-1])
+
+                display.action.side_effect = action
+                display.mapped_windows.side_effect = mapped
+                process.wait.side_effect = wait
+                process.terminate.side_effect = terminate
+                with (mock.patch.object(ADAPTER.shutil, 'which', return_value='/unused/nautilus'),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=process),
+                      mock.patch.object(ADAPTER.subprocess, 'run', side_effect=run),
+                      mock.patch.object(ADAPTER, 'Display', return_value=display)):
+                    if phase == 'primary-status':
+                        with self.assertRaisesRegex(AssertionError, 'Isolated file manager failed'):
+                            ADAPTER.autonomous_open_folder([str(self.destination)])
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            ADAPTER.autonomous_open_folder([str(self.destination)])
+                        self.assertEqual(caught.exception.errno, errno.EIO)
+                display.action.assert_called_once_with(self.destination.name, 'window-close', str(self.record))
+                events = self.events()
+                terminal = events[-1]
+                self.assertEqual(terminal['event'], 'adapter-failed-before-rescue')
+                self.assertEqual(terminal['viewer_phase'], phase)
+                self.assertEqual(terminal['viewer_status'], 19 if phase == 'primary-status' else None)
+                self.assertEqual(terminal['quit_client_status'], 255 if phase in ('primary-wait', 'primary-status') else None)
+                self.assertNotIn(marker, json.dumps(terminal))
+                self.assertNotIn(str(self.destination), json.dumps(terminal))
+                self.assertFalse(any(event['event'] == 'folder-closed' for event in events))
+                display.close.assert_called_once_with()
+                self.assertEqual(before_cleanup, [] if phase == 'primary-status' else [terminal])
+
     def test_success_cannot_display_a_different_final_file(self):
         args = self.success_args()
         args[-1] += '.wrong'
@@ -2469,6 +2538,80 @@ class TerminalVerdictTests(unittest.TestCase):
                         sys.settrace(caller_trace)
                     self.assertTrue(os.environ == original_env, 'Worker environment changed')
                     self.assertEqual(Path.cwd(), original_dir)
+
+    def test_multi_rescue_binds_then_revalidates_each_pidfd(self):
+        driver = load_module('multi_rescue', PROJECT / 'tests/multi-instance-real.py')
+        pid, start, handle = 810000, 111, 777
+        cases = (
+            ('same', ['open', 'identity', 'signal', 'close'], []),
+            ('reused', ['open', 'identity', 'close'], [('rescue-identity-changed', None)]),
+            ('gone-on-open', ['open'], []),
+            ('gone-on-check', ['open', 'identity', 'close'], []),
+            ('gone-on-signal', ['open', 'identity', 'signal', 'close'], []),
+            ('denied-on-open', ['open'], [('descendant-rescue', errno.EACCES)]),
+            ('identity-error', ['open', 'identity', 'close'], [('descendant-rescue', errno.EIO)]),
+            ('delivery-and-close-error', ['open', 'identity', 'signal', 'close'],
+             [('descendant-rescue', errno.EPERM), ('descendant-rescue-close', errno.EIO)]),
+            ('close-error', ['open', 'identity', 'signal', 'close'], [('descendant-rescue-close', errno.EIO)]),
+        )
+        row = dict(start=start, state='S', parent=1, group=pid, session=pid)
+        state = dict(monotonic_ns=1, live={str(pid): row}, zombies=[], url_in_argv=[])
+        for case, expected_calls, expected_errors in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                calls = []
+                def open_target(target):
+                    calls.append(('open', target))
+                    if case == 'gone-on-open':
+                        raise ProcessLookupError(errno.ESRCH, 'gone')
+                    if case == 'denied-on-open':
+                        raise PermissionError(errno.EACCES, 'denied')
+                    return handle
+
+                def lookup(target):
+                    calls.append(('identity', target))
+                    if case == 'identity-error':
+                        raise OSError(errno.EIO, 'read')
+                    if case == 'gone-on-check':
+                        return None
+                    return dict(row, start=start + (case == 'reused'))
+
+                def send(descriptor, number):
+                    calls.append(('signal', descriptor, number))
+                    if case == 'gone-on-signal':
+                        raise ProcessLookupError(errno.ESRCH, 'gone')
+                    if case == 'delivery-and-close-error':
+                        raise PermissionError(errno.EPERM, 'send')
+
+                def close(descriptor):
+                    calls.append(('close', descriptor))
+                    if case in ('delivery-and-close-error', 'close-error'):
+                        raise OSError(errno.EIO, 'close')
+
+                effects = mock.Mock(spec=os)
+                effects.pidfd_open.side_effect = open_target
+                effects.close.side_effect = close
+                effects.kill.side_effect = AssertionError('numeric signaling is forbidden')
+                signals = mock.Mock(spec=signal)
+                signals.SIGKILL = signal.SIGKILL
+                signals.pidfd_send_signal.side_effect = send
+                child, observer, server = mock.Mock(), mock.Mock(), mock.Mock()
+                child.poll.return_value = 0
+                observer.sample.return_value = state
+                failures = []
+                with (mock.patch.object(driver, 'os', effects), mock.patch.object(driver, 'signal', signals),
+                      mock.patch.object(driver.observer_module, 'current_process', lookup),
+                      mock.patch.object(driver.observer_module, 'close_utilities')):
+                    driver.finalize_fixture(root, root, [('trial', child, observer, None)],
+                                            {}, server, None, [], failures)
+                self.assertEqual(calls, [dict(open=('open', pid), identity=('identity', pid),
+                                               signal=('signal', handle, signal.SIGKILL), close=('close', handle))[name]
+                                         for name in expected_calls])
+                effects.kill.assert_not_called()
+                self.assertEqual([(v['phase'], v.get('errno')) for v in failures],
+                                 [('terminal-live', None), *expected_errors])
+                observer.close.assert_called_once_with()
+                server.server_close.assert_called_once_with()
 
     def test_multi_complete_program_terminal_matrix(self):
         for case in ('clean', 'final-live', 'final-url', 'previous-url', 'eacces', 'eio',

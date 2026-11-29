@@ -177,17 +177,27 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
         # A failed observation supplies no invented empty state or new rescue authority.
         if state is not None:
             for pid, row in state['live'].items():
+                handle = None
                 try:
+                    try:
+                        handle = os.pidfd_open(int(pid))
+                    except ProcessLookupError:
+                        continue
+                    # The first sample predates handle acquisition. Only the
+                    # same generation may receive a signal through this handle.
                     current = observer_module.current_process(int(pid))
                     if current and current['start'] == row['start']:
                         try:
-                            os.kill(int(pid), signal.SIGKILL)
+                            signal.pidfd_send_signal(handle, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
                     elif current:
                         qualification_failure(failures, 'rescue-identity-changed', label)
                 except BaseException as error:
                     qualification_failure(failures, 'descendant-rescue', label, error)
+                finally:
+                    if handle is not None:
+                        attempt('descendant-rescue-close', lambda: os.close(handle), label)
         try:
             if process.poll() is None:
                 process.wait(timeout=10)
@@ -227,7 +237,8 @@ CI_DIALOGS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', 'stopp
 CI_PHASES = {
     'scenario', 'events-write', 'terminal-observation', 'terminal-live', 'terminal-url',
     'terminal-evidence', 'parent-evidence', 'parent-evidence-mode', 'terminal-parent',
-    'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'parent-wait',
+    'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'descendant-rescue-close', 'parent-wait',
+    'observer-close', 'observer-utilities-close',
     'gate-release', 'server-shutdown', 'server-close', 'dialogs-close', 'failure-evidence', 'evidence-export',
 }
 VERSION = r'[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]+)?'

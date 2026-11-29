@@ -137,6 +137,227 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_hls_generation_admission_owns_each_pidfd_once(self):
+        module = ProcessTests.hls_witness_module()
+        for state in ('accepted', 'absent', 'replaced', 'observation-error', 'observation-and-close-error'):
+            with self.subTest(state=state):
+                witness = object.__new__(module.CancellationWitness)
+                witness.records, witness.descriptors = {}, {}
+                first = PermissionError(errno.EACCES, 'synthetic first')
+                current = {'start': 7} if state == 'accepted' else {'start': 8}
+                file_ops = mock.Mock(spec=os)
+                file_ops.pidfd_open.return_value = 815
+                identity = mock.Mock(return_value=None if state == 'absent' else current)
+                if state.startswith('observation'):
+                    identity.side_effect = first
+                if state.endswith('close-error'):
+                    file_ops.close.side_effect = OSError(errno.EIO, 'synthetic secondary')
+                with mock.patch.object(module, 'os', file_ops), mock.patch.object(module, 'identity', identity):
+                    if state.startswith('observation'):
+                        with self.assertRaises(PermissionError) as caught:
+                            witness.remember(773, {'start': 7})
+                        self.assertIs(caught.exception, first)
+                        if state.endswith('close-error'):
+                            self.assertTrue(any('close' in note for note in first.__notes__))
+                    elif state == 'replaced':
+                        with self.assertRaisesRegex(AssertionError, 'identity changed'):
+                            witness.remember(773, {'start': 7})
+                    else:
+                        witness.remember(773, {'start': 7})
+                        if state == 'accepted':
+                            witness.remember(773, {'start': 7})
+                identity.assert_called_once_with(773)
+                file_ops.pidfd_open.assert_called_once_with(773)
+                self.assertEqual(witness.descriptors, {(773, 7): 815} if state == 'accepted' else {})
+                self.assertEqual(witness.records, {(773, 7): {'start': 7}} if state == 'accepted' else {})
+                self.assertEqual(file_ops.close.call_args_list, [] if state == 'accepted' else [mock.call(815)])
+                file_ops.kill.assert_not_called()
+
+    def test_hls_failed_admission_restores_only_owned_resources(self):
+        module = ProcessTests.hls_witness_module()
+        for case in ('socket-creation', 'existing-socket', 'existing-config', 'write', 'replacements',
+                     'before-identification', 'secondary-close-and-restore', 'already-subreaper'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                address, config = root / 'hls-cancel.sock', root / 'hls-cancel.json'
+                if case == 'existing-socket':
+                    address.write_bytes(b'keep socket path')
+                if case == 'existing-config':
+                    config.write_bytes(b'keep configuration')
+                primary = OSError(errno.ENOSPC, 'synthetic first')
+                prior = int(case == 'already-subreaper')
+                transitions = []
+                def prctl(op, value, *_):
+                    if op == 37:
+                        ctypes.cast(value, ctypes.POINTER(ctypes.c_int)).contents.value = prior
+                    else:
+                        transitions.append(value)
+                        if case == 'secondary-close-and-restore' and value == 0:
+                            return -1
+                    return 0
+
+                # Model one bound socket inode with an exclusively created
+                # private file. The managed test needs no socket capability.
+                import stat
+                socket_identity = None
+                original_lstat = Path.lstat
+                def bind(name):
+                    nonlocal socket_identity
+                    Path(name).touch(exist_ok=False)
+                    socket_identity = original_lstat(Path(name))
+                    if case == 'before-identification':
+                        address.rename(root / 'original.sock')
+                        address.write_bytes(b'keep replacement socket path')
+                def lstat(path):
+                    info = original_lstat(path)
+                    if socket_identity and os.path.samestat(info, socket_identity):
+                        fields = list(info)
+                        fields[0] = stat.S_IFSOCK | stat.S_IMODE(info.st_mode)
+                        return os.stat_result(fields)
+                    return info
+                wrapped = mock.Mock()
+                wrapped.bind.side_effect = bind
+                if case == 'secondary-close-and-restore':
+                    wrapped.close.side_effect = OSError(errno.EIO, 'synthetic close')
+                def write(*_):
+                    if case == 'replacements':
+                        address.rename(root / 'original.sock')
+                        config.rename(root / 'original.json')
+                        address.write_bytes(b'keep replacement socket path')
+                        config.write_bytes(b'keep replacement configuration')
+                    raise primary
+                opened, closed = [], []
+                real_open, real_close = os.open, os.close
+                def open_config(path, flags, mode):
+                    fd = real_open(path, flags, mode)
+                    self.assertEqual(path, config)
+                    opened.append(fd)
+                    return fd
+                def close_config(fd):
+                    closed.append(fd)
+                    real_close(fd)
+                create = mock.Mock(return_value=wrapped)
+                if case == 'socket-creation':
+                    create.side_effect = primary
+                with (mock.patch.object(module, 'direct_children', return_value=set()),
+                      mock.patch.object(module, 'identity', return_value={'start': 1}),
+                      mock.patch.object(module.ctypes, 'CDLL', return_value=SimpleNamespace(prctl=prctl)),
+                      mock.patch.object(module.socket, 'socket', create),
+                      mock.patch.object(Path, 'lstat', lstat),
+                      mock.patch.object(module, 'os', SimpleNamespace(**{**vars(os), 'open': open_config, 'close': close_config})),
+                      mock.patch.object(module.json, 'dump', side_effect=write)):
+                    if case == 'before-identification':
+                        with self.assertRaisesRegex(AssertionError, 'socket identity changed'):
+                            module.CancellationWitness(root, 'fragment', 'binary', 99)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            module.CancellationWitness(root, 'fragment', 'binary', 99)
+                        if case not in ('existing-socket', 'existing-config'):
+                            self.assertIs(caught.exception, primary)
+                self.assertEqual(closed, opened)
+                for fd in opened:
+                    with self.assertRaises(OSError) as invalid:
+                        os.fstat(fd)
+                    self.assertEqual(invalid.exception.errno, errno.EBADF)
+                self.assertEqual(transitions, [1] if prior else [1, 0])
+                self.assertEqual(wrapped.close.call_count, int(case != 'socket-creation'))
+                if case == 'existing-socket':
+                    self.assertEqual(address.read_bytes(), b'keep socket path')
+                elif case in ('replacements', 'before-identification'):
+                    self.assertEqual(address.read_bytes(), b'keep replacement socket path')
+                else:
+                    self.assertFalse(address.exists())
+                if case == 'existing-config':
+                    self.assertEqual(config.read_bytes(), b'keep configuration')
+                elif case == 'replacements':
+                    self.assertEqual(config.read_bytes(), b'keep replacement configuration')
+                else:
+                    self.assertFalse(config.exists())
+                if case == 'secondary-close-and-restore':
+                    self.assertTrue(any('listener' in note for note in primary.__notes__))
+                    self.assertTrue(any('subreaper' in note for note in primary.__notes__))
+
+    def test_hls_terminal_cleanup_keeps_first_error_and_attempts_all_owned_resources(self):
+        module = ProcessTests.hls_witness_module()
+        script = (PROJECT / 'tests/real-tools-integration.sh').read_text()
+        source = script.split("<<'PY_EXISTING_ASSEMBLED'\n", 1)[1].split('\nPY_EXISTING_ASSEMBLED\n', 1)[0]
+        [capture] = [node for node in ast.parse(source).body if isinstance(node, ast.Try)
+                     and isinstance(node.body[0], ast.Assign) and isinstance(node.body[0].value, ast.Call)
+                     and isinstance(node.body[0].value.func, ast.Name) and node.body[0].value.func.id == 'capture_engine']
+        block = compile(ast.Module(body=[capture], type_ignores=[]), 'actual-hls-control', 'exec')
+        for case in ('capture', 'restore', 'close', 'clean', 'replaced'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                witness = object.__new__(module.CancellationWitness)
+                witness.closed = False
+                witness.completed = case != 'capture'
+                witness.configuration, witness.address = root / 'configuration', root / 'socket'
+                for path in (witness.configuration, witness.address):
+                    path.write_bytes(b'owned')
+                witness.configuration_identity = witness.configuration.lstat()
+                witness.address_identity = witness.address.lstat()
+                if case == 'replaced':
+                    witness.configuration.rename(root / 'original')
+                    witness.configuration.write_bytes(b'foreign')
+                witness.connection, witness.listener = mock.Mock(), mock.Mock()
+                witness.engine = (73, 1)
+                witness.descriptors = {(73, 1): 7, (74, 2): 8, (75, 3): 9}
+                witness.previous_subreaper = 0
+                witness.libc = mock.Mock()
+                witness.libc.prctl.return_value = 0
+                initial = OSError(errno.ENOSPC, 'private-marker')
+                failure = OSError(errno.EIO, 'private-secondary')
+                if case in ('capture', 'restore', 'close'):
+                    witness.connection.close.side_effect = failure
+                file_ops = SimpleNamespace(path=os.path, P_PIDFD=os.P_PIDFD, WEXITED=os.WEXITED,
+                                           WNOHANG=os.WNOHANG, waitid=mock.Mock(), close=mock.Mock())
+                file_ops.waitid.side_effect = [ChildProcessError(), None]
+                file_ops.close.side_effect = [PermissionError(errno.EACCES, 'private-fd'), None, None] if case == 'capture' else None
+                saved, missing = root / 'saved', root / 'missing'
+                if case != 'restore':
+                    saved.write_bytes(b'fragment')
+                def run(*_argv, **_options):
+                    if case == 'capture':
+                        raise initial
+                    return None
+                scope = dict(project=root, saved=saved, missing=missing, hls_url='fixture', output=root, result=root,
+                             hls_environment={}, observed=[], witness=witness, capture_engine=run, sys=sys)
+                with (mock.patch.object(module, 'os', file_ops),
+                      mock.patch.object(module.observer, 'close_utilities') as utilities):
+                    if case == 'clean':
+                        exec(block, scope)
+                    else:
+                        with self.assertRaises((OSError, AssertionError)) as caught:
+                            exec(block, scope)
+                        if case == 'capture':
+                            self.assertIs(caught.exception, initial)
+                            self.assertEqual(len(initial.__notes__), 2)
+                            self.assertNotIn('private-', str(initial.__notes__))
+                        elif case == 'restore':
+                            self.assertIsInstance(caught.exception, FileNotFoundError)
+                            self.assertTrue(any('connection' in note for note in caught.exception.__notes__))
+                        elif case == 'close':
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            self.assertRegex(str(caught.exception), 'replaced')
+                    calls = [mock.call(fd) for fd in (7, 8, 9)]
+                    self.assertEqual(file_ops.close.call_args_list, calls)
+                    self.assertEqual(file_ops.waitid.call_count, 0 if case == 'capture' else 2)
+                    if case != 'capture':
+                        self.assertEqual([call.args[1] for call in file_ops.waitid.call_args_list], [8, 9])
+                    self.assertEqual(witness.libc.prctl.call_count, int(case != 'capture'))
+                    self.assertEqual(witness.configuration.exists(), case in ('capture', 'replaced'))
+                    if case == 'replaced':
+                        self.assertEqual(witness.configuration.read_bytes(), b'foreign')
+                    self.assertEqual(witness.address.exists(), case == 'capture')
+                    self.assertEqual(saved.exists(), case == 'capture')
+                    self.assertEqual(missing.exists(), case not in ('capture', 'restore'))
+                    witness.close()
+                    self.assertEqual(file_ops.close.call_args_list, calls)
+                    witness.listener.close.assert_called_once_with()
+                    witness.connection.close.assert_called_once_with()
+                    utilities.assert_called_once_with()
+
     def test_snapshot_refusal_preserves_exception_and_only_reports_public_fields(self):
         for operation in ('stat', 'stat_parse', 'stat_pid', 'stat_state', 'stat_parent',
                           'stat_group', 'stat_session', 'stat_flags', 'stat_threads', 'stat_start'):
@@ -3554,13 +3775,15 @@ while True: signal.pause()
             else:
                 assert_preserved()
         finally:
-            for patcher in persistent_patches:
-                patcher.stop()
-            stopping.set()
-            witness.close()
-            server.join(3)
-            self.assertFalse(server.is_alive(), 'retry barrier did not close')
-            self.assertEqual(server_errors, [])
+            prior = sys.exception()
+            with module.cleanup_steps(prior) as attempt:
+                for patcher in persistent_patches:
+                    attempt('observer patch', patcher.stop)
+                attempt('barrier stop', stopping.set)
+                attempt('witness close', lambda: witness.close(primary=prior))
+                attempt('barrier join', server.join, 3)
+                attempt('barrier completion', lambda: self.assertFalse(server.is_alive(), 'retry barrier did not close'))
+                attempt('barrier errors', self.assertEqual, server_errors, [])
 
     def test_hls_cancellation_active_native_consumer(self):
         self.exercise_hls_witness('normal')
