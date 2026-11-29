@@ -1616,38 +1616,54 @@ def parse_stat(data, target):
     # Linux emits fields 1..52 and a final LF. Only comm can contain arbitrary
     # non-NUL bytes, including LF or an apparent ") state ppid" separator.
     header = f"{target} (".encode("ascii")
-    def reject(issue):
-        raise EvidenceError("stat_parse", issue)
+    def reject(issue, rule=None, field=None):
+        failure = EvidenceError("stat_parse", issue)
+        # A rule and field position explain the refusal without disclosing comm or field bytes.
+        if rule is not None:
+            failure.details["stat_rule"] = rule
+        if field is not None:
+            failure.details["stat_field"] = field
+        raise failure
     if not data:
         reject("empty")
-    if len(data) > 4096 or b"\0" in data or not data.startswith(header):
-        reject("malformed")
+    if len(data) > 4096:
+        reject("malformed", "record-size")
+    if b"\0" in data:
+        reject("malformed", "embedded-nul")
+    if not data.startswith(header):
+        reject("malformed", "pid-prefix", 1)
     complete = data.endswith(b"\n")
     payload = data[len(header):-1] if complete else data[len(header):]
     comm, sep, suffix = payload.rpartition(b") ")
     if not sep:
-        reject("ambiguous" if not complete and len(payload) <= 64 else "malformed")
+        if not complete and len(payload) <= 64:
+            reject("ambiguous")
+        reject("malformed", "command-delimiter", 2)
     fields = suffix.split(b" ")
-    if len(comm) > 64 or len(fields) > 50 or fields[0] not in states:
-        reject("malformed")
+    if len(comm) > 64:
+        reject("malformed", "command-length", 2)
+    if len(fields) > 50:
+        reject("malformed", "field-count")
+    if fields[0] not in states:
+        reject("malformed", "task-state", 3)
     if complete and len(fields) != 50:
-        reject("malformed")
+        reject("malformed", "field-count")
     for number, field in enumerate(fields[1:], 4):
         tail = not complete and number == len(fields) + 2
         if number in (4, 5, 6, 20) and field.startswith(b"-"):
-            reject("malformed")
+            reject("malformed", "negative-field", number)
         if number in (21, 36, 37) and field not in ((b"", b"0") if tail else (b"0",)):
-            reject("malformed")
+            reject("malformed", "obsolete-field", number)
         digits = field[1:] if number in signed_fields and field.startswith(b"-") else field
         if tail and not digits and field in (b"", b"-") and (not field or number in signed_fields):
             continue
         if (not digits.isdigit() or len(digits) > 20
                 or (len(digits) > 1 and digits.startswith(b"0")) or field == b"-0"):
-            reject("malformed")
+            reject("malformed", "number-format", number)
         width = 32 if number in (4, 5, 6, 7, 8, 9, 38, 39, 40, 41, 52) else 64
         limit = 1 << (width - (number in signed_fields))
         if not -limit <= int(field) < limit:
-            reject("malformed")
+            reject("malformed", "number-range", number)
         if not complete and target == pid and number in (4, 22):
             expected = str(parent if number == 4 else expected_start).encode("ascii")
             if (tail and not expected.startswith(field)) or (not tail and field != expected):
@@ -1660,7 +1676,7 @@ def parse_stat(data, target):
         reject("partial" if len(fields) >= 3 else "ambiguous")
     start, ppid, pgid, sid = (int(fields[index]) for index in (19, 1, 2, 3))
     if start <= 0 or min(ppid, pgid, sid) < 0:
-        reject("malformed")
+        reject("malformed", "identity-range")
     return dict(state=fields[0].decode("ascii"), ppid=ppid, pgid=pgid, sid=sid, start=start)
 
 
@@ -2665,6 +2681,18 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     return io.BytesIO(b'')
                 if step == 'malformed':
                     return io.BytesIO(b'not a process record')
+                if step == 'embedded-nul':
+                    return io.BytesIO(b'FIXTURE_PRIVATE_STAT\x00')
+                if step == 'missing-comm-end':
+                    return io.BytesIO(f'{worker.pid} (FIXTURE_PRIVATE_STAT\n'.encode())
+                if step == 'long-comm':
+                    prefix = f'{worker.pid} (' + 'FIXTURE_PRIVATE_STAT' * 4
+                if step == 'out-of-range':
+                    fields[5] = str(1 << 32)
+                if step == 'zero-start':
+                    fields[19] = '0'
+                if step in ('long-comm', 'out-of-range', 'zero-start'):
+                    return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step == 'bad-header':
                     fields[0] = 'Z'
                     return io.BytesIO((str(worker.pid) + ') ' + ' '.join(fields)).encode())
@@ -2696,7 +2724,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     fields[index] = value
                     return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step in ('bad-number', 'bad-short'):
-                    fields[4] = 'BAD'
+                    fields[4] = 'FIXTURE_PRIVATE_STAT'
                     body = ' '.join(fields[:8] if step == 'bad-short' else fields)
                     return io.BytesIO((prefix + ') ' + body + ('' if step == 'bad-short' else '\n')).encode())
                 if step in ('wrong-ppid', 'foreign-pid', 'unicode-number', 'signed-unsigned', 'too-few',
@@ -2889,6 +2917,21 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 if control in ('unreadable-proc', 'truncated-proc'):
                     assert 'error' in reports[0]['initial_observation']
                 initial = reports[0]['initial_observation']
+                expected_rules = {
+                    'malformed-record': ('pid-prefix', 1), 'empty-then-bad-header': ('pid-prefix', 1),
+                    'foreign-pid': ('pid-prefix', 1), 'too-large': ('record-size', None),
+                    'embedded-nul': ('embedded-nul', None), 'missing-comm-end': ('command-delimiter', 2),
+                    'long-comm': ('command-length', 2), 'too-few': ('field-count', None),
+                    'extra-field': ('field-count', None), 'obsolete-state': ('task-state', 3),
+                    'negative-pgid': ('negative-field', 5), 'nonzero-obsolete': ('obsolete-field', 21),
+                    'bad-number': ('number-format', 7), 'unicode-number': ('number-format', 22),
+                    'signed-unsigned': ('number-format', 9), 'out-of-range': ('number-range', 8),
+                    'zero-start': ('identity-range', None), 'corrupt-short-no-reopen': ('number-format', 7),
+                }
+                if control in expected_rules:
+                    assert initial['operation'] == 'stat_parse' and initial['record_issue'] == 'malformed', control
+                    assert (initial.get('stat_rule'), initial.get('stat_field')) == expected_rules[control], control
+                    assert 'FIXTURE_PRIVATE_STAT' not in err.getvalue(), 'stat record contents disclosed'
                 if control == 'unreadable-proc':
                     assert initial['error'] == 'PermissionError' and len(reads) == 1
                 if control == 'truncated-proc':
@@ -3208,6 +3251,8 @@ try:
     cases += tuple((name, 65, 130, ('empty', name)) for name in
                    ('bad-number', 'foreign-pid', 'wrong-ppid', 'unicode-number', 'signed-unsigned', 'too-few',
                     'newline-absent', 'extra-field', 'too-large', 'obsolete-state', 'negative-pgid', 'nonzero-obsolete'))
+    cases += tuple((name, 65, 130, (name,)) for name in
+                   ('embedded-nul', 'missing-comm-end', 'long-comm', 'out-of-range', 'zero-start'))
     cases += tuple(('cleanup-root-' + fault, 124, 7) for fault in ('missing', 'persistent', 'EACCES', 'EIO', 'pin-EIO'))
     cases += (('cleanup-partial-inventory', 124, 7), ('cleanup-still-live', 124, 7))
     cases += (('corrupt-short-no-reopen', 65, 130, ('bad-short',)),)

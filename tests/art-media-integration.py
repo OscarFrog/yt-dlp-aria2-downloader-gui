@@ -363,9 +363,15 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
-        self.probe["streams"].pop()
-        with self.assertRaisesRegex(MEDIA.MediaError, "track count"):
-            MEDIA.validate_media(self.probe, self.expected, {})
+        for change in ("missing", "extra"):
+            with self.subTest(change=change):
+                probe = copy.deepcopy(self.probe)
+                if change == "missing":
+                    probe["streams"].pop()
+                else:
+                    probe["streams"].append(dict(probe["streams"][-1], index=3))
+                with self.assertRaisesRegex(MEDIA.MediaError, "Output track count differs"):
+                    MEDIA.validate_media(probe, self.expected, {})
 
     def test_language_default_forced_and_title_are_checked(self) -> None:
         for field, value in (("language", "deu"), ("title", "wrong")):
@@ -426,13 +432,16 @@ class MediaValidationTests(unittest.TestCase):
             with self.subTest(change=change):
                 probe = copy.deepcopy(self.probe)
                 cue = probe["subtitle_cues"]["fr"][0]
-                if change in ("missing", "empty"):
+                if change == "missing":
+                    del probe["subtitle_cues"]["fr"]
+                elif change == "empty":
                     probe["subtitle_cues"]["fr"] = []
                 elif change == "text":
                     cue["text"] = "wrong dialogue"
                 else:
                     cue[change + "_ms"] += 1
-                with self.assertRaisesRegex(MEDIA.MediaError, "subtitle cues"):
+                reason = "subtitle reference inventory" if change == "missing" else "subtitle cues"
+                with self.assertRaisesRegex(MEDIA.MediaError, reason):
                     MEDIA.validate_media(probe, self.expected, {})
 
     def test_nonzero_matroska_duration_tag_is_an_endpoint(self) -> None:

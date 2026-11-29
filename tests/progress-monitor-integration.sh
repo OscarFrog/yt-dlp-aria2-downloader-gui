@@ -348,7 +348,7 @@ finish_failure() {
 }
 
 max_percentage() {
-    grep -E '^[0-9]+$' "$1" | sort -n | tail -n 1 || true
+    grep -E '^[0-9]+$' "$1" | sort -n | tail -n 1
 }
 
 assert_percentages_never_decrease() {
@@ -756,7 +756,7 @@ test_monitor_video_audio_weighting() {
     local known_audio_half_expected known_audio_half_max
     local known_video_complete_expected known_video_complete_max
     local transition_max video_complete_expected video_partial_expected
-    local video_complete_max
+    local video_complete_max video_partial_max
 
     # Compute the display checkpoints from the documented 80/20 fallback.
     # At 99% video progress the internal percentage is floor(99 * 0.8).
@@ -774,7 +774,8 @@ test_monitor_video_audio_weighting() {
         >>"${LOG_FILE}"
     wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 99%' \
         'unknown-size video near completion'
-    assert_equals "${video_partial_expected}" "$(max_percentage "${CAPTURE_FILE}")" \
+    video_partial_max=$(max_percentage "${CAPTURE_FILE}")
+    assert_equals "${video_partial_expected}" "${video_partial_max}" \
         '99% of the unknown-size video occupies 79% of the download phase'
     printf '%s\n' \
         'YTDLP_PROGRESS_V2|media|137|finished|0|0|0|0|0|100.0%||Unknown' \
