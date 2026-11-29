@@ -346,7 +346,8 @@ def same_process(pid, row):
 
 def snapshot():
     try:
-        rows = _utility().request('SNAPSHOT')
+        channel = _utility()
+        rows = channel.request('SNAPSHOT')
     except ObservationError as error:
         # Keep the original native refusal. Only its six validated public
         # fields may accompany the exception in a test controller's traceback.
@@ -358,7 +359,19 @@ def snapshot():
             except (KeyError, TypeError, ValueError):
                 pass
         raise
-    return {int(pid): row for pid, row in rows.items()}
+    # The native census requires its own row. Keep that invariant across the
+    # wire before cancellation witnesses use the table to follow descendants.
+    if not isinstance(rows, dict) or str(channel.process.pid) not in rows:
+        raise ObservationError(errno.EIO, origin='protocol')
+    result = {}
+    for key, row in rows.items():
+        if not isinstance(key, str) or not re.fullmatch(r'[1-9][0-9]{0,9}', key) or not _valid_row(row):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pid = int(key)
+        if pid > 0x7fffffff:
+            raise ObservationError(errno.EIO, origin='protocol')
+        result[pid] = row
+    return result
 
 
 def threads_are_quiescent(pid, row):

@@ -431,6 +431,36 @@ class ObservationFailureTests(unittest.TestCase):
                     witness.connection.close.assert_called_once_with()
                     utilities.assert_called_once_with()
 
+    def test_snapshot_requires_the_native_observers_row_and_canonical_process_ids(self):
+        row = dict(state='S', parent=1, group=41, session=41, start=17)
+        cases = (
+            ('usable census', {'41': row, '52': dict(row, state='R')}, True),
+            ('empty census', {}, False),
+            ('observer missing', {'52': row}, False),
+            ('non-object', [], False),
+            ('null row', {'41': None}, False),
+            ('missing field', {'41': row, '52': {'state': 'S'}}, False),
+            ('invalid generation', {'41': dict(row, start=True)}, False),
+            ('ambiguous process id', {'41': row, '041': row}, False),
+            ('zero process id', {'41': row, '0': row}, False),
+            ('out-of-range process id', {'41': row, '2147483648': row}, False),
+        )
+        for label, rows, accepted in cases:
+            with self.subTest(case=label), io.BytesIO() as sent, \
+                    io.BytesIO((json.dumps({'ok': rows}) + '\n').encode()) as reply:
+                conn = object.__new__(observer._Connection)
+                conn.lock = observer.threading.Lock()
+                conn.process = SimpleNamespace(pid=41, stdin=sent, stdout=reply)
+                with mock.patch.object(observer, '_utility', return_value=conn):
+                    if accepted:
+                        self.assertEqual(observer.snapshot(), {41: row, 52: dict(row, state='R')})
+                    else:
+                        with self.assertRaises(observer.ObservationError) as caught:
+                            observer.snapshot()
+                        self.assertEqual((caught.exception.errno, caught.exception.origin, caught.exception.detail),
+                                         (errno.EIO, 'protocol', None))
+                self.assertEqual(sent.getvalue(), b'SNAPSHOT\n')
+
     def test_snapshot_refusal_preserves_exception_and_only_reports_public_fields(self):
         for operation in ('stat', 'stat_parse', 'stat_pid', 'stat_state', 'stat_parent',
                           'stat_group', 'stat_session', 'stat_flags', 'stat_threads', 'stat_start'):

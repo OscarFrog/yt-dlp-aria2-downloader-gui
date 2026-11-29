@@ -2643,7 +2643,12 @@ no-sighand tuple. The last category requires the original record to match
 the enumerated PID and the full stat layout. All five refuse the census. The
 public packet carries no PID, field value or start tick. Other commands retain
 their existing stat diagnostics.
-`inventory_incomplete` identifies a census missing the observer itself. The system operations retain
+`inventory_incomplete` identifies a census missing the observer itself. On a
+successful wire reply, the Python client also requires the native child's PID
+in the table and checks each canonical positive Linux PID and stat row before
+handing that table to a cancellation witness. A malformed success is a
+protocol error (`EIO`).
+The system operations retain
 their own labels. The GUI registration and detached HLS regressions exercise
 this failure path with owned children and check collection through held pidfds.
 
