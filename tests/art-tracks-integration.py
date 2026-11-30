@@ -159,6 +159,66 @@ class CatalogueTests(unittest.TestCase):
         choice = ARTE.choose(catalogue)
         self.assertEqual((choice["audio"], choice["subtitles"]), (["fr"], []))
 
+    def choose_audio_with_language_evidence(self, extracted, declared):
+        plan, resources = raw_fixture()
+        source = next(item for item in plan["formats"] if item.get("language") == "fr")
+        source["language"] = extracted
+        marker = ('TYPE=AUDIO,GROUP-ID="audio_0",LANGUAGE="fr",NAME="français",'
+                  'CHARACTERISTICS="tv.arte.audio.version.vf-fra"').encode()
+        self.assertEqual(resources[MASTER].count(marker), 1)
+        resources[MASTER] = resources[MASTER].replace(
+            marker, b'TYPE=AUDIO,GROUP-ID="audio_0",LANGUAGE="' + declared.encode() + b'",NAME="Fixture language"')
+        fetch = FakeFetch(resources)
+        catalogue = ARTE.build_catalogue(plan, fetch)
+        selected = next(item for item in catalogue["_private"]["audio"].values()
+                        if item["source"]["format_id"] == source["format_id"])
+        choice = ARTE.choose(ARTE.public_catalogue(catalogue), audio_mode="custom",
+                             audios=[selected["id"]], subtitle_mode="auto")
+        self.assertEqual(choice["default_audio"], selected["id"])
+        self.assertEqual(fetch.calls, [MASTER])
+        return selected, choice
+
+    def test_regional_aliases_agree_on_the_primary_language(self):
+        for raw, canonical in (("FRA_ca", "fr-ca"), ("fre-CA", "fr-ca"), ("fra", "fr"),
+                               ("deu-AT", "de-at"), ("spa-419", "es-419"), ("ast-ES", "ast-es")):
+            with self.subTest(raw=raw):
+                self.assertEqual(ARTE.language(raw), canonical)
+                self.assertEqual(ARTE.language(canonical), canonical)
+        for raw in ("fra-", "fra--CA", "fra-C", "fra-CA-part"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ARTE.ArteError, "^Track language is invalid$"):
+                ARTE.language(raw)
+
+        for extracted, declared, language, subtitles in (
+                ("FRA_ca", "fre-CA", "fr-ca", []), ("fra-CA", "fr-CA", "fr-ca", []),
+                ("deu-AT", "de-AT", "de-at", ["fr"])):
+            with self.subTest(extracted=extracted, declared=declared):
+                selected, choice = self.choose_audio_with_language_evidence(extracted, declared)
+                self.assertEqual(selected["language"], language)
+                self.assertIs(selected["language_reliable"], True)
+                self.assertEqual(choice["subtitles"], subtitles)
+                self.assertEqual(choice["messages"], [])
+
+    def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
+        families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),
+                    ("tr", ("tur",)), ("uk", ("ukr",)), ("sv", ("swe",)),
+                    ("da", ("dan",)), ("no", ("nor",)), ("fi", ("fin",)),
+                    ("el", ("ell", "gre")), ("cs", ("ces", "cze")), ("hu", ("hun",)),
+                    ("ro", ("ron", "rum")), ("he", ("heb",)), ("hi", ("hin",)),
+                    ("fa", ("fas", "per")))
+        for primary, aliases in families:
+            for alias in aliases:
+                with self.subTest(primary=primary, alias=alias):
+                    self.assertEqual(ARTE.language(alias), primary)
+                    for source, declared in ((primary, alias), (alias, primary)):
+                        self.assertTrue(ARTE.audio_language_reliable(source, {"hls": {"LANGUAGE": declared}}))
+                    self.assertIsNone(ARTE.subtitle_language_issue({"language": primary, "evidence": {"language": alias}}))
+        for source_language, declared, reliable in (("nl", "nld", True), ("dut", "nl", True), ("nl", "de", False)):
+            with self.subTest(source=source_language, declared=declared):
+                selected, choice = self.choose_audio_with_language_evidence(source_language, declared)
+                self.assertIs(selected["language_reliable"], reliable)
+                self.assertEqual(choice["subtitles"], ["fr"] if reliable else [])
+                self.assertEqual(choice["messages"], [] if reliable else ["audio_language_unknown"])
+
     def test_unknown_original_prefers_french_without_claiming_original(self):
         catalogue = self.catalogue()
         for item in catalogue["audio"]:

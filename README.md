@@ -200,6 +200,7 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
 - Audio starts with a reliably identified original version. If the original
   version is unknown, it falls back to French, then the site's default or another
   ordinary track, with an explanation. You can select several tracks.
+  Regional language codes keep their region. If a saved choice is refused after equivalent language codes such as `fra-ca` or `nl` and `nld` are recognised, analyse the programme again. An accepted saved plan keeps its confirmed tracks. A new analysis may update the subtitle proposal even when the audio track ID stays the same.
 - Subtitles follow the selected default audio: none for French audio; otherwise
   full French subtitles when uniquely available for a reliably identified language.
   You can change this choice.

@@ -200,6 +200,25 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(SUBS.SubtitleError, "zero byte"):
             SUBS.parse_webvtt(b"WEBVTT\n\n\0")
 
+        first = b"00:00.000 --> 00:01.000\nfirst"
+        second = b"00:01.000 --> 00:02.000\nsecond"
+        vtt = b"WEBVTT\n\n"
+        srt = b"1\n00:00:00,000 --> 00:00:01,000\nfirst"
+        with mock.patch.object(SUBS, "MAX_CUES", 1):
+            one = SUBS.parse_webvtt(vtt + first)
+            two = SUBS.parse_webvtt(vtt + second)
+            self.assertEqual([cue["text"] for cue in one["cues"]], ["first"])
+            self.assertEqual([cue["text"] for cue in SUBS.parse_srt(srt)], ["first"])
+            assembled, _timeline = SUBS.normalize_fragments([one])
+            self.assertEqual([cue["text"] for cue in assembled], ["first"])
+
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle has too many cues$"):
+                SUBS.parse_webvtt(vtt + first + b"\n\n" + second)
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^SRT exceeds the cue limit$"):
+                SUBS.parse_srt(srt + b"\n\n2\n00:00:01,000 --> 00:00:02,000\nsecond")
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle assembled cue count exceeds the limit$"):
+                SUBS.normalize_fragments([one, two])
+
     def test_no_map_and_late_first_cue_are_not_shifted(self):
         cues, timeline = SUBS.normalize_fragments([SUBS.parse_webvtt(VTT)])
         self.assertEqual(cues[0]["start_ms"], 46080)

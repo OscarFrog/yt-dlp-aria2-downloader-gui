@@ -206,6 +206,7 @@ continuer depuis les sous-titres lance le téléchargement.
   fiable. Si la VO est inconnue, il choisit le français, puis la piste par
   défaut du site ou une autre piste ordinaire, avec une explication. Vous pouvez
   sélectionner plusieurs pistes.
+  Les codes de langue régionaux conservent leur région. Si une sélection enregistrée est refusée après la reconnaissance de codes équivalents comme `fra-ca` ou `nl` et `nld`, relancez l’analyse du programme. Un plan enregistré qui reste admis conserve les pistes confirmées. Une nouvelle analyse peut modifier la proposition de sous-titres même si l’identifiant de la piste audio reste le même.
 - Les sous-titres dépendent de l'audio par défaut choisi : aucun pour le
   français ; sinon, des sous-titres français complets lorsqu'ils sont disponibles
   sans ambiguïté pour une langue identifiée de façon fiable. Ce choix reste modifiable.

@@ -52,7 +52,11 @@ LANGUAGES = {"fr": "French", "de": "German", "ja": "Japanese", "en": "English",
              "und": "Undetermined language", "mul": "Multiple languages"}
 LANG_CODES = {"fra": "fr", "fre": "fr", "deu": "de", "ger": "de", "all": "de",
               "jpn": "ja", "jap": "ja", "eng": "en", "spa": "es", "ita": "it",
-              "pol": "pl", "por": "pt", "ara": "ar", "zho": "zh", "kor": "ko"}
+              "pol": "pl", "por": "pt", "ara": "ar", "zho": "zh", "chi": "zh", "kor": "ko",
+             "nld": "nl", "dut": "nl", "rus": "ru", "tur": "tr", "ukr": "uk", "swe": "sv",
+             "dan": "da", "nor": "no", "fin": "fi", "ell": "el", "gre": "el", "ces": "cs",
+             "cze": "cs", "hun": "hu", "ron": "ro", "rum": "ro", "heb": "he", "hin": "hi",
+             "fas": "fa", "per": "fa"}
 ACCESS_TOKEN = re.compile(r"(?:^|[\s_.()/,:-])(sdh|stsm|sme|mal|hearing[_ -]impaired)(?:$|[\s_.()/,:-])", re.I)
 ACCESS_NAME = re.compile(r"\b(?:sourds? et malentendants?|malentendants?|hörgeschädigte|hoergeschaedigte|hörgeschädigten|hearing impaired|hard of hearing)\b", re.I)
 COMFORT_NAME = re.compile(r"\b(?:confort audio|audio comfort|clear speech|klare sprache|hörkomfort|hoerkomfort)\b", re.I)
@@ -393,10 +397,10 @@ def attributes(line: str) -> dict:
 
 def language(value: object) -> str:
     value = text_value(value or "und", limit=32).lower().replace("_", "-")
-    value = LANG_CODES.get(value, value)
     if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", value):
         raise ArteError("Track language is invalid")
-    return value
+    base, separator, suffix = value.partition("-")
+    return LANG_CODES.get(base, base) + separator + suffix
 
 
 def own_evidence(source: dict, rendition: dict | None = None) -> dict:
