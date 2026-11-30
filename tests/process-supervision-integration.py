@@ -145,6 +145,18 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_subreaper_refusal_stops_process_fixture_admission(self):
+        with mock.patch.object(ctypes, 'CDLL') as library, \
+                mock.patch.object(ctypes, 'get_errno', return_value=errno.EPERM), \
+                mock.patch.object(tempfile, 'TemporaryDirectory') as workspace:
+            library.return_value.prctl.return_value = -1
+            with self.assertRaises(PermissionError) as caught:
+                ProcessTests().setUp()
+        self.assertEqual(caught.exception.errno, errno.EPERM)
+        library.assert_called_once_with(None, use_errno=True)
+        library.return_value.prctl.assert_called_once_with(36, 1, 0, 0, 0)
+        workspace.assert_not_called()
+
     def test_capability_probe_restores_mask_and_preserves_first_failure(self):
         module = ProcessTests.supervisor_module()
         command = ['supervisor', '--check-capabilities']
@@ -2186,6 +2198,8 @@ def check_isolated_hls_control(result):
 
 class ProcessTests(unittest.TestCase):
     def setUp(self):
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'process fixture cannot enable child subreaping')
         # Only a confirmed terminal observation permits explicit cleanup.
         self.temp = tempfile.TemporaryDirectory(prefix='process-contract-', delete=False)
         self.root = Path(self.temp.name)
@@ -2194,7 +2208,6 @@ class ProcessTests(unittest.TestCase):
         self.processes = []
         self.first_refusal_reported = False
         self.adoptees = set()
-        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
 
     @staticmethod
     def adopted_rows():

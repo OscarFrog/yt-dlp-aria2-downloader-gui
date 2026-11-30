@@ -653,6 +653,17 @@ print(f"Launcher ancestor policy: {case_count} cases passed.")
 PYTHON_ANCESTOR_POLICY
 }
 
+assert_uninstall_symlink_refused() {
+    local data_home=$1 component=$2 label=$3
+    local expected="Error: refusing a symbolic-link installation directory: ${component}."
+
+    assert_status_split 1 "${label}" \
+        env XDG_DATA_HOME="${data_home}" bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    # Match the complete diagnostic line while allowing independent diagnostics.
+    assert_text_contains $'\n'"${ASSERT_STDERR}"$'\n' $'\n'"${expected}"$'\n' \
+        "${label} diagnostic"
+}
+
 test_installer_uninstall_symlink_boundaries() {
     local applications_data="${TEST_ROOT}/uninstall-applications-link"
     local applications_victim="${TEST_ROOT}/uninstall-applications-victim"
@@ -678,12 +689,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${data_home_victim}/yt-dlp-aria2-downloader/.install.stale/keep" \
         "${data_home_victim}/icons/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg"
     ln -s -- "${data_home_victim}" "${data_home_link}"
-    assert_status 1 'uninstall rejects a symlinked XDG data root' \
-        env XDG_DATA_HOME="${data_home_link}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked XDG data root uninstall diagnostic'
+    assert_uninstall_symlink_refused "${data_home_link}" "${data_home_link}" \
+        'uninstall rejects a symlinked XDG data root'
     [[ -f ${data_home_victim}/applications/yt-dlp-aria2-downloader.desktop &&
         -f ${data_home_victim}/yt-dlp-aria2-downloader/launch &&
         -f ${data_home_victim}/yt-dlp-aria2-downloader/.install.stale/keep &&
@@ -702,12 +709,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${component_victim}/data/yt-dlp-aria2-downloader/.install.stale/keep" \
         "${component_victim}/data/icons/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg"
     ln -s -- "${component_victim}" "${component_parent}/linked"
-    assert_status 1 'uninstall rejects a symlinked XDG parent component' \
-        env XDG_DATA_HOME="${component_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked XDG parent component uninstall diagnostic'
+    assert_uninstall_symlink_refused "${component_data}" "${component_parent}/linked" \
+        'uninstall rejects a symlinked XDG parent component'
     [[ -f ${component_victim}/data/applications/yt-dlp-aria2-downloader.desktop &&
         -f ${component_victim}/data/yt-dlp-aria2-downloader/launch &&
         -f ${component_victim}/data/yt-dlp-aria2-downloader/.install.stale/keep &&
@@ -719,12 +722,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${applications_victim}/yt-dlp-aria2-downloader.desktop" \
         "${applications_victim}/keep"
     ln -s -- "${applications_victim}" "${applications_data}/applications"
-    assert_status 1 'uninstall rejects a symlinked applications directory' \
-        env XDG_DATA_HOME="${applications_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked applications uninstall diagnostic'
+    assert_uninstall_symlink_refused "${applications_data}" "${applications_data}/applications" \
+        'uninstall rejects a symlinked applications directory'
     [[ -f ${applications_victim}/yt-dlp-aria2-downloader.desktop &&
         -f ${applications_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked applications target.'
@@ -733,9 +732,8 @@ test_installer_uninstall_symlink_boundaries() {
     touch -- "${launcher_victim}/launch" "${launcher_victim}/keep"
     ln -s -- "${launcher_victim}" \
         "${launcher_data}/yt-dlp-aria2-downloader"
-    assert_status 1 'uninstall rejects a symlinked launcher directory' \
-        env XDG_DATA_HOME="${launcher_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${launcher_data}" "${launcher_data}/yt-dlp-aria2-downloader" \
+        'uninstall rejects a symlinked launcher directory'
     [[ -f ${launcher_victim}/launch && -d ${launcher_victim}/.install.stale &&
         -f ${launcher_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked launcher target.'
@@ -747,9 +745,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${scalable_victim}/keep"
     ln -s -- "${scalable_victim}" \
         "${scalable_data}/icons/hicolor/scalable/apps"
-    assert_status 1 'uninstall rejects a symlinked icon leaf directory' \
-        env XDG_DATA_HOME="${scalable_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${scalable_data}" "${scalable_data}/icons/hicolor/scalable/apps" \
+        'uninstall rejects a symlinked icon leaf directory'
     [[ -f ${scalable_victim}/yt-dlp-aria2-downloader.svg &&
         -f ${scalable_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked icon leaf target.'
@@ -759,9 +756,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${icons_victim}/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg" \
         "${icons_victim}/keep"
     ln -s -- "${icons_victim}" "${icons_data}/icons"
-    assert_status 1 'uninstall rejects a symlinked intermediate icon directory' \
-        env XDG_DATA_HOME="${icons_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${icons_data}" "${icons_data}/icons" \
+        'uninstall rejects a symlinked intermediate icon directory'
     [[ -f ${icons_victim}/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg &&
         -f ${icons_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked intermediate icon target.'
