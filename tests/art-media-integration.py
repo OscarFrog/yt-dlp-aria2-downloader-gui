@@ -1043,8 +1043,9 @@ class MediaValidationTests(unittest.TestCase):
             self.assertEqual(MEDIA.read_private_json(data), {})
             alias = root / "alias.json"
             alias.symlink_to(data)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as caught:
                 MEDIA.read_private_json(alias)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
             fifo = root / "fifo"
             os.mkfifo(fifo, 0o600)
             with self.assertRaises(MEDIA.MediaError):
