@@ -1996,9 +1996,17 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
 source "$1"
 url_is_arte 'https://www.arte.tv/fr/videos/example/'
 url_is_arte 'https://ARTE.TV.:443/fr/videos/example/'
-! url_is_arte 'https://arte.tv.example.org/fr/videos/example/'
-! url_is_arte 'https://notarte.tv/fr/videos/example/'
-! url_is_arte 'https://user@arte.tv/fr/videos/example/'
+for rejected_url in \
+    'https://arte.tv.example.org/fr/videos/example/' \
+    'https://notarte.tv/fr/videos/example/' \
+    'https://user@arte.tv/fr/videos/example/'; do
+    status=0
+    url_is_arte "${rejected_url}" || status=$?
+    if ((status != 1)); then
+        printf 'Expected ARTE host rejection status 1, got %d.\n' "${status}" >&2
+        exit 1
+    fi
+done
 '''
     subprocess.run(['bash', '-c', hosts, 'bash', str(functions)], check=True, timeout=5)
 
