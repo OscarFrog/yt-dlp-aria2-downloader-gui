@@ -2304,7 +2304,9 @@ for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"
         output.mkdir(mode=0o700)
         staging = output / ".yt-dlp-aria2.ABCDef12"
         staging.mkdir(mode=0o700)
-        witness = staging / "foreign.txt"
+        # A normal inventory accepts every entry in the injected-error cases.
+        # Only the failed read can justify preserving those otherwise eligible files.
+        witness = staging / ("item-001.download" if fault in {"empty-error", "partial-error"} else "foreign.txt")
         if fault in {"unknown", "empty-error", "partial-error"}:
             witness.write_bytes(b"MUST SURVIVE\n")
             witness.chmod(0o600)
@@ -2322,12 +2324,19 @@ chmod 600 "$2/${PRIVATE_ARIA2_STAGING_MARKER}"
 printf '%s\n' 'owned media' >"$2/item-000.download"
 chmod 600 "$2/item-000.download"
 find() {
+    if [[ $# != 6 || $1 != "${PRIVATE_ARIA2_STAGING}" || $2 != -mindepth ||
+        $3 != 1 || $4 != -maxdepth || $5 != 1 || $6 != -print0 ]]; then
+        command find "$@"
+        return
+    fi
     if [[ ! -e ${inventory_once} ]]; then
         : >"${inventory_once}"
         case ${inventory_fault} in
-            empty-error) return 1 ;;
-            partial-error)
-                printf '%s\0' "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
+            empty-error | partial-error)
+                if [[ ${inventory_fault} == partial-error ]]; then
+                    printf '%s\0' "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
+                fi
+                printf '%s\n' "${inventory_fault}" >"${inventory_once}.fault"
                 return 1
                 ;;
             divergence)
@@ -2348,6 +2357,13 @@ exit 42
             input=harness, text=True, capture_output=True, timeout=15,
         )
         assert completed.returncode == 42, (fault, completed.stderr)
+        if fault in {"empty-error", "partial-error"}:
+            receipt = root / "once.fault"
+            assert receipt.is_file() and receipt.read_bytes() == (fault + "\n").encode("ascii"), (fault, "missing find fault injection")
+            owner_marker = staging / ".yt-dlp-aria2-owner-v1"
+            assert owner_marker.is_file() and owner_marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", (fault, "owner marker changed")
+            owned_media = staging / "item-000.download"
+            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media\n", (fault, "owned media changed")
         if fault == "nominal":
             assert not staging.exists(), completed.stderr
         else:
