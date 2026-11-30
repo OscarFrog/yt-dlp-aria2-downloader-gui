@@ -125,6 +125,33 @@ Permanent comments explain durable intent, constraints, fallbacks, or caller
 contracts. Keep chronological findings in commits, pull requests, issues,
 `CHANGELOG.md`, or qualification reports.
 
+### Locale independence
+
+- Machine-facing behavior and formats must not depend implicitly on the
+  inherited `LANG` or `LC_*` settings. This requirement applies to Bash, Python
+  and Rust, including production code, tests, fixtures, harnesses, tools and
+  embedded workflow code.
+- Define numeric syntax, decimal separators, text encodings, comparisons, case
+  conversions and ordering explicitly wherever they affect a machine-readable
+  contract. Do not infer these conventions from the user's regional settings.
+- Apply `LC_ALL=C` narrowly to external probes whose textual output must be
+  parsed, as specified in the [shell data-handling contract](SHELL_STYLE.md#security-and-data-handling-contract)
+  and illustrated by the [locale-stabilized probes](TESTING.md#locale-stabilized-probes).
+  Preserve the user's locale and the graphical session's locale. Localized
+  user-facing presentation remains permitted at an explicit presentation boundary.
+- Prefer structured output, exit statuses and documented error identifiers over
+  translated human-readable messages. When textual parsing is necessary,
+  stabilize the relevant command's locale and validate the expected output format.
+- Preserve valid Unicode inputs and the project's byte-preserving filesystem
+  and kernel-data contracts. Locale independence must not introduce blanket
+  ASCII restrictions. Select encoding and decoding behavior explicitly where
+  required. `LC_ALL=C` alone does not establish a UTF-8 contract.
+- For a new or changed function, method or call that crosses a locale-sensitive
+  boundary, verify this invariant as part of the [call contract review](TESTING.md#call-contract-review).
+  Use relevant contrasting locale cases in the existing tests, including
+  numeric-format or message-language differences where applicable. Record the
+  cases actually exercised and any remaining limitation.
+
 ## Code Review Rules
 
 Treat the following as blocking findings unless the task explicitly and safely
