@@ -890,9 +890,19 @@ mod tests {
                 ("generation_stat_read", 21)
             );
             fs::remove_dir(&path).unwrap();
+            let mut fields = ["0"; 50];
+            fields[..4].copy_from_slice(&["S", "1", "1", "1"]);
+            fields[17] = "1";
+            for (tick, expected) in [("17", 17), ("29", 29)] {
+                fields[19] = tick;
+                fs::write(&path, format!("{pid} (fixture) {}\n", fields.join(" "))).unwrap();
+                assert_eq!(root.generation(pid).unwrap(), Some(expected));
+            }
             fs::copy("/proc/self/stat", &path).unwrap();
             let proc = Dir::root().unwrap();
-            assert_eq!(root.generation(pid).unwrap(), proc.generation(pid).unwrap());
+            let start = crate::observe::stat(&proc, pid, None).unwrap().start;
+            assert_eq!(root.generation(pid).unwrap(), Some(start));
+            assert_eq!(proc.generation(pid).unwrap(), Some(start));
             proc.close().unwrap();
         });
     }
