@@ -97,7 +97,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 self.returncode = 0
             return self.returncode
 
-        def send_signal(self, _number):
+        def send_signal(self, number):
+            if number != signal.SIGTERM:
+                note('unsupported-parent-signal', label=self.label)
+                raise ValueError('The terminal witness models only SIGTERM here')
             self.returncode = 143
             note('parent-signal', label=self.label)
 

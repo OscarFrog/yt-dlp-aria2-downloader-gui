@@ -3439,6 +3439,20 @@ class TerminalVerdictTests(unittest.TestCase):
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
 
+    def test_terminal_fixture_refuses_to_turn_a_probe_into_termination(self):
+        source = DRIVER.read_text()
+        call = 'process.send_signal(signal.SIGTERM)'
+        self.assertIn(call, source)
+        with tempfile.TemporaryDirectory(prefix='terminal-signal-') as temporary:
+            target = Path(temporary) / DRIVER.name
+            target.write_text(source.replace(call, 'process.send_signal(0)'))
+            result = self.run_terminal('zenity', 'clean', target)
+        self.assert_terminal_verdict(result, False)
+        refusals = [event for event in result['events'] if event['kind'] == 'unsupported-parent-signal']
+        self.assertEqual(refusals, [dict(kind='unsupported-parent-signal', label='signal-entry')])
+        before = result['artifacts']['private/signal-entry.fault-before-rescue.json']
+        self.assertEqual(before['child'], dict(state='running', status=None))
+
     def test_isolated_worker_first_failure_survives_interrupted_finalization(self):
         label = 'cancel-ffmpeg'
         lines = DRIVER.read_text().splitlines()
