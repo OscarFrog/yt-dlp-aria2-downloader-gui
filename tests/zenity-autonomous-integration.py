@@ -2442,9 +2442,44 @@ class PublicationWitnessTests(unittest.TestCase):
         child = self.child if child is None else child
         try:
             child.communicate(input=b'', timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate(timeout=5)
+        except BaseException as first:
+            # A failed communicate may leave its bookkeeping incomplete. Reap
+            # this Popen and close its pipes without retrying that operation.
+            failed = []
+            try:
+                child.kill()
+            except BaseException:
+                failed.append('kill')
+            for label, stream in (('stdin', child.stdin), ('stdout', child.stdout)):
+                try:
+                    stream.close()
+                except BaseException:
+                    failed.append(label)
+            try:
+                child.wait(timeout=5)
+            except BaseException:
+                failed.append('wait')
+            if failed:
+                first.add_note('Fixture child cleanup also failed during ' + ', '.join(failed))
+            if failed or not isinstance(first, subprocess.TimeoutExpired):
+                raise
+
+    def test_child_cleanup_reaps_and_closes_pipes_after_communication_error(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), subprocess.Popen(
+                    self.child_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True) as child:
+                self.wait_child_message(child, b'publication-ready\n')
+                primary = OSError(errno.EIO, 'fixture communication fault')
+                target = nullcontext() if explicit else mock.patch.object(self, 'child', child)
+                with target, mock.patch.object(child, 'communicate', side_effect=primary) as injected:
+                    with self.assertRaises(OSError) as caught:
+                        self.stop_child(child if explicit else None)
+                injected.assert_called_once_with(input=b'', timeout=5)
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                self.assertTrue(child.stdin.closed and child.stdout.closed)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
 
     def test_initializing_child_is_observed_only_after_exec_acknowledgement(self):
         wrapper = "shift; printf 'initializing\\n'; read -r go || exit 1; exec \"$@\""
