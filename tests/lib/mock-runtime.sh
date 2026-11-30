@@ -318,7 +318,7 @@ for payload, status, expected in (
 
 terminal = r'''
 fixture_status=$2
-DOWNLOAD_STATUS=$2
+fixture_call=$5
 SHUTDOWN_REQUESTED=$4
 MACHINE_PROGRESS=true
 URL='https://example.invalid/PRIVATE_ENGINE_DIAGNOSTIC'
@@ -326,9 +326,18 @@ PRIVATE_ARIA2_PLAN=$1/plan.json
 YT_DLP_OPTIONS=()
 YTDLP_BIN=unused
 YTDLP_BATCH_FILE_TMP=$1/url
-run_supervised_ytdlp() { DOWNLOAD_STATUS=${fixture_status}; }
+run_supervised_ytdlp() {
+    printf '%s\0' "$@" >>"${fixture_call}"
+    DOWNLOAD_STATUS=${fixture_status}
+}
 normalize_successful_path_record() { exit 99; }
-if [[ $3 == plan ]]; then plan_selected_transport; else finalize_download; fi
+if [[ $3 == plan ]]; then
+    DOWNLOAD_STATUS=0
+    plan_selected_transport
+else
+    DOWNLOAD_STATUS=${fixture_status}
+    finalize_download
+fi
 '''
 for phase, identifier, legacy in (
     ('plan', '[ENGINE_PLAN]', 'Download failed during format planning with exit code'),
@@ -336,7 +345,17 @@ for phase, identifier, legacy in (
 ):
     for status, requested in ((23, 'false'), (129, 'false'), (130, 'false'),
                               (143, 'false'), (23, 'true')):
-        result = run(terminal, status, phase, requested)
+        call = root / f'terminal-call-{phase}-{status}-{requested}'
+        assert not call.exists(), 'stale terminal fixture receipt'
+        result = run(terminal, status, phase, requested, call)
+        if phase == 'plan':
+            assert call.is_file(), 'planning never invoked the fixture worker'
+            assert call.read_bytes().split(b'\0') == [
+                b'unused', b'--skip-download', b'--no-clean-info-json', b'--dump-single-json',
+                b'--batch-file', bytes(root / 'url'), b'',
+            ], 'unexpected planning worker arguments or call count'
+        else:
+            assert not call.exists(), 'finalizing a prior transfer reran the worker'
         assert result.returncode == status, 'diagnostic changed the failure status'
         assert not result.stdout, 'human diagnostic contaminated machine stdout'
         assert f'{legacy} {status}.' in result.stderr, 'legacy status line changed'
