@@ -55,30 +55,22 @@ EOF_USAGE
 }
 
 parse_mock_arguments() {
-    while (($# > 0)); do
-        case $1 in
-            --group)
-                (($# >= 2)) || test_error '--group requires one argument.'
-                MOCK_GROUP=$2
-                shift
-                ;;
-            --group=*)
-                MOCK_GROUP=${1#--group=}
-                ;;
-            --list-groups)
-                printf '%s\n' "${MOCK_GROUPS[@]}"
-                exit 0
-                ;;
-            -h | --help)
-                mock_usage
-                exit 0
-                ;;
-            *)
-                test_error "unknown mock-integration option: $1"
-                ;;
-        esac
-        shift
-    done
+    (($# > 0)) || return 0
+    case $#:$1 in
+        2:--group) MOCK_GROUP=$2 ;;
+        1:--group=*) MOCK_GROUP=${1#--group=} ;;
+        1:--list-groups)
+            printf '%s\n' "${MOCK_GROUPS[@]}"
+            exit 0
+            ;;
+        1:-h | 1:--help)
+            mock_usage
+            exit 0
+            ;;
+        1:--group) test_error '--group requires one argument.' ;;
+        1:*) test_error "unknown mock-integration option: $1" ;;
+        *) test_error 'specify one mock group or a single informational option.' ;;
+    esac
 
     if [[ ${MOCK_GROUP} == all ]]; then
         return 0

@@ -3151,7 +3151,7 @@ load_mock_libraries "$@"
                    check=True, capture_output=True, timeout=5)
     sequence = 0
 
-    def run(arguments, expected, status=0, **extra):
+    def run(arguments, expected, status=0, *, error=None, **extra):
         global sequence
         sequence += 1
         case = root / str(sequence)
@@ -3163,6 +3163,8 @@ load_mock_libraries "$@"
         actual = log.read_text().splitlines() if log.exists() else []
         if result.returncode != status or actual != expected:
             raise AssertionError((arguments, result.returncode, status, actual, expected, result.stderr))
+        if error is not None and (result.stdout or result.stderr != f"TEST ERROR: {error}\n"):
+            raise AssertionError((arguments, result.stdout, result.stderr))
         if status and "integration group passed" in result.stdout:
             raise AssertionError("failed mock dispatch announced success")
         if any(path.is_dir() for path in case.iterdir()):
@@ -3186,6 +3188,12 @@ load_mock_libraries "$@"
     run(["--group", "stress-signals"], signals + ["engine_network_signals", "runtime_progress_errors"])
     for arguments in (["--group"], ["engine"], ["--group", "unknown"], ["--group", ""]):
         run(arguments, [], 2)
+    for arguments in (
+            ["--list-groups", "--unknown"], ["--unknown", "--list-groups"],
+            ["--group", "engine", "--list-groups"], ["--list-groups", "--group", "engine"],
+            ["--group=engine", "--group=gui"], ["--group", "engine", "--group", "engine"],
+            ["--list-groups", "--list-groups"], ["--help", "--group=gui"], ["--group=gui", "-h"]):
+        run(arguments, [], 2, error="specify one mock group or a single informational option.")
     for arguments in (["--help"], ["-h"], ["--list-groups"]):
         run(arguments, [])
     for signal_name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
