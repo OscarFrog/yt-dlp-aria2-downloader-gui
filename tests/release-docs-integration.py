@@ -11,6 +11,7 @@ non-executable; invoke it with python3.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -361,15 +362,29 @@ class ReleaseDocsReplay(unittest.TestCase):
 
     def test_creation_preserves_verified_large_bytes_and_modes(self):
         self.prepare()
+        expected = {name: hashlib.sha256((self.handoff / name).read_bytes()).hexdigest() for name in PATHS}
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(state["writes"][-1][0:2], ["POST", "git/refs"])
         blobs = [entry for entry in state["writes"] if entry[1] == "git/blobs"]
         self.assertEqual(len(blobs), 3)
         self.assertGreater(max(len(entry[2]["content"]) for entry in blobs), 262144)
+        transferred = {}
+        for _, _, payload in blobs:
+            self.assertEqual(payload["encoding"], "base64")
+            data = base64.b64decode(payload["content"], validate=True)
+            # The simulated API returns SHA-1 of the raw fixture bytes as its blob ID.
+            transferred[hashlib.sha1(data).hexdigest()] = hashlib.sha256(data).hexdigest()
         entries = next(entry[2]["tree"] for entry in state["writes"] if entry[1] == "git/trees")
-        self.assertEqual({entry["path"] for entry in entries if entry["mode"] == "100755"},
-                         {"test-static.sh"})
+        self.assertCountEqual([entry["path"] for entry in entries], PATHS)
+        for entry in entries:
+            name = entry["path"]
+            with self.subTest(path=name):
+                self.assertEqual(entry["type"], "blob")
+                self.assertEqual(entry["mode"], "100755" if name == "test-static.sh" else "100644")
+                self.assertIn(entry["sha"], transferred, "Tree references a blob that was not transferred")
+                self.assertEqual(transferred[entry["sha"]], expected[name],
+                                 "Transferred blob differs from the verified file")
 
     def test_fixture_copies_do_not_share_mutable_inodes_or_state(self):
         expected = {"publisher.sh", "bin/gh",
