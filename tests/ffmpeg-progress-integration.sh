@@ -173,7 +173,6 @@ test_oversized_ffmpeg_counters() {
         'YTDLP_PLAN|media|22|22|' \
         'YTDLP_PROGRESS_V2|media|22|downloading|999999999999999999999999999999999999|999999999999999999999999999999999999|0|0|0|999999999999999999999999.0%|Unknown|Unknown' \
         >>"${overflow_log}"
-    sleep 0.5
     finish_monitor_scenario "${overflow_final}" "${overflow_result}"
     monitor_status=${MONITOR_STATUS}
     if ((monitor_status != 0)); then
@@ -182,6 +181,10 @@ test_oversized_ffmpeg_counters() {
         cat -- "${overflow_error}" >&2 || true
         exit 1
     fi
+    grep -Fqx -- '# Downloading the media - size unknown' "${overflow_capture}" || {
+        printf 'FAIL: oversized counters did not produce an unknown download size.\n' >&2
+        exit 1
+    }
     grep -Fqx -- '100' "${overflow_capture}" || {
         printf 'FAIL: oversized-counter scenario did not complete.\n' >&2
         exit 1
