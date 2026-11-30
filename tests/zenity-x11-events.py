@@ -8,9 +8,10 @@ gesture is claimed. The dedicated display never selects personal windows.
 """
 
 import ast
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes as c
 import ctypes.util
+from functools import partial
 import hashlib
 import json
 import os
@@ -685,7 +686,22 @@ def dialog(args):
             record_event(record, event='adapter-completed', **common)
 
 
+def stop_adapter_child(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+
 def autonomous_dialog(args):
+    with ExitStack() as cleanup:
+        return drive_autonomous_dialog(args, cleanup)
+
+
+def drive_autonomous_dialog(args, cleanup):
     """Drive real outcome dialogs; fixture request selections are explicit data."""
     label = os.environ['FIXTURE_LABEL']
     if not re.fullmatch(r'[A-Za-z0-9_-]+', label):
@@ -740,9 +756,23 @@ def autonomous_dialog(args):
             common['displayed_path_sha256'] = hashlib.sha256(os.fsencode(expected)).hexdigest()
         process = subprocess.Popen(command, stdin=subprocess.PIPE if kind == 'progress' else None,
                                    stdout=subprocess.PIPE)
-        old_handlers = {number: signal.signal(number, forward_signal)
-                        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+
+        def restore_handler(number):
+            if number in old_handlers:
+                signal.signal(number, old_handlers[number])
+
+        watched_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        for number in reversed(watched_signals):
+            cleanup.enter_context(startup_cleanup(partial(restore_handler, number), number.name + ' handler'))
+        # The child is stopped or reaped before releasing its two parent pipe ends.
+        for name, stream in (('stdout', process.stdout), ('stdin', process.stdin)):
+            if stream is not None:
+                cleanup.enter_context(startup_cleanup(stream.close, 'dialog ' + name))
+        cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'dialog child'))
+        for number in watched_signals:
+            old_handlers[number] = signal.signal(number, forward_signal)
         display = Display()
+        cleanup.enter_context(startup_cleanup(display.close, 'dedicated adapter display'))
         display.wait_window(title)
         # A mapped window can precede GTK's first paint. This bounded readiness
         # pause does not retry an action or extend its ten-second result budget.
@@ -829,25 +859,14 @@ def autonomous_dialog(args):
     except BaseException as first:
         record_adapter_failure(record, first, **common)
         raise
-    finally:
-        try:
-            if display is not None:
-                display.close()
-        finally:
-            try:
-                if process is not None and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=10)
-            finally:
-                for number, handler in old_handlers.items():
-                    signal.signal(number, handler)
 
 
 def autonomous_open_folder(args):
+    with ExitStack() as cleanup:
+        return drive_autonomous_open_folder(args, cleanup)
+
+
+def drive_autonomous_open_folder(args, cleanup):
     """Open the exact selected synthetic directory on the private display/bus."""
     record = os.environ['FIXTURE_X11_EVENTS']
     label = os.environ['FIXTURE_LABEL']
@@ -866,8 +885,10 @@ def autonomous_open_folder(args):
         phase = 'viewer-launch'
         process = subprocess.Popen([manager, '--new-window', str(expected)],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'viewer child'))
         phase = 'window-map'
         display = Display()
+        cleanup.enter_context(startup_cleanup(display.close, 'dedicated adapter display'))
         display.wait_window(expected.name)
         phase = 'location-property'
         deadline = time.monotonic() + 10
@@ -939,18 +960,6 @@ def autonomous_open_folder(args):
         record_adapter_failure(record, first, title=title, viewer_phase=phase,
                                viewer_status=None if process is None else process.returncode, quit_client_status=quit_status)
         raise
-    finally:
-        try:
-            if display is not None:
-                display.close()
-        finally:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=10)
 
 
 if __name__ == '__main__':

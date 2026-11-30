@@ -1048,6 +1048,155 @@ class AdapterFailureTests(unittest.TestCase):
         bus.stdout.close.assert_called_once_with()
         bus.wait.assert_called_once_with(timeout=10)
 
+    def test_autonomous_window_close_keeps_the_refused_window_as_primary(self):
+        for route in ('dialog', 'folder'):
+            for close_fails in (False, True):
+                with self.subTest(route=route, close=close_fails):
+                    primary = PermissionError(errno.EACCES, 'private lookup detail')
+                    secondary = OSError(errno.EIO, 'private X detail')
+                    display = mock.Mock()
+                    display.wait_window.side_effect = primary
+                    if close_fails:
+                        display.close.side_effect = secondary
+                    child = mock.Mock(returncode=None)
+                    child.poll.return_value = None
+                    with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                          mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child) as launch,
+                          mock.patch.object(ADAPTER.shutil, 'which', return_value='/fixture/viewer'),
+                          mock.patch.object(ADAPTER.signal, 'signal', return_value=signal.SIG_DFL) as handlers):
+                        with self.assertRaises(PermissionError) as caught:
+                            if route == 'dialog':
+                                ADAPTER.autonomous_dialog(['--error'])
+                            else:
+                                ADAPTER.autonomous_open_folder([str(self.destination)])
+                    self.assertIs(caught.exception, primary)
+                    self.assertEqual(getattr(primary, '__notes__', []),
+                                     ['Closing the dedicated adapter display also failed'] if close_fails else [])
+                    self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                    title = 'qualification:new-download:error' if route == 'dialog' else self.destination.name
+                    display.wait_window.assert_called_once_with(title)
+                    display.close.assert_called_once_with()
+                    launch.assert_called_once()
+                    child.terminate.assert_called_once_with()
+                    child.wait.assert_called_once_with(timeout=10)
+                    if route == 'dialog':
+                        self.assertEqual(handlers.call_args_list[-3:],
+                                         [mock.call(sig, signal.SIG_DFL) for sig in
+                                          (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)])
+                    else:
+                        handlers.assert_not_called()
+
+    def test_autonomous_dialog_reaps_its_child_and_closes_both_owned_pipes(self):
+        popen = subprocess.Popen
+        for kind, fail_close in (('error', False), ('progress', False), ('progress', True)):
+            with self.subTest(kind=kind, fail_close=fail_close):
+                primary = PermissionError(errno.EACCES, 'fixture window lookup')
+                display = mock.Mock()
+                display.wait_window.side_effect = primary
+                children, descriptors, closed = [], {}, []
+
+                def launch(argv, **options):
+                    self.assertEqual(argv, ['/unused/real-zenity', '--' + kind,
+                                            '--title=qualification:new-download:' + kind])
+                    child = popen([sys.executable, '-IB', '-c', 'import time; time.sleep(30)'], **options)
+                    children.append(child)
+                    for name in ('stdin', 'stdout'):
+                        stream = getattr(child, name)
+                        if stream is None:
+                            continue
+                        descriptors[name] = stream.fileno()
+
+                        def close(*, name=name, real_close=stream.close):
+                            real_close()
+                            closed.append((name, child.returncode))
+                            if fail_close:
+                                raise OSError(errno.EIO, 'private close detail')
+
+                        stream.close = close
+                    return child
+
+                try:
+                    with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                          mock.patch.object(ADAPTER.subprocess, 'Popen', side_effect=launch)):
+                        with self.assertRaises(PermissionError) as caught:
+                            ADAPTER.autonomous_dialog(['--' + kind])
+                    self.assertIs(caught.exception, primary)
+                    display.wait_window.assert_called_once_with('qualification:new-download:' + kind)
+                    display.close.assert_called_once_with()
+                    self.assertEqual(len(children), 1)
+                    self.assertEqual(children[0].returncode, -signal.SIGTERM)
+                    expected = ['stdin', 'stdout'] if kind == 'progress' else ['stdout']
+                    self.assertEqual(sorted(descriptors), expected)
+                    self.assertEqual(sorted(closed), [(name, -signal.SIGTERM) for name in expected])
+                    self.assertCountEqual(getattr(primary, '__notes__', []),
+                                          ['Closing the dialog ' + name + ' also failed' for name in expected]
+                                          if fail_close else [])
+                    for fd in descriptors.values():
+                        with self.assertRaises(OSError) as absent:
+                            os.fstat(fd)
+                        self.assertEqual(absent.exception.errno, errno.EBADF)
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=3)
+                        for stream in (child.stdin, child.stdout):
+                            if stream is not None and not stream.closed:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+
+    def test_autonomous_dialog_restores_each_acquired_signal_handler(self):
+        signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        for refusal in ('install-int', 'restore-hup'):
+            with self.subTest(refusal=refusal):
+                original = {number: signal.getsignal(number) for number in signals}
+                install, restore = [], []
+                mapping_error = PermissionError(errno.EACCES, 'fixture window lookup')
+                handler_error = OSError(errno.EIO, 'fixture signal table')
+                display = mock.Mock()
+                display.wait_window.side_effect = mapping_error
+                child = mock.Mock(returncode=9, stdin=None, stdout=io.BytesIO())
+                child.poll.return_value = 9
+                set_handler = signal.signal
+
+                def change(number, value):
+                    if value is original[number]:
+                        restore.append(number)
+                        if refusal == 'restore-hup' and number == signal.SIGHUP:
+                            raise handler_error
+                    else:
+                        install.append(number)
+                        if refusal == 'install-int' and number == signal.SIGINT:
+                            raise handler_error
+                    return set_handler(number, value)
+
+                try:
+                    with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                          mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                          mock.patch.object(ADAPTER.signal, 'signal', side_effect=change)):
+                        with self.assertRaises(OSError) as caught:
+                            ADAPTER.autonomous_dialog(['--error'])
+                    if refusal == 'install-int':
+                        self.assertIs(caught.exception, handler_error)
+                        self.assertEqual(install, list(signals[:2]))
+                        self.assertEqual(restore, [signal.SIGHUP])
+                        display.wait_window.assert_not_called()
+                    else:
+                        self.assertIs(caught.exception, mapping_error)
+                        self.assertEqual(install, list(signals))
+                        self.assertEqual(restore, list(signals))
+                        self.assertEqual(mapping_error.__notes__, ['Closing the SIGHUP handler also failed'])
+                        display.wait_window.assert_called_once_with('qualification:new-download:error')
+                    for number, handler in original.items():
+                        self.assertEqual(signal.getsignal(number) is handler,
+                                         not (refusal == 'restore-hup' and number == signal.SIGHUP))
+                    self.assertTrue(child.stdout.closed)
+                finally:
+                    for number, handler in original.items():
+                        set_handler(number, handler)
+
     def test_failed_adapter_receipt_preserves_the_operation_that_failed(self):
         for route in ('dialog', 'folder', 'dialog-signal'):
             for journal_fails in (False, True):
@@ -1055,7 +1204,8 @@ class AdapterFailureTests(unittest.TestCase):
                     primary = (ADAPTER.DialogSignal(signal.SIGTERM) if route == 'dialog-signal'
                                else PermissionError(errno.EACCES, 'private display details'))
                     secondary = OSError(errno.EIO, 'private journal details')
-                    child = SimpleNamespace(returncode=9, poll=mock.Mock(return_value=9))
+                    child = SimpleNamespace(returncode=9, poll=mock.Mock(return_value=9), stdin=None,
+                                            stdout=None if route == 'folder' else io.BytesIO())
                     result = None
                     observed_error = None
                     with (mock.patch.object(ADAPTER.shutil, 'which', return_value='/unused/nautilus'),
