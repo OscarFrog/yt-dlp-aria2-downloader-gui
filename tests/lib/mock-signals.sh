@@ -2446,7 +2446,7 @@ test_mock_pre_env_observer_controls() {
     local pre_env_address pre_env_elapsed_ns pre_env_launch_budget
     local +x pre_env_ticket
     local child_pid child_start child_status control expected_status observed_status
-    local tested_start tested_parent release_status
+    local tested_start tested_parent release_status expected_observer_status
     local ready release started unused elapsed observer_log worker_log
     local parent_pid=${BASHPID}
     local -a observer_options=()
@@ -2514,7 +2514,10 @@ if descendant == 0:
     os.read(int(sys.argv[2]), 1)
     os._exit(0)
 print("ready", descendant, flush=True)
-sys.stdin.readline()
+if not sys.stdin.readline() and descendant > 0:
+    # On a rejected startup the parent closes the descendant's release pipe
+    # and our stdin. Harvest our own child before its untrusted PID is needed.
+    os.waitpid(descendant, 0)
 sys.exit(int(sys.argv[1]))
 '''
 
@@ -3129,7 +3132,17 @@ def run_case(control, wanted, status=7, stat_steps=()):
             print('PASS {} observer={} wait={} signals={} reads={}'.format(
                 control, observer_status, child_status, len(signals), len(reads)))
         finally:
-            if descendant_identity and not descendant_reaped:
+            if before is None:
+                # The startup record is untrusted. Release only this fixture's
+                # own gates; no numeric identity from that record is needed.
+                if thread_pipe:
+                    os.close(thread_pipe[1])
+                    thread_pipe = ()
+                if pipe:
+                    os.close(pipe[1])
+                    pipe = ()
+                worker.stdin.close()
+            if before is not None and descendant_identity and not descendant_reaped:
                 try:
                     fd = real_pidfd_open(descendant_identity[0])
                     try:
@@ -3151,7 +3164,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 except ProcessLookupError:
                     pass
                 worker.wait(timeout=2)
-            if descendant_identity and not descendant_reaped:
+            if before is not None and descendant_identity and not descendant_reaped:
                 until = clock() + 2
                 while clock() < until:
                     try:
@@ -3491,8 +3504,11 @@ PY_PRE_ENV_CONTROL
                 'late child status collected only during diagnostic harvesting'
             cat -- "${observer_log}"
         else
+            expected_observer_status=${observed_status}
             reap_mock_pre_env_child "${child_pid}" "${child_start}" child_status \
                 "${control}" observed_status "${started}" 1 elapsed
+            assert_equals "${expected_observer_status}" "${observed_status}" \
+                "pre-env ${control} final observer verdict"
         fi
         assert_equals "${expected_status}" "${child_status}" \
             "pre-env observer ${control} retains the real child status"
