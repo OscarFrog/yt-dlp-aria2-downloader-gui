@@ -126,12 +126,20 @@ class DisplayReadinessTests(unittest.TestCase):
                     os.write(writer, payload)
                     os.close(writer)
                     writer = None
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaisesRegex(RuntimeError, r'^Invalid dedicated Xwayland display$'):
                         read_number(reader)
                 finally:
                     os.close(reader)
                     if writer is not None:
                         os.close(writer)
+
+    def test_complete_display_number_survives_writer_exit(self):
+        read_number = self.helper().read_display_number
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as source:
+            with os.fdopen(writer, 'wb') as producer:
+                self.assertEqual(producer.write(b'17\n'), 3)
+            self.assertEqual(read_number(source.fileno()), b'17')
 
 
 class ObservationFailureTests(unittest.TestCase):
