@@ -525,6 +525,8 @@ exit "$status"
                                        ('assert_file_has_no_line', False, 'unexpected')):
             for data, needle, present in ((b'A\x00B\nC\n', 'A', False), (b'A\x00B\nC\n', 'B', False),
                                           (b'A\x00B\nC\n', 'C', True), (b'C', 'C', True),
+                                          (b'A\rB\n', 'A', False), (b'A\rB\n', 'A\rB', True),
+                                          (b'C\r\n', 'C', False), (b'C\r\n', 'C\r', True),
                                           (b'\n', '', True), (b'', '', False), (b'A\n', 'A\nB', None)):
                 with self.subTest(helper=helper, data=data, needle=needle):
                     self.observed.write_bytes(data)
