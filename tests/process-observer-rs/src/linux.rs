@@ -693,19 +693,25 @@ mod tests {
 
     #[test]
     fn snapshot_fixture_cleans_its_known_entries_when_the_witness_panics() {
-        let path = snapshot_model_path("cleanup");
-        let result = std::panic::catch_unwind(|| {
-            with_snapshot_directory(&path, |_, group| {
-                fs::create_dir(group).unwrap();
-                fs::write(group.join("stat"), b"inert").unwrap();
-                std::panic::panic_any(17_u32);
+        for directory in [false, true] {
+            let path = snapshot_model_path("cleanup");
+            let result = std::panic::catch_unwind(|| {
+                with_snapshot_directory(&path, |_, group| {
+                    fs::create_dir(group).unwrap();
+                    if directory {
+                        fs::create_dir(group.join("stat")).unwrap();
+                    } else {
+                        fs::write(group.join("stat"), b"inert").unwrap();
+                    }
+                    std::panic::panic_any(17_u32);
+                });
             });
-        });
-        assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&17));
-        assert_eq!(
-            fs::symlink_metadata(path).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+            assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&17));
+            assert_eq!(
+                fs::symlink_metadata(path).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
     }
 
     #[test]
@@ -865,37 +871,30 @@ mod tests {
 
     #[test]
     fn generation_distinguishes_stat_open_and_read_after_group_admission() {
-        use std::os::unix::fs::DirBuilderExt;
         let pid = std::process::id();
-        let model = std::env::temp_dir().join(format!(
-            "observer-generation-{pid}-{}",
-            monotonic().unwrap()
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&model).unwrap();
-        let root = Dir(File::open(&model).unwrap().into());
-        assert_eq!(root.generation(pid).unwrap(), None);
-        let group = model.join(pid.to_string());
-        fs::create_dir(&group).unwrap();
-        let path = group.join("stat");
-        let missing = root.generation(pid).unwrap_err();
-        assert_eq!(
-            (missing.op, missing.errno),
-            ("generation_stat_open", ENOENT)
-        );
-        // A directory opens read-only on Linux, but read(2) fails with EISDIR.
-        fs::create_dir(&path).unwrap();
-        let unreadable = root.generation(pid).unwrap_err();
-        assert_eq!(
-            (unreadable.op, unreadable.errno),
-            ("generation_stat_read", 21)
-        );
-        fs::remove_dir(&path).unwrap();
-        fs::copy("/proc/self/stat", &path).unwrap();
-        let proc = Dir::root().unwrap();
-        assert_eq!(root.generation(pid).unwrap(), proc.generation(pid).unwrap());
-        proc.close().unwrap();
-        root.close().unwrap();
-        fs::remove_dir_all(model).unwrap();
+        let model = snapshot_model_path("generation");
+        with_snapshot_directory(&model, |root, group| {
+            assert_eq!(root.generation(pid).unwrap(), None);
+            fs::create_dir(group).unwrap();
+            let path = group.join("stat");
+            let missing = root.generation(pid).unwrap_err();
+            assert_eq!(
+                (missing.op, missing.errno),
+                ("generation_stat_open", ENOENT)
+            );
+            // A directory opens read-only on Linux, but read(2) fails with EISDIR.
+            fs::create_dir(&path).unwrap();
+            let unreadable = root.generation(pid).unwrap_err();
+            assert_eq!(
+                (unreadable.op, unreadable.errno),
+                ("generation_stat_read", 21)
+            );
+            fs::remove_dir(&path).unwrap();
+            fs::copy("/proc/self/stat", &path).unwrap();
+            let proc = Dir::root().unwrap();
+            assert_eq!(root.generation(pid).unwrap(), proc.generation(pid).unwrap());
+            proc.close().unwrap();
+        });
     }
 
     #[test]

@@ -988,7 +988,7 @@ fn parse_members(bytes: &[u8]) -> Result<BTreeSet<u32>> {
 mod tests {
     use super::*;
     use crate::linux::{ENOENT, ESRCH};
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
@@ -1223,12 +1223,37 @@ mod tests {
         }
     }
 
-    fn fixture() -> (Dir, Group, Child) {
+    struct FixtureChild {
+        process: Child,
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            // Only a waitable child that is still running may receive a signal.
+            // On a wait error, release the private input gate and preserve the error.
+            let first = match self.process.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => self.process.kill(),
+                Err(error) => Err(error),
+            };
+            drop(self.process.stdin.take());
+            let reaped = self.process.wait();
+            if let Err(error) = first.and(reaped.map(|_| ())) {
+                if std::thread::panicking() {
+                    let _ = writeln!(io::stderr().lock(), "fixture child cleanup failed: {error}");
+                } else {
+                    panic!("fixture child cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn fixture() -> (Dir, Group, FixtureChild) {
         let (mut ready, announce) = UnixStream::pair().unwrap();
         ready
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut child = Command::new("/usr/bin/sh")
+        let process = Command::new("/usr/bin/sh")
             .env_clear()
             .args([
                 "-c",
@@ -1239,19 +1264,32 @@ mod tests {
             .stdout(OwnedFd::from(announce))
             .spawn()
             .unwrap();
+        let child = FixtureChild { process };
         // Sample argv only after the shell has entered its script. Stdin keeps
         // that generation alive until the test explicitly releases it.
         let mut ack = [0];
         let received = ready.read_exact(&mut ack);
         if received.is_err() || ack != *b"R" {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("fixture startup acknowledgement failed: {received:?}, {ack:?}");
         }
         let root = Dir::root().unwrap();
-        let row = stat(&root, child.id(), None).unwrap();
+        let row = stat(&root, child.process.id(), None).unwrap();
         let group = Group::bind(&root, row, "registered").unwrap();
         (root, group, child)
+    }
+
+    #[test]
+    fn fixture_reaps_its_owned_child_when_an_assertion_unwinds() {
+        let mut pinned = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_root, _group, child) = fixture();
+            pinned = Some(PidFd::bind(child.process.id(), false).unwrap());
+            std::panic::panic_any(19_u32);
+        }));
+        assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&19));
+        let pinned = pinned.unwrap();
+        assert_eq!(pinned.event().unwrap(), PidEvent::HungUp);
+        pinned.close().unwrap();
     }
 
     #[test]
@@ -1274,9 +1312,9 @@ mod tests {
                         assert!(!row.zombie());
                         sampled += 1;
                         if end_before_open {
-                            drop(child.stdin.take());
+                            drop(child.process.stdin.take());
                             if reap_before_open {
-                                assert_eq!(child.wait().unwrap().code(), Some(37));
+                                assert_eq!(child.process.wait().unwrap().code(), Some(37));
                             } else {
                                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                                 while !group.fd.ready()? {
@@ -1309,7 +1347,7 @@ mod tests {
                     assert!(matches!(state, State::Gone));
                 } else {
                     assert!(matches!(state, State::Terminated));
-                    assert_eq!(child.wait().unwrap().code(), Some(37));
+                    assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 }
                 assert!(seen.is_none() && !group.url_observed.get());
             } else {
@@ -1319,8 +1357,8 @@ mod tests {
                     matches!(state, State::Live(_))
                 });
                 assert!(seen.unwrap().found && group.url_observed.get());
-                drop(child.stdin.take());
-                assert_eq!(child.wait().unwrap().code(), Some(37));
+                drop(child.process.stdin.take());
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
             }
             group.close().unwrap();
             root.close().unwrap();
@@ -1405,8 +1443,8 @@ mod tests {
         // acquired before this injected first-open error.
         let (state, seen, gap) = group
             .inspect(None, |_| {
-                drop(child.stdin.take());
-                assert_eq!(child.wait().unwrap().code(), Some(37));
+                drop(child.process.stdin.take());
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 Err(first.clone())
             })
             .unwrap();
@@ -1422,7 +1460,8 @@ mod tests {
         // only the bound generation and must never credit an unread tail.
         for prefix in [false, true] {
             let (root, group, mut child) = fixture();
-            let mut file = std::fs::File::open(format!("/proc/{}/cmdline", child.id())).unwrap();
+            let mut file =
+                std::fs::File::open(format!("/proc/{}/cmdline", child.process.id())).unwrap();
             let mut bytes = Vec::new();
             let key = group.key;
             let mut sampled_row = group.row().unwrap();
@@ -1442,8 +1481,8 @@ mod tests {
                 if first && prefix {
                     first = false;
                 } else {
-                    drop(child.stdin.take());
-                    assert_eq!(child.wait().unwrap().code(), Some(37));
+                    drop(child.process.stdin.take());
+                    assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 }
                 file.read(buf)
             });
@@ -1534,7 +1573,7 @@ mod tests {
         // stat access on the pinned directory. The errno comes from procfs.
         let sampled = group
             .inspect(None, |dir| {
-                drop(child.stdin.take());
+                drop(child.process.stdin.take());
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while !ready().unwrap() {
                     assert!(std::time::Instant::now() < deadline);
@@ -1544,7 +1583,7 @@ mod tests {
                     group.inspect(None, |_| unreachable!()).unwrap(),
                     (State::Terminated, None, false)
                 ));
-                assert_eq!(child.wait().unwrap().code(), Some(37));
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 let failure = dir.row().err().unwrap();
                 assert_eq!(failure.op, "stat");
                 assert!(failure.vanished());
@@ -1572,8 +1611,8 @@ mod tests {
         session.groups.get_mut(&identity.0).unwrap().key.1 += 1;
         let first = session.sample(&root).unwrap_err();
         assert_eq!((first.op, first.errno), ("identity", EIO));
-        drop(child.stdin.take());
-        assert_eq!(child.wait().unwrap().code(), Some(37));
+        drop(child.process.stdin.take());
+        assert_eq!(child.process.wait().unwrap().code(), Some(37));
         assert_eq!(session.sample(&root).unwrap_err(), first);
         assert!(session.leaks.contains(&identity));
         session.close().unwrap();
