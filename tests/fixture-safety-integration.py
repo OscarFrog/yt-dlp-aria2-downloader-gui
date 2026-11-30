@@ -56,12 +56,12 @@ class FixtureSafetyTests(unittest.TestCase):
             READY=str(self.base / "ready"),
         )
 
-    def shell(self, body, *, cwd=None, env=None):
+    def shell(self, body, *, cwd=None, env=None, text=True):
         environment = self.environment.copy()
         environment.update(env or {})
         return subprocess.run(
             ["bash", "-c", "set -euo pipefail\n" + body],
-            cwd=cwd or self.checkout, env=environment, text=True,
+            cwd=cwd or self.checkout, env=environment, text=text,
             capture_output=True, timeout=15, check=False,
         )
 
@@ -169,7 +169,7 @@ source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
 declare -a captured=()
 read_arguments "${CAPTURE}" captured
 printf '%s\0' "${captured[@]}"
-""", env={"CAPTURE": str(capture)})
+""", env={"CAPTURE": str(capture)}, text=False)
 
     def test_mock_array_assertions_compare_literal_argv_bytes(self):
         script = r"""
@@ -312,15 +312,15 @@ assert_gui_profile_menu list-capture synthetic false menu "$TEST_ROOT" missing a
         content = b"\0two words\0line1\nline2\0\0"
         result = self.check_argument_capture(content)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.encode(), content)
+        self.assertEqual(result.stdout, content)
 
     def test_argument_capture_refuses_unterminated_record(self):
         for content in (b"partial", b"valid\0partial"):
             with self.subTest(content=content):
                 result = self.check_argument_capture(content)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("Incomplete argument log", result.stderr)
-                self.assertEqual(result.stdout, "")
+                self.assertIn(b"Incomplete argument log", result.stderr)
+                self.assertEqual(result.stdout, b"")
 
     def test_directory_observation_requires_a_physical_empty_directory(self):
         empty = self.base / "empty"
