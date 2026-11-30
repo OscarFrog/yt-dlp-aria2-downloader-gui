@@ -19,6 +19,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -31,7 +32,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from typing import Literal, TypeGuard, TypedDict
 from urllib.parse import urlsplit
 
@@ -145,6 +146,8 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
                       errno_number: object = None, io_failure: bool = False,
                       publication: tuple | None = None) -> None:
     """Render controlled stderr data only; never select status or perform recovery."""
+    if sys.stderr is None or getattr(sys.stderr, "closed", False) is True:
+        return
     identifier = identifier if identifier in DIAGNOSTIC_ACTIONS else "PLAN_INVALID"
     fields = []
     source_state, attempted, published = "unverified", False, False
@@ -203,20 +206,24 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     publication = getattr(error, "publication_diagnostic", None)
     uncertain = publication is not None and (publication[2] or publication[3])
     if isinstance(error, OSError):
-        render_diagnostic("PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR",
-                          "media publication failed" if publication is not None else "operating-system failure",
-                          errno_number=error.errno, io_failure=True, publication=publication)
-        return
-    identifier = error.diagnostic_id
-    if uncertain and identifier not in {"PUB_INTERRUPTED", "DESTINATION_EXISTS"}:
-        identifier = "PUB_UNCERTAIN"
-    if identifier == "PLAN_INVALID":
-        identifier = {"private-root": "PRIVATE_STORAGE", "coordination-roots": "PRIVATE_STORAGE",
-                      "cleanup-workspace": "CLEANUP_PRESERVED", "publish-media": "PUB_REFUSED"}.get(command, identifier)
-    render_diagnostic(identifier, str(error),
-                      severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
-                      errno_number=error.errno_number,
-                      publication=publication)
+        identifier = "PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR"
+        message = "media publication failed" if publication is not None else "operating-system failure"
+        number = error.errno
+    else:
+        identifier = error.diagnostic_id
+        if uncertain and identifier not in {"PUB_INTERRUPTED", "DESTINATION_EXISTS"}:
+            identifier = "PUB_UNCERTAIN"
+        if identifier == "PLAN_INVALID":
+            identifier = {"private-root": "PRIVATE_STORAGE", "coordination-roots": "PRIVATE_STORAGE",
+                          "cleanup-workspace": "CLEANUP_PRESERVED", "publish-media": "PUB_REFUSED"}.get(command, identifier)
+        message = str(error)
+        number = error.errno_number
+    try:
+        render_diagnostic(identifier, message, errno_number=number, io_failure=isinstance(error, OSError),
+                          severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
+                          publication=publication)
+    except OSError as secondary:
+        error.add_note(f"Reporting this failure also failed (errno {diagnostic_errno(secondary.errno)}).")
 
 
 def filesystem_type(descriptor: int) -> int:
@@ -1888,7 +1895,11 @@ def check_space(args: argparse.Namespace) -> int:
     if available < required:
         raise PlanError("insufficient local disk space for downloaded media and post-processing", diagnostic_id="SPACE")
     if not complete:
-        render_diagnostic("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+        # A warning about an estimate cannot change the measured admission.
+        try:
+            render_diagnostic("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+        except OSError:
+            pass
     return 0
 
 
@@ -2342,11 +2353,27 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse uses stdout for usage when it receives a missing file.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            return run_cli()
+    if stream is sys.__stderr__:
+        # A failed buffered write is retried at shutdown and can replace the
+        # application status with 120. Borrow fd 2 without owning its lifetime.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                return run_cli()
+    return run_cli()
+
+
+def run_cli() -> int:
     if sys.version_info < (3, 15):
-        print(
-            "Error: private aria2 planning requires Python 3.15 or newer",
-            file=sys.stderr,
-        )
+        try:
+            print("Error: private aria2 planning requires Python 3.15 or newer", file=sys.stderr)
+        except OSError:
+            pass
         return EXIT_VALIDATION
 
     parser = create_parser()

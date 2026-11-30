@@ -1774,6 +1774,13 @@ for label, payload, expected_bytes, incomplete in estimates:
             else:
                 assert succeeds and status == 0, label
         assert ("media size is unknown" in diagnostics.getvalue()) == (succeeds and incomplete), label
+# Insufficient diagnostic storage cannot reverse measured space admission.
+space_plan.write_text(json.dumps(unknown), encoding="utf-8")
+with (patch.object(module, "filesystem_type", return_value=0xEF53),
+      patch.object(module.os, "fstatvfs", return_value=SimpleNamespace(f_bavail=floor, f_frsize=1)),
+      patch.object(module, "render_diagnostic", side_effect=OSError(errno.ENOSPC, "diagnostic fixture")) as warning):
+    assert module.check_space(space_args) == 0
+warning.assert_called_once_with("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
 for payload in ([], {}, {"requested_downloads": []}, {"requested_downloads": ["invalid"]},
                 {"requested_formats": "invalid", "requested_downloads": [{}]},
                 {"requested_formats": ["invalid"], "requested_downloads": [{}]},
@@ -2380,6 +2387,72 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
         assert all(signal.getsignal(sig) == handler for sig, handler in initial.items())
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
+
+# Remove or break the diagnostic sink before the real interpreter starts.
+# Syntax, validation and requested help retain their own channels and statuses.
+verify_stderr = """
+import errno, os, sys
+sink, report = sys.argv[1], int(sys.argv[2])
+if sink == "closed":
+    os.close(2)
+try:
+    if sink == "closed":
+        os.fstat(2)
+    else:
+        os.write(2, b"x")
+except OSError as failure:
+    if failure.errno != {"closed": errno.EBADF, "full": errno.ENOSPC, "disconnected": errno.EPIPE}[sink]:
+        raise
+    if os.write(report, bytes([failure.errno])) != 1:
+        raise RuntimeError("diagnostic fixture receipt was incomplete")
+else:
+    raise RuntimeError("diagnostic fixture did not establish the requested sink failure")
+os.close(report)
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+absent_plan = root / "missing-diagnostic-fixture"
+assert not absent_plan.exists()
+# Embedders may redirect stderr to a writable file-like object without fileno or closed.
+captured = io.StringIO()
+with (patch.object(sys, "argv", [sys.argv[1], "classify", "--plan", str(absent_plan)]),
+      redirect_stderr(SimpleNamespace(write=captured.write, flush=captured.flush)),
+      redirect_stdout(io.StringIO()) as captured_stdout):
+    assert module.main() == 65
+assert captured_stdout.getvalue() == "" and "[PLAN_INVALID] yt-dlp plan does not exist" in captured.getvalue()
+
+for options, expected, marker in (
+    (["classify", "--plan", str(absent_plan)], 65, b"[PLAN_INVALID] yt-dlp plan does not exist"),
+    (["classify"], 2, b"--plan"),
+    (["--help"], 0, b"private-root"),
+    (["classify", "--help"], 0, b"--plan"),
+):
+    cli = [sys.executable, "-IB", sys.argv[1], *options]
+    normal = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
+    assert normal.returncode == expected
+    if expected:
+        assert not normal.stdout and marker in normal.stderr
+    else:
+        assert marker in normal.stdout and not normal.stderr
+    for sink in ("closed", "full", "disconnected"):
+        with ExitStack() as resources:
+            receipt = resources.enter_context(tempfile.TemporaryFile())
+            if sink == "closed":
+                target = subprocess.PIPE
+            elif sink == "full":
+                target = resources.enter_context(open("/dev/full", "wb", buffering=0))
+            else:
+                reader, target = os.pipe()
+                os.close(reader)
+                resources.callback(os.close, target)
+            command = [sys.executable, "-IB", "-c", verify_stderr, sink, str(receipt.fileno()), *cli]
+            child = subprocess.run(command, stdout=subprocess.PIPE, stderr=target, pass_fds=(receipt.fileno(),),
+                                   timeout=10, check=False)
+            receipt.seek(0)
+            expected_errno = {"closed": errno.EBADF, "full": errno.ENOSPC, "disconnected": errno.EPIPE}[sink]
+            assert receipt.read() == bytes([expected_errno]), (options, sink, "stderr fault was not established")
+            if sink == "closed":
+                assert child.stderr == b"", (options, sink, child.stderr)
+        assert (child.returncode, child.stdout) == (expected, normal.stdout), (options, sink, child.returncode, child.stdout)
 
 # Only a bounded integer errno is diagnostic data. Unknown errno and arbitrary
 # exception class names, strerror, filename and filename2 must never be echoed.
