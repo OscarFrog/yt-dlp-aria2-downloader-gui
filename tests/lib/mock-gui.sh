@@ -2136,6 +2136,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 entrypoint = 'main "$@"\n'
@@ -2186,9 +2187,29 @@ with open(sys.argv[1], "a", encoding="utf-8") as live_log:
 
 
 def expect_producer_ack(producer, expected):
-    ready, _, _ = select.select([producer.stdout], [], [], 5)
-    if not ready or producer.stdout.readline().strip() != expected:
-        raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}")
+    # This producer publishes one ASCII token and LF per command. Leave any
+    # following line for the next acknowledgement and bound the whole record.
+    remaining = (expected + "\n").encode("ascii")
+    descriptor = producer.stdout.fileno()
+    deadline = time.monotonic() + 5
+    reason = "deadline expired"
+    while remaining:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            break
+        ready, _, _ = select.select([descriptor], [], [], timeout)
+        if not ready or time.monotonic() >= deadline:
+            break
+        data = os.read(descriptor, len(remaining))
+        if not data:
+            reason = "end of stream"
+            break
+        if not remaining.startswith(data):
+            reason = "unexpected acknowledgement bytes"
+            break
+        remaining = remaining[len(data):]
+    if remaining:
+        raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}: {reason}")
 
 
 with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as directory:
