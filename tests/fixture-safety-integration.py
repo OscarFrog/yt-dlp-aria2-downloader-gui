@@ -199,6 +199,53 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "TEST ERROR: observed fixture: unable to read retained-log footer (status 2).\n")
 
+    def test_mock_log_observation_requires_an_inspectable_directory(self):
+        state = self.base / "state"
+        state.mkdir()
+        directory = state / "yt-dlp-aria2-downloader"
+        env = {"XDG_STATE_HOME": str(state), "LOG_DIRECTORY": str(directory)}
+        prelude = ('source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
+                   'source "${SOURCE_ROOT}/tests/lib/mock-common.sh"\n')
+        count = "count_logs"
+        staging = 'assert_no_retained_log_staging "${LOG_DIRECTORY}" "retention"'
+        inspection_error = "TEST ERROR: unable to inspect retained-log entries.\n"
+        states = [
+            ("absent", 0, "0\n", 0, ""),
+            ("wrong-type", 2, "", 2, inspection_error),
+            ("empty", 0, "0\n", 0, ""),
+            ("present", 0, "1\n", 1, "FAIL: retention: retained-log staging file remains.\n"),
+            ("invalid-published", 2, "", 1, "FAIL: retention: retained-log staging file remains.\n"),
+        ]
+        if os.geteuid() != 0:
+            states.append(("unreadable", 2, "", 2, inspection_error))
+        published = directory / "download-été.log"
+        partial = directory / ".download-test.log.part"
+        try:
+            for name, count_code, expected, staging_code, staging_error in states:
+                with self.subTest(state=name):
+                    if name == "wrong-type":
+                        directory.write_bytes(b"fixture")
+                    elif name == "empty":
+                        directory.unlink()
+                        directory.mkdir()
+                    elif name == "present":
+                        published.write_bytes(b"diagnostic")
+                        partial.symlink_to("missing")
+                    elif name == "invalid-published":
+                        published.unlink()
+                        published.mkdir()
+                    elif name == "unreadable":
+                        directory.chmod(0)
+                    result = self.shell(prelude + count, env=env)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (count_code, expected, inspection_error if count_code else ""))
+                    result = self.shell(prelude + staging, env=env)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (staging_code, "", staging_error))
+        finally:
+            if directory.is_dir():
+                directory.chmod(0o700)
+
     def test_mock_array_assertions_compare_literal_argv_bytes(self):
         script = r"""
 set -eu

@@ -185,16 +185,46 @@ PY_FOOTER
         "${label} excludes the temporary GUI session"
 }
 
+count_retained_log_entries() {
+    (($# == 2)) || return 2
+    python3 -I -B - "$1" "$2" <<'PY_COUNT_LOG_ENTRIES'
+import os
+import sys
+
+directory, kind = sys.argv[1:]
+if kind not in ("published", "staging"):
+    sys.exit(2)
+try:
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # A fresh fixture may have no state directory yet.
+        print(0)
+        sys.exit(0)
+    try:
+        count = 0
+        with os.scandir(descriptor) as entries:
+            for entry in entries:
+                if kind == "published" and entry.name.startswith("download-") and entry.name.endswith(".log"):
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ValueError("unexpected published entry type")
+                    count += 1
+                elif kind == "staging" and entry.name.startswith(".download-") and entry.name.endswith(".log.part"):
+                    count += 1
+    finally:
+        os.close(descriptor)
+except (OSError, ValueError):
+    print("TEST ERROR: unable to inspect retained-log entries.", file=sys.stderr)
+    sys.exit(2)
+print(count)
+PY_COUNT_LOG_ENTRIES
+}
+
 assert_no_retained_log_staging() {
     (($# == 2)) || return 2
-    local log_dir=$1
-    local label=$2
-    local staging_file=''
-
-    for staging_file in "${log_dir}"/.download-*.log.part; do
-        [[ -e ${staging_file} || -L ${staging_file} ]] || continue
-        fail "${label}: retained-log staging file remains: ${staging_file}"
-    done
+    local count
+    count=$(count_retained_log_entries "$1" staging) || return "$?"
+    [[ ${count} == 0 ]] || fail "$2: retained-log staging file remains."
 }
 
 assert_gui_profile_menu() {
@@ -762,19 +792,9 @@ cleanup_test_root() {
     exit "${status}"
 }
 
-count_logs() (
-    local log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
-    local -a logs=()
-
-    if [[ ! -d ${log_dir} ]]; then
-        printf '0\n'
-        return 0
-    fi
-
-    shopt -s nullglob
-    logs=("${log_dir}"/download-*.log)
-    printf '%d\n' "${#logs[@]}"
-)
+count_logs() {
+    count_retained_log_entries "${XDG_STATE_HOME}/yt-dlp-aria2-downloader" published
+}
 
 test_mock_cleanup_owner_guard() {
     printf '%s\n' 'Mock scenario: cleanup-owner-guard'
