@@ -3151,15 +3151,19 @@ for replace_entry in (False, True):
         target.unlink(missing_ok=True)
 
 
+fsync_error = OSError(errno.EIO, "injected fsync failure")
+
+
 def injected_fsync(_fd):
-    raise OSError("injected fsync failure")
+    raise fsync_error
 
 
 module.os.fsync = injected_fsync
 try:
     module.write_private_new(target, "payload\n")
-except OSError:
-    pass
+except OSError as error:
+    if error is not fsync_error:
+        raise
 except module.PlanError as exc:
     raise SystemExit("private-file I/O failure was collapsed into PlanError") from exc
 else:
