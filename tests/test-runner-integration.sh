@@ -509,6 +509,33 @@ test_parallel_repeat_runner() {
         'repeat runner reports the exact child failure'
 }
 
+test_repeat_report_preserves_child_failure() {
+    local case_root="${TEST_RUNNER_LOG_DIR}/repeat-report"
+    mkdir -p -- "${case_root}/bin" "${case_root}/tmp"
+    cat >"${case_root}/bin/cat" <<'EOF_REPEAT_READ'
+#!/usr/bin/env bash
+if [[ $# == 2 && $1 == -- && $2 == "${TMPDIR}"/tmp.*/repeat-1.log ]]; then
+    printf '%s\n' 'first log read refused' >>"${REPEAT_FAULT_RECEIPT}"
+    exit 72
+fi
+exec /usr/bin/cat "$@"
+EOF_REPEAT_READ
+    chmod 700 -- "${case_root}/bin/cat"
+    # The repeat command consumes each worker’s own iteration, inside its shell.
+    # shellcheck disable=SC2016
+    assert_status_split 29 'a replay failure cannot replace a later child failure' \
+        env TMPDIR="${case_root}/tmp" REPEAT_FAULT_RECEIPT="${case_root}/refusal" \
+        PATH="${case_root}/bin:${PATH}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+        --label Probe --runs 2 --jobs 1 -- bash -c \
+        'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
+         if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 2 ]]; then exit 29; fi'
+    cmp -s -- "${case_root}/refusal" <(printf '%s\n' 'first log read refused') \
+        || fail 'The first repeat log must be refused exactly once.'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'the second repeat log is replayed'
+    assert_text_contains "${ASSERT_STDERR}" 'Probe 2/2: FAIL (status 29,' 'the second child failure is reported'
+    assert_text_contains "${ASSERT_STDERR}" 'replay 72' 'the distinct replay failure is reported'
+}
+
 test_ffmpeg_cancellation_group_registration() {
     python3 -I -B - "${SCRIPT_DIR}/ffmpeg-generation-compatibility.sh" <<'PY_FFMPEG_GROUP'
 import os
@@ -4389,6 +4416,7 @@ main() {
     test_startup_signal_registration_stress
     test_startup_signal_final_transition
     test_parallel_repeat_runner
+    test_repeat_report_preserves_child_failure
     test_ffmpeg_cancellation_group_registration
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake

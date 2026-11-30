@@ -192,31 +192,21 @@ collect_iteration() {
 
 report_iterations() {
     local iteration
-    local duration
     local status=0
     local first_failure=0
+    local report_failure=0
 
     for ((iteration = 1; iteration <= RUNS; iteration++)); do
         status=${ITERATION_STATUSES[${iteration}]}
-        test_runner_format_duration \
+        test_runner_report_result \
+            "${LABEL} ${iteration}/${RUNS}" "${status}" \
             "$((ITERATION_ENDS[iteration] - ITERATION_STARTS[iteration]))" \
-            duration
-        printf '\n=== %s %d/%d ===\n' "${LABEL}" "${iteration}" "${RUNS}"
-        cat -- "${ITERATION_LOGS[${iteration}]}"
-        if ((status == 0)); then
-            printf '%s %d/%d: PASS (%s)\n' \
-                "${LABEL}" "${iteration}" "${RUNS}" "${duration}"
-        else
-            printf '%s %d/%d: FAIL (status %d, %s)\n' \
-                "${LABEL}" "${iteration}" "${RUNS}" "${status}" "${duration}" >&2
-            ((first_failure != 0)) || first_failure=${status}
-        fi
-        rm -f -- \
-            "${ITERATION_LOGS[${iteration}]}" \
-            "${ITERATION_COMPLETIONS[${iteration}]}"
+            "${ITERATION_LOGS[${iteration}]}" "${ITERATION_COMPLETIONS[${iteration}]}" \
+            first_failure report_failure
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_repetitions() {

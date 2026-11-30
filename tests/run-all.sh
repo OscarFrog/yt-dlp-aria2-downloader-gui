@@ -1354,32 +1354,23 @@ report_static_validations() {
     local validation_index
     local validation_id
     local label
-    local duration
     local status=0
     local first_failure=0
+    local report_failure=0
 
     for validation_index in "${!STATIC_VALIDATION_IDS[@]}"; do
         validation_id=${STATIC_VALIDATION_IDS[${validation_index}]}
         label=${STATIC_VALIDATION_LABELS[${validation_id}]}
         status=${STATIC_VALIDATION_STATUSES[${validation_index}]}
-        test_runner_format_duration \
+        test_runner_report_result \
+            "${label}" "${status}" \
             "$((STATIC_VALIDATION_ENDS[validation_index] - STATIC_VALIDATION_STARTS[validation_index]))" \
-            duration
-        printf '\n=== %s ===\n' "${label}"
-        cat -- "${STATIC_VALIDATION_LOGS[${validation_index}]}"
-        if ((status == 0)); then
-            printf '%s: PASS (%s)\n' "${label}" "${duration}"
-        else
-            printf '%s: FAIL (status %d, %s)\n' \
-                "${label}" "${status}" "${duration}" >&2
-            ((first_failure != 0)) || first_failure=${status}
-        fi
-        rm -f -- \
-            "${STATIC_VALIDATION_LOGS[${validation_index}]}" \
-            "${STATIC_VALIDATION_COMPLETIONS[${validation_index}]}"
+            "${STATIC_VALIDATION_LOGS[${validation_index}]}" "${STATIC_VALIDATION_COMPLETIONS[${validation_index}]}" \
+            first_failure report_failure
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_static_validations() {
@@ -1525,35 +1516,23 @@ report_integration_suites() {
     local suite_index=''
     local suite_id=''
     local label=''
-    local duration=''
     local status=0
     local first_failure=0
+    local report_failure=0
 
     for suite_index in "${!INTEGRATION_SUITE_IDS[@]}"; do
         suite_id=${INTEGRATION_SUITE_IDS[${suite_index}]}
         label=${SUITE_LABELS[${suite_id}]}
         status=${INTEGRATION_SUITE_STATUSES[${suite_index}]}
-        test_runner_format_duration \
+        test_runner_report_result \
+            "${label}" "${status}" \
             "$((INTEGRATION_SUITE_ENDS[suite_index] - INTEGRATION_SUITE_STARTS[suite_index]))" \
-            duration
-
-        printf '\n=== %s ===\n' "${label}"
-        cat -- "${INTEGRATION_SUITE_LOGS[${suite_index}]}"
-        if ((status == 0)); then
-            printf '%s: PASS (%s)\n' "${label}" "${duration}"
-        else
-            printf '%s: FAIL (status %d, %s)\n' \
-                "${label}" "${status}" "${duration}" >&2
-            if ((first_failure == 0)); then
-                first_failure=${status}
-            fi
-        fi
-        rm -f -- \
-            "${INTEGRATION_SUITE_LOGS[${suite_index}]}" \
-            "${INTEGRATION_SUITE_COMPLETIONS[${suite_index}]}"
+            "${INTEGRATION_SUITE_LOGS[${suite_index}]}" "${INTEGRATION_SUITE_COMPLETIONS[${suite_index}]}" \
+            first_failure report_failure
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_integration_suites() {
