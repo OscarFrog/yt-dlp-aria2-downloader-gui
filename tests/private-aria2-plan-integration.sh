@@ -258,6 +258,8 @@ def reject(label, update, diagnostic_id='HLS_LIVE_UNSAFE'):
 
 reject('root-live', lambda p: p.update(is_live=True))
 reject('selected-live', lambda p: delta(p).update(is_live=True))
+reject('live-with-empty-selection', lambda p: delta(p).update(is_live=True, requested_formats=[]))
+reject('vod-with-empty-selection', lambda p: delta(p).update(is_live=False, requested_formats=[]), 'PLAN_INVALID')
 reject('url-only-live', lambda p: delta(p).update(is_live=True, http_headers={}))
 reject('header-only-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8'))
 reject('public-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8', http_headers={}))
@@ -1743,7 +1745,7 @@ with patch.dict(os.environ, {}, clear=True):
 # available capacity; parse a real private JSON file through the production API.
 space_dir = mkdir(root / "space-estimates")
 space_plan = space_dir / "plan.json"
-space_args = argparse.Namespace(plan=str(space_plan), output_dir=str(space_dir))
+space_args = argparse.Namespace(plan=str(space_plan), output_dir=str(space_dir), allow_https_direct=False)
 floor = 64 * 1024 * 1024
 known = {"requested_downloads": [{"requested_formats": [
     {"filesize": 10}, {"filesize_approx": 20},
@@ -1804,6 +1806,24 @@ with (patch.object(module, "filesystem_type", return_value=0xEF53),
       patch.object(module, "render_diagnostic", side_effect=OSError(errno.ENOSPC, "diagnostic fixture")) as warning):
     assert module.check_space(space_args) == 0
 warning.assert_called_once_with("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+# These admissions use the same merged component list. A selection falls
+# back to the whole download only when the field is absent or null.
+for invalid_formats in (False, 0, "", {}, []):
+    for location, payload in (
+            ("root", {"requested_formats": invalid_formats, "requested_downloads": [{}]}),
+            ("override", {"requested_formats": [{"filesize": 10}],
+                          "requested_downloads": [{"requested_formats": invalid_formats}]})):
+        payload.update(format_id="root", protocol="http", url="http://example.invalid/media", filesize=1)
+        space_plan.write_text(json.dumps(payload), encoding="utf-8")
+        for command in (module.classify_plan, module.check_space, module.progress_plan):
+            case = (command.__name__, location, invalid_formats)
+            try:
+                command(space_args)
+            except module.PlanError as exc:
+                assert exc.diagnostic_id == "PLAN_INVALID", case
+                assert str(exc) == "requested_formats must be a non-empty JSON array", case
+            else:
+                raise AssertionError(f"accepted a malformed component list: {case!r}")
 for payload in ([], {}, {"requested_downloads": []}, {"requested_downloads": ["invalid"]},
                 {"requested_formats": "invalid", "requested_downloads": [{}]},
                 {"requested_formats": ["invalid"], "requested_downloads": [{}]},

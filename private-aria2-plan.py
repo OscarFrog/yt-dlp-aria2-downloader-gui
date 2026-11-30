@@ -1013,7 +1013,8 @@ def resource_record_name(state: dict) -> str:
 
 def require_private_hls_transport(plan: dict, selected: dict) -> None:
     """Refuse live HLS before yt-dlp can delegate its private URLs to FFmpeg."""
-    formats = selected.get('requested_formats') or [selected]
+    requested_formats = selected.get('requested_formats')
+    formats = requested_formats or [selected]
     if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
         raise PlanError('resource planning requires bounded formats')
     if any(not isinstance(item, dict) for item in formats):
@@ -1062,6 +1063,10 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
                 'Live or uncertain HLS cannot be transferred privately; '
                 'FFmpeg may expose URLs or authentication in process arguments. '
                 'No media transfer was started.', diagnostic_id='HLS_LIVE_UNSAFE')
+    # Check unsafe HLS first, even when a malformed empty selection falls back
+    # to the root for that check. Only omission or null means one transfer.
+    if requested_formats is not None and not requested_formats:
+        raise PlanError('requested_formats must be a non-empty JSON array')
 
 
 def selected_download(plan: object) -> dict:
