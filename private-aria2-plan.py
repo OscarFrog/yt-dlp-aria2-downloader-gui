@@ -611,10 +611,12 @@ def validate_url(value: object) -> tuple[str, str, bool]:
 
     try:
         parsed = urlsplit(value)
+        # urlsplit defers validation of explicit port numbers until access.
+        _ = parsed.port
     except ValueError as exc:
         raise PlanError("requested format has an invalid URL") from exc
 
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise PlanError("only absolute HTTP(S) format URLs are accepted")
 
     has_userinfo = parsed.username is not None or parsed.password is not None

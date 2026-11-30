@@ -594,6 +594,7 @@ PY_UNREPRESENTABLE
 
 test_private_plan_input_validation() {
     local userinfo_index userinfo_url
+    local authority url emitted_url
 
     # URL TAB injection.
     printf '%s\n' 'Private aria2 plan scenario: URL TAB rejection'
@@ -642,6 +643,28 @@ test_private_plan_input_validation() {
     assert_status 65 'malformed URL is rejected without a traceback' run_build
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
         'malformed URL controlled diagnostic'
+
+    new_case 'invalid-authority'
+    for authority in ':80' 'example.invalid:bad' 'example.invalid:65536'; do
+        write_single_plan "https://${authority}/media.mp4" "${OUTPUT_DIR}/final.mp4" 'qualification-agent'
+        assert_status 65 'invalid HTTP authority rejected at classification' run_classify
+        assert_text_contains "${ASSERT_OUTPUT}" '[PLAN_INVALID]' 'authority classification diagnostic'
+        assert_text_contains "${ASSERT_OUTPUT}" 'URL' 'classification identifies the malformed URL'
+        assert_status 65 'invalid HTTP authority rejected by direct build' run_build
+        assert_text_contains "${ASSERT_OUTPUT}" '[PLAN_INVALID]' 'authority build diagnostic'
+        assert_text_contains "${ASSERT_OUTPUT}" 'URL' 'direct build identifies the malformed URL'
+        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
+            || fail 'Invalid HTTP authority produced transfer artifacts.'
+    done
+
+    new_case 'ipv6-authority'
+    url='https://[2001:db8::1]:65535/media.mp4'
+    write_single_plan "${url}" "${OUTPUT_DIR}/final.mp4" 'qualification-agent'
+    assert_status 0 'IPv6 authority with explicit port classified' run_classify
+    assert_text_contains "${ASSERT_OUTPUT}" 'transport=direct' 'IPv6 direct classification'
+    assert_status 0 'IPv6 authority with explicit port built' run_build
+    IFS= read -r emitted_url <"${ARIA2_INPUT}"
+    [[ ${emitted_url} == "${url}" ]] || fail 'IPv6 URL changed in the transfer plan.'
 
     # Credential-bearing userinfo in media URLs must never be replayed by the
     # wrapper-managed aria2 path. Classification falls back to native yt-dlp;
