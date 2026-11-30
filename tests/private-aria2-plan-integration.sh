@@ -3154,7 +3154,17 @@ for replace_entry in (False, True):
 fsync_error = OSError(errno.EIO, "injected fsync failure")
 
 
-def injected_fsync(_fd):
+def require_output_descriptor(descriptor):
+    try:
+        identity = os.fstat(descriptor)
+    except OSError as error:
+        raise AssertionError("fsync received an invalid private output descriptor") from error
+    if not os.path.samestat(identity, target.lstat()):
+        raise AssertionError("fsync received a different private output inode")
+
+
+def injected_fsync(descriptor):
+    require_output_descriptor(descriptor)
     raise fsync_error
 
 
@@ -3191,6 +3201,7 @@ for phase, expected_status in (("create", 65), ("encode", 65), ("sync", 70)):
 
     def sync_fixture(descriptor):
         if phase == "sync":
+            require_output_descriptor(descriptor)
             raise OSError(errno.EIO, marker, marker)
         return real_fsync(descriptor)
 
