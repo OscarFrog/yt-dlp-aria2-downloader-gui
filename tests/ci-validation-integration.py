@@ -837,22 +837,28 @@ retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbb
 select_latest_successful_schedule() { printf '%s' "$1"; }
 assert_schedule_fresh() { return 0; }
 python3() {
-    [[ $* == '-I /fixture/scripts/ci-validation.py verify-schedule --commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --run-id 600' ]] || return 99
+    printf '%s\0' "$@" >>"${CHECK_ARGV}" || return 99
     printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
     return "${CHECK_STATUS}"
 }
 if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_result shfmt_result; then
-    [[ ${CHECK_STATUS} == 0 ]]
-    [[ $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
+    [[ ${CHECK_STATUS} == 0 && $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
 else
     status=$?
     [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_result} == unpublished && ${shfmt_result} == unpublished ]]
 fi
 '''
         for status in (0, 17):
-            with self.subTest(status=status):
-                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status)),
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                journal = Path(temporary) / "python-argv"
+                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status),
+                                                                         CHECK_ARGV=str(journal)),
                                         capture_output=True, timeout=10, check=False)
+                self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                self.assertEqual(journal.read_bytes().split(b"\0"),
+                                 [b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                                  b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
+                                 "Wrong scheduled verifier argv")
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
                 if status:
