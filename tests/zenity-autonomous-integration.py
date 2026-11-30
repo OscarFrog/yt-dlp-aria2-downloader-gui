@@ -1460,12 +1460,16 @@ class AdapterFailureTests(unittest.TestCase):
                 self.assertEqual(before_cleanup, [] if phase == 'primary-status' else [terminal])
 
     def test_success_cannot_display_a_different_final_file(self):
-        args = self.success_args()
-        args[-1] += '.wrong'
-        with mock.patch.object(ADAPTER.subprocess, 'Popen') as popen:
-            with self.assertRaises((AssertionError, ValueError)):
-                ADAPTER.autonomous_dialog(args)
-            popen.assert_not_called()
+        other = self.root / self.final.name
+        other.write_bytes(b'other completed media')
+        for path in (self.final.with_suffix('.missing'), other):
+            with self.subTest(path=path), mock.patch.object(
+                    ADAPTER.subprocess, 'Popen', side_effect=AssertionError('unexpected dialog launch')) as popen:
+                args = self.success_args()
+                args[-1] = '--text=The download is complete.\n\nFile: ' + str(path)
+                with self.assertRaisesRegex(AssertionError, '^Completion dialog does not identify the verified final file$'):
+                    ADAPTER.autonomous_dialog(args)
+                popen.assert_not_called()
 
     def test_expected_wrapper_term_reaches_and_reaps_the_real_dialog_child(self):
         # A wrapper must not change the production single-Zenity-PID contract.
@@ -2350,11 +2354,23 @@ class PublicationCleanupTests(unittest.TestCase):
     def test_short_read_cannot_publish_a_record_with_a_valid_prefix(self):
         expected = self.record.read_bytes()
         self.record.write_bytes(expected + b'unexpected trailing bytes')
+        record = self.record.stat()
         read = os.read
-        with mock.patch.object(os, 'read', side_effect=lambda fd, size: read(fd, min(len(expected), size))):
-            with self.assertRaises(ValueError):
+        chunks = []
+
+        def truncated(fd, size):
+            self.assertTrue(os.path.samestat(os.fstat(fd), record))
+            chunk = b'' if chunks else read(fd, min(len(expected), size))
+            chunks.append(chunk)
+            return chunk
+
+        with mock.patch.object(os, 'read', side_effect=truncated):
+            with self.assertRaisesRegex(ValueError, '^Incomplete published GUI result record$'):
                 self.witness.refresh()
+        self.assertEqual(b''.join(chunks), expected)
+        self.assertLess(len(expected), record.st_size)
         self.assertIsNone(self.witness.published_ns)
+        self.assertIsNone(self.witness.record_sha256)
         self.record.write_bytes(expected)
         self.assertTrue(self.witness.refresh()['result_published'])
 
@@ -2683,11 +2699,12 @@ class PublicationWitnessTests(unittest.TestCase):
 
     def test_atomic_record_is_observed_and_survives_gui_cleanup(self):
         self.witness.observe(self.state)
-        self.publish()
+        payload = os.fsencode(self.final) + b'\n'
+        self.publish(payload)
         published = self.witness.refresh()
         self.assertTrue(published['result_published'])
         self.assertGreater(published['published_ns'], 0)
-        self.assertEqual(len(published['record_sha256']), 64)
+        self.assertEqual(published['record_sha256'], hashlib.sha256(payload).hexdigest())
         self.record.unlink()
         self.parent.rmdir()
         self.assertEqual(self.witness.refresh(), published)
@@ -2994,7 +3011,8 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertNotIn('private-argv-sentinel', diagnostic.path.read_text())
 
     def test_nominal_stat_observes_the_atomic_result_through_watch(self):
-        self.publish()
+        payload = os.fsencode(self.final) + b'\n'
+        self.publish(payload)
         diagnostic = CHECK.FailureDiagnostics(self.root)
         diagnostic.register_observer(self.observer, include_result_stat=True)
         reader = mock.Mock()
@@ -3004,7 +3022,7 @@ class PublicationWitnessTests(unittest.TestCase):
             row = watch.finish()
         self.assertIsNone(watch.error)
         self.assertTrue(row['result_discovered'] and row['result_published'])
-        self.assertTrue(row['record_sha256'])
+        self.assertEqual(row['record_sha256'], hashlib.sha256(payload).hexdigest())
         self.assertEqual(diagnostic.snapshot()['events'], [])
 
     def test_generation_decoder_is_reserved_to_the_stat_projection(self):
