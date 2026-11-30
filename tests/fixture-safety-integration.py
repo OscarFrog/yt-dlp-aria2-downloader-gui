@@ -1159,13 +1159,14 @@ read -r ignored
         gui = self.base / "synthetic-gui"
         gui.write_text("""#!/usr/bin/env bash
 set -euo pipefail
+printf '%s' "$PWD" >"${PROBE_CWD}"
 case ${PROBE_MODE} in
     directory) mkdir -- "${XDG_CONFIG_HOME}" ;;
     dangling-link) ln -s missing-target "${XDG_STATE_HOME}" ;;
+    no-write) exit 0 ;;
 esac
 mkdir -p -- "${HOME}/.config/yt-dlp-aria2-downloader"
 printf 'output_dir=%s\\n' "${OUTPUT_DIR}" >"${HOME}/.config/yt-dlp-aria2-downloader/gui.conf"
-printf '%s' "$PWD" >"${PROBE_CWD}"
 """)
         gui.chmod(0o700)
         return self.shell(ADMIT_ROOT + """
@@ -1205,6 +1206,17 @@ test_mock_gui_relative_xdg_fallback
         result = self.relative_probe("directory")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("The GUI used a relative XDG", result.stderr)
+
+    def test_relative_fallback_requires_a_new_configuration(self):
+        config = self.home / ".config/yt-dlp-aria2-downloader/gui.conf"
+        config.parent.mkdir(parents=True)
+        content = f"output_dir={self.output}\n"
+        config.write_text(content, encoding="utf-8")
+        result = self.relative_probe("no-write")
+        self.assertTrue((self.base / "probe-cwd").is_file(), "GUI injection was not reached")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("relative XDG homes fall back to HOME: not a regular file:", result.stderr)
+        self.assertEqual(config.read_text(encoding="utf-8"), content)
 
     def test_relative_dangling_symlink_usage_is_rejected(self):
         result = self.relative_probe("dangling-link")

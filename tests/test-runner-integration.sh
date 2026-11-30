@@ -3200,7 +3200,7 @@ load_mock_libraries "$@"
         run(["--group", "engine-core"], core[:1], status,
             MOCK_DISPATCH_FAIL_PHASE=core[0], MOCK_DISPATCH_FAIL_SIGNAL=signal_name)
 
-print(f"Mock dispatch: all {len(expected_all) - 2} test functions plus process supervision and fixture safety, isolated crash/cleanup composition, group/aggregate order, failures, signals, library state and Git-free entry point passed.")
+print(f"Mock dispatch: {len(expected_all) - 2} directly routed scenario functions plus process supervision and fixture safety, isolated crash/cleanup composition, group/aggregate order, failures, signals, library state and Git-free entry point passed.")
 PY_MOCK_DISPATCH
 }
 

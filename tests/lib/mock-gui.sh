@@ -594,18 +594,21 @@ EOF_BAD_CONFIG
 }
 
 test_mock_gui_relative_xdg_fallback() {
-    local relative_xdg_root relative_config_dir relative_state_dir
+    local relative_xdg_root relative_config_dir relative_state_dir relative_home
 
     # Relative XDG configuration/state paths are invalid and must fall back to HOME.
     # Keep the probe's working directory and relative paths inside owned fixtures.
     relative_xdg_root=$(mktemp -d "${TEST_ROOT}/relative-xdg.XXXXXXXX")
+    # Only a configuration produced by this invocation can attest the fallback.
+    relative_home="${relative_xdg_root}/home"
+    mkdir -- "${relative_home}"
     relative_config_dir="${relative_xdg_root}/relative-config-home"
     relative_state_dir="${relative_xdg_root}/relative-state-home"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
     prepare_argument_log 'relative-xdg-home-fallback'
     (
         cd -- "${relative_xdg_root}" || exit 1
-        env XDG_CONFIG_HOME='relative-config-home' \
+        env HOME="${relative_home}" XDG_CONFIG_HOME='relative-config-home' \
             XDG_STATE_HOME='relative-state-home' \
             MOCK_USE_DEFAULT_PROFILE=1 \
             "${GUI_UNDER_TEST}"
@@ -614,7 +617,7 @@ test_mock_gui_relative_xdg_fallback() {
         ! -e ${relative_state_dir} && ! -L ${relative_state_dir} ]] \
         || fail 'The GUI used a relative XDG configuration or state path.'
     assert_file_has_line \
-        "${HOME}/.config/yt-dlp-aria2-downloader/gui.conf" \
+        "${relative_home}/.config/yt-dlp-aria2-downloader/gui.conf" \
         "output_dir=${OUTPUT_DIR}" \
         'relative XDG homes fall back to HOME'
 }
