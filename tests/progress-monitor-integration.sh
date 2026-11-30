@@ -1083,48 +1083,53 @@ ESTIMATES
 
 test_monitor_display_fields() {
     local dir="${TEST_ROOT}/display-fields" worker record expected
+    local cases=0
     local speed eta suffix oversized native aria
     native='# Downloading the audio track - 25%'
     aria="${native} (aria2c)"
-    mkdir -- "${dir}"
+    mkdir -- "${dir}" || return
     true &
     worker=$!
-    wait "${worker}"
-    printf -v oversized '%080d' 1
-    while IFS= read -r record && IFS= read -r expected; do
-        printf '%s\n' "${record}" >"${dir}/log"
-        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/result" audio "${dir}" \
-            >"${dir}/out" 2>"${dir}/err"
-        printf '26\n%s\n26\n# Download ended before the final file was confirmed.\n' \
-            "${expected}" >"${dir}/expected"
-        cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
-        [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
-    done < <(
+    wait "${worker}" || return
+    printf -v oversized '%080d' 1 || return
+    (
         for speed in '     0.00B/s' '1KiB/s' '21.83MiB/s' '0GiB/s' '1.25TiB/s'; do
             printf 'YTDLP_PROGRESS|downloading|25%%|%s|00:00\n%s - %s - 00:00 remaining\n' \
-                "${speed}" "${native}" "${speed}"
+                "${speed}" "${native}" "${speed}" || exit
         done
         for eta in '00:00' '00:59' '99:59:59' '   01:06'; do
             printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|0B/s|%s\n%s - 0B/s - %s remaining\n' \
-                "${eta}" "${native}" "${eta}"
+                "${eta}" "${native}" "${eta}" || exit
         done
         for eta in 0s 3m 1m9s 2h 1h2s 596523h14m7s; do
             printf '[#abc 1B/4B(25%%) DL:2.50MiB ETA:%s]\n%s - 2.50MiB - %s remaining\n' \
-                "${eta}" "${aria}" "${eta}"
+                "${eta}" "${aria}" "${eta}" || exit
         done
-        printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}"
+        printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}" || exit
         for suffix in 'SYNTH_PRIVATE' 'https://example.invalid/private' 'arbitrary text' \
             $'\t' $'\033[31m' "${oversized}" ']private' ' private'; do
-            printf 'YTDLP_PROGRESS|downloading|25%%|2MiB/s%s|00:00\n%s - 00:00 remaining\n' "${suffix}" "${native}"
-            printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|2MiB/s|00:00%s\n%s - 2MiB/s\n' "${suffix}" "${native}"
-            printf '[#abc 1B/4B(25%%) DL:2MiB%s ETA:4s]\n%s - 4s remaining\n' "${suffix}" "${aria}"
-            printf '[#abc 1B/4B(25%%) SPD:2Mi ETA:4s%s]\n%s - 2Mi\n' "${suffix}" "${aria}"
+            printf 'YTDLP_PROGRESS|downloading|25%%|2MiB/s%s|00:00\n%s - 00:00 remaining\n' "${suffix}" "${native}" || exit
+            printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|2MiB/s|00:00%s\n%s - 2MiB/s\n' "${suffix}" "${native}" || exit
+            printf '[#abc 1B/4B(25%%) DL:2MiB%s ETA:4s]\n%s - 4s remaining\n' "${suffix}" "${aria}" || exit
+            printf '[#abc 1B/4B(25%%) SPD:2Mi ETA:4s%s]\n%s - 2Mi\n' "${suffix}" "${aria}" || exit
         done
-        printf 'YTDLP_PROGRESS|downloading|25%%| Unknown B/s|--:--:--\n%s\n' "${native}"
-        printf 'YTDLP_PROGRESS|downloading|25%%||\n%s\n' "${native}"
-        printf 'YTDLP_PROGRESS|downloading|25%%|12345B/s|12:60\n%s\n' "${native}"
-        printf '[#abc 1B/4B(25%%) DL:1MiB|private ETA:60m60s]\n%s\n' "${aria}"
-    )
+        printf 'YTDLP_PROGRESS|downloading|25%%| Unknown B/s|--:--:--\n%s\n' "${native}" || exit
+        printf 'YTDLP_PROGRESS|downloading|25%%||\n%s\n' "${native}" || exit
+        printf 'YTDLP_PROGRESS|downloading|25%%|12345B/s|12:60\n%s\n' "${native}" || exit
+        printf '[#abc 1B/4B(25%%) DL:1MiB|private ETA:60m60s]\n%s\n' "${aria}" || exit
+    ) >"${dir}/matrix" || return
+    while IFS= read -r record || [[ -n ${record} ]]; do
+        IFS= read -r expected || fail 'unpaired display-field case'
+        cases=$((cases + 1))
+        printf '%s\n' "${record}" >"${dir}/log" || return
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/result" audio "${dir}" \
+            >"${dir}/out" 2>"${dir}/err" || return
+        printf '26\n%s\n26\n# Download ended before the final file was confirmed.\n' \
+            "${expected}" >"${dir}/expected" || return
+        cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
+        [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
+    done <"${dir}/matrix"
+    assert_equals 52 "${cases}" 'all display-field input/output pairs are exercised'
 }
 
 test_monitor_failure_and_input_hardening() {
