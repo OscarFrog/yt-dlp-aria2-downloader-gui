@@ -3183,9 +3183,6 @@ os.write(1,b'R')
 os.read(0,1)
 os._exit(7)
 """
-    def start():
-        return subprocess.Popen([sys.executable, '-IB', '-c', script],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     def invoke(mode, handle, token, ticks):
         out, err = io.StringIO(), io.StringIO()
         args = [mode, handle, token, child.pid, ticks, os.getpid(),
@@ -3200,15 +3197,20 @@ os._exit(7)
 
     before = set(os.listdir('/proc/self/fd'))
     with contextlib.ExitStack() as stack:
-        child, other = start(), start()
         def finish(worker):
             if worker.poll() is None:
                 worker.stdin.close()
                 worker.wait(timeout=2)
             worker.stdin.close()
             worker.stdout.close()
-        for worker in (child, other):
+        def start():
+            worker = subprocess.Popen([sys.executable, '-IB', '-c', script],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            # Own each worker before another launch or readiness check can fail.
             stack.callback(finish, worker)
+            return worker
+        child, other = start(), start()
+        for worker in (child, other):
             assert worker.stdout.read(1) == b'R'
         def anchor_for(worker):
             fd = os.open(f'/proc/{worker.pid}', os.O_RDONLY | os.O_DIRECTORY)
