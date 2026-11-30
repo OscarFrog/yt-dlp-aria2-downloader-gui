@@ -1305,10 +1305,22 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
                    on_tick=None) -> subprocess.CompletedProcess:
     """Let the engine retire its separately supervised workers before cleanup."""
     preservation = root / "preserve-active-engine"
-    preservation.touch(mode=0o600)
     process = None
     requested = None
     previous = {}
+    primary: BaseException | None = None
+    completed = None
+    collected = False
+
+    def record_cleanup_failure(phase: str, error: BaseException) -> None:
+        nonlocal primary
+        if primary is None:
+            if not requested:
+                primary = error
+                return
+            primary = SystemExit(128 + requested)
+        detail = f" (errno {error.errno})" if isinstance(error, OSError) else ""
+        primary.add_note(f"ARTE engine cleanup failed during {phase}{detail}")
 
     def interrupted(number: int, _frame: object) -> None:
         nonlocal requested
@@ -1317,7 +1329,22 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, interrupted)
-        process = subprocess.Popen(arguments, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # One fixture can belong to only one engine until its shutdown is confirmed.
+        marker_fd = os.open(preservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        launch_attempted = False
+        try:
+            os.close(marker_fd)
+            launch_attempted = True
+            process = subprocess.Popen(arguments, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as launch_error:
+            # An exec refusal names the requested program. An unattributed
+            # failure may follow child creation, so leave its evidence intact.
+            if not launch_attempted or launch_error.filename == arguments[0]:
+                try:
+                    preservation.unlink()
+                except OSError as cleanup_error:
+                    launch_error.add_note(f"Removing the media fixture preservation marker failed (errno {cleanup_error.errno})")
+            raise
         deadline = time.monotonic() + 90
         while True:
             if requested:
@@ -1327,25 +1354,152 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
             try:
                 stdout, stderr = process.communicate(timeout=0.2)
             except subprocess.TimeoutExpired:
+                if requested:
+                    raise SystemExit(128 + requested) from None
                 if time.monotonic() >= deadline:
                     raise AssertionError("ARTE engine qualification exceeded its deadline")
                 continue
-            preservation.unlink()
-            return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
-    finally:
-        for number in previous:
-            signal.signal(number, signal.SIG_IGN)
-        if process is not None and process.poll() is None:
-            for _ in range(2):
-                process.send_signal(requested or signal.SIGTERM)
-                try:
-                    process.communicate(timeout=20)
-                    preservation.unlink(missing_ok=True)
+            collected = True
+            completed = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+            break
+    except BaseException as error:
+        primary = error
+        if process is not None and not collected:
+            try:
+                for _ in range(2):
+                    if process.poll() is None:
+                        try:
+                            process.send_signal(requested or signal.SIGTERM)
+                        except OSError as delivery_error:
+                            record_cleanup_failure("signal delivery", delivery_error)
+                    try:
+                        process.communicate(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    collected = process.returncode is not None
                     break
-                except subprocess.TimeoutExpired:
-                    pass
+            except BaseException as rescue_error:
+                record_cleanup_failure("child collection", rescue_error)
+    finally:
+        if collected:
+            try:
+                preservation.unlink()
+            except OSError as marker_error:
+                record_cleanup_failure("marker release", marker_error)
+        # Our handlers only record intent; keep them active until each previous
+        # disposition is restored, including across the final communicate().
         for number, handler in previous.items():
-            signal.signal(number, handler)
+            try:
+                signal.signal(number, handler)
+            except BaseException as restore_error:
+                record_cleanup_failure(f"{number.name} restoration", restore_error)
+    if primary is not None:
+        raise primary
+    if requested:
+        raise SystemExit(128 + requested)
+    assert completed is not None
+    return completed
+
+
+class EngineCaptureTests(unittest.TestCase):
+    def test_rejected_executable_releases_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            missing = str(root / "missing-engine")
+            with self.assertRaises(FileNotFoundError) as refused:
+                capture_engine([missing], {}, root)
+            self.assertEqual((refused.exception.errno, refused.exception.filename), (errno.ENOENT, missing))
+            self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_failed_marker_close_releases_preservation_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "preserve-active-engine"
+            close = os.close
+            failure = OSError(errno.EIO, "injected marker close failure")
+
+            def fail_close(fd: int) -> None:
+                self.assertTrue(os.path.samestat(os.fstat(fd), marker.stat()))
+                close(fd)
+                raise failure
+
+            with mock.patch.object(os, "close", side_effect=fail_close) as closing, mock.patch.object(subprocess, "Popen") as spawn:
+                with self.assertRaises(OSError) as refused:
+                    capture_engine(["engine"], {}, root)
+            self.assertIs(refused.exception, failure)
+            closing.assert_called_once()
+            spawn.assert_not_called()
+            self.assertFalse(marker.exists())
+
+    def test_unconfirmed_child_keeps_exclusive_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(subprocess, "Popen") as spawn:
+            root = Path(temporary)
+            marker = root / "preserve-active-engine"
+            child = spawn.return_value
+            child.poll.return_value = None
+            child.communicate.side_effect = subprocess.TimeoutExpired("unresponsive engine", 20)
+            primary = AssertionError("injected qualification failure")
+            fail = mock.Mock(side_effect=primary)
+            with self.assertRaises(AssertionError) as first:
+                capture_engine(["first-engine"], {}, root, fail)
+            self.assertIs(first.exception, primary)
+            fail.assert_called_once_with()
+            self.assertEqual(child.send_signal.call_args_list, [mock.call(signal.SIGTERM)] * 2)
+            self.assertEqual(child.communicate.call_args_list, [mock.call(timeout=20)] * 2)
+            held = marker.stat()
+            spawn.side_effect = AssertionError("second engine launched before confirmed shutdown")
+            with self.assertRaises(FileExistsError) as blocked:
+                capture_engine(["second-engine"], {}, root)
+            self.assertEqual((blocked.exception.errno, blocked.exception.filename), (errno.EEXIST, str(marker)))
+            spawn.assert_called_once()
+            kept = marker.stat()
+            self.assertEqual((kept.st_dev, kept.st_ino, kept.st_mtime_ns),
+                             (held.st_dev, held.st_ino, held.st_mtime_ns))
+
+    def test_signal_during_terminal_collection_cancels_after_reaping(self) -> None:
+        communicate = subprocess.Popen.communicate
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                natural = []
+
+                def finish(process, timeout):
+                    streams = communicate(process, timeout=timeout)
+                    natural.append(process.returncode)
+                    signal.raise_signal(number)
+                    return streams
+
+                with mock.patch.object(subprocess.Popen, "communicate", finish), self.assertRaises(SystemExit) as stopped:
+                    capture_engine([sys.executable, "-I", "-c", "raise SystemExit(7)"], {}, root)
+                self.assertEqual(natural, [7])
+                self.assertEqual(stopped.exception.code, 128 + number)
+                self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_failed_rescue_keeps_primary_and_restores_handlers(self) -> None:
+        managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        previous = {number: signal.getsignal(number) for number in managed}
+        primary = OSError(errno.ENOSPC, "injected callback failure")
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(subprocess, "Popen") as spawn:
+            root = Path(temporary)
+            child = spawn.return_value
+            child.poll.return_value = None
+            child.send_signal.side_effect = PermissionError(errno.EACCES, "private rescue failure")
+            child.communicate.side_effect = subprocess.TimeoutExpired("unresponsive engine", 20)
+            callback = mock.Mock(side_effect=primary)
+            try:
+                with self.assertRaises(OSError) as stopped:
+                    capture_engine(["engine"], {}, root, callback)
+                restored = {number: signal.getsignal(number) for number in managed}
+            finally:
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+            self.assertIs(stopped.exception, primary)
+            callback.assert_called_once_with()
+            self.assertEqual(child.send_signal.call_args_list, [mock.call(signal.SIGTERM)] * 2)
+            self.assertEqual(child.communicate.call_args_list, [mock.call(timeout=20)] * 2)
+            self.assertEqual(primary.__notes__, ["ARTE engine cleanup failed during signal delivery (errno 13)"] * 2)
+            self.assertEqual(restored, previous)
+            self.assertTrue((root / "preserve-active-engine").is_file())
 
 
 if REAL_TOOLS:
