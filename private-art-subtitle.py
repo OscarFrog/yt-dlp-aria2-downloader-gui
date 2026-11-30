@@ -470,7 +470,8 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
             native_mapped.append(mapped)
         native_exact = normalized_cues(native_mapped) == expected_cues
         if not native_exact:
-            print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
+            with TRACKS.diagnostic_output(), suppress(OSError):
+                print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
         candidate = directory / f"candidate.{key}.srt"
         prepared = directory / f"prepared.{key}.srt"
         conversion = "controlled-srt"
@@ -509,6 +510,11 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    with TRACKS.diagnostic_output():
+        return run_cli()
+
+
+def run_cli() -> int:
     os.umask(0o077)
     args = create_parser().parse_args()
     try:
@@ -517,10 +523,12 @@ def main() -> int:
         print(f'[SUBTITLE_VALIDATION] Verified {len(reference["tracks"])} source subtitle track(s); original WebVTT retained privately.')
         return 0
     except (SubtitleError, TRACKS.ArteError) as error:
-        print(f"[SUBTITLE_VALIDATION] {error}", file=sys.stderr)
+        with suppress(OSError):
+            print(f"[SUBTITLE_VALIDATION] {error}", file=sys.stderr)
         return 65
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
-        print("[SUBTITLE_VALIDATION] Unable to verify private subtitle sources or conversion; analyse and select again.", file=sys.stderr)
+        with suppress(OSError):
+            print("[SUBTITLE_VALIDATION] Unable to verify private subtitle sources or conversion; analyse and select again.", file=sys.stderr)
         return 65
 
 

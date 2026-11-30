@@ -12,12 +12,13 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_left
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
 from functools import partial
 import hashlib
 from heapq import merge
 import importlib.util
+import io
 import json
 from operator import itemgetter
 import os
@@ -1025,6 +1026,21 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
 
 
 def main() -> int:
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse interprets a missing diagnostic stream as stdout.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            return run_cli()
+    if stream is sys.__stderr__:
+        # A failed buffered flush at interpreter shutdown can replace the CLI status.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                return run_cli()
+    return run_cli()
+
+
+def run_cli() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Validate private media assembly")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1072,7 +1088,8 @@ def main() -> int:
                            components=read_private_json(args.components) if args.components else None)
     except (MediaError, OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError, IndexError) as exc:
         message = str(exc) if isinstance(exc, MediaError) else "Media validation could not read valid private data"
-        print(f"Error [MEDIA_VALIDATION]: {message}.", file=sys.stderr)
+        with suppress(OSError):
+            print(f"Error [MEDIA_VALIDATION]: {message}.", file=sys.stderr)
         return 65
     return 0
 

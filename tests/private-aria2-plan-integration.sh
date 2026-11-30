@@ -2443,13 +2443,28 @@ with (patch.object(sys, "argv", [sys.argv[1], "classify", "--plan", str(absent_p
     assert module.main() == 65
 assert captured_stdout.getvalue() == "" and "[PLAN_INVALID] yt-dlp plan does not exist" in captured.getvalue()
 
-for options, expected, marker in (
-    (["classify", "--plan", str(absent_plan)], 65, b"[PLAN_INVALID] yt-dlp plan does not exist"),
-    (["classify"], 2, b"--plan"),
-    (["--help"], 0, b"private-root"),
-    (["classify", "--help"], 0, b"--plan"),
+plan_helper = Path(sys.argv[1])
+cases = [
+    (plan_helper, ["classify", "--plan", str(absent_plan)], 65, b"[PLAN_INVALID] yt-dlp plan does not exist"),
+    (plan_helper, ["classify"], 2, b"--plan"),
+    (plan_helper, ["--help"], 0, b"private-root"),
+    (plan_helper, ["classify", "--help"], 0, b"--plan"),
+]
+missing = str(absent_plan)
+for name, subcommand, inputs, required, diagnostic in (
+    ("private-art-tracks.py", "options", ["--options", missing], b"--options", b"[TRACK_SELECTION]"),
+    ("private-art-media.py", "remux-arguments", ["--expected", missing, "--plan", missing],
+     b"--expected", b"[MEDIA_VALIDATION]"),
+    ("private-art-subtitle.py", "build", ["--expected", missing, "--plan", missing,
+     "--directory", str(root), "--output", str(root / "absent-reference")], b"--expected", b"[SUBTITLE_VALIDATION]"),
 ):
-    cli = [sys.executable, "-IB", sys.argv[1], *options]
+    helper = plan_helper.with_name(name)
+    cases.extend(((helper, [subcommand, *inputs], 65, diagnostic), (helper, [subcommand], 2, required),
+                  (helper, ["--help"], 0, subcommand.encode("ascii")),
+                  (helper, [subcommand, "--help"], 0, required)))
+
+for helper, options, expected, marker in cases:
+    cli = [sys.executable, "-IB", str(helper), *options]
     normal = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
     assert normal.returncode == expected
     if expected:

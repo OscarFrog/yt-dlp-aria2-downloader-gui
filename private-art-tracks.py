@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import contextmanager, redirect_stderr, suppress
 import copy
 import ctypes
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -1321,7 +1322,30 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextmanager
+def diagnostic_output():
+    """Keep diagnostics separate from result bytes and leave the caller's stream open."""
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse interprets a missing diagnostic stream as stdout.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            yield
+    elif stream is sys.__stderr__:
+        # A failed buffered flush at interpreter shutdown can replace the CLI status.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                yield
+    else:
+        yield
+
+
 def main() -> int:
+    with diagnostic_output():
+        return run_cli()
+
+
+def run_cli() -> int:
     os.umask(0o077)
     args = create_parser().parse_args()
     try:
@@ -1329,7 +1353,9 @@ def main() -> int:
             catalogue = build_catalogue(read_json(args.plan))
             write_json(args.output, catalogue)
             if catalogue["_private"]["quarantined"]:
-                print(quarantine_diagnostic(catalogue["_private"]["quarantined"]), file=sys.stderr)
+                message = quarantine_diagnostic(catalogue["_private"]["quarantined"])
+                with suppress(OSError):
+                    print(message, file=sys.stderr)
         elif args.command == "public":
             write_json(args.output, public_catalogue(read_json(args.catalogue)))
         elif args.command == "select":
@@ -1393,10 +1419,12 @@ def main() -> int:
                 print(MESSAGE_TEXT[message])
         return 0
     except ArteError as error:
-        print(f"[TRACK_SELECTION] {error}", file=sys.stderr)
+        with suppress(OSError):
+            print(f"[TRACK_SELECTION] {error}", file=sys.stderr)
         return 65
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
-        print("[TRACK_SELECTION] Unable to read or create private track state; analyse and select again.", file=sys.stderr)
+        with suppress(OSError):
+            print("[TRACK_SELECTION] Unable to read or create private track state; analyse and select again.", file=sys.stderr)
         return 65
 
 
