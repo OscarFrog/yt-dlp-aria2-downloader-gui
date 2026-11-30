@@ -106,7 +106,7 @@ def read_bounded(path: Path, limit: int) -> bytes:
 
 
 def process_identity(pid: int) -> dict:
-    fields = read_bounded(Path(f"/proc/{pid}/stat"), 4096).decode("ascii").rsplit(") ", 1)[1].split()
+    fields = read_bounded(Path(f"/proc/{pid}/stat"), 4096).rsplit(b") ", 1)[1].decode("ascii").split()
     if (len(fields) < 20 or not re.fullmatch(r"[A-Za-z]", fields[0])
             or not all(re.fullmatch(r"[0-9]{1,20}", fields[index]) for index in (1, 2, 3, 19))):
         raise ValueError("invalid identity")
@@ -119,7 +119,7 @@ def process_state(pid: int) -> dict:
     result = {"pid": pid}
     try:
         result = process_identity(pid)
-        status = read_bounded(Path(f"/proc/{pid}/status"), 16384).decode("ascii")
+        status = read_bounded(Path(f"/proc/{pid}/status"), 16384).decode("ascii", "surrogateescape")
         result["signals"] = {}
         for name in ("SigIgn", "SigBlk", "SigPnd", "ShdPnd", "SigCgt"):
             match = re.search(rf"^{name}:\s*([0-9a-fA-F]{{1,16}})$", status, re.M)
@@ -315,6 +315,16 @@ def check_contract(project: Path, test_root: Path) -> None:
     with mock.patch.object(module, "read_bounded", side_effect=FileNotFoundError):
         if process_state(1) != {"pid": 1, "state": "absent"}:
             raise AssertionError("Python-HUP diagnostic lost confirmed absence")
+    # Kernel task names can contain arbitrary bytes; only numeric metadata
+    # crosses this diagnostic boundary. Check both the stat and status readers.
+    for comm in ("café".encode("utf-8"), b"fixture-\xff)"):
+        stat_record = b"1 (" + comm + b") S 2 3 3 " + b"0 " * 15 + b"10\n"
+        status_record = b"Name:\t" + comm + b"\nSigIgn:\t00ab\n"
+        with mock.patch.object(module, "read_bounded", side_effect=[stat_record, status_record, stat_record]), \
+                mock.patch.object(os, "readlink", return_value="/dev/null"):
+            state = process_state(1)
+        if (state.get("starttime"), state.get("signals", {}).get("SigIgn")) != (10, "00ab"):
+            raise AssertionError("Python-HUP diagnostic lost numeric fields around a non-ASCII task name")
     identities = [dict(pid=1, state="S", ppid=2, pgid=3, sid=3, starttime=start) for start in (10, 11)]
     with mock.patch.object(module, "process_identity", side_effect=identities), \
             mock.patch.object(module, "read_bounded", return_value=b"SigIgn:\t0000\n"), \
