@@ -269,6 +269,7 @@ assert_gui_profile_menu() {
     fi
 
     prepare_argument_log "${scenario}"
+    : >"${LIST_ARGS_LOG}"
     : >"${file_selection_log}"
     : >"${engine_arguments_log}"
     : >"${engine_acknowledgement_log}"

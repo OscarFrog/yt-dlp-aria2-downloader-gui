@@ -105,7 +105,7 @@ PY_DEFERRED_SIGNAL_ACK
 set -euo pipefail
 
 : "${MOCK_RUNTIME_MANAGER_LOG:?}"
-printf '%s\0' "$@" >"${MOCK_RUNTIME_MANAGER_LOG}"
+printf '%s\0' "$@" >>"${MOCK_RUNTIME_MANAGER_LOG}"
 if [[ ${MOCK_RUNTIME_MANAGER_BLOCK:-0} == 1 ]]; then
     : "${MOCK_RUNTIME_STARTED_MARKER:?}"
     : "${MOCK_RUNTIME_TERMINATION_MARKER:?}"

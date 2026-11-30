@@ -278,6 +278,7 @@ EOF_PROFILE_ENGINE
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
 
     prepare_argument_log 'gui-incompatible-youtube-hls-default'
+    : >"${LIST_ARGS_LOG}"
     assert_status 0 'non-YouTube URL replaces an incompatible persisted profile' \
         env MOCK_USE_DEFAULT_PROFILE=1 \
         MOCK_ZENITY_ENTRY_VALUE='https://vimeo.com/123456789' \
@@ -766,7 +767,8 @@ case ${prune_case} in
         ;;
 esac
 stat() {
-    if [[ ${!#} != "${prune_leaf}" || -e ${prune_root}/observed ]]; then
+    if [[ $# != 4 || $1 != -c || $2 != '%d:%i:%u:%a:%Y' ||
+        $3 != -- || $4 != "${prune_leaf}" || -e ${prune_root}/observed ]]; then
         command stat "$@"
         return
     fi
@@ -800,12 +802,27 @@ stat() {
     esac
 }
 rm() {
-    if [[ ${prune_case} == rm-failed && ${!#} == "${prune_leaf}" ]]; then
+    if [[ ${prune_case} == rm-failed && $# == 3 && $1 == -f && $2 == -- && $3 == "${prune_leaf}" ]]; then
+        : >"${prune_root}/rm-attempted"
         return 1
     fi
     command rm "$@"
 }
 prune_old_logs
+case ${prune_case} in
+    foreign-owner | stat-failed | invalid-time | inode-replaced | mode-changed | refreshed | state-replaced | ancestor-writable)
+        [[ -f ${prune_root}/observed ]] || {
+            printf 'Prune metadata injection was not reached: %s\n' "${prune_case}" >&2
+            exit 1
+        }
+        ;;
+    rm-failed)
+        [[ -f ${prune_root}/rm-attempted ]] || {
+            printf '%s\n' 'Prune removal failure was not injected.' >&2
+            exit 1
+        }
+        ;;
+esac
 case ${prune_case} in
     old) [[ ! -e ${prune_leaf} ]] ;;
     symlink) [[ -L ${prune_leaf} && $(<"${prune_root}/original") == 'original log' ]] ;;

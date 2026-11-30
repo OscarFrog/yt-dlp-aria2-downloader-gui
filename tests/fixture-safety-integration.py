@@ -347,14 +347,17 @@ printf '%s\\n' accepted
 
     def test_mock_profile_radiolist_requires_uppercase_selection_states(self):
         for setting in ('-s', '-u'):
-            for idx, (first, second, reason) in enumerate((
-                ('FALSE', 'TRUE', ''), ('false', 'true', 'no radiolist rows'),
-                ('FALSE', 'true', 'invalid radiolist selection state'),
-                ('fAlSe', 'TRUE', 'exactly two radiolist rows'),
+            for idx, (first, second, publish, reason) in enumerate((
+                ('FALSE', 'TRUE', True, ''), ('false', 'true', True, 'no radiolist rows'),
+                ('FALSE', 'true', True, 'invalid radiolist selection state'),
+                ('fAlSe', 'TRUE', True, 'exactly two radiolist rows'),
+                ('FALSE', 'TRUE', False, 'Argument log is empty'),
             )):
                 with self.subTest(setting=setting, first=first, second=second):
                     case = self.base / f'radiolist-{setting}-{idx}'
                     case.mkdir()
+                    if not publish:
+                        (case / 'list').write_bytes(b'FALSE\0Complete video (MKV)\0TRUE\0Audio track (native format)\0')
                     result = self.shell(r"""
 source "${SOURCE_ROOT}/tests/lib/assert.sh"
 source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
@@ -362,7 +365,9 @@ shopt "$SETTING" nocasematch
 trap 'shopt -p nocasematch >"$TEST_ROOT/end-option" || :' EXIT
 assert_status() {
     [[ $# -gt 6 && $1 == 73 && $3 == env ]] || exit 92
-    printf '%s\0' "$FIRST" 'Complete video (MKV)' "$SECOND" 'Audio track (native format)' >"$LIST_ARGS_LOG"
+    if [[ $PUBLISH_LIST == true ]]; then
+        printf '%s\0' "$FIRST" 'Complete video (MKV)' "$SECOND" 'Audio track (native format)' >"$LIST_ARGS_LOG"
+    fi
     printf made >"$TEST_ROOT/fixture"
 }
 assert_array_not_contains() {
@@ -373,7 +378,8 @@ assert_array_not_contains() {
 assert_gui_profile_menu list-capture synthetic false menu "$TEST_ROOT" missing audio
 """, env={'TEST_ROOT': str(case), 'XDG_CONFIG_HOME': str(case / 'config'),
           'OUTPUT_DIR': str(case / 'output'), 'GUI_UNDER_TEST': str(case / 'mock-gui'),
-          'LIST_ARGS_LOG': str(case / 'list'), 'SETTING': setting, 'FIRST': first, 'SECOND': second})
+          'LIST_ARGS_LOG': str(case / 'list'), 'SETTING': setting, 'FIRST': first, 'SECOND': second,
+          'PUBLISH_LIST': str(publish).lower()})
                     self.assertEqual((case / 'fixture').read_bytes(), b'made')
                     self.assertEqual((case / 'end-option').read_text(), f'shopt {setting} nocasematch\n')
                     self.assertEqual((case / 'radiolist-accepted').exists(), not reason)
