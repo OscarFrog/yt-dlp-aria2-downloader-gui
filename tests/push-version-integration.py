@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -476,17 +478,46 @@ class GitLifecycleTests(unittest.TestCase):
         original_popen = subprocess.Popen
         children = []
 
-        def sleeping_git(*_args, **kwargs):
+        def reap_fixture(child):
+            # Run after the verdict. A stale Popen returncode must not prevent collection.
+            try:
+                waited, status = os.waitpid(child.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if not waited:
+                descriptor = os.pidfd_open(child.pid)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    self.assertTrue(select.select([descriptor], [], [], 5)[0], "fixture child did not exit")
+                    _, status = os.waitpid(child.pid, 0)
+                finally:
+                    os.close(descriptor)
+            child.returncode = os.waitstatus_to_exitcode(status)
+
+        def sleeping_git(arguments, **kwargs):
+            self.assertEqual(arguments, ["git", "version"])
+            self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]),
+                             (subprocess.DEVNULL, subprocess.PIPE, subprocess.PIPE))
+            self.assertIs(kwargs["start_new_session"], True)
             child = original_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            self.addCleanup(child.stderr.close)
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(reap_fixture, child)
             children.append(child)
             return child
 
         with patch.object(CHECK.subprocess, "Popen", side_effect=sleeping_git), patch.object(CHECK, "GIT_TIMEOUT", 0.05):
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaises(subprocess.TimeoutExpired) as expired:
                 CHECK.git("version")
-        self.assertIsNotNone(children[0].poll())
-        self.assertTrue(children[0].stdout.closed)
-        self.assertTrue(children[0].stderr.closed)
+        self.assertEqual(expired.exception.timeout, 0.05)
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        # Inspect the parent's wait state without reaping a child on its behalf.
+        with self.assertRaises(ChildProcessError):
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        self.assertTrue(child.stdout.closed)
+        self.assertTrue(child.stderr.closed)
 
 
 class OfflineCoherenceTests(unittest.TestCase):
