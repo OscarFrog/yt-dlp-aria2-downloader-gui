@@ -642,11 +642,18 @@ def record(event, status=None):
     if is_error:
         row['dialog_error_sha256'] = hashlib.sha256(dialog_text.encode()).hexdigest()
     target = Path(os.environ['FIXTURE_DIALOG_LOG_DIR']) / (label + '.dialogs.log')
+    payload = (json.dumps(row) + '\\n').encode('utf-8')
     fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, (json.dumps(row) + '\\n').encode())
-    finally:
-        os.close(fd)
+        if os.write(fd, payload) != len(payload):
+            raise OSError('Incomplete scripted dialog record')
+    except BaseException as primary:
+        try:
+            os.close(fd)
+        except OSError:
+            primary.add_note('Scripted dialog record close also failed')
+        raise
+    os.close(fd)
 record('dialog-opened')
 try:
     status = 0
@@ -660,9 +667,14 @@ try:
     elif kind not in ('error', 'info', 'text-info'):
         raise RuntimeError('Unsupported scripted dialog')
     record('dialog-result', status)
-except Exception:
-    record('fixture-adapter-failed', 70)
-    sys.exit(70)
+except Exception as primary:
+    try:
+        record('fixture-adapter-failed', 70)
+    except Exception:
+        primary.add_note('Could not record the scripted dialog failure')
+    else:
+        sys.exit(70)
+    raise
 sys.exit(status)
 '''
     # Even a trace-opening failure must not become Zenity's ordinary Cancel.

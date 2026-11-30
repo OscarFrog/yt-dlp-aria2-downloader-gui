@@ -3540,6 +3540,45 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
     def write_fixture(self, name, value):
         (self.fixture / name).write_text(json.dumps(value) + '\n')
 
+    def test_scripted_dialog_refuses_an_incomplete_opening_record(self):
+        executable = self.root / 'zenity'
+        self.driver.write_scripted_zenity(executable)
+        program = compile(executable.read_bytes(), str(executable), 'exec')
+        real_write = os.write
+        for label, count in (('zero', 0), ('prefix', 5)):
+            with self.subTest(label=label):
+                record = self.root / (label + '.dialogs.log')
+                observed = []
+
+                def write_prefix(handle, payload):
+                    observed.append((handle, os.fstat(handle), payload))
+                    return real_write(handle, payload[:count])
+
+                old_mask = os.umask(0o077)
+                try:
+                    with (patch.dict(os.environ, FIXTURE_LABEL=label, FIXTURE_DIALOG_LOG_DIR=str(self.root)),
+                          patch.object(sys, 'argv', [str(executable), '--version']),
+                          patch.object(os, 'write', side_effect=write_prefix),
+                          contextlib.redirect_stdout(io.StringIO()) as output,
+                          contextlib.redirect_stderr(io.StringIO()) as errors,
+                          self.assertRaises(SystemExit) as failure):
+                        exec(program, {'__name__': '__main__'})
+                finally:
+                    os.umask(old_mask)
+                self.assertEqual(failure.exception.code, 70)
+                self.assertEqual(errors.getvalue(), 'Scripted Zenity fixture failed\n')
+                self.assertEqual(output.getvalue(), '')
+                self.assertEqual(len(observed), 1)
+                handle, identity, payload = observed[0]
+                self.assertTrue(os.path.samestat(identity, record.stat()))
+                self.assertTrue(payload.endswith(b'\n'))
+                row = json.loads(payload)
+                self.assertEqual((row['label'], row['event'], row['dialog']), (label, 'dialog-opened', 'version'))
+                self.assertEqual(record.read_bytes(), payload[:count])
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(handle)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
     def fill(self):
         # Construct the simulated transcript from the scenario contract, independently of
         # the validator’s expected-files set. This fixture is only a unit-test input.
