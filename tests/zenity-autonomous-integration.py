@@ -3007,9 +3007,10 @@ class PublicationWitnessTests(unittest.TestCase):
         for start in (None, 1, self.identity['start'], (1 << 64) - 1):
             self.assertEqual(decode((json.dumps({'ok': start}) + '\n').encode(), stat=True, generation=True), start)
         for invalid in (0, -1, True, 1 << 64, '42', self.identity):
-            with self.subTest(generation=invalid), self.assertRaises(self.observer.ObservationError) as caught:
-                decode((json.dumps({'ok': invalid}) + '\n').encode(), stat=True, generation=True)
-            self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+            with self.subTest(generation=invalid):
+                with self.assertRaises(self.observer.ObservationError) as caught:
+                    decode((json.dumps({'ok': invalid}) + '\n').encode(), stat=True, generation=True)
+                self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
         packets = [{'error': item} for item in (list(wire.items()), dict(wire, complete=True),
                                                dict(wire, schema=3), dict(wire, errno=True))]
         packets += [{'ok': item} for item in (dict(self.identity, start=True), dict(self.identity, start=1 << 64),
@@ -3018,10 +3019,11 @@ class PublicationWitnessTests(unittest.TestCase):
         raw = [(json.dumps(packet) + '\n').encode() for packet in packets]
         raw.append(b'{"ok":null,"ok":null}\n')
         for index, payload in enumerate(raw):
-            with self.subTest(index=index), self.assertRaises(self.observer.ObservationError) as caught:
-                decode(payload, stat=True)
-            self.assertEqual((caught.exception.errno, caught.exception.origin, caught.exception.detail),
-                             (errno.EIO, 'protocol', None))
+            with self.subTest(index=index):
+                with self.assertRaises(self.observer.ObservationError) as caught:
+                    decode(payload, stat=True)
+                self.assertEqual((caught.exception.errno, caught.exception.origin, caught.exception.detail),
+                                 (errno.EIO, 'protocol', None))
 
     def test_pid_identity_mismatch_cannot_read_another_command_line(self):
         state = copy.deepcopy(self.state)
