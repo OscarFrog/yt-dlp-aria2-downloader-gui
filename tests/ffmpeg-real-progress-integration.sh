@@ -65,10 +65,13 @@ probe_duration_us() {
     local duration_us
 
     duration_us=$(
-        ffprobe -v error -show_entries format=duration \
+        LC_ALL=C ffprobe -v error -show_entries format=duration \
             -of default=noprint_wrappers=1:nokey=1 "${input}" \
-            | awk '{printf "%.0f\n", $1 * 1000000}'
-    )
+            | LC_ALL=C awk '
+                NR == 1 && /^[0-9]+([.][0-9]+)?$/ { seconds = $0; valid = 1 }
+                END { if (NR == 1 && valid) printf "%.0f\n", seconds * 1000000 }
+            '
+    ) || return
     [[ ${duration_us} =~ ^[1-9][0-9]*$ ]] || {
         printf 'FAIL: unable to determine real FFmpeg input duration.\n' >&2
         exit 65
