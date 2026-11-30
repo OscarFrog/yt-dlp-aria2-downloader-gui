@@ -374,13 +374,18 @@ else:
                                                        side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
                                     SUBS.read_private_bytes(source)
                             elif operation == "timeout":
-                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)):
+                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)) as run:
                                     SUBS.ffmpeg_convert("/usr/bin/true", source, destination)
                             else:
                                 binary = str(source.with_name("absent")) if operation == "conversion-error" else "/usr/bin/true"
                                 SUBS.ffmpeg_convert(binary, source, destination)
                         if operation == "timeout":
                             self.assertIsInstance(caught.exception, SUBS.SubtitleError)
+                            self.assertEqual(str(caught.exception), "Subtitle conversion exceeded its deadline")
+                            run.assert_called_once()
+                            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                            self.assertEqual(len(owned), 2)
+                            self.assertEqual(run.call_args.kwargs["pass_fds"], tuple(owned))
                         elif operation in ("open-error", "conversion-error"):
                             self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
                         else:
