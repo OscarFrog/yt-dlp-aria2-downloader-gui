@@ -2033,28 +2033,34 @@ class WaitBudgetTests(unittest.TestCase):
                 api.assert_not_called()
 
     def test_default_wait_stays_45_minutes_and_explicit_75_accepts_later_proof(self):
+        event = fixture().responses["pulls/23"]
+        completed = ({"id": 1}, {"id": 100})
         for explicit, accepted in ((False, False), (True, True)):
             clock = [0]
             calls = []
 
-            def required(*_args):
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull), (SOURCE, event))
                 calls.append(clock[0])
                 if len(calls) == 1:
+                    self.assertEqual(verified, {})
+                    verified["shell.yml"] = completed
                     clock[0] = 46 * 60
                     raise CHECK.Pending("incomplete fixture")
-                return {"real-tools.yml": 400}
+                self.assertEqual(verified, {"shell.yml": completed})
+                return {"shell.yml": 100, "real-tools.yml": 400}
 
             arguments = ["ci-validation", "wait-required", "--commit", SOURCE]
             if explicit:
                 arguments += ["--timeout-minutes", "75"]
             with self.subTest(explicit=explicit), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, patch.object(sys, "argv", arguments), \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required), \
+                    patch.object(sys, "argv", arguments), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = required
                 self.assertEqual(CHECK.main(), 0 if accepted else 1)
                 self.assertEqual(len(calls), 2 if accepted else 1)
                 self.assertEqual("qualification accepted" in output.getvalue(), accepted)
@@ -2062,20 +2068,27 @@ class WaitBudgetTests(unittest.TestCase):
                     self.assertIn("within 45 minutes", errors.getvalue())
 
     def test_explicit_wait_still_expires_and_preserves_interruption(self):
+        event = fixture().responses["pulls/23"]
         for interrupted in (False, True):
             clock = [0]
+
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull, verified), (SOURCE, event, {}))
+                if interrupted:
+                    raise CHECK.Interrupted(CHECK.signal.SIGTERM)
+                raise CHECK.Pending("incomplete fixture")
+
             with self.subTest(interrupted=interrupted), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required) as gate, \
                     patch.object(sys, "argv", ["ci-validation", "wait-required", "--commit", SOURCE,
                                                "--timeout-minutes", "75"]), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = (CHECK.Interrupted(CHECK.signal.SIGTERM)
-                                                               if interrupted else CHECK.Pending("incomplete fixture"))
                 self.assertEqual(CHECK.main(), 143 if interrupted else 1)
+                self.assertTrue(gate.called)
                 self.assertNotIn("qualification accepted", output.getvalue())
                 if interrupted:
                     self.assertIn("interrupted; no proof was accepted", errors.getvalue())
