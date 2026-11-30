@@ -294,6 +294,178 @@ class PushVersionTests(unittest.TestCase):
             os.chdir(previous)
 
 
+@unittest.skipUnless(shutil.which("git"), "Git is required for push attestation fixtures")
+class PushAttestationTests(unittest.TestCase):
+    branch = "fix/function-contracts"
+    repository = "OscarFrog/yt-dlp-aria2-downloader-gui"
+    canonical = f"https://github.com/{repository}.git"
+    sentinel = "private-fixture-marker"
+    other = f"https://{sentinel}.invalid/repository.git"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="attest-push-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "checkout with spaces"
+        self.repo.mkdir()
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        self.env = {
+            "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            "TMPDIR": str(self.root), "PATH": os.defpath, "LC_ALL": "C",
+        }
+        self.git("init", "--initial-branch=" + self.branch)
+        self.git("config", "--local", "user.name", "Fixture")
+        self.git("config", "--local", "user.email", "fixture@example.invalid")
+        self.git("config", "--local", "core.hooksPath", ".githooks")
+        self.git("remote", "add", "origin", self.canonical)
+        self.hook = self.repo / ".githooks/pre-push"
+        self.helper = self.repo / "scripts/git-inspect.sh"
+        files = (".githooks/pre-push", "scripts/git-inspect.sh", "scripts/check-push-version.py",
+                 "scripts/update-published-version.py")
+        for name in files:
+            destination = self.repo / name
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copy2(PROJECT / name, destination)
+        self.git("add", "--", *files)
+        self.git("commit", "--no-gpg-sign", "-m", "Fixture")
+
+    def git(self, *args):
+        result = subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def attest(self, *extra, cwd=None, environment=None):
+        return subprocess.run(
+            [str(self.helper), "attest-push", *extra], cwd=cwd or self.repo,
+            env=self.env if environment is None else environment, capture_output=True, timeout=15,
+        )
+
+    def assert_receipt(self):
+        result = self.attest()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        receipt = json.loads(result.stdout)
+        self.assertIs(type(receipt["schema_version"]), int)
+        self.assertEqual(receipt, {
+            "schema_version": 1, "checkout": str(self.repo), "branch": self.branch, "repository": self.repository,
+            "remote": "origin", "transport": "https",
+            "commit": self.git("rev-parse", "HEAD").decode().strip(),
+            "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
+            "hook_sha256": hashlib.sha256((PROJECT / ".githooks/pre-push").read_bytes()).hexdigest(),
+        })
+
+    def assert_refusal(self, *extra, cwd=None, environment=None, reason=b"Error:"):
+        result = self.attest(*extra, cwd=cwd, environment=environment)
+        self.assertGreater(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertTrue(result.stderr.startswith(reason), result.stderr)
+        self.assertNotIn(self.sentinel.encode(), result.stderr)
+
+    def test_receipt_binds_current_checkout_branch_commit_tree_and_hook(self):
+        self.assert_receipt()
+
+    def test_checkout_branch_and_argument_boundary(self):
+        self.assert_receipt()
+        self.assert_refusal(self.sentinel, reason=b"Usage:")
+        self.assert_refusal(cwd=self.repo / "scripts")
+        self.git("switch", "-c", self.sentinel)
+        self.assert_refusal()
+        self.git("switch", "--detach")
+        self.assert_refusal()
+
+    def test_missing_metadata_cannot_issue_a_receipt(self):
+        self.assert_receipt()
+        (self.repo / ".git").rename(self.root / "fixture-metadata")
+        self.assert_refusal()
+
+    def test_fetch_and_push_must_identify_one_canonical_destination(self):
+        self.assert_receipt()
+        self.git("remote", "set-url", "origin", self.other)
+        self.assert_refusal()
+        self.git("remote", "set-url", "origin", self.canonical)
+        self.git("config", "--add", "remote.origin.url", self.canonical)
+        self.assert_refusal()
+        self.git("config", "--replace-all", "remote.origin.url", self.canonical)
+        self.git("config", "remote.origin.pushurl", self.other)
+        self.assert_refusal()
+        self.git("config", "remote.origin.pushurl", self.canonical)
+        self.git("config", "--add", "remote.origin.pushurl", self.other)
+        self.assert_refusal()
+        self.git("config", "--unset-all", "remote.origin.pushurl")
+        self.assert_receipt()
+        self.git("remote", "rename", "origin", self.sentinel)
+        self.assert_refusal()
+
+    def test_effective_destination_includes_private_global_and_local_config(self):
+        self.assert_receipt()
+        for scope in ("--global", "--local"):
+            for rule in ("insteadOf", "pushInsteadOf"):
+                with self.subTest(scope=scope, rule=rule):
+                    key = f"url.{self.other}.{rule}"
+                    self.git("config", scope, key, self.canonical)
+                    # get-url expands the rule locally and opens no transport.
+                    options = ("--push",) if rule == "pushInsteadOf" else ()
+                    self.assertEqual(self.git("remote", "get-url", *options, "origin").decode().strip(),
+                                     self.other)
+                    self.assert_refusal()
+                    self.git("config", scope, "--unset", key)
+        self.assert_receipt()
+
+    def test_injected_config_is_not_silently_discarded(self):
+        self.assert_receipt()
+        environment = dict(self.env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.pushurl",
+                           GIT_CONFIG_VALUE_0=self.other)
+        self.assert_refusal(environment=environment)
+
+    def test_hook_file_identity_presence_kind_and_permissions(self):
+        self.assert_receipt()
+        original = self.root / "original hook"
+        shutil.copy2(self.hook, original)
+        self.hook.write_bytes(original.read_bytes() + b"\n# changed in fixture\n")
+        self.assert_refusal()
+        self.hook.unlink()
+        self.assert_refusal()
+        self.hook.symlink_to(original)
+        self.assert_refusal()
+        self.hook.unlink()
+        shutil.copy2(original, self.hook)
+        directory = self.hook.parent
+        saved = self.root / "original hook directory"
+        directory.rename(saved)
+        directory.symlink_to(saved, target_is_directory=True)
+        self.assert_refusal()
+        directory.unlink()
+        saved.rename(directory)
+        self.hook.chmod(0o644)
+        self.assert_refusal()
+        self.hook.chmod(0o755)
+        self.assert_receipt()
+        # Keep the working copy executable while committing a non-executable blob entry.
+        self.git("update-index", "--chmod=-x", "--", ".githooks/pre-push")
+        self.git("commit", "--no-gpg-sign", "-m", "Fixture tree mode")
+        self.assertTrue(self.git("ls-tree", "HEAD", "--", ".githooks/pre-push").startswith(b"100644 "))
+        self.assertTrue(os.access(self.hook, os.X_OK))
+        self.assert_refusal()
+
+    def test_hook_path_must_select_the_tracked_directory(self):
+        self.assert_receipt()
+        self.git("config", "core.hooksPath", self.sentinel)
+        self.assert_refusal()
+
+    def test_tracked_hook_event_must_be_enabled(self):
+        self.assert_receipt()
+        self.git("config", "--global", "hook.pre-push.enabled", "false")
+        self.assertEqual(self.git("config", "--get", "--type=bool", "hook.pre-push.enabled"), b"false\n")
+        self.assert_refusal(reason=b"Error: The pre-push hook event must be enabled.")
+
+    def test_additional_configured_pre_push_hook_is_refused(self):
+        self.assert_receipt()
+        self.git("config", f"hook.{self.sentinel}.event", "pre-push")
+        self.git("config", f"hook.{self.sentinel}.command", str(self.root / self.sentinel))
+        self.assert_refusal()
+
+
 class GitLifecycleTests(unittest.TestCase):
     def test_git_timeout_stops_and_reaps_the_actual_child(self):
         original_popen = subprocess.Popen

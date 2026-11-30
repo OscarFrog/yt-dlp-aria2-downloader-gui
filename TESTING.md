@@ -459,6 +459,21 @@ with no custom hook configuration or pre-push hook, activate this tracked path:
 git config --local core.hooksPath .githooks
 ```
 
+For the assigned `fix/function-contracts` push to `origin` in
+`OscarFrog/yt-dlp-aria2-downloader-gui`, submit the fixed maintenance action
+`./scripts/git-inspect.sh attest-push` for explicit review before its first use.
+After approval, invoke it without additional arguments from the physical root
+of the checkout that will supply the push. Use the same Git configuration and
+relevant environment as the proposed push. The action works offline and reports
+local source identities and bounded verdicts for the destination and pre-push
+hook. It admits the literal canonical GitHub HTTPS URL, with or without the
+`.git` suffix. Applicable URL rewrites, transport overrides, split destinations
+and unsupported transports require separate review. It relies on ordinary TLS
+and the current identity of the repository at GitHub. The receipt describes
+local push configuration. It does not establish write access to GitHub.
+Repeat it after a change to the source, checkout, hook, Git configuration
+or relevant environment. The push retains its own review and pre-push checks.
+
 `.githooks/pre-push` checks the actual commit IDs Git intends to send. Coherent
 working-tree edits cannot repair incoherent committed version carriers. It refuses the whole
 push before updating remote refs if any source update fails. Pure deletions,

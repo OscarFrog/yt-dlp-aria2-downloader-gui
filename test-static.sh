@@ -768,7 +768,7 @@ assert_codex_rules_are_conservative() {
         'git commit -m update' \
         'Codex direct-git prompt examples contain git commit'
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
-        'status|summary|log|diff|diff-staged|diff-check|inventory' \
+        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
         'Codex inspection helper exposes only fixed actions'
     # shellcheck disable=SC2016 # The helper variable is matched as literal source.
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
@@ -815,6 +815,10 @@ assert_codex_rules_are_conservative() {
         "${SCRIPT_DIR}/scripts/git-inspect.sh" summary --output=/tmp/unused
     assert_status 2 'Codex history rejects caller-provided Git arguments' \
         "${SCRIPT_DIR}/scripts/git-inspect.sh" log HEAD
+    assert_status 2 'Push attestation rejects a caller-provided remote' \
+        "${SCRIPT_DIR}/scripts/git-inspect.sh" attest-push unexpected
+    assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
+        "${ASSERT_OUTPUT}" 'Push attestation rejects extra arguments at the usage check'
 
     if command -v codex >/dev/null 2>&1 \
         && codex execpolicy check --help >/dev/null 2>&1; then

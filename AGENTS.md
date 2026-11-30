@@ -252,12 +252,15 @@ Ask the maintainer when a decision falls outside the task or a genuine blocker
 prevents progress.
 
 For unattended repository inspection, use the tracked
-`scripts/git-inspect.sh` helper. It accepts only fixed summary, log, status,
-inventory, diff and diff-check actions, rejects caller-provided Git arguments, and runs under
+`scripts/git-inspect.sh` helper. Its summary, log, status, inventory, diff
+and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
-`allow` rule. Its closed Git invocation trusts only the canonical physical path
+`allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. The fixed `attest-push` action
+reports local evidence for the assigned `fix/function-contracts` push from the
+maintenance checkout. Its explicit review and effective-environment checks are
+described in `TESTING.md`. Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

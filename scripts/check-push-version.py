@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -218,6 +219,120 @@ def worktree_version(root=None):
     return coherent_version(lambda path: worktree_source(root, path))
 
 
+def attest_push():
+    """Inspect the assigned branch using the normal push's effective config, offline."""
+    root = Path(__file__).resolve().parents[1]
+    branch = "fix/function-contracts"
+    repository = "OscarFrog/yt-dlp-aria2-downloader-gui"
+    if Path.cwd() != root or any(
+        not os.path.samefile(shutil.which(tool) or "/dev/null", f"/usr/bin/{tool}")
+        for tool in ("git", "bash", "python3")
+    ):
+        raise CheckError("Push attestation requires the candidate root and system tools.")
+    # HOME and XDG_CONFIG_HOME keep their real values, including includeIf rules.
+    # Unknown Git/environment injection is rejected before the first Git process.
+    safe_git_env = {"GIT_TERMINAL_PROMPT", "GIT_PAGER", "GIT_EDITOR"}
+    if any(name.startswith(("LD_", "BASH_FUNC_")) or
+           (name.startswith("GIT_") and name not in safe_git_env) or
+           (name.lower() in {"http_proxy", "https_proxy", "all_proxy"} and os.environ[name]) or
+           name in {"BASH_ENV", "ENV", "SSLKEYLOGFILE", "CURL_CA_BUNDLE",
+                    "SSL_CERT_FILE", "SSL_CERT_DIR", "GITHUB_TOKEN", "GH_TOKEN",
+                    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+           for name in os.environ):
+        raise CheckError("Unsupported environment for push attestation.")
+
+    def local_git(*args):
+        # Object reads must never contact a promisor remote. Trace targets can
+        # write on ordinary read-only commands and have no role in routing a push.
+        return git("--no-lazy-fetch", "-c", "trace2.normalTarget=0",
+                   "-c", "trace2.eventTarget=0", "-c", "trace2.perfTarget=0", *args)
+
+    if (local_git("rev-parse", "--show-toplevel") != os.fsencode(root) + b"\n" or
+            local_git("symbolic-ref", "HEAD") != f"refs/heads/{branch}\n".encode()):
+        raise CheckError("Candidate checkout or branch does not match the assigned push.")
+    commit = local_git("rev-parse", "--verify", "HEAD^{commit}").strip().decode("ascii")
+    if not OID.fullmatch(commit):
+        raise CheckError("Invalid source identity for push attestation.")
+    tree = local_git("rev-parse", "--verify", f"{commit}^{{tree}}").strip().decode("ascii")
+    if not OID.fullmatch(tree):
+        raise CheckError("Invalid tree identity for push attestation.")
+
+    # Read only relevant keys. Git expands includes and evaluates their conditions
+    # in this checkout. Reject applicable rewrites instead of resolving an arbitrary
+    # URL or emitting the free-form output of a remote inspection command.
+    # Presence suffices for these controls. In particular, never request the
+    # contents of an extra HTTP header, which can hold a credential.
+    forbidden = (r"^(remote\.origin\.(url|vcs|receivepack|uploadpack|proxy)|"
+                 r"http\.(.*\.)?(extraheader|curloptresolve|proxy|sslcainfo|sslcapath))$")
+    names = local_git("config", "--includes", "--null", "--name-only", "--get-regexp", forbidden)
+    if names != b"remote.origin.url\0":
+        raise CheckError("Unsupported transport configuration or ambiguous origin.")
+    selector = (r"^(remote\.origin\.(url|pushurl|mirror)|"
+                r"url\..*\.(insteadof|pushinsteadof)|core\.hookspath|hook\.pre-push\.enabled|"
+                r"push\.(followtags|recursesubmodules)|submodule\.recurse|"
+                r"http\.(.*\.)?(sslverify|followredirects))$")
+    config = {}
+    records = local_git("config", "--includes", "--null", "--get-regexp", selector)
+    if not records.endswith(b"\0"):
+        raise CheckError("Incomplete Git push configuration.")
+    for entry in records[:-1].split(b"\0"):
+        if entry.count(b"\n") != 1:
+            raise CheckError("Ambiguous Git push configuration.")
+        name, value = entry.split(b"\n")
+        config.setdefault(name, []).append(value)
+    read = config.pop(b"remote.origin.url", [])
+    write = config.pop(b"remote.origin.pushurl", read)
+    base_url = f"https://github.com/{repository}".encode()
+    if len(read) != 1 or write != read or read[0] not in (base_url, base_url + b".git"):
+        raise CheckError("A unique canonical GitHub HTTPS destination is required.")
+    if config.pop(b"core.hookspath", []) != [b".githooks"]:
+        raise CheckError("The tracked hook directory must be active and unambiguous.")
+    if any(value.lower() not in (b"true", b"yes", b"on", b"1")
+           for value in config.pop(b"hook.pre-push.enabled", [])):
+        raise CheckError("The pre-push hook event must be enabled.")
+    for key, values in config.items():
+        if key.startswith(b"url.") and not any(read[0].startswith(prefix) for prefix in values):
+            continue
+        if key.endswith(b".sslverify") and all(v.lower() == b"true" for v in values):
+            continue
+        if (key.endswith(b".followredirects") or key in
+                (b"remote.origin.mirror", b"push.followtags", b"push.recursesubmodules", b"submodule.recurse")) and all(
+                    v.lower() == b"false" for v in values):
+            continue
+        raise CheckError("Unsupported destination, transport or push configuration.")
+
+    hook_name = ".githooks/pre-push"
+    hook = root / hook_name
+    entry = local_git("ls-tree", commit, "--", hook_name)
+    if (not re.fullmatch(rb"100755 blob (?:[0-9a-f]{40}|[0-9a-f]{64})\t\.githooks/pre-push\n", entry)
+            or hook.resolve() != hook or not hook.is_file() or not os.access(hook, os.X_OK)
+            or local_git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push")
+            != os.fsencode(hook) + b"\n"
+            or local_git("hook", "list", "-z", "--show-scope", "pre-push") != b"hook from hookdir\0"):
+        raise CheckError("The unique executable tracked pre-push hook must be active.")
+    object_name = f"{commit}:{hook_name}"
+    size = local_git("cat-file", "-s", object_name).strip()
+    if not size.isdigit() or len(size) > 9 or int(size) > MAX_BYTES:
+        raise CheckError("Unsupported tracked hook size.")
+    expected = local_git("cat-file", "blob", object_name)
+    directory = os.open(hook.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(hook.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or source.read(MAX_BYTES + 1) != expected or
+                    not os.path.samestat(opened, hook.lstat())):
+                raise CheckError("The installed hook does not match its tracked contents.")
+    finally:
+        os.close(directory)
+    if (local_git("rev-parse", "--verify", "HEAD") != commit.encode() + b"\n" or
+            local_git("symbolic-ref", "HEAD") != f"refs/heads/{branch}\n".encode()):
+        raise CheckError("The candidate or tracked pre-push hook changed.")
+    return {"schema_version": 1, "checkout": str(root), "branch": branch, "commit": commit,
+            "tree": tree, "remote": "origin", "repository": repository, "transport": "https",
+            "hook_sha256": hashlib.sha256(expected).hexdigest()}
+
+
 def remote_catalog(remote, branches):
     # A named remote avoids repeating credential-bearing URLs in subprocess
     # arguments. Refuse split fetch/push URLs rather than checking another repo.
@@ -318,6 +433,7 @@ def check_hook(remote, data):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("attest-push", help="fixed offline receipt for the reviewed maintainer push")
     coherence = commands.add_parser("coherence", help="check all linked version metadata offline")
     coherence.add_argument("--root", type=Path, help="alternate source tree for isolated qualification")
     check = commands.add_parser("check", help="check working version coherence and the intended remote")
@@ -333,7 +449,9 @@ def main(argv=None):
     hook.add_argument("remote")
     args = parser.parse_args(argv)
     try:
-        if args.command == "coherence":
+        if args.command == "attest-push":
+            print(json.dumps(attest_push(), sort_keys=True))
+        elif args.command == "coherence":
             version = worktree_version(args.root)
             print(f"Source and published version metadata are coherent (development {version_text(version)}).")
         elif args.command == "hook":
