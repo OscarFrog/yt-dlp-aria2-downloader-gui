@@ -23,6 +23,7 @@ main() {
     local env_binary=''
     local git_binary=''
     local project_dir=''
+    local current_dir=''
     local script_source=${BASH_SOURCE[0]}
     local script_dir=''
     local branch_name=''
@@ -51,7 +52,8 @@ main() {
     # The maintenance receipt must see the same Git configuration as the
     # subsequent normal push. Only its fixed, reviewed action uses this route.
     if [[ ${action} == attest-push ]]; then
-        [[ $(pwd -P) == "${project_dir}" ]] || {
+        current_dir=$(pwd -P) || return "$?"
+        [[ ${current_dir} == "${project_dir}" ]] || {
             printf 'Error: push attestation requires the candidate checkout root.\n' >&2
             return 65
         }

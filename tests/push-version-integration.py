@@ -381,8 +381,13 @@ class PushAttestationTests(unittest.TestCase):
 
     def test_fetch_and_push_must_identify_one_canonical_destination(self):
         self.assert_receipt()
-        self.git("remote", "set-url", "origin", self.other)
-        self.assert_refusal()
+        for url in (f"https://github.com/{self.sentinel}/yt-dlp-aria2-downloader-gui.git",
+                    f"https://github.com/OscarFrog/{self.sentinel}.git",
+                    f"https://{self.sentinel}.invalid/{self.repository}.git",
+                    f"https://{self.sentinel}@github.com/{self.repository}.git"):
+            with self.subTest(url=url):
+                self.git("remote", "set-url", "origin", url)
+                self.assert_refusal(reason=b"Error: A unique canonical GitHub HTTPS destination is required.")
         self.git("remote", "set-url", "origin", self.canonical)
         self.git("config", "--add", "remote.origin.url", self.canonical)
         self.assert_refusal()
