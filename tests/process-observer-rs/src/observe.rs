@@ -705,6 +705,9 @@ impl Session {
             m.is_some_and(|m| m.found)
         };
         if allowed {
+            if g.external {
+                self.externals.insert(g.key);
+            }
             self.known.insert(g.key);
             if let Some(old) = self.groups.insert(pid, g) {
                 old.close()?;
@@ -1399,6 +1402,51 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn registration_classifies_the_owned_consumer_before_sample() {
+        let root = Dir::root().unwrap();
+        for marked_external in [true, false] {
+            let mut command = Command::new("/usr/bin/cat");
+            command.env_clear().env("QUALIFICATION_TEST", "registered");
+            if marked_external {
+                command.env("YTDLP_QUALIFICATION_EXTERNAL", "1");
+            }
+            let mut child = FixtureChild {
+                process: command.stdin(Stdio::piped()).spawn().unwrap(),
+            };
+            let pid = child.process.id();
+            let start = stat(&root, pid, None).unwrap().start;
+            for allow_external in [true, false] {
+                let mut session = Some(Session::new(
+                    b"QUALIFICATION_TEST=registered".to_vec(),
+                    allow_external,
+                ));
+                assert!(
+                    session
+                        .as_mut()
+                        .unwrap()
+                        .register(&root, pid, start, "REGISTER")
+                        .unwrap()
+                );
+                let omitted = allow_external && marked_external;
+                let known = crate::command(&["KNOWN"], &root, &mut session).unwrap();
+                let leaf = crate::command(&["LEAF", "test"], &root, &mut session);
+                if omitted {
+                    assert_eq!(known, "[]");
+                    assert_eq!(leaf.unwrap(), "true");
+                } else {
+                    assert_eq!(known, format!("[[{pid},{start}]]"));
+                    let fault = leaf.unwrap_err();
+                    assert_eq!((fault.op, fault.errno), ("protocol", crate::EINVAL));
+                }
+                session.unwrap().close().unwrap();
+            }
+            drop(child.process.stdin.take());
+            assert_eq!(child.process.wait().unwrap().code(), Some(0));
+        }
+        root.close().unwrap();
     }
 
     #[test]
