@@ -3715,6 +3715,35 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
                 self.require_rejection()
                 p.write_bytes(valid)
 
+    def test_only_complete_scripted_dialog_records_are_exported(self):
+        self.fill()
+        name = 'cycle0-A.dialogs.log'
+        log = self.fixture / name
+        data = log.read_bytes()
+        self.assertTrue(data.endswith(b'\n'))
+        lines = data.splitlines(keepends=True)
+        self.assertGreaterEqual(len(lines), 2)
+        for damaged in (data[:-1], data.replace(b'\n', b'\r')):
+            with self.subTest(damage=damaged[-1:]):
+                log.write_bytes(damaged)
+                self.require_rejection()
+
+        failure = self.log.replace(self.driver.PASS_LINE, '').replace(
+            'Qualification passed.', 'Qualification FAILED; evidence preserved.'
+        ).replace('PASS (60.000s)', 'FAIL (status 1, 60.000s)')
+        (self.private / 'qualification.log').write_text(failure)
+        for index, (damaged, expected) in enumerate(((data[:-1], lines[:-1]), (lines[0][:-1], []))):
+            with self.subTest(complete=len(expected)):
+                out = self.output.with_name(f'partial-dialog-{index}')
+                log.write_bytes(damaged)
+                self.driver.stage_evidence(self.private, out, partial=True)
+                self.assertIn('Qualification FAILED', (out / 'qualification.log').read_text())
+                exported = out / self.fixture.name / name
+                if expected:
+                    self.assertEqual(exported.read_bytes(), b''.join(expected))
+                else:
+                    self.assertFalse(exported.exists())
+
     def test_foreign_link_special_files_and_old_host_paths_are_refused(self):
         self.fill()
         name = self.fixture / 'foreign.json'

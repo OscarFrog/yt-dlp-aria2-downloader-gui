@@ -377,7 +377,11 @@ def public_events(rows, partial):
 
 
 def public_dialogs(data, label, partial):
-    rows = [public_json(line) for line in data.splitlines()]
+    # The writer appends a newline with each record. A parseable prefix can
+    # still be a short write. Only complete records may enter the public log.
+    complete, newline, tail = data.rpartition(b'\n')
+    require(newline and (partial or not tail), 'Incomplete scripted dialog log')
+    rows = [public_json(line) for line in complete.split(b'\n')]
     for row in rows:
         keys = {'monotonic_ns', 'label', 'event', 'dialog', 'status', 'dialog_error'}
         require(isinstance(row, dict) and set(row) in (keys, keys | {'dialog_error_sha256'}) and
