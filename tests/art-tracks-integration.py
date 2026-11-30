@@ -1496,7 +1496,10 @@ class PrivateHandoffTests(unittest.TestCase):
                     ARTE.write_json(path, {})
                 self.assertEqual(caught.exception.errno, errno.EEXIST)
                 self.assertCountEqual(opened, closed)
-                self.assertEqual(len(caught.exception.__notes__), 2)
+                self.assertEqual(caught.exception.__notes__, [
+                    f"Private staging cleanup also failed (errno {errno.EACCES}).",
+                    f"Private state descriptor cleanup also failed (errno {errno.EIO}).",
+                ])
                 self.assertEqual(path.read_bytes(), b"initial")
                 self.assertEqual(len(list(path.parent.glob(".arte-state-*"))), 1)
             finally:
@@ -1512,8 +1515,11 @@ class PrivateHandoffTests(unittest.TestCase):
             self.assertGreater(write.call_count, 1)
             self.assertEqual(json.loads(path.read_bytes()), {"x": "value"})
             path.unlink()
-            with mock.patch.object(os, "write", return_value=0), self.assertRaises(ARTE.ArteError):
+            with (mock.patch.object(os, "write", return_value=0) as write,
+                  self.assertRaises(ARTE.ArteError) as caught):
                 ARTE.write_json(path, {})
+            write.assert_called_once()
+            self.assertEqual(str(caught.exception), "Private state write made no progress")
             self.assertFalse(path.exists())
             self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
 
@@ -1609,13 +1615,15 @@ class PrivateHandoffTests(unittest.TestCase):
             ARTE.write_json(path, {"version": 1})
             self.assertEqual(ARTE.read_json(path), {"version": 1})
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            with self.assertRaises(OSError):
+            with self.assertRaises(FileExistsError) as collision:
                 ARTE.write_json(path, {"version": 2})
+            self.assertEqual(collision.exception.errno, errno.EEXIST)
             self.assertEqual(ARTE.read_json(path), {"version": 1})
             alias = Path(directory) / "alias.json"
             alias.symlink_to(path)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as nofollow:
                 ARTE.read_json(alias)
+            self.assertEqual(nofollow.exception.errno, errno.ELOOP)
             self.assertFalse(list(Path(directory).glob(".arte-state-*")))
 
     def test_apply_validates_selected_format_objects_before_video_filter(self):
@@ -1686,11 +1694,24 @@ class PrivateHandoffTests(unittest.TestCase):
 
     def test_options_reject_free_shell_or_yt_dlp_commands(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
-            path = Path(directory) / "options.json"
-            ARTE.write_json(path, {"version": 1, "argv": ["--exec", "touch /tmp/forbidden", "--audio-multistreams", "--no-write-auto-subs"]})
-            result = subprocess.run([sys.executable, "-B", str(ROOT / "private-art-tracks.py"), "options", "--options", str(path)], capture_output=True)
-            self.assertEqual(result.returncode, 65)
-            self.assertEqual(result.stdout, b"")
+            root = Path(directory)
+            allowed = ["--format", "video+audio", "--audio-multistreams", "--no-write-auto-subs",
+                       "--no-write-subs", "--no-embed-subs"]
+            command = [sys.executable, "-B", str(ROOT / "private-art-tracks.py"), "options", "--options"]
+            for name, first, selector in (("option", "--exec", "video+audio"), ("selector", "--format", "video+bad value")):
+                with self.subTest(name=name):
+                    path = root / name
+                    ARTE.write_json(path, {"version": 1, "argv": [first, selector, *allowed[2:]]})
+                    refused = subprocess.run([*command, str(path)], capture_output=True)
+                    self.assertEqual(refused.returncode, 65)
+                    self.assertEqual(refused.stdout, b"")
+                    self.assertEqual(refused.stderr, b"[TRACK_SELECTION] Native format options are invalid\n")
+            path = root / "valid"
+            ARTE.write_json(path, {"version": 1, "argv": allowed})
+            accepted = subprocess.run([*command, str(path)], capture_output=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(accepted.stdout, b"--format\0video+audio\0--audio-multistreams\0--no-write-auto-subs\0"
+                                             b"--no-write-subs\0--no-embed-subs\0")
 
     def test_cross_origin_redirect_does_not_forward_private_headers(self):
         handler = ARTE.SafeRedirect()
