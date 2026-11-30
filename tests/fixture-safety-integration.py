@@ -854,6 +854,14 @@ cat() {
     printf '%s' "$2" >"${OBSERVED_ROOT}"
     return 37
 }
+rm() {
+    local observed_path
+    [[ $# == 3 && $1 == -rf && $2 == -- ]] || return 89
+    printf '%s\0%s\0%s\0' "$3" "${ASSERT_STDOUT}" "${ASSERT_STDERR}" >>"${OBSERVED_ROOT}.${BROKEN}.streams" || return 90
+    observed_path=$(<"${OBSERVED_ROOT}") || return 89
+    [[ $3 == "${observed_path%/*}" && ${3%/*} == "${TMPDIR}" && $3 == "${TMPDIR}"/tmp.* && -d $3 && ! -L $3 ]] || return 89
+    command rm "$@"
+}
 worker() {
     printf 'payload of stdout'
     printf 'payload of stderr' >&2
@@ -862,6 +870,10 @@ worker() {
 assert_status_split 0 probe worker
 """, env={'BROKEN': broken})
                 read_path = Path(self.observed.read_text())
+                receipt = self.observed.with_suffix(f'.{broken}.streams').read_bytes().split(b'\0')
+                streams = (b'', b'payload of stderr') if broken == 'stdout' else (b'payload of stdout', b'')
+                self.assertEqual(receipt, [os.fsencode(read_path.parent), *streams, b''])
+                self.assertNotIn('unable to remove output-capture directory', result.stderr)
                 self.assertEqual(read_path.name, broken)
                 self.assertEqual(read_path.parent.parent, self.tmp)
                 self.assertEqual(list(self.tmp.iterdir()), [])
