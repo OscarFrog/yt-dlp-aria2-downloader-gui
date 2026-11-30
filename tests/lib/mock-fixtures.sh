@@ -1380,13 +1380,11 @@ if [[ ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
     fi
 fi
 link_status=0
-if [[ ${MOCK_HLS_HARDLINK_UNAVAILABLE:-0} == 1 &&
-    ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
-    ${destination} == *.mkv ]]; then
-    link_status=95
-elif [[ ${MOCK_RESULT_HARDLINK_UNAVAILABLE:-0} == 1 &&
-    ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
-    ${destination##*/} == result-hardlink-fallback.txt ]]; then
+if [[ -n ${MOCK_HARDLINK_UNAVAILABLE_AT:-} &&
+    ${destination} == "${MOCK_HARDLINK_UNAVAILABLE_AT}" &&
+    $# == 4 && $1 == -LT && $2 == -- &&
+    ${source_path} == /proc/[1-9]*/fd/[0-9]* ]]; then
+    printf '%s\n' 'refused descriptor link' >>"${MOCK_HARDLINK_FAILURE_RECEIPT:?}"
     link_status=95
 else
     "${REAL_LN:?}" "$@" || link_status=$?

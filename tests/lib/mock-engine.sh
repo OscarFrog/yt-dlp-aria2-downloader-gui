@@ -489,7 +489,7 @@ test_mock_engine_video_downloads() {
 
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
-    local hls_hardlink_fallback_result
+    local hls_hardlink_fallback_result hardlink_failure_receipt
     local hls_mkv_source_result hls_publish_collision_result
     local hls_publish_replacement_result hls_temp_replacement_result
     local oversized_hls_duration youtube_hls_failed_result
@@ -569,14 +569,19 @@ test_mock_engine_youtube_hls() {
         "${youtube_hls_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv"
     hls_hardlink_fallback_result="${TEST_ROOT}/youtube-hls-hardlink-fallback.txt"
+    hardlink_failure_receipt="${TEST_ROOT}/hls-hardlink-refusal"
+    : >"${hardlink_failure_receipt}"
     prepare_argument_log 'youtube-hls-hardlink-fallback'
     assert_status 0 'YouTube HLS supports filesystems without hard links' \
-        env MOCK_HLS_HARDLINK_UNAVAILABLE=1 \
+        env MOCK_HARDLINK_UNAVAILABLE_AT="${OUTPUT_DIR}/Mock media [abc123].mkv" \
+        MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_hardlink_fallback_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-hardlink-fallback'
+    assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
+        'HLS hard-link refusal was injected'
     assert_file_has_line "${hls_hardlink_fallback_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'HLS hard-link fallback publishes the final path'
@@ -852,7 +857,7 @@ test_mock_engine_youtube_hls() {
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file held_lock_fd
     local lock_file lock_key lock_root
-    local result_hardlink_fallback_file
+    local result_hardlink_fallback_file hardlink_failure_receipt
     local replaced_result_file replaced_result_record replaced_result_record_path
     local unsafe_output_dir unsafe_output_parent
     local unsafe_result_parent
@@ -963,13 +968,18 @@ test_mock_engine_failure_paths() {
         || fail 'A failed engine run published a stale or partial result file.'
 
     result_hardlink_fallback_file="${TEST_ROOT}/result-hardlink-fallback.txt"
+    hardlink_failure_receipt="${TEST_ROOT}/result-hardlink-refusal"
+    : >"${hardlink_failure_receipt}"
     prepare_argument_log 'result-hardlink-fallback'
     assert_status 0 'result publication supports filesystems without hard links' \
-        env MOCK_RESULT_HARDLINK_UNAVAILABLE=1 \
+        env MOCK_HARDLINK_UNAVAILABLE_AT="${result_hardlink_fallback_file}" \
+        MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${result_hardlink_fallback_file}" \
         -- 'https://example.com/watch?v=result-hardlink-fallback'
+    assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
+        'result hard-link refusal was injected'
     assert_file_has_line "${result_hardlink_fallback_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" \
         'result hard-link fallback publishes the verified path record'
