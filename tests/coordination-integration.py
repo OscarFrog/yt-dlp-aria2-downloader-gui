@@ -360,16 +360,11 @@ class CoordinationTests(unittest.TestCase):
                         HOME=str(self.root / 'home'), XDG_RUNTIME_DIR=str(self.root / 'runtime'),
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
-        self.addCleanup(self.stop_actors)
 
-    def stop_actors(self):
-        for actor in self.actors:
-            process = actor['process']
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
-            process.stdin.close()
-            process.stdout.close()
+    @staticmethod
+    def stop_actor_group(process):
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
 
     def launch(self, name='same-media.mp4', *, old=False, probe='', save='', barrier=False, alias=False, stat_failure=''):
         label = len(self.actors)
@@ -382,6 +377,12 @@ class CoordinationTests(unittest.TestCase):
                          COORDINATION_SAVE_FAILURE=save, COORDINATION_ACTIVATION_BARRIER=str(int(barrier)),
                          COORDINATION_STAT_FAILURE=stat_failure),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stream, start_new_session=True)
+            # Own the child before closing the diagnostic file. unittest runs
+            # every registered cleanup even if a different actor or pipe fails.
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.stdin.close)
+            self.addCleanup(process.wait, timeout=5)
+            self.addCleanup(self.stop_actor_group, process)
         actor = {'process': process, 'diagnostic': diagnostic, 'lines': []}
         self.actors.append(actor)
         return actor
@@ -660,7 +661,13 @@ class CoordinationTests(unittest.TestCase):
 
     def test_foreign_transaction_cleanup_cannot_passivate_any_owner(self):
         owner = self.admitted(self.launch())
-        before = {path: path.read_bytes() for path in self.checkpoints()}
+        records = self.checkpoints()
+        for registry in self.registries:
+            rows = [row for path, row in records.items() if path.is_relative_to(registry)]
+            self.assertEqual(len(rows), 1)
+            self.assertIs(rows[0]['active'], True)
+            self.assertEqual(rows[0]['transaction'], owner['state']['transaction'])
+        before = {path: path.read_bytes() for path in records}
         foreign = dict(owner['state'], transaction='f' * 64)
         self.assertNotEqual(foreign['transaction'], owner['state']['transaction'])
         state = self.root / 'foreign-state.json'
