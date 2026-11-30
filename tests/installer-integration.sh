@@ -1074,11 +1074,14 @@ try:
     if uninstall_finished.wait(0.25):
         raise RuntimeError("uninstall bypassed the active install transaction")
 finally:
-    release_install.set()
-    install_thread.join(10)
-    uninstall_thread.join(10)
-    module.validate_managed_path_identities = original_validate
-    module.fcntl.flock = original_flock
+    try:
+        release_install.set()
+        for thread in (install_thread, uninstall_thread):
+            if thread.ident is not None:
+                thread.join(10)
+    finally:
+        module.validate_managed_path_identities = original_validate
+        module.fcntl.flock = original_flock
 
 if install_thread.is_alive() or uninstall_thread.is_alive() or failures:
     raise SystemExit(1)
@@ -2736,12 +2739,16 @@ temporary_name = ".desktop-under-test"
 applications_fd = os.open(applications, module.directory_open_flags())
 original_which = module.shutil.which
 original_validator_timeout = module.VALIDATOR_TIMEOUT_SECONDS
+reaped_events: list[str] = []
 
 
 class ReapedValidator:
     pid = 424242
     stdout = None
     returncode = 0
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        reaped_events.append("spawn")
 
     @staticmethod
     def poll() -> int:
@@ -2752,13 +2759,18 @@ class ReapedValidator:
         return 0
 
 
+def observe_shutdown() -> bool:
+    reaped_events.append("shutdown")
+    return True
+
+
 original_popen = module.subprocess.Popen
 original_shutdown_requested = module.shutdown_requested
 original_killpg = module.os.killpg
 stale_group_signals: list[tuple[int, int]] = []
 module.shutil.which = lambda _name: "/already-reaped-validator"
-module.subprocess.Popen = lambda *_args, **_kwargs: ReapedValidator()
-module.shutdown_requested = lambda: True
+module.subprocess.Popen = ReapedValidator
+module.shutdown_requested = observe_shutdown
 module.os.killpg = lambda pid, sig: stale_group_signals.append((pid, sig))
 try:
     module.validate_desktop_file(applications_fd, temporary_name)
@@ -2769,6 +2781,8 @@ finally:
     module.shutil.which = original_which
 if stale_group_signals:
     raise RuntimeError("validator cleanup signaled an already-reaped process group")
+if reaped_events.count("spawn") != 1 or reaped_events[-1] != "shutdown":
+    raise RuntimeError("reaped validator admission was not exercised before the shutdown observation")
 
 timeout_marker = test_root / "validator-timeout.pid"
 timeout_validator = test_root / "validator-timeout.py"
