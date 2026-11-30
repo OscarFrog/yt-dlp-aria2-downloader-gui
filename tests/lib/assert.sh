@@ -163,6 +163,8 @@ assert_status_split() {
     local temporary_dir
     local stdout_file
     local stderr_file
+    local stdout_status=0
+    local stderr_status=0
 
     validate_expected_status "${expected}" "${label}" expected
     assert_invocable_command "$1" "${label}"
@@ -175,22 +177,34 @@ assert_status_split() {
     ASSERT_STDOUT=''
     ASSERT_STDERR=''
     ("$@") >"${stdout_file}" 2>"${stderr_file}" || actual=$?
-    ASSERT_STDOUT=$(<"${stdout_file}")
-    ASSERT_STDERR=$(<"${stderr_file}")
+    ASSERT_STDOUT=$(cat -- "${stdout_file}" 2>/dev/null) || stdout_status=$?
+    ASSERT_STDERR=$(cat -- "${stderr_file}" 2>/dev/null) || stderr_status=$?
     if ((actual != expected)); then
         printf 'FAIL: %s\n' "${label}" >&2
         printf 'Expected status: %d\n' "${expected}" >&2
         printf 'Actual status:   %d\n' "${actual}" >&2
         printf 'Command:' >&2
         printf ' %q' "$@" >&2
-        printf '\nStdout:\n%s\nStderr:\n%s\n' \
-            "${ASSERT_STDOUT}" "${ASSERT_STDERR}" >&2
+        printf '\n' >&2
+        if ((stdout_status == 0)); then printf 'Stdout:\n%s\n' "${ASSERT_STDOUT}" >&2; fi
+        if ((stderr_status == 0)); then printf 'Stderr:\n%s\n' "${ASSERT_STDERR}" >&2; fi
     fi
-    # Retain the observed command mismatch even when capture cleanup also
-    # fails. An unusable capture directory keeps its harness error status.
+    # A failed read can produce partial data. Keep its status and discard
+    # that stream before cleaning up, even if the worker also failed.
+    if ((stdout_status != 0)); then
+        ASSERT_STDOUT=''
+        printf 'TEST ERROR: %s: unable to read captured stdout (status %d, command status %d)\n' \
+            "${label}" "${stdout_status}" "${actual}" >&2
+    fi
+    if ((stderr_status != 0)); then
+        ASSERT_STDERR=''
+        printf 'TEST ERROR: %s: unable to read captured stderr (status %d, command status %d)\n' \
+            "${label}" "${stderr_status}" "${actual}" >&2
+    fi
     if ! rm -rf -- "${temporary_dir}"; then
         test_error "${label}: unable to remove output-capture directory: ${temporary_dir}"
     fi
+    ((stdout_status == 0 && stderr_status == 0)) || exit 2
     ((actual == expected)) || exit 1
 }
 

@@ -171,6 +171,113 @@ read_arguments "${CAPTURE}" captured
 printf '%s\0' "${captured[@]}"
 """, env={"CAPTURE": str(capture)})
 
+    def test_mock_array_assertions_compare_literal_argv_bytes(self):
+        script = r"""
+set -eu
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+shopt "$1" nocasematch
+name=$2 needle=$3 value=$4 occurrence=$5
+shift 5
+arguments=("$@")
+multibyte=$'\xc3\xa9'
+(( ${#multibyte} == 1 )) || exit 91
+trap 'if shopt -q nocasematch; then mode=on; else mode=off; fi; printf "%s|%s\n" "$mode" "$LC_ALL"' EXIT
+if [[ $name == assert_option_value ]]; then
+    "$name" arguments "$needle" "$value" probe "$occurrence"
+else
+    "$name" arguments "$needle" probe
+fi
+"""
+        samples = (
+            (b'--flag', [b'--Flag']), (b'--Flag', [b'--Flag']),
+            (b'A', [b'aa', b'Ab']), (b'a', [b'Ab']), (b'*', [b'x']),
+            (b'*', [b'*literal']), (b'', []), (b'', [b'']),
+            (b'line\n', [b'line\nnext']), (b'\xc3', [b'\xc3\xa9']),
+            (bytes(range(1, 256)), [bytes(range(1, 256))]),
+        )
+        option_cases = (
+            (b'--flag', b'v', 1, [b'--Flag', b'v']),
+            (b'--flag', b'v', 2, [b'--Flag', b'wrong', b'--flag', b'first', b'--flag', b'v']),
+            (b'--flag', b'', 1, [b'--flag', b'']), (b'--flag', b'a', 1, [b'--flag', b'A']),
+            (b'-*', b'v', 1, [b'-x', b'v']), (b'-*', b'v', 1, [b'-*', b'v']),
+            (b'--flag', b'v', 1, [b'--flag']), (b'--flag', b'v', 1, []),
+        )
+        cases = []
+        for name in ('assert_array_contains', 'assert_array_not_contains', 'assert_array_contains_prefix'):
+            for needle, argv in samples:
+                if name == 'assert_array_contains':
+                    reason = b'' if needle in argv else b'missing array element:'
+                elif name == 'assert_array_not_contains':
+                    reason = b'unexpected array element:' if needle in argv else b''
+                else:
+                    reason = b'' if any(v.startswith(needle) for v in argv) else b'missing array element with prefix:'
+                cases.append((name, needle, b'', 1, argv, reason))
+        for needle, expected, rank, argv in option_cases:
+            indexes = [i for i, v in enumerate(argv) if v == needle]
+            if len(indexes) < rank:
+                reason = b'was not found'
+            elif indexes[rank - 1] + 1 == len(argv):
+                reason = b'has no following value'
+            elif expected != argv[indexes[rank - 1] + 1]:
+                reason = b'Expected:'
+            else:
+                reason = b''
+            cases.append(('assert_option_value', needle, expected, rank, argv, reason))
+        for setting in ('-s', '-u'):
+            for name, needle, value, rank, argv, reason in cases:
+                with self.subTest(setting=setting, name=name, needle=needle, rank=rank, argv=argv):
+                    result = subprocess.run(
+                        ['bash', '-c', script, 'argv-test', setting, name, needle, value, str(rank), *argv],
+                        cwd=self.checkout, env=dict(self.environment, LC_ALL='C.UTF-8'),
+                        capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(result.stdout, (b'on' if setting == '-s' else b'off') + b'|C.UTF-8\n')
+                    self.assertEqual(result.returncode, int(bool(reason)), result.stderr)
+                    if reason:
+                        self.assertIn(b'FAIL: probe', result.stderr)
+                        self.assertIn(reason, result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, b'')
+
+    def test_mock_profile_radiolist_requires_uppercase_selection_states(self):
+        for setting in ('-s', '-u'):
+            for idx, (first, second, reason) in enumerate((
+                ('FALSE', 'TRUE', ''), ('false', 'true', 'no radiolist rows'),
+                ('FALSE', 'true', 'invalid radiolist selection state'),
+                ('fAlSe', 'TRUE', 'exactly two radiolist rows'),
+            )):
+                with self.subTest(setting=setting, first=first, second=second):
+                    case = self.base / f'radiolist-{setting}-{idx}'
+                    case.mkdir()
+                    result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+shopt "$SETTING" nocasematch
+trap 'shopt -p nocasematch >"$TEST_ROOT/end-option" || :' EXIT
+assert_status() {
+    [[ $# -gt 6 && $1 == 73 && $3 == env ]] || exit 92
+    printf '%s\0' "$FIRST" 'Complete video (MKV)' "$SECOND" 'Audio track (native format)' >"$LIST_ARGS_LOG"
+    printf made >"$TEST_ROOT/fixture"
+}
+assert_array_not_contains() {
+    [[ $# == 3 && $1 == profile_arguments ]] || exit 93
+    printf reached >"$TEST_ROOT/radiolist-accepted"
+    exit 77
+}
+assert_gui_profile_menu list-capture synthetic false menu "$TEST_ROOT" missing audio
+""", env={'TEST_ROOT': str(case), 'XDG_CONFIG_HOME': str(case / 'config'),
+          'OUTPUT_DIR': str(case / 'output'), 'GUI_UNDER_TEST': str(case / 'mock-gui'),
+          'LIST_ARGS_LOG': str(case / 'list'), 'SETTING': setting, 'FIRST': first, 'SECOND': second})
+                    self.assertEqual((case / 'fixture').read_bytes(), b'made')
+                    self.assertEqual((case / 'end-option').read_text(), f'shopt {setting} nocasematch\n')
+                    self.assertEqual((case / 'radiolist-accepted').exists(), not reason)
+                    self.assertEqual(result.returncode, 1 if reason else 77, result.stderr)
+                    if reason:
+                        self.assertIn(reason, result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, '')
+
     def test_argument_capture_preserves_empty_and_multiline_arguments(self):
         content = b"\0two words\0line1\nline2\0\0"
         result = self.check_argument_capture(content)
@@ -626,6 +733,116 @@ assert_link_target "${LINK}" one probe
         self.assertIn('probe: unable to read link ', result.stderr)
         self.assertIn('(status 37)', result.stderr)
 
+    def test_split_capture_retains_worker_status_and_each_read_failure(self):
+        cases = (
+            # Missing streams, unreadable stream, worker status, expected status, cleanup failure.
+            ((), None, 0, 0, False),
+            ((), None, 17, 17, False),
+            (('stdout',), None, 0, 0, False),
+            (('stderr',), None, 17, 17, False),
+            (('stdout', 'stderr'), None, 17, 0, False),
+            ((), 'stdout', 0, 0, False),
+            (('stdout',), 'stderr', 17, 0, True),
+        )
+        for option in ('on', 'off'):
+            for index, (missing, unreadable, worker, expected, cleanup) in enumerate(cases):
+                with self.subTest(errexit=option, case=index):
+                    case = self.base / f'capture-{option}-{index}'
+                    case.mkdir()
+                    captures = case / 'captures'
+                    captures.mkdir()
+                    result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+if [[ ${ERREXIT} == off ]]; then set +e; fi
+printf '%s' "$-" >"${CASE}/options-before"
+trap 'printf "%s" "$-" >"${CASE}/options-after"' EXIT
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- && $3 == "${TMPDIR}"/tmp.* ]] || exit 89
+    printf '%s' "$3" >"${CASE}/cleanup-path"
+    if [[ ${CLEANUP_FAILS} == yes ]]; then return 73; fi
+    command rm "$@"
+}
+capture_worker() {
+    local channel
+    local -a roots=("${TMPDIR}"/tmp.*)
+    [[ ${#roots[@]} == 1 && -d ${roots[0]} ]] || return 90
+    for channel in stdout stderr; do
+        if [[ ${MISSING} == *" ${channel} "* || ${UNREADABLE} == "${channel}" ]]; then
+            command mv -- "${roots[0]}/${channel}" "${CASE}/${channel}-displaced" || return 91
+            if [[ ${UNREADABLE} == "${channel}" ]]; then
+                mkdir -- "${roots[0]}/${channel}" || return 92
+            fi
+        fi
+    done
+    printf '%s' "${WORKER}" >"${CASE}/worker-status"
+    return "${WORKER}"
+}
+assert_status_split "${EXPECTED}" probe capture_worker
+printf '<%s>|<%s>\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
+""", env={'TMPDIR': str(captures), 'CASE': str(case), 'ERREXIT': option,
+          'MISSING': ' ' + ' '.join(missing) + ' ', 'UNREADABLE': unreadable or '',
+          'WORKER': str(worker), 'EXPECTED': str(expected),
+          'CLEANUP_FAILS': 'yes' if cleanup else 'no'})
+                    self.assertEqual((case / 'worker-status').read_text(), str(worker))
+                    for channel in ('stdout', 'stderr'):
+                        displaced = case / f'{channel}-displaced'
+                        self.assertEqual(displaced.exists(), channel in missing or channel == unreadable)
+                        if displaced.exists():
+                            self.assertEqual(displaced.read_bytes(), b'')
+                    before = (case / 'options-before').read_text()
+                    self.assertEqual('e' in before, option == 'on')
+                    self.assertEqual((case / 'options-after').read_text(), before)
+                    failures = set(missing)
+                    if unreadable:
+                        failures.add(unreadable)
+                    self.assertEqual(result.returncode, 2 if failures else 0, result.stderr)
+                    for channel in ('stdout', 'stderr'):
+                        message = f'probe: unable to read captured {channel}'
+                        self.assertEqual(message in result.stderr, channel in failures)
+                        if channel in failures:
+                            self.assertRegex(result.stderr, rf'{message} \(status [1-9][0-9]*, command status {worker}\)')
+                    if worker != expected:
+                        self.assertIn(f'Expected status: {expected}\nActual status:   {worker}\n', result.stderr)
+                    self.assertEqual('unable to remove output-capture directory' in result.stderr, cleanup)
+                    self.assertEqual(result.stdout, '' if failures else '<>|<>\n')
+                    capture = Path((case / 'cleanup-path').read_text())
+                    self.assertEqual(capture.parent, captures)
+                    self.assertEqual(list(captures.iterdir()), [capture] if cleanup else [])
+
+    def test_split_capture_discards_partial_reads_and_retains_the_other_stream(self):
+        for broken, intact in (('stdout', 'stderr'), ('stderr', 'stdout')):
+            with self.subTest(broken=broken):
+                result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+cat() {
+    [[ $# == 2 && $1 == -- && $2 == "${TMPDIR}"/tmp.*/"$BROKEN" ]] || { command cat "$@"; return; }
+    command cat "$@" || return
+    printf 'partial reader bytes'
+    printf 'private reader diagnostic' >&2
+    printf '%s' "$2" >"${OBSERVED_ROOT}"
+    return 37
+}
+worker() {
+    printf 'payload of stdout'
+    printf 'payload of stderr' >&2
+    return 17
+}
+assert_status_split 0 probe worker
+""", env={'BROKEN': broken})
+                read_path = Path(self.observed.read_text())
+                self.assertEqual(read_path.name, broken)
+                self.assertEqual(read_path.parent.parent, self.tmp)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('Expected status: 0\nActual status:   17\n', result.stderr)
+                self.assertIn(f'probe: unable to read captured {broken} (status 37, command status 17)', result.stderr)
+                self.assertIn(f'{intact.capitalize()}:\npayload of {intact}\n', result.stderr)
+                self.assertNotIn(f'payload of {broken}', result.stderr)
+                self.assertNotIn('partial reader bytes', result.stderr)
+                self.assertNotIn('private reader diagnostic', result.stderr)
+                self.observed.unlink()
+
     def test_split_capture_reports_command_and_cleanup_failures(self):
         for command_status, cleanup_fails in ((0, False), (17, False), (0, True), (17, True)):
             with self.subTest(command_status=command_status, cleanup_fails=cleanup_fails):
@@ -758,6 +975,12 @@ from unittest import mock
 source = sys.stdin.read()
 sys.argv = ["cleanup"] + sys.argv[4:]
 mode = os.environ["INJECTION_MODE"]
+receipt = Path(os.environ["INJECTION_RECEIPT"])
+
+def record_injection():
+    with receipt.open("ab") as opened:
+        opened.write(mode.encode("ascii") + bytes([10]))
+
 if mode == "replace-after-validation":
     original = os.stat
     path = Path(sys.argv[1])
@@ -768,6 +991,7 @@ if mode == "replace-after-validation":
         if not replaced and name == path.name and kwargs.get("dir_fd") is not None:
             # Return the real observation, then let traversal meet the changed namespace.
             replaced = True
+            record_injection()
             path.rename(str(path) + ".original")
             path.mkdir()
             (path / "third-party").write_text("preserve replacement")
@@ -776,11 +1000,37 @@ if mode == "replace-after-validation":
         return visible
     boundary = mock.patch("os.stat", side_effect=replacement)
 elif mode == "wrong-owner":
-    boundary = mock.patch("os.geteuid", return_value=os.geteuid() + 1)
+    real_euid = os.geteuid
+    def wrong_owner():
+        if sys._getframe(1).f_code.co_filename == "actual-root-cleanup":
+            record_injection()
+            return real_euid() + 1
+        return real_euid()
+    boundary = mock.patch("os.geteuid", new=wrong_owner)
 elif mode == "observation-error":
-    boundary = mock.patch("os.stat", side_effect=OSError(errno.EIO, "synthetic I/O failure"))
+    real_stat = os.stat
+    def refused_stat(name, *args, **kwargs):
+        if (sys._getframe(1).f_code.co_filename == "actual-root-cleanup"
+                and name == Path(sys.argv[1]).name and kwargs.get("dir_fd") is not None
+                and kwargs.get("follow_symlinks") is False):
+            record_injection()
+            raise OSError(errno.EIO, "synthetic I/O failure")
+        return real_stat(name, *args, **kwargs)
+    boundary = mock.patch("os.stat", new=refused_stat)
 elif mode == "no-fd-safe-rmtree":
-    boundary = mock.patch.object(shutil.rmtree, "avoids_symlink_attacks", False)
+    real_rmtree = shutil.rmtree
+    class UnavailableSafeRecursion:
+        @property
+        def avoids_symlink_attacks(self):
+            if sys._getframe(1).f_code.co_filename != "actual-root-cleanup":
+                return real_rmtree.avoids_symlink_attacks
+            record_injection()
+            return False
+
+        def __call__(self, *args, **kwargs):
+            return real_rmtree(*args, **kwargs)
+
+    boundary = mock.patch("shutil.rmtree", new=UnavailableSafeRecursion())
 else:
     raise RuntimeError("unexpected injection mode")
 with boundary:
@@ -791,13 +1041,20 @@ with boundary:
 exec "${REAL_PYTHON}" -I -B "${INJECTOR}" "$@"
 """)
         wrapper.chmod(0o700)
-        return self.shell(ADMIT_ROOT + """
+        receipt = self.base / "cleanup-injection-receipt"
+        result = self.shell(ADMIT_ROOT + """
 printf owned >"${TEST_ROOT}/owned"
 mkdir "${TEST_ROOT}/nested"
 printf owned >"${TEST_ROOT}/nested/owned"
 export PATH="${INJECTION_BIN}:${PATH}"
 """, env={"REAL_PYTHON": sys.executable, "INJECTOR": str(injector),
-                  "INJECTION_MODE": mode, "INJECTION_BIN": str(binary_directory)})
+                  "INJECTION_MODE": mode, "INJECTION_BIN": str(binary_directory),
+                  "INJECTION_RECEIPT": str(receipt)})
+        self.assertTrue(receipt.is_file(), "expected cleanup injection was not reached")
+        reached = receipt.read_bytes().splitlines()
+        self.assertTrue(reached, "expected cleanup injection was not reached")
+        self.assertEqual(set(reached), {mode.encode("ascii")})
+        return result
 
     def test_replacement_after_validation_never_redirects_traversal(self):
         result = self.injected_cleanup("replace-after-validation")

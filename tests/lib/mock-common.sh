@@ -71,7 +71,7 @@ assert_array_contains() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} == "${expected}" ]] && return 0
+        builtin test "${value}" = "${expected}" && return 0
     done
     fail "${label}: missing array element: ${expected}"
 }
@@ -84,7 +84,10 @@ assert_array_contains_prefix() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} == "${expected_prefix}"* ]] && return 0
+        # Prefix removal treats the quoted operand literally, including in a multibyte locale.
+        if [[ -z ${expected_prefix} ]] || builtin test "${value#"${expected_prefix}"}" != "${value}"; then
+            return 0
+        fi
     done
 
     fail "${label}: missing array element with prefix: ${expected_prefix}"
@@ -98,7 +101,7 @@ assert_array_not_contains() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} != "${unexpected}" ]] \
+        builtin test "${value}" != "${unexpected}" \
             || fail "${label}: unexpected array element: ${unexpected}"
     done
 }
@@ -226,8 +229,8 @@ assert_gui_profile_menu() {
         "${GUI_UNDER_TEST}"
     read_arguments "${LIST_ARGS_LOG}" profile_arguments
     for row_index in "${!profile_arguments[@]}"; do
-        if [[ ${profile_arguments[row_index]} == TRUE ||
-            ${profile_arguments[row_index]} == FALSE ]]; then
+        if builtin test "${profile_arguments[row_index]}" = TRUE \
+            || builtin test "${profile_arguments[row_index]}" = FALSE; then
             row_start=${row_index}
             break
         fi
@@ -238,14 +241,12 @@ assert_gui_profile_menu() {
     assert_equals "${video_label}" "${profile_rows[1]}" "${label} video profile"
     assert_equals 'Audio track (native format)' "${profile_rows[3]}" "${label} audio profile"
     for row_index in 0 2; do
-        case ${profile_rows[row_index]} in
-            TRUE)
-                ((selected_count += 1))
-                selected_label=${profile_rows[row_index + 1]}
-                ;;
-            FALSE) ;;
-            *) fail "${label}: invalid radiolist selection state." ;;
-        esac
+        if builtin test "${profile_rows[row_index]}" = TRUE; then
+            ((selected_count += 1))
+            selected_label=${profile_rows[row_index + 1]}
+        elif builtin test "${profile_rows[row_index]}" != FALSE; then
+            fail "${label}: invalid radiolist selection state."
+        fi
     done
     assert_equals 1 "${selected_count}" "${label} exactly one default selection"
     if [[ ${expected_profile} == audio ]]; then
@@ -329,7 +330,7 @@ assert_option_value() {
     local index
 
     for ((index = 0; index < ${#array_ref[@]}; index++)); do
-        if [[ ${array_ref[index]} == "${option}" ]]; then
+        if builtin test "${array_ref[index]}" = "${option}"; then
             ((occurrence += 1))
             if ((occurrence == desired_occurrence)); then
                 ((index + 1 < ${#array_ref[@]})) \
