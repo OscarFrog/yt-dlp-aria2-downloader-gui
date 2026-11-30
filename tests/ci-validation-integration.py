@@ -573,14 +573,23 @@ fi
     def test_event_is_bounded_and_requires_canonical_pr(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "event.json"
-            path.write_text(json.dumps({"pull_request": self.api.responses["pulls/23"]}), encoding="utf-8")
+            pull = self.api.responses["pulls/23"]
+            path.write_text(json.dumps({"pull_request": pull}), encoding="utf-8")
             with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(path)):
                 self.assertEqual(CHECK.event_pull()["number"], 23)
                 with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
-                    with self.assertRaises(CHECK.Refusal):
+                    with self.assertRaisesRegex(CHECK.Refusal, "requires a pull_request event"):
                         CHECK.event_pull()
+                for repository, branch in (("fixture/other", "main"), (CHECK.REPOSITORY, "other-branch")):
+                    with self.subTest(repository=repository, branch=branch):
+                        other = copy.deepcopy(pull)
+                        other["base"]["repo"]["full_name"] = repository
+                        other["base"]["ref"] = branch
+                        path.write_text(json.dumps({"pull_request": other}), encoding="utf-8")
+                        with self.assertRaisesRegex(CHECK.Refusal, "PR targeting the canonical main branch"):
+                            CHECK.event_pull()
                 path.write_bytes(b" " * (CHECK.MAX_BYTES + 1))
-                with self.assertRaises(CHECK.Refusal):
+                with self.assertRaisesRegex(CHECK.Refusal, "event metadata exceeds the supported size"):
                     CHECK.event_pull()
 
     def test_token_never_enters_arguments_or_error_output(self):
