@@ -218,6 +218,60 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
 
+    def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
+        self.write_reference([self.entry])
+        source = self.root / "fixture.mkv"
+        source.write_bytes(b"synthetic")
+        valid = Path(self.entry["path"]).read_bytes()
+        real_rmdir = os.rmdir
+        for corrupt, cleanup_error in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(corrupt=corrupt, cleanup_error=cleanup_error):
+                streams = probe_fixture()["streams"]
+                streams[2]["codec_name"] = "subrip"
+                outputs = []
+                refusals = []
+
+                def extract(executable, arguments, *, timeout, output_file_limit, watched_outputs):
+                    self.assertEqual(executable, "ffmpeg")
+                    self.assertEqual(arguments[-6:-1], ["0:s:0", "-c:s", "copy", "-f", "srt"])
+                    self.assertEqual(output_file_limit, MEDIA.MAX_SUBTITLE_BYTES)
+                    self.assertGreaterEqual(timeout, 60)
+                    output = Path(arguments[-1])
+                    self.assertEqual(watched_outputs, [output])
+                    self.assertEqual(output.parent.parent, self.root)
+                    self.assertTrue(output.is_file())
+                    outputs.append(output)
+                    output.write_bytes(b"1\ninvalid timing\nText\n" if corrupt else valid)
+                    return b""
+
+                def rmdir(path, *args, **kwargs):
+                    if cleanup_error and outputs and Path(path) == outputs[0].parent:
+                        refusals.append(path)
+                        raise OSError(errno.EIO, "private fixture marker")
+                    return real_rmdir(path, *args, **kwargs)
+
+                with (mock.patch.object(MEDIA, "run_probe", side_effect=[
+                          {"streams": streams}, {"packets": [{"size": 1}]}]),
+                      mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                      mock.patch.object(MEDIA, "run_media_tool", side_effect=extract),
+                      mock.patch.object(os, "rmdir", side_effect=rmdir)):
+                    if corrupt:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "^SRT cue timing is malformed$") as failure:
+                            MEDIA.probe_media(source, self.expected, reference=self.path)
+                        expected_notes = ["Media subtitle workspace cleanup also failed (errno 5)."] if cleanup_error else []
+                        self.assertEqual(getattr(failure.exception, "__notes__", []), expected_notes)
+                    elif cleanup_error:
+                        with self.assertRaises(OSError) as failure:
+                            MEDIA.probe_media(source, self.expected, reference=self.path)
+                        self.assertEqual(failure.exception.errno, errno.EIO)
+                    else:
+                        observed = MEDIA.probe_media(source, self.expected, reference=self.path)
+                        self.assertEqual(observed["subtitle_cues"], {"fr": self.entry["cues"]})
+                self.assertEqual(len(outputs), 1)
+                self.assertEqual(len(refusals), int(cleanup_error))
+                self.assertEqual(outputs[0].parent.exists(), cleanup_error)
+
+
     def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
         for invalid in (None, 7, "track", [], True):
             for position in (0, 1):

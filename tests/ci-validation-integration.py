@@ -463,12 +463,22 @@ class ProofTests(unittest.TestCase):
 
     def test_full_original_pr_rerun_after_merge_can_renew_proof(self):
         self.api.responses["pulls/23"]["merged_at"] = "2026-08-01T11:00:00Z"
-        for index in range(1, 6):
-            self.run_data(index)["run_attempt"] = 2
-            old = f"actions/runs/{index * 100}/attempts/1/jobs?per_page=100&page=1"
-            new = f"actions/runs/{index * 100}/attempts/2/jobs?per_page=100&page=1"
+        expected = []
+        for filename in ("shell.yml", "packages.yml", "qualification.yml", "real-tools.yml", "stress.yml"):
+            workflow = self.api.responses[f"actions/workflows/{filename}"]
+            run = self.run_data(workflow["id"])
+            run_id = run["id"]
+            expected.append((f".github/workflows/{filename}", run_id, 2))
+            run["run_attempt"] = 2
+            old = f"actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1"
+            new = f"actions/runs/{run_id}/attempts/2/jobs?per_page=100&page=1"
             self.api.responses[new] = self.api.responses.pop(old)
-        self.assertTrue(all(item["run_attempt"] == 2 for item in self.verify()["qualifications"]))
+        qualifications = self.verify()["qualifications"]
+        self.assertCountEqual([(item["workflow"], item["run_id"], item["run_attempt"])
+                               for item in qualifications], expected)
+        for item in qualifications:
+            self.assertIs(type(item["run_id"]), int)
+            self.assertIs(type(item["run_attempt"]), int)
 
     def test_rerun_started_during_verification_is_rejected(self):
         self.api.transforms["actions/runs/100"] = lambda run: dict(run, run_attempt=2)

@@ -68,7 +68,7 @@ def release_media_resource(release, phase: str):
             number = secondary.errno
             if type(number) is not int or not 1 <= number <= 4095:
                 number = "unknown"
-            primary.add_note(f"Media {phase} close also failed (errno {number}).")
+            primary.add_note(f"Media {phase} also failed (errno {number}).")
         raise
     else:
         release()
@@ -81,9 +81,9 @@ def private_media_stream(path: Path | str, flags: int, mode: str):
         descriptor = os.open(path, flags, 0o600)
     else:
         descriptor = os.open(path, flags)
-    with release_media_resource(partial(os.close, descriptor), "descriptor"):
+    with release_media_resource(partial(os.close, descriptor), "descriptor close"):
         handle = os.fdopen(descriptor, mode, closefd=False)
-        with release_media_resource(handle.close, "stream"):
+        with release_media_resource(handle.close, "stream close"):
             yield handle
 
 
@@ -652,8 +652,9 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             # size budgets a conservative local scan without a short-clip-only
             # deadline; output files remain bounded by the kernel and parser.
             extraction_timeout = min(1800, max(60, 60 + metadata.st_size // (4 * 1024 * 1024)))
-            with tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent) as directory:
-                outputs = [Path(directory) / f"{index}.srt" for index in range(len(subtitles))]
+            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent)
+            with release_media_resource(workspace.cleanup, "subtitle workspace cleanup"):
+                outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
                 arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
                 for index, output in enumerate(outputs):
                     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

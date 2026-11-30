@@ -794,8 +794,11 @@ class CatalogueTests(unittest.TestCase):
         calls = mock.Mock(wraps=self.fetch)
         catalogue = ARTE.build_catalogue(self.plan, calls)
         calls.assert_called_once_with(MASTER, {}, ARTE.MAX_MANIFEST)
-        self.assertTrue(all(entry["source"]["http_headers"] == {}
-                            for entry in catalogue["_private"]["subtitles"].values()))
+        self.assertEqual(
+            {key: entry["source"]["http_headers"]
+             for key, entry in catalogue["_private"]["subtitles"].items()},
+            {"fr": {}, "fr-forced": {}, "de": {}, "de-forced": {}},
+        )
 
     def test_fetch_caches_only_a_complete_bounded_response(self):
         class Segments(io.BytesIO):
