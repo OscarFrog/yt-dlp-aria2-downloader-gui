@@ -1550,6 +1550,7 @@ case ${1:-} in
         if [[ ${MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD:-0} == 1 &&
             -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
             -e ${MOCK_NEW_DOWNLOAD_ONCE_MARKER} ]]; then
+            printf '%s\n' 'cancelled-second-entry' >>"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
             exit 1
         fi
         if [[ ${MOCK_INVALID_URL_THEN_CANCEL:-0} == 1 ]]; then
@@ -1705,7 +1706,7 @@ case ${1:-} in
         if [[ -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
             ${completion_question} == true &&
             ! -e ${MOCK_NEW_DOWNLOAD_ONCE_MARKER} ]]; then
-            : >"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
+            printf '%s\n' 'requested-new-download' >"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
             printf '%s' 'New download'
             exit 1
         fi

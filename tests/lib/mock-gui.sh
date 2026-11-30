@@ -442,8 +442,9 @@ test_mock_gui_progress_completion() {
         MOCK_NEW_DOWNLOAD_ONCE_MARKER="${new_download_marker}" \
         MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=1 \
         "${GUI_UNDER_TEST}"
-    [[ -f ${new_download_marker} ]] \
-        || fail 'The renamed GUI never entered its second download lifecycle.'
+    cmp -s -- "${new_download_marker}" \
+        <(printf '%s\n' 'requested-new-download' 'cancelled-second-entry') \
+        || fail 'The renamed GUI did not request one new download and cancel its second URL dialog.'
     assert_directory_empty "${new_download_tmp}" \
         'renamed New download cleanup left temporary state'
     shopt -s nullglob
