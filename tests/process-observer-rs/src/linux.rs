@@ -683,7 +683,8 @@ mod tests {
         let closed = root.close();
         if let Err(primary) = result {
             if cleanup.is_err() || closed.is_err() {
-                eprintln!("snapshot fixture cleanup also failed");
+                use std::io::Write;
+                let _ = writeln!(io::stderr().lock(), "snapshot fixture cleanup also failed");
             }
             resume_unwind(primary);
         }
@@ -945,31 +946,35 @@ mod tests {
         unsafe extern "C" {
             fn gettid() -> i32;
         }
-        let (announce, tid) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            // SAFETY: gettid has no preconditions and returns this live thread’s TID.
-            announce.send(unsafe { gettid() } as u32).unwrap();
-            gate.recv().unwrap();
+        let (root, task, group, thread) = std::thread::scope(|scope| {
+            let (announce, tid) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                // SAFETY: gettid has no preconditions and returns this live thread’s TID.
+                if announce.send(unsafe { gettid() } as u32).is_ok() {
+                    let _ = gate.recv();
+                }
+            });
+            let tid = tid.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let pid = std::process::id();
+            assert_ne!(pid, tid);
+            let root = Dir::root().unwrap();
+            let task = root
+                .id(pid, "group_open")
+                .unwrap()
+                .dir(c"task", "inventory")
+                .unwrap()
+                .id(tid, "thread_open")
+                .unwrap();
+            task.thread_membership(pid, tid).unwrap();
+            assert_eq!(task.thread_membership(tid, pid).unwrap_err().errno, EIO);
+            let group = PidFd::bind(pid, false).unwrap();
+            let thread = PidFd::bind(tid, true).unwrap();
+            assert_eq!(thread.ready(), Ok(false));
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            (root, task, group, thread)
         });
-        let tid = tid.recv().unwrap();
-        let pid = std::process::id();
-        assert_ne!(pid, tid);
-        let root = Dir::root().unwrap();
-        let task = root
-            .id(pid, "group_open")
-            .unwrap()
-            .dir(c"task", "inventory")
-            .unwrap()
-            .id(tid, "thread_open")
-            .unwrap();
-        task.thread_membership(pid, tid).unwrap();
-        assert_eq!(task.thread_membership(tid, pid).unwrap_err().errno, EIO);
-        let group = PidFd::bind(pid, false).unwrap();
-        let thread = PidFd::bind(tid, true).unwrap();
-        assert_eq!(thread.ready(), Ok(false));
-        release.send(()).unwrap();
-        worker.join().unwrap();
         let mut p = PollFd {
             fd: thread.0.as_raw_fd(),
             events: 1,
