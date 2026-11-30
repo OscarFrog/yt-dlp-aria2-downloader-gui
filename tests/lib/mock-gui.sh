@@ -624,11 +624,28 @@ test_mock_gui_relative_xdg_fallback() {
 
 test_mock_gui_file_selection() {
     local argument file_selection_args_log file_selection_calls
+    local mock_question_marker="${TEST_ROOT}/mock-question-new-download"
     local filename_attempts oversized_capture oversized_diagnostic
     local missing_home missing_home_args_log missing_home_config
     local oversized_question_log oversized_size oversized_text_info_log
     local -a file_selection_arguments missing_home_arguments
     local -a oversized_text_info_arguments
+
+    # These are complete values of other options, even when they name a dialog
+    # mode, a button option, or text reserved for the completion question.
+    assert_status 0 'file chooser keeps option-like words inside its filename' \
+        zenity --file-selection '--filename=/fixture/a --entry b --ok-label=x'
+    assert_equals "${OUTPUT_DIR}" "${ASSERT_OUTPUT}" 'file chooser response'
+    assert_status 2 'file chooser rejects a genuine custom button option' \
+        zenity --file-selection --cancel-label=Close
+    assert_text_contains "${ASSERT_OUTPUT}" 'custom button labels are unsupported' \
+        'file chooser rejected the button option'
+    assert_status 1 'question keeps its dialog mode and message boundary' \
+        env MOCK_NEW_DOWNLOAD_ONCE_MARKER="${mock_question_marker}" \
+        zenity --question '--title=The download is complete.' \
+        '--text=Use --entry and continue.'
+    assert_equals '' "${ASSERT_OUTPUT}" 'ordinary question Close response'
+    [[ ! -e ${mock_question_marker} ]] || fail 'Ordinary question triggered New download.'
 
     # Scenario: file chooser fallback after a GTK/Zenity initial-directory failure.
     file_selection_args_log="${TEST_ROOT}/file-selection-args.bin"

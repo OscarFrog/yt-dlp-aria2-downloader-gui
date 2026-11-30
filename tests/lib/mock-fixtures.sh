@@ -1542,8 +1542,10 @@ emit_mock_file_error() {
     fi
 }
 
-case " $* " in
-    *' --entry '*)
+# Every production invocation places its dialog mode first. Option values may
+# contain whitespace and words that look like another mode or option.
+case ${1:-} in
+    --entry)
         block_for_signal entry
         if [[ ${MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD:-0} == 1 &&
             -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
@@ -1574,7 +1576,7 @@ case " $* " in
         printf '%s\n' \
             "${MOCK_ZENITY_ENTRY_VALUE:-https://example.com/watch?v=abc123}"
         ;;
-    *' --list '*)
+    --list)
         if [[ -n ${MOCK_LIST_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" > "${MOCK_LIST_ARGS_LOG}"
         fi
@@ -1594,18 +1596,23 @@ case " $* " in
         fi
         printf '%s\n' "${MOCK_PROFILE:-Audio track (native format)}"
         ;;
-    *' --file-selection '*)
-        if [[ " $* " == *' --ok-label='* ]] \
-            || [[ " $* " == *' --cancel-label='* ]]; then
-            printf '%s\n' \
-                'custom button labels are unsupported for file selection' >&2
-            exit 2
-        fi
+    --file-selection)
+        has_filename=false
+        for argument in "$@"; do
+            case ${argument} in
+                --ok-label=* | --cancel-label=*)
+                    printf '%s\n' 'custom button labels are unsupported for file selection' >&2
+                    exit 2
+                    ;;
+                --filename=*) has_filename=true ;;
+                *) ;;
+            esac
+        done
         if [[ -n ${MOCK_FILE_SELECTION_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >> "${MOCK_FILE_SELECTION_ARGS_LOG}"
         fi
         if [[ -n ${MOCK_ZENITY_FILE_STATUS_WITH_FILENAME:-} ]] \
-            && [[ " $* " == *' --filename='* ]]; then
+            && [[ ${has_filename} == true ]]; then
             emit_mock_file_error
             exit "${MOCK_ZENITY_FILE_STATUS_WITH_FILENAME}"
         fi
@@ -1615,7 +1622,7 @@ case " $* " in
         fi
         printf '%s\n' "${MOCK_OUTPUT_DIR}"
         ;;
-    *' --progress '*)
+    --progress)
         if [[ -n ${MOCK_FAKE_ENGINE_READY:-} ]]; then
             printf ready >"${MOCK_FAKE_ENGINE_READY}"
         fi
@@ -1681,20 +1688,29 @@ case " $* " in
             fi
         done
         ;;
-    *' --question '*)
+    --question)
         block_for_signal question
         if [[ -n ${MOCK_QUESTION_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_QUESTION_ARGS_LOG}"
         fi
+        completion_question=false
+        for argument in "$@"; do
+            case ${argument} in
+                '--text=The download is complete.' | '--text=The download is complete.'$'\n'*)
+                    completion_question=true
+                    ;;
+                *) ;;
+            esac
+        done
         if [[ -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
-            " $* " == *'The download is complete.'* &&
+            ${completion_question} == true &&
             ! -e ${MOCK_NEW_DOWNLOAD_ONCE_MARKER} ]]; then
             : >"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
             printf '%s' 'New download'
             exit 1
         fi
         if [[ -n ${MOCK_COMPLETION_QUESTION_STATUS:-} &&
-            " $* " == *'The download is complete.'* ]]; then
+            ${completion_question} == true ]]; then
             if [[ -n ${MOCK_COMPLETION_QUESTION_ERROR:-} ]]; then
                 printf '%s\n' "${MOCK_COMPLETION_QUESTION_ERROR}" >&2
             fi
@@ -1703,13 +1719,13 @@ case " $* " in
         printf '%s' "${MOCK_QUESTION_OUTPUT:-}"
         exit "${MOCK_QUESTION_STATUS:-1}"
         ;;
-    *' --info '*)
+    --info)
         if [[ -n ${MOCK_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_INFO_ARGS_LOG}"
         fi
         exit 0
         ;;
-    *' --text-info '*)
+    --text-info)
         block_for_signal text-info
         if [[ -n ${MOCK_TEXT_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_TEXT_INFO_ARGS_LOG}"
@@ -1727,7 +1743,7 @@ case " $* " in
         fi
         exit "${MOCK_TEXT_INFO_STATUS:-0}"
         ;;
-    *' --error '*)
+    --error)
         if [[ -n ${MOCK_ERROR_CAPTURE:-} ]]; then
             printf '%s\n' "$*" >> "${MOCK_ERROR_CAPTURE}"
             exit 0
