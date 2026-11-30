@@ -273,14 +273,25 @@ class SubtitleReferenceTests(unittest.TestCase):
 
 
     def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+        second_path = self.root / "prepared.en.srt"
+        second_path.write_bytes(Path(self.entry["path"]).read_bytes())
+        second_path.chmod(0o600)
+        second = dict(self.entry, id="en", source_identity="source-en", path=str(second_path))
+        self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="en", language="en",
+                                               source_identity="source-en"))
+        valid_tracks = [self.entry, second]
+        self.write_reference(valid_tracks)
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], valid_tracks)
         for invalid in (None, 7, "track", [], True):
             for position in (0, 1):
                 with self.subTest(invalid=invalid, position=position):
-                    tracks = [self.entry]
-                    tracks.insert(position, invalid)
+                    tracks = valid_tracks.copy()
+                    tracks[position] = invalid
                     self.write_reference(tracks)
-                    with self.assertRaisesRegex(MEDIA.MediaError, "does not match"):
-                        MEDIA.read_subtitle_reference(self.path, self.expected)
+                    with mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as streams:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "^Subtitle reference does not match the executed selection$"):
+                            MEDIA.read_subtitle_reference(self.path, self.expected)
+                    self.assertEqual([Path(call.args[0]) for call in streams.call_args_list], [self.path])
         self.expected["subtitles"] = []
         self.write_reference([7])
         with self.assertRaisesRegex(MEDIA.MediaError, "does not match"):
@@ -588,10 +599,20 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_remux_copies_every_stream_and_strips_metadata(self) -> None:
+        self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="es", language="es",
+                                               title="Spanish full", default=False))
         arguments = MEDIA.remux_arguments(self.expected, {})
-        self.assertEqual(arguments[:3], ["-copyts", "-i", "/private/fr.srt"])
-        self.assertEqual(arguments[arguments.index("-c") + 1], "copy")
-        self.assertIn("-map_metadata:s", arguments)
+        self.assertEqual(arguments[:5], ["-copyts", "-i", "/private/fr.srt", "-i", "/private/es.srt"])
+        maps = [arguments[index:index + 2] for index, option in enumerate(arguments) if option == "-map"]
+        self.assertEqual(maps, [["-map", "0"], ["-map", "1:0"], ["-map", "2:0"]])
+        codecs = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                  if option.split(":", 1)[0] in {"-c", "-codec", "-vcodec", "-acodec", "-scodec", "-dcodec"}]
+        self.assertEqual(codecs, [["-c", "copy"]])
+        metadata = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                    if option.split(":", 1)[0] == "-map_metadata"]
+        self.assertCountEqual(metadata, [["-map_metadata", "-1"], ["-map_metadata:s", "-1"]])
+        chapters = [arguments[index:index + 2] for index, option in enumerate(arguments) if option == "-map_chapters"]
+        self.assertEqual(chapters, [["-map_chapters", "-1"]])
         self.assertIn("language=jpn", arguments)
         self.assertIn("language=fra", arguments)
         self.assertNotIn("-vf", arguments)
@@ -738,8 +759,10 @@ class MediaValidationTests(unittest.TestCase):
         before = {"0": {"first_pts_time": "5", "end": "96", "tail_complete": True,
                         "terminal_packet": {"pts": "95.98", "dts": "95.98"}}}
         after = {"0": dict(before["0"], end="84.7")}
-        with self.assertRaisesRegex(MEDIA.MediaError, "Output audio timestamps changed at the end \\(11300.000 ms"):
+        with self.assertRaises(MEDIA.MediaError) as failure:
             MEDIA.compare_clocks([stream], after, [stream], before)
+        self.assertEqual(str(failure.exception),
+                         "Output audio timestamps changed at the end (11300.000 ms difference from the source clock)")
 
     def test_terminal_presentation_clock_requires_measured_pts(self) -> None:
         original = dict(index=0, codec_type="audio", codec_name="aac", sample_rate="48000", time_base="1/48000")
@@ -1112,7 +1135,9 @@ ARTE_EXPECTATION=expected
 ARTE_TRACKS_HELPER=tracks
 PRIVATE_ARIA2_HELPER=resource
 MACHINE_PROGRESS=true
+qualification_calls=$1/helper-calls
 python3() {
+    printf '%s\0' "$#" "$@" >> "${qualification_calls}"
     case "$1 $2" in
         'tracks check-replay' | 'resource check-native-final' | 'tracks subtitle-languages') return 0 ;;
         *) return 99 ;;
@@ -1125,11 +1150,24 @@ prepare_arte_subtitles
 [[ -z ${ARTE_SUBTITLE_REFERENCE} && ! -e ${PRIVATE_ARIA2_METADATA} ]]
 '''
         with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "helper-calls"
+            calls.touch(mode=0o600)
             result = subprocess.run(["bash", "-s", "--", directory], input=source + program,
                                     text=True, capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "")
+            expected_calls = [
+                ["tracks", "check-replay", "--plan", "plan", "--replay", f"{directory}/metadata/transfer-plan.json",
+                 "--expectation", "expected"],
+                ["resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
+                 "--final-output-dir", f"{directory}/output", "--final-output-identity", "identity",
+                 "--mode", "video", "--ownership", "ownership"],
+                ["tracks", "subtitle-languages", "--expected", "expected"],
+            ]
+            expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
+                                for argument in [str(len(call)), *call])
+            self.assertEqual(calls.read_bytes(), expected)
 
     def test_track_cli_modes_are_independent_and_reject_conflicting_intent(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
@@ -1724,31 +1762,72 @@ if REAL_TOOLS:
             manifest = self.web / "ja" / "index.m3u8"
             retained = manifest.with_suffix(".retained")
             start_requests = len(RequestHandler.requests)
+            withdrawn = []
+            playlist_withdrawn = False
+            missing_response = threading.Event()
+            serve_get = RequestHandler.do_GET
+
+            def observe_get(handler: RequestHandler) -> None:
+                if handler.path != "/ja/index.m3u8" or not selection.is_file() or not retained.is_file():
+                    serve_get(handler)
+                    return
+                # Only a new GET for the selected, withdrawn playlist can
+                # attest unavailability. Record the real server's completed reply.
+                with mock.patch.object(handler, "send_error", wraps=handler.send_error) as sent:
+                    serve_get(handler)
+                reply = sent.call_args
+                if sent.call_count == 1 and reply is not None and reply.args[0] == 404:
+                    missing_response.set()
 
             def select_and_withdraw() -> None:
+                nonlocal playlist_withdrawn
                 if not catalogue.exists() or selection.exists():
                     return
                 choices = json.loads(catalogue.read_text())
                 original = next(track["id"] for track in choices["audio"] if track["language"] == "ja")
                 manifest.rename(retained)
+                playlist_withdrawn = True
                 pending = selection.with_suffix(".tmp")
                 write_json(pending, TRACKS.choose(choices, audio_mode="custom", subtitle_mode="none",
                                                  audios=[original]))
                 pending.replace(selection)
+                withdrawn.append(original)
 
+            primary: BaseException | None = None
             try:
-                completed = capture_engine([
-                    "bash", str(PROJECT / "download-video.sh"), "--mode", "video", "--output-dir", str(directory),
-                    "--result-file", str(result), "--arte-catalog", str(catalogue), "--arte-selection", str(selection),
-                    "https://www.arte.tv/fr/videos/133131-synthetic/"], self.environment, self.root, select_and_withdraw)
+                with mock.patch.object(RequestHandler, "do_GET", observe_get):
+                    completed = capture_engine([
+                        "bash", str(PROJECT / "download-video.sh"), "--mode", "video", "--output-dir", str(directory),
+                        "--result-file", str(result), "--arte-catalog", str(catalogue), "--arte-selection", str(selection),
+                        "https://www.arte.tv/fr/videos/133131-synthetic/"], self.environment, self.root, select_and_withdraw)
+                    self.assertEqual(len(withdrawn), 1, "The selected audio was never withdrawn")
+                    chosen = json.loads(selection.read_bytes())
+                    self.assertEqual(chosen["audio"], withdrawn)
+                    self.assertEqual(chosen["subtitles"], [])
+                    self.assertTrue(retained.is_file())
+                    self.assertFalse(manifest.exists())
+                    self.assertTrue(missing_response.wait(2), "The selected playlist did not return HTTP 404 after withdrawal")
+                self.assertEqual(completed.returncode, 1, "Expected yt-dlp's transfer failure for a missing playlist")
+                lines = completed.stderr.splitlines()
+                self.assertTrue(b"[YTDLP_HTTP_ERROR] yt-dlp reported an HTTP error (code 404)." in lines,
+                                "The downloader did not report the expected HTTP 404")
+                self.assertTrue(any(line.startswith(b"[ENGINE_DOWNLOAD] ") for line in lines),
+                                "The engine did not report a media transfer failure")
+                self.assertFalse(result.exists())
+                requests = RequestHandler.requests[start_requests:]
+                self.assertIn("/ja/index.m3u8", requests)
+                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+            except BaseException as error:
+                primary = error
+                raise
             finally:
-                if retained.exists():
-                    retained.rename(manifest)
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertFalse(result.exists())
-            requests = RequestHandler.requests[start_requests:]
-            self.assertIn("/ja/index.m3u8", requests)
-            self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+                if playlist_withdrawn:
+                    try:
+                        retained.rename(manifest)
+                    except OSError as cleanup_error:
+                        if primary is None:
+                            raise
+                        primary.add_note(f"Restoring the HLS audio playlist failed (errno {cleanup_error.errno})")
 
 
 if __name__ == "__main__":
