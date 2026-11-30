@@ -140,25 +140,41 @@ assert_retained_log_identity_footer() {
     (($# == 2)) || return 2
     local retained_log=$1
     local label=$2
-    local actual_footer=''
     local expected_footer=''
     local resolved_log=''
     local retained_name=''
+    local status=0
 
     resolved_log=$(realpath -e -- "${retained_log}") \
         || fail "${label}: unable to resolve retained log: ${retained_log}"
     retained_name=${resolved_log##*/}
-    printf -v expected_footer '%s\n%s\n%s\n%s\n%s\n%s' \
+    printf -v expected_footer '\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         '============================================================' \
         'Diagnostic log information' \
         '============================================================' \
         "Log file name: ${retained_name}" \
         "Log full path: ${resolved_log}" \
         '============================================================'
-    actual_footer=$(tail -n 6 -- "${retained_log}") \
-        || fail "${label}: unable to read retained-log footer."
-    assert_equals "${expected_footer}" "${actual_footer}" \
-        "${label} exact terminal identity footer"
+    # Keep every byte of the observed suffix, including NUL and the final LF.
+    python3 -IB - "${resolved_log}" "${expected_footer}" <<'PY_FOOTER' || status=$?
+import os
+import sys
+
+expected = os.fsencode(sys.argv[2])
+try:
+    with open(sys.argv[1], 'rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - len(expected)))
+        actual = stream.read(len(expected) + 1)
+except OSError:
+    raise SystemExit(2) from None
+raise SystemExit(0 if actual == expected else 1)
+PY_FOOTER
+    case ${status} in
+        0) ;;
+        1) fail "${label}: retained-log terminal identity footer differs." ;;
+        *) test_error "${label}: unable to read retained-log footer (status ${status})." ;;
+    esac
     assert_file_not_contains "${retained_log}" 'live-download-log.' \
         "${label} excludes the live temporary log"
     assert_file_not_contains "${retained_log}" 'log-snapshot.' \

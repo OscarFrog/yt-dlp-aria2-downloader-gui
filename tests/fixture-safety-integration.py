@@ -171,6 +171,34 @@ read_arguments "${CAPTURE}" captured
 printf '%s\0' "${captured[@]}"
 """, env={"CAPTURE": str(capture)}, text=False)
 
+    def test_mock_retained_log_footer_checks_exact_terminal_bytes(self):
+        logfile = self.base / "download-é.log"
+        alias = self.base / "alias"
+        alias.symlink_to(logfile)
+        separator = b"=" * 60
+        footer = b"\n" + b"\n".join((
+            separator, b"Diagnostic log information", separator,
+            b"Log file name: " + os.fsencode(logfile.name),
+            b"Log full path: " + os.fsencode(logfile), separator,
+        )) + b"\n"
+        body = """source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
+"""
+        for label, data, status in (
+                ("complete", footer, 0), ("missing-lf", footer[:-1], 1),
+                ("embedded-nul", footer.replace(b"information", b"inform\x00ation"), 1),
+                ("other-name", footer.replace(os.fsencode(logfile.name), b"download-other.log"), 1)):
+            with self.subTest(case=label):
+                logfile.write_bytes(b"fixture diagnostic\n" + data)
+                result = self.shell(body, env={"LOGFILE": str(alias)})
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                if status:
+                    self.assertEqual(result.stderr, "FAIL: observed fixture: retained-log terminal identity footer differs.\n")
+        result = self.shell(body, env={"LOGFILE": str(self.base)})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "TEST ERROR: observed fixture: unable to read retained-log footer (status 2).\n")
+
     def test_mock_array_assertions_compare_literal_argv_bytes(self):
         script = r"""
 set -eu
