@@ -309,13 +309,11 @@ class ParserTests(unittest.TestCase):
 
 class ConversionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
-        self.directory = Path(self.temp.name)
+        temporary = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
         self.plan, self.expected = sample_plan()
         SUBS.write_private_bytes(self.directory / "source.fr.vtt", VTT)
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def fake_ffmpeg(self, mode):
         path = self.directory / "ffmpeg-fixture"

@@ -920,6 +920,11 @@ else:
     raise SystemExit(1)
 
 saved_root = pathlib.Path(saved_home)
+if (
+    not saved_root.is_dir() or saved_root.is_symlink()
+    or not pathlib.Path(data_home).is_symlink() or os.readlink(data_home) != victim
+):
+    raise AssertionError("the install root replacement did not create its saved directory and link")
 for managed_leaf in (
     saved_root / "applications/yt-dlp-aria2-downloader.desktop",
     saved_root / "yt-dlp-aria2-downloader/launch",
