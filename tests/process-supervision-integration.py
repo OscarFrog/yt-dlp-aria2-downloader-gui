@@ -4955,6 +4955,14 @@ assert_no_residual_processes "$2" "$2/stop"
         descriptors = {101: 201, 102: 202}
         cases = ('valid', 'missing', 'reused', 'privacy', 'terminal-before', 'terminal-after',
                  'esrch', 'eacces', 'eio', 'missing-ack')
+        refusals = {
+            'missing': 'fixture missing from initial observation',
+            'reused': 'initial fixture identity changed',
+            'privacy': 'initial fixture observation found a URL',
+            'terminal-before': 'fixture terminated before initial observation',
+            'terminal-after': 'fixture terminated during initial observation',
+            'missing-ack': 'launcher acknowledgement was not written',
+        }
         for case in cases:
             with self.subTest(case=case):
                 state = {'live': {str(pid): dict(row) for pid, row in identities.items()},
@@ -5002,17 +5010,18 @@ assert_no_residual_processes "$2" "$2/stop"
                                 self.admit_timeout_launcher(identities, descriptors, writes)
                             self.assertIs(caught.exception, error)
                         else:
-                            with self.assertRaises(self.failureException):
+                            with self.assertRaisesRegex(self.failureException, re.escape(refusals[case]) + '$'):
                                 self.admit_timeout_launcher(identities, descriptors, writes)
-                    if case == 'valid':
-                        self.assertEqual(os.read(reads, 2), b'R')
+                    if case in ('valid', 'missing-ack'):
                         self.assertEqual(events, [('pidfd', 201), ('pidfd', 202), ('sample',),
                                                   ('pidfd', 201), ('pidfd', 202), ('ack',)])
                     else:
+                        self.assertNotIn(('ack',), events)
+                    if case == 'valid':
+                        self.assertEqual(os.read(reads, 2), b'R')
+                    else:
                         with self.assertRaises(BlockingIOError):
                             os.read(reads, 1)
-                        if case != 'missing-ack':
-                            self.assertNotIn(('ack',), events)
                 finally:
                     os.close(reads)
                     os.close(writes)
