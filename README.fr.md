@@ -222,6 +222,8 @@ identifiées comme confort audio sont exclus. L'audiodescription reste disponibl
 La disponibilité dépend du programme, du territoire et des droits.
 
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.
+Lors de l’assemblage des pistes sélectionnées, le téléchargeur compare les horodatages des paquets à ceux de la source.
+Si des temps de décodage contradictoires empêchent une correspondance fiable, il interrompt la publication du MKV.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
 Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
 

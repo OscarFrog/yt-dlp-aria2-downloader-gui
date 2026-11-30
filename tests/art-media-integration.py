@@ -596,6 +596,54 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "decode timestamps"):
             MEDIA.compare_clocks([current], after, [original], before)
 
+    def test_initial_packet_windows_pair_each_corresponding_occurrence_once(self) -> None:
+        stream = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/1000"}
+        common = [(0, 0), (1000, 1000), (1001, 1001), (2000, 2000)]
+        repeated = [(0, 0), (1000, 950), (1000, 975), (2000, 2000)]
+        border = [(0, 0), (2, 2), (10, 10)]
+        extra = [(0, 0), (1, 1), (2, 2), (10, 10)]
+        cases = (
+            ("adjacent ticks", common, common, None),
+            ("ordered equal PTS with distinct DTS", repeated, repeated, None),
+            ("missing source occurrence", repeated, [repeated[0], repeated[1], repeated[-1]], "Source packet timestamps"),
+            ("unmatched output occurrence", [repeated[0], repeated[1], repeated[-1]], repeated, "Presentation timestamps"),
+            ("changed comparable DTS", common, [*common[:2], (1001, 1100), common[3]], "Packet decode timestamps"),
+            ("missing MKV DTS", repeated, [repeated[0], (1000, None), repeated[2], repeated[3]], None),
+            ("optional leading output", border, extra, None),
+            ("optional leading source", extra, border, None),
+            ("optional trailing output", [(0, 0), (8, 8), (10, 10)], [(0, 0), (8, 8), (9, 9), (10, 10)], None),
+            ("optional pair needed for inner coverage", [(0, 0), (2, 2), (3, 3), (10, 10)],
+             [(0, 0), (1, 1), (2, 2), (10, 10)], None),
+            ("changed unique exact edge DTS", [(0, 0), (3, 3), (7, 8), (8, 0)],
+             [(0, 0), (3, 3), (8, 8)], "Packet decode timestamps"),
+            ("unchanged unique exact edge DTS", [(0, 0), (3, 3), (7, 0), (8, 8)],
+             [(0, 0), (3, 3), (8, 8)], None),
+            ("mixed exact PTS and shifted edge DTS", [(0, 0), (2, 2), (3, 3), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (4, 8), (5, 5)], "Packet decode timestamps"),
+            ("mixed exact PTS and matching edge DTS", [(0, 0), (2, 2), (3, 3), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5)], None),
+            ("ambiguous edge with conflicting decode clocks", [(0, 0), (1, 1), (5, 5)],
+             [(0, 0), (1, 5), (2, 2), (5, 5)], "cannot be attributed"),
+            ("distant forced DTS independent of the edge", [(0, 0), (1, 1), (5, 5), (10, 5), (11, 9), (20, 20)],
+             [(0, 0), (1, 1), (2, 2), (5, 5), (10, 5), (11, 9), (20, 20)], None),
+            ("no shared packet", [(0, 0)], [(3, 3)], "Source packet timestamps"),
+        )
+
+        def evidence(clocks):
+            rows = [{"pts": str(Decimal(pts) / 1000), "dts": None if dts is None else str(Decimal(dts) / 1000)}
+                    for pts, dts in clocks]
+            return {"0": {"tail_complete": True, "first_pts_time": "0", "end": "3",
+                          "terminal_packet": {"pts": "3", "dts": "3"}, "head_timestamps": rows}}
+
+        for title, original, final, refusal in cases:
+            with self.subTest(case=title):
+                if refusal is None:
+                    MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
+                else:
+                    with self.assertRaisesRegex(MEDIA.MediaError, refusal):
+                        MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
+
+
     def test_saved_packet_window_rejects_invalid_pts_and_present_dts(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
         good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,

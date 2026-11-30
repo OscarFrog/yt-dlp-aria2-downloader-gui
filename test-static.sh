@@ -3384,22 +3384,29 @@ for scenario in ("rename-2", "rename-3", "staging", "interrupt", "rollback"):
         replacement = module.os.replace
         staging = module.stage_text
         calls = 0
+        injected = (KeyboardInterrupt() if scenario == "interrupt" else
+                    OSError(errno.ENOSPC, f"injected {scenario} failure"))
+        rollback_error = OSError(errno.ENOSPC, "injected rollback failure")
+        reached = []
 
         def failing_replace(old, new):
             global calls
             calls += 1
             failure = 3 if scenario == "rename-3" else 2
-            if calls == failure or (scenario == "rollback" and calls == 4):
-                if scenario == "interrupt":
-                    raise KeyboardInterrupt()
-                raise OSError(errno.ENOSPC, "injected publication failure")
+            if calls == failure:
+                reached.append(("replace", new.name))
+                raise injected
+            if scenario == "rollback" and calls == 4:
+                reached.append(("restore", new.name))
+                raise rollback_error
             return replacement(old, new)
 
         def failing_stage(path, text):
             global calls
             calls += 1
             if calls == 3:
-                raise OSError(errno.ENOSPC, "injected staging failure")
+                reached.append(("stage", path.name))
+                raise injected
             return staging(path, text)
 
         errors = io.StringIO()
@@ -3407,15 +3414,32 @@ for scenario in ("rename-2", "rename-3", "staging", "interrupt", "rollback"):
             with patch.object(module, "stage_text", failing_stage) if scenario == "staging" else patch.object(module.os, "replace", failing_replace):
                 try:
                     module.update_published_version(root, version)
-                except (module.VersionUpdateError, KeyboardInterrupt):
-                    pass
+                except (module.VersionUpdateError, KeyboardInterrupt) as caught:
+                    if scenario == "interrupt":
+                        assert caught is injected, "the original interrupt must propagate"
+                    else:
+                        assert isinstance(caught, module.VersionUpdateError) and caught.__cause__ is injected, (
+                            f"{scenario}: the original filesystem error must be preserved"
+                        )
                 else:
                     raise AssertionError(f"{scenario}: failure was ignored")
+        expected = [("stage" if scenario == "staging" else "replace",
+                     "test-static.sh" if scenario == "rename-3" else "README.fr.md")]
+        if scenario == "rollback":
+            expected.append(("restore", "README.md"))
+        assert reached == expected, (scenario, reached, expected)
         leftovers = list(root.glob(".*"))
         if scenario == "rollback":
-            assert "original content preserved" in errors.getvalue()
             assert len(leftovers) == 1
-            assert leftovers[0].read_bytes() == before["README.md"]
+            backup = leftovers[0]
+            warning, = errors.getvalue().splitlines()
+            diagnosis, separator, reported_path = warning.partition("original content preserved in ")
+            assert separator and Path(reported_path) == backup, "the warning must identify the retained backup"
+            assert "restore README.md:" in diagnosis and str(rollback_error) in diagnosis
+            assert backup.is_file() and not backup.is_symlink()
+            assert backup.read_bytes() == before["README.md"] and backup.stat().st_mode == modes["README.md"]
+            for name in ("README.fr.md", "test-static.sh"):
+                assert (root / name).read_bytes() == before[name] and (root / name).stat().st_mode == modes[name]
         else:
             assert {name: (root / name).read_bytes() for name in paths} == before
             assert {name: (root / name).stat().st_mode for name in paths} == modes

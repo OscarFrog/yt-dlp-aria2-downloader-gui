@@ -10,12 +10,16 @@ This module is deliberately non-executable and is invoked with python3.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
+from collections import deque
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from functools import partial
 import hashlib
+from heapq import merge
 import importlib.util
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
 import re
@@ -783,6 +787,130 @@ def initial_packet_clocks(evidence: dict) -> list[tuple[Decimal, Decimal | None]
     return sorted(clocks, key=lambda clock: clock[0])
 
 
+def pair_initial_packet_clocks(old, new, allowance):
+    """Pair sorted packet occurrences; only the two edges can differ in count."""
+    low = max(old[0][0], new[0][0]) + allowance
+    high = min(old[-1][0], new[-1][0]) - allowance
+
+    def ordered_pairs(left, right, width, *, inner=False):
+        # The earliest eligible point leaves the largest remaining suffix.
+        position = 0
+        pairs = []
+        for index, (pts, _) in enumerate(left):
+            if inner and not low < pts < high:
+                continue
+            while position < len(right) and right[position][0] < pts - width:
+                position += 1
+            if position < len(right) and right[position][0] <= pts + width:
+                pairs.append((index, position))
+                position += 1
+            elif inner:
+                return None
+        return pairs
+
+    def cover(left_pairs, right_pairs):
+        # Retain every left endpoint of the first matching and every right
+        # endpoint of the second. Each alternating path starts at a missing
+        # right endpoint. The paths are disjoint and visited once.
+        partners = dict(left_pairs)
+        from_right = {j: i for i, j in right_pairs}
+        for target in from_right.keys() - set(partners.values()):
+            while target in from_right:
+                i = from_right[target]
+                displaced = partners.get(i)
+                partners[i] = target
+                if displaced is None:
+                    break
+                target = displaced
+        return partners.items()
+
+    def window(left, right):
+        maximum = ordered_pairs(left, right, allowance)
+        if len(maximum) == len(left) == len(right):
+            return maximum
+        source_required = ordered_pairs(left, right, allowance, inner=True)
+        if source_required is None:
+            raise MediaError("Source packet timestamps have no complete corresponding window")
+        output_required = ordered_pairs(right, left, allowance, inner=True)
+        if output_required is None:
+            raise MediaError("Presentation timestamps changed within the initial packet window")
+        with_output = cover(maximum, ((i, j) for j, i in output_required))
+        chosen = dict(cover(source_required, with_output))
+        # Sorted matching keeps each selected endpoint. Uncrossing two
+        # admissible PTS pairs preserves the bound on both differences.
+        return list(zip(sorted(chosen), sorted(chosen.values())))
+
+    def choose(old, new):
+        selected = window(old, new)
+        if not selected:
+            return ()
+        if len(selected) == len(old) == len(new):
+            return zip(old, new)
+        exact = ordered_pairs(old, new, Decimal(0))
+        anchored = []
+        first = second = 0
+        for i, j in [*exact, (len(old), len(new))]:
+            try:
+                gap = window(old[first:i], new[second:j])
+            except MediaError:
+                break
+            anchored.extend((a + first, b + second) for a, b in gap)
+            if i < len(old):
+                anchored.append((i, j))
+            first, second = i + 1, j + 1
+        else:
+            if len(anchored) == len(selected):
+                # Every exact occurrence fits, alongside a maximum number of
+                # distinct pairs and every interior timestamp.
+                return ((old[i], new[j]) for i, j in anchored)
+
+        # The exact anchors compete with a required or maximal correspondence.
+        # A neighbouring PTS must not certify a known DTS that another nearby
+        # presentation timestamp could contradict. Track the range of known decode clocks in
+        # the moving one-tick PTS window; each index enters and leaves once.
+        smallest, largest = deque(), deque()
+        position = 0
+        for pts, right_dts in new:
+            while position < len(old) and old[position][0] <= pts + allowance:
+                left_dts = old[position][1]
+                if left_dts is not None:
+                    while smallest and old[smallest[-1]][1] >= left_dts:
+                        smallest.pop()
+                    while largest and old[largest[-1]][1] <= left_dts:
+                        largest.pop()
+                    smallest.append(position)
+                    largest.append(position)
+                position += 1
+            for queue in (smallest, largest):
+                while queue and old[queue[0]][0] < pts - allowance:
+                    queue.popleft()
+            if right_dts is not None and smallest and (old[smallest[0]][1] < right_dts - allowance
+                                                       or old[largest[0]][1] > right_dts + allowance):
+                raise MediaError("Packet decode timestamps cannot be attributed within the initial packet window")
+        return ((old[i], new[j]) for i, j in selected)
+
+    if len(old) == len(new) and all(abs(a[0] - b[0]) <= allowance for a, b in zip(old, new)):
+        # Every position must be paired at maximal cardinality, in order.
+        return zip(old, new)
+
+    # A gap wider than one tick disconnects the data on its two sides. An
+    # ambiguous edge in one part cannot invalidate known DTS in another.
+    result = []
+    old_start = new_start = 0
+    previous = None
+    for pts in merge((row[0] for row in old), (row[0] for row in new)):
+        if previous is not None and pts - previous > allowance:
+            i = bisect_left(old, pts, lo=old_start, key=itemgetter(0))
+            j = bisect_left(new, pts, lo=new_start, key=itemgetter(0))
+            result.extend(choose(old[old_start:i], new[new_start:j]))
+            old_start, new_start = i, j
+        previous = pts
+    result.extend(choose(old[old_start:], new[new_start:]))
+    if not result:
+        raise MediaError("Source packet timestamps have no complete corresponding window")
+    return result
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
         if stream.get("codec_name") != previous.get("codec_name"):
@@ -817,29 +945,13 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
                 raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
         old = initial_packet_clocks(before)
         new = initial_packet_clocks(after)
-        position = 0
-        matches = set()
         dts_comparisons = 0
-        common_start = max(old[0][0], new[0][0])
-        common_end = min(old[-1][0], new[-1][0])
-        for pts, right in new:
-            while position < len(old) and old[position][0] < pts - allowance:
-                position += 1
-            if position >= len(old) or abs(old[position][0] - pts) > allowance:
-                if common_start + allowance < pts < common_end - allowance:
-                    raise MediaError("Presentation timestamps changed within the initial packet window")
-                continue
-            matches.add(position)
-            # Matroska can omit initial DTS for reordered B-frames. Compare
-            # known DTS for the same PTS, never the first available DTS values.
-            left = old[position][1]
+        for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
+            # Matroska may omit DTS for reordered B-frames.
             if left is not None and right is not None:
                 dts_comparisons += 1
                 if abs(left - right) > allowance:
                     raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if not matches or any(index not in matches and common_start + allowance < pts < common_end - allowance
-                              for index, (pts, _) in enumerate(old)):
-            raise MediaError("Source packet timestamps have no complete corresponding window")
         if (any(dts is not None for _, dts in old)
                 and any(dts is not None for _, dts in new) and dts_comparisons == 0):
             raise MediaError("Known decode timestamps could not be compared")

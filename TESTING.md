@@ -1444,6 +1444,16 @@ appearance of native Zenity dialogs.
 Longer synthetic sources with widely spaced video keyframes additionally check
 that packet-tail probes reach EOF in both source and remuxed containers. A
 fixed-length interval after an inexact seek is not a comparable media endpoint.
+The five-second initial A/V windows pair individual packet occurrences in
+presentation order, including repeated PTS. Every packet strictly inside
+the shared window beyond one tick of either edge needs a distinct peer.
+Edge packets may differ between reads. Among maximum-cardinality pairings
+covering both interiors, the comparison preserves all exact PTS matches
+when jointly possible. If conflicting exact matches prevent that choice,
+an ambiguous known DTS within the same one-tick neighbourhood fails the
+qualification. A wider PTS gap separates independent groups of candidates.
+An absent initial DTS supplies no comparison. If both windows report DTS,
+at least one pair must have two known decode timestamps.
 Clock tolerances remain unchanged; altered clocks and truncated media must
 still fail. AAC terminal-frame regressions cover two successive copy remuxes:
 either preserving the shortened final duration or proving its bounded nominal

@@ -214,6 +214,8 @@ Subtitles for deaf or hard-of-hearing viewers and explicitly identified comfort 
 on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
+When assembling the selected tracks, the downloader compares packet timestamps with the source.
+Conflicting decode times that prevent a reliable match stop publication of the MKV.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 
