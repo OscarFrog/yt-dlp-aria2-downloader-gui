@@ -210,6 +210,9 @@ continuer depuis les sous-titres lance le téléchargement.
 - Les sous-titres dépendent de l'audio par défaut choisi : aucun pour le
   français ; sinon, des sous-titres français complets lorsqu'ils sont disponibles
   sans ambiguïté pour une langue identifiée de façon fiable. Ce choix reste modifiable.
+  Un sous-titre identifié uniquement par sa clé d’extracteur conserve sa région,
+  par exemple `pt-BR` ou `fr-CA-forced`. Si une sélection enregistrée est refusée
+  après une nouvelle analyse, choisissez à nouveau la piste régionale correspondante.
 - **No subtitles**, ou toutes les lignes de sous-titres décochées, produit un
   fichier sans aucune piste de sous-titres. Choisissez cette option ou des pistes
   précises. Cocher les deux crée un conflit : il faut corriger la sélection avant de télécharger.

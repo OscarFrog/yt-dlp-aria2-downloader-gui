@@ -1176,6 +1176,32 @@ class CatalogueTests(unittest.TestCase):
         self.assertNotIn("en", [item["id"] for item in catalogue["subtitles"]])
         self.assertEqual({item["id"] for item in catalogue["_private"]["excluded"]}, {"de-acc", "en-acc"})
 
+    def test_raw_subtitle_key_keeps_its_region_separate_from_its_role(self):
+        for item in self.plan["formats"]:
+            item.pop("manifest_url", None)
+        for key, declared, expected, excluded in (
+                ("pt-BR", None, ("pt-br", "full", "pt-br"), []),
+                ("fr-CA-forced", None, ("fr-ca", "forced", "fr-ca-forced"), []),
+                ("spa-419", None, ("es-419", "full", "es-419"), []),
+                ("pt_BR-forced", None, ("pt-br", "forced", "pt-br-forced"), []),
+                ("de-forced", None, ("de", "forced", "de-forced"), []),
+                ("fr-CA-acc", None, None, ["fr-ca-acc"]),
+                ("fr-CA-SDH", None, None, ["fr-ca-acc"]),
+                ("fr-commentary", None, ("fr", "full", "fr"), []),
+                ("pt-BR", "pt-PT", ("pt-pt", "full", "pt-pt"), [])):
+            with self.subTest(key=key, declared=declared):
+                source = {"url": BASE + "caption.vtt", "ext": "vtt"}
+                if declared is not None:
+                    source["language"] = declared
+                self.plan["subtitles"] = {key: [source]}
+                catalogue = self.catalogue()
+                visible = ARTE.public_catalogue(catalogue)["subtitles"]
+                self.assertEqual([(item["language"], item["role"], item["id"]) for item in visible],
+                                 [] if expected is None else [expected])
+                self.assertEqual([item["id"] for item in catalogue["_private"]["excluded"]
+                                  if item["kind"] == "subtitle"], excluded)
+                self.assertEqual(self.fetch.calls, [])
+
     def test_public_catalogue_contains_no_sources(self):
         catalogue = self.catalogue()
         for kind in ("audio", "subtitles"):

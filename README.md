@@ -204,6 +204,9 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
 - Subtitles follow the selected default audio: none for French audio; otherwise
   full French subtitles when uniquely available for a reliably identified language.
   You can change this choice.
+  A subtitle identified by its extractor key alone keeps its region, for example
+  `pt-BR` or `fr-CA-forced`. If a saved selection is refused after a new analysis,
+  select the corresponding regional track again.
 - **No subtitles**, or leaving all subtitle rows unchecked, produces no subtitle
   tracks. Choose that option or specific tracks. Checking both is a conflict:
   correct the selection before downloading.

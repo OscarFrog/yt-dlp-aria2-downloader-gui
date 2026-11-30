@@ -735,7 +735,13 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
         if not rendition and re.search(r"-(?:acc|sdh|stsm|sme|mal)$", raw_key, re.I):
             evidence["role"] = "hearing_impaired"
         role, _original = role_of(evidence, "subtitle")
-        lang = language((rendition or {}).get("LANGUAGE") or source.get("language") or raw_key.split("-")[0])
+        declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
+        if not declared_language:
+            # The extractor may keep the rendition language only in the key and append its subtitle role.
+            regional = re.fullmatch(r"([A-Za-z]{2,3}[-_](?:[A-Za-z]{2}|[0-9]{3}))"
+                                    r"(?:-(?:forced|(?i:acc|sdh|stsm|sme|mal)))?", raw_key)
+            declared_language = regional[1] if regional else raw_key.partition("-")[0]
+        lang = language(declared_language)
         if role == "hearing_impaired":
             excluded.append({"kind": "subtitle", "id": f"{lang}-acc", "role": role})
             continue
