@@ -108,7 +108,8 @@ assert_array_not_contains() {
 
 assert_diagnostic_question() {
     (($# == 3)) || return 2
-    local arguments_text=''
+    local argument
+    local -a question_texts=()
     local question_log=$1
     local expected_message=$2
     local label=$3
@@ -121,10 +122,17 @@ assert_diagnostic_question() {
         "${label} View log action"
     assert_array_contains question_arguments '--cancel-label=Close' \
         "${label} Close action"
-    arguments_text=$(printf '%s\n' "${question_arguments[@]}")
-    assert_text_contains "${arguments_text}" "${expected_message}" \
+    # The GUI emits each value-bearing question option as one --name=value
+    # argument. Only the --text value describes the body shown to the user.
+    for argument in "${question_arguments[@]}"; do
+        if builtin test "${argument#--text=}" != "${argument}"; then
+            question_texts+=("${argument#--text=}")
+        fi
+    done
+    assert_equals 1 "${#question_texts[@]}" "${label} exactly one question text"
+    assert_text_contains "${question_texts[0]}" "${expected_message}" \
         "${label} user-facing message"
-    assert_text_contains "${arguments_text}" 'Select View log to inspect' \
+    assert_text_contains "${question_texts[0]}" 'Select View log to inspect' \
         "${label} identifies the available diagnostic action"
 }
 

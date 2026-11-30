@@ -1240,6 +1240,7 @@ EOF_MISSING_FINAL_ENGINE
 
     outside_result_path="${TEST_ROOT}/independent-outside.webm"
     printf 'foreign independent media\n' >"${outside_result_path}"
+    final_result_question_log="${TEST_ROOT}/independent-outside-result-question.bin"
     prepare_argument_log 'gui-independent-outside-result'
     assert_status 1 'GUI itself rejects a successful engine outside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \

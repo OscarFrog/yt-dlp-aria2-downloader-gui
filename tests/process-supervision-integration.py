@@ -518,6 +518,48 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(saved.exists(), case != 'clear')
                 self.assertEqual(missing.exists(), case == 'clear')
 
+    def test_observer_cli_preserves_snapshot_and_shutdown_errors(self):
+        for block_record in (False, True):
+            for fail_close in (False, True):
+                with self.subTest(record=block_record, close=fail_close), tempfile.TemporaryDirectory() as root:
+                    evidence = Path(root)
+                    record = evidence / 'processes-current.json'
+                    stop = evidence / 'stop'
+                    stop.touch()
+                    session = evidence / 'session'
+                    session.write_text('111\n')
+                    if block_record:
+                        record.mkdir()
+                    close_error = observer.ObservationError(errno.EIO)
+                    state = {'monotonic_ns': 19, 'live': {}, 'url_in_argv': []}
+                    argv = ['observer', root, str(stop), str(session), str(evidence / 'viewer')]
+                    with mock.patch.object(sys, 'argv', argv), \
+                            mock.patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(b'fixture\n'))), \
+                            mock.patch.object(observer, 'Observer', autospec=True) as factory:
+                        watcher = factory.return_value
+                        watcher.sample.return_value = state
+                        if fail_close:
+                            watcher.close.side_effect = close_error
+                        if block_record:
+                            with self.assertRaises(IsADirectoryError) as caught:
+                                observer.main()
+                            self.assertEqual(caught.exception.errno, errno.EISDIR)
+                            self.assertEqual(Path(caught.exception.filename2), record)
+                            self.assertEqual(getattr(caught.exception, '__notes__', []),
+                                             ['Observer shutdown also failed'] if fail_close else [])
+                            self.assertTrue(record.is_dir())
+                        elif fail_close:
+                            with self.assertRaises(observer.ObservationError) as caught:
+                                observer.main()
+                            self.assertIs(caught.exception, close_error)
+                        else:
+                            observer.main()
+                        factory.assert_called_once_with('fixture')
+                        self.assertEqual(watcher.method_calls, [mock.call.claim(111), mock.call.sample(), mock.call.close()])
+                    self.assertEqual(json.loads((evidence / 'process-topology.jsonl').read_text()), state)
+                    if not block_record:
+                        self.assertEqual(json.loads(record.read_text()), state)
+
     def test_observer_build_directory_close_preserves_the_build_verdict(self):
         module_spec = importlib.util.spec_from_file_location('observer_build_case', PROJECT / 'tests/observer_build.py')
         module = importlib.util.module_from_spec(module_spec)
@@ -2802,12 +2844,12 @@ assert_no_residual_processes "$2" "$2/stop"
     def test_observer_final_sample_follows_the_stop_request(self):
         source = (PROJECT / 'tests/process-observer.py').read_text()
         before = '                stopping = args.stop.exists()\n'
-        after = '                if stopping:\n                    return\n'
+        after = '                if stopping:\n                    break\n'
         self.assertEqual(source.count(before), 1)
         self.assertEqual(source.count(after), 1)
         premature = self.root / 'premature-final-observer.py'
         premature.write_text(source.replace(
-            after, '                if args.stop.exists():\n                    return\n'))
+            after, '                if args.stop.exists():\n                    break\n'))
         harness = self.root / 'final-observer-harness.sh'
         harness.write_text((PROJECT / 'tests/zenity-real-session-qualification.sh')
                            .read_text().rsplit('\nmain "$@"', 1)[0])
@@ -5535,6 +5577,9 @@ os.write(1, b"complete")
             self.assertNotIn(b'Traceback', result.stderr)
 
     def test_descendant_holding_stderr_delays_completion_until_eof(self):
+        # Removing the hold also releases a late descendant during fixture cleanup.
+        hold = self.root / 'hold'
+        hold.touch(exist_ok=False)
         child = self.root / 'descendant.py'
         child.write_text('''import os, time
 from pathlib import Path
@@ -5545,7 +5590,7 @@ if os.fork():
     os._exit(23)
 os.close(1)
 (root / "child-ready").write_text("yes")
-while not (root / "release").exists():
+while (root / "hold").exists():
     time.sleep(.01)
 os.write(2, b"PRIVATE_DESCENDANT\\n")
 os._exit(0)
@@ -5567,14 +5612,15 @@ os._exit(0)
             while time.monotonic() < observation_end:
                 self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
                 time.sleep(.01)
-            (self.root / 'release').touch()
+            self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
+            hold.unlink()
             out, err = p.communicate(timeout=5)
             self.assertEqual(p.returncode, 23)
             self.assertEqual(out, b'')
             self.assertIn(b'[YTDLP_DIAGNOSTIC]', err)
             self.assertNotIn(b'PRIVATE_', err)
         finally:
-            (self.root / 'release').touch()
+            hold.unlink(missing_ok=True)
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGKILL)
             p.communicate(timeout=5)

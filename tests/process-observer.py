@@ -628,9 +628,16 @@ def main():
                 temporary.write_text(json.dumps(state))
                 os.replace(temporary, args.evidence / 'processes-current.json')
                 if stopping:
-                    return
+                    break
                 time.sleep(0.05)
-    finally:
+    except BaseException as primary:
+        try:
+            observer.close()
+        except OSError as secondary:
+            if secondary is not primary:
+                primary.add_note('Observer shutdown also failed')
+        raise
+    else:
         observer.close()
 
 

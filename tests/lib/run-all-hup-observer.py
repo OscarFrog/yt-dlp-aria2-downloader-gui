@@ -231,8 +231,10 @@ class HupObserver:
         events = []
         try:
             content = read_bounded(self.trace_path, 16384).decode("ascii")
-            for line in content.splitlines():
-                fields = line.split()
+            if not content.endswith("\n"):
+                raise ValueError("incomplete observation")
+            for line in content[:-1].split("\n"):
+                fields = line.split(" ")
                 if (len(fields) != 8 or fields[0] not in EVENTS
                         or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{2}", fields[1])
                         or not re.fullmatch(r"[0-9]{1,10}", fields[2]) or int(fields[2]) != self.pid
@@ -288,7 +290,10 @@ def check_contract(project: Path, test_root: Path) -> None:
 
     sentinel = b"SYNTHETIC-PRIVATE-HUP-OBSERVER-CANARY"
     for value in (b"", sentinel, b"\xff" + sentinel, b"x" * 16385,
-                  valid.encode() * 11, valid.replace(" 129\n", " 999\n").encode()):
+                  valid.encode() * 11, valid.replace(" 129\n", " 999\n").encode(),
+                  valid.encode()[:-1], valid.encode()[:-2], valid.replace("\n", "\v", 1).encode(),
+                  valid[:-1].encode() + b"\r\n", valid.replace(" ", "\v", 1).encode(),
+                  valid.replace(" ", "\t", 1).encode(), valid.replace(" ", "  ", 1).encode()):
         observer.errors = []
         observer.trace_path.write_bytes(value)
         if observer.complete():

@@ -240,6 +240,36 @@ fi
                     else:
                         self.assertEqual(result.stderr, b'')
 
+    def test_diagnostic_question_binds_both_messages_to_the_dialog_text(self):
+        message = 'The completion dialog timed out.'
+        notice = 'Select View log to inspect the sanitized diagnostic.'
+        text = f'{message}\n\n{notice}'
+        capture = self.base / 'question.bin'
+        for fields, failure in (
+            (('--icon=dialog-warning', f'--text={text}'), ''),
+            ((f'--icon={message}', f'--text=Other.\n\n{notice}'), 'user-facing message'),
+            ((f'--icon={notice}', f'--text={message}'), 'identifies the available diagnostic action'),
+            ((f'--title={text}',), 'exactly one question text'),
+            ((f'--text={text}', '--text=Other.'), 'exactly one question text'),
+            ((f'--TEXT={text}',), 'exactly one question text'),
+        ):
+            with self.subTest(fields=fields):
+                argv = ('--question', '--ok-label=View log', '--cancel-label=Close', *fields)
+                capture.write_bytes(b''.join(arg.encode() + b'\0' for arg in argv))
+                result = self.shell("""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+shopt -s nocasematch
+assert_diagnostic_question "${CAPTURE}" "${MESSAGE}" probe
+printf '%s\\n' accepted
+""", env={'CAPTURE': str(capture), 'MESSAGE': message})
+                self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
+                self.assertEqual(result.stdout, '' if failure else 'accepted\n')
+                if failure:
+                    self.assertIn(f'FAIL: probe {failure}', result.stderr)
+                else:
+                    self.assertEqual(result.stderr, '')
+
     def test_mock_profile_radiolist_requires_uppercase_selection_states(self):
         for setting in ('-s', '-u'):
             for idx, (first, second, reason) in enumerate((
