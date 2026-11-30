@@ -136,6 +136,8 @@ parse_arguments() {
     normalize_count "${raw_runs}" 100 'repetition count' RUNS
     normalize_count "${raw_jobs}" 32 'repetition concurrency' JOBS
     ((JOBS <= RUNS)) || JOBS=${RUNS}
+    # Count UTF-8 characters consistently and restore the caller’s locale on return.
+    local LC_ALL=C.UTF-8
     if [[ -z ${LABEL} || ${LABEL} == *$'\n'* || ${LABEL} == *$'\r'* ||
         ${#LABEL} -gt 160 ]]; then
         printf 'Error: --label must be one non-empty line of at most 160 characters.\n' >&2

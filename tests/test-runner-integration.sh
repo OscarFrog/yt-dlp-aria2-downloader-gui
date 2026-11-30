@@ -454,6 +454,7 @@ PY_ORDINARY_DESCENDANTS
 
 test_parallel_repeat_runner() {
     local barrier_root="${TEST_RUNNER_LOG_DIR}/repeat-barrier"
+    local test_locale label receipt
 
     assert_status 64 'repeat runner rejects an invalid termination grace override' \
         env YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=0 \
@@ -471,6 +472,24 @@ test_parallel_repeat_runner() {
         --runs 0001 --jobs 0001 -- bash -c 'exit 0'
 
     mkdir -p -- "${barrier_root}"
+    printf -v label '%160s' ''
+    label=${label// /é}
+    for test_locale in C C.UTF-8; do
+        receipt="${barrier_root}/locale-${test_locale}"
+        # The child records its inherited locale after the runner admits the label.
+        # shellcheck disable=SC2016
+        assert_status 0 'repeat runner admits 160 Unicode characters' \
+            env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+            --runs 1 --label "${label}" -- bash -c 'printf "%s\n" "$LC_ALL" >"$1"' bash "${receipt}"
+        cmp -s -- "${receipt}" <(printf '%s\n' "${test_locale}") \
+            || fail 'The repeat child must inherit its original locale.'
+        assert_status_split 2 'repeat runner rejects 161 Unicode characters' \
+            env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+            --runs 1 --label "${label}é" -- touch -- "${receipt}-invalid"
+        assert_text_contains "${ASSERT_STDERR}" 'one non-empty line of at most 160 characters' \
+            'repeat runner reports the label limit'
+        [[ ! -e ${receipt}-invalid ]] || fail 'The repeat runner launched the rejected label.'
+    done
     # The nested Bash child, not this test shell, expands the repeat metadata.
     # shellcheck disable=SC2016
     assert_status_split 17 'parallel repeat runner preserves ordered failures' \
