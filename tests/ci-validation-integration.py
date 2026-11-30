@@ -837,7 +837,7 @@ retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbb
 select_latest_successful_schedule() { printf '%s' "$1"; }
 assert_schedule_fresh() { return 0; }
 python3() {
-    printf '%s\0' "$@" >>"${CHECK_ARGV}" || return 99
+    printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
     printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
     return "${CHECK_STATUS}"
 }
@@ -856,7 +856,7 @@ fi
                                         capture_output=True, timeout=10, check=False)
                 self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
                 self.assertEqual(journal.read_bytes().split(b"\0"),
-                                 [b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                                 [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
                                   b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
                                  "Wrong scheduled verifier argv")
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
