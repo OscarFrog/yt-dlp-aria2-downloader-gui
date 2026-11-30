@@ -396,24 +396,26 @@ class ObservationFailureTests(unittest.TestCase):
         channel.lock = native.threading.Lock()
         channel.process = mock.Mock()
 
-        def reply(value):
+        @contextmanager
+        def reply(command, value):
+            channel.process.reset_mock()
             channel.process.stdout.readline.return_value = json.dumps({'ok': value}).encode() + b'\n'
+            yield
+            channel.process.stdin.write.assert_called_once_with(command.encode('ascii') + b'\n')
+            channel.process.stdin.flush.assert_called_once_with()
+            channel.process.stdout.readline.assert_called_once()
 
         commands = ('TOKEN 27 41', 'QUIESCENT 27 5', 'REGISTER 27 5', 'ROOT 27 5', 'CHILD 27 5')
         acknowledgements = ('INIT 41 0', 'LEAF fixture')
         for command in (*commands, *acknowledgements):
             for invalid in (None, 0, 1, 'false', [], {}):
-                with self.subTest(command=command, payload=type(invalid).__name__, value=invalid):
-                    reply(invalid)
+                with self.subTest(command=command, payload=type(invalid).__name__, value=invalid), reply(command, invalid):
                     with self.assertRaises(native.ObservationError) as caught:
                         channel.request(command)
                     self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
-                    channel.process.stdin.write.assert_called_with(command.encode('ascii') + b'\n')
-            with self.subTest(command=command, value=True):
-                reply(True)
+            with self.subTest(command=command, value=True), reply(command, True):
                 self.assertIs(channel.request(command), True)
-            with self.subTest(command=command, value=False):
-                reply(False)
+            with self.subTest(command=command, value=False), reply(command, False):
                 if command in commands:
                     self.assertIs(channel.request(command), False)
                 else:
@@ -429,16 +431,15 @@ class ObservationFailureTests(unittest.TestCase):
         with mock.patch.object(module, 'identity', return_value=row) as identity, \
                 mock.patch.object(native, '_utility', return_value=channel):
             for value, expected in ((False, False), (True, True), ('false', None)):
-                with self.subTest(verdict=value):
-                    reply(value)
+                with self.subTest(verdict=value), reply('QUIESCENT 27 5', value):
+                    identity.reset_mock()
                     if expected is None:
                         with self.assertRaises(native.ObservationError) as refusal:
                             witness.quiescent()
                         self.assertEqual((refusal.exception.errno, refusal.exception.origin), (errno.EIO, 'protocol'))
                     else:
                         self.assertIs(witness.quiescent(), expected)
-                    identity.assert_called_with(27)
-                    channel.process.stdin.write.assert_called_with(b'QUIESCENT 27 5\n')
+                    identity.assert_called_once_with(27)
 
     def test_hls_cancellation_requires_observed_absence_of_publication(self):
         module = ProcessTests.hls_witness_module()
