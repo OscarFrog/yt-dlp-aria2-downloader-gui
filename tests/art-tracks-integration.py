@@ -1643,6 +1643,21 @@ class PrivateHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(ARTE.ArteError, "duplicate"):
                 ARTE.read_json(path)
 
+    def test_private_json_requires_finite_decimals_at_every_depth(self):
+        with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
+            path = Path(directory) / "state.json"
+            ARTE.write_json(path, {"values": [sys.float_info.max, -1.25, 2**60 + 1]})
+            expected = [sys.float_info.max, -1.25, 2**60 + 1]
+            values = ARTE.read_json(path)["values"]
+            self.assertEqual(values, expected)
+            self.assertIs(type(values[2]), int)
+            for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN"):
+                with self.subTest(literal=literal):
+                    path.write_text('{"values":[{"value":' + literal + '}]}')
+                    with self.assertRaises(ARTE.ArteError) as caught:
+                        ARTE.read_json(path)
+                    self.assertEqual(str(caught.exception), "Input contains a nonfinite number")
+
     def test_options_reject_free_shell_or_yt_dlp_commands(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
             path = Path(directory) / "options.json"

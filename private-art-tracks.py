@@ -159,9 +159,13 @@ def read_json(path: str | Path) -> dict:
                 raise ArteError("Input contains duplicate object keys")
             result[key] = value
         return result
+    def finite_number(literal: str) -> float:
+        number = float(literal)
+        if not math.isfinite(number):
+            raise ArteError("Input contains a nonfinite number")
+        return number
     try:
-        value = json.loads(payload, object_pairs_hook=pairs,
-                           parse_constant=lambda _value: (_ for _ in ()).throw(ArteError("Input contains a nonfinite number")))
+        value = json.loads(payload, object_pairs_hook=pairs, parse_float=finite_number, parse_constant=finite_number)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise ArteError("Input is not valid bounded JSON") from error
     if not isinstance(value, dict):
