@@ -2912,39 +2912,60 @@ def make_stage(launcher: pathlib.Path, stage_name: str) -> pathlib.Path:
 
 launcher = test_root / "different-mount"
 stage = make_stage(launcher, ".install.0123456789abcdef01234567")
-launcher_fd = os.open(launcher, module.directory_open_flags())
-parent_identity = os.fstat(launcher_fd)
+parent_identity, stage_identity = launcher.stat(), stage.stat()
+observed_roles: set[str] = set()
 original_mount_id = module.descriptor_mount_id
 
 
-def mismatched_mount_id(descriptor: int) -> int:
+def observe_mount_role(descriptor: int) -> str:
     identity = os.fstat(descriptor)
-    if (
-        identity.st_dev == parent_identity.st_dev
-        and identity.st_ino == parent_identity.st_ino
-    ):
-        return 100
-    return 101
+    if os.path.samestat(identity, parent_identity):
+        role = "parent"
+    elif os.path.samestat(identity, stage_identity):
+        role = "stage"
+    else:
+        raise AssertionError("mount observation used an unrelated descriptor")
+    observed_roles.add(role)
+    return role
 
 
+def mismatched_mount_id(descriptor: int) -> int:
+    return 100 if observe_mount_role(descriptor) == "parent" else 101
+
+
+launcher_fd = os.open(launcher, module.directory_open_flags())
 module.descriptor_mount_id = mismatched_mount_id
 try:
     module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)
+if observed_roles != {"parent", "stage"}:
+    raise AssertionError("different-mount comparison was not exercised on both directories")
 if not (stage / "launch").is_symlink():
     raise SystemExit(1)
 
 launcher = test_root / "unknown-mount"
 stage = make_stage(launcher, ".install.Ab12Cd34")
+parent_identity, stage_identity = launcher.stat(), stage.stat()
+observed_roles.clear()
+
+
+def unknown_mount_id(descriptor: int) -> None:
+    observe_mount_role(descriptor)
+    return None
+
+
 launcher_fd = os.open(launcher, module.directory_open_flags())
-module.descriptor_mount_id = lambda _descriptor: None
+module.descriptor_mount_id = unknown_mount_id
 try:
     module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)
+# Either unknown operand is sufficient to preserve the stage.
+if not observed_roles:
+    raise AssertionError("unknown-mount observation was not exercised on a fixture directory")
 if not (stage / "launch").is_symlink():
     raise SystemExit(1)
 PYTHON_STALE_MOUNTS
