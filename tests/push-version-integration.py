@@ -289,9 +289,11 @@ class PushVersionTests(unittest.TestCase):
         previous = os.getcwd()
         try:
             os.chdir(self.repo)
-            with patch.object(CHECK, "remote_catalog", return_value=({"refs/heads/feature": "a" * 40}, (2, 3, 12))):
+            advertised = {"refs/heads/main": oid, "refs/heads/feature": "a" * 40}
+            with patch.object(CHECK, "remote_catalog", autospec=True, return_value=(advertised, (2, 3, 12))) as catalog:
                 with self.assertRaisesRegex(CHECK.CheckError, "changed during"):
                     CHECK.check_hook("origin", f"refs/heads/feature {oid} refs/heads/feature {'0' * 40}\n".encode())
+                catalog.assert_called_once_with("origin", {"refs/heads/feature"})
         finally:
             os.chdir(previous)
 
