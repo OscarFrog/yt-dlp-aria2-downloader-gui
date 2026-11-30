@@ -133,7 +133,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 return [{'title': f'qualification:{label}:progress'}]
             return []
 
-        def progress_action(self, label, _action):
+        def progress_action(self, label, action):
+            if action != 'cancel':
+                note('unsupported-progress-action', label=label)
+                raise ValueError('The terminal witness models only progress cancellation')
             if case == 'race-missing-remux' and label == 'cancel-success-race-00':
                 note('unexpected-progress-action', label=label)
             process = processes[label]

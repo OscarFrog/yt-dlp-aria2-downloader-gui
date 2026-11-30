@@ -3494,6 +3494,20 @@ class TerminalVerdictTests(unittest.TestCase):
             if name.endswith('main-return.json'):
                 self.assertEqual(record['returned'], 0 if passed else 1)
 
+    def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
+        source = DRIVER.read_text()
+        call = "session.progress_action(label, 'cancel')"
+        self.assertIn(call, source)
+        with tempfile.TemporaryDirectory(prefix='terminal-action-') as temporary:
+            target = Path(temporary) / DRIVER.name
+            target.write_text(source.replace(call, "session.progress_action(label, 'unknown-fixture-action')"))
+            result = self.run_terminal('zenity', 'clean', target)
+        self.assert_terminal_verdict(result, False)
+        refusals = [event for event in result['events'] if event['kind'] == 'unsupported-progress-action']
+        self.assertEqual(refusals, [dict(kind='unsupported-progress-action', label='cancel-transfer')])
+        before = result['artifacts']['private/cancel-transfer.fault-before-rescue.json']
+        self.assertEqual(before['child'], dict(state='running', status=None))
+
     def test_missing_current_remux_prevents_cancel_and_preserves_pre_rescue_status(self):
         label = 'cancel-success-race-00'
         result = self.run_terminal('zenity', 'race-missing-remux')
