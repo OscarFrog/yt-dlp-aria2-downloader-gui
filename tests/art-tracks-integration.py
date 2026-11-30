@@ -104,6 +104,41 @@ class CatalogueTests(unittest.TestCase):
     def apply(self, catalogue, selection):
         return ARTE.apply_selection(self.plan, catalogue, selection, fetch=self.fetch)
 
+    def test_master_header_must_be_a_complete_first_line(self):
+        master = self.resources[MASTER]
+        for header, first_separator in ((b"#EXTM3U-suffix", b"\n"), (b"#EXTM3U:x", b"\n"),
+                                        (b"#EXTM3U ", b"\n"), (b"#EXTM3U", b"\r")):
+            with self.subTest(header=header, first_separator=first_separator):
+                self.resources[MASTER] = header + first_separator + master.split(b"\n", 1)[1]
+                fetch = FakeFetch(self.resources)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+                    ARTE.build_catalogue(self.plan, fetch)
+                self.assertEqual(fetch.calls, [MASTER])
+
+    def test_master_comments_remain_on_their_hls_line(self):
+        master = self.resources[MASTER]
+        for terminator in (b"\n", b"\r\n"):
+            for separator in ("\u2028", "\u2029"):
+                with self.subTest(terminator=terminator, separator=separator):
+                    comment = f"# commentaire{separator}#EXT-X-MEDIA:ordinary prose".encode("utf-8")
+                    self.resources[MASTER] = master.replace(b"\n", terminator) + comment + terminator
+                    fetch = FakeFetch(self.resources)
+                    catalogue = ARTE.build_catalogue(self.plan, fetch)
+                    selection = ARTE.choose(catalogue, "original-fr")
+                    self.assertEqual((selection["audio"], selection["subtitles"]), (["ja"], ["fr"]))
+                    self.assertEqual(fetch.calls, [MASTER])
+
+    def test_hls_text_counts_only_physical_hls_lines(self):
+        with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+            ARTE.hls_text(b"#EXTM3U\n# one\r# two")
+        for end in ("", "\n"):
+            with self.subTest(end=end):
+                last = "# commentaire\u2028suite"
+                limit = "#EXTM3U\n" + "#\r\n" * 32766 + last
+                self.assertEqual(ARTE.hls_text((limit + end).encode("utf-8")), limit + end)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+                    ARTE.hls_text((limit + "\n#" + end).encode("utf-8"))
+
     def test_nontext_video_format_id_is_refused_before_assembly(self):
         video = self.plan["requested_downloads"][0]["requested_formats"][0]
         for value in (17, True, None):

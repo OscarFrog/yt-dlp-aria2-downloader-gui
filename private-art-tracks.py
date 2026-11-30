@@ -381,7 +381,10 @@ def hls_text(payload: bytes) -> str:
         value = payload.decode("utf-8-sig")
     except UnicodeError as error:
         raise ArteError("Manifest is not UTF-8") from error
-    if not value.startswith("#EXTM3U") or len(value.splitlines()) > 32768:
+    # HLS uses LF or CRLF. Unicode separators in metadata are ordinary text.
+    line_count = value.count("\n") + (not value.endswith("\n"))
+    if (not re.match(r"#EXTM3U(?:\r?\n|\Z)", value) or re.search(r"\r(?!\n)", value)
+            or line_count > 32768):
         raise ArteError("Source is not a bounded HLS manifest")
     return value
 
@@ -633,7 +636,8 @@ def build_catalogue(plan: dict, fetch=None) -> dict:
     renditions = {"audio": [], "subtitle": []}
     origins = {}
     for url, master_headers in masters.items():
-        for line in hls_text(fetch(url, master_headers, MAX_MANIFEST)).splitlines():
+        manifest = hls_text(fetch(url, master_headers, MAX_MANIFEST))
+        for line in manifest.replace("\r\n", "\n").split("\n"):
             if not line.startswith("#EXT-X-MEDIA:"):
                 continue
             attrs = attributes(line.partition(":")[2])
