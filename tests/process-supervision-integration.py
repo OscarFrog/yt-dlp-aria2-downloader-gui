@@ -1069,19 +1069,21 @@ class ObservationFailureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '^Invalid public registered group alias$'):
                     observer.copy_identity_export(dict(expected, group='g1', task=None))
 
-    def test_failed_snapshot_in_gui_and_hls_collects_owned_children(self):
+    def test_failed_gui_identity_and_hls_snapshot_collect_owned_children(self):
+        gui = 'test_gui_kill_before_pgid_registration_preserves_child_owner'
         scenarios = (
-            ('test_gui_kill_before_pgid_registration_preserves_child_owner', ('ready', 'owner')),
-            ('test_hls_cancellation_late_inventory_mutation_is_detected', ('ready', 'orphan')),
+            (gui, ('ready', 'owner'), 'owner'),
+            (gui, ('ready', 'owner'), 'ready'),
+            ('test_hls_cancellation_late_inventory_mutation_is_detected', ('ready', 'orphan'), None),
         )
-        for method, markers in scenarios:
-            with self.subTest(method=method), ExitStack() as resources:
+        for method, markers, target in scenarios:
+            with self.subTest(method=method, target=target), ExitStack() as resources:
                 case = ProcessTests(method)
                 case.setUp()
                 resources.callback(case.doCleanups)
                 client = observer
                 snapshot_refusal_due = True
-                if 'hls' in method:
+                if target is None:
                     module = case.hls_witness_module()
                     client = module.observer
                     resources.enter_context(mock.patch.object(case, 'hls_witness_module', return_value=module))
@@ -1097,21 +1099,28 @@ class ObservationFailureTests(unittest.TestCase):
                         module.CancellationWitness, 'verify_completed', new=refuse_terminal_snapshot))
                 public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat',
                               phase='query', source='unknown')
-                first = client.ObservationError(errno.EIO, dict(public, pid=1, start=2, tid=1, task_start=2))
+                first = (client.ObservationError(errno.EIO, dict(public, pid=1, start=2, tid=1, task_start=2),
+                                                 origin='native') if target is None else
+                         client.ObservationError(errno.EIO, origin='transport'))
                 original = client._Connection.request
                 descriptors = []
+                refused = []
 
                 def refuse_once(connection, command):
                     nonlocal snapshot_refusal_due
-                    if command == 'SNAPSHOT' and not descriptors:
+                    relevant = (command == 'SNAPSHOT' if target is None else
+                                (case.root / 'checked').exists() and
+                                command == f"STAT {int((case.root / target).read_text())}")
+                    if relevant and not descriptors:
                         pids = [process.pid for process in case.processes]
                         pids.extend(int((case.root / marker).read_text()) for marker in markers)
                         for pid in pids:
                             descriptor = os.pidfd_open(pid)
                             descriptors.append(descriptor)
                             resources.callback(os.close, descriptor)
-                    if command == 'SNAPSHOT' and snapshot_refusal_due:
+                    if relevant and snapshot_refusal_due:
                         snapshot_refusal_due = False
+                        refused.append(command)
                         raise first
                     return original(connection, command)
 
@@ -1120,11 +1129,15 @@ class ObservationFailureTests(unittest.TestCase):
                         with self.assertRaises(client.ObservationError) as raised:
                             getattr(case, method)()
                     self.assertIs(raised.exception, first)
-                    self.assertEqual([json.loads(note) for note in first.__notes__],
-                                     [dict(snapshot_failure=public)])
-                    if 'gui' in method:
+                    if target is None:
+                        self.assertEqual(refused, ['SNAPSHOT'])
+                        self.assertEqual([json.loads(note) for note in first.__notes__],
+                                         [dict(snapshot_failure=public)])
+                    else:
+                        self.assertEqual(refused, [f"STAT {int((case.root / target).read_text())}"])
+                        self.assertFalse(getattr(first, '__notes__', []))
                         self.assertEqual(case.processes[0].returncode, 0,
-                                         'GUI launcher must collect its child after the refused snapshot')
+                                         'GUI launcher must collect its child after the refused observation')
                 finally:
                     case.tearDown()
                 self.assertEqual(len(descriptors), 3)
@@ -4416,15 +4429,32 @@ wait "$WORKER_PID"
             self.wait_file('gui-ready', process)
             child_pid = int(self.wait_file('ready', process))
             owner_pid = int(self.wait_file('owner', process))
+            descriptors = []
+            for pid in (owner_pid, child_pid):
+                descriptor = os.pidfd_open(pid)
+                self.addCleanup(os.close, descriptor)
+                descriptors.append(descriptor)
+
+            def live_generations():
+                owner = observer.current_process(owner_pid)
+                consumer = observer.current_process(child_pid)
+                self.assertIsNotNone(owner, 'registered owner disappeared')
+                self.assertIsNotNone(consumer, 'registered consumer disappeared')
+                self.assertEqual((owner['parent'], owner['group'], owner['session']),
+                                 (process.pid, process.pid, process.pid), 'owner left the GUI topology')
+                self.assertEqual((consumer['parent'], consumer['group'], consumer['session']),
+                                 (owner_pid, child_pid, child_pid), 'consumer left the owner topology')
+                self.assertNotIn(owner['state'], ('Z', 'X', 'x', 'T', 't'))
+                self.assertNotIn(consumer['state'], ('Z', 'X', 'x'))
+                return owner['start'], consumer['start']
+
+            before = live_generations()
             process.send_signal(signal.SIGUSR1)
             self.wait_file('checked', process)
-            current = observer.snapshot()
-            self.assertIn(owner_pid, current, 'GUI killed the registered owner before PGID recovery')
-            self.assertNotIn(current[owner_pid]['state'], ('Z', 'X', 'T', 't'))
-            self.assertIn(child_pid, current)
-            self.assertNotIn(current[child_pid]['state'], ('Z', 'X'))
+            self.assertEqual(live_generations(), before, 'a registered process generation changed')
             self.assertTrue(any(path.resolve() == self.root / 'resource'
                                 for path in Path(f'/proc/{child_pid}/fd').iterdir()))
+            self.assertFalse(select.select(descriptors, [], [], 0)[0], 'a registered process exited')
         except BaseException as primary:
             # Release the private barrier so the launcher can wait for its own
             # child. A failing sample remains the verdict even if all exit.

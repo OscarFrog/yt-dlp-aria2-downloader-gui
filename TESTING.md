@@ -2716,9 +2716,13 @@ successful wire reply, the Python client also requires the native child's PID
 in the table and checks each canonical positive Linux PID and stat row before
 handing that table to a cancellation witness. A malformed success is a
 protocol error (`EIO`).
-The system operations retain
-their own labels. The GUI registration and detached HLS regressions exercise
-this failure path with owned children and check collection through held pidfds.
+The system operations retain their own labels. The detached HLS regression
+exercises a refused census and checks collection through held pidfds. The GUI
+registration test checks its two announced processes directly before and after
+the signal. It verifies both generations, their parent, group and session,
+the consumer's open resource and both live pidfds. A refused post-signal STAT
+for either process remains the test error even if releasing the fixture then
+lets the launcher collect its child normally.
 
 Before opening a sampled leader's cmdline, the observer polls the pidfd bound
 to that group's generation. A terminal event at this point increments
