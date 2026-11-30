@@ -5513,6 +5513,7 @@ class YtdlpDiagnosticFixture(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ytdlp-diagnostics-')
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', PROJECT / 'download-video.sh')).read_text()
         self.source = source[source.index('run_supervised_ytdlp() {'):source.index('\nremove_recorded_private_aria2_sensitive_file()')]
@@ -5523,9 +5524,6 @@ run_supervised_command() { "$@"; DOWNLOAD_STATUS=$?; }
 run_supervised_ytdlp "$@"
 exit "$DOWNLOAD_STATUS"
 ''')
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def run_pipeline(self, payload, status=23, wrapper=None, memory_limit=False):
         import resource
@@ -5852,6 +5850,7 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
                 pass
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -5887,7 +5886,6 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
                     self.assertIn(category, result.stderr)
         finally:
             server.shutdown()
-            server.server_close()
             thread.join(5)
 
 
