@@ -748,6 +748,39 @@ class EvidenceTests(unittest.TestCase):
         selected['status'] = False
         self.reject(row)
 
+    def test_completion_choices_require_the_attributed_dialog_and_integer_status(self):
+        question_error = 'completion choice does not match the attributed question'
+        entry_error = 'Second entry did not cancel cleanly'
+        for scenario in ('new-download', 'open-folder'):
+            baseline = evidence(scenario)
+            CHECK.validate_scenario(baseline)
+            changes = [
+                ('window-mapped', 'question', 'title', 'qualification:foreign:question', question_error),
+                ('dialog-result', 'question', 'title', 'qualification:foreign:question', question_error),
+                ('dialog-result', 'question', 'dialog', 'entry', question_error),
+            ]
+            if scenario == 'new-download':
+                changes.extend([
+                    ('window-mapped', 'entry', 'title', 'qualification:foreign:entry',
+                     'New download did not causally open a fresh real entry'),
+                    ('dialog-result', 'entry', 'title', 'qualification:foreign:entry', entry_error),
+                    ('dialog-result', 'entry', 'status', True, entry_error),
+                    ('dialog-result', 'entry', 'status', 1.0, entry_error),
+                ])
+            else:
+                changes.extend([
+                    ('dialog-result', 'question', 'status', False, 'causal Open folder button action'),
+                    ('dialog-result', 'question', 'status', 0.0, 'causal Open folder button action'),
+                ])
+            for kind, dialog, field, value, reason in changes:
+                with self.subTest(scenario=scenario, kind=kind, dialog=dialog, field=field, value=value):
+                    row = copy.deepcopy(baseline)
+                    target, = [item for item in row['events']
+                               if item['event'] == kind and item.get('dialog') == dialog]
+                    target[field] = value
+                    with self.assertRaisesRegex(ValueError, reason):
+                        CHECK.validate_scenario(row)
+
     def test_open_folder_preserves_the_viewer_until_gui_exit(self):
         for mutation in ('wrong-destination', 'no-folder', 'no-exit-observation',
                          'premature-close', 'no-close', 'no-selection', 'wrong-location-property',

@@ -256,27 +256,34 @@ def validate_scenario(row):
                     'Published completion was misclassified')
         require(validate_progress_cancel(row, mapped) >= attempt['monotonic_ns'],
                 'Race never attempted a real Cancel action')
+    if scenario not in ('new-download', 'open-folder'):
+        return
+    question_title = f"qualification:{row['label']}:question"
+    selected = [event for event in events if event.get('event') == 'dialog-result' and
+                event.get('selected_action') == scenario]
+    require(len(selected) == 1 and
+            all(event.get('dialog') == 'question' and event.get('title') == question_title
+                for event in (success[0], selected[0])),
+            'The completion choice does not match the attributed question')
     if scenario == 'new-download':
-        selected = [event for event in events if event.get('event') == 'dialog-result' and
-                    event.get('selected_action') == 'new-download']
+        entry_title = f"qualification:{row['label']}:entry"
         entries = [event for event in mapped if event.get('dialog') == 'entry']
-        require(len(selected) == 1 and type(selected[0].get('status')) is int and
-                selected[0]['status'] in (0, 1) and len(entries) == 1 and
+        require(type(selected[0].get('status')) is int and selected[0]['status'] in (0, 1) and
+                len(entries) == 1 and entries[0].get('title') == entry_title and
                 success[0]['monotonic_ns'] < selected[0]['monotonic_ns'] < entries[0]['monotonic_ns'],
                 'New download did not causally open a fresh real entry')
         require(any(event.get('event') == 'dialog-result' and event.get('dialog') == 'entry' and
-                    event.get('status') == 1 and event['monotonic_ns'] > entries[0]['monotonic_ns']
+                    event.get('title') == entry_title and type(event.get('status')) is int and
+                    event['status'] == 1 and event['monotonic_ns'] > entries[0]['monotonic_ns']
                     for event in events), 'Second entry did not cancel cleanly')
-    if scenario == 'open-folder':
+    else:
         folders = [event for event in events if event.get('event') == 'folder-mapped']
         closed = [event for event in events if event.get('event') == 'folder-closed']
         exited = [event for event in events if event.get('event') == 'folder-gui-exited']
-        selected = [event for event in events if event.get('event') == 'dialog-result' and
-                    event.get('selected_action') == 'open-folder']
         require(len(folders) == 1 and folders[0].get('destination_exact') is True and
                 folders[0].get('real_window') is True and folders[0].get('location_property_exact') is True,
                 'Selected destination was not visibly opened')
-        require(len(selected) == 1 and selected[0].get('status') == 0 and
+        require(type(selected[0].get('status')) is int and selected[0]['status'] == 0 and
                 success[0]['monotonic_ns'] < selected[0]['monotonic_ns'] < folders[0]['monotonic_ns'],
                 'Selected folder lacks a causal Open folder button action')
         require(len(exited) == 1 and exited[0].get('viewer_alive') is True and
