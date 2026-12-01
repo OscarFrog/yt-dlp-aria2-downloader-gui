@@ -119,7 +119,8 @@ class DisplayReadinessTests(unittest.TestCase):
 
     def test_display_number_rejects_incomplete_and_invalid_frames(self):
         read_number = self.helper().read_display_number
-        for payload in (b'', b'17', b'not-a-number\n', b'1' * 33 + b'\n'):
+        for payload in (b'', b'17', b'not-a-number\n', b'1' * 33 + b'\n',
+                        b' 17\n', b'17\t\n', b'17\r\n'):
             with self.subTest(payload=payload):
                 reader, writer = os.pipe()
                 try:

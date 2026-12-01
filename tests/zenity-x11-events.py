@@ -41,7 +41,7 @@ def read_display_number(read_fd):
         if not chunk or len(number) >= 32:
             raise RuntimeError('Invalid dedicated Xwayland display')
         number += chunk
-    number = number.strip()
+    number = number[:-1]
     if not number.isdigit():
         raise RuntimeError('Invalid dedicated Xwayland display')
     return number
