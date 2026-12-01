@@ -103,7 +103,7 @@ class ArchiveTests(unittest.TestCase):
         with zipfile.ZipFile(self.archive, "a") as source:
             source.writestr(PREFIX + "../escape", b"unexpected")
         self.check(65, "archive inventory differs from Git tree")
-        self.assertFalse((self.root / "escape").exists())
+        self.assertRaises(FileNotFoundError, (self.root / "escape").lstat)
 
     def test_duplicate_path(self):
         with warnings.catch_warnings():
