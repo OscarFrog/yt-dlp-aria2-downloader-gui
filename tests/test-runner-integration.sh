@@ -806,6 +806,21 @@ test_child_identity_record_bytes() {
         assert_equals "${expected_status}" "${status}" "reject invalid launcher record ${wire}"
         assert_equals 'unchanged' "${stamp}" 'unauthenticated identity is never returned'
     done
+
+    printf '123 456\n' >"${receipt}"
+    chmod 000 -- "${receipt}"
+    if [[ -r ${receipt} ]]; then
+        printf '%s\n' 'SKIP: current credentials can read mode-000 launcher receipts.'
+    else
+        stamp='unchanged'
+        status=0
+        # A complete, inaccessible record cannot justify polling for more bytes.
+        # shellcheck disable=SC2310
+        test_runner_read_child_identity stamp "${receipt}" 123 2>/dev/null || status=$?
+        assert_equals '70' "${status}" 'launcher identity open failed permanently'
+        assert_equals 'unchanged' "${stamp}" 'failed open cannot change the caller identity'
+    fi
+    chmod 600 -- "${receipt}"
 }
 
 test_partial_child_identity_handshake() {

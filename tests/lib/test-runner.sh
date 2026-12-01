@@ -394,8 +394,11 @@ test_runner_read_child_identity() {
 
     [[ ${expected_pid} =~ ^[123456789][0123456789]*$ ]] || return 2
     [[ -f ${identity_file} && ! -L ${identity_file} ]] || return 1
-    IFS=' ' read -r identity_pid identity_start_time identity_trailing \
-        <"${identity_file}" || return 1
+    # An open failure is a harness fault. An opened handoff may still be
+    # awaiting its first complete line. Bash restores fd 3 on either return.
+    {
+        IFS=' ' read -r identity_pid identity_start_time identity_trailing <&3 || return 1
+    } 3<"${identity_file}" || return 70
     [[ ${identity_pid} == "${expected_pid}" &&
         ${identity_start_time} =~ ^[123456789][0123456789]*$ &&
         -z ${identity_trailing} ]] || return 70
