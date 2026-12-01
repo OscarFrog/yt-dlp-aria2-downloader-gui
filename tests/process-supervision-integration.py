@@ -2691,9 +2691,22 @@ runpy.run_path(script, run_name='__main__')
     def test_finish_reaps_only_revalidated_known_children(self):
         gates = set()
 
+        def close_gates(primary=None):
+            first = primary
+            while gates:
+                try:
+                    os.close(gates.pop())
+                except OSError as error:
+                    if first is None:
+                        first = error
+                    else:
+                        first.add_note(f'Orphan fixture pipe close failed: errno={error.errno}')
+            if primary is None and first is not None:
+                raise first
+
         def orphan(marked):
             read_end, write_end = os.pipe()
-            gates.add(write_end)
+            gates.update((read_end, write_end))
             environment = dict(os.environ)
             environment.pop('YTDLP_QUALIFICATION_TOKEN', None)
             if marked:
@@ -2709,6 +2722,7 @@ os._exit(7)
 ''', str(read_end)], pass_fds=(read_end,), start_new_session=True,
                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.processes.append(launcher)
+            gates.remove(read_end)
             os.close(read_end)
             self.assertTrue(select.select([launcher.stdout], [], [], 3)[0])
             pid = int(launcher.stdout.readline())
@@ -2726,9 +2740,7 @@ os._exit(7)
             # A numeric PID in the registry is insufficient: this deliberately
             # stale identity must not grant permission to harvest its status.
             self.observer.known.add((unrelated, unrelated_row['start'] + 1))
-            for fd in tuple(gates):
-                os.close(fd)
-                gates.remove(fd)
+            close_gates()
             for pid in (known, unrelated):
                 deadline = time.monotonic() + 3
                 while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
@@ -2773,8 +2785,7 @@ while Path('/proc/' + sys.argv[1]).exists():
             # Harvest this deliberately excluded witness only after the verdict.
             self.assertEqual(os.waitpid(unrelated, 0)[1], 7 << 8)
         finally:
-            for fd in gates:
-                os.close(fd)
+            close_gates(sys.exception())
 
     def test_observer_detects_orphan_zombie_leader_live_thread(self):
         script = self.thread_fixture()
