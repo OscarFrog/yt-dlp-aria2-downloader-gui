@@ -708,6 +708,8 @@ class ScheduledProofTests(unittest.TestCase):
                 case.run(result)
                 self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
                 self.assertEqual(result.testsRun, 1)
+                self.assertEqual((result.skipped, result.expectedFailures), ([], []))
+                self.assertEqual(case.api.calls.count("actions/runs/600"), 2)
 
     def test_required_weekly_steps_must_each_succeed_exactly_once(self):
         original = copy.deepcopy(self.jobs[1]["steps"])
