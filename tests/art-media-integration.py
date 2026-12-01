@@ -1605,6 +1605,7 @@ if REAL_TOOLS:
                         self.assertLessEqual(position + length, len(payload))
                         frames.append(payload[position + header_length:position + length])
                         position += length
+                    self.assertTrue(frames, "The AAC probe returned no encoded frames")
                     return hashlib.sha256(b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames)).digest()
                 payload = command(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", mapping,
                                    "-c", "copy", *bitstream, "-f", "h264", "-"]).stdout
@@ -1643,8 +1644,10 @@ if REAL_TOOLS:
                     imaginary = sum(value * math.sin(2 * math.pi * frequency * i / 4800)
                                     for i, value in enumerate(samples))
                     powers[frequency] = real * real + imaginary * imaginary
-                self.assertEqual(max(powers, key=powers.get), frequencies[stream["tags"]["language"]],
-                                 "Encoded audio content was associated with the wrong language")
+                expected_frequency = frequencies[stream["tags"]["language"]]
+                self.assertGreater(powers[expected_frequency],
+                                   max(power for frequency, power in powers.items() if frequency != expected_frequency),
+                                   "The expected audio tone was not uniquely strongest")
             observed_texts = []
             for index, stream in enumerate(subtitles):
                 text = command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(final), "-map", f"0:s:{index}",
