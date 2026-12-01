@@ -22,6 +22,27 @@ source "${SCRIPT_DIR}/lib/project-files.sh"
 # shellcheck source=lib/test-runner.sh
 source "${SCRIPT_DIR}/lib/test-runner.sh"
 
+test_completion_record_bytes() {
+    local receipt="${TEST_RUNNER_LOG_DIR}/completion-record" stamp='unchanged' wire status
+
+    for wire in 0 123 9223372036854775807; do
+        printf '%s\n' "${wire}" >"${receipt}"
+        test_runner_read_completion "${receipt}" stamp
+        assert_equals "${wire}" "${stamp}" 'read the complete decimal timestamp'
+    done
+    for wire in '123' '123\x00bogus\n' '1\x0023\n' '123\n4\n' '123\r\n' \
+        '00008\n' '١٢٣\n' '１２３\n' '9223372036854775808\n' '10000000000000000000\n'; do
+        printf '%b' "${wire}" >"${receipt}"
+        stamp='unchanged'
+        status=0
+        # The scheduler will fall back to its independently observed reap time.
+        # shellcheck disable=SC2310
+        test_runner_read_completion "${receipt}" stamp || status=$?
+        assert_equals '70' "${status}" "reject invalid completion record ${wire}"
+        assert_equals 'unchanged' "${stamp}" 'invalid completion time is never returned'
+    done
+}
+
 test_startup_signal_registration_stress() {
     python3 -I -B - "${SCRIPT_DIR}/lib/test-runner.sh" <<'PY_STARTUP_STRESS'
 import json
@@ -747,6 +768,27 @@ BASH_DELAYED_IDENTITY
     then
         fail 'runner accepted or leaked a delayed child identity handshake'
     fi
+}
+
+test_child_identity_record_bytes() {
+    local receipt="${TEST_RUNNER_LOG_DIR}/identity-record" stamp='unchanged' wire status expected_status
+
+    printf '123 456\n' >"${receipt}"
+    test_runner_read_child_identity stamp "${receipt}" 123
+    assert_equals '456' "${stamp}" 'read the start time published for the expected PID'
+    for wire in '123 456' '124 456\n' '123 456\nother\n' '1\x0023 456\n' \
+        '123 456\x00\n' '123  456\n' '123 456 \n' '123 456\r\n' '123 ١٢٣\n' '123 １２３\n'; do
+        printf '%b' "${wire}" >"${receipt}"
+        stamp='unchanged'
+        status=0
+        expected_status=70
+        [[ ${wire} != '123 456' ]] || expected_status=1
+        # Only the incomplete publication is eligible for another read.
+        # shellcheck disable=SC2310
+        test_runner_read_child_identity stamp "${receipt}" 123 || status=$?
+        assert_equals "${expected_status}" "${status}" "reject invalid launcher record ${wire}"
+        assert_equals 'unchanged' "${stamp}" 'unauthenticated identity is never returned'
+    done
 }
 
 test_partial_child_identity_handshake() {
@@ -4333,6 +4375,26 @@ main() {
     test_runner_format_duration 1234 duration
     assert_equals '1.234s' "${duration}" 'millisecond duration formatting'
 
+    test_runner_format_duration 00008 duration
+    assert_equals '0.008s' "${duration}" 'leading zeros preserve decimal milliseconds'
+    test_runner_format_duration 010 duration
+    assert_equals '0.010s' "${duration}" 'leading zero does not select octal'
+    test_runner_format_duration 9223372036854775808 duration
+    assert_equals '9223372036854775.808s' "${duration}" 'duration exceeds the shell integer range'
+    test_runner_format_duration 0000 duration
+    assert_equals '0.000s' "${duration}" 'zero duration has a decimal point and three places'
+    local french_decimal
+    if french_decimal=$(env LC_ALL=fr_FR.utf8 locale decimal_point 2>/dev/null) && [[ ${french_decimal} == , ]]; then
+        status=0
+        # The French collation orders some non-ASCII digits alongside 0..9.
+        # shellcheck disable=SC2310
+        LC_ALL=fr_FR.utf8 test_runner_format_duration '١٢٣' duration || status=$?
+        assert_equals '2' "${status}" 'duration machine syntax rejects non-ASCII decimal digits'
+        assert_equals '0.000s' "${duration}" 'rejected duration leaves the previous value intact'
+    else
+        printf '%s\n' 'SKIP: French decimal locale unavailable for the duration boundary.'
+    fi
+
     # A signal delivered in the launch/registration critical section must be
     # retained for replay instead of running cleanup against incomplete arrays.
     TEST_RUNNER_STARTING_CHILD=true
@@ -4432,6 +4494,7 @@ main() {
     assert_equals '0' "${#TEST_RUNNER_CHILD_START_TIMES[@]}" \
         'all concurrent child start-time slots are released'
 
+    test_completion_record_bytes
     test_startup_signal_registration_stress
     test_startup_signal_final_transition
     test_parallel_repeat_runner
@@ -4439,6 +4502,7 @@ main() {
     test_ffmpeg_cancellation_group_registration
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake
+    test_child_identity_record_bytes
     test_partial_child_identity_handshake
     test_pre_identity_stopped_launcher_signal
     test_signal_resistant_sanitized_child

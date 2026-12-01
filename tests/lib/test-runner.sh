@@ -54,12 +54,10 @@ PY_NOW
 # Format a non-negative millisecond duration into the named caller variable.
 test_runner_format_duration() {
     (($# == 2)) || return 2
-    local runner_duration_ms=$1
-    local runner_output_name=$2
-
-    [[ ${runner_duration_ms} =~ ^[0-9]+$ ]] || return 2
-    printf -v "${runner_output_name}" '%d.%03ds' \
-        "$((runner_duration_ms / 1000))" "$((runner_duration_ms % 1000))"
+    # Match the decimal seconds and three millisecond digits without shell
+    # arithmetic. Padding lets the same expression cover values below 1000.
+    [[ -n $1 && 000$1 =~ ^0*([123456789][0123456789]*)?([0123456789]{3})$ ]] || return 2
+    printf -v "$2" '%s.%ss' "${BASH_REMATCH[1]:-0}" "${BASH_REMATCH[2]}"
 }
 
 # Replay a reaped child's result and keep its failure separate from reporting errors.
@@ -147,6 +145,10 @@ PY_LOG_STATE
 test_runner_initialize() {
     local log_leaf
 
+    if ! command -v cmp >/dev/null 2>&1; then
+        printf '%s\n' 'Error: required test-runner command is absent: cmp' >&2
+        return 127
+    fi
     ((${#TEST_RUNNER_CHILD_PIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_PGIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_COMPLETIONS[@]} == 0)) || return 70
@@ -378,7 +380,9 @@ _test_runner_launch_child() {
 }
 
 # Read one complete launcher identity from the private handoff file. The file
-# can be visible briefly before printf has published its full record.
+# can be visible briefly before printf has published its full record. Return
+# 1 while incomplete, 70 for a malformed complete line, or the comparison
+# error. The caller retains cleanup ownership and replays its first signal.
 test_runner_read_child_identity() {
     (($# == 3)) || return 2
     local output_name=$1
@@ -388,13 +392,22 @@ test_runner_read_child_identity() {
     local identity_start_time=''
     local identity_trailing=''
 
-    [[ ${expected_pid} =~ ^[1-9][0-9]*$ ]] || return 2
+    [[ ${expected_pid} =~ ^[123456789][0123456789]*$ ]] || return 2
     [[ -f ${identity_file} && ! -L ${identity_file} ]] || return 1
     IFS=' ' read -r identity_pid identity_start_time identity_trailing \
         <"${identity_file}" || return 1
     [[ ${identity_pid} == "${expected_pid}" &&
-        ${identity_start_time} =~ ^[1-9][0-9]*$ &&
-        -z ${identity_trailing} ]] || return 1
+        ${identity_start_time} =~ ^[123456789][0123456789]*$ &&
+        -z ${identity_trailing} ]] || return 70
+    # read ignores NUL and stops at the first newline. Authenticate the
+    # publisher's single, complete record before returning its start time.
+    cmp -s -- "${identity_file}" - <<<"${expected_pid} ${identity_start_time}" || {
+        local comparison_status=$?
+        # A complete line that differs from the publication cannot become a
+        # valid partial handoff. Preserve a comparator fault separately.
+        ((comparison_status != 1)) || return 70
+        return "${comparison_status}"
+    }
     printf -v "${output_name}" '%s' "${identity_start_time}"
 }
 
@@ -440,6 +453,7 @@ _test_runner_start_child() {
     local child_start_time=''
     local identity_file=''
     local parent_observed_start_time=''
+    local last_identity_read=false
     local command_status=0
     local runner_pid=${BASHPID}
     shift 3
@@ -490,15 +504,21 @@ _test_runner_start_child() {
         if test_runner_read_child_identity \
             child_start_time "${identity_file}" "${child_pid}"; then
             break
+        else
+            command_status=$?
         fi
+        if ((command_status != 1)); then
+            test_runner_finish_start_transition
+            return "${command_status}"
+        fi
+        [[ ${last_identity_read} == false ]] || break
         if ! test_runner_read_active_child_start_time \
             parent_observed_start_time "${child_pid}" "${runner_pid}"; then
             # Once the launcher is no longer active, its writes are closed.
             # Re-read once so a record observed while still empty or partial
             # cannot turn a successfully launched command into status 70.
-            test_runner_read_child_identity \
-                child_start_time "${identity_file}" "${child_pid}" || true
-            break
+            last_identity_read=true
+            continue
         fi
         # A fatal request cannot wait for a delayed child-side publication.
         # The same-snapshot PPID/start-time proof safely authenticates the
@@ -578,16 +598,19 @@ test_runner_read_completion() {
     (($# == 2)) || return 2
     local completion_file=$1
     local output_name=$2
-    local -a records=()
+    local records=''
 
     if [[ ! -f ${completion_file} || -L ${completion_file} ||
         ! -r ${completion_file} ]]; then
         return 70
     fi
-    mapfile -t records <"${completion_file}"
-    ((${#records[@]} == 1)) || return 70
-    [[ ${records[0]} =~ ^[0-9]+$ ]] || return 70
-    printf -v "${output_name}" '%s' "${records[0]}"
+    IFS= read -r -n 20 records <"${completion_file}" || return 70
+    [[ ${records} =~ ^(0|[123456789][0123456789]{0,18})$ ]] || return 70
+    # Consumers subtract this timestamp in signed shell arithmetic.
+    printf -v records '%d' "${records}" 2>/dev/null || return 70
+    # The publisher writes exactly one ASCII integer followed by LF.
+    cmp -s -- "${completion_file}" - <<<"${records}" || return 70
+    printf -v "${output_name}" '%s' "${records}"
 }
 
 # Signal zero only observes a group. After authenticated collective KILL no
