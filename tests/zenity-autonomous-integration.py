@@ -855,7 +855,8 @@ class EvidenceTests(unittest.TestCase):
                 row = evidence('cancel-success-race', race_side='before-publication')
                 attempt = next(item for item in row['events'] if item['event'] == 'race-attempt')
                 attempt[field] = value
-                self.reject(row)
+                with self.assertRaisesRegex(ValueError, '^Race missed active remux before publication$'):
+                    CHECK.validate_scenario(row)
 
     def test_native_partial_is_preserved_without_manufacturing_success(self):
         for scenario in ('cancel-ffmpeg', 'cancel-success-race'):
