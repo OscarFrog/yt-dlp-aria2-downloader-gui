@@ -58,27 +58,33 @@ test_rpm_transaction_routing() {
 
 test_rpm_build_target_refusal() {
     local target=''
+    local probe_status
     local probe_dir="${root}/rpm-build-target"
+    local probe_receipt="${probe_dir}/query"
 
     mkdir -p -- "${probe_dir}"
     cat >"${probe_dir}/rpm" <<'RPM_PROBE'
 #!/usr/bin/env bash
 [[ $# == 2 && $1 == --eval && $2 == '%{?fedora} %{?dist} %{_arch} %{_target_cpu}' ]] || exit 99
-printf '%s\n' "${FIXTURE_RPM_TARGET}"
-exit "${FIXTURE_RPM_STATUS:-0}"
+printf '%s\n' "${FIXTURE_RPM_TARGET}" || exit 98
+printf '%s %s\n' "${FIXTURE_RPM_TARGET}" "${FIXTURE_RPM_STATUS}" >>"${FIXTURE_RPM_RECEIPT}" || exit 98
+exit "${FIXTURE_RPM_STATUS}"
 RPM_PROBE
     chmod 700 -- "${probe_dir}/rpm"
     for target in '44 .fc44 x86_64 x86_64' '44 .fc45 x86_64 x86_64' '45 .fc44 x86_64 x86_64' \
-        '45 .fc45 other x86_64' '45 .fc45 x86_64 other'; do
-        assert_status 69 "RPM builder rejects target ${target}" \
+        '45 .fc45 other x86_64' '45 .fc45 x86_64 other' '45 .fc45 x86_64 x86_64'; do
+        probe_status=0
+        [[ ${target} != '45 .fc45 x86_64 x86_64' ]] || probe_status=1
+        : >"${probe_receipt}"
+        assert_status_split 69 "RPM builder rejects target ${target} with probe status ${probe_status}" \
             env PATH="${probe_dir}:${PATH}" FIXTURE_RPM_TARGET="${target}" \
+            FIXTURE_RPM_STATUS="${probe_status}" FIXTURE_RPM_RECEIPT="${probe_receipt}" \
             bash "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" "${version}" "${probe_dir}/dist"
-        [[ ! -e ${probe_dir}/dist ]] || fail 'Rejected buildroot produced an output directory'
+        assert_file_has_line "${probe_receipt}" "${target} ${probe_status}" 'RPM builder used the selected probe'
+        assert_text_contains "${ASSERT_STDERR}" 'the RPM build requires a native Fedora 45 x86_64 buildroot' \
+            'RPM builder reports the native target refusal'
+        [[ ! -e ${probe_dir}/dist && ! -L ${probe_dir}/dist ]] || fail 'Rejected buildroot left an output path'
     done
-    assert_status 69 'failed native RPM probe cannot admit a matching target' \
-        env PATH="${probe_dir}:${PATH}" FIXTURE_RPM_TARGET='45 .fc45 x86_64 x86_64' FIXTURE_RPM_STATUS=1 \
-        bash "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" "${version}" "${probe_dir}/dist"
-    [[ ! -e ${probe_dir}/dist ]] || fail 'Failed buildroot probe produced an output directory'
 }
 
 test_rejected_private_directories() {
@@ -95,13 +101,11 @@ test_rejected_private_directories() {
         '/opt/yt-dlp-aria2-downloader' \
         'usr/lib/yt-dlp-aria2-downloader'; do
         invalid_root="${root}/invalid-${RANDOM}-${RANDOM}"
-        if bash "${PROJECT_DIR}/packaging/install-tree.sh" \
-            "${invalid_root}" "${version}" "${invalid_private_dir}" \
-            >/dev/null 2>&1; then
-            fail "install-tree accepted unsafe PRIVATE_DIR: ${invalid_private_dir}"
-        fi
-        [[ ! -e ${invalid_root} ]] \
-            || fail "Rejected PRIVATE_DIR created a staging tree: ${invalid_private_dir}"
+        assert_status_split 2 "install-tree rejects PRIVATE_DIR ${invalid_private_dir}" \
+            bash "${PROJECT_DIR}/packaging/install-tree.sh" "${invalid_root}" "${version}" "${invalid_private_dir}"
+        assert_text_contains "${ASSERT_STDERR}" 'Error: invalid PRIVATE_DIR.' 'install-tree reports the invalid private directory'
+        [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] \
+            || fail "Rejected PRIVATE_DIR left a staging path: ${invalid_private_dir}"
     done
 }
 
@@ -131,7 +135,7 @@ assert_packaged_executables() {
         progress-monitor.sh \
         runtime-manager.sh \
         package-user-cleanup.sh; do
-        [[ -x ${private_dir}/${executable} && ! -L ${private_dir}/${executable} ]] \
+        [[ -f ${private_dir}/${executable} && -x ${private_dir}/${executable} && ! -L ${private_dir}/${executable} ]] \
             || fail "Missing packaged executable: ${executable}"
         assert_path_mode "${private_dir}/${executable}" 755 \
             "${executable} permissions"
@@ -234,12 +238,10 @@ assert_packaged_assets() {
         'Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git' \
         'French source-tree uninstall command is explicitly qualified'
 
-    [[ ! -e ${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/tests ]] \
-        || fail 'Package tree contains the test suite.'
-    [[ ! -e ${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/docs ]] \
-        || fail 'Package tree contains obsolete screenshots.'
-    [[ ! -e ${private_dir}/install-gui.sh ]] \
-        || fail 'System package contains the source-tree launcher installer.'
+    assert_package_paths_absent RPM 'package staging' \
+        "${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/tests" \
+        "${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/docs" \
+        "${private_dir}/install-gui.sh"
     key_file="${private_dir}/keys/yt-dlp-public.key"
     [[ -f ${key_file} && ! -L ${key_file} ]] \
         || fail 'Package tree is missing the yt-dlp signing key.'
