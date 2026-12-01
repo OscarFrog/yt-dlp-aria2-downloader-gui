@@ -17,11 +17,20 @@ package_test_install_rpm() (
     local stage=''
     local state=''
     local local_check=True
+    local transaction_status cleanup_status
     local -a verifier=()
 
     umask 077
     stage=$(mktemp -d) || exit 73
-    trap 'rm -rf -- "${stage}"' EXIT
+    trap '
+        transaction_status=$?
+        rm -rf -- "${stage}" || {
+            cleanup_status=$?
+            printf "Error: unable to remove the private RPM stage (status %d).\n" "${cleanup_status}" >&2 || :
+            ((transaction_status != 0)) || transaction_status=${cleanup_status}
+        }
+        exit "${transaction_status}"
+    ' EXIT
     install -m 600 -- "${package}" "${stage}/package.rpm" || exit 65
     state=$(LC_ALL=C rpm -qp --qf '%|OPENPGP?{signed}:{unsigned}|\n' -- "${stage}/package.rpm") || exit 65
     case "${state}:${allow_unsigned}" in
