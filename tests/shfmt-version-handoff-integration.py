@@ -7,6 +7,7 @@ validate data boundaries and leases, not candidate execution or real GitHub CI.
 """
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -206,12 +207,15 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         return self.run_step("Verify unchanged source version, formatter semantics and upstream provenance",
                              verifier, success=success)
 
-    def publish_checkout(self, success=True):
+    def publish_checkout(self, *, refusal=None):
         handoff = self.runtime / "shfmt-update-handoff"
         shutil.rmtree(handoff)
         shutil.copytree(self.runtime / "shfmt-verified-handoff", handoff)
         publisher = self.clone("publisher")
-        self.run_step("Verify base and apply allowlisted patch", publisher, success=success)
+        result = self.run_step("Verify base and apply allowlisted patch", publisher, success=refusal is None)
+        if refusal is not None:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"Error: {refusal}", result.stderr.splitlines())
         return publisher
 
     def test_prior_resolver_build_receives_only_immutable_x86_64_inputs(self):
@@ -292,8 +296,19 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         verifier = self.clone("verifier")
         with (verifier / "download-video.sh").open("a") as output:
             output.write("\nprintf 'unapproved baseline change'\n")
-        self.run_step("Verify unchanged source version, formatter semantics and upstream provenance",
-                      verifier, success=False)
+        trace = self.runtime / "dirty-verifier-git-events"
+        self.env["GIT_TRACE2_EVENT"] = str(trace)
+        result = self.run_step("Verify unchanged source version, formatter semantics and upstream provenance",
+                               verifier, success=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(trace.is_file(), "the verifier never ran Git")
+        events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        starts = [event for event in events if event["event"] == "start"]
+        self.assertTrue(starts, "the verifier did not record any Git invocation")
+        self.assertEqual(starts[-1]["argv"][1:], ["diff", "--quiet"])
+        session = starts[-1]["sid"]
+        self.assertEqual([event["code"] for event in events
+                          if event["event"] == "exit" and event["sid"] == session], [1])
         self.assertFalse((self.runtime / "tools.log").exists())
 
     def test_failed_isolated_validation_produces_no_verified_patch(self):
@@ -307,13 +322,13 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         self.verify()
         manifest = self.runtime / "shfmt-verified-handoff/shfmt-tested-tree.sha256"
         manifest.write_text("\n".join(manifest.read_text().splitlines()[1:]) + "\n", encoding="utf-8")
-        self.publish_checkout(success=False)
+        self.publish_checkout(refusal="tested-tree manifest does not cover every allowed path")
 
     def test_publisher_rejects_wrong_project_version(self):
         self.prepare()
         self.verify()
         self.env["PROJECT_VERSION"] = "999.0.0"
-        self.publish_checkout(success=False)
+        self.publish_checkout(refusal="project version differs from the immutable base")
 
     def test_publisher_rejects_changed_bytes_with_unchanged_version_and_complete_manifest(self):
         self.prepare()
@@ -356,7 +371,7 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         (handoff / "shfmt-tested-tree.sha256").write_text("".join(
             hashlib.sha256((self.seed / path).read_bytes()).hexdigest() + "  " + path + "\n"
             for path in (PIN_PATH, *SHELL_PATHS)), encoding="utf-8")
-        self.publish_checkout(success=False)
+        self.publish_checkout(refusal="candidate source-version declarations disagree")
 
     def test_changed_remote_catalogue_is_rejected_before_push(self):
         self.prepare()
