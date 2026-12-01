@@ -512,6 +512,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.rehash()
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertIn("candidate changed bytes beyond the exact transformation", result.stderr)
         self.assertEqual(state["writes"], [])
 
     def test_extra_nested_directory_is_rejected(self):
@@ -523,6 +524,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         original.symlink_to(saved, target_is_directory=True)
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertIn("handoff contains a substituted directory", result.stderr)
         self.assertEqual(state["writes"], [])
         self.assertEqual((saved / "untouched").read_text(), "foreign fixture")
 
