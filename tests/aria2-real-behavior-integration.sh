@@ -177,7 +177,17 @@ run_engine() {
     fi
 }
 
+require_aria2_invocation_log() {
+    [[ -f ${ARIA2_INVOCATION_LOG} && ! -L ${ARIA2_INVOCATION_LOG} && -r ${ARIA2_INVOCATION_LOG} ]] || {
+        printf 'FAIL: the aria2 invocation log is missing or unreadable.\n' >&2
+        return 70
+    }
+}
+
 assert_aria2_used() {
+    # The helper returns its admission status explicitly.
+    # shellcheck disable=SC2310
+    require_aria2_invocation_log || return
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
         printf 'FAIL: scenario did not cross the real aria2c boundary.\n' >&2
         return 65
@@ -185,6 +195,9 @@ assert_aria2_used() {
 }
 
 assert_aria2_not_used() {
+    # The helper returns its admission status explicitly.
+    # shellcheck disable=SC2310
+    require_aria2_invocation_log || return
     [[ ! -s ${ARIA2_INVOCATION_LOG} ]] || {
         printf 'FAIL: native-fallback scenario unexpectedly crossed the real aria2c boundary.\n' >&2
         return 65
@@ -192,23 +205,52 @@ assert_aria2_not_used() {
 }
 
 assert_private_aria2_invocation() {
-    grep -Fq -- '--input-file=' "${ARIA2_INVOCATION_LOG}" || {
-        printf 'FAIL: real aria2c invocation did not use --input-file.\n' >&2
-        return 65
-    }
-    grep -Fq -- '--dir=' "${ARIA2_INVOCATION_LOG}" || {
-        printf 'FAIL: real aria2c invocation did not use a private --dir.\n' >&2
-        return 65
-    }
-    grep -Fq -- '--load-cookies=' "${ARIA2_INVOCATION_LOG}" || {
-        printf 'FAIL: real aria2c invocation did not use a private cookie jar.\n' >&2
-        return 65
-    }
+    local reader_status=0
+    # The helper returns its admission status explicitly.
+    # shellcheck disable=SC2310
+    require_aria2_invocation_log || return
+    python3 -I - "${ARIA2_INVOCATION_LOG}" <<'PY_ARIA2_INVOCATIONS' || reader_status=$?
+import sys
 
-    if grep -Eq -- 'https?://' "${ARIA2_INVOCATION_LOG}"; then
-        printf 'FAIL: an HTTP(S) URL leaked into the real aria2c argv.\n' >&2
-        return 65
-    fi
+seen = exposed = incomplete = False
+missing = set()
+options = ("--input-file", "--dir", "--load-cookies")
+try:
+    with open(sys.argv[1], "rb") as log:
+        while record := log.readline(6):
+            if len(record) != 5 or record[-1:] != b"\n" or any(c not in b"01" for c in record[:4]):
+                incomplete = True
+                # Resume at a record boundary after an oversized or torn line.
+                while record and not record.endswith(b"\n"):
+                    record = log.readline(6)
+                continue
+            seen = True
+            missing.update(option for bit, option in zip(record[:3], options, strict=True) if bit == ord("0"))
+            exposed |= record[3:4] == b"1"
+except OSError:
+    incomplete = True
+if incomplete:
+    print("FAIL: unable to read complete aria2 invocation records.", file=sys.stderr)
+if exposed:
+    print("FAIL: an HTTP(S) URL leaked into the real aria2c argv.", file=sys.stderr)
+    raise SystemExit(65)
+if incomplete:
+    raise SystemExit(70)
+if not seen:
+    print("FAIL: scenario did not cross the real aria2c boundary.", file=sys.stderr)
+    raise SystemExit(65)
+for option in sorted(missing):
+    print(f"FAIL: real aria2c invocation did not use {option}.", file=sys.stderr)
+if missing:
+    raise SystemExit(65)
+PY_ARIA2_INVOCATIONS
+    case ${reader_status} in
+        0 | 65 | 70) return "${reader_status}" ;;
+        *)
+            printf 'FAIL: aria2 invocation reader exited with status %d.\n' "${reader_status}" >&2
+            return 70
+            ;;
+    esac
 }
 
 wait_for_completed_partial_range() {
@@ -232,26 +274,49 @@ wait_for_completed_partial_range() {
 }
 
 server_is_active() {
-    local activity=''
+    local activity
 
-    if ! { IFS= read -r activity <"${SERVER_STATE}"; } 2>/dev/null; then
-        return 1
-    fi
-    [[ ${activity} =~ ^[1-9][0-9]*$ ]]
+    # The server atomically publishes one canonical ASCII count with a final LF.
+    # Status 1 denotes an observed zero. An unavailable observation is distinct.
+    activity=$(
+        python3 - "${SERVER_STATE}" <<'PY_ACTIVITY'
+import pathlib
+import re
+import sys
+
+try:
+    value = pathlib.Path(sys.argv[1]).read_bytes()
+except OSError:
+    print("FAIL: unable to read the server activity counter.", file=sys.stderr)
+    raise SystemExit(70)
+if not re.fullmatch(rb"(?:0|[1-9][0-9]*)\n", value):
+    print("FAIL: malformed server activity counter.", file=sys.stderr)
+    raise SystemExit(70)
+print("idle" if value == b"0\n" else "active")
+PY_ACTIVITY
+    ) || return 70
+    case ${activity} in
+        active) return 0 ;;
+        idle) return 1 ;;
+        *)
+            printf 'FAIL: server activity reader returned an unknown state.\n' >&2
+            return 70
+            ;;
+    esac
 }
 
 wait_for_server_quiescence() {
-    local activity=''
+    local status
     local deadline=$((SECONDS + WAIT_SECONDS))
 
     while ((SECONDS < deadline)); do
-        activity=''
-        if { IFS= read -r activity <"${SERVER_STATE}"; } 2>/dev/null \
-            && [[ ${activity} =~ ^[0-9]+$ ]] \
-            && ((activity == 0)); then
-            return 0
+        if server_is_active; then
+            sleep 0.05
+        else
+            status=$?
+            ((status == 1)) && return 0
+            return "${status}"
         fi
-        sleep 0.05
     done
     return 1
 }
@@ -624,16 +689,30 @@ PY_SERVER
     cat >"${TEST_ROOT}/shim/aria2c" <<'EOF_ARIA2_SHIM'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-case ${1:-} in
---version | --help=#all)
+if (($# == 1)) && [[ $1 == --version || $1 == --help=#all ]]; then
     exec "${REAL_ARIA2:?}" "$@"
-    ;;
-esac
-{
-    printf 'aria2c'
-    printf ' %q' "$@"
-    printf '\n'
-} >>"${ARIA2_INVOCATION_LOG:?}"
+fi
+# One fixed-size record per transfer. Inspect original arguments here so the
+# log contains neither private values nor shell quoting to interpret later.
+input_file=0
+directory=0
+cookies=0
+url=0
+options=true
+for argument in "$@"; do
+    case ${argument} in
+        *[Hh][Tt][Tt][Pp]://* | *[Hh][Tt][Tt][Pp][Ss]://*) url=1 ;;
+    esac
+    if [[ ${options} == true ]]; then
+        case ${argument} in
+            --) options=false ;;
+            --input-file=?*) input_file=1 ;;
+            --dir=?*) directory=1 ;;
+            --load-cookies=?*) cookies=1 ;;
+        esac
+    fi
+done
+printf '%d%d%d%d\n' "${input_file}" "${directory}" "${cookies}" "${url}" >>"${ARIA2_INVOCATION_LOG:?}"
 exec "${REAL_ARIA2:?}" "$@"
 EOF_ARIA2_SHIM
     chmod 700 -- "${TEST_ROOT}/shim/aria2c"
@@ -646,7 +725,7 @@ EOF_ARIA2_SHIM
 }
 
 test_aria2_server_quiescence() {
-    local activity_deadline activity_seen activity_status control_pid
+    local activity_deadline activity_seen activity_status=1 control_pid
     local control_status iteration log_size_after log_size_before
     local quiescence_status
 
@@ -681,12 +760,16 @@ PY_QUIESCENCE_CLIENT
                 activity_seen=true
                 break
             fi
+            if ((activity_status != 1)); then
+                break
+            fi
             sleep 0.01
         done
         if [[ ${activity_seen} != true ]]; then
             printf 'FAIL: silent-active control never became observable.\n' >&2
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
+            ((activity_status == 1)) || exit "${activity_status}"
             exit 65
         fi
 
@@ -695,19 +778,21 @@ PY_QUIESCENCE_CLIENT
         quiescence_status=$?
         set -e
         if ((quiescence_status != 0)); then
-            printf 'FAIL: explicit quiescence control timed out.\n' >&2
+            printf 'FAIL: unable to establish explicit quiescence (status %d).\n' "${quiescence_status}" >&2
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
+            ((quiescence_status == 1)) || exit "${quiescence_status}"
             exit 65
         fi
         set +e
         server_is_active
         activity_status=$?
         set -e
-        if ((activity_status == 0)); then
-            printf 'FAIL: quiescence returned while the silent response was still active.\n' >&2
+        if ((activity_status != 1)); then
+            printf 'FAIL: quiescence did not confirm an idle silent response (status %d).\n' "${activity_status}" >&2
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
+            ((activity_status == 0)) || exit "${activity_status}"
             exit 65
         fi
 
@@ -860,6 +945,7 @@ test_aria2_cancel_clean_restart() {
         quiescence_status=$?
         set -e
         if ((quiescence_status != 0)); then
+            ((quiescence_status == 1)) || exit "${quiescence_status}"
             printf 'FAIL: local server did not quiesce after cancellation within %ds.\n' \
                 "${WAIT_SECONDS}" >&2
             exit 65
@@ -924,6 +1010,7 @@ test_aria2_cancel_clean_restart() {
         quiescence_status=$?
         set -e
         if ((quiescence_status != 0)); then
+            ((quiescence_status == 1)) || exit "${quiescence_status}"
             printf 'FAIL: local server did not quiesce before restart accounting.\n' >&2
             exit 65
         fi
