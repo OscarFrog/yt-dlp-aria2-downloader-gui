@@ -661,7 +661,11 @@ interleaved logs. The integration manifest starts the latency-dominant signal
 and runner suites first. Separate compact start/completion events expose the
 already recorded monotonic timestamps and statuses as tasks progress, so an
 outer timeout cannot erase the distinction between completed and active tasks.
-Detailed suite logs retain their canonical order. The manifest then
+If both the completion record and the fallback clock are unavailable, the
+completion event uses `monotonic_ms=unavailable`. The runner reports the
+clock status separately, replays the child log, and continues collecting
+the remaining tasks. A child failure takes precedence over a reporting
+error. Detailed suite logs retain their canonical order. The manifest then
 staggers CPU-heavy mocks with wait-heavy suites.
 The scheduler immediately reuses a slot when any suite finishes; a short suite
 therefore cannot leave a worker idle while an unrelated long suite is still

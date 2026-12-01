@@ -61,18 +61,21 @@ test_runner_format_duration() {
 }
 
 # Replay a reaped child's result and keep its failure separate from reporting errors.
+# An unavailable end time carries its observation status separately from the child.
 test_runner_report_result() {
-    (($# == 7)) || return 2
+    (($# == 7 || $# == 8)) || return 2
     local label=$1 child_status=$2 elapsed_ms=$3 log_file=$4 completed_file=$5
     local -n first_child_status=$6 first_report_status=$7
     local duration='unavailable'
-    local duration_status=0 heading_status=0 replay_status=0 summary_status=0 remove_status=0
+    local duration_status=${8:-0} heading_status=0 replay_status=0 summary_status=0 remove_status=0
     local error_status
 
     if ((child_status != 0 && first_child_status == 0)); then
         first_child_status=${child_status}
     fi
-    test_runner_format_duration "${elapsed_ms}" duration || duration_status=$?
+    if ((duration_status == 0)); then
+        test_runner_format_duration "${elapsed_ms}" duration || duration_status=$?
+    fi
     printf '\n=== %s ===\n' "${label}" || heading_status=$?
     cat -- "${log_file}" || replay_status=$?
     if ((child_status == 0)); then

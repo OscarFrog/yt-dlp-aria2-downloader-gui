@@ -593,6 +593,46 @@ EOF_REPEAT_READ
     assert_text_contains "${ASSERT_STDERR}" 'replay 72' 'the distinct replay failure is reported'
 }
 
+test_repeat_clock_preserves_child_failure() {
+    local case_root="${TEST_RUNNER_LOG_DIR}/repeat-clock"
+    local fixture="${case_root}/fixture/tests"
+    mkdir -p -- "${fixture}/lib" "${case_root}/tmp"
+    cp -- "${SCRIPT_DIR}/repeat-qualification.sh" "${fixture}/"
+    cp -- "${SCRIPT_DIR}/lib/test-runner.sh" "${fixture}/lib/"
+    cat >>"${fixture}/lib/test-runner.sh" <<'EOF_REPEAT_CLOCK'
+test_runner_read_completion() {
+    [[ $# == 2 && -s $1 ]] || return 74
+    printf 'receipt %s\n' "${1##*/}" >>"${CLOCK_RECEIPT}"
+    : >"${CLOCK_RECEIPT}.pending"
+    return 70
+}
+
+test_runner_now_ms() {
+    if [[ -f ${CLOCK_RECEIPT}.pending ]]; then
+        rm -- "${CLOCK_RECEIPT}.pending" || return 75
+        printf '%s\n' 'fallback refused' >>"${CLOCK_RECEIPT}"
+        return 73
+    fi
+    printf '%s\n' 1000
+}
+EOF_REPEAT_CLOCK
+    # The payload reads its own iteration inside the child.
+    # shellcheck disable=SC2016
+    assert_status_split 37 'a clock failure preserves the reaped child and later iterations' \
+        env TMPDIR="${case_root}/tmp" CLOCK_RECEIPT="${case_root}/receipt" \
+        bash "${fixture}/repeat-qualification.sh" --label Clock --runs 2 --jobs 1 -- bash -c \
+        'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
+         if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 1 ]]; then exit 37; fi'
+    cmp -s -- "${case_root}/receipt" <(printf '%s\n' \
+        'receipt repeat-1.completed' 'fallback refused' 'receipt repeat-2.completed' 'fallback refused') \
+        || fail 'Both published completion files must reach the injected fallback.'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=1' 'first worker log is replayed'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'second worker log is replayed'
+    assert_text_contains "${ASSERT_STDERR}" 'Clock 1/2: FAIL (status 37, unavailable)' 'first child status survives'
+    assert_text_contains "${ASSERT_STDOUT}" 'Clock 2/2: PASS (unavailable)' 'later passing child is reported'
+    assert_text_contains "${ASSERT_STDERR}" 'duration 73' 'secondary clock failure is reported'
+}
+
 test_ffmpeg_cancellation_group_registration() {
     python3 -I -B - "${SCRIPT_DIR}/ffmpeg-generation-compatibility.sh" <<'PY_FFMPEG_GROUP'
 import os
@@ -4531,6 +4571,7 @@ main() {
     test_startup_signal_final_transition
     test_parallel_repeat_runner
     test_repeat_report_preserves_child_failure
+    test_repeat_clock_preserves_child_failure
     test_ffmpeg_cancellation_group_registration
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake

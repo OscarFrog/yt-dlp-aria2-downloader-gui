@@ -34,6 +34,7 @@ ITERATION_LOGS=()
 ITERATION_COMPLETIONS=()
 ITERATION_STARTS=()
 ITERATION_ENDS=()
+ITERATION_CLOCK_STATUSES=()
 ITERATION_STATUSES=()
 SLOT_ITERATIONS=()
 
@@ -182,10 +183,14 @@ collect_iteration() {
     [[ -n ${completed_slot} ]] || return "${status}"
     iteration=${SLOT_ITERATIONS[${completed_slot}]}
     # Missing completion metadata falls back to the observed reap time.
+    ITERATION_CLOCK_STATUSES[iteration]=0
     # shellcheck disable=SC2310
     if ! test_runner_read_completion \
         "${ITERATION_COMPLETIONS[${iteration}]}" end_ms; then
-        end_ms=$(test_runner_now_ms)
+        end_ms=$(test_runner_now_ms) || {
+            ITERATION_CLOCK_STATUSES[iteration]=$?
+            end_ms=''
+        }
     fi
     ITERATION_ENDS[iteration]=${end_ms}
     ITERATION_STATUSES[iteration]=${status}
@@ -197,14 +202,19 @@ report_iterations() {
     local status=0
     local first_failure=0
     local report_failure=0
+    local elapsed_ms
 
     for ((iteration = 1; iteration <= RUNS; iteration++)); do
         status=${ITERATION_STATUSES[${iteration}]}
+        elapsed_ms=''
+        if [[ -n ${ITERATION_ENDS[iteration]} ]]; then
+            elapsed_ms=$((ITERATION_ENDS[iteration] - ITERATION_STARTS[iteration]))
+        fi
         test_runner_report_result \
             "${LABEL} ${iteration}/${RUNS}" "${status}" \
-            "$((ITERATION_ENDS[iteration] - ITERATION_STARTS[iteration]))" \
+            "${elapsed_ms}" \
             "${ITERATION_LOGS[${iteration}]}" "${ITERATION_COMPLETIONS[${iteration}]}" \
-            first_failure report_failure
+            first_failure report_failure "${ITERATION_CLOCK_STATUSES[iteration]}"
     done
 
     ((first_failure == 0)) || return "${first_failure}"
