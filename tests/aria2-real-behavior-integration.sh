@@ -310,6 +310,8 @@ wait_for_server_quiescence() {
     local deadline=$((SECONDS + WAIT_SECONDS))
 
     while ((SECONDS < deadline)); do
+        # The reader returns explicit statuses for active, idle, and failed observations.
+        # shellcheck disable=SC2310
         if server_is_active; then
             sleep 0.05
         else
