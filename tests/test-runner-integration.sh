@@ -475,12 +475,29 @@ PY_ORDINARY_DESCENDANTS
 
 test_parallel_repeat_runner() {
     local barrier_root="${TEST_RUNNER_LOG_DIR}/repeat-barrier"
-    local test_locale label receipt
+    local test_locale label receipt french_decimal
 
     assert_status 64 'repeat runner rejects an invalid termination grace override' \
         env YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=0 \
         bash "${SCRIPT_DIR}/repeat-qualification.sh" \
         --runs 1 --jobs 1 -- bash -c 'exit 0'
+
+    if french_decimal=$(env LC_ALL=fr_FR.utf8 locale decimal_point 2>/dev/null) && [[ ${french_decimal} == , ]]; then
+        receipt="${TEST_RUNNER_LOG_DIR}/rejected-numeric-command"
+        assert_status_split 2 'repeat count requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 bash "${SCRIPT_DIR}/repeat-qualification.sh" --runs '١' -- touch -- "${receipt}"
+        assert_text_contains "${ASSERT_STDERR}" 'repetition count must be an integer' 'repeat count admission diagnostic'
+        assert_status_split 2 'suite concurrency requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 bash "${SCRIPT_DIR}/run-all.sh" --jobs '١' --list
+        assert_text_contains "${ASSERT_STDERR}" 'test concurrency must be an integer' 'suite concurrency admission diagnostic'
+        assert_status_split 64 'termination grace requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS='١' \
+            bash "${SCRIPT_DIR}/repeat-qualification.sh" --runs 1 -- touch -- "${receipt}"
+        assert_text_contains "${ASSERT_STDERR}" 'termination poll attempts must be an integer' 'grace admission diagnostic'
+        [[ ! -e ${receipt} ]] || fail 'The repeat runner launched a worker for a rejected numeric option.'
+    else
+        printf '%s\n' 'SKIP: French decimal locale unavailable for numeric runner admission.'
+    fi
 
     assert_status 2 'repeat runner rejects run-count overflow before arithmetic' \
         bash "${SCRIPT_DIR}/repeat-qualification.sh" \

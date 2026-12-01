@@ -63,7 +63,7 @@ normalize_count() {
     local output_name=$4
     local normalized_value
 
-    if [[ ! ${raw_value} =~ ^0*([0-9]{1,3})$ ]]; then
+    if [[ ! ${raw_value} =~ ^0*([0123456789]{1,3})$ ]]; then
         printf 'Error: %s must be an integer from 1 through %d: %s\n' \
             "${label}" "${maximum}" "${raw_value}" >&2
         return 2

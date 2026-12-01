@@ -297,7 +297,7 @@ validate_jobs() {
 
     # Bound decimal syntax before arithmetic so an oversized argv value cannot
     # wrap Bash's fixed-width integer and enter the accepted range.
-    if [[ ! ${candidate} =~ ^[0-9]{1,2}$ ]]; then
+    if [[ ! ${candidate} =~ ^[0123456789]{1,2}$ ]]; then
         printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
             "${candidate}" >&2
         return 2
