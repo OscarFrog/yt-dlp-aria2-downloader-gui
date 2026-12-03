@@ -1640,6 +1640,51 @@ test_mock_gui_relative_xdg_fallback
         self.assertFalse((self.home / ".config").exists())
         self.assert_foreign_preserved()
 
+    def test_prepared_mock_logs_report_activity_and_lost_observation(self):
+        lost = "TEST ERROR: A prepared mock activity log could not be verified.\n"
+        activity = "FAIL: mock activity recorded.\n"
+        marker = "private fixture record"
+        for case, status, diagnostic in (
+            ("unchanged", 0, ""),
+            ("written-unlinked", 1, activity + lost),
+            ("empty-unlinked", 2, lost),
+        ):
+            with self.subTest(case=case):
+                root = self.base / case
+                root.mkdir()
+                result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+prepare_argument_log observed
+reference=$(capture_empty_mock_logs "${MOCK_ARG_LOG}" "${MOCK_POST_CALL_LOG}") || exit "$?"
+if [[ $TRIAL == written-unlinked ]]; then
+    printf '%s\n' "$MARKER" >"$MOCK_POST_CALL_LOG"
+fi
+cp -- "$MOCK_POST_CALL_LOG" "$TEST_ROOT/before-removal"
+if [[ $TRIAL != unchanged ]]; then
+    unlink -- "$MOCK_POST_CALL_LOG"
+fi
+printf '%s\n' "$TRIAL" >"$TEST_ROOT/action"
+printf '%s' "$MOCK_POST_CALL_LOG" >"$TEST_ROOT/channel-path"
+assert_mock_logs_stayed_empty "$reference" 'mock activity recorded.' "$MOCK_ARG_LOG" "$MOCK_POST_CALL_LOG"
+printf 'completed\n' >"$TEST_ROOT/accepted"
+""", env={"TEST_ROOT": str(root), "TRIAL": case, "MARKER": marker})
+                self.assertEqual((root / "action").read_bytes(), (case + "\n").encode("ascii"))
+                channel = Path(os.fsdecode((root / "channel-path").read_bytes()))
+                self.assertEqual(channel.parent, root)
+                before = (marker + "\n").encode("ascii") if case == "written-unlinked" else b""
+                self.assertEqual((root / "before-removal").read_bytes(), before)
+                self.assertEqual((result.returncode, result.stderr), (status, diagnostic))
+                self.assertNotIn(marker, result.stdout)
+                if status:
+                    with self.assertRaises(FileNotFoundError):
+                        channel.lstat()
+                    with self.assertRaises(FileNotFoundError):
+                        (root / "accepted").lstat()
+                else:
+                    self.assertEqual(channel.read_bytes(), b"")
+                    self.assertEqual((root / "accepted").read_bytes(), b"completed\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

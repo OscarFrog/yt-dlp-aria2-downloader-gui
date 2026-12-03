@@ -1221,6 +1221,7 @@ test_mock_engine_private_staging() {
     local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
+    local prepared_logs=''
     local replacement_log replacement_original replacement_pid
     local replacement_result replacement_staging replacement_started
     local replacement_status replacement_termination_marker
@@ -1656,13 +1657,16 @@ PY_OWNED_STAGING_CRASH
     chmod 600 -- "${cross_candidate}/.yt-dlp-aria2-owner-v1"
 
     prepare_argument_log 'private-staging-crash-reservation'
+    prepared_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}") \
+        || exit "$?"
     assert_status 75 'uncertain crash keeps conflicting media reserved' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${crash_output}" --mode audio \
         -- 'https://example.com/watch?v=private-staging-crash'
-    [[ ! -s ${MOCK_POST_CALL_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'An unconfirmed crash allowed another transfer into its resources.'
+    assert_mock_logs_stayed_empty "${prepared_logs}" \
+        'An unconfirmed crash allowed another transfer into its resources.' \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}"
 
     prepare_argument_log 'private-staging-preservation'
     assert_status 0 'abandoned private staging preservation' \

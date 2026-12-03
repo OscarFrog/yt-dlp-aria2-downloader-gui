@@ -38,6 +38,64 @@ prepare_argument_log() {
     : >"${MOCK_PLAN_CALL_LOG}"
 }
 
+# Pin the prepared empty mock logs until their scenario's final observation.
+# All paths and these private hard links share TEST_ROOT. Its existing EXIT
+# cleanup owns the references, including when a later assertion exits early.
+capture_empty_mock_logs() {
+    (($# >= 1)) || test_error 'capture_empty_mock_logs requires at least one path.'
+    local reference path held index=0
+    reference=$(mktemp -d --tmpdir="${TEST_ROOT}" 'mock-log-references.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot create private mock log references.'
+    for path in "$@"; do
+        held="${reference}/${index}"
+        [[ -f ${path} && ! -L ${path} ]] \
+            || test_error 'A prepared mock activity log is missing or not a regular file.'
+        ln -PT -- "${path}" "${held}" >/dev/null 2>&1 \
+            || test_error 'Cannot retain a prepared mock activity log.'
+        [[ ! -L ${held} && -f ${held} && ! -L ${path} && ${held} -ef ${path} ]] \
+            || test_error 'A prepared mock activity log changed during admission.'
+        cmp -s -- "${held}" /dev/null >/dev/null 2>&1 \
+            || test_error 'A prepared mock activity log must be empty and readable.'
+        ((index += 1))
+    done
+    printf '%s/%d\n' "${reference}" "${index}"
+}
+
+# Only data read from a retained object prove activity. Keep a broken name or
+# failed read visible even when another observation already proves the failure.
+assert_mock_logs_stayed_empty() {
+    (($# >= 3)) || test_error 'assert_mock_logs_stayed_empty requires a reference, a label and paths.'
+    local reference=${1%/*} count=${1##*/} label=$2 path held status index=0
+    local observed=false incomplete=false
+    shift 2
+    builtin test "$#" = "${count}" || test_error 'Prepared mock activity log count changed.'
+    for path in "$@"; do
+        held="${reference}/${index}"
+        if [[ ! -f ${held} || -L ${held} ]]; then
+            incomplete=true
+        else
+            if [[ ! -f ${path} || -L ${path} || ! ${path} -ef ${held} ]]; then
+                incomplete=true
+            fi
+            status=0
+            cmp -s -- "${held}" /dev/null 2>/dev/null || status=$?
+            case ${status} in
+                0) ;;
+                1) observed=true ;;
+                *) incomplete=true ;;
+            esac
+        fi
+        ((index += 1))
+    done
+    if [[ ${observed} == true ]]; then
+        if [[ ${incomplete} == true ]]; then
+            fail "${label}"$'\nTEST ERROR: A prepared mock activity log could not be verified.'
+        fi
+        fail "${label}"
+    fi
+    [[ ${incomplete} == false ]] || test_error 'A prepared mock activity log could not be verified.'
+}
+
 read_arguments() {
     local file=$1
     local output_array=$2
@@ -243,7 +301,8 @@ assert_gui_profile_menu() {
     local selected_label=''
     local row_start=-1 row_index selected_count=0
     local config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
-    local url_file=''
+    local url_file='' prepared_logs=''
+    local -a pipeline_logs=()
     local engine_arguments_log="${TEST_ROOT}/profile-engine-arguments.bin"
     local engine_acknowledgement_log="${TEST_ROOT}/profile-engine-acknowledgement.bin"
     local file_selection_log="${TEST_ROOT}/profile-destination.bin"
@@ -269,6 +328,9 @@ assert_gui_profile_menu() {
     fi
 
     prepare_argument_log "${scenario}"
+    pipeline_logs=("${MOCK_PLAN_ARG_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"
+        "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}")
+    prepared_logs=$(capture_empty_mock_logs "${pipeline_logs[@]}") || exit "$?"
     : >"${LIST_ARGS_LOG}"
     : >"${file_selection_log}"
     : >"${engine_arguments_log}"
@@ -367,10 +429,8 @@ assert_gui_profile_menu() {
         "profile=${expected_profile}" "${label} real GUI profile persistence"
     [[ ! -e ${url_file%/*} && ! -L ${url_file%/*} ]] \
         || fail "${label}: the private GUI session was not cleaned up."
-    [[ ! -s ${MOCK_PLAN_ARG_LOG} &&
-        ! -s ${MOCK_ARG_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} &&
-        ! -s ${MOCK_PLAN_CALL_LOG} && ! -s ${MOCK_POST_CALL_LOG} ]] \
-        || fail "${label}: the engine sentinel started the download pipeline."
+    assert_mock_logs_stayed_empty "${prepared_logs}" \
+        "${label}: the engine sentinel started the download pipeline." "${pipeline_logs[@]}"
     assert_no_test_processes "${label}: GUI-to-engine handoff left a process"
 }
 
