@@ -586,8 +586,41 @@ else:
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
         self.prepare_hls([first], first, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")
-        with self.assertRaises(FileNotFoundError):
-            SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        missing = self.directory / "source.fr.vtt.part-Frag2"
+        ffmpeg = self.fake_ffmpeg("empty")
+        fixture = self.directory.stat()
+        failed_parents = set()
+        parent_errors = []
+        original_open = os.open
+
+        def observe_open(path, flags, *args, dir_fd=None):
+            try:
+                return original_open(path, flags, *args, dir_fd=dir_fd)
+            except FileNotFoundError as error:
+                target = Path(os.fsdecode(path))
+                if target.name == missing.name and error.errno == errno.ENOENT:
+                    try:
+                        parent = os.stat(target.parent, dir_fd=dir_fd)
+                    except OSError as inspection:
+                        parent_errors.append(inspection.errno)
+                    else:
+                        failed_parents.add((parent.st_dev, parent.st_ino))
+                raise
+
+        with (mock.patch.object(SUBS, "read_private_bytes", wraps=SUBS.read_private_bytes) as reader,
+              mock.patch.object(os, "open", observe_open)):
+            with self.assertRaises(FileNotFoundError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=ffmpeg)
+        reader.assert_any_call(missing)
+        self.assertEqual(refused.exception.errno, errno.ENOENT)
+        reported = Path(os.fsdecode(refused.exception.filename))
+        self.assertEqual(reported.name, missing.name)
+        if reported != Path(missing.name):
+            self.assertTrue(reported.is_absolute() and os.path.samestat(fixture, reported.parent.stat()))
+        self.assertEqual(parent_errors, [], "Could not identify the missing fragment's directory")
+        self.assertEqual(failed_parents, {(fixture.st_dev, fixture.st_ino)})
+        self.assertTrue(os.path.samestat(fixture, self.directory.stat(follow_symlinks=False)))
+        self.assertNotIn("prepared.fr.srt", os.listdir(self.directory))
 
     def test_aggregate_byte_limit_is_checked_before_parsing_next_fragment(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
