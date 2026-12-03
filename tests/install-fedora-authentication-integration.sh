@@ -120,6 +120,10 @@ if [[ ${1:-} == -E && ${2:-} == '%{_arch}' ]]; then
     exit 0
 fi
 if [[ ${1:-} == -q ]]; then
+    if [[ -n ${MOCK_INSTALLED_QUERY_LOG:-} ]]; then
+        printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
+        [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
+    fi
     [[ ${3:-} == '%{NEVRA}\n' ]] || exit 64
     if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
         printf '%s\n' \
@@ -311,6 +315,33 @@ run_enable_rpm_fusion() {
         "$@" \
         bash -c 'source "$1"; enable_rpm_fusion "$2"' \
         bash "${library_copy}" 45
+}
+
+# Verify the installed-package query and preserve the child's diagnostic channel.
+assert_installed_rpm_fusion_release() {
+    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and NEVRA.'
+    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 nevra=$5
+    local capture='' actual=0 comparison=0
+    capture=$(mktemp -d -- "${TEST_ROOT}/installed-rpm-query.XXXXXXXX") \
+        || test_error 'Cannot prepare the installed RPM Fusion query records.'
+    printf '%s\0' -q --qf '%{NEVRA}\n' rpmfusion-free-release >"${capture}/expected" \
+        || test_error 'Cannot prepare the installed RPM Fusion query reference.'
+    : >"${capture}/query" || test_error 'Cannot prepare the installed RPM Fusion argument record.'
+    {
+        # shellcheck disable=SC2310 # The wrapper executes one env command whose status is captured here.
+        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
+            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_NEVRA="${nevra}" \
+            MOCK_INSTALLED_QUERY_LOG="${capture}/query" MOCK_CURL_FAIL=1 || actual=$?
+    } >"${capture}/stdout" 2>"${capture}/stderr" || test_error 'Cannot capture the installed RPM Fusion command output.'
+    assert_equals "${expected}" "${actual}" "${label}"
+    cmp -s -- "${capture}/expected" "${capture}/query" || comparison=$?
+    ((comparison < 2)) || test_error "${label}: cannot compare installed-release queries (command status ${actual})."
+    ((comparison == 0)) || fail "${label}: expected one query for the installed RPM Fusion release."
+    if ((expected == 65)); then
+        assert_file_has_line "${capture}/stderr" \
+            "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
+            "${label}: installed-release refusal reason"
+    fi
 }
 
 write_project_key_listing() {
@@ -595,13 +626,10 @@ main() {
         || fail 'RPM Fusion DNF did not use root staging.'
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
-    assert_status 0 'qualified installed RPM Fusion release is accepted' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_INSTALLED=1
-    assert_status 65 'unqualified installed RPM Fusion release is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_INSTALLED=1 \
-        MOCK_INSTALLED_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
+    assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-2.noarch
+    assert_installed_rpm_fusion_release 65 'unqualified installed RPM Fusion release is rejected' \
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-99.noarch
 
     assert_status 65 'wrong RPM Fusion fingerprint is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
