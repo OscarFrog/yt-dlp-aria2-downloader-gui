@@ -446,7 +446,7 @@ wait_for_mock_process_to_stop() {
         if python3 -I -B - "${PROJECT_DIR}/tests/process-observer.py" \
             "${pid}" "${expected_start_time}" <<'PY_MOCK_STOP'
 import importlib.util
-from pathlib import Path
+import re
 import sys
 
 helper, pid, expected = sys.argv[1:]
@@ -454,18 +454,20 @@ spec = importlib.util.spec_from_file_location('mock_stop_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 try:
+    if re.fullmatch(r'[1-9][0-9]*', pid) is None:
+        sys.exit(70)
+    numeric_pid = int(pid)
     for attempt in range(2):
         try:
-            row = module.process_row(Path(f'/proc/{pid}/stat'))
+            row = module.current_process(numeric_pid)
             break
-        except FileNotFoundError:
-            sys.exit(0)
         except (ProcessLookupError, InterruptedError):
             if attempt:
                 raise
-    if row['start'] != int(expected) or module.threads_are_quiescent(int(pid), row):
+    if row is None or row['start'] != int(expected) or module.threads_are_quiescent(numeric_pid, row):
         sys.exit(0)
-    sys.exit(1)
+    # Reserve a distinct status for a confirmed live generation.
+    sys.exit(10)
 except (OSError, ValueError, IndexError):
     sys.exit(70)
 PY_MOCK_STOP
@@ -474,7 +476,7 @@ PY_MOCK_STOP
         else
             observation_status=$?
         fi
-        ((observation_status == 1)) || fail "${label}: process observation is incomplete"
+        ((observation_status == 10)) || fail "${label}: process observation is incomplete"
         sleep 0.1
     done
 
@@ -613,7 +615,6 @@ signal_test_processes() {
         "${requested_signal}" "${TEST_PROCESS_IDENTITIES[@]:-}" <<'PY_MOCK_SIGNAL'
 import importlib.util
 import os
-from pathlib import Path
 import signal
 import sys
 
@@ -630,9 +631,12 @@ for identity in identities:
     pid, start = map(int, identity.split(':'))
     descriptor = None
     try:
-        descriptor = os.pidfd_open(pid)
-        row = module.process_row(Path(f'/proc/{pid}/stat'))
-        if row['start'] != start or module.threads_are_quiescent(pid, row):
+        try:
+            descriptor = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        row = module.current_process(pid)
+        if row is None or row['start'] != start or module.threads_are_quiescent(pid, row):
             continue
         # A numeric identity alone never authorizes rescue of an unmarked task.
         if not module.token_process_is_live(pid, marker):
@@ -641,9 +645,10 @@ for identity in identities:
             continue
         if not module.same_process(pid, row):
             continue
-        signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
-    except (FileNotFoundError, ProcessLookupError):
-        pass
+        try:
+            signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
+        except ProcessLookupError:
+            pass
     except (OSError, ValueError, IndexError):
         failed = True
     finally:

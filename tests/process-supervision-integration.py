@@ -2389,7 +2389,7 @@ import errno
 spec = importlib.util.spec_from_file_location('real_mock_observer', REAL_HELPER)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-process_row = module.process_row
+current_process = module.current_process
 threads_are_quiescent = module.threads_are_quiescent
 same_process = module.same_process
 def token_process_is_live(pid, marker):
@@ -2399,6 +2399,31 @@ def token_process_is_live(pid, marker):
         self.assertEqual(refused.returncode, 70)
         self.assertNotIn(b'synthetic private error', refused.stderr)
         self.assertIsNone(process.poll(), 'rescue converted unknown ownership into signal authority')
+        missing = self.root / 'missing-build-helper'
+        (missing / 'tests').mkdir(parents=True)
+        shutil.copyfile(PROJECT / 'tests/process-observer.py', missing / 'tests/process-observer.py')
+        with self.subTest(operation='signal with unavailable observer'):
+            rejected = attempt(missing, marker, start)
+            self.assertEqual(rejected.returncode, 70)
+            self.assertEqual(rejected.stdout, b'')
+            self.assertIn(b'mock rescue could not authenticate', rejected.stderr)
+            self.assertIsNone(process.poll())
+        waiting = ['bash', '-c', 'source "$1/tests/lib/assert.sh"; source "$1/tests/lib/mock-common.sh"; '
+                   'PROJECT_DIR=$2; wait_for_mock_process_to_stop "$3" "$4" 2 probe',
+                   'mock-wait', str(PROJECT)]
+        diagnostic = b'FAIL: probe: process observation is incomplete\n'
+        pid = str(process.pid)
+        arabic_pid = ''.join(chr(0x660 + int(digit)) for digit in pid)
+        for project, operand, generation, code in (
+                (missing, pid, start, 1), (PROJECT, pid, start + 1, 0), (PROJECT, '0' + pid, start + 1, 1),
+                (PROJECT, '+' + pid, start + 1, 1), (PROJECT, ' ' + pid + ' ', start + 1, 1),
+                (PROJECT, arabic_pid, start + 1, 1)):
+            with self.subTest(operation='wait', project=project.name, operand=operand):
+                result = subprocess.run([*waiting, str(project), operand, str(generation)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, b'')
+                self.assertEqual(result.stderr, diagnostic if code else b'')
+                self.assertIsNone(process.poll())
         self.assertEqual(attempt(PROJECT, marker, start).returncode, 0)
         self.assertEqual(process.wait(timeout=3), -signal.SIGTERM)
 
