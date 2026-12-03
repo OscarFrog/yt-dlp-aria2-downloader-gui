@@ -72,7 +72,7 @@ test_mock_engine_log_retention() {
 }
 
 test_mock_engine_audio_downloads() {
-    local aria2_arguments_text arguments_text content_video_result
+    local aria2_arguments_text aria2_option arguments_text content_video_result
     local expected_output_template ffprobe_argument_log forbidden_audio_format
     local injection_marker malicious_url missing_target_result normalized_result
     local normalized_result_file plan_call_count post_call_count result_file
@@ -264,10 +264,13 @@ test_mock_engine_audio_downloads() {
         "${MOCK_ARIA2_ARG_LOG}" \
         aria_without_netrc_direct_arguments
 
-    assert_array_not_contains \
-        aria_without_netrc_direct_arguments \
-        '--no-netrc=true' \
-        'aria2 arguments omit unsupported optional netrc capability'
+    for aria2_option in "${aria_without_netrc_direct_arguments[@]}"; do
+        # The direct engine uses separate numeric short operands and inline file options.
+        if builtin test "${aria2_option%%=*}" = '--no-netrc' \
+            || builtin test "${aria2_option#-n}" != "${aria2_option}"; then
+            fail 'aria2 arguments use the unsupported optional netrc capability'
+        fi
+    done
 
     runtime_lock_dir="/tmp/yt-dlp-aria2-downloader-${EUID}"
     [[ -d ${runtime_lock_dir} && ! -L ${runtime_lock_dir} ]] \
@@ -395,7 +398,7 @@ test_mock_engine_audio_downloads() {
 }
 
 test_mock_engine_video_downloads() {
-    local existing_audio_path
+    local enabled_readout existing_audio_path
     local -a arguments video_aria2_arguments
 
     # Scenario: video mode.
@@ -421,9 +424,12 @@ test_mock_engine_video_downloads() {
 
     assert_array_contains video_aria2_arguments '--summary-interval=0' \
         'ordinary CLI aria2 summary interval'
-    assert_array_not_contains video_aria2_arguments \
-        '--show-console-readout=true' \
-        'ordinary CLI aria2 console progress remains disabled'
+    # The summary interval controls periodic output. Check both documented spellings
+    # of explicit machine readout separately from aria2's own console default.
+    for enabled_readout in '--show-console-readout' '--show-console-readout=true'; do
+        assert_array_not_contains video_aria2_arguments "${enabled_readout}" \
+            'ordinary CLI explicitly enables aria2 machine readout'
+    done
     assert_text_not_contains "$(printf '%s\n' "${arguments[@]}")" \
         '--show-console-readout=true' 'machine progress disabled in ordinary CLI mode'
 
