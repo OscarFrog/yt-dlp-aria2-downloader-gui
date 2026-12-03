@@ -475,6 +475,21 @@ with tempfile.TemporaryDirectory(prefix="runner-ordinary-descendants-") as raw:
 PY_ORDINARY_DESCENDANTS
 }
 
+# Compare the entire receipt, including its final newline. The shell supplies
+# the expected bytes directly so an independent writer cannot fail unobserved.
+assert_repeat_receipt() {
+    (($# == 3)) || test_error 'assert_repeat_receipt requires a path, expected text and failure label.'
+    local receipt=$1 expected=$2 failure_label=$3 status=0
+    { cmp -s -- "${receipt}" - || status=$?; } <<<"${expected}" \
+        || test_error 'Cannot supply the expected repeat receipt.'
+
+    case ${status} in
+        0) ;;
+        1) fail "${failure_label}" ;;
+        *) test_error "Cannot compare the repeat receipt (cmp status ${status})." ;;
+    esac
+}
+
 test_parallel_repeat_runner() {
     local barrier_root="${TEST_RUNNER_LOG_DIR}/repeat-barrier"
     local test_locale label receipt french_decimal
@@ -521,8 +536,8 @@ test_parallel_repeat_runner() {
         assert_status 0 'repeat runner admits 160 Unicode characters' \
             env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
             --runs 1 --label "${label}" -- bash -c 'printf "%s\n" "$LC_ALL" >"$1"' bash "${receipt}"
-        cmp -s -- "${receipt}" <(printf '%s\n' "${test_locale}") \
-            || fail 'The repeat child must inherit its original locale.'
+        assert_repeat_receipt "${receipt}" "${test_locale}" \
+            'The repeat child must inherit its original locale.'
         assert_status_split 2 'repeat runner rejects 161 Unicode characters' \
             env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
             --runs 1 --label "${label}é" -- touch -- "${receipt}-invalid"
@@ -588,8 +603,8 @@ EOF_REPEAT_READ
         --label Probe --runs 2 --jobs 1 -- bash -c \
         'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
          if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 2 ]]; then exit 29; fi'
-    cmp -s -- "${case_root}/refusal" <(printf '%s\n' 'first log read refused') \
-        || fail 'The first repeat log must be refused exactly once.'
+    assert_repeat_receipt "${case_root}/refusal" 'first log read refused' \
+        'The first repeat log must be refused exactly once.'
     assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'the second repeat log is replayed'
     assert_text_contains "${ASSERT_STDERR}" 'Probe 2/2: FAIL (status 29,' 'the second child failure is reported'
     assert_text_contains "${ASSERT_STDERR}" 'replay 72' 'the distinct replay failure is reported'
@@ -625,9 +640,9 @@ EOF_REPEAT_CLOCK
         bash "${fixture}/repeat-qualification.sh" --label Clock --runs 2 --jobs 1 -- bash -c \
         'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
          if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 1 ]]; then exit 37; fi'
-    cmp -s -- "${case_root}/receipt" <(printf '%s\n' \
-        'receipt repeat-1.completed' 'fallback refused' 'receipt repeat-2.completed' 'fallback refused') \
-        || fail 'Both published completion files must reach the injected fallback.'
+    assert_repeat_receipt "${case_root}/receipt" \
+        $'receipt repeat-1.completed\nfallback refused\nreceipt repeat-2.completed\nfallback refused' \
+        'Both published completion files must reach the injected fallback.'
     assert_text_contains "${ASSERT_STDOUT}" 'worker-content=1' 'first worker log is replayed'
     assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'second worker log is replayed'
     assert_text_contains "${ASSERT_STDERR}" 'Clock 1/2: FAIL (status 37, unavailable)' 'first child status survives'
