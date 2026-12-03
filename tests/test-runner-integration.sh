@@ -3281,7 +3281,8 @@ with tempfile.TemporaryDirectory(prefix="mock-dispatch-") as directory:
     library_root.mkdir(parents=True)
     for name in ("download-video.sh", "private-aria2-plan.py", "private-process-supervisor.py", "private-process-signals.sh"):
         shutil.copy2(tests.parent / name, project / name)
-    shutil.copy2(tests / "lib/assert.sh", library_root / "assert.sh")
+    for name in ("assert.sh", "test-runner.sh"):
+        shutil.copy2(tests / "lib" / name, library_root / name)
     for name in ("process-observer.py", "observer_build.py"):
         shutil.copy2(tests / name, project / "tests" / name)
     crate = "process-observer-rs"
