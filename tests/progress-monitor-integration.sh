@@ -149,80 +149,145 @@ process_is_running() {
     return 0
 }
 
-wait_for_process_exit() {
-    local pid=$1
-    local label=$2
-    local attempts=${3:-300}
-    local attempt
-    local status=0
+# Reap a direct child in this shell. A clock fault still permits one last
+# liveness check. Its status and the child's wait result are independent.
+poll_child_exit() {
+    local pid=$1 attempts=$2 attempt interval_status=0 role=child
+
+    if [[ ${pid} == "${ACTIVE_WORKER:-}" ]]; then
+        role=worker
+    elif [[ ${pid} == "${ACTIVE_MONITOR:-}" ]]; then
+        role=monitor
+    fi
 
     WAITED_PROCESS_STATUS=''
-    for ((attempt = 0; attempt < attempts; attempt++)); do
+    for ((attempt = 0; attempt <= attempts; attempt++)); do
+        if ((attempt > 0)); then
+            sleep 0.05 || interval_status=$?
+        fi
         # shellcheck disable=SC2310 # Predicate failure means the child exited.
         if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || status=$?
-            WAITED_PROCESS_STATUS=${status}
-            return 0
+            WAITED_PROCESS_STATUS=0
+            wait "${pid}" 2>/dev/null || WAITED_PROCESS_STATUS=$?
+            # Retire an owned PID at wait, including when a later caller returns an error.
+            case ${role} in
+                worker) ACTIVE_WORKER='' ;;
+                monitor) ACTIVE_MONITOR='' ;;
+                *) ;; # Other direct children have no recorded role to retire.
+            esac
         fi
-        sleep 0.05
+        if ((interval_status != 0)); then
+            printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
+                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            return 2
+        fi
+        [[ -z ${WAITED_PROCESS_STATUS} ]] || return 0
     done
+    return 1
+}
 
+wait_for_process_exit() {
+    local pid=$1 label=$2 attempts=${3:-300}
+    local status=0
+
+    # shellcheck disable=SC2310 # Only an exhausted polling budget starts a timeout phase.
+    poll_child_exit "${pid}" "${attempts}" || status=$?
+    ((status == 1)) || return "${status}"
+    printf 'FAIL: %s: natural exit was unobserved within the polling limit. Requesting SIGTERM.\n' "${label}" >&2
     kill -TERM -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            fail "${label}: process timed out and required SIGTERM"
-        fi
-        sleep 0.05
-    done
+    # shellcheck disable=SC2310
+    if poll_child_exit "${pid}" 20; then
+        fail "${label}: child wait status after the SIGTERM request was ${WAITED_PROCESS_STATUS}"
+    elif (($? == 2)); then
+        return 1
+    fi
+    printf 'FAIL: %s: exit remained unobserved after SIGTERM. Requesting SIGKILL.\n' "${label}" >&2
     kill -KILL -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            fail "${label}: process timed out and required SIGKILL"
-        fi
-        sleep 0.05
-    done
-    fail "${label}: process did not exit after SIGKILL"
+    # shellcheck disable=SC2310
+    if poll_child_exit "${pid}" 20; then
+        fail "${label}: child wait status after the SIGKILL request was ${WAITED_PROCESS_STATUS}"
+    elif (($? == 2)); then
+        return 1
+    fi
+    fail "${label}: child exit was unobserved after the SIGKILL request"
 }
 
 stop_process_bounded() {
-    local pid=$1
-    local attempt
+    local pid=$1 after_term=0 after_kill=0
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 0
-    kill -TERM -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        process_is_running "${pid}" || {
-            wait "${pid}" 2>/dev/null || true
-            return 0
-        }
-        sleep 0.05
-    done
+    # shellcheck disable=SC2310 # Reap an already-finished child without signaling it.
+    if process_is_running "${pid}"; then
+        kill -TERM -- "${pid}" 2>/dev/null || true
+    fi
+    # shellcheck disable=SC2310 # A clock error and a successful wait can coexist.
+    poll_child_exit "${pid}" 20 || after_term=$?
+    [[ -z ${WAITED_PROCESS_STATUS} ]] || return "${after_term}"
     kill -KILL -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            return 0
+    # shellcheck disable=SC2310
+    poll_child_exit "${pid}" 20 || after_kill=$?
+    if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
+        printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2
+    fi
+    if ((after_term == 2)); then
+        if ((after_kill != 2)); then
+            printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
         fi
-        sleep 0.05
-    done
-    fail "process ${pid} did not exit after SIGKILL"
+        return 2
+    fi
+    return "${after_kill}"
 }
 
 stop_active_processes() {
-    if [[ -n ${ACTIVE_MONITOR} ]]; then
-        stop_process_bounded "${ACTIVE_MONITOR}"
-        ACTIVE_MONITOR=''
-    fi
+    local cleanup_status=0 observation=0
+
     if [[ -n ${ACTIVE_WORKER} ]]; then
-        stop_process_bounded "${ACTIVE_WORKER}"
-        ACTIVE_WORKER=''
+        # shellcheck disable=SC2310 # A worker failure must not skip the monitor.
+        stop_process_bounded "${ACTIVE_WORKER}" || cleanup_status=2
     fi
+    if [[ -n ${ACTIVE_MONITOR} ]]; then
+        # Let the monitor reap its foreground sleep and observe the stopped worker.
+        # shellcheck disable=SC2310 # The child may be reaped even if an interval failed.
+        poll_child_exit "${ACTIVE_MONITOR}" 300 || observation=$?
+        if ((observation == 2)); then
+            cleanup_status=2
+        fi
+        if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
+            if ((observation == 1)); then
+                printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2
+            fi
+            # shellcheck disable=SC2310 # Retain this child's status independently of the first observation.
+            stop_process_bounded "${ACTIVE_MONITOR}" || cleanup_status=2
+            printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            cleanup_status=2
+        elif ((observation == 0 && WAITED_PROCESS_STATUS != 0)); then
+            printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2
+            cleanup_status=2
+        fi
+    fi
+    return "${cleanup_status}"
+}
+
+cleanup_progress_test() {
+    local primary=$1 cleanup_status=0
+
+    trap - EXIT
+    trap '' HUP INT TERM
+    # shellcheck disable=SC2310 # Preserve the initial failure and finish fixture cleanup.
+    stop_active_processes || cleanup_status=$?
+    if [[ -n ${ACTIVE_WORKER} || -n ${ACTIVE_MONITOR} ]]; then
+        printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2
+        cleanup_status=2
+    elif ! rm -rf -- "${TEST_ROOT}"; then
+        printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2
+        cleanup_status=2
+    fi
+    if ((primary != 0)); then
+        exit "${primary}"
+    fi
+    exit "${cleanup_status}"
 }
 
 wait_for_text() {
@@ -341,10 +406,8 @@ finish_success() {
     : >"${final_path}"
     printf '%s\n' "${final_path}" >"${RESULT_FILE}"
     stop_process_bounded "${ACTIVE_WORKER}"
-    ACTIVE_WORKER=''
     wait_for_process_exit "${ACTIVE_MONITOR}" 'successful monitor exit'
     monitor_status=${WAITED_PROCESS_STATUS}
-    ACTIVE_MONITOR=''
     assert_equals '0' "${monitor_status}" 'successful monitor exit status'
     assert_file_has_line "${CAPTURE_FILE}" '100' 'successful progress reaches 100%'
     assert_percentages_never_decrease \
@@ -355,10 +418,8 @@ finish_failure() {
     local monitor_status=0
 
     stop_process_bounded "${ACTIVE_WORKER}"
-    ACTIVE_WORKER=''
     wait_for_process_exit "${ACTIVE_MONITOR}" 'incomplete monitor exit'
     monitor_status=${WAITED_PROCESS_STATUS}
-    ACTIVE_MONITOR=''
     assert_equals '0' "${monitor_status}" 'incomplete monitor exit status'
     assert_file_has_no_line "${CAPTURE_FILE}" '100' 'failed progress never reaches 100%'
     assert_percentages_never_decrease \
@@ -423,6 +484,12 @@ test_monitor_reader_lifecycle() {
     local partial_capture_lines pipe_log pipe_result pipe_scenario_dir
     local pipe_status pipe_worker reader_value_count
 
+    # Final output attests that the monitor observed the worker's exit during cleanup.
+    start_scenario early-cleanup audio
+    stop_active_processes
+    assert_file_has_line "${CAPTURE_FILE}" '# Download ended before the final file was confirmed.' \
+        'early cleanup lets the monitor finish observing its worker'
+
     # Closing the Zenity side of the pipe must end the monitor normally instead of
     # leaking a SIGPIPE status to the GUI pipeline.
     pipe_scenario_dir="${TEST_ROOT}/closed-progress-pipe"
@@ -445,7 +512,6 @@ test_monitor_reader_lifecycle() {
     pipe_status=$?
     set -e
     stop_process_bounded "${pipe_worker}"
-    ACTIVE_WORKER=''
     assert_equals '0' "${pipe_status}" \
         "closed progress pipe exits normally (status ${pipe_status})"
 
@@ -1326,7 +1392,7 @@ test_monitor_multistream_unicode_plan() {
 }
 
 main() {
-    trap 'stop_active_processes; rm -rf -- "${TEST_ROOT}" || true' EXIT
+    trap 'cleanup_progress_test "$?"' EXIT
 
     test_progress_count_read_failure
     test_monitor_reader_lifecycle
