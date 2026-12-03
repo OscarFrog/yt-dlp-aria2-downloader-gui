@@ -2446,7 +2446,8 @@ test_mock_pre_env_observer_controls() {
     local pre_env_address pre_env_elapsed_ns pre_env_launch_budget
     local +x pre_env_ticket
     local child_pid child_start child_status control expected_status observed_status
-    local tested_start tested_parent release_status expected_observer_status
+    local tested_start tested_parent release_status expected_observer_status first_elapsed
+    local captured_identity capture_status
     local ready release started unused elapsed observer_log worker_log
     local parent_pid=${BASHPID}
     local -a observer_options=()
@@ -3413,6 +3414,7 @@ PY_PRE_ENV_CONTROL
             check_mock_pre_env_descriptors "${child_pid}" || fail 'Pre-env descriptor isolation failed.'
         fi
         read -r started unused </proc/uptime
+        elapsed=''
         observed_status=0
         if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
             tested_start=${child_start}
@@ -3427,11 +3429,12 @@ PY_PRE_ENV_CONTROL
                 "${child_pid}" "${tested_start}" "${tested_parent}" \
                 "${started}" 1 "${control}" "${worker_log}" "${ready}" \
                 2>"${observer_log}" || observed_status=$?
-            assert_equals 65 "${observed_status}" 'pre-env observer rejects unauthenticated identity'
-            # shellcheck disable=SC2310 # Failure is explicitly preserved by this predicate.
+            # Capture while the worker is still behind its gate. Report assertion
+            # failures only after the parent has released and collected this child.
+            capture_status=0
             read_mock_pre_env_result unused --capture "${child_pid}" 0 "${parent_pid}" 0 0 verify /dev/null \
-                || fail 'Pre-env observer signaled an unauthenticated child.'
-            assert_equals "${pre_env_identity}" "${unused}" 'rejected identity remains alive'
+                || capture_status=$?
+            captured_identity=${unused}
             : >"${release}"
         elif [[ ${control} == no-publication || ${control} == marker-absent ]]; then
             observer_options=()
@@ -3466,11 +3469,8 @@ PY_PRE_ENV_CONTROL
                 2>"${observer_log}" || observed_status=$?
             assert_equals 0 "${observed_status}" 'pre-env observer only observes termination'
         fi
-        if ((observed_status == 0)); then
-            [[ ${elapsed} =~ ^[0-9]+$ ]] || fail 'Observer elapsed time is invalid.'
-        else
-            assert_equals '' "${elapsed}" 'failed observer never publishes a success duration'
-        fi
+        expected_observer_status=${observed_status}
+        first_elapsed=${elapsed}
         release_status=0
         if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
             read -r started unused </proc/uptime
@@ -3504,11 +3504,55 @@ PY_PRE_ENV_CONTROL
                 'late child status collected only during diagnostic harvesting'
             cat -- "${observer_log}"
         else
-            expected_observer_status=${observed_status}
             reap_mock_pre_env_child "${child_pid}" "${child_start}" child_status \
                 "${control}" observed_status "${started}" 1 elapsed
+            if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
+                assert_equals 65 "${expected_observer_status}" 'pre-env observer rejects unauthenticated identity'
+                # An invalid time budget also returns 65 before checking the child.
+                python3 -I -B - "${observer_log}" "${control}" "${child_pid}" "${child_start}" "${parent_pid}" <<'PY_PRE_ENV_IDENTITY_REFUSAL' || return
+import json
+import sys
+
+path, scenario, pid, start, parent = sys.argv[1:]
+prefix = b"PRE_ENV_DIAGNOSTIC "
+try:
+    with open(path, "rb") as source:
+        reports = [json.loads(line[len(prefix):].decode("utf-8")) for line in source if line.startswith(prefix)]
+    if len(reports) != 1:
+        raise SystemExit("FAIL: expected one pre-env launch identity refusal.")
+    report = reports[0]
+    pid, start, parent = map(int, (pid, start, parent))
+    if scenario == "foreign-parent":
+        parent += 1
+    elif scenario in ("identity-rejection", "identity-rejection-130"):
+        start += 1
+    else:
+        print("TEST ERROR: unexpected pre-env identity control.", file=sys.stderr)
+        raise SystemExit(2)
+    expected = report["expected"]
+    observed = report["initial_observation"]
+    error = observed["evidence_error"]
+    matches = (report["scenario"] == scenario and report["phase"] == "identity-rejected"
+               and expected == {"pid": pid, "start": start, "ppid": parent}
+               and all(type(value) is int for value in expected.values())
+               and type(observed["pid"]) is int and observed["pid"] == pid
+               and error["operation"] == "launch_identity" and error["record_issue"] == "identity-rejected")
+except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    print("TEST ERROR: pre-env launch identity diagnostic unreadable or malformed.", file=sys.stderr)
+    raise SystemExit(2)
+if not matches:
+    raise SystemExit("FAIL: pre-env diagnostic did not confirm this launch identity refusal.")
+PY_PRE_ENV_IDENTITY_REFUSAL
+                ((capture_status == 0)) || fail 'Pre-env observer could not confirm the child after identity refusal.'
+                assert_equals "${pre_env_identity}" "${captured_identity}" 'rejected identity remains alive'
+            fi
             assert_equals "${expected_observer_status}" "${observed_status}" \
                 "pre-env ${control} final observer verdict"
+        fi
+        if ((expected_observer_status == 0)); then
+            [[ ${first_elapsed} =~ ^[0-9]+$ ]] || fail 'Observer elapsed time is invalid.'
+        else
+            assert_equals '' "${first_elapsed}" 'failed observer never publishes a success duration'
         fi
         assert_equals "${expected_status}" "${child_status}" \
             "pre-env observer ${control} retains the real child status"
