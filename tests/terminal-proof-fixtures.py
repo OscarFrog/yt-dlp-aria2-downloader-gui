@@ -40,6 +40,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     active = set()
     snapshot = {'start': 41, 'state': 'S', 'parent': 100, 'group': 100, 'session': 100}
     kill_refusal = case.startswith('kill-refusal-')
+    stale_live = case in ('stale-live-gone', 'stale-live-rebound')
     startup_refusal = case.startswith('kill-refusal-startup-')
     startup_close = startup_refusal or case in ('startup-log-close', 'startup-admission-close', 'startup-launch-and-close')
     real_read = Path.read_text
@@ -229,10 +230,24 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             return 'unknown'
 
         def check(self):
+            if stale_live and self.label == 'success' and self.last is None:
+                assert processes[self.label].poll() is None
+                previous = self.sample()
+                previous['live']['70000'] = dict(snapshot)
+                self.last = previous
+                note('last-live-sample', label=self.label)
             if self.error:
                 raise OSError(errno.EACCES, 'synthetic attributed observation error')
 
         def finish(self):
+            if stale_live and self.label == 'success':
+                assert self.last is not None and self.last['live'] == {'70000': snapshot}
+                status = processes[self.label].poll()
+                assert status == 0
+                current['last_member_alive'] = case == 'stale-live-rebound'
+                self.error = OSError(errno.EIO, 'synthetic terminal observation')
+                note('terminal-observer-refusal', errno=self.error.errno, direct_status=status)
+                raise ValueError('Continuous process observation failed') from self.error
             if case == 'checkpoint-worker-interrupted':
                 assert self.label == 'cancel-ffmpeg'
                 note('interrupt-at-finish', label=self.label)
@@ -432,6 +447,20 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             if handle != 70000:
                 os.close(handle)
 
+        def rescue_pidfd(pid):
+            if stale_live:
+                assert pid == 70000
+                note('last-identity-recheck', present=current['last_member_alive'])
+                if not current['last_member_alive']:
+                    raise ProcessLookupError(errno.ESRCH, 'synthetic vanished identity')
+            return 70000
+
+        def rescue_signal(handle, number):
+            if stale_live:
+                assert handle == 70000 and number == signal.SIGKILL and current['last_member_alive']
+                current['last_member_alive'] = False
+            note('identity-rescue')
+
         def launch_fixture(env, _log, label):
             assert label == env['FIXTURE_LABEL']
             previous = current['label']
@@ -451,7 +480,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         namespace.update(
             trial_admissions=admissions,
             launch_gui=launch_fixture,
-            application_leaf_populated=lambda _label: False,
+            application_leaf_populated=lambda _label: current.get('last_member_alive', False),
             source_identity=lambda: {'source': 'synthetic fixture'},
             prepare_runtime=prepare, load_module=load,
             ResultWitness=Result, Watch=Watch, read_events=events,
@@ -468,9 +497,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             time=types.SimpleNamespace(monotonic=time.monotonic, monotonic_ns=monotonic_ns,
                                        sleep=sleep),
             os=types.SimpleNamespace(**{**vars(os), 'environ': {'PATH': '/usr/bin:/bin'},
-                                       'pidfd_open': lambda _pid: 70000, 'close': close}),
-            signal=types.SimpleNamespace(**{**vars(signal), 'pidfd_send_signal':
-                                           lambda _handle, _number: note('identity-rescue')}),
+                                       'pidfd_open': rescue_pidfd, 'close': close}),
+            signal=types.SimpleNamespace(**{**vars(signal), 'pidfd_send_signal': rescue_signal}),
         )
 
         if case.startswith('checkpoint-worker-'):

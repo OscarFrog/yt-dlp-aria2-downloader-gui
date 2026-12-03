@@ -2037,14 +2037,14 @@ def main():
                     rescue = watch.last
                 except BaseException as error:
                     record_failure('Rescue observation is incomplete.', error)
-            live_residue = (rescue is not None and bool(rescue['live'])) or process.poll() is None
+            live_residue = (state is not None and bool(state['live'])) or process.poll() is None
             if live_residue:
                 record_failure('Live process residue before rescue.')
             save_terminal(label, state, observed_exposures)
             if errors:
                 save_fault_measurement(label, process, watch)
                 fault_measured = True
-            if live_residue:
+            if live_residue or (rescue is not None and rescue['live']):
                 rescue_attempted = True
                 mark_rescue(label)
                 if process.poll() is None:

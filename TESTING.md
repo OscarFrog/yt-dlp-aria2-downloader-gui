@@ -2770,6 +2770,10 @@ before any byte, and failures after neutral and URL-bearing prefixes. After
 an observer refusal, the driver polls the owned child and attempts a fresh,
 non-qualifying result observation through its previously admitted directory.
 An unavailable observation stays explicit before rescue.
+If terminal observation fails, an older live identity guides a fresh identity
+check before rescue. A live-residue finding requires a current observation
+of a live process or a still-running owned child. The harness records the
+rescue attempt even if the earlier identity has already disappeared.
 A pre-publication cancellation still requires the live remux observation.
 Failure to close the topology stream after a failed write is a secondary
 diagnostic. The first write error remains available to the caller.

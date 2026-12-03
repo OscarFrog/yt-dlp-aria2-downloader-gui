@@ -4141,6 +4141,35 @@ class TerminalVerdictTests(unittest.TestCase):
             if name.endswith('main-return.json'):
                 self.assertEqual(record['returned'], 0 if passed else 1)
 
+    def test_last_live_sample_is_only_a_hint_after_terminal_observation_fails(self):
+        for case in ('stale-live-gone', 'stale-live-rebound'):
+            with self.subTest(case=case):
+                result = self.run_terminal('zenity', case)
+                self.assert_terminal_verdict(result, False)
+                events = result['events']
+                self.assertEqual([e for e in events if e['kind'] == 'last-live-sample'],
+                                 [dict(kind='last-live-sample', label='success')])
+                self.assertEqual([e for e in events if e['kind'] == 'terminal-observer-refusal'],
+                                 [dict(kind='terminal-observer-refusal', errno=errno.EIO, direct_status=0)] * 2)
+                self.assertEqual([e for e in events if e['kind'] == 'last-identity-recheck'],
+                                 [dict(kind='last-identity-recheck', present=case == 'stale-live-rebound')])
+                self.assertEqual(sum(e['kind'] == 'identity-rescue' for e in events), int(case == 'stale-live-rebound'))
+                self.assertFalse(any(e['kind'] in ('parent-kill', 'parent-rescue') for e in events))
+                files = result['artifacts']
+                expected_errors = [
+                    dict(phase='Scenario qualification failed.', category='ValueError'),
+                    dict(phase='Terminal process observation failed.', category='ValueError'),
+                ]
+                if case == 'stale-live-rebound':
+                    expected_errors.append(dict(phase='Application cgroup occupied before rescue.'))
+                self.assertEqual(files['private/summary.json']['errors'], expected_errors)
+                self.assertEqual(files['private/success.final-before-rescue.json'], dict(
+                    scope_label='success', observation_complete=False, terminal_populated=case == 'stale-live-rebound'))
+                for suffix in ('fault-before-rescue', 'after-rescue'):
+                    packet = files[f'private/success.{suffix}.json']
+                    self.assertIs(packet['qualifying'], False)
+                    self.assertEqual(packet['child'], dict(state='exited', status=0))
+
     def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
         source = DRIVER.read_text()
         call = "session.progress_action(label, 'cancel')"
@@ -4500,7 +4529,7 @@ class TerminalVerdictTests(unittest.TestCase):
     def test_terminal_verdict_mutations_are_detected_by_the_relevant_oracle(self):
         original = DRIVER.read_text()
         changes = (
-            ('omit-live', "live_residue = (rescue is not None and bool(rescue['live'])) or process.poll() is None",
+            ('omit-live', "live_residue = (state is not None and bool(state['live'])) or process.poll() is None",
              'live_residue = process.poll() is None', 'final-live', 'returncode'),
             ('omit-url', "if state is not None and state['url_in_argv']:",
              'if False:', 'final-url', 'returncode'),
