@@ -948,10 +948,11 @@ qualify_gui_ytdlp_failure_diagnostics() {
 
 test_mock_gui_diagnostic_logs() {
     local boundary_log_found boundary_question_log boundary_text_info_log
-    local final_probe_question_log
+    local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
     local inconsistent_question_log inconsistent_text_info_log log_dir log_mode
-    local log_record_found log_size logs_after logs_before outside_question_log
+    local inconsistent_state log_size logs_after logs_before outside_question_log
+    local postprocess_status=0
     local outside_result_path retained_log runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
@@ -964,13 +965,15 @@ test_mock_gui_diagnostic_logs() {
 
     # Scenario group: diagnostic log retention and cleanup.
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    logs_before=$(count_logs)
+    # Isolate this publication so an earlier failure cannot supply its marker.
+    inconsistent_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inconsistent-result-state.XXXXXXXX') \
+        || test_error 'Cannot prepare private state for the missing-final-path diagnostic.'
     prepare_argument_log 'inconsistent-result'
     inconsistent_question_log="${TEST_ROOT}/inconsistent-result-question.bin"
     inconsistent_text_info_log="${TEST_ROOT}/inconsistent-result-text-info.bin"
     rm -f -- "${inconsistent_question_log}" "${inconsistent_text_info_log}"
     assert_status 1 'missing final path is reported as a failed GUI run' \
-        env MOCK_SKIP_RESULT_FILE=1 \
+        env XDG_STATE_HOME="${inconsistent_state}" MOCK_SKIP_RESULT_FILE=1 \
         MOCK_QUESTION_ARGS_LOG="${inconsistent_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${inconsistent_text_info_log}" \
         "${GUI_UNDER_TEST}"
@@ -979,22 +982,21 @@ test_mock_gui_diagnostic_logs() {
         'engine-missing-final-path diagnostic'
     [[ ! -s ${inconsistent_text_info_log} ]] \
         || fail 'Close unexpectedly opened the missing-final-path diagnostic log.'
-    logs_after=$(count_logs)
-    assert_equals "$((logs_before + 1))" "${logs_after}" \
-        'an inconsistent run retains one new log'
-    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
+    logs_after=$(count_retained_log_entries "${inconsistent_state}/yt-dlp-aria2-downloader" published) \
+        || return "$?"
+    assert_equals '1' "${logs_after}" 'an inconsistent run retains one new log'
     shopt -s nullglob
-    inconsistent_logs=("${log_dir}"/download-*.log)
+    inconsistent_logs=("${inconsistent_state}/yt-dlp-aria2-downloader"/download-*.log)
     shopt -u nullglob
-    log_record_found=false
-    for retained_log in "${inconsistent_logs[@]}"; do
-        if grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${retained_log}"; then
-            log_record_found=true
-            break
-        fi
-    done
-    [[ ${log_record_found} == true ]] \
-        || fail 'No retained inconsistent-run log contains the post-processing record.'
+    ((${#inconsistent_logs[@]} == 1)) \
+        || test_error 'Cannot identify the retained log for the missing-final-path diagnostic.'
+    grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" 2>/dev/null || postprocess_status=$?
+    case ${postprocess_status} in
+        0) ;;
+        1) fail 'The retained missing-final-path diagnostic lacks the post-processing record.' ;;
+        *) test_error 'Cannot inspect the retained missing-final-path diagnostic.' ;;
+    esac
+    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     outside_result_path="${TEST_ROOT}/outside-result.webm"
@@ -1074,9 +1076,13 @@ test_mock_gui_diagnostic_logs() {
     shopt -u nullglob
     boundary_log_found=false
     for retained_log in "${failed_logs[@]}"; do
-        if ! grep -Fq -- 'FINAL_MARKER' "${retained_log}"; then
-            continue
-        fi
+        search_status=0
+        grep -Fq -- 'FINAL_MARKER' "${retained_log}" 2>/dev/null || search_status=$?
+        case ${search_status} in
+            0) ;;
+            1) continue ;;
+            *) test_error 'Cannot inspect a retained log for the boundary-redaction marker.' ;;
+        esac
         boundary_log_found=true
         assert_file_not_contains "${retained_log}" 'BOUNDARY_SECRET' \
             'partial URL at the retained boundary is discarded'
@@ -1359,9 +1365,13 @@ EOF_MISSING_FINAL_ENGINE
         || fail 'Failed sanitization still offered an unsafe View log action.'
     [[ ! -s ${sanitization_text_info_log} ]] \
         || fail 'Failed sanitization opened an unsafe diagnostic viewer.'
-    if grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}"; then
-        fail 'A raw diagnostic URL escaped into the retained state directory.'
-    fi
+    search_status=0
+    grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}" 2>/dev/null || search_status=$?
+    case ${search_status} in
+        0) fail 'A raw diagnostic URL escaped into the retained state directory.' ;;
+        1) ;;
+        *) test_error 'Cannot inspect the retained state directory for a raw diagnostic URL.' ;;
+    esac
 }
 
 test_mock_gui_url_redaction_cases() {
