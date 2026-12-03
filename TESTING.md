@@ -91,6 +91,16 @@ change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
 release-tag availability.
 
+Schedule one native FULL run for a frozen candidate. A suite or mock group
+that passed in FULL can use that result for its individual qualification.
+Match the commit, tree, environment, tool versions and requested selection.
+Link the canonical suite ID to its start, completion, exit status and log.
+Keep individual skips visible. If FULL stops early, retain the successful
+groups and record which groups failed, were interrupted or never started.
+Apply the same rule to checks shared with FAST. Run a separate selection when
+its parameters or environment differ, or when it answers a specific diagnostic
+question.
+
 A task prompt only needs the problem, current/expected behavior, observable
 acceptance criteria, task-specific constraints and any limit on the standing
 delivery authority in `AGENTS.md`.
