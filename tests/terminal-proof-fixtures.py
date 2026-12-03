@@ -29,7 +29,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     behavior. Validators, main, export, and the actual CLI exit remain real.
     """
     import types
-    from contextlib import nullcontext
+    from contextlib import contextmanager, nullcontext
 
     root = workspace / 'private'
     root.mkdir(mode=0o700)
@@ -39,6 +39,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     processes = {}
     active = set()
     snapshot = {'start': 41, 'state': 'S', 'parent': 100, 'group': 100, 'session': 100}
+    startup_close = case in ('startup-log-close', 'startup-admission-close', 'startup-launch-and-close')
     real_read = Path.read_text
     real_write_json = None
     real_export = None
@@ -87,6 +88,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 Path(self.env['FIXTURE_EXPECTED_FINAL']).write_bytes(b'media')
 
         def poll(self):
+            if startup_close:
+                return self.returncode
             self.publish_if_expected()
             scenario = self.env['FIXTURE_SCENARIO']
             if self.returncode is not None:
@@ -113,6 +116,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('parent-kill', label=self.label)
 
         def wait(self, timeout=None):
+            if startup_close:
+                note('owned-wait', status=self.returncode, bounded=timeout is not None and 0 < timeout <= 5)
             status = self.poll()
             if status is None:
                 raise AssertionError('Synthetic parent remains active at wait')
@@ -282,6 +287,30 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         def is_set(self):
             return self.value
 
+    @contextmanager
+    def startup_resource(manager, phase):
+        try:
+            with manager as resource:
+                yield resource
+        finally:
+            if case == 'startup-' + phase + '-close' or (case == 'startup-launch-and-close' and phase == 'log'):
+                note('close-fault', phase=phase)
+                raise OSError(errno.EIO, 'fixture close')
+
+    real_open = Path.open
+
+    def startup_open(path, *args, **kwargs):
+        stream = real_open(path, *args, **kwargs)
+        if path == root / 'private-diagnostics' / 'success.raw' and args == ('wb',):
+            return startup_resource(stream, 'log')
+        return stream
+
+    def admissions(labels, _resources):
+        handles = {label: nullcontext(label) for label in labels}
+        if startup_close:
+            handles['success'] = startup_resource(handles['success'], 'admission')
+        return handles
+
     def read(path, *args, **kwargs):
         if path == Path('/etc/os-release'):
             return 'ID=fedora\nVERSION_ID=45\n'
@@ -389,10 +418,16 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 saved = json.loads((root / (previous + '.final-before-rescue.json')).read_bytes())
                 if case == 'second-trial-eio':
                     assert saved['scope_label'] == previous
-            return Process([], env=env)
+            if case == 'startup-launch-and-close':
+                note('launch-refused')
+                raise PermissionError(errno.EACCES, 'fixture launch')
+            process = Process([], env=env)
+            if startup_close:
+                note('launch-returned')
+            return process
 
         namespace.update(
-            trial_admissions=lambda labels, _resources: {label: nullcontext(label) for label in labels},
+            trial_admissions=admissions,
             launch_gui=launch_fixture,
             application_leaf_populated=lambda _label: False,
             source_identity=lambda: {'source': 'synthetic fixture'},
@@ -436,7 +471,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     sys.argv = [str(target), '--evidence-dir', str(exported)]
     if case.startswith('checkpoint-worker-'):
         sys.argv.extend(['--isolated-trial', 'cancel-ffmpeg', '--campaign-id', 'a' * 32])
-    with mock.patch.object(Path, 'read_text', read):
+    with mock.patch.object(Path, 'read_text', read), (
+            mock.patch.object(Path, 'open', startup_open) if startup_close else nullcontext()):
         sys.settrace(trace)
         sys.setprofile(returned)
         try:

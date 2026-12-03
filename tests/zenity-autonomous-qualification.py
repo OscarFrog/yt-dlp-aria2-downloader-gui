@@ -6,7 +6,7 @@ events and process identities; reject missing evidence before any fixture rescue
 """
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -73,34 +73,54 @@ def trial_admissions(labels, resources):
     return admissions
 
 
+@contextmanager
+def gui_start_scope(phase):
+    with ExitStack() as resources:
+        try:
+            yield resources
+        except BaseException as first:
+            try:
+                resources.close()
+            except OSError as secondary:
+                first.add_note(f'GUI {phase} close also failed (errno {secondary.errno}).')
+            raise
+
+
 def launch_gui(env, log, admission):
     import select
     reader, writer = os.pipe()
+    process = None
     try:
-        command = ['bash', '-c',
-                   'ready=$1; member=$2; shift 2; printf 0 >&"$member" || exit 125; '
-                   'exec {member}>&-; printf R >&"$ready" || exit 125; exec {ready}>&-; exec "$@"',
-                   'qualification', str(writer), str(admission.fileno()),
-                   'bash', str(PROJECT / 'download-video-gui.sh')]
-        process = subprocess.Popen(command, pass_fds=(writer, admission.fileno()), env=env, stdout=log, stderr=subprocess.STDOUT)
-    except BaseException:
-        os.close(reader)
-        raise
-    finally:
-        os.close(writer)
-    try:
-        require(select.select([reader], [], [], 5)[0] and os.read(reader, 1) == b'R',
-                'GUI did not acknowledge cgroup admission')
-        return process
+        with gui_start_scope('admission read') as reading:
+            reading.callback(os.close, reader)
+            with gui_start_scope('admission write') as writing:
+                writing.callback(os.close, writer)
+                command = ['bash', '-c',
+                           'ready=$1; member=$2; shift 2; printf 0 >&"$member" || exit 125; '
+                           'exec {member}>&-; printf R >&"$ready" || exit 125; exec {ready}>&-; exec "$@"',
+                           'qualification', str(writer), str(admission.fileno()),
+                           'bash', str(PROJECT / 'download-video-gui.sh')]
+                process = subprocess.Popen(command, pass_fds=(writer, admission.fileno()),
+                                           env=env, stdout=log, stderr=subprocess.STDOUT)
+            require(select.select([reader], [], [], 5)[0] and os.read(reader, 1) == b'R',
+                    'GUI did not acknowledge cgroup admission')
     except BaseException as first:
-        try:
-            process.kill()
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as secondary:
-            raise first from secondary
+        if process is not None:
+            kill_error = None
+            try:
+                process.kill()
+            except OSError as error:
+                kill_error = error
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as secondary:
+                if kill_error is None:
+                    raise first from secondary
+                first.add_note('GUI admission child wait also failed.')
+            if kill_error is not None:
+                raise first from kill_error
         raise
-    finally:
-        os.close(reader)
+    return process
 
 
 def application_leaf_populated(label):
@@ -1987,14 +2007,20 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                             observer_module.Observer(token))
                 starting.callback(observer.close)
                 observer.use_leaf(label)
-                with raw.open('wb') as log, admissions.pop(label) as admission:
-                    process = launch_gui(env, log, admission)
+                process = None
                 try:
+                    with gui_start_scope('startup log') as logs:
+                        log = logs.enter_context(raw.open('wb'))
+                        with gui_start_scope('startup admission') as admissions_to_close:
+                            admission = admissions_to_close.enter_context(admissions.pop(label))
+                            process = launch_gui(env, log, admission)
                     observer.child(process)
                     result = ResultWitness(final, observer_module)
                     starting.callback(result.close)
                     watch = Watch(observer, root / (label + '.topology.jsonl'), result)
                 except BaseException as first:
+                    if process is None:
+                        raise
                     record_failure('Scenario qualification failed.', first)
                     save_terminal(label, None)
                     save_fault_measurement(label, process, None)

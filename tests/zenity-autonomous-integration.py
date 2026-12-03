@@ -942,6 +942,81 @@ class AdapterFailureTests(unittest.TestCase):
     def success_args(self):
         return ['--question', '--no-markup', '--text=The download is complete.\n\nFile: ' + str(self.final)]
 
+    def test_gui_admission_owns_both_pipe_ends_and_the_unreturned_child(self):
+        for mode in ('spawn', 'spawn-and-close', 'write-close', 'read-close', 'bad-ack-and-close',
+                     'write-close-and-kill', 'accepted'):
+            with self.subTest(mode=mode), tempfile.TemporaryFile() as admission:
+                reader, writer = os.pipe()
+                ends = {reader: 'read', writer: 'write'}
+                identities = {fd: os.fstat(fd) for fd in ends}
+                closes = []
+                first = PermissionError(errno.EACCES, 'fixture spawn refusal')
+                close_error = OSError(errno.EIO, 'fixture close refusal')
+                kill_error = PermissionError(errno.EPERM, 'fixture kill refusal')
+                process = mock.Mock(spec=subprocess.Popen)
+                if mode == 'write-close-and-kill':
+                    process.kill.side_effect = kill_error
+
+                def close(fd):
+                    self.assertTrue(os.path.samestat(os.fstat(fd), identities[fd]))
+                    self.assertNotIn(fd, closes)
+                    closes.append(fd)
+                    os.close(fd)
+                    if ends[fd] == 'write' and mode in ('spawn-and-close', 'write-close', 'write-close-and-kill'):
+                        raise close_error
+                    if ends[fd] == 'read' and mode in ('read-close', 'bad-ack-and-close'):
+                        raise close_error
+
+                def spawn(command, *, pass_fds, env, stdout, stderr):
+                    self.assertEqual(pass_fds, (writer, admission.fileno()))
+                    self.assertEqual(command[3:7], ['qualification', str(writer), str(admission.fileno()), 'bash'])
+                    self.assertIs(env, environment)
+                    self.assertIs(stdout, admission)
+                    self.assertEqual(stderr, subprocess.STDOUT)
+                    if mode.startswith('spawn'):
+                        raise first
+                    self.assertEqual(os.write(writer, b'X' if mode == 'bad-ack-and-close' else b'R'), 1)
+                    return process
+
+                environment = {}
+                os_double = SimpleNamespace(pipe=lambda: (reader, writer), close=close, read=os.read)
+                try:
+                    with mock.patch.object(CHECK, 'os', os_double), mock.patch.object(
+                            CHECK.subprocess, 'Popen', side_effect=spawn) as launched:
+                        if mode == 'accepted':
+                            self.assertIs(CHECK.launch_gui(environment, admission, admission), process)
+                        else:
+                            with self.assertRaises((ValueError, OSError)) as caught:
+                                CHECK.launch_gui(environment, admission, admission)
+                            if mode == 'bad-ack-and-close':
+                                self.assertEqual(str(caught.exception), 'GUI did not acknowledge cgroup admission')
+                            else:
+                                self.assertIs(caught.exception, first if mode.startswith('spawn') else close_error)
+                            if mode in ('spawn-and-close', 'bad-ack-and-close'):
+                                side = 'write' if mode == 'spawn-and-close' else 'read'
+                                self.assertEqual(caught.exception.__notes__,
+                                                 [f'GUI admission {side} close also failed (errno {errno.EIO}).'])
+                            if mode == 'write-close-and-kill':
+                                self.assertIs(caught.exception.__cause__, kill_error)
+                    launched.assert_called_once()
+                    self.assertCountEqual(closes, (reader, writer))
+                    for fd in ends:
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(fd)
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
+                    if mode == 'accepted' or mode.startswith('spawn'):
+                        process.kill.assert_not_called()
+                        process.wait.assert_not_called()
+                    else:
+                        process.kill.assert_called_once_with()
+                        process.wait.assert_called_once()
+                        deadline = process.wait.call_args.kwargs['timeout']
+                        self.assertTrue(0 < deadline <= 5, 'GUI admission reaping must be bounded')
+                finally:
+                    for fd in ends:
+                        if fd not in closes and os.path.samestat(os.fstat(fd), identities[fd]):
+                            os.close(fd)
+
     def test_private_bus_refuses_an_unterminated_or_oversized_address_before_xwayland(self):
         for frame in (b'unix:path=/partial', b'unix:path=/' + b'a' * (4096 - len(b'unix:path=/')) + b'\n',
                       b'unix:\n', b'unix:path=/bad\x00address\n', b'unix:path=/one;unix:path=/two\n'):
@@ -3490,6 +3565,39 @@ class TerminalVerdictTests(unittest.TestCase):
                                               if journal.is_file() else [])
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
+
+    def test_startup_close_failure_keeps_the_acquired_child_until_its_status_is_collected(self):
+        for case in ('startup-admission-close', 'startup-log-close', 'startup-launch-and-close'):
+            with self.subTest(case=case):
+                result = self.run_terminal('zenity', case)
+                events = result['events']
+                kinds = [entry['kind'] for entry in events]
+                launched = case != 'startup-launch-and-close'
+                admission = case == 'startup-admission-close'
+                self.assertEqual([entry['phase'] for entry in events if entry['kind'] == 'close-fault'],
+                                 ['admission' if admission else 'log'])
+                event = 'launch-returned' if launched else 'launch-refused'
+                self.assertEqual(kinds.count(event), 1)
+                self.assertLess(kinds.index(event), kinds.index('close-fault'))
+                self.assert_terminal_verdict(result, False)
+                summary = result['artifacts']['exported/summary.json']
+                self.assertEqual(summary['errors'][0], {
+                    'phase': 'Scenario qualification failed.',
+                    'category': 'OSError' if launched else 'PermissionError',
+                    'errno': errno.EIO if launched else errno.EACCES,
+                })
+                waits = [entry for entry in events if entry['kind'] == 'owned-wait']
+                if launched:
+                    self.assertEqual(waits, [{'kind': 'owned-wait', 'status': -9, 'bounded': True}])
+                    self.assertLess(kinds.index('close-fault'), kinds.index('parent-kill'))
+                    self.assertLess(kinds.index('parent-kill'), kinds.index('owned-wait'))
+                    for suffix, state in (('fault-before-rescue', 'running'), ('after-rescue', 'exited')):
+                        saved = result['artifacts'][f'private/success.{suffix}.json']
+                        self.assertIs(saved['qualifying'], False)
+                        self.assertEqual(saved['child']['state'], state)
+                else:
+                    self.assertEqual(waits, [])
+                    self.assertNotIn('parent-kill', kinds)
 
     def test_terminal_fixture_refuses_to_turn_a_probe_into_termination(self):
         source = DRIVER.read_text()
