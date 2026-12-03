@@ -1326,9 +1326,9 @@ EOF_MISSING_FINAL_ENGINE
     read_arguments "${inside_case}/question.bin" inside_dialog
     assert_array_contains inside_dialog '--question' 'the GUI displayed its completion question'
     for option in "${inside_dialog[@]}"; do
-        case ${option} in
-            --text=*) inside_texts+=("${option#--text=}") ;;
-        esac
+        if [[ ${option} == --text=* ]]; then
+            inside_texts+=("${option#--text=}")
+        fi
     done
     ((${#inside_texts[@]} == 1)) \
         && builtin test "${inside_texts[0]}" = $'The download is complete.\n\nFile: '"${inside_resolved}" \
