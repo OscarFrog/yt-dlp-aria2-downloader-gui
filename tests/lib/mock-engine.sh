@@ -19,6 +19,50 @@ declare -g \
 # share its PROJECT_DIR, private TEST_ROOT paths, command doubles and assertions;
 # invocation remains under the entry point's options, traps and group dispatch.
 
+# The engine publishes exactly its normalized filesystem path and one LF.
+# The audio scenario also supplies the private receipt from its structural probe.
+assert_mock_result_path() {
+    (($# == 3 || $# == 4)) || test_error "assert_mock_result_path requires 3 or 4 arguments; got $#."
+    local record=$1 expected=$2 label=$3
+    local media_identity='' status=0
+    assert_readable_file "${record}" "${label}"
+    [[ -n ${expected} && ${expected} != *$'\n'* ]] \
+        || test_error "${label}: expected a single nonempty result path."
+
+    media_identity=$(
+        python3 -IB - "${record}" "${expected}" "${@:4}" <<'PY_RESULT_PATH'
+import os
+import sys
+
+expected = os.fsencode(sys.argv[2]) + b"\n"
+try:
+    with open(sys.argv[1], "rb") as stream:
+        record = stream.read(len(expected) + 1)
+    if record != expected:
+        raise SystemExit(3)
+    if len(sys.argv) == 4:
+        media = os.stat(record[:-1])
+        print(f"{media.st_dev}:{media.st_ino}")
+except OSError:
+    raise SystemExit(2)
+PY_RESULT_PATH
+    ) || status=$?
+    case ${status} in
+        0) ;;
+        3) fail "${label}: result record must contain exactly the expected path and one LF" ;;
+        *) test_error "${label}: cannot verify the result path record (status ${status})." ;;
+    esac
+    if (($# == 4)); then
+        local -a probe_identity=()
+        read_arguments "$4" probe_identity
+        assert_equals 1 "${#probe_identity[@]}" 'exactly one FFprobe audio file identity'
+        # A malformed receipt cannot identify a file. Keep its private bytes out of diagnostics.
+        local decimal='(0|[123456789][0123456789]*)'
+        [[ ${probe_identity[0]} =~ ^${decimal}:${decimal}$ ]] || test_error 'Invalid FFprobe audio file identity receipt.'
+        builtin test "${probe_identity[0]}" = "${media_identity}" || fail 'FFprobe inspected the reported audio file'
+    fi
+}
+
 test_mock_engine_log_retention() {
     local old_retained_log recent_retained_log rotation_config_home
     local rotation_log_dir rotation_state_home symlink_log symlink_target
@@ -73,8 +117,9 @@ test_mock_engine_log_retention() {
 
 test_mock_engine_audio_downloads() {
     local aria2_arguments_text aria2_option arguments_text content_video_result
-    local expected_directory expected_output_template ffprobe_argument_log forbidden_audio_format
-    local injection_marker malicious_url missing_target_result normalized_result
+    local expected_directory expected_output_template ffprobe_argument_log
+    local ffprobe_media_identity_log forbidden_audio_format
+    local injection_marker malicious_url missing_target_result
     local normalized_result_file plan_call_count post_call_count result_file
     local runtime_lock_dir runtime_lock_file url_file url_seen_log
     local -a arguments aria2_arguments aria_without_netrc_arguments
@@ -86,12 +131,15 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'audio-engine'
     result_file="${TEST_ROOT}/engine-%-result.txt"
     ffprobe_argument_log="${TEST_ROOT}/ffprobe-audio-args.bin"
+    ffprobe_media_identity_log=$(mktemp -- "${TEST_ROOT}/ffprobe-audio-identity.XXXXXXXX") \
+        || test_error 'Cannot allocate the FFprobe audio file identity receipt.'
     url_seen_log="${TEST_ROOT}/private-url-seen.txt"
     injection_marker="${TEST_ROOT}/must-not-exist"
     malicious_url="https://example.com/watch?v=abc123&x=\$(touch\$IFS${injection_marker})"
     assert_status 0 'audio engine succeeds under a hostile inherited locale' \
         env LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 \
         MOCK_FFPROBE_ARG_LOG="${ffprobe_argument_log}" \
+        MOCK_FFPROBE_SUMMARY_IDENTITY_LOG="${ffprobe_media_identity_log}" \
         MOCK_URL_SEEN_LOG="${url_seen_log}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
@@ -99,8 +147,8 @@ test_mock_engine_audio_downloads() {
         --machine-progress \
         --result-file "${result_file}" \
         -- "${malicious_url}"
-    assert_file_has_line "${result_file}" \
-        "${OUTPUT_DIR}/Mock media [abc123].webm" 'engine result path'
+    assert_mock_result_path "${result_file}" \
+        "${OUTPUT_DIR}/Mock media [abc123].webm" 'engine result path' "${ffprobe_media_identity_log}"
     # shellcheck disable=SC2034 # Read indirectly through nameref assertion helpers.
     ffprobe_arguments=()
     read_arguments "${ffprobe_argument_log}" ffprobe_arguments
@@ -308,9 +356,8 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${normalized_result_file}" \
         -- 'https://example.com/watch?v=result-normalization'
-    normalized_result=$(<"${normalized_result_file}")
-    assert_equals "${OUTPUT_DIR}/Mock media [abc123].webm" \
-        "${normalized_result}" 'normalized result path content'
+    assert_mock_result_path "${normalized_result_file}" \
+        "${OUTPUT_DIR}/Mock media [abc123].webm" 'normalized result path content'
 
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
     missing_target_result="${TEST_ROOT}/missing-target-result.txt"
@@ -605,7 +652,7 @@ test_mock_engine_youtube_hls() {
         'yt-dlp remux is deferred until after HLS fixup'
     assert_array_not_contains youtube_hls_arguments '--merge-output-format' \
         'YouTube HLS combined stream does not request an early merge'
-    assert_file_has_line "${youtube_hls_result}" \
+    assert_mock_result_path "${youtube_hls_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'YouTube HLS result publishes the final MKV path'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -639,7 +686,7 @@ test_mock_engine_youtube_hls() {
         -- 'https://www.youtube.com/watch?v=youtube-hls-hardlink-fallback'
     assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
         'HLS hard-link refusal was injected'
-    assert_file_has_line "${hls_hardlink_fallback_result}" \
+    assert_mock_result_path "${hls_hardlink_fallback_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'HLS hard-link fallback publishes the final path'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
@@ -684,7 +731,7 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_mkv_source_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-mkv-source'
-    assert_file_has_line "${hls_mkv_source_result}" \
+    assert_mock_result_path "${hls_mkv_source_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
         'transaction-owned MKV source result path'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
@@ -793,7 +840,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'mock remuxed media payload' \
         'descriptor-bound publication keeps the verified HLS remux inode'
-    assert_file_has_line "${hls_publish_replacement_result}" \
+    assert_mock_result_path "${hls_publish_replacement_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'descriptor-bound publication result path'
     shopt -s nullglob
@@ -1037,7 +1084,7 @@ test_mock_engine_failure_paths() {
         -- 'https://example.com/watch?v=result-hardlink-fallback'
     assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
         'result hard-link refusal was injected'
-    assert_file_has_line "${result_hardlink_fallback_file}" \
+    assert_mock_result_path "${result_hardlink_fallback_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" \
         'result hard-link fallback publishes the verified path record'
     rm -f -- \

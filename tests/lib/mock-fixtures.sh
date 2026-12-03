@@ -1301,6 +1301,12 @@ if [[ ${summary_probe} == true ]]; then
     ffprobe_audio_mode=false
     stream_json=''
 
+    if [[ -n ${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG:-} ]]; then
+        # The audio scenario compares this probe's file with the published result.
+        LC_ALL=C stat -L --printf='%d:%i\0' -- "${media_path}" \
+            >>"${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG}" || exit 70
+    fi
+
     if [[ -f ${MOCK_ARG_LOG:-} ]]; then
         while IFS= read -r -d '' ffprobe_mode_argument; do
             if [[ ${ffprobe_mode_argument} == '--extract-audio' ]]; then
