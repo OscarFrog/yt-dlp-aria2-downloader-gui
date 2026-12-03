@@ -4260,10 +4260,12 @@ def release(opened, *, primary=None):
 def state(args, action):
     return module.resource_state(argparse.Namespace(state=args.state, registry=str(registry), action=action))
 
-def rejected(error, function, *arguments):
+def rejected(error, function, *arguments, diagnostic_id=None):
     try:
         function(*arguments)
-    except error:
+    except error as failure:
+        if diagnostic_id is not None:
+            assert failure.diagnostic_id == diagnostic_id, f'expected [{diagnostic_id}] from the rejected operation'
         return
     raise AssertionError(f'{error.__name__} was not raised')
 
@@ -4478,18 +4480,18 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
         # retaining the foreign file and the transaction's revoked binding.
         original_state = Path(owner.state).read_bytes()
         Path(owner.state).write_text("[]")
-        rejected(module.PlanError, module.check_native_final, preflight)
+        rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
         assert file_snapshot(foreign) == before
         for key, value in (("owned", None), ("owned", []), ("owned", "invalid"),
                            ("final_name", "sub/file.mkv"), ("final_name", "unrelated.mkv")):
             malformed = json.loads(original_state)
             malformed[key] = value
             Path(owner.state).write_text(json.dumps(malformed))
-            rejected(module.PlanError, module.check_native_final, preflight)
+            rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
             assert json.loads(Path(owner.state).read_text())["binding"] is None
             assert file_snapshot(foreign) == before
         Path(owner.state).write_bytes(original_state)
-    rejected(module.DestinationExistsError, module.check_native_final, preflight)
+    rejected(module.DestinationExistsError, module.check_native_final, preflight, diagnostic_id="DESTINATION_EXISTS")
     assert file_snapshot(foreign) == before
     both('save')
     for request in ('one', 'different-request'):
