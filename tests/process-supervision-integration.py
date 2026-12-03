@@ -2360,7 +2360,7 @@ class ProcessTests(unittest.TestCase):
         return p
 
     def test_mock_rescue_requires_token_and_current_start_identity(self):
-        source = (PROJECT / 'tests/lib/mock-common.sh').read_text()
+        source = (PROJECT / 'tests/lib/mock-common.sh').read_text(encoding='utf-8')
         function = re.search(r'^signal_test_processes\(\) \{\n.*?^\}\n', source, re.M | re.S).group()
         marker = self.token + '-mock'
         process = subprocess.Popen(['sleep', '30'],
@@ -2386,18 +2386,27 @@ signal_test_processes TERM
         (fake_project / 'tests').mkdir(parents=True)
         (fake_project / 'tests/process-observer.py').write_text('''import importlib.util
 import errno
-spec = importlib.util.spec_from_file_location('real_mock_observer', REAL_HELPER)
+import os
+spec = importlib.util.spec_from_file_location('real_mock_observer', os.fsdecode(REAL_HELPER))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 current_process = module.current_process
 threads_are_quiescent = module.threads_are_quiescent
 same_process = module.same_process
 def token_process_is_live(pid, marker):
+    expected_marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environ['YTDLP_ARIA2_MOCK_PROCESS_TOKEN'].encode('ascii')
+    if type(pid) is not int or marker != expected_marker:
+        raise AssertionError('Unexpected token-read arguments')
+    with open(__file__ + '.reached', 'a', encoding='ascii') as proof:
+        print(pid, file=proof)
     raise PermissionError(errno.EACCES, 'synthetic private error')
-'''.replace('REAL_HELPER', repr(str(PROJECT / 'tests/process-observer.py'))))
+'''.replace('REAL_HELPER', repr(os.fsencode(PROJECT / 'tests/process-observer.py'))), encoding='utf-8')
         refused = attempt(fake_project, marker, start)
         self.assertEqual(refused.returncode, 70)
         self.assertNotIn(b'synthetic private error', refused.stderr)
+        reached = fake_project / 'tests/process-observer.py.reached'
+        self.assertTrue(reached.is_file(), 'mock rescue did not reach the injected token read')
+        self.assertEqual(reached.read_text(encoding='ascii'), f'{process.pid}\n')
         self.assertIsNone(process.poll(), 'rescue converted unknown ownership into signal authority')
         missing = self.root / 'missing-build-helper'
         (missing / 'tests').mkdir(parents=True)
@@ -2413,7 +2422,7 @@ def token_process_is_live(pid, marker):
                    'mock-wait', str(PROJECT)]
         diagnostic = b'FAIL: probe: process observation is incomplete\n'
         pid = str(process.pid)
-        arabic_pid = ''.join(chr(0x660 + int(digit)) for digit in pid)
+        arabic_pid = ''.join(chr(0x660 + int(digit)) for digit in pid).encode('utf-8')
         for project, operand, generation, code in (
                 (missing, pid, start, 1), (PROJECT, pid, start + 1, 0), (PROJECT, '0' + pid, start + 1, 1),
                 (PROJECT, '+' + pid, start + 1, 1), (PROJECT, ' ' + pid + ' ', start + 1, 1),
