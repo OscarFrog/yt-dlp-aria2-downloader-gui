@@ -754,7 +754,7 @@ PY_ARIA2_VERSION_TEXT
     # shellcheck disable=SC2034 # Accessed indirectly by name through read/assert helper APIs.
     managed_deno_arguments=()
     read_arguments "${managed_deno_args}" managed_deno_arguments
-    assert_option_value managed_deno_arguments '--js-runtimes' \
+    assert_ytdlp_option_value managed_deno_arguments '--js-runtimes' \
         "deno:${MOCK_BIN}/deno" 'managed Deno absolute path outside PATH'
     assert_status 0 'generic extraction remains usable without Deno' \
         env MOCK_DENO_UNAVAILABLE=1 \

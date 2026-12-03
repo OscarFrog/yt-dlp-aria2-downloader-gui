@@ -328,6 +328,96 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             if directory.is_dir():
                 directory.chmod(0o700)
 
+    def test_mock_ytdlp_assertions_use_effective_options(self):
+        merge = b'--merge-output-format'
+        report = b'post_process:progress'
+        purl = b':(?P<meta_purl>)'
+        comment = b':(?P<meta_comment>)'
+        own = b'deno:/fixture/one\xff'
+        source = b'/fixture/100%%/\nfile'
+        cases = (
+            (merge, b'mkv', 1, [merge, b'mkv'], 0),
+            (merge, b'mkv', 1, [b'--', merge, b'mkv'], 1),
+            (merge, b'mkv', 1, [merge, b'mkv', merge + b'=webm'], 1),
+            (merge, b'mkv', 1, [merge, b'mkv', b'--', merge + b'=webm'], 0),
+            (merge, b'mkv', 1, [b'--cookies', merge, b'mkv'], 1),
+            (merge, b'mkv', 1, [b'--print-to-file', b'fmt', merge, b'mkv'], 1),
+            (merge, b'mkv', 1, [merge, b'mkv', b'--print-to-file', b'fmt'], 2),
+            (merge, b'mkv', 1, [b'--unmodelled-fixture-option', merge, b'mkv'], 2),
+            (b'--format', b'best', 1, [b'--format=worst', b'-fbest'], 0),
+            (b'--format', b'best', 1, [b'-fbest', b'--all-formats'], 1),
+            (b'--cookies-from-browser', b'firefox', 1,
+             [b'--cookies-from-browser=firefox', b'--no-cookies-from-browser'], 1),
+            (b'--js-runtimes', own, 1, [b'--js-runtimes', own, b'--js-runtimes=node:other'], 0),
+            (b'--js-runtimes', own, 1, [b'--js-runtimes', own, b'--no-js-runtimes'], 1),
+            (b'--js-runtimes', own, 1, [b'--js-runtimes', own, b'--js-runtimes=deno:other'], 1),
+            (b'--output', source, 1, [b'-o', source, b'--output=subtitle:unrelated'], 0),
+            (b'--output', source, 1, [b'-o', source, b'-oother'], 1),
+            (b'--extractor-args', b'youtube:player_client=web_safari', 1,
+             [b'--extractor-args=youtube:other=keep;PLAYER-CLIENT=web_safari', b'--extractor-args=x:other=val'], 0),
+            (b'--extractor-args', b'youtube:player_client=web_safari', 1,
+             [b'--extractor-args=youtube:player_client=web_safari', b'--extractor-args=youtube:other=changed'], 1),
+            (b'--downloader', b'dash,m3u8:native', 1,
+             [b'--downloader=dash:native', b'--external-downloader=M3U8:native', b'--downloader=ftp:other'], 0),
+            (b'--downloader', b'dash,m3u8:native', 1,
+             [b'--downloader=dash,m3u8:native', b'--external-downloader=dash:other'], 1),
+            (b'--print', report, 2, [b'-Obefore_dl:first', b'--print', report, b'--print=after_move:other'], 0),
+            (b'--print', report, 2, [b'-Obefore_dl:first', b'--', b'--print', report], 1),
+            (b'--parse-metadata', comment, 2,
+             [b'--parse-metadata', purl, b'--parse-metadata', comment, b'--parse-metadata', b':(?P<meta_album>)'], 0),
+            (b'--parse-metadata', comment, 2, [b'--parse-metadata', purl, b'--', b'--parse-metadata', comment], 1),
+            (b'--parse-metadata', comment, 2,
+             [b'--parse-metadata', purl, b'--parse-metadata', comment, b'--parse-metadata', b'title:(?P<meta_comment>.+)'], 1),
+            (b'--parse-metadata', purl, 1,
+             [b'--parse-metadata', purl, b'--parse-metadata', comment, b'--parse-metadata', b'title:(?P<meta_comment>.+)'], 0),
+            (b'--parse-metadata', comment, 2,
+             [b'--parse-metadata', purl, b'--parse-metadata', comment, b'--replace-in-metadata', b'meta_album,meta_comment', b'^$', b'fixture'], 1),
+            (b'--parse-metadata', comment, 2,
+             [b'--replace-in-metadata', b'before_dl:meta_comment', b'^$', b'fixture', b'--parse-metadata', purl, b'--parse-metadata', comment], 1),
+            (b'--parse-metadata', comment, 2,
+             [b'--replace-in-metadata', b'meta_comment', b'^$', b'fixture', b'--parse-metadata', purl, b'--parse-metadata', comment], 0),
+            (b'--parse-metadata', purl, 1,
+             [b'--parse-metadata', purl, b'--replace-in-metadata', b'meta_purl', b'.+', b'unused'], 0),
+            (b'--parse-metadata', purl, 1,
+             [b'--parse-metadata', purl, b'--parse-metadata', b'title:%(meta_purl)s'], 1),
+            (b'--parse-metadata', purl, 1,
+             [b'--parse-metadata', purl, b'--parse-metadata', b'title:meta_album'], 0),
+            (b'--parse-metadata', comment, 2,
+             [b'--parse-metadata', purl, b'--parse-metadata', comment, b'--parse-metadata', b'title:(?P<meta_album>.+)(?P<meta_comment>.*)'], 2),
+            (b'--parse-metadata', purl, 1,
+             [b'--replace-in-metadata', b'meta_album', b'[', b'fixture', b'--parse-metadata', purl, b'--parse-metadata', comment], 2),
+            (b'--parse-metadata', comment, 2,
+             [b'--parse-metadata', b'malformed', b'--parse-metadata', comment], 2),
+            (b'--parse-metadata', purl, 1,
+             [b'--replace-in-metadata', b'meta_album', b'x', rb'\9', b'--parse-metadata', purl, b'--parse-metadata', comment], 2),
+            (b'--print', report, 1, [b'--replace-in-metadata', b'id', b'--print', report], 1),
+        )
+        script = r'''
+set -euo pipefail
+source "$SOURCE_ROOT/tests/lib/assert.sh"
+source "$SOURCE_ROOT/tests/lib/mock-common.sh"
+option=$1 expected=$2 rank=$3
+shift 3
+arguments=("$@")
+assert_ytdlp_option_value arguments "$option" "$expected" assertion "$rank"
+'''
+        for locale in ('C', 'C.UTF-8'):
+            for option, expected, rank, args, wanted in cases:
+                with self.subTest(locale=locale, option=option, argv=args):
+                    result = subprocess.run(
+                        ['bash', '-c', script, 'options', option, expected, str(rank), *args],
+                        cwd=self.checkout, env=dict(self.environment, LC_ALL=locale),
+                        capture_output=True, timeout=5, check=False,
+                    )
+                    self.assertEqual(result.returncode, wanted, result.stderr)
+                    self.assertEqual(result.stdout, b'')
+                    if wanted == 1:
+                        self.assertEqual(result.stderr, b'FAIL: assertion: effective yt-dlp ' + option + b' differs or is missing\n')
+                    elif wanted == 2:
+                        self.assertEqual(result.stderr, b'TEST ERROR: assertion: unable to interpret captured yt-dlp arguments\n')
+                    else:
+                        self.assertEqual(result.stderr, b'')
+
     def test_mock_array_assertions_compare_literal_argv_bytes(self):
         script = r"""
 set -eu

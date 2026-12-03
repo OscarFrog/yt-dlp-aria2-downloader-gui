@@ -252,7 +252,7 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     video_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" video_gui_arguments
-    assert_option_value video_gui_arguments '--format' 'bv*+ba/b' \
+    assert_ytdlp_option_value video_gui_arguments '--format' 'bv*+ba/b' \
         'GUI video format selection'
     assert_array_not_contains video_gui_arguments 'ba/b' \
         'GUI video run does not use audio-only selector'
@@ -265,11 +265,11 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_gui_arguments
-    assert_option_value youtube_hls_gui_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--cookies-from-browser' 'firefox' \
         'GUI YouTube HLS Firefox cookies'
-    assert_option_value youtube_hls_gui_arguments '--extractor-args' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--extractor-args' \
         'youtube:player_client=web_safari' 'GUI YouTube HLS player client'
-    assert_option_value youtube_hls_gui_arguments '--format' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--format' \
         '(bv*+ba/b)[protocol^=m3u8]' 'GUI YouTube HLS format selector'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
@@ -283,7 +283,7 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_default_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_default_arguments
-    assert_option_value youtube_hls_default_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_default_arguments '--cookies-from-browser' 'firefox' \
         'persisted GUI YouTube HLS profile'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
 
@@ -302,7 +302,7 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     incompatible_default_arguments=()
     read_arguments "${MOCK_ARG_LOG}" incompatible_default_arguments
-    assert_option_value incompatible_default_arguments '--format' 'bv*+ba/b' \
+    assert_ytdlp_option_value incompatible_default_arguments '--format' 'bv*+ba/b' \
         'incompatible persisted profile falls back to complete video'
     assert_array_not_contains incompatible_default_arguments \
         '--cookies-from-browser' \

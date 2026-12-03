@@ -399,6 +399,26 @@ assert_option_value() {
     fail "${label}: occurrence ${desired_occurrence} of ${option} was not found"
 }
 
+# Other command doubles use literal argv assertions. For yt-dlp the observable
+# value can depend on later writes, a named stream, or the end of options.
+assert_ytdlp_option_value() {
+    local -n captured_argv=$1
+    local option=$2 expected=$3 label=$4 rank=${5:-1}
+    local reader=${BASH_SOURCE[0]%/*}/mock-ytdlp-options.py
+    local -a statuses
+
+    ((${#captured_argv[@]})) || fail "${label}: empty yt-dlp argument vector"
+    # Negation defers errexit until both the NUL writer and reader are checked.
+    ! printf '%s\0' "${captured_argv[@]}" | python3 -IB "${reader}" "${option}" "${expected}" "${rank}"
+    statuses=("${PIPESTATUS[@]}")
+    ((statuses[0] == 0)) || test_error "${label}: unable to transmit captured yt-dlp arguments"
+    case ${statuses[1]} in
+        0) return 0 ;;
+        1) fail "${label}: effective yt-dlp ${option} differs or is missing" ;;
+        *) test_error "${label}: unable to interpret captured yt-dlp arguments" ;;
+    esac
+}
+
 wait_for_file() {
     local path=$1
     local timeout=$2

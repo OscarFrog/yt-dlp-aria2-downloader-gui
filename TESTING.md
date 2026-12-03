@@ -933,6 +933,15 @@ The `test_mock_*` functions retain their assertions and parameterized cases.
 Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.
+
+The yt-dlp option assertions read the NUL-delimited arguments from the capture
+selected by each scenario. The PLAN capture supplies the output template.
+The POST capture supplies the admitted replay filename. The reader accounts for option
+operands, the end of options, overrides, and phase or protocol scopes. For
+the two metadata fields cleared before embedding, later admitted actions must
+preserve the empty value. An option or transformation outside the fixture's
+supported syntax produces a test error.
+
 The crash/residue scenario shares one dedicated destination for its crash,
 conflicting retry and independent-media control; its active checkpoint cannot
 contaminate unrelated scenarios. The isolated `engine-staging` group additionally

@@ -73,7 +73,7 @@ test_mock_engine_log_retention() {
 
 test_mock_engine_audio_downloads() {
     local aria2_arguments_text aria2_option arguments_text content_video_result
-    local expected_output_template ffprobe_argument_log forbidden_audio_format
+    local expected_directory expected_output_template ffprobe_argument_log forbidden_audio_format
     local injection_marker malicious_url missing_target_result normalized_result
     local normalized_result_file plan_call_count post_call_count result_file
     local runtime_lock_dir runtime_lock_file url_file url_seen_log
@@ -127,19 +127,19 @@ test_mock_engine_audio_downloads() {
     assert_array_contains arguments '--no-playlist' 'yt-dlp disables playlists'
     assert_array_contains arguments '--no-overwrites' 'yt-dlp final-file overwrite protection'
     assert_array_contains arguments '--no-post-overwrites' 'yt-dlp post-processing overwrite protection'
-    assert_option_value arguments '--print' 'post_process:YTDLP_POSTPROCESS|started|MediaPostprocessing' \
+    assert_ytdlp_option_value arguments '--print' 'post_process:YTDLP_POSTPROCESS|started|MediaPostprocessing' \
         'real post-processing phase uses constant stdout reporting' 2
-    assert_option_value arguments '--parse-metadata' ':(?P<meta_purl>)' \
+    assert_ytdlp_option_value arguments '--parse-metadata' ':(?P<meta_purl>)' \
         'embedded purl URL metadata is cleared' 1
-    assert_option_value arguments '--parse-metadata' ':(?P<meta_comment>)' \
+    assert_ytdlp_option_value arguments '--parse-metadata' ':(?P<meta_comment>)' \
         'embedded comment URL metadata is cleared' 2
     assert_array_not_contains arguments '--supervised-session' 'internal session option isolation'
     assert_array_not_contains arguments '--remote-components' 'generic extraction avoids remote EJS'
-    assert_option_value arguments '--format' 'ba/b' 'audio format selector'
+    assert_ytdlp_option_value arguments '--format' 'ba/b' 'audio format selector'
     assert_array_contains arguments '--extract-audio' 'audio extraction postprocessor'
-    assert_option_value arguments '--audio-format' 'best' 'audio output format'
-    assert_option_value arguments '--audio-quality' '0' 'fallback conversion quality'
-    assert_option_value arguments '--downloader' 'dash,m3u8:native' \
+    assert_ytdlp_option_value arguments '--audio-format' 'best' 'audio output format'
+    assert_ytdlp_option_value arguments '--audio-quality' '0' 'fallback conversion quality'
+    assert_ytdlp_option_value arguments '--downloader' 'dash,m3u8:native' \
         'fragmented DASH/HLS streams remain on the native yt-dlp downloader'
     assert_array_not_contains arguments 'aria2c' \
         'yt-dlp no longer receives aria2c as an external downloader'
@@ -192,9 +192,14 @@ test_mock_engine_audio_downloads() {
         'yt-dlp POST resumes from the private info JSON'
     assert_file_has_line "${url_seen_log}" "${malicious_url}" \
         'private URL batch file preserves the exact URL'
-    expected_output_template="${OUTPUT_DIR//%/%%}/%(title).160B [%(id).64B].%(ext)s"
-    assert_option_value arguments '--output' "${expected_output_template}" \
-        'absolute escaped output template'
+    local literal_dollar='%(id&$|$)s'
+    expected_directory=${OUTPUT_DIR//%/%%}
+    expected_directory=${expected_directory//\$/"${literal_dollar}"}
+    expected_output_template="${expected_directory}/%(title).160B [%(id).64B].%(ext)s"
+    assert_ytdlp_option_value plan_arguments '--output' "${expected_output_template}" \
+        'absolute escaped planning template'
+    assert_ytdlp_option_value arguments '--output' "${expected_directory}/Mock media [abc123].webm" \
+        'audio replay uses the escaped, admitted filename'
     assert_array_not_contains arguments '--paths' 'legacy path option is absent'
 
     # Audio-mode final validation must reject a real content-video stream even
@@ -415,9 +420,9 @@ test_mock_engine_video_downloads() {
         -- 'https://example.com/watch?v=video'
     arguments=()
     read_arguments "${MOCK_ARG_LOG}" arguments
-    assert_option_value arguments '--format' 'bv*+ba/b' 'video format selector'
-    assert_option_value arguments '--merge-output-format' 'mkv' 'video merge container'
-    assert_option_value arguments '--remux-video' 'mkv' 'video remux container'
+    assert_ytdlp_option_value arguments '--format' 'bv*+ba/b' 'video format selector'
+    assert_ytdlp_option_value arguments '--merge-output-format' 'mkv' 'video merge container'
+    assert_ytdlp_option_value arguments '--remux-video' 'mkv' 'video remux container'
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     video_aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" video_aria2_arguments
@@ -584,17 +589,17 @@ test_mock_engine_youtube_hls() {
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_arguments
-    assert_option_value youtube_hls_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_arguments '--cookies-from-browser' 'firefox' \
         'YouTube HLS Firefox cookies'
-    assert_option_value youtube_hls_arguments '--extractor-args' \
+    assert_ytdlp_option_value youtube_hls_arguments '--extractor-args' \
         'youtube:player_client=web_safari' 'YouTube HLS player client'
     assert_array_not_contains youtube_hls_arguments '--remote-components' \
         'YouTube HLS uses bundled EJS instead of remote components'
-    assert_option_value youtube_hls_arguments '--format' \
+    assert_ytdlp_option_value youtube_hls_arguments '--format' \
         '(bv*+ba/b)[protocol^=m3u8]' 'YouTube HLS format selector'
-    assert_option_value youtube_hls_arguments '--fixup' 'force' \
+    assert_ytdlp_option_value youtube_hls_arguments '--fixup' 'force' \
         'YouTube HLS MPEG-TS fixup policy'
-    assert_option_value youtube_hls_arguments '--downloader' 'dash,m3u8:native' \
+    assert_ytdlp_option_value youtube_hls_arguments '--downloader' 'dash,m3u8:native' \
         'YouTube HLS native downloader'
     assert_array_not_contains youtube_hls_arguments '--remux-video' \
         'yt-dlp remux is deferred until after HLS fixup'
