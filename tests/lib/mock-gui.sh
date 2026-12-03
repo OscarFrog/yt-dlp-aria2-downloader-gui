@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT PROGRESS_CAPTURE GUI_UNDER_TEST \
-    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG \
+    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_POST_CALL_LOG \
     MOCK_ARIA2_ARG_LOG PROJECT_DIR LIST_ARGS_LOG \
     YTDLP_PROGRESS_CAPTURE XDG_CONFIG_HOME RUNTIME_DIR \
     ASSERT_OUTPUT MOCK_GROUP
@@ -21,7 +21,7 @@ declare -g \
 
 test_mock_gui_aria_progress() {
     local aria_unknown_capture gui_aria2_arguments_text gui_url_seen_log
-    local trimmed_gui_url status=0
+    local trimmed_gui_url post_argument status=0
     local -a gui_arguments gui_aria2_arguments
 
     # Scenario: aria2 GUI progress with an unknown total size.
@@ -111,12 +111,22 @@ PY_GUI_FAILURE
         'GUI aria2 argv contains no HTTP URL'
     assert_text_not_contains "${gui_aria2_arguments_text}" 'https://' \
         'GUI aria2 argv contains no HTTPS URL'
-    assert_array_not_contains gui_arguments "${trimmed_gui_url}" \
-        'trimmed GUI URL is absent from process arguments'
+    # The mock stores the last POST argv. Its receipt must be exactly one complete record.
+    cmp -s -- "${MOCK_POST_CALL_LOG}" - <<<'call' || {
+        status=$?
+        if ((status == 1)); then
+            fail 'GUI records one yt-dlp POST invocation'
+        fi
+        test_error "Cannot inspect the yt-dlp POST call receipt (cmp status ${status})."
+    }
+    assert_array_contains gui_arguments '--load-info-json' 'GUI records the yt-dlp POST arguments'
+    for post_argument in "${gui_arguments[@]}"; do
+        if _text_contains_literal "${post_argument}" "${trimmed_gui_url}"; then
+            fail 'GUI fixture URL appears in the yt-dlp POST arguments'
+        fi
+    done
     assert_file_has_line "${gui_url_seen_log}" "${trimmed_gui_url}" \
         'trimmed GUI URL is transferred through the private batch file'
-    assert_array_not_contains gui_arguments "  ${trimmed_gui_url}  " \
-        'untrimmed GUI URL is absent'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'gui-aria-unknown-size'
@@ -1454,7 +1464,7 @@ test_mock_gui_state_initialization() {
     local home_text_info_log hostile_error_capture hostile_old_log
     local hostile_question_log hostile_state_home hostile_state_target
     local hostile_text_info_log logs_after logs_before mktemp_probe_bin
-    local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd
+    local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd tmpdir_mtime
     local relative_tmp_dir state_error_capture sticky_tmp_dir
     local unsafe_home_error_capture unsafe_home_parent unsafe_home_path
     local unsafe_tmp_dir unsafe_tmp_parent unsafe_xdg_config
@@ -1534,6 +1544,8 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     original_directory=${PWD}
     # shellcheck disable=SC2164 # The mock entry point runs these scenarios under errexit.
     cd -- "${relative_tmp_cwd}"
+    # A creation followed by cleanup still changes the private fixture directory mtime.
+    touch -m -d @1 -- "${relative_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'relative-tmpdir-fallback'
     assert_status 0 'relative TMPDIR falls back outside the launcher cwd' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1549,6 +1561,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
         'relative TMPDIR absolute fallback'
     assert_array_not_contains mktemp_probe_arguments '--tmpdir=relative-tmp' \
         'relative TMPDIR is never passed to mktemp'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${relative_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'relative TMPDIR receives no transient entry'
     assert_directory_empty "${relative_tmp_dir}" \
         'relative TMPDIR launcher directory'
 
@@ -1560,6 +1576,7 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     chmod 0777 -- "${unsafe_tmp_parent}"
     chmod 0700 -- "${unsafe_tmp_dir}"
     : >"${mktemp_probe_log}"
+    touch -m -d @1 -- "${unsafe_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'unsafe-tmpdir-fallback'
     assert_status 0 'non-sticky shared TMPDIR falls back to safe /tmp' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1574,6 +1591,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     assert_array_not_contains mktemp_probe_arguments \
         "--tmpdir=${unsafe_tmp_dir}" \
         'unsafe TMPDIR is never passed to mktemp'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${unsafe_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'unsafe TMPDIR receives no transient entry'
     assert_directory_empty "${unsafe_tmp_dir}" \
         'unsafe TMPDIR receives no private GUI state'
 
@@ -1581,6 +1602,7 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     mkdir -p -- "${sticky_tmp_dir}"
     chmod 1777 -- "${sticky_tmp_dir}"
     : >"${mktemp_probe_log}"
+    touch -m -d @1 -- "${sticky_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'sticky-tmpdir-accepted'
     assert_status 0 'private local root takes precedence over sticky TMPDIR' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1593,6 +1615,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     assert_array_not_contains mktemp_probe_arguments \
         "--tmpdir=${sticky_tmp_dir}" \
         'TMPDIR is not used as an unqualified private metadata root'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${sticky_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'sticky TMPDIR receives no transient entry'
     assert_directory_empty "${sticky_tmp_dir}" \
         'sticky TMPDIR private state is cleaned'
 
