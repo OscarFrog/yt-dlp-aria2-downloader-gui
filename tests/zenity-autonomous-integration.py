@@ -4221,6 +4221,142 @@ class TerminalVerdictTests(unittest.TestCase):
         self.assertEqual(observer.known, {(44, 2)})
         self.assertEqual(len(refused.__notes__), 2)
 
+    def test_missing_recovery_inventory_marks_the_observer_diagnostic_incomplete(self):
+        module = load_module('unavailable_recovery_inventory', PROJECT / 'tests/process-observer.py')
+        notes = {'URL_FINDINGS': 'Native positive observation inventory unavailable',
+                 'KNOWN': 'Native authenticated identity inventory unavailable'}
+        for absent in ((), ('URL_FINDINGS',), ('KNOWN',), ('URL_FINDINGS', 'KNOWN')):
+            with self.subTest(absent=absent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                log = CHECK.FailureDiagnostics(root)
+                log.register_observer(module)
+                observer = module.Observer('owned-recovery', diagnostics=True)
+                observer.leaks, observer.known = {(42, 3)}, {(51, 4)}
+                primary = module.ObservationError(errno.ENOENT, dict(
+                    schema=3, complete=True, errno=errno.ENOENT, operation='group_open', phase='attribution',
+                    source='registered', pid=73, tid=73, start=0, task_start=0))
+                channel = observer._connection = mock.Mock()
+                channel.request.side_effect = [
+                    primary, *[module.ObservationError(errno.EPROTO) if verb in absent else [[88, 18]]
+                               for verb in ('URL_FINDINGS', 'KNOWN')]]
+                with mock.patch.object(CHECK, 'DIAGNOSTICS', log), mock.patch.object(CHECK.threading.Thread, 'start'):
+                    watch = CHECK.Watch(observer, root / 'open-folder.topology.jsonl', SimpleNamespace(parent_fd=None))
+                with self.assertRaises(module.ObservationError) as caught:
+                    watch.sample()
+                self.assertIs(caught.exception, primary)
+                self.assertIs(watch.error, primary)
+                self.assertIs(observer.error, primary)
+                self.assertEqual(getattr(primary, '__notes__', []), [notes[verb] for verb in absent])
+                self.assertEqual([call.args[0].partition(' ')[0] for call in channel.request.call_args_list],
+                                 ['SAMPLE_RESULT', 'URL_FINDINGS', 'KNOWN'])
+                self.assertEqual(observer.leaks, {(42, 3)} if 'URL_FINDINGS' in absent else {(42, 3), (88, 18)})
+                self.assertEqual(observer.known, {(51, 4)} if 'KNOWN' in absent else {(88, 18)})
+                self.assertIs(observer.diagnostics_incomplete, bool(absent))
+                summary = log.snapshot()
+                self.assertIs(summary['complete'], not absent)
+                self.assertEqual(len(summary['events']), 1)
+                record = summary['events'][0]
+                self.assertEqual(json.loads(log.path.read_text(encoding='ascii')), record)
+                self.assertEqual((record['kind'], record['errno'], record['observer_detail']['operation']),
+                                 ('initial', errno.ENOENT, 'group_open'))
+
+    def test_native_membership_refusal_preserves_primary_and_checked_cleanup(self):
+        module = load_module('failed_membership_observer', PROJECT / 'tests/process-observer.py')
+        minimal = dict(errno=errno.EIO, operation='members_zero', phase='query', source='unknown',
+                       pid=0, tid=0, start=0, task_start=0)
+        pinned = dict(minimal, phase='attribution', source='registered', pid=83, tid=83, start=17, task_start=17)
+        missing = dict(pinned, errno=errno.ENOENT, operation='group_open', start=0, task_start=0)
+        initial = dict(stage='enumerate', operation='members_zero', errno=errno.EIO, read_close_failed=False,
+                       release_errno=None, both_releases_failed=False)
+        release = dict(initial, stage='confirm-bound', read_close_failed=True,
+                       release_errno=errno.EBADF, both_releases_failed=True)
+        repeated = dict(initial, stage='confirm-missing', errno=errno.EACCES, operation='members_open')
+        private = 'forbidden-private-membership-value'
+        cases = (
+            (minimal, initial, True), (pinned, release, True), (missing, repeated, True),
+            (missing, dict(repeated, extra=private), False), (missing, dict(repeated, operation=private), False),
+            (missing, dict(repeated, read_close_failed=True), False), (missing, dict(repeated, errno=False), False),
+            (pinned, dict(release, release_errno=True), False), (pinned, dict(release, both_releases_failed=1), False),
+            (pinned, dict(release, release_errno=None), False), (minimal, dict(initial, errno=errno.EINVAL), False),
+            (minimal, dict(initial, release_errno=errno.EIO), False), (missing, dict(repeated, stage='confirm-bound'), False),
+            (dict(missing, start=4, task_start=4), repeated, False), (dict(minimal, pid=83), initial, False),
+        )
+        for wire, metadata, complete in cases:
+            with self.subTest(wire=wire, metadata=metadata):
+                raw = json.dumps({'error': dict(wire, membership_read=metadata)}).encode('ascii') + b'\n'
+                with self.assertRaises(module.ObservationError) as parsed:
+                    module._Connection._reply(raw, sample_command='SAMPLE')
+                first = parsed.exception
+                self.assertEqual((first.origin, first.errno, first.detail['operation']),
+                                 ('native', wire['errno'], wire['operation']))
+                self.assertIs(first.membership_incomplete, not complete)
+                self.assertEqual(first.membership_read, metadata if complete else None)
+                observer = module.Observer('fixed', diagnostics=True)
+                channel = observer._connection = mock.Mock()
+                channel.request.side_effect = [first, [[91, 13]], []]
+                with self.assertRaises(module.ObservationError) as caught:
+                    observer.sample()
+                self.assertIs(caught.exception, first)
+                self.assertIs(observer.error, first)
+                self.assertEqual(channel.request.call_args_list, [mock.call('SAMPLE'), mock.call('URL_FINDINGS'), mock.call('KNOWN')])
+                self.assertEqual(observer.leaks, {(91, 13)})
+                self.assertIs(observer.diagnostics_incomplete, not complete)
+                with tempfile.TemporaryDirectory() as directory:
+                    log = CHECK.FailureDiagnostics(Path(directory))
+                    log.register_observer(module)
+                    log.capture('open-folder', 'sampling', 'observer-sample', first, observer_source=observer)
+                    snapshot = log.snapshot()
+                    self.assertIs(snapshot['complete'], complete)
+                    saved = snapshot['events'][0]
+                    persisted = json.loads(log.path.read_text(encoding='ascii'))
+                    self.assertEqual(saved, persisted)
+                    self.assertEqual(saved['observer_detail']['operation'], wire['operation'])
+                    self.assertNotIn('pid', saved['observer_detail'])
+                    self.assertNotIn(private, json.dumps(saved))
+                    if complete:
+                        self.assertEqual(saved['membership_read'], metadata)
+                    else:
+                        self.assertNotIn('membership_read', saved)
+        with self.assertRaises(module.ObservationError) as historical:
+            module._Connection._reply(json.dumps({'error': minimal}).encode('ascii') + b'\n', sample_command='SAMPLE')
+        self.assertEqual((historical.exception.origin, historical.exception.errno), ('native', errno.EIO))
+        self.assertIsNone(historical.exception.membership_read)
+        with self.assertRaises(module.ObservationError) as outside:
+            raw = json.dumps({'error': dict(minimal, membership_read=initial)}).encode('ascii') + b'\n'
+            module._Connection._reply(raw, sample_command='SNAPSHOT')
+        self.assertEqual((outside.exception.origin, outside.exception.errno, outside.exception.detail),
+                         ('protocol', errno.EIO, None))
+
+    def test_incomplete_native_detail_remains_visible_after_watch_sample_refuses(self):
+        module = load_module('incomplete_cmdline_detail', PROJECT / 'tests/process-observer.py')
+        observer = module.Observer('own-fixture', diagnostics=True)
+        refused = module.ObservationError(errno.ESRCH, dict(schema=3, complete=True, errno=errno.ESRCH,
+            operation='cmdline_read', phase='sample', source='registered', pid=83, tid=83, start=4, task_start=4))
+        channel = observer._connection = mock.Mock()
+        channel.request.side_effect = [refused, module.ObservationError(errno.EPROTO), [], []]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            diagnostics = CHECK.FailureDiagnostics(root)
+            diagnostics.register_observer(module)
+            with mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostics), mock.patch.object(CHECK.threading.Thread, 'start'):
+                watch = CHECK.Watch(observer, root / 'open-folder.topology.jsonl', SimpleNamespace(parent_fd=None))
+            with self.assertRaises(module.ObservationError) as caught:
+                watch.sample()
+            self.assertIs(caught.exception, refused)
+            self.assertIs(watch.error, refused)
+            self.assertIs(observer.error, refused)
+            self.assertIs(observer.diagnostics_incomplete, True)
+            verbs = [call.args[0].partition(' ')[0] for call in channel.request.call_args_list]
+            self.assertEqual(verbs, ['SAMPLE_RESULT', 'CMDLINE_FAILURE', 'URL_FINDINGS', 'KNOWN'])
+            summary = diagnostics.snapshot()
+            self.assertIs(summary['complete'], False)
+            self.assertEqual(len(summary['events']), 1)
+            record = summary['events'][0]
+            self.assertEqual(json.loads(diagnostics.path.read_text(encoding='ascii')), record)
+            self.assertEqual((record['kind'], record['errno'], record['observer_detail']['operation']),
+                             ('initial', errno.ESRCH, 'cmdline_read'))
+            self.assertNotIn('cmdline_read', record)
+
     def test_positive_native_finding_survives_a_refused_sample(self):
         module = load_module('partial_cmdline_observer', PROJECT / 'tests/process-observer.py')
         observer = module.Observer('fixed-fixture', diagnostics=True)

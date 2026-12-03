@@ -852,6 +852,7 @@ class FailureDiagnostics:
         self.stat_failure = None
         self.stat_copy = None
         self.cmdline_copy = None
+        self.membership_copy = None
         self.identity_copy = None
         self.identity_export_copy = None
         self.identity_projection = None
@@ -882,6 +883,7 @@ class FailureDiagnostics:
             self.stat_failure = module.result_stat_failure
             self.stat_copy = module.copy_stat_failure
         self.cmdline_copy = getattr(module, 'copy_cmdline_read', None)
+        self.membership_copy = getattr(module, 'copy_membership_read', None)
         for name in ('current_process', 'process_row', 'process_generation', 'snapshot', 'threads_are_quiescent'):
             self.sites[getattr(module, name).__code__] = 'observer.' + name
         self.sites[module.Observer.sample.__code__] = 'observer.sample'
@@ -1005,7 +1007,13 @@ class FailureDiagnostics:
                         require(record['observer_detail']['operation'] == 'cmdline_read'
                                 and self.cmdline_copy is not None, 'Unexpected native read diagnostic')
                         record['cmdline_read'] = self.cmdline_copy(read)
-                    if not record['observer_detail']['complete']:
+                    membership = getattr(error, 'membership_read', None)
+                    if membership is not None:
+                        if self.membership_copy is None:
+                            raise ValueError('Membership diagnostic projector is unavailable')
+                        record['membership_read'] = self.membership_copy(membership, record['observer_detail'])
+                    if (not record['observer_detail']['complete']
+                            or getattr(observer_source, 'diagnostics_incomplete', False) is True):
                         self.incomplete = True
                 if (observer_source is not None
                         and getattr(observer_source, 'identity_diagnostics_enabled', False) is True):
@@ -1085,6 +1093,10 @@ class FailureDiagnostics:
                     copied['observer_detail'] = self.observer_copy(row['observer_detail'])
                 if 'cmdline_read' in row:
                     copied['cmdline_read'] = self.cmdline_copy(row['cmdline_read'])
+                if 'membership_read' in row:
+                    if self.membership_copy is None:
+                        raise ValueError('Membership diagnostic projector is unavailable')
+                    copied['membership_read'] = self.membership_copy(row['membership_read'], copied['observer_detail'])
                 if 'observer_identity_detail' in row:
                     require(self.identity_export_copy is not None, 'Identity diagnostic projector is unavailable')
                     copied['observer_identity_detail'] = self.identity_export_copy(row['observer_identity_detail'])

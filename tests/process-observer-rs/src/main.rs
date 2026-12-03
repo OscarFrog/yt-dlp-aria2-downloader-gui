@@ -130,10 +130,19 @@ fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<St
 fn reply(result: Result<String>) -> String {
     match result {
         Ok(value) => format!("{{\"ok\":{value}}}"),
-        Err(e) => format!(
-            "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"}}}}",
-            e.errno, e.op, e.phase, e.pid, e.tid, e.start, e.task_start, e.source
-        ),
+        Err(e) => {
+            let membership = e.membership.as_ref().map_or_else(String::new, |read| {
+                let release = read.release_errno.map_or_else(|| "null".into(), |n| n.to_string());
+                format!(
+                    ",\"membership_read\":{{\"stage\":\"{}\",\"operation\":\"{}\",\"errno\":{},\"read_close_failed\":{},\"release_errno\":{release},\"both_releases_failed\":{}}}",
+                    read.stage, read.operation, read.errno, read.read_close_failed, read.both_releases_failed
+                )
+            });
+            format!(
+                "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"{membership}}}}}",
+                e.errno, e.op, e.phase, e.pid, e.tid, e.start, e.task_start, e.source
+            )
+        }
     }
 }
 fn serve() -> Result<()> {

@@ -2159,8 +2159,21 @@ phase and any known viewer or quit-client status before rescue.
 
 The optional `--watch-diagnostics` records the first failure. Add
 `--observer-diagnostics` for the native operation, phase, attribution and
-errno. The result witness requests the process leader's start tick on both
+errno. Failure to acquire optional metadata marks the diagnostic summary
+incomplete even when the primary native refusal is fully identified.
+An unavailable positive-observation or authenticated-identity inventory after
+the refusal also marks this summary incomplete. Previously observed positives
+are retained and the independent inventory is still requested.
+The result witness requests the process leader's start tick on both
 sides of its argv read. The live inventory supplies the leader attribution.
+For a failed cgroup membership read, the optional diagnostic identifies initial
+enumeration, confirmation of a bound group, or confirmation after an attempted
+binding reported a disappearance. A failed confirmation preserves the earlier
+binding error and records the membership operation and errno separately. A bound
+group releases its directory and pidfd on a failed confirmation. The diagnostic
+records a failed membership-file close, the first group release errno when known,
+and whether both group releases failed. A zero PID still refuses the entire
+sample. Older records without the stage cannot distinguish these cases.
 This projection checks the complete Fedora Linux stat
 record and its PID. For a positive start tick it accepts the kernel's paired
 unavailable process group and session only with zero parent and thread count.

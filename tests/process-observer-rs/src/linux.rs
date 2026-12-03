@@ -54,6 +54,30 @@ impl CmdlineRead {
     }
 }
 
+/// Bounded causes from one failed read of the delegated cgroup membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipRead {
+    pub stage: &'static str,
+    pub operation: &'static str,
+    pub errno: i32,
+    pub read_close_failed: bool,
+    pub release_errno: Option<i32>,
+    pub both_releases_failed: bool,
+}
+
+impl MembershipRead {
+    pub fn from_fault(stage: &'static str, read: &Fault, release: Option<&Fault>) -> Box<Self> {
+        Box::new(Self {
+            stage,
+            operation: read.op,
+            errno: read.errno,
+            read_close_failed: read.op == "close" || read.secondary_close,
+            release_errno: release.map(|error| error.errno),
+            both_releases_failed: release.is_some_and(|error| error.secondary_close),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
     pub sequence: u64,
@@ -67,6 +91,7 @@ pub struct Fault {
     pub source: &'static str,
     pub secondary_close: bool,
     pub cmdline: Option<Box<CmdlineRead>>,
+    pub membership: Option<Box<MembershipRead>>,
 }
 pub type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
@@ -85,6 +110,7 @@ impl Fault {
             source: "unknown",
             secondary_close: false,
             cmdline: None,
+            membership: None,
         }
     }
     pub fn io(op: &'static str, e: io::Error) -> Self {

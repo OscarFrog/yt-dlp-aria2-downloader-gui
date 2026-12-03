@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Kernel-bound group membership, memory inspections and nonterminal exit observations.
-use crate::linux::{Dir, EIO, Fault, PidEvent, PidFd, Result, Row, checked};
+use crate::linux::{Dir, EIO, Fault, MembershipRead, PidEvent, PidFd, Result, Row, checked};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +36,40 @@ fn confirm_disappearance(mut first: Fault, confirm: impl FnOnce() -> Result<()>)
         }
     }
     Err(first)
+}
+
+// Only a successful second census can confirm removal. Once bound, a candidate
+// owns both its procfs directory and pidfd until admission or checked release.
+fn confirm_leaf_member<T>(
+    candidate: Result<T>,
+    present: impl FnOnce() -> Result<bool>,
+    release: impl FnOnce(T) -> Result<()>,
+) -> Result<Option<T>> {
+    match candidate {
+        Ok(group) => match present() {
+            Ok(true) => Ok(Some(group)),
+            Ok(false) => release(group).map(|()| None),
+            Err(mut read) => {
+                let released = release(group);
+                read.membership = Some(MembershipRead::from_fault(
+                    "confirm-bound",
+                    &read,
+                    released.as_ref().err(),
+                ));
+                checked(Err(read), released)
+            }
+        },
+        Err(mut first) if first.vanished() => match present() {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(first),
+            Err(read) => {
+                first.membership = Some(MembershipRead::from_fault("confirm-missing", &read, None));
+                first.secondary_close |= read.secondary_close || read.op == "close";
+                Err(first)
+            }
+        },
+        Err(first) => Err(first),
+    }
 }
 
 #[cfg(test)]
@@ -755,22 +789,24 @@ impl Session {
         // a private fixture barrier supplies additional candidate identities.
         let mut pending: Vec<u32> = self.groups.keys().copied().collect();
         if let Some(label) = &self.leaf {
-            for pid in members(label)? {
+            for pid in members(label).map_err(|mut read| {
+                read.membership = Some(MembershipRead::from_fault("enumerate", &read, None));
+                read
+            })? {
                 if self.groups.contains_key(&pid) {
                     continue;
                 }
                 let candidate = Group::leaf_member(root, pid, Dir::registered_row);
-                match candidate {
-                    Ok(g) if members(label)?.contains(&pid) => {
-                        self.groups.insert(pid, g);
-                        pending.push(pid);
-                    }
-                    Ok(g) => g.close()?,
-                    Err(e)
-                        if e.vanished()
-                            && !e.secondary_close
-                            && !members(label)?.contains(&pid) => {}
-                    Err(e) => return Err(context(e, pid, 0, "registered", "attribution")),
+                let start = candidate.as_ref().map_or(0, |g| g.key.1);
+                if let Some(group) = confirm_leaf_member(
+                    candidate,
+                    || Ok(members(label)?.contains(&pid)),
+                    Group::close,
+                )
+                .map_err(|e| context(e, pid, start, "registered", "attribution"))?
+                {
+                    self.groups.insert(pid, group);
+                    pending.push(pid);
                 }
             }
         } else {
@@ -1223,6 +1259,122 @@ mod tests {
         ] {
             let fault = parse_members(bytes).unwrap_err();
             assert_eq!((fault.op, fault.errno), (operation, EIO));
+        }
+    }
+
+    #[test]
+    fn leaf_binding_refusal_keeps_the_first_fault_and_recheck_cause() {
+        let first = Fault::new("group_open", ENOENT);
+        let samples = Cell::new(0);
+        let refusal = confirm_leaf_member::<()>(
+            Err(first.clone()),
+            || {
+                samples.set(samples.get() + 1);
+                checked(
+                    Err(Fault::new("members_zero", EIO)),
+                    Err(Fault::new("close", EIO)),
+                )
+            },
+            |_| panic!("failed binding acquired no group"),
+        )
+        .unwrap_err();
+        assert_eq!(samples.get(), 1);
+        assert_eq!(
+            (refusal.sequence, refusal.op, refusal.errno),
+            (first.sequence, "group_open", ENOENT)
+        );
+        assert!(refusal.secondary_close);
+        let detail = refusal.membership.as_ref().unwrap();
+        assert_eq!(
+            (detail.stage, detail.operation, detail.errno),
+            ("confirm-missing", "members_zero", EIO)
+        );
+        assert!(detail.read_close_failed);
+        assert_eq!(detail.release_errno, None);
+        assert!(!detail.both_releases_failed);
+
+        for present in [false, true] {
+            let samples = Cell::new(0);
+            let outcome = confirm_leaf_member::<()>(
+                Err(first.clone()),
+                || {
+                    samples.set(samples.get() + 1);
+                    Ok(present)
+                },
+                |_| panic!("failed binding acquired no group"),
+            );
+            assert_eq!(samples.get(), 1);
+            assert_eq!(
+                outcome,
+                if present {
+                    Err(first.clone())
+                } else {
+                    Ok(None)
+                }
+            );
+        }
+        let nontransient = Fault::new("identity", EIO);
+        let outcome = confirm_leaf_member::<()>(
+            Err(nontransient.clone()),
+            || panic!("a hard binding refusal must end the sample"),
+            |_| panic!("failed binding acquired no group"),
+        );
+        assert_eq!(outcome, Err(nontransient));
+    }
+
+    #[test]
+    fn leaf_binding_release_and_transfer_follow_the_second_census() {
+        for present in [false, true] {
+            let released = Cell::new(None);
+            let outcome = confirm_leaf_member(
+                Ok(71),
+                || Ok(present),
+                |group| {
+                    released.set(Some(group));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, present.then_some(71));
+            assert_eq!(released.get(), (!present).then_some(71));
+        }
+        let read = Fault::new("members_zero", EIO);
+        for failures in 0..=2 {
+            let released = Cell::new(0);
+            let result = confirm_leaf_member(
+                Ok(71),
+                || Err(read.clone()),
+                |group| {
+                    assert_eq!(group, 71);
+                    released.set(released.get() + 1);
+                    match failures {
+                        0 => Ok(()),
+                        1 => Err(Fault::new("close", crate::linux::EINVAL)),
+                        _ => checked(
+                            Err(Fault::new("close", crate::linux::EINVAL)),
+                            Err(Fault::new("close", EIO)),
+                        ),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(released.get(), 1);
+            assert_eq!(
+                (result.sequence, result.op, result.errno),
+                (read.sequence, "members_zero", EIO)
+            );
+            assert_eq!(result.secondary_close, failures > 0);
+            let detail = result.membership.as_ref().unwrap();
+            assert_eq!(
+                (detail.stage, detail.operation, detail.errno),
+                ("confirm-bound", "members_zero", EIO)
+            );
+            assert!(!detail.read_close_failed);
+            assert_eq!(
+                detail.release_errno,
+                (failures > 0).then_some(crate::linux::EINVAL)
+            );
+            assert_eq!(detail.both_releases_failed, failures == 2);
         }
     }
 

@@ -93,6 +93,31 @@ def copy_cmdline_read(packet):
     return dict(packet)
 
 
+def copy_membership_read(packet, primary):
+    """Project the first failing leaf read and the checked release of an already bound group."""
+    fields = {'stage', 'operation', 'errno', 'read_close_failed', 'release_errno', 'both_releases_failed'}
+    if not isinstance(packet, dict) or set(packet) != fields:
+        raise ValueError('Invalid native membership diagnostic fields')
+    step, op, number, release = (packet[key] for key in ('stage', 'operation', 'errno', 'release_errno'))
+    if (step not in ('enumerate', 'confirm-bound', 'confirm-missing')
+            or op not in ('members_open', 'members_read', 'members_utf8', 'members_integer', 'members_zero', 'close')
+            or not _number(number, 1) or number > 4095
+            or (op in ('members_utf8', 'members_integer', 'members_zero') and number != errno.EIO)
+            or type(packet['read_close_failed']) is not bool or type(packet['both_releases_failed']) is not bool
+            or (op == 'close' and not packet['read_close_failed'])
+            or (op == 'members_open' and packet['read_close_failed'])
+            or (release is not None and (step != 'confirm-bound' or not _number(release, 1) or release > 4095))
+            or (packet['both_releases_failed'] and release is None)):
+        raise ValueError('Invalid native membership diagnostic')
+    scope = ('query', 'unknown') if step == 'enumerate' else ('attribution', 'registered')
+    if (primary['complete'] is not True or (primary['phase'], primary['source']) != scope
+            or (step == 'confirm-missing' and (primary['errno'] not in (errno.ENOENT, errno.ESRCH)
+                or primary['operation'] not in ('group_open', 'stat', 'pidfd_open', 'fdinfo', 'poll')))
+            or (step != 'confirm-missing' and (primary['operation'], primary['errno']) != (op, number))):
+        raise ValueError('Membership diagnostic does not match the primary observation fault')
+    return dict(packet)
+
+
 def copy_identity_diagnostic(packet):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
@@ -151,6 +176,8 @@ class ObservationError(OSError):
         self.origin = origin
         self.result_stat_stage = None
         self.cmdline_read = None
+        self.membership_read = None
+        self.membership_incomplete = False
 
 
 def _identities(items):
@@ -270,16 +297,35 @@ class _Connection:
             if not isinstance(reply, dict) or set(reply) != {'error'}:
                 raise ValueError('Invalid native response')
             wire = reply['error']
-            if not isinstance(wire, dict) or set(wire) != {'errno', 'operation', 'phase', 'source', *_COORDINATES}:
+            fields = {'errno', 'operation', 'phase', 'source', *_COORDINATES}
+            if not isinstance(wire, dict) or set(wire) not in (fields, fields | {'membership_read'}):
                 raise ValueError('Invalid native refusal')
-            detail = copy_identity_diagnostic(dict(wire, schema=3, complete=True))
+            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
             if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
                 raise ValueError('Unexpected registered group diagnostic')
+            if 'membership_read' in wire and not _is_sample_command(sample_command):
+                raise ValueError('Unexpected membership diagnostic')
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise ObservationError(errno.EIO, origin='protocol') from None
-        raise ObservationError(detail['errno'], detail, origin='native')
+        native = ObservationError(detail['errno'], detail, origin='native')
+        if 'membership_read' in wire:
+            try:
+                membership = copy_membership_read(wire['membership_read'], detail)
+                if membership['stage'] == 'enumerate':
+                    valid = all(detail[key] == 0 for key in _COORDINATES)
+                else:
+                    valid = (0 < detail['pid'] <= 0xffffffff and detail['pid'] == detail['tid']
+                             and detail['start'] == detail['task_start']
+                             and (membership['stage'] == 'confirm-bound' or detail['start'] == 0))
+                if not valid:
+                    raise ValueError('Invalid membership coordinates')
+                native.membership_read = membership
+            except (ValueError, TypeError, KeyError):
+                native.membership_incomplete = True
+                native.add_note('Native membership diagnostic unavailable')
+        raise native
 
     def request(self, command):
         with self.lock:
@@ -550,6 +596,8 @@ class Observer:
             except OSError as error:
                 self.error = error
                 if self._connection is not None and getattr(error, 'detail', None) is not None:
+                    if self.diagnostics_enabled and getattr(error, 'membership_incomplete', False):
+                        self.diagnostics_incomplete = True
                     if self.diagnostics_enabled and error.detail.get('operation') == 'cmdline_read':
                         try:
                             read = copy_cmdline_read(self._connection.request('CMDLINE_FAILURE'))
@@ -565,10 +613,12 @@ class Observer:
                     try:
                         self.leaks.update(_identities(self._connection.request('URL_FINDINGS')))
                     except (OSError, ValueError, TypeError):
+                        self.diagnostics_incomplete = True
                         error.add_note('Native positive observation inventory unavailable')
                     try:
                         self.known = _identities(self._connection.request('KNOWN'))
                     except (OSError, ValueError, TypeError):
+                        self.diagnostics_incomplete = True
                         error.add_note('Native authenticated identity inventory unavailable')
                 raise
 
