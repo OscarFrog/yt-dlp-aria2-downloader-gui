@@ -1276,7 +1276,7 @@ class CatalogueTests(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
             self.assertIn(b"[TRACK_SELECTION]", result.stderr)
             self.assertNotIn(b"Traceback", result.stderr)
-            self.assertFalse(output.exists())
+            self.assertRaises(FileNotFoundError, output.lstat)
 
     def test_serialized_versions_require_json_integers(self):
         catalogue = self.catalogue()
@@ -1555,7 +1555,7 @@ class PrivateHandoffTests(unittest.TestCase):
                 ARTE.write_json(path, {})
             write.assert_called_once()
             self.assertEqual(str(caught.exception), "Private state write made no progress")
-            self.assertFalse(path.exists())
+            self.assertRaises(FileNotFoundError, path.lstat)
             self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
 
             primary = OSError(errno.ENOSPC, "controlled writeback failure")
@@ -1567,7 +1567,7 @@ class PrivateHandoffTests(unittest.TestCase):
             with mock.patch.object(os, "fsync", side_effect=replace_stage), self.assertRaises(OSError) as caught:
                 ARTE.write_json(path, {})
             self.assertIs(caught.exception, primary)
-            self.assertFalse(path.exists())
+            self.assertRaises(FileNotFoundError, path.lstat)
             stage, = path.parent.glob(".arte-state-*")
             self.assertEqual(stage.read_bytes(), b"replacement")
 
@@ -1597,7 +1597,7 @@ class PrivateHandoffTests(unittest.TestCase):
                 self.assertIsNotNone(reused_fd)
                 self.assertEqual(reused_fd, staging_fd)
                 os.fstat(reused_fd)
-                self.assertFalse(path.exists())
+                self.assertRaises(FileNotFoundError, path.lstat)
                 self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
             finally:
                 if reused_fd is not None:
@@ -1702,7 +1702,8 @@ class PrivateHandoffTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 65, result.stderr)
                     self.assertEqual(result.stdout, b"")
                     self.assertEqual(result.stderr, b"[TRACK_SELECTION] Selected formats must be an array of objects.\n")
-                    self.assertFalse(any(path.exists() for path in outputs))
+                    for path in outputs:
+                        self.assertRaises(FileNotFoundError, path.lstat)
 
     def test_duplicate_json_fields_rejected(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
