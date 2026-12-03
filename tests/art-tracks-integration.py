@@ -1526,7 +1526,7 @@ class PrivateHandoffTests(unittest.TestCase):
                 with (mock.patch.object(ARTE, "private_parent", return_value=parent_fd),
                       mock.patch.object(os, "open", side_effect=opening),
                       mock.patch.object(os, "close", side_effect=closing),
-                      mock.patch.object(os, "unlink", side_effect=OSError(errno.EACCES, "controlled unlink")),
+                      mock.patch.object(os, "unlink", side_effect=OSError(errno.EACCES, "controlled unlink")) as unlink_stage,
                       self.assertRaises(OSError) as caught):
                     ARTE.write_json(path, {})
                 self.assertEqual(caught.exception.errno, errno.EEXIST)
@@ -1536,7 +1536,9 @@ class PrivateHandoffTests(unittest.TestCase):
                     f"Private state descriptor cleanup also failed (errno {errno.EIO}).",
                 ])
                 self.assertEqual(path.read_bytes(), b"initial")
-                self.assertEqual(len(list(path.parent.glob(".arte-state-*"))), 1)
+                remaining = list(path.parent.glob(".arte-state-*"))
+                self.assertEqual(len(remaining), 1)
+                unlink_stage.assert_called_once_with(remaining[0].name, dir_fd=parent_fd)
             finally:
                 for fd in set(opened) - set(closed):
                     actual_close(fd)
