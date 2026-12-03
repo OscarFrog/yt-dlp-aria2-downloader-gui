@@ -13,7 +13,7 @@ declare -g \
     PROJECT_DIR MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARG_LOG MOCK_ARIA2_ARG_LOG MOCK_PLAN_ARG_LOG \
     ASSERT_STDOUT ASSERT_STDERR ASSERT_OUTPUT \
-    TEST_PROCESS_PIDS MOCK_BIN MOCK_GROUP
+    MOCK_BIN MOCK_GROUP
 
 # Sourced by mock-integration.sh in the same Bash process. Helpers and tests
 # share its PROJECT_DIR, private TEST_ROOT paths, command doubles and assertions;
@@ -1157,8 +1157,8 @@ test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
     local active_file_status active_file_termination_marker
-    local ambiguous_marked attempt candidate candidate_ambiguous candidate_pgid
-    local candidate_pid crash_log crash_pgid crash_pid crash_result crash_metadata crash_output
+    local ambiguous_marked attempt crash_log crash_pid crash_result crash_metadata crash_output
+    local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
     local replacement_log replacement_original replacement_pid
@@ -1169,7 +1169,7 @@ test_mock_engine_private_staging() {
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
-    local staging_symlink_target symlink_candidate test_pgid
+    local staging_symlink_target symlink_candidate
     local successful_mode
 
     # A root- or current-user-owned sticky shared ancestor protects private
@@ -1455,6 +1455,9 @@ test_mock_engine_private_staging() {
         -- 'https://example.com/watch?v=private-staging-crash' \
         >"${crash_log}" 2>&1 &
     crash_pid=$!
+    # shellcheck disable=SC2310 # An unavailable launch generation must abort the crash fixture.
+    read_mock_process_start_time crash_start_time "${crash_pid}" \
+        || fail 'Unable to capture the private-staging crash launcher identity.'
 
     crash_started_seen=false
     for ((attempt = 0; attempt < 200; attempt++)); do
@@ -1484,55 +1487,56 @@ test_mock_engine_private_staging() {
     wait_for_worker_registration_cleanup 5 \
         'Crash worker readiness cleanup'
 
-    # Do not derive the process group immediately after `setsid ... &`.
-    # Before util-linux setsid(1) has created the new session, the asynchronous
-    # launcher can still temporarily belong to this test shell's process group.
-    # Resolve the unique non-test PGID only after the worker has published its
-    # started/staging markers, and refuse to signal an ambiguous or self PGID.
-    test_pgid=$(ps -o pgid= -p "$$") \
-        || fail 'Unable to determine the mock integration process group.'
-    test_pgid=${test_pgid//[[:space:]]/}
-    [[ ${test_pgid} =~ ^[1-9][0-9]*$ ]] \
-        || fail "Invalid mock integration PGID: ${test_pgid}"
+    # The crash launcher is our direct child and owns its new session. Keep
+    # its generation and pidfd as the authority for the group signal.
+    python3 -I -B - "${PROJECT_DIR}/tests/process-observer.py" \
+        "${crash_pid}" "${crash_start_time}" "${BASHPID}" <<'PY_OWNED_STAGING_CRASH'
+import importlib.util
+import os
+import signal
+import sys
 
-    crash_pgid=''
-    for ((attempt = 0; attempt < 100; attempt++)); do
-        find_test_processes
-        candidate_pgid=''
-        candidate_ambiguous=false
-
-        for candidate_pid in "${TEST_PROCESS_PIDS[@]}"; do
-            candidate=$(
-                ps -o pgid= -p "${candidate_pid}" 2>/dev/null
-            ) || continue
-            candidate=${candidate//[[:space:]]/}
-            [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
-            [[ ${candidate} != "${test_pgid}" ]] || continue
-
-            if [[ -z ${candidate_pgid} ]]; then
-                candidate_pgid=${candidate}
-            elif [[ ${candidate_pgid} != "${candidate}" ]]; then
-                candidate_ambiguous=true
-                break
-            fi
-        done
-
-        if [[ ${candidate_ambiguous} == false && -n ${candidate_pgid} ]]; then
-            crash_pgid=${candidate_pgid}
-            break
-        fi
-        sleep 0.05
-    done
-
-    [[ ${crash_pgid} =~ ^[1-9][0-9]*$ ]] \
-        || fail 'Unable to resolve the private-staging crash process group.'
-    [[ ${crash_pgid} != "${test_pgid}" ]] \
-        || fail 'Refusing to SIGKILL the mock integration process group.'
-
-    kill -KILL -- "-${crash_pgid}" 2>/dev/null \
-        || kill -KILL -- "${crash_pid}" 2>/dev/null \
-        || true
-    wait "${crash_pid}" 2>/dev/null || true
+helper, raw_pid, raw_start, raw_owner = sys.argv[1:]
+pid, start, owner = map(int, (raw_pid, raw_start, raw_owner))
+spec = importlib.util.spec_from_file_location('staging_crash_observer', helper)
+observer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(observer)
+marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environb[b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
+descriptor = None
+status = 0
+phase = 'pidfd open'
+try:
+    descriptor = os.pidfd_open(pid)
+    phase = 'owned session verification'
+    row = observer.current_process(pid)
+    if (row is None or row['state'] in ('Z', 'X', 'x') or row['start'] != start
+            or row['parent'] != owner or row['group'] != pid or row['session'] != pid
+            or not observer.token_process_is_live(pid, marker)):
+        raise ValueError('unconfirmed staging session')
+    phase = 'group signal'
+    # Linux UAPI <linux/pidfd.h> binds this operation to the pidfd's group.
+    pidfd_signal_process_group = 1 << 2
+    signal.pidfd_send_signal(descriptor, signal.SIGKILL, None, pidfd_signal_process_group)
+except (OSError, ValueError):
+    print(f'FAIL: staging crash {phase} refused.', file=sys.stderr)
+    status = 70
+finally:
+    if descriptor is not None:
+        try:
+            os.close(descriptor)
+        except OSError:
+            print('FAIL: staging crash pidfd close refused.', file=sys.stderr)
+            status = 70
+    try:
+        observer.close_utilities()
+    except OSError:
+        print('FAIL: staging crash observer close refused.', file=sys.stderr)
+        status = 70
+sys.exit(status)
+PY_OWNED_STAGING_CRASH
+    crash_status=0
+    wait "${crash_pid}" || crash_status=$?
+    assert_equals 137 "${crash_status}" 'owned private-staging crash SIGKILL status'
     sleep 0.2
 
     [[ -d ${crash_staging} ]] \
