@@ -66,7 +66,9 @@ PY_RESULT_PATH
 test_mock_engine_log_retention() {
     local old_retained_log recent_retained_log rotation_config_home
     local rotation_log_dir rotation_state_home symlink_log symlink_target
-    local unrelated_old_file
+    local unrelated_old_file preserved_file comparison link_text
+    local initial_identities final_identities identity_pattern='^([0123456789]+:[0123456789]+:){4}$'
+    local -a preserved_files
 
     # Retained diagnostic logs older than 15 days are removed at GUI startup.
     # Newer logs, unrelated files, and symbolic links must remain untouched.
@@ -79,16 +81,23 @@ test_mock_engine_log_retention() {
     symlink_target="${rotation_log_dir}/symlink-target.txt"
     symlink_log="${rotation_log_dir}/download-symlink.log"
 
+    preserved_files=("${recent_retained_log}" "${unrelated_old_file}" "${symlink_target}")
     mkdir -p -- "${rotation_log_dir}" "${rotation_config_home}"
     : >"${old_retained_log}"
-    : >"${recent_retained_log}"
-    : >"${unrelated_old_file}"
-    : >"${symlink_target}"
+    for preserved_file in "${preserved_files[@]}"; do
+        printf '%s\n' "${preserved_file##*/}" >"${preserved_file}"
+    done
     chmod 600 -- "${old_retained_log}" "${recent_retained_log}"
     LC_ALL=C touch -d '16 days ago' -- \
         "${old_retained_log}" "${unrelated_old_file}" "${symlink_target}"
     LC_ALL=C touch -d '14 days ago' -- "${recent_retained_log}"
     ln -s -- "${symlink_target}" "${symlink_log}"
+
+    # Sample the three files and the link itself without pinning a pruner input.
+    initial_identities=$(LC_ALL=C stat --printf='%d:%i:' -- "${preserved_files[@]}" "${symlink_log}" 2>/dev/null) \
+        || test_error 'Cannot identify the retention fixtures before the GUI run.'
+    [[ ${initial_identities} =~ ${identity_pattern} ]] \
+        || test_error 'Incomplete retention identities before the GUI run.'
 
     prepare_argument_log 'log-retention'
     env XDG_STATE_HOME="${rotation_state_home}" \
@@ -97,16 +106,34 @@ test_mock_engine_log_retention() {
         "${GUI_UNDER_TEST}"
     assert_no_test_processes 'log-retention GUI run left worker processes'
 
-    [[ ! -e ${old_retained_log} ]] \
+    [[ ! -e ${old_retained_log} && ! -L ${old_retained_log} ]] \
         || fail 'A retained diagnostic log older than 15 days was not removed.'
-    [[ -f ${recent_retained_log} ]] \
-        || fail 'A retained diagnostic log newer than 15 days was removed.'
-    [[ -f ${unrelated_old_file} ]] \
-        || fail 'Log cleanup removed an unrelated old file.'
-    [[ -L ${symlink_log} ]] \
-        || fail 'Log cleanup removed a symbolic link matching the log pattern.'
-    [[ -f ${symlink_target} ]] \
-        || fail 'Log cleanup removed the target of a symbolic link.'
+    for preserved_file in "${preserved_files[@]}"; do
+        [[ -f ${preserved_file} && ! -L ${preserved_file} ]] \
+            || fail "Log cleanup removed or replaced ${preserved_file##*/}."
+        comparison=0
+        {
+            cmp -s -- "${preserved_file}" - || comparison=$?
+        } <<<"${preserved_file##*/}" || test_error 'Cannot supply the expected retention fixture.'
+        case ${comparison} in
+            0) ;;
+            1) fail "Log cleanup changed the contents of ${preserved_file##*/}." ;;
+            *) test_error "Cannot read the retention fixture ${preserved_file##*/} (status ${comparison})." ;;
+        esac
+    done
+    [[ -L ${symlink_log} ]] || fail 'Log cleanup removed or replaced the symbolic link.'
+    # The marker retains any trailing LF in the link text across command substitution.
+    link_text=$(readlink -n -- "${symlink_log}" 2>/dev/null && printf '.') \
+        || test_error 'Cannot read the retained symbolic link.'
+    builtin test "${link_text}" = "${symlink_target}." \
+        || fail 'Log cleanup changed the symbolic link target.'
+
+    final_identities=$(LC_ALL=C stat --printf='%d:%i:' -- "${preserved_files[@]}" "${symlink_log}" 2>/dev/null) \
+        || test_error 'Cannot identify the retention fixtures after the GUI run.'
+    [[ ${final_identities} =~ ${identity_pattern} ]] \
+        || test_error 'Incomplete retention identities after the GUI run.'
+    builtin test "${initial_identities}" = "${final_identities}" \
+        || fail 'Log cleanup replaced a preserved retention entry.'
 
     # The log-retention scenario exercises GUI/log lifecycle only. Remove its
     # successful media artifact before subsequent engine scenarios reuse the
