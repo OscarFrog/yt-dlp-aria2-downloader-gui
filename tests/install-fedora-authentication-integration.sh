@@ -323,6 +323,41 @@ run_project_key_validation() {
         bash "${library_copy}" "${listing}"
 }
 
+# Status 65 has several causes. Drain both streams and keep the child status
+# even when its output does not match. Only fixture labels and statuses may
+# appear in failure reports. The text contract permits trailing empty lines.
+assert_project_key_refusal() {
+    (($# == 4)) || test_error 'assert_project_key_refusal requires a label, reason, library, and listing.'
+    local label=$1
+    local reason=$2
+    local library_copy=$3
+    local listing=$4
+    local -a outcome=()
+
+    # Bash can diagnose a signaled pipeline on its own stderr. Collect the two
+    # statuses before allowing controlled diagnostics back onto that stream.
+    {
+        # shellcheck disable=SC2251,SC2310 # Capture both statuses. The runner's sole bash -c returns the validator's status.
+        ! run_project_key_validation "${library_copy}" "${listing}" 2>&1 \
+            | LC_ALL=C awk -v expected="Error: ${reason}" \
+                'NR == 1 { matched = ($0 == expected); next }
+                 length($0) != 0 { matched = 0 }
+                 END { if (!matched) exit 3 }'
+        outcome=("${PIPESTATUS[@]}")
+    } 2>/dev/null
+    # Status 3 is a completed comparison with differing output. Other reader
+    # failures can affect the producer through its pipe, so report both states.
+    if ((outcome[1] != 0 && outcome[1] != 3)); then
+        test_error "${label}: observed command status ${outcome[0]}, diagnostic checker status ${outcome[1]}."
+    fi
+    if ((outcome[0] != 65)); then
+        fail "${label}: expected status 65, got ${outcome[0]}, diagnostic checker status ${outcome[1]}."
+    fi
+    if ((outcome[1] != 0)); then
+        fail "${label}: unexpected diagnostic at status 65."
+    fi
+}
+
 run_application_stage_mutation() {
     local library_copy=$1
     local mock_bin=$2
@@ -609,38 +644,45 @@ main() {
     write_project_key_listing "${project_key_listing}" - c \
         0000000000000000000000000000000000000000 \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a wrong primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a wrong primary' \
+        'unexpected RPM signing primary fingerprint: 0000000000000000000000000000000000000000' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" e c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects an expired primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an expired primary' \
+        'the pinned RPM signing primary certificate is revoked or expired.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" r c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a revoked primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a revoked primary' \
+        'the pinned RPM signing primary certificate is revoked or expired.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - cs \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects primary signing' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects primary signing' \
+        'the pinned RPM primary certificate must remain certification-only.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         e s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects an expired signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an expired signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 0.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         r s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a revoked signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a revoked signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 0.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245 true
-    assert_status 65 'project RPM certificate rejects an extra signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an extra signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 2.' \
+        "${library_copy}" "${project_key_listing}"
 
     source_rpm="${TEST_ROOT}/application.rpm"
     source_key="${TEST_ROOT}/project-signing-key.asc"
