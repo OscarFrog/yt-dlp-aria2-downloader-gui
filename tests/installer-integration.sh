@@ -2577,13 +2577,14 @@ def assert_no_staging(data_home: pathlib.Path) -> None:
 data_home = test_root / "second-file"
 original_create = module.create_temporary_file
 create_count = 0
+second_file_error = OSError(errno.ENOSPC, "injected second-file failure")
 
 
 def fail_second_file(*args: object, **kwargs: object) -> str:
     global create_count
     create_count += 1
     if create_count == 2:
-        raise OSError(errno.ENOSPC, "injected second-file failure")
+        raise second_file_error
     return original_create(*args, **kwargs)
 
 
@@ -2593,7 +2594,7 @@ try:
         str(data_home), launcher_target, str(test_root / "missing-icon.svg")
     )
 except OSError as error:
-    if error.errno != errno.ENOSPC:
+    if error is not second_file_error:
         raise
 else:
     raise SystemExit(1)
@@ -2640,10 +2641,11 @@ assert_no_staging(data_home)
 
 data_home = test_root / "first-write"
 original_write = module.os.write
+first_write_error = OSError(errno.ENOSPC, "injected write failure")
 
 
 def fail_first_write(_descriptor: int, _content: object) -> int:
-    raise OSError(errno.ENOSPC, "injected write failure")
+    raise first_write_error
 
 
 module.os.write = fail_first_write
@@ -2652,7 +2654,7 @@ try:
         str(data_home), launcher_target, str(test_root / "missing-icon.svg")
     )
 except OSError as error:
-    if error.errno != errno.ENOSPC:
+    if error is not first_write_error:
         raise
 else:
     raise SystemExit(1)
