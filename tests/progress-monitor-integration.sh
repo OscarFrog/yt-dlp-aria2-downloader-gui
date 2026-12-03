@@ -1084,6 +1084,7 @@ ESTIMATES
 test_monitor_display_fields() {
     local dir="${TEST_ROOT}/display-fields" worker record expected
     local cases=0
+    local -A seen_inputs=()
     local speed eta suffix oversized native aria
     native='# Downloading the audio track - 25%'
     aria="${native} (aria2c)"
@@ -1120,6 +1121,9 @@ test_monitor_display_fields() {
     ) >"${dir}/matrix" || return
     while IFS= read -r record || [[ -n ${record} ]]; do
         IFS= read -r expected || fail 'unpaired display-field case'
+        # Prefix the full input so an empty record also has a valid array key.
+        [[ -z ${seen_inputs["x${record}"]+x} ]] || fail 'duplicate display-field input record'
+        seen_inputs["x${record}"]=1
         cases=$((cases + 1))
         printf '%s\n' "${record}" >"${dir}/log" || return
         timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/result" audio "${dir}" \
