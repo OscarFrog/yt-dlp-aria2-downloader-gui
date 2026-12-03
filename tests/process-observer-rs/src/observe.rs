@@ -1720,9 +1720,32 @@ mod tests {
             if marked_external {
                 command.env("YTDLP_QUALIFICATION_EXTERNAL", "1");
             }
+            let (mut output, writer) = UnixStream::pair().unwrap();
+            output
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut child = FixtureChild {
-                process: command.stdin(Stdio::piped()).spawn().unwrap(),
+                process: command
+                    .stdin(Stdio::piped())
+                    .stdout(OwnedFd::from(writer))
+                    .spawn()
+                    .unwrap(),
             };
+            drop(command);
+            // An echo proves this generation is serving input before REGISTER.
+            // Keep its stdin open through both admission policies.
+            child
+                .process
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"R")
+                .unwrap();
+            let mut echo = [0];
+            output
+                .read_exact(&mut echo)
+                .expect("consumer readiness echo");
+            assert_eq!(echo, *b"R", "unexpected consumer readiness echo");
             let pid = child.process.id();
             let start = stat(&root, pid, None).unwrap().start;
             for allow_external in [true, false] {
@@ -1730,12 +1753,15 @@ mod tests {
                     b"QUALIFICATION_TEST=registered".to_vec(),
                     allow_external,
                 ));
+                let registered = session
+                    .as_mut()
+                    .unwrap()
+                    .register(&root, pid, start, "REGISTER")
+                    .unwrap();
                 assert!(
-                    session
-                        .as_mut()
-                        .unwrap()
-                        .register(&root, pid, start, "REGISTER")
-                        .unwrap()
+                    registered,
+                    "ready consumer registration refused (external={marked_external}, allow_external={allow_external}, child={:?})",
+                    child.process.try_wait()
                 );
                 let omitted = allow_external && marked_external;
                 let known = crate::command(&["KNOWN"], &root, &mut session).unwrap();
