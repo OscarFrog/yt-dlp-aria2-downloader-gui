@@ -299,7 +299,7 @@ enum State {
 impl Group {
     fn bind(root: &Dir, row: Row, source: &'static str) -> Result<Self> {
         let dir = root.id(row.pid, "group_open")?;
-        Self::from_dir(dir, row, source, Dir::row)
+        Self::from_dir(dir, row, source, Dir::row, Self::release_fds)
     }
     fn leaf_member(
         root: &Dir,
@@ -310,22 +310,28 @@ impl Group {
         let read = |dir: &Dir| row_for_pid(dir, pid);
         let row = read_stat(root, pid, None, read)?;
         let dir = root.id(pid, "group_open")?;
-        Self::from_dir(dir, row, "registered", read)
+        Self::from_dir(dir, row, "registered", read, Self::release_fds)
     }
     fn from_dir(
         dir: Dir,
         row: Row,
         source: &'static str,
         read: impl Fn(&Dir) -> Result<Row>,
+        release: impl FnOnce(Dir, Option<PidFd>) -> Result<()>,
     ) -> Result<Self> {
-        let before = read(&dir)?;
-        if row.start != before.start || row.pid != before.pid {
-            return Err(Fault::new("identity", EIO));
-        }
-        let fd = PidFd::bind(row.pid, false)?;
-        let after = read(&dir)?;
-        if row.start != after.start || row.pid != after.pid {
-            return Err(Fault::new("identity", EIO));
+        let confirm = |dir: &Dir| {
+            let sampled = read(dir)?;
+            if (row.pid, row.start) != (sampled.pid, sampled.start) {
+                return Err(Fault::new("identity", EIO));
+            }
+            Ok(())
+        };
+        let fd = match confirm(&dir).and_then(|()| PidFd::bind(row.pid, false)) {
+            Ok(fd) => fd,
+            Err(first) => return checked(Err(first), release(dir, None)),
+        };
+        if let Err(first) = confirm(&dir) {
+            return checked(Err(first), release(dir, Some(fd)));
         }
         Ok(Self {
             dir,
@@ -352,8 +358,11 @@ impl Group {
             PidEvent::HungUp => Some(State::Gone),
         })
     }
+    fn release_fds(dir: Dir, fd: Option<PidFd>) -> Result<()> {
+        checked(dir.close(), fd.map_or(Ok(()), PidFd::close))
+    }
     fn close(self) -> Result<()> {
-        checked(self.dir.close(), self.fd.close())
+        Self::release_fds(self.dir, Some(self.fd))
     }
 
     fn children(&self) -> Result<BTreeSet<u32>> {
@@ -1133,6 +1142,87 @@ mod tests {
             assert!(error.secondary_close);
             assert!(!error.vanished());
         }
+    }
+
+    #[test]
+    fn refused_group_binding_releases_only_acquired_owners_and_keeps_the_first_fault() {
+        let root = Dir::root().unwrap();
+        let pid = std::process::id();
+        let row = stat(&root, pid, None).unwrap();
+        for case in [
+            "first-read",
+            "first-identity",
+            "bind",
+            "last-read",
+            "last-identity",
+            "ok",
+        ] {
+            for close_fails in [false, true] {
+                let dir = root.id(pid, "group_open").unwrap();
+                let mut expected = row;
+                let late = matches!(case, "last-read" | "last-identity" | "ok");
+                if case == "bind" {
+                    // pidfd_open(0) cannot select a process.
+                    expected.pid = 0;
+                }
+                let reads = Cell::new(0);
+                let released = Cell::new(None);
+                let first_read = Fault::new("stat", ESRCH);
+                let result = Group::from_dir(
+                    dir,
+                    expected,
+                    "registered",
+                    |dir| {
+                        let step = reads.get() + 1;
+                        reads.set(step);
+                        let mut observed = dir.row()?;
+                        match (case, step) {
+                            ("first-read", 1) | ("last-read", 2) => return Err(first_read.clone()),
+                            ("first-identity", 1) => {
+                                observed.start = observed.start.wrapping_add(1)
+                            }
+                            ("last-identity", 2) => observed.pid ^= 1,
+                            ("bind", 1) => observed.pid = 0,
+                            _ => (),
+                        }
+                        Ok(observed)
+                    },
+                    |dir, fd| {
+                        assert_eq!(released.replace(Some(fd.is_some())), None);
+                        Group::release_fds(dir, fd).expect("close the owned fixture descriptors");
+                        if close_fails {
+                            Err(Fault::new("close", EIO))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(reads.get(), if late { 2 } else { 1 });
+                if case == "ok" {
+                    assert_eq!(released.get(), None);
+                    result.unwrap().close().unwrap();
+                    continue;
+                }
+                let first = result.err().expect("group admission should fail");
+                assert_eq!(released.get(), Some(late));
+                assert_eq!(first.secondary_close, close_fails);
+                match case {
+                    "first-read" | "last-read" => {
+                        assert_eq!(
+                            (first.op, first.errno, first.sequence),
+                            ("stat", ESRCH, first_read.sequence)
+                        );
+                        assert_eq!(first.vanished(), !close_fails);
+                    }
+                    "bind" => assert_eq!(
+                        (first.op, first.errno),
+                        ("pidfd_open", crate::linux::EINVAL)
+                    ),
+                    _ => assert_eq!((first.op, first.errno), ("identity", EIO)),
+                }
+            }
+        }
+        root.close().unwrap();
     }
 
     #[test]
