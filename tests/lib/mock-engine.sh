@@ -490,7 +490,7 @@ test_mock_engine_video_downloads() {
 assert_youtube_hls_remux_input() {
     local -n remux_argv=$1
     local expected_input=$2 label=$3
-    local inputs=0 mappings=0
+    local inputs=0 mappings=0 output_codec=''
     local -A option_kind=(
         [-i]=operand [-map]=operand [-c]=operand [-progress]=operand
         [-stats_period]=operand [-loglevel]=operand
@@ -515,6 +515,9 @@ assert_youtube_hls_remux_input() {
                     ((inputs > 0)) || fail "${label}: FFmpeg stream mapping precedes its input"
                     ((mappings += 1))
                     assert_equals '0' "$2" "${label}: FFmpeg stream mapping"
+                elif ((inputs > 0)) && builtin test "$1" = '-c'; then
+                    # FFmpeg uses the last matching codec before the output.
+                    output_codec=$2
                 fi
                 shift 2
                 ;;
@@ -529,6 +532,7 @@ assert_youtube_hls_remux_input() {
     (($# == 1)) && [[ $1 == /* ]] || fail "${label}: missing absolute FFmpeg output"
     assert_equals 1 "${inputs}" "${label}: FFmpeg input count"
     assert_equals 1 "${mappings}" "${label}: FFmpeg stream mapping count"
+    builtin test "${output_codec}" = copy || fail "${label}: FFmpeg output must use stream copy"
 }
 
 test_mock_engine_youtube_hls() {
@@ -603,8 +607,6 @@ test_mock_engine_youtube_hls() {
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
     read_arguments "${youtube_hls_ffmpeg_args}" youtube_hls_ffmpeg_arguments
-    assert_option_value youtube_hls_ffmpeg_arguments '-c' 'copy' \
-        'YouTube HLS final remux uses stream copy'
     assert_youtube_hls_remux_input youtube_hls_ffmpeg_arguments \
         "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'YouTube HLS remux reads the fixed MP4 intermediate'

@@ -397,6 +397,36 @@ fi
                     else:
                         self.assertEqual(result.stderr, b'')
 
+    def test_mock_hls_remux_uses_the_effective_output_codec(self):
+        script = """
+set -eu
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-engine.sh"
+arguments=("$@")
+assert_youtube_hls_remux_input arguments /input.mkv probe
+"""
+        source = ['-i', '/input.mkv', '-map', '0']
+        cases = (
+            (source + ['-c', 'copy'], True),
+            (['-c', 'h264'] + source + ['-c', 'copy'], True),
+            (source + ['-c', 'aac', '-c', 'copy'], True),
+            (source + ['-c', 'copy', '-c', 'aac'], False),
+            (['-c', 'copy'] + source, False),
+            (source + ['-c', ''], False),
+            (source + ['-loglevel', '-c'], False),
+            (source, False),
+        )
+        for options, copies in cases:
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    ['bash', '-c', script, 'codec-test', *options, '/output.mkv'],
+                    cwd=self.checkout, env=self.environment, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0 if copies else 1)
+                self.assertEqual(result.stdout, b'')
+                message = b'' if copies else b'FAIL: probe: FFmpeg output must use stream copy\n'
+                self.assertEqual(result.stderr, message)
+
     def test_diagnostic_question_binds_both_messages_to_the_dialog_text(self):
         message = 'The completion dialog timed out.'
         notice = 'Select View log to inspect the sanitized diagnostic.'
