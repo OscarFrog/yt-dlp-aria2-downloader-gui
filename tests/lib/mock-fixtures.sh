@@ -515,10 +515,20 @@ for argument in "$@"; do
         batch_previous='--batch-file'
     fi
 done
-if [[ -n ${batch_file} && -n ${MOCK_URL_SEEN_LOG:-} ]]; then
-    batch_url=''
+plan_url_seen_log=''
+if [[ ${dump_single_json} == true ]]; then
+    plan_url_seen_log=${MOCK_PLAN_URL_SEEN_LOG:-}
+fi
+batch_url=''
+if [[ -n ${batch_file} && (-n ${MOCK_URL_SEEN_LOG:-} || -n ${plan_url_seen_log}) ]]; then
     IFS= read -r batch_url <"${batch_file}"
-    printf '%s\n' "${batch_url}" >"${MOCK_URL_SEEN_LOG}"
+    if [[ -n ${MOCK_URL_SEEN_LOG:-} ]]; then
+        printf '%s\n' "${batch_url}" >"${MOCK_URL_SEEN_LOG}"
+    fi
+fi
+if [[ -n ${plan_url_seen_log} ]]; then
+    # Record every PLAN input, including a missing batch as an empty line.
+    printf '%s\n' "${batch_url}" >>"${plan_url_seen_log}"
 fi
 
 plan_youtube_hls=false

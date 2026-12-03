@@ -115,6 +115,30 @@ test_mock_engine_log_retention() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The PLAN double records each batch's first line. Keep the
+# initially empty receipt linked in the private test root across the command.
+assert_audio_input_reaches_ytdlp() {
+    (($# >= 3)) || test_error 'assert_audio_input_reaches_ytdlp requires a label, expected URL and command.'
+    local label=$1 expected=$2 capture='' comparison=0
+    shift 2
+    capture=$(mktemp -d -- "${TEST_ROOT}/audio-url-read.XXXXXXXX") \
+        || test_error 'Cannot prepare the mock audio URL capture directory.'
+    : >"${capture}/seen" || test_error 'Cannot prepare the mock audio URL receipt.'
+    ln -PT -- "${capture}/seen" "${capture}/held" 2>/dev/null \
+        || test_error 'Cannot retain the mock audio URL receipt.'
+    assert_status 0 "${label}" env MOCK_PLAN_URL_SEEN_LOG="${capture}/seen" "$@"
+    [[ -f ${capture}/held && ! -L ${capture}/held && ! -L ${capture}/seen && ${capture}/seen -ef ${capture}/held ]] \
+        || test_error "${label}: the mock audio URL receipt changed."
+    {
+        cmp -s -- "${capture}/held" - || comparison=$?
+    } <<<"${expected}" || test_error 'Cannot supply the expected mock audio URL.'
+    case ${comparison} in
+        0) ;;
+        1) fail "${label}: yt-dlp PLAN did not report the expected URL exactly once." ;;
+        *) test_error "${label}: could not read the mock audio URL receipt." ;;
+    esac
+}
+
 test_mock_engine_audio_downloads() {
     local aria2_arguments_text aria2_option arguments_text content_video_result
     local expected_directory expected_output_template ffprobe_argument_log
@@ -376,7 +400,8 @@ test_mock_engine_audio_downloads() {
 
     # Scenario: positional separator handling.
     prepare_argument_log 'terminal-separator'
-    assert_status 0 'terminal -- is accepted' \
+    assert_audio_input_reaches_ytdlp 'terminal -- is accepted' \
+        'https://example.com/watch?v=terminal-separator' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         'https://example.com/watch?v=terminal-separator' --
@@ -399,7 +424,8 @@ test_mock_engine_audio_downloads() {
 
     chmod 0600 -- "${url_file}"
     prepare_argument_log 'private-url-file-mode'
-    assert_status 0 'private owner-only URL file is accepted' \
+    assert_audio_input_reaches_ytdlp 'private owner-only URL file is accepted' \
+        'https://example.com/watch?v=private-url-mode' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
