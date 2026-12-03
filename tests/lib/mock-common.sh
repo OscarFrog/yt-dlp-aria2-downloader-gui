@@ -632,7 +632,7 @@ token = os.environ['YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
 spec = importlib.util.spec_from_file_location('mock_signal_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + token.encode()
+marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.fsencode(token)
 failed = False
 try:
     for identity in identities:

@@ -3077,7 +3077,7 @@ import sys
 import tempfile
 
 project = Path(sys.argv[1]).resolve().parents[2]
-source = Path(sys.argv[1]).read_text()
+source = Path(sys.argv[1]).read_text(encoding="utf-8")
 match = re.search(r"^find_test_processes\(\) \{\n.*?^\}\n", source, re.M | re.S)
 if match is None:
     raise AssertionError("unable to extract actual mock process scanner")
@@ -3103,7 +3103,7 @@ fi
 
 with tempfile.TemporaryDirectory(prefix="mock-process-scan-") as directory:
     root = Path(directory)
-    token = str(root / "needle space é\nend")
+    token = str(root / os.fsdecode(b"needle space \xc3\xa9\nend-\xff"))
     fake_project = root / "project"
     (fake_project / "tests").mkdir(parents=True)
     # Inject a native observer refusal at the adapter boundary. Kernel and

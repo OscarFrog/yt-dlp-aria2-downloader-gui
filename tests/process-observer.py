@@ -420,7 +420,7 @@ class Observer:
                  diagnostics=False, identity_diagnostics=False):
         if identity_diagnostics and not diagnostics:
             raise ValueError('Identity diagnostics require observer diagnostics')
-        self.marker = marker_name.encode() + b'=' + token.encode()
+        self.marker = os.fsencode(marker_name + '=' + token)
         self.known = set()
         self.external = set()
         self.leaks = set()

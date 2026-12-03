@@ -2362,7 +2362,9 @@ class ProcessTests(unittest.TestCase):
     def test_mock_rescue_requires_token_and_current_start_identity(self):
         source = (PROJECT / 'tests/lib/mock-common.sh').read_text(encoding='utf-8')
         function = re.search(r'^signal_test_processes\(\) \{\n.*?^\}\n', source, re.M | re.S).group()
-        marker = self.token + '-mock'
+        marker_root = self.root / os.fsdecode(b'mock-\xff')
+        marker_root.mkdir(mode=0o700)
+        marker = str(marker_root)
         process = subprocess.Popen(['sleep', '30'],
                                    env=dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=marker))
         self.processes.append(process)
@@ -2395,7 +2397,7 @@ close_utilities = module.close_utilities
 threads_are_quiescent = module.threads_are_quiescent
 same_process = module.same_process
 def token_process_is_live(pid, marker):
-    expected_marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environ['YTDLP_ARIA2_MOCK_PROCESS_TOKEN'].encode('ascii')
+    expected_marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environb[b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
     if type(pid) is not int or marker != expected_marker:
         raise AssertionError('Unexpected token-read arguments')
     with open(__file__ + '.reached', 'a', encoding='ascii') as proof:
