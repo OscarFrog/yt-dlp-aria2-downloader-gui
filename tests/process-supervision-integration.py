@@ -1406,36 +1406,158 @@ class ObservationFailureTests(unittest.TestCase):
                 runner.stderr.close.assert_called_once_with()
 
     def test_each_runner_oracle_propagates_unreadable_environment(self):
-        examined = 0
-        for relative in ('tests/run-all-signal-integration.sh', 'tests/test-runner-integration.sh'):
-            source = (PROJECT / relative).read_text()
+        # These names belong to the five fixture environments that launch the children.
+        markers = {
+            'tests/run-all-signal-integration.sh': {
+                'PY_CONTROLLER': b'YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN=',
+            },
+            'tests/test-runner-integration.sh': {
+                'PY_STARTUP_STRESS': b'YTDLP_ARIA2_TEST_CHILD_TOKEN=',
+                'PY_FINAL_TRANSITION': b'YTDLP_ARIA2_TEST_CHILD_TOKEN=',
+                'PY_STOPPED_IDENTITY': b'YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN=',
+                'PY_SIGNAL_RESISTANT': b'YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN=',
+            },
+        }
+        for relative, expected in markers.items():
+            source = (PROJECT / relative).read_text(encoding='utf-8')
+            examined = set()
             for match in re.finditer(r"<<'(?P<tag>PY_[A-Z_]+)'\n(?P<body>.*?)\n(?P=tag)(?:\n|$)",
                                      source, re.S):
-                body = match['body']
-                tree = ast.parse(body)
-                function = next((node for node in tree.body
-                                 if isinstance(node, ast.FunctionDef) and node.name == 'running'), None)
-                if function is None:
+                tree = ast.parse(match['body'])
+                definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'running']
+                if not definitions:
                     continue
-                examined += 1
-                namespace = {'identity_observer': observer}
-                exec(compile(ast.Module(body=[function], type_ignores=[]),
-                             relative + ':' + match['tag'], 'exec'), namespace)
-                token_name = re.search(r'YTDLP_ARIA2_[A-Z_]+TOKEN',
-                                       ast.get_source_segment(body, function)).group()
-                token, pid = 'public-fixture', 123
-                marker = (token_name + '=' + token).encode()
-                with mock.patch.object(observer, 'token_process_is_live', return_value=True) as check:
-                    self.assertTrue(namespace['running'](pid, token))
-                    check.assert_called_once_with(pid, marker)
-                for number in (errno.EACCES, errno.EIO):
-                    first = observer.ObservationError(number)
-                    with self.subTest(file=relative, heredoc=match['tag'], errno=number), \
-                            mock.patch.object(observer, 'token_process_is_live', side_effect=first):
-                        with self.assertRaises(observer.ObservationError) as caught:
-                            namespace['running'](pid, token)
-                        self.assertIs(caught.exception, first)
-        self.assertEqual(examined, 5, 'a runner oracle escaped the failure matrix')
+                tag = match['tag']
+                self.assertEqual(len(definitions), 1, (relative, tag))
+                function = definitions[0]
+                self.assertIn(tag, expected)
+                self.assertNotIn(tag, examined)
+                examined.add(tag)
+                namespace = {'identity_observer': observer, 'os': os}
+                exec(compile(ast.Module(body=[function], type_ignores=[]), relative + ':' + tag, 'exec'), namespace)
+                for data in (b'public-fixture', b'public-fixture-\xff'):
+                    token = os.fsdecode(data)
+                    argument = Path(token) if tag in ('PY_STARTUP_STRESS', 'PY_FINAL_TRANSITION') else token
+                    pid, marker = 123, expected[tag] + data
+                    for outcome in (False, True, errno.EACCES, errno.EIO):
+                        with self.subTest(file=relative, heredoc=tag, token=data, outcome=outcome), \
+                                mock.patch.object(observer, 'token_process_is_live') as check:
+                            if type(outcome) is bool:
+                                check.return_value = outcome
+                                self.assertIs(namespace['running'](pid, argument), outcome)
+                            else:
+                                first = observer.ObservationError(outcome)
+                                check.side_effect = first
+                                with self.assertRaises(observer.ObservationError) as caught:
+                                    namespace['running'](pid, argument)
+                                self.assertIs(caught.exception, first)
+                            check.assert_called_once_with(pid, marker)
+                            self.assertIs(type(check.call_args.args[0]), int)
+            self.assertEqual(examined, set(expected))
+
+
+    def test_runner_controller_cleanup_keeps_the_first_fault(self):
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        for tag in ('PY_STARTUP_STRESS', 'PY_FINAL_TRANSITION', 'PY_STOPPED_IDENTITY', 'PY_SIGNAL_RESISTANT'):
+            body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+            # Select the actual try that observes a child and rechecks it in its own cleanup.
+            scopes = [node for node in ast.walk(ast.parse(body)) if isinstance(node, ast.Try)
+                      and all(any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                  and call.func.id == 'running' for statement in statements for call in ast.walk(statement))
+                              for statements in (node.body, node.finalbody))]
+            self.assertEqual(len(scopes), 1, tag)
+            cleanup = compile(ast.Module(body=scopes[0].finalbody, type_ignores=[]), tag, 'exec')
+            cases = [(False, False, False), (False, False, True), (True, False, False), (True, False, True)]
+            if tag == 'PY_STOPPED_IDENTITY':
+                cases.extend(((False, True, True), (True, True, True)))
+            for prior, parent_failed, failed in cases:
+                with self.subTest(tag=tag, prior=prior, parent_failed=parent_failed, failed=failed):
+                    primary = observer.ObservationError(errno.EACCES)
+                    parent_error = observer.ObservationError(errno.EBUSY)
+                    secondary = observer.ObservationError(errno.EIO)
+                    running = mock.Mock(return_value=False, side_effect=secondary if failed else None)
+                    runner = mock.Mock()
+                    runner.poll.return_value = 0
+                    runner.poll.side_effect = parent_error if parent_failed else None
+                    killing = mock.Mock()
+                    namespace = {'running': running, 'child_pid': 123, 'marker': 'private-fixture',
+                                 'identity_token': 'private-fixture', 'identity_observer': observer,
+                                 'runner': runner, 'os': SimpleNamespace(kill=killing), 'signal': signal}
+                    try:
+                        try:
+                            if prior:
+                                raise primary
+                        finally:
+                            exec(cleanup, namespace)
+                    except OSError as cause:
+                        self.assertIs(cause, primary if prior else parent_error if parent_failed else secondary)
+                    else:
+                        self.assertFalse(prior or parent_failed or failed)
+                    expected_notes = []
+                    if prior and parent_failed:
+                        expected_notes.append(f'Runner fixture cleanup also failed (errno {errno.EBUSY}).')
+                    if (prior or parent_failed) and failed:
+                        expected_notes.append(f'Runner fixture cleanup also failed (errno {errno.EIO}).')
+                    self.assertEqual(getattr(primary if prior else parent_error, '__notes__', []), expected_notes)
+                    running.assert_called_once_with(123, 'private-fixture')
+                    self.assertIs(type(running.call_args.args[0]), int)
+                    killing.assert_not_called()
+
+    def test_signal_resistant_controller_requires_a_published_child(self):
+        tag = 'PY_SIGNAL_RESISTANT'
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+        scope, = [item for item in ast.parse(body).body if isinstance(item, ast.With)]
+        controller = compile(ast.Module(body=[scope], type_ignores=[]), tag, 'exec')
+        records = (
+            (None, 0, None), (b'0\n', 0, None), (b'-1\n', 0, None), (b'+123\n', 0, None),
+            (b'0123\n', 0, None), (b'1_23\n', 0, None), (b' 123\n', 0, None), (b'123', 0, None),
+            (b'123\n\n', 0, None), (b'1' * 30 + b'\n', 0, None), (b'\xff\n', 0, None),
+            (b'2147483648\n', 0, None), (b'2147483647\n', 0, 2147483647), (b'123\n', 0, 123),
+            (None, 71, None), (b'invalid\n', 71, None), (b'123\n', 71, 123),
+        )
+        for payload, status, published in records:
+            with self.subTest(payload=payload, status=status):
+                paths = []
+
+                def execute(argv, *, env, stdout, stderr, timeout, check):
+                    marker = Path(argv[5])
+                    paths.append(marker)
+                    self.assertEqual(argv, ['bash', '-c', 'inert fixture', 'bash', 'fixture library', str(marker), 'fixture sleep'])
+                    self.assertEqual(env, {'YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN': str(marker.parent / 'identity')})
+                    self.assertEqual((stdout, stderr, timeout), (subprocess.DEVNULL, subprocess.PIPE, 5))
+                    self.assertIs(check, False)
+                    if payload is not None:
+                        marker.write_bytes(payload)
+                    return subprocess.CompletedProcess(argv, status, None, b'')
+
+                running = mock.Mock(return_value=False)
+                killing = mock.Mock()
+                namespace = {'tempfile': tempfile, 'pathlib': SimpleNamespace(Path=Path),
+                             'os': SimpleNamespace(environ={}, kill=killing), 'signal': signal,
+                             'time': time, 're': re, 'identity_observer': observer, 'running': running,
+                             'subprocess': SimpleNamespace(run=execute, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE),
+                             'fixture': 'inert fixture', 'library': 'fixture library', 'sleep_path': 'fixture sleep'}
+                if status:
+                    with self.assertRaisesRegex(AssertionError, 'signal-resistant fixture failed') as caught:
+                        exec(controller, namespace)
+                    notes = ['Runner fixture cleanup also failed.'] if payload is not None and published is None else []
+                    self.assertEqual(getattr(caught.exception, '__notes__', []), notes)
+                elif published is None and payload is not None:
+                    with self.assertRaisesRegex(AssertionError, 'published an invalid child PID'):
+                        exec(controller, namespace)
+                elif payload is None:
+                    with self.assertRaisesRegex(AssertionError, 'did not publish a positive child PID'):
+                        exec(controller, namespace)
+                else:
+                    exec(controller, namespace)
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].parent.exists())
+                count = 0 if published is None else 1 if status else 2
+                self.assertEqual(running.call_args_list, [mock.call(published, str(paths[0].parent / 'identity'))] * count)
+                for call in running.call_args_list:
+                    self.assertIs(type(call.args[0]), int)
+                killing.assert_not_called()
 
 
 class TeardownRescueTests(unittest.TestCase):

@@ -144,7 +144,7 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, token) -> bool:
-    expected = f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
@@ -248,11 +248,12 @@ with tempfile.TemporaryDirectory(prefix="runner-startup-stress-") as temp_dir:
                     f"startup signal iteration {iteration} left child {child_pid}"
                 )
         finally:
-            if child_pid and running(child_pid, marker):
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            with identity_observer.runner_fixture_cleanup():
+                if child_pid and running(child_pid, marker):
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 PY_STARTUP_STRESS
 }
 
@@ -330,7 +331,7 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, token) -> bool:
-    expected = f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
@@ -359,11 +360,12 @@ with tempfile.TemporaryDirectory(prefix="runner-final-transition-") as temp_dir:
                 f"final-transition signal left child {child_pid}"
             )
     finally:
-        if running(child_pid, marker):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        with identity_observer.runner_fixture_cleanup():
+            if running(child_pid, marker):
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 PY_FINAL_TRANSITION
 }
 
@@ -965,7 +967,7 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, identity_token) -> bool:
-    expected = f"YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN={identity_token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN={identity_token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
@@ -1008,14 +1010,18 @@ with tempfile.TemporaryDirectory(prefix="runner-stopped-identity-") as temp_dir:
                 "runner left a launcher stopped before identity publication"
             )
     finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait(timeout=5)
-        if child_pid and running(child_pid, identity_token):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            with identity_observer.runner_fixture_cleanup():
+                if runner.poll() is None:
+                    runner.kill()
+                    runner.wait(timeout=5)
+        finally:
+            with identity_observer.runner_fixture_cleanup():
+                if child_pid and running(child_pid, identity_token):
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 PY_STOPPED_IDENTITY
 }
 
@@ -1028,6 +1034,7 @@ test_signal_resistant_sanitized_child() {
     python3 -I -B - "${runner_library}" "${sleep_path}" <<'PY_SIGNAL_RESISTANT'
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -1080,7 +1087,7 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, identity_token) -> bool:
-    expected = f"YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN={identity_token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN={identity_token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
@@ -1092,21 +1099,35 @@ with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
     environment["YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN"] = identity_token
     child_pid = 0
     try:
-        result = subprocess.run(
-            ["bash", "-c", fixture, "bash", library, str(marker), sleep_path],
-            env=environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=5,
-            check=False,
-        )
-        if marker.exists():
-            child_pid = int(marker.read_text(encoding="ascii").strip())
-        if result.returncode != 0:
-            raise AssertionError(
-                "signal-resistant fixture failed: "
-                + result.stderr.decode(errors="replace")
+        try:
+            result = subprocess.run(
+                ["bash", "-c", fixture, "bash", library, str(marker), sleep_path],
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
             )
+            if result.returncode != 0:
+                raise AssertionError(
+                    "signal-resistant fixture failed: "
+                    + result.stderr.decode(errors="replace")
+                )
+        finally:
+            with identity_observer.runner_fixture_cleanup():
+                try:
+                    with marker.open("rb") as stream:
+                        record = stream.read(12)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # The child writes its positive Linux PID and a single LF before exec.
+                    published = int(record) if re.fullmatch(rb"[1-9][0-9]{0,9}\n", record) else 0
+                    if not 1 <= published <= 0x7fffffff:
+                        raise AssertionError("signal-resistant fixture published an invalid child PID")
+                    child_pid = published
+        if child_pid <= 0:
+            raise AssertionError("signal-resistant fixture did not publish a positive child PID")
         deadline = time.monotonic() + 2
         while child_pid and running(child_pid, identity_token):
             if time.monotonic() >= deadline:
@@ -1116,11 +1137,12 @@ with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
                 )
             time.sleep(0.02)
     finally:
-        if child_pid and running(child_pid, identity_token):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        with identity_observer.runner_fixture_cleanup():
+            if child_pid > 0 and running(child_pid, identity_token):
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 PY_SIGNAL_RESISTANT
 }
 

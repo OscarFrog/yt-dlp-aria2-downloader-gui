@@ -217,7 +217,7 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, identity_token) -> bool:
-    expected = f"YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN={identity_token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN={identity_token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 

@@ -3,6 +3,7 @@
 
 import argparse
 import atexit
+from contextlib import contextmanager
 import errno
 import importlib.util
 import json
@@ -408,6 +409,20 @@ def snapshot():
 
 def threads_are_quiescent(pid, row):
     return _utility().request('QUIESCENT ' + _id(pid) + ' ' + _id(row['start']))
+
+
+@contextmanager
+def runner_fixture_cleanup():
+    """Let an outstanding runner or observation error remain primary during cleanup."""
+    first = sys.exception()
+    try:
+        yield
+    except BaseException as secondary:
+        if first is None:
+            raise
+        number = secondary.errno if isinstance(secondary, OSError) else None
+        detail = f' (errno {number})' if type(number) is int else ''
+        first.add_note(f'Runner fixture cleanup also failed{detail}.')
 
 
 def token_process_is_live(pid, marker):
