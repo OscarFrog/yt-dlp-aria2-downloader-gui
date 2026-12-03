@@ -1229,7 +1229,7 @@ test_mock_engine_private_staging() {
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
-    local staging_symlink_target symlink_candidate
+    local staging_symlink_target symlink_candidate symlink_text sentinel_status=0
     local successful_mode
 
     # A root- or current-user-owned sticky shared ancestor protects private
@@ -1688,8 +1688,21 @@ PY_OWNED_STAGING_CRASH
         || fail 'Abandoned marked staging inspection removed an unknown artifact.'
     [[ -d ${invalid_mode} ]] \
         || fail 'Invalid-mode staging was deleted.'
-    [[ -L ${symlink_candidate} && -f ${staging_symlink_target}/sentinel ]] \
+    [[ -L ${symlink_candidate} && -d ${staging_symlink_target} &&
+        ! -L ${staging_symlink_target} && -f ${staging_symlink_target}/sentinel &&
+        ! -L ${staging_symlink_target}/sentinel ]] \
         || fail 'Staging symlink or its target was modified.'
+    # Preserve trailing newlines in the link text without copying it to diagnostics.
+    symlink_text=$(readlink -n -- "${symlink_candidate}" 2>/dev/null && printf '.') \
+        || test_error 'Cannot read the preserved staging symlink.'
+    builtin test "${symlink_text}" = "${staging_symlink_target}." \
+        || fail 'Staging symlink target changed.'
+    cmp -s -- "${staging_symlink_target}/sentinel" - 2>/dev/null <<<'target must survive' || sentinel_status=$?
+    case ${sentinel_status} in
+        0) ;;
+        1) fail 'Staging symlink target sentinel contents changed.' ;;
+        *) test_error "Cannot verify staging symlink target sentinel (status ${sentinel_status})." ;;
+    esac
     [[ -d ${cross_candidate} ]] \
         || fail 'A different output directory was cleaned cross-destination.'
     assert_text_contains "${ASSERT_OUTPUT}" \
