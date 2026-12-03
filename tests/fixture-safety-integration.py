@@ -152,6 +152,38 @@ sys.exit(72)
                     self.assertFalse(unexpected.exists())
                     self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_installer_gio_timeout_checks_elapsed_time_and_rejects_overflow(self):
+        events = self.base / 'gio-events'
+        # Source the normal entry point with a positive clock origin. An injected
+        # sleep status proves the launch reached its first poll without a desktop.
+        driver = """
+SECONDS=10
+gio() {
+    [[ $# == 2 && $1 == launch && -f $2 ]] || return 96
+    printf 'launch\\n' >> "$EVENTS"
+}
+sleep() {
+    [[ $# == 1 && $1 == 0.1 && -s $EVENTS ]] || return 97
+    printf 'poll\\n' >> "$EVENTS"
+    return 72
+}
+source "$0"
+"""
+        for seconds, admitted in (('20', True), ('9223372036854775807', True),
+                                  ('9223372036854775808', False), ('18446744073709551616', False)):
+            with self.subTest(seconds=seconds):
+                events.write_text('', encoding='ascii')
+                result = subprocess.run(
+                    ['bash', '-c', driver, str(SOURCE_ROOT / 'tests/installer-integration.sh')],
+                    env=dict(self.environment, GIO_LAUNCH_TIMEOUT=seconds, EVENTS=str(events)),
+                    capture_output=True, text=True, timeout=15,
+                )
+                expected = '' if admitted else 'FAIL: GIO_LAUNCH_TIMEOUT exceeds the signed 64-bit range.\n'
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (72 if admitted else 1, '', expected))
+                self.assertEqual(events.read_text(encoding='ascii').splitlines(), ['launch', 'poll'] if admitted else [])
+                self.assertEqual(list(self.tmp.iterdir()), [])
+
     def test_media_fixture_admission_and_failed_setup_leave_no_scratch(self):
         fixtures = (
             ('ffmpeg-real-progress', 'FFMPEG_REAL_PROGRESS_WAIT_SECONDS', 120),

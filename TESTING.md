@@ -1194,6 +1194,11 @@ The automated suite checks, among other things:
   behavior under a hostile inherited locale;
 - aria2 help lines containing short-option aliases and builds that omit the
   optional netrc capability;
+- the portable installer test waits for the stable launcher's marker when GIO is
+  available. `GIO_LAUNCH_TIMEOUT` accepts 1 through 9223372036854775807 seconds in
+  ASCII decimal without leading zeroes, with a default of 20 for an unset or
+  empty value. The wait compares elapsed seconds with the requested duration.
+  An out-of-range value fails before the GIO launch.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal, including refusal to mutate through a symbolic-link XDG root,

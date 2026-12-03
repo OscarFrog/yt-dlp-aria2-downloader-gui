@@ -97,7 +97,7 @@ write_fake_gui() {
 }
 
 test_installer_initial_installation() {
-    local actual_exec expected_exec gio_deadline gio_timeout
+    local actual_exec expected_exec gio_start gio_timeout
 
     [[ -x ${PROJECT_DIR}/install-gui.sh ]] \
         || fail 'install-gui.sh is not executable in the source tree.'
@@ -172,12 +172,15 @@ test_installer_initial_installation() {
         gio_timeout=${GIO_LAUNCH_TIMEOUT:-20}
         [[ ${gio_timeout} =~ ^[123456789][0123456789]*$ ]] \
             || fail "GIO_LAUNCH_TIMEOUT must be a positive integer: ${gio_timeout}"
-        gio_timeout=$((10#${gio_timeout}))
+        # Unlike arithmetic expansion, the test builtin refuses an out-of-range integer.
+        if ((${#gio_timeout} > 19)) || ! builtin test "${gio_timeout}" -gt 0 2>/dev/null; then
+            fail 'GIO_LAUNCH_TIMEOUT exceeds the signed 64-bit range.'
+        fi
         rm -f -- "${EXEC_MARKER}"
         assert_status 0 'GLib launches the installed desktop entry' \
             gio launch "${DESKTOP_FILE}"
-        gio_deadline=$((SECONDS + gio_timeout))
-        while ((SECONDS < gio_deadline)); do
+        gio_start=${SECONDS}
+        while ((SECONDS - gio_start < gio_timeout)); do
             [[ -s ${EXEC_MARKER} ]] && break
             sleep 0.1
         done
