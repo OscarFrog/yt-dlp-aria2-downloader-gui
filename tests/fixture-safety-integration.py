@@ -102,6 +102,56 @@ sys.exit(72)
         self.assertEqual(existed, 'False')
         self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_numeric_admissions_reject_non_ascii_digits_before_the_test_action(self):
+        binary = self.base / 'numeric-bin'
+        binary.mkdir()
+        unexpected = self.base / 'unexpected-action'
+        for tool in ('ffmpeg', 'ffprobe', 'gio'):
+            executable = binary / tool
+            executable.write_text('#!/bin/sh\nprintf "%s\\n" "$0" >>"$UNEXPECTED_ACTION"\nexit 97\n')
+            executable.chmod(0o700)
+
+        cases = (
+            ('aria2-real-behavior', 'ARIA2_BEHAVIOR_BASIC_RUNS', 64,
+             'Error: ARIA2_BEHAVIOR_BASIC_RUNS must be a decimal integer between 1 and 1000.'),
+            ('runtime-manager-hardening', 'RUNTIME_HARDENING_ROLLBACK_RUNS', 64,
+             'Error: RUNTIME_HARDENING_ROLLBACK_RUNS must be an integer between 1 and 100.'),
+            ('ffmpeg-progress', 'FFMPEG_PROGRESS_WAIT_SECONDS', 64,
+             'Error: FFMPEG_PROGRESS_WAIT_SECONDS must be an integer between 1 and 120.'),
+            ('ffmpeg-real-progress', 'FFMPEG_REAL_PROGRESS_WAIT_SECONDS', 64,
+             'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be an integer between 1 and 120.'),
+            ('hls-remux-duration', 'HLS_ENGINE_TIMEOUT_SECONDS', 64,
+             'Error: HLS_ENGINE_TIMEOUT_SECONDS must be an integer between 1 and 300.'),
+            ('installer', 'GIO_LAUNCH_TIMEOUT', 1, 'FAIL: GIO_LAUNCH_TIMEOUT must be a positive integer: ١'),
+            ('assert', 'EXPECTED_STATUS', 2, 'TEST ERROR: numeric: expected status is not an integer: ١'),
+        )
+        for test_locale in ('C', 'fr_FR.utf8'):
+            if test_locale != 'C' and test_locale not in subprocess.check_output(
+                    ['locale', '-a'], env=dict(self.environment, LC_ALL='C'), text=True).splitlines():
+                with self.subTest(locale=test_locale):
+                    self.skipTest(f'{test_locale} collation is unavailable')
+                continue
+            for suite, variable, status, diagnostic in cases:
+                with self.subTest(suite=suite, locale=test_locale):
+                    environment = dict(
+                        self.environment, PROJECT_DIR=str(SOURCE_ROOT), LC_ALL=test_locale,
+                        PATH=f'{binary}:{os.defpath}', UNEXPECTED_ACTION=str(unexpected),
+                        # These second guards bound a failed admission before any actual workload.
+                        ARIA2_BEHAVIOR_CANCEL_RESTART_RUNS='stop', RUNTIME_HARDENING_CONTENTION_RUNS='stop',
+                    )
+                    environment[variable] = '١'
+                    command = ['bash', str(SOURCE_ROOT / 'tests' / f'{suite}-integration.sh')]
+                    if suite == 'assert':
+                        command = ['bash', '-c', 'set -euo pipefail; source "$1"; '
+                                   'assert_status "$EXPECTED_STATUS" numeric touch -- "$UNEXPECTED_ACTION"',
+                                   'test', str(SOURCE_ROOT / 'tests/lib/assert.sh')]
+                    result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr, diagnostic + '\n')
+                    self.assertFalse(unexpected.exists())
+                    self.assertEqual(list(self.tmp.iterdir()), [])
+
     def test_media_fixture_admission_and_failed_setup_leave_no_scratch(self):
         fixtures = (
             ('ffmpeg-real-progress', 'FFMPEG_REAL_PROGRESS_WAIT_SECONDS', 120),

@@ -25,7 +25,7 @@ normalize_bounded_uint() {
     local output_name=$5
     local normalized=0
 
-    [[ ${raw} =~ ^[0-9]{1,6}$ ]] || {
+    [[ ${raw} =~ ^[0123456789]{1,6}$ ]] || {
         printf 'Error: %s must be a decimal integer between %d and %d.\n' \
             "${name}" "${minimum}" "${maximum}" >&2
         exit 64

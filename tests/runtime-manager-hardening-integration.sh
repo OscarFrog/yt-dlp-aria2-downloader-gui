@@ -48,7 +48,7 @@ validate_hardening_run_count() {
     local environment_name=$2
     local value=${!variable_name}
 
-    [[ ${value} =~ ^[0-9]{1,3}$ ]] || {
+    [[ ${value} =~ ^[0123456789]{1,3}$ ]] || {
         printf 'Error: %s must be an integer between 1 and 100.\n' \
             "${environment_name}" >&2
         exit 64

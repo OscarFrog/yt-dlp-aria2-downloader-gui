@@ -110,9 +110,9 @@ validate_expected_status() {
     local output_name=$3
     local normalized=''
 
-    [[ ${raw} =~ ^[0-9]+$ ]] \
+    [[ ${raw} =~ ^[0123456789]+$ ]] \
         || test_error "${label}: expected status is not an integer: ${raw}"
-    [[ ${raw} =~ ^0*([0-9]{1,3})$ ]] \
+    [[ ${raw} =~ ^0*([0123456789]{1,3})$ ]] \
         || test_error "${label}: expected status is outside 0-255: ${raw}"
 
     normalized=${BASH_REMATCH[1]}

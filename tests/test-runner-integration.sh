@@ -3341,6 +3341,15 @@ load_mock_libraries "$@"
             MOCK_DISPATCH_FAIL_PHASE=failing)
     assert Counter(union) == Counter(expected_all + [composition])
     run(["--group=engine"], core + hls + staging + network)
+    timeout_error = "MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be an integer between 1 and 120."
+    run(["--group", "locale"], [], 2, error=timeout_error, LC_ALL="C", MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="١")
+    locale_command = shutil.which("locale")
+    if (locale_command is not None
+            and "fr_FR.utf8" in subprocess.check_output([locale_command, "-a"], text=True).splitlines()):
+        run(["--group", "locale"], [], 2, error=timeout_error,
+            LC_ALL="fr_FR.utf8", MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="١")
+    else:
+        print("SKIP: French collation unavailable for the mock timeout admission.")
     run(["--group", "locale"], ["locale_contracts"])
     run(["--group", "locale"], ["locale_contracts"], 23, MOCK_DISPATCH_FAIL_PHASE="locale_contracts")
     run(["--group", "gui"], progress + state)
