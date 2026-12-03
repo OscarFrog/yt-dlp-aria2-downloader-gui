@@ -1136,7 +1136,19 @@ class Watch:
             self.thread.start()
         except BaseException as error:
             self.diagnose('thread-start', error)
+            try:
+                self.stop_after_failed_start()
+            except BaseException as secondary:
+                raise error from secondary
             raise
+
+    def stop_after_failed_start(self):
+        """Stop an untransferred sampler without taking a terminal sample."""
+        self.stop.set()
+        # A thread that has not entered run() yet sees stop before its first sample.
+        if self.thread.is_alive():
+            self.thread.join(timeout=10)
+            require(not self.thread.is_alive(), 'Observer thread did not stop')
 
     def diagnose(self, operation, error, propagation=False):
         if self.diagnostics is not None:
@@ -2042,6 +2054,13 @@ def main():
         except BaseException as error:
             record_failure('Cleanup evidence write failed.', error)
 
+    def stop_starting_watch():
+        if watch is not None:
+            try:
+                watch.stop_after_failed_start()
+            except BaseException as error:
+                record_failure('Startup sampler cleanup failed.', error)
+
     def finalize_trial(label, process, watch):
         nonlocal diagnostic_label, in_flight
         diagnostic_label = label
@@ -2269,6 +2288,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 starting.callback(observer.close)
                 observer.use_leaf(label)
                 process = None
+                watch = None
                 try:
                     with gui_start_scope('startup log') as logs:
                         log = logs.enter_context(raw.open('wb'))
@@ -2278,9 +2298,15 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     observer.child(process)
                     result = ResultWitness(final, observer_module)
                     starting.callback(result.close)
-                    watch = Watch(observer, root / (label + '.topology.jsonl'), result)
+                    starting.callback(stop_starting_watch)
+                    # Transfer the live watcher and Startup's callbacks before a pending stop can unwind them.
+                    with admission_update():
+                        watch = Watch(observer, root / (label + '.topology.jsonl'), result)
+                        next_owner = partial(finalize_trial, label, process, watch)
+                        starting.pop_all()
+                        in_flight = next_owner
                 except BaseException as first:
-                    if process is None:
+                    if process is None or in_flight is not None:
                         raise
                     record_failure('Scenario qualification failed.', first)
                     save_terminal(label, None)
@@ -2297,8 +2323,6 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     else:
                         process.wait(timeout=5)
                     raise
-                in_flight = partial(finalize_trial, label, process, watch)
-                starting.pop_all()
             stage = dict(transfer_active=False, ffmpeg_active=False)
             closure = None
             dialog_file = root / 'dialog-events.jsonl'

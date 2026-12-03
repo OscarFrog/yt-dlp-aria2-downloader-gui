@@ -4081,6 +4081,125 @@ class TerminalVerdictTests(unittest.TestCase):
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
 
+    def test_worker_stop_transfers_the_live_startup_child_and_result_once(self):
+        for case in ('startup-transfer-register', 'startup-transfer-pop'):
+            with self.subTest(case=case):
+                outcome = self.run_terminal('zenity', case)
+                self.assert_terminal_verdict(outcome, False)
+                events = outcome['events']
+                selected = [e for e in events if e['kind'] in (
+                    'owned-child-ready', 'startup-transfer-stop', 'owned-child-terminate', 'owned-child-wait',
+                    'owned-child-kill', 'duplicate-result-release', 'result-used-after-close',
+                    'result-directory-released', 'result-closed', 'independent-child-cleanup')]
+                self.assertEqual(selected, [
+                    dict(kind='owned-child-ready'),
+                    dict(kind='startup-transfer-stop', phase=case, child='running'),
+                    dict(kind='owned-child-terminate'),
+                    dict(kind='owned-child-wait', status=-signal.SIGTERM, timeout=10),
+                    dict(kind='result-directory-released', label='success'),
+                    dict(kind='result-closed', label='success'),
+                    dict(kind='independent-child-cleanup', before=-signal.SIGTERM, after=-signal.SIGTERM),
+                ])
+                summary = outcome['artifacts']['exported/summary.json']
+                self.assertEqual(summary['errors'][0], dict(phase='Scenario qualification failed.', category='InterruptedError'))
+                self.assertEqual(summary['scenarios'], [])
+                before = outcome['artifacts']['private/success.fault-before-rescue.json']
+                after = outcome['artifacts']['private/success.after-rescue.json']
+                self.assertEqual(before['child'], dict(state='running', status=None))
+                self.assertEqual(after['child'], dict(state='exited', status=-signal.SIGTERM))
+                self.assertIs(before['qualifying'], False)
+                self.assertIs(after['qualifying'], False)
+
+    def test_failed_watch_construction_stops_only_a_started_sampler_and_preserves_its_fault(self):
+        for started, cleanup_fault in ((False, False), (True, False), (True, True)):
+            with self.subTest(started=started, cleanup_fault=cleanup_fault):
+                entered = threading.Event()
+                joining = threading.Event()
+                first = OSError(errno.EAGAIN, 'fixture sampler start')
+                second = OSError(errno.EIO, 'fixture sampler cleanup')
+                created, stops, joins = [], [], []
+
+                def hold(watch):
+                    stops.append(watch.stop)
+                    entered.set()
+                    watch.stop.wait(5)
+                    joining.wait(3)
+
+                class RefusingThread(threading.Thread):
+                    def start(self):
+                        created.append(self)
+                        if started:
+                            super().start()
+                            if not entered.wait(2):
+                                raise AssertionError('The owned sampler did not reach its barrier')
+                        raise first
+
+                    def join(self, timeout=None):
+                        joins.append(timeout)
+                        joining.set()
+                        super().join(timeout)
+                        if cleanup_fault:
+                            raise second
+
+                threads = SimpleNamespace(Thread=RefusingThread, Event=threading.Event,
+                                          Lock=threading.Lock, local=threading.local)
+                try:
+                    with mock.patch.object(CHECK, 'threading', threads), mock.patch.object(CHECK.Watch, 'run', hold):
+                        with self.assertRaises(OSError) as caught:
+                            CHECK.Watch(object(), Path('startup.topology.jsonl'), object())
+                    self.assertIs(caught.exception, first)
+                    self.assertIs(caught.exception.__cause__, second if cleanup_fault else None)
+                    self.assertEqual(len(created), 1)
+                    self.assertIs(entered.is_set(), started)
+                    self.assertEqual(joins, [10] if started else [])
+                    self.assertFalse(created[0].is_alive())
+                finally:
+                    joining.set()
+                    for stop in stops:
+                        stop.set()
+                    for thread in created:
+                        if thread.ident is not None:
+                            threading.Thread.join(thread, timeout=3)
+
+    def test_startup_fault_releases_only_the_sampler_that_was_acquired(self):
+        for case in ('startup-watch-refusal', 'startup-owner-factory-failure', 'startup-owner-cleanup-failure'):
+            with self.subTest(case=case):
+                outcome = self.run_terminal('zenity', case)
+                self.assert_terminal_verdict(outcome, False)
+                events = outcome['events']
+                kinds = [entry['kind'] for entry in events]
+                returned = case != 'startup-watch-refusal'
+                self.assertEqual(kinds.count('owned-child-ready'), 1)
+                self.assertEqual(kinds.count('result-directory-released'), 1)
+                self.assertEqual([e for e in events if e['kind'] == 'owned-child-wait'],
+                                 [dict(kind='owned-child-wait', status=-signal.SIGKILL, timeout=5)])
+                self.assertEqual([e for e in events if e['kind'] == 'independent-child-cleanup'],
+                                 [dict(kind='independent-child-cleanup', before=-signal.SIGKILL, after=-signal.SIGKILL)])
+                if returned:
+                    self.assertEqual(kinds.count('startup-sampler-running'), 1)
+                    self.assertEqual([e for e in events if e['kind'] == 'owner-factory-refusal'],
+                                     [dict(kind='owner-factory-refusal', kind_of_error='MemoryError')])
+                    self.assertEqual([e for e in events if e['kind'] == 'startup-sampler-finished'],
+                                     [dict(kind='startup-sampler-finished')])
+                    self.assertLess(kinds.index('startup-sampler-finished'), kinds.index('result-directory-released'))
+                    self.assertEqual([e for e in events if e['kind'] == 'independent-sampler-cleanup'],
+                                     [dict(kind='independent-sampler-cleanup', before=False, after=False)])
+                    first = dict(phase='Scenario qualification failed.', category='MemoryError')
+                else:
+                    self.assertEqual([e for e in events if e['kind'] == 'watch-construction-refusal'],
+                                     [dict(kind='watch-construction-refusal', errno=errno.EAGAIN)])
+                    self.assertNotIn('startup-sampler-running', kinds)
+                    first = dict(phase='Scenario qualification failed.', category='BlockingIOError', errno=errno.EAGAIN)
+                errors = outcome['artifacts']['exported/summary.json']['errors']
+                self.assertEqual(errors[0], first)
+                secondary = case == 'startup-owner-cleanup-failure'
+                self.assertEqual([e for e in events if e['kind'] == 'sampler-cleanup-refusal'],
+                                 [dict(kind='sampler-cleanup-refusal', errno=errno.EIO)] if secondary else [])
+                self.assertEqual([e for e in errors if e['phase'] == 'Startup sampler cleanup failed.'],
+                                 [dict(phase='Startup sampler cleanup failed.', category='OSError', errno=errno.EIO)]
+                                 if secondary else [])
+                self.assertEqual(outcome['artifacts']['exported/summary.json']['scenarios'], [])
+
     def test_worker_stop_keeps_terminal_ownership_and_the_first_observed_failure(self):
         stop = dict(phase='Scenario qualification failed.', category='InterruptedError')
         sample = dict(phase='Terminal process observation failed.', category='InterruptedError')

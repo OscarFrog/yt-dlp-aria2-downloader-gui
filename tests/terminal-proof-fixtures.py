@@ -13,10 +13,12 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -41,6 +43,11 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     snapshot = {'start': 41, 'state': 'S', 'parent': 100, 'group': 100, 'session': 100}
     kill_refusal = case.startswith('kill-refusal-')
     stale_live = case in ('stale-live-gone', 'stale-live-rebound')
+    startup_transfer = case in ('startup-transfer-register', 'startup-transfer-pop',
+                                'startup-watch-refusal', 'startup-owner-factory-failure', 'startup-owner-cleanup-failure')
+    child = None
+    sampler = None
+    sampler_stop = threading.Event() if case in ('startup-owner-factory-failure', 'startup-owner-cleanup-failure') else None
     startup_refusal = case.startswith('kill-refusal-startup-')
     startup_close = startup_refusal or case in ('startup-log-close', 'startup-admission-close', 'startup-launch-and-close')
     real_read = Path.read_text
@@ -48,6 +55,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     real_export = None
     worker_interrupt = None
     close_owned_result = None
+    native_watch_class = None
     stop_sent = False
     finalizer_stop = case in ('final-stop-entry', 'final-stop-sample', 'final-stop-close',
                               'final-stop-directory-close', 'final-stop-then-refusal', 'final-refusal-then-stop',
@@ -66,6 +74,11 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         stop_sent = True
         note('finalization-stop', point=point, label=process.label, status=process.returncode)
         signal.raise_signal(signal.SIGTERM)
+
+    def owned_child():
+        if child is None:
+            raise AssertionError('The fixture has not acquired its private child')
+        return child
 
     def label_row(label):
         if label.startswith('cancel-success-race-'):
@@ -108,6 +121,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 Path(self.env['FIXTURE_EXPECTED_FINAL']).write_bytes(b'media')
 
         def poll(self):
+            if startup_transfer:
+                self.returncode = owned_child().poll()
+                return self.returncode
             if startup_close or kill_refusal:
                 return self.returncode
             self.publish_if_expected()
@@ -128,6 +144,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('parent-signal', label=self.label)
 
         def terminate(self):
+            if startup_transfer:
+                owned_child().terminate()
+                note('owned-child-terminate')
+                return
             if kill_refusal:
                 note('owned-term-attempt')
                 if case.startswith('kill-refusal-finalize-'):
@@ -137,6 +157,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('parent-rescue', label=self.label)
 
         def kill(self):
+            if startup_transfer:
+                owned_child().kill()
+                note('owned-child-kill')
+                return
             if kill_refusal:
                 self.kill_attempts += 1
                 note('owned-kill-refused', attempt=self.kill_attempts)
@@ -145,6 +169,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('parent-kill', label=self.label)
 
         def wait(self, timeout=None):
+            if startup_transfer:
+                self.returncode = owned_child().wait(timeout=timeout)
+                note('owned-child-wait', status=self.returncode, timeout=timeout)
+                return self.returncode
             if kill_refusal:
                 note('owned-wait-attempt', kill_attempts=self.kill_attempts, timeout=timeout)
                 if self.kill_attempts and case.endswith('-exit'):
@@ -198,11 +226,17 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         def __init__(self, final, _observer):
             self.final = final
             self.label = current['label']
-            if finalizer_stop:
+            if finalizer_stop or startup_transfer:
                 self.parent_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
                 current['result_directory_fd'] = self.parent_fd
 
         def refresh(self):
+            if startup_transfer:
+                if self.parent_fd is None:
+                    note('result-used-after-close')
+                    raise OSError(errno.EBADF, 'fixture result already closed')
+                os.fstat(self.parent_fd)
+                return dict(result_discovered=False, result_published=False)
             row = processes[self.label].row
             if row['output_present']:
                 self.final.write_bytes(b'media')
@@ -212,8 +246,11 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         def close(self):
             if case in ('final-stop-close', 'final-stop-then-refusal', 'final-refusal-then-stop'):
                 interrupt_finalization('result-close')
-            if finalizer_stop:
+            if finalizer_stop or startup_transfer:
                 handle = self.parent_fd
+                if handle is None:
+                    note('duplicate-result-release')
+                    return
                 if close_owned_result is None:
                     raise AssertionError('The real result-directory release was not installed')
                 close_owned_result(self)
@@ -232,6 +269,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
 
     class Watch:
         def __init__(self, observer, path, result):
+            nonlocal sampler
             self.observer = observer
             self.label = current['label']
             self.result = result
@@ -239,6 +277,21 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             self.error = None
             self.last = None
             self.finished = 0
+            if case == 'startup-watch-refusal':
+                note('watch-construction-refusal', errno=errno.EAGAIN)
+                raise OSError(errno.EAGAIN, 'fixture thread rejected at construction')
+            if sampler_stop is not None:
+                def sample_until_stopped():
+                    if sampler_stop.wait(8):
+                        note('startup-sampler-finished')
+
+                sampler = threading.Thread(target=sample_until_stopped, daemon=True)
+                self.stop = sampler_stop
+                self.thread = sampler
+                sampler.start()
+                if not sampler.is_alive():
+                    raise AssertionError('The owned sampler was not running')
+                note('startup-sampler-running')
 
         def sample(self):
             label = self.label
@@ -259,6 +312,14 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             self.last = value
             return copy.deepcopy(value)
 
+        def stop_after_failed_start(self):
+            if native_watch_class is None:
+                raise AssertionError('The real sampler release was not installed')
+            native_watch_class.stop_after_failed_start(self)
+            if case == 'startup-owner-cleanup-failure':
+                note('sampler-cleanup-refusal', errno=errno.EIO)
+                raise OSError(errno.EIO, 'fixture sampler cleanup')
+
         def result_state(self):
             return self.result.refresh()
 
@@ -277,6 +338,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 raise OSError(errno.EACCES, 'synthetic attributed observation error')
 
         def finish(self):
+            if sampler_stop is not None and sampler is not None:
+                raise AssertionError('A partial startup cannot request a qualifying final sample')
             if stale_live and self.label == 'success':
                 assert self.last is not None and self.last['live'] == {'70000': snapshot}
                 status = processes[self.label].poll()
@@ -398,9 +461,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         return real_read(path, *args, **kwargs)
 
     def install(frame):
-        nonlocal real_write_json, real_export, worker_interrupt, close_owned_result
+        nonlocal real_write_json, real_export, worker_interrupt, close_owned_result, native_watch_class
         namespace = frame.f_globals
         worker_interrupt = namespace['qualification_interrupt']
+        native_watch_class = namespace['Watch']
         close_owned_result = namespace['ResultWitness'].close
         real_write_json = namespace['write_json']
         real_export = namespace['export_evidence']
@@ -511,6 +575,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('identity-rescue')
 
         def launch_fixture(env, _log, label):
+            nonlocal child
             assert label == env['FIXTURE_LABEL']
             previous = current['label']
             if previous is not None:
@@ -522,6 +587,16 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 note('launch-refused')
                 raise PermissionError(errno.EACCES, 'fixture launch')
             process = Process([], env=env)
+            if startup_transfer:
+                child = subprocess.Popen(
+                    [sys.executable, '-IB', '-c',
+                     "import os, select; os.write(1, b'R'); select.select([0], [], [], 8)"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'})
+                ready = child.stdout
+                if ready is None or not select.select([ready], [], [], 3)[0] or os.read(ready.fileno(), 1) != b'R':
+                    raise AssertionError('The owned child did not reach its bounded readiness barrier')
+                note('owned-child-ready')
             if startup_close:
                 note('launch-returned')
             return process
@@ -577,6 +652,31 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                     isinstance(error, OSError) and error.errno == errno.EIO and sys.exception() is error):
                 interrupt_finalization('recording-result-refusal')
 
+    def interrupt_startup(code, _offset, func, first_argument):
+        nonlocal stop_sent
+        if stop_sent or code.co_qualname != 'main' or Path(code.co_filename) != target:
+            return
+        frame = sys._getframe(1)
+        if case in ('startup-transfer-register', 'startup-owner-factory-failure', 'startup-owner-cleanup-failure'):
+            if (func is not frame.f_globals['partial'] or
+                    getattr(first_argument, '__qualname__', '') != 'main.<locals>.finalize_trial'):
+                return
+        else:
+            stack = frame.f_locals.get('starting')
+            if (stack is None or getattr(func, '__name__', '') != 'pop_all' or
+                    (first_argument is not stack and getattr(func, '__self__', None) is not stack)):
+                return
+        owned = frame.f_locals['process']
+        if (child is None or child.poll() is not None or owned is not processes['success'] or
+                worker_interrupt is None or signal.getsignal(signal.SIGTERM) is not worker_interrupt):
+            raise AssertionError('Startup signal requires its own live child and worker')
+        stop_sent = True
+        if case in ('startup-owner-factory-failure', 'startup-owner-cleanup-failure'):
+            note('owner-factory-refusal', kind_of_error='MemoryError')
+            raise MemoryError('fixture owner allocation')
+        note('startup-transfer-stop', phase=case, child='running')
+        signal.raise_signal(signal.SIGTERM)
+
     # The target's entry point is executed verbatim. SystemExit propagates to
     # this child interpreter; the parent observes its real returncode.
     sys.argv = [str(target), '--evidence-dir', str(exported)]
@@ -584,12 +684,15 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         sys.argv.extend(['--isolated-trial', 'cancel-ffmpeg', '--campaign-id', 'a' * 32])
     with mock.patch.object(Path, 'read_text', read), (
             mock.patch.object(Path, 'open', startup_open) if startup_close else nullcontext()):
-        if case in ('final-stop-entry', 'final-refusal-being-recorded'):
+        monitored = (startup_transfer and case != 'startup-watch-refusal') or case in (
+            'final-stop-entry', 'final-refusal-being-recorded')
+        if monitored:
             monitor = sys.monitoring
             slot = monitor.PROFILER_ID
-            monitor.use_tool_id(slot, 'terminal-finalizer-entry')
-            monitor.register_callback(slot, monitor.events.PY_START, interrupt_entry)
-            monitor.set_events(slot, monitor.events.PY_START)
+            monitor.use_tool_id(slot, 'terminal-owner-transfer')
+            event = monitor.events.CALL if startup_transfer else monitor.events.PY_START
+            monitor.register_callback(slot, event, interrupt_startup if startup_transfer else interrupt_entry)
+            monitor.set_events(slot, event)
         sys.settrace(trace)
         sys.setprofile(returned)
         try:
@@ -597,10 +700,26 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         finally:
             sys.settrace(None)
             sys.setprofile(None)
-            if case in ('final-stop-entry', 'final-refusal-being-recorded'):
+            if monitored:
                 monitor.set_events(slot, 0)
-                monitor.register_callback(slot, monitor.events.PY_START, None)
+                monitor.register_callback(slot, event, None)
                 monitor.free_tool_id(slot)
+            if sampler is not None and sampler_stop is not None:
+                alive_before = sampler.is_alive()
+                sampler_stop.set()
+                sampler.join(timeout=3)
+                note('independent-sampler-cleanup', before=alive_before, after=sampler.is_alive())
+            if child is not None:
+                before = child.poll()
+                for stream in (child.stdin, child.stdout):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    status = child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    status = child.wait(timeout=3)
+                note('independent-child-cleanup', before=before, after=status)
 
 
 def run_multi(source, case, root):

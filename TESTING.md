@@ -864,8 +864,13 @@ them from same-user inspection, and passes only the current admission to
 the pre-exec GUI wrapper. The wrapper closes the descriptor before acknowledging
 enrollment. Every trial records its own final inventory and populated flag
 before rescue and closes its observer before the next launch. The worker keeps
-a cleanup callback available from launch through final observation. A stop
-can interrupt the terminal sample. Once mandatory child cleanup and witness
+a cleanup callback available from launch through final observation. Once the
+watcher starts, this callback takes over the startup resources before a stop
+can release them. The startup regression observes an owned child already
+running at handoff and checks its collection before the fixture's own rescue.
+A failed construction stops any acquired sampler before its observer and
+result are retired. A stop can interrupt the terminal sample. Once mandatory
+child cleanup and witness
 release have begun, the worker finishes them and reports the stop. A later
 release error retains its own phase and errno. The global
 verdict rereads the saved records. The cumulative argv_exit_gaps count records
