@@ -3109,17 +3109,38 @@ with tempfile.TemporaryDirectory(prefix="mock-process-scan-") as directory:
     # Inject a native observer refusal at the adapter boundary. Kernel and
     # attribution behavior are exercised separately with the real helper.
     (fake_project / "tests/process-observer.py").write_text("""import os
+import sys
+
 class Observer:
-    def __init__(self, *args, **kwargs): pass
+    def __init__(self, *args, **kwargs):
+        self.samples = 0
+        self.refusal = None
     def stat(self, pid): return {'start': 1}
     def register_root(self, pid, start): return True
-    def close(self): pass
-    def sample(self): raise OSError(int(os.environ['MOCK_OBSERVATION_FAULT']), 'fixture refusal')
-""")
-    for number in (errno.EACCES, errno.EIO):
+    def sample(self):
+        self.samples += 1
+        self.refusal = OSError(int(os.environ['MOCK_OBSERVATION_FAULT']), 'fixture refusal')
+        raise self.refusal
+    def close(self):
+        # Record the very exception the adapter handled on its way to exit 70.
+        active = sys.exception()
+        caught = active.__context__ if isinstance(active, SystemExit) and active.code == 70 else None
+        with open(__file__ + '.samples', 'a', encoding='ascii') as proof:
+            if isinstance(caught, OSError) and caught is self.refusal:
+                print(self.samples, type(caught).__name__, caught.errno, file=proof)
+            else:
+                print('unrelated refusal', file=proof)
+""", encoding='utf-8')
+    receipt = fake_project / 'tests/process-observer.py.samples'
+    expected_samples = []
+    for number, name in ((errno.EACCES, 'PermissionError'), (errno.EIO, 'OSError')):
         refused = scan(token, fake_project, check=False, fault=str(number))
-        if refused.returncode != 70 or refused.stdout or 'observation is incomplete' not in refused.stderr:
-            raise AssertionError("attributed unreadable process was classified as absent")
+        if (refused.returncode != 70 or refused.stdout
+                or refused.stderr != 'FAIL: mock process observation is incomplete.\n'):
+            raise AssertionError("unexpected status or diagnostic for the mocked scanner refusal")
+        expected_samples.append(f'1 {name} {number}')
+        if not receipt.is_file() or receipt.read_text(encoding='ascii').splitlines() != expected_samples:
+            raise AssertionError("scanner did not handle the requested sample exception exactly once")
 
     # Substitute only the observer's stdout protocol. A malformed record
     # anywhere in that stream must leave both prior identity arrays intact.
