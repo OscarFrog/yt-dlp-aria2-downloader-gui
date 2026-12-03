@@ -3121,6 +3121,29 @@ class Observer:
         if refused.returncode != 70 or refused.stdout or 'observation is incomplete' not in refused.stderr:
             raise AssertionError("attributed unreadable process was classified as absent")
 
+    # Substitute only the observer's stdout protocol. A malformed record
+    # anywhere in that stream must leave both prior identity arrays intact.
+    registry = "set -euo pipefail\n" + function + '''
+PROJECT_DIR=$1
+TEST_PROCESS_PIDS=(41 42)
+TEST_PROCESS_IDENTITIES=(41:401 42:402)
+TEST_ANNOUNCED_CONSUMERS=()
+python3() { printf '%s\\n' "$MOCK_REGISTRY_OUTPUT"; }
+status=0
+find_test_processes || status=$?
+printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]}"
+'''
+    for wire, expected in (
+            ("broken\n51 501", (70, "41 42", "41:401 42:402")),
+            ("51 501\nbroken", (70, "41 42", "41:401 42:402")),
+            ("51 501\n52 502", (0, "51 52", "51:501 52:502")),
+            ("", (0, "", ""))):
+        result = subprocess.run(["bash", "-c", registry, "registry", str(project)],
+                                env=dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token, MOCK_REGISTRY_OUTPUT=wire),
+                                capture_output=True, text=True, timeout=5, check=True)
+        if result.stdout.splitlines() != [str(expected[0]), *expected[1:]] or result.stderr:
+            raise AssertionError("mock scanner published an incomplete process registry")
+
     environment = dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token)
     children = []
     try:

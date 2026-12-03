@@ -546,6 +546,7 @@ find_test_processes() {
     local -x YTDLP_ARIA2_MOCK_PROCESS_TOKEN="${YTDLP_ARIA2_MOCK_PROCESS_TOKEN:?mock process token is absent}"
     local observations=''
     local pid start_time
+    local -a next_pids=() next_identities=()
     local -a previous_identities=("${TEST_PROCESS_IDENTITIES[@]:-}")
 
     if ! observations=$(
@@ -597,14 +598,15 @@ PY_MOCK_OBSERVATION
     ); then
         return 70
     fi
-    TEST_PROCESS_PIDS=()
-    TEST_PROCESS_IDENTITIES=()
     while read -r pid start_time; do
         [[ -n ${pid} ]] || continue
         [[ ${pid} =~ ^[1-9][0-9]*$ && ${start_time} =~ ^[1-9][0-9]*$ ]] || return 70
-        TEST_PROCESS_PIDS+=("${pid}")
-        TEST_PROCESS_IDENTITIES+=("${pid}:${start_time}")
+        next_pids+=("${pid}")
+        next_identities+=("${pid}:${start_time}")
     done <<<"${observations}"
+    # A refused transcript cannot retire a previously known live generation.
+    TEST_PROCESS_PIDS=("${next_pids[@]}")
+    TEST_PROCESS_IDENTITIES=("${next_identities[@]}")
 }
 
 signal_test_processes() {
