@@ -118,6 +118,13 @@ def copy_membership_read(packet, primary):
     return dict(packet)
 
 
+def copy_registered_group_read(rank, primary):
+    """Validate the read ordinal against the already checked primary diagnostic."""
+    if type(rank) is not int or rank not in (1, 2, 3) or primary['operation'] not in _REGISTERED_GROUP:
+        raise ValueError('Invalid registered group read')
+    return rank
+
+
 def copy_identity_diagnostic(packet):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
@@ -178,6 +185,8 @@ class ObservationError(OSError):
         self.cmdline_read = None
         self.membership_read = None
         self.membership_incomplete = False
+        self.registered_group_read = None
+        self.registered_group_read_incomplete = False
         self.descendant_repoll_errno = None
         self.descendant_repoll_incomplete = False
 
@@ -301,14 +310,14 @@ class _Connection:
             wire = reply['error']
             fields = {'errno', 'operation', 'phase', 'source', *_COORDINATES}
             if not isinstance(wire, dict) or set(wire) not in (
-                    fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}):
+                    fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}, fields | {'registered_group_read'}):
                 raise ValueError('Invalid native refusal')
             detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
             if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
                 raise ValueError('Unexpected registered group diagnostic')
-            if ('membership_read' in wire or 'descendant_repoll_errno' in wire) and not _is_sample_command(sample_command):
+            if fields != set(wire) and not _is_sample_command(sample_command):
                 raise ValueError('Unexpected sample diagnostic')
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise ObservationError(errno.EIO, origin='protocol') from None
@@ -328,6 +337,12 @@ class _Connection:
             except (ValueError, TypeError, KeyError):
                 native.membership_incomplete = True
                 native.add_note('Native membership diagnostic unavailable')
+        elif 'registered_group_read' in wire:
+            try:
+                native.registered_group_read = copy_registered_group_read(wire['registered_group_read'], detail)
+            except ValueError:
+                native.registered_group_read_incomplete = True
+                native.add_note('Native registered group read unavailable')
         elif 'descendant_repoll_errno' in wire:
             repoll = wire['descendant_repoll_errno']
             if (detail['operation'] == 'inventory' and detail['errno'] in (errno.ENOENT, errno.ESRCH)
@@ -638,6 +653,7 @@ class Observer:
                 self.error = error
                 if self._connection is not None and getattr(error, 'detail', None) is not None:
                     if self.diagnostics_enabled and (getattr(error, 'membership_incomplete', False)
+                                                     or getattr(error, 'registered_group_read_incomplete', False)
                                                      or getattr(error, 'descendant_repoll_incomplete', False)):
                         self.diagnostics_incomplete = True
                     if self.diagnostics_enabled and error.detail.get('operation') == 'cmdline_read':

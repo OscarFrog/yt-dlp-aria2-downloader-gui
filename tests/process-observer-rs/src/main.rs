@@ -141,8 +141,11 @@ fn reply(result: Result<String>) -> String {
             let repoll = e
                 .descendant_repoll_errno
                 .map_or_else(String::new, |n| format!(",\"descendant_repoll_errno\":{n}"));
+            let ranked = e.registered_group_read.map_or_else(String::new, |stage| {
+                format!(",\"registered_group_read\":{}", stage as u8)
+            });
             format!(
-                "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"{membership}{repoll}}}}}",
+                "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"{membership}{repoll}{ranked}}}}}",
                 e.errno, e.op, e.phase, e.pid, e.tid, e.start, e.task_start, e.source
             )
         }

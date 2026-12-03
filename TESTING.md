@@ -2792,6 +2792,11 @@ malformed, out-of-range or negative pgrp and a strictly validated kernel
 sentinel. These five registered_group diagnoses retain EIO, attribution phase
 and registered source. The candidate has no established generation or public
 alias. None of the five grants disappearance, group membership or argv coverage.
+For these refusals, the optional integer `registered_group_read` in the
+Watch failure event identifies the initial stat (1), the confirmation before
+pidfd binding (2), or the confirmation after binding (3). A historical
+event without this field leaves the read unknown. An invalid ordinal marks
+the diagnostic incomplete and preserves the original refusal.
 `inventory_incomplete` identifies a census missing the observer itself. On a
 successful wire reply, the Python client also requires the native child's PID
 in the table and checks each canonical positive Linux PID and stat row before

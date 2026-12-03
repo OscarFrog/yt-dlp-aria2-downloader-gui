@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Kernel-bound group membership, memory inspections and nonterminal exit observations.
-use crate::linux::{Dir, EIO, Fault, MembershipRead, PidEvent, PidFd, Result, Row, checked};
+use crate::linux::{
+    Dir, EIO, Fault, GroupStatRead, MembershipRead, PidEvent, PidFd, Result, Row, checked,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,9 +96,9 @@ fn confirm_leaf_member<T>(
 
 #[cfg(test)]
 pub(super) fn check_leaf_member(root: &Dir, pid: u32, before_read: impl Fn()) -> Result<()> {
-    Group::leaf_member(root, pid, |dir, candidate| {
+    Group::leaf_member(root, pid, |dir, candidate, read| {
         before_read();
-        dir.registered_row(candidate)
+        dir.registered_row(candidate, read)
     })
     .and_then(Group::close)
 }
@@ -299,16 +301,16 @@ enum State {
 impl Group {
     fn bind(root: &Dir, row: Row, source: &'static str) -> Result<Self> {
         let dir = root.id(row.pid, "group_open")?;
-        Self::from_dir(dir, row, source, Dir::row, Self::release_fds)
+        Self::from_dir(dir, row, source, |dir, _| dir.row(), Self::release_fds)
     }
     fn leaf_member(
         root: &Dir,
         pid: u32,
-        row_for_pid: impl Fn(&Dir, u32) -> Result<Row>,
+        row_for_pid: impl Fn(&Dir, u32, GroupStatRead) -> Result<Row>,
     ) -> Result<Self> {
         // The original three reads retain their order and the expected numeric PID.
-        let read = |dir: &Dir| row_for_pid(dir, pid);
-        let row = read_stat(root, pid, None, read)?;
+        let read = |dir: &Dir, stage| row_for_pid(dir, pid, stage);
+        let row = read_stat(root, pid, None, |dir| read(dir, GroupStatRead::Initial))?;
         let dir = root.id(pid, "group_open")?;
         Self::from_dir(dir, row, "registered", read, Self::release_fds)
     }
@@ -316,21 +318,22 @@ impl Group {
         dir: Dir,
         row: Row,
         source: &'static str,
-        read: impl Fn(&Dir) -> Result<Row>,
+        read: impl Fn(&Dir, GroupStatRead) -> Result<Row>,
         release: impl FnOnce(Dir, Option<PidFd>) -> Result<()>,
     ) -> Result<Self> {
-        let confirm = |dir: &Dir| {
-            let sampled = read(dir)?;
+        let confirm = |stage| {
+            let sampled = read(&dir, stage)?;
             if (row.pid, row.start) != (sampled.pid, sampled.start) {
                 return Err(Fault::new("identity", EIO));
             }
             Ok(())
         };
-        let fd = match confirm(&dir).and_then(|()| PidFd::bind(row.pid, false)) {
-            Ok(fd) => fd,
-            Err(first) => return checked(Err(first), release(dir, None)),
-        };
-        if let Err(first) = confirm(&dir) {
+        let fd =
+            match confirm(GroupStatRead::BeforePidfd).and_then(|()| PidFd::bind(row.pid, false)) {
+                Ok(fd) => fd,
+                Err(first) => return checked(Err(first), release(dir, None)),
+            };
+        if let Err(first) = confirm(GroupStatRead::AfterPidfd) {
             return checked(Err(first), release(dir, Some(fd)));
         }
         Ok(Self {
@@ -1172,7 +1175,7 @@ mod tests {
                     dir,
                     expected,
                     "registered",
-                    |dir| {
+                    |dir, _| {
                         let step = reads.get() + 1;
                         reads.set(step);
                         let mut observed = dir.row()?;

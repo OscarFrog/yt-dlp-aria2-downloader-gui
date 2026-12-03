@@ -4509,6 +4509,76 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertEqual((record['kind'], record['errno'], record['observer_detail']['operation']),
                                  ('initial', errno.ENOENT, 'group_open'))
 
+    def test_registered_group_read_is_optional_scoped_and_public(self):
+        module = load_module('registered_group_read_observer', PROJECT / 'tests/process-observer.py')
+        candidate = dict(errno=errno.EIO, phase='attribution', source='registered',
+                         pid=31073, tid=31073, start=0, task_start=0)
+        private = 'forbidden-rank-value'
+        public_fields = {'category', 'errno', 'first_sequence', 'kind', 'monotonic_ns', 'observer_detail',
+                         'observer_identity_detail', 'operation', 'origin', 'phase', 'scenario', 'sequence',
+                         'sites', 'thread'}
+        cases = (('historical', None, True), ('initial', 1, True), ('before-pidfd', 2, True),
+                 ('after-pidfd', 3, True), ('zero', 0, False), ('too-large', 4, False),
+                 ('boolean', True, False), ('float', 1.0, False), ('text', private, False), ('null', None, False))
+        for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel'):
+            wire = dict(candidate, operation='registered_group_' + reason)
+            for label, rank, valid in cases:
+                extra = {} if label == 'historical' else {'registered_group_read': rank}
+                raw = json.dumps({'error': wire | extra}).encode('ascii') + b'\n' + b'{"ok":[]}\n' * 2
+                with self.subTest(reason=reason, case=label), tempfile.TemporaryDirectory() as directory, \
+                        io.BytesIO() as writer, io.BytesIO(raw) as reader:
+                    observer = module.Observer('fixed', diagnostics=True, identity_diagnostics=True)
+                    channel = observer._connection = object.__new__(module._Connection)
+                    channel.lock, channel.process = threading.Lock(), SimpleNamespace(stdin=writer, stdout=reader)
+                    root = Path(directory)
+                    log = CHECK.FailureDiagnostics(root)
+                    log.register_observer(module)
+                    log.register_identity_observer(module)
+                    with mock.patch.object(CHECK, 'DIAGNOSTICS', log), mock.patch.object(threading.Thread, 'start'):
+                        watch = CHECK.Watch(observer, root / 'open-folder.topology.jsonl', SimpleNamespace(parent_fd=None))
+                    with self.assertRaises(module.ObservationError) as caught:
+                        watch.sample()
+                    first = caught.exception
+                    self.assertIs(first, watch.error)
+                    self.assertIs(first, observer.error)
+                    self.assertEqual((first.origin, first.errno, first.detail['operation']), ('native', errno.EIO, wire['operation']))
+                    self.assertIs(first.registered_group_read_incomplete, not valid)
+                    request = b'SAMPLE_RESULT ' + os.fsencode(PROJECT / 'download-video.sh').hex().encode('ascii')
+                    self.assertEqual(writer.getvalue().splitlines(), [request, b'URL_FINDINGS', b'KNOWN'])
+                    summary = log.snapshot()
+                    self.assertIs(summary['complete'], valid)
+                    (saved,) = summary['events']
+                    self.assertEqual((saved['kind'], saved['errno']), ('initial', errno.EIO))
+                    persisted = json.loads(log.path.read_text(encoding='ascii'))
+                    self.assertTrue(saved == persisted
+                                    and json.dumps(saved, sort_keys=True) == json.dumps(persisted, sort_keys=True),
+                                    'The public failure journal and summary differ')
+                    fields = public_fields | ({'registered_group_read'} if valid and extra else set())
+                    self.assertTrue(set(saved) == fields, 'Unexpected public failure fields')
+                    for site in saved['sites']:
+                        self.assertTrue(set(site) == {'site', 'line'}, 'Unexpected public traceback fields')
+                    public = dict(schema=3, complete=True, errno=errno.EIO, phase='attribution',
+                                  source='registered', operation=wire['operation'])
+                    self.assertTrue(saved['observer_detail'] == public, 'Unexpected public primary diagnostic')
+                    self.assertTrue(saved['observer_identity_detail'] == dict(public, group=None, task=None),
+                                    'Unexpected public identity diagnostic')
+                    self.assertFalse(private in json.dumps(saved), 'Private diagnostic text reached the public event')
+                    if valid and extra:
+                        self.assertTrue(type(saved['registered_group_read']) is int and saved['registered_group_read'] == rank,
+                                        'Unexpected public registered group rank')
+        for command, op in (('STAT 31073', 'registered_group_sentinel'), ('SNAPSHOT', 'snapshot_group_sentinel'),
+                            ('SAMPLE', 'stat')):
+            with self.subTest(command=command, op=op), self.assertRaises(module.ObservationError) as caught:
+                details = dict(candidate, operation=op, registered_group_read=1)
+                if command == 'SNAPSHOT':
+                    details.update(phase='query', source='unknown')
+                module._Connection._reply(json.dumps({'error': details}).encode('ascii') + b'\n',
+                                          stat=command.startswith('STAT'), snapshot=command == 'SNAPSHOT', sample_command=command)
+            self.assertIsNone(caught.exception.registered_group_read)
+            self.assertEqual(caught.exception.errno, errno.EIO)
+            self.assertEqual(caught.exception.origin, 'native' if command == 'SAMPLE' else 'protocol')
+            self.assertIs(caught.exception.registered_group_read_incomplete, command == 'SAMPLE')
+
     def test_native_membership_refusal_preserves_primary_and_checked_cleanup(self):
         module = load_module('failed_membership_observer', PROJECT / 'tests/process-observer.py')
         minimal = dict(errno=errno.EIO, operation='members_zero', phase='query', source='unknown',

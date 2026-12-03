@@ -78,6 +78,15 @@ impl MembershipRead {
     }
 }
 
+/// Wire ordinal of the classified stat read during cgroup candidate admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GroupStatRead {
+    Initial = 1,
+    BeforePidfd = 2,
+    AfterPidfd = 3,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
     pub sequence: u64,
@@ -92,6 +101,7 @@ pub struct Fault {
     pub secondary_close: bool,
     pub cmdline: Option<Box<CmdlineRead>>,
     pub membership: Option<Box<MembershipRead>>,
+    pub registered_group_read: Option<GroupStatRead>,
     pub descendant_repoll_errno: Option<i32>,
 }
 pub type Result<T> = std::result::Result<T, Fault>;
@@ -112,6 +122,7 @@ impl Fault {
             secondary_close: false,
             cmdline: None,
             membership: None,
+            registered_group_read: None,
             descendant_repoll_errno: None,
         }
     }
@@ -278,7 +289,7 @@ impl Dir {
     pub fn row(&self) -> Result<Row> {
         self.read_row(None)
     }
-    pub fn registered_row(&self, pid: u32) -> Result<Row> {
+    pub fn registered_row(&self, pid: u32, read: GroupStatRead) -> Result<Row> {
         self.read_row(Some(pid)).map_err(|mut first| {
             first.op = match first.op {
                 "snapshot_group_missing" => "registered_group_missing",
@@ -286,8 +297,9 @@ impl Dir {
                 "snapshot_group_range" => "registered_group_range",
                 "snapshot_group_negative" => "registered_group_negative",
                 "snapshot_group_sentinel" => "registered_group_sentinel",
-                other => other,
+                _ => return first,
             };
+            first.registered_group_read = Some(read);
             first
         })
     }
@@ -818,10 +830,17 @@ mod tests {
             assert_eq!((io_fault.op, io_fault.errno), ("stat", 21));
             let member_io = crate::observe::check_leaf_member(root, pid, || {}).unwrap_err();
             assert_eq!((member_io.op, member_io.errno), ("stat", 21));
+            assert_eq!(member_io.registered_group_read, None);
             for (stage, reached, failure) in staged {
                 assert_eq!(reached, stage, "registered stat read {stage} did not run");
                 let first = failure.expect("invalid registered stat granted a group");
                 assert_eq!((first.op, first.errno), ("registered_group_sentinel", EIO));
+                let serialized = crate::reply(Err(first));
+                let ranks: Vec<_> = serialized
+                    .split([',', '{', '}'])
+                    .filter_map(|field| field.strip_prefix(r#""registered_group_read":"#))
+                    .collect();
+                assert_eq!(ranks, [stage.to_string()]);
             }
             for (expected, census, stat, member) in observed {
                 assert_eq!(
@@ -833,9 +852,14 @@ mod tests {
                     (pid, pid, 0, 0)
                 );
                 assert_eq!((stat.op, stat.errno), ("stat_group", EIO));
+                assert_eq!(
+                    (census.registered_group_read, stat.registered_group_read),
+                    (None, None)
+                );
                 let expected_member = expected.replacen("snapshot_", "registered_", 1);
                 assert_eq!(member.op, expected_member);
                 assert_eq!(member.errno, EIO);
+                assert_eq!(member.registered_group_read, Some(GroupStatRead::Initial));
             }
         });
     }
