@@ -1226,7 +1226,8 @@ test_mock_engine_private_staging() {
     local replacement_result replacement_staging replacement_started
     local replacement_status replacement_termination_marker
     local successful_mutation_diagnostic successful_mutation_file
-    local successful_mutation_name
+    local successful_mutation_name other_transfer_file
+    local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
@@ -1431,20 +1432,25 @@ test_mock_engine_private_staging() {
             input)
                 successful_mutation_variable=MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT
                 successful_mutation_file=aria2.input
+                other_transfer_file=manifest.json
                 successful_mutation_diagnostic='unable to remove the private aria2 input file'
                 ;;
             manifest)
                 successful_mutation_variable=MOCK_REPLACE_ARIA2_MANIFEST_BEFORE_EXIT
                 successful_mutation_file=manifest.json
+                other_transfer_file=aria2.input
                 successful_mutation_diagnostic='unable to remove the private aria2 transfer manifest'
                 ;;
             *) fail "Unknown successful mutation case: ${successful_mutation_name}" ;;
         esac
+        replacement_identities=$(mktemp --tmpdir="${TEST_ROOT}" 'aria2-replacement.XXXXXXXX') \
+            || test_error 'Cannot create the aria2 replacement identity receipt.'
         prepare_argument_log \
             "private-staging-success-${successful_mutation_name}-replacement"
         assert_status 13 \
             "successful transfer preserves replaced aria2 ${successful_mutation_name}" \
             env "${successful_mutation_variable}=1" \
+            MOCK_ARIA2_REPLACEMENT_IDENTITIES="${replacement_identities}" \
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             --mode audio \
@@ -1453,17 +1459,79 @@ test_mock_engine_private_staging() {
             "${successful_mutation_diagnostic}" \
             "replaced aria2 ${successful_mutation_name} removal diagnostic"
         successful_mutation_staging=$(mock_private_metadata_directory)
-        [[ -n ${successful_mutation_staging} &&
-            -f ${successful_mutation_staging}/${successful_mutation_file} ]] \
-            || fail "Replaced aria2 ${successful_mutation_name} inode was removed."
-        [[ ! -e ${successful_mutation_staging}/plan.json &&
-            ! -e ${successful_mutation_staging}/cookies.txt ]] \
-            || fail "Replaced aria2 ${successful_mutation_name} retained other secrets."
+        [[ -n ${successful_mutation_staging} ]] || test_error 'Cannot locate the private aria2 staging directory.'
+        replacement_status_code=0
+        python3 -IB - "${replacement_identities}" "${successful_mutation_staging}" \
+            "${successful_mutation_file}" "${other_transfer_file}" <<'PY_REPLACEMENT_IDENTITY' || replacement_status_code=$?
+import os
+import re
+import stat
+import sys
+
+
+def check_entries(directory, receipt_name, leaf_name, other_name):
+    try:
+        leaf = os.stat(leaf_name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return 4
+    if not stat.S_ISREG(leaf.st_mode):
+        return 4
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    descriptor = os.open(receipt_name, flags)
+    with os.fdopen(descriptor, "rb") as receipt:
+        if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
+            return 2
+        # A Linux device and inode fit 20 decimal digits each, plus colon and NUL.
+        record = receipt.read(43)
+    match = re.fullmatch(rb"(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})\x00", record)
+    if not match or any(int(part) >= 1 << 64 for part in match.groups()):
+        return 2
+    pinned = os.stat(receipt_name + "." + leaf_name, follow_symlinks=False)
+    if not stat.S_ISREG(pinned.st_mode) or tuple(map(int, match.groups())) != (pinned.st_dev, pinned.st_ino):
+        return 2
+    if not os.path.samestat(leaf, pinned):
+        return 3
+    for sibling in ("plan.json", "cookies.txt", other_name):
+        try:
+            os.stat(sibling, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return 5
+    return 0
+
+
+record_path, stage_path, leaf_name, other_name = sys.argv[1:]
+try:
+    stage = os.open(stage_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    raise SystemExit(4)
+except OSError:
+    raise SystemExit(2)
+status = 2
+try:
+    status = check_entries(stage, record_path, leaf_name, other_name)
+except OSError:
+    pass
+finally:
+    try:
+        os.close(stage)
+    except OSError:
+        status = status or 2
+raise SystemExit(status)
+PY_REPLACEMENT_IDENTITY
+        case ${replacement_status_code} in
+            0) ;;
+            3) fail "Replaced aria2 ${successful_mutation_name} inode changed." ;;
+            4) fail "Replaced aria2 ${successful_mutation_name} inode was removed." ;;
+            5) fail "Replaced aria2 ${successful_mutation_name} retained other secrets." ;;
+            *) test_error "Cannot verify the aria2 replacement identity (status ${replacement_status_code})." ;;
+        esac
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving ambiguous private aria2 authentication metadata' \
             "replaced aria2 ${successful_mutation_name} preservation diagnostic"
         rm -rf -- "${successful_mutation_staging}"
-        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm" "${replacement_identities}" \
+            "${replacement_identities}.${successful_mutation_file}"
     done
 
     # The conservative replacement protection must not turn ordinary owned

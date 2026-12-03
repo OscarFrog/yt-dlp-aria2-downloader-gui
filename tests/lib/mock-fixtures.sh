@@ -1042,20 +1042,43 @@ while True:
         esac
     done <"${input_file}"
 
+    # Preserve the specific generation before its name is published by mv.
+    pin_aria2_replacement() {
+        [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] || return 0
+        if ! ln -PT -- "$1" "${MOCK_ARIA2_REPLACEMENT_IDENTITIES}.$2" 2>/dev/null; then
+            printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2
+            return 74
+        fi
+    }
+
+    replaced_files=()
     if [[ ${MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT:-0} == 1 ]]; then
         input_replacement="${input_file}.replacement"
         printf '%s\n' 'foreign aria2 input replacement' \
             >"${input_replacement}"
         chmod 600 -- "${input_replacement}"
+        pin_aria2_replacement "${input_replacement}" aria2.input
         mv -Tf -- "${input_replacement}" "${input_file}"
+        replaced_files+=("${input_file}")
     fi
     if [[ ${MOCK_REPLACE_ARIA2_MANIFEST_BEFORE_EXIT:-0} == 1 ]]; then
         manifest_path="${input_file%/*}/manifest.json"
         manifest_replacement="${manifest_path}.replacement"
         cp -- "${manifest_path}" "${manifest_replacement}"
+        pin_aria2_replacement "${manifest_replacement}" manifest.json
         rm -f -- "${manifest_path}"
         mv -T -- "${manifest_replacement}" "${manifest_path}"
         chmod 600 -- "${manifest_path}"
+        replaced_files+=("${manifest_path}")
+    fi
+    if [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] && ((${#replaced_files[@]})); then
+        # A failed stat may already have written a plausible first identity.
+        if ! replacement_records=$(LC_ALL=C stat --printf='%d:%i\n' -- "${replaced_files[@]}" 2>/dev/null) \
+            || ! mapfile -t replacement_ids <<<"${replacement_records}" \
+            || ! printf '%s\0' "${replacement_ids[@]}" 2>/dev/null >>"${MOCK_ARIA2_REPLACEMENT_IDENTITIES}"; then
+            printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2
+            exit 74
+        fi
     fi
 
     if [[ ${MOCK_ARIA_NO_PERCENT:-0} == 1 ]]; then
