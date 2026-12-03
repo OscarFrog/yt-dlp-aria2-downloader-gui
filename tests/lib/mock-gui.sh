@@ -951,6 +951,8 @@ test_mock_gui_diagnostic_logs() {
     local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
     local inconsistent_question_log inconsistent_text_info_log log_dir log_mode
+    local inside_case inside_media inside_resolved option
+    local -a inside_dialog=() inside_texts=()
     local inconsistent_state log_size logs_after logs_before outside_question_log
     local postprocess_status=0
     local outside_result_path retained_log runtime_question_log
@@ -1257,6 +1259,9 @@ if [[ -n ${MOCK_FAKE_ENGINE_FINAL:-} ]]; then
     while (($#)); do
         if [[ $1 == --result-file ]]; then
             printf '%s\n' "${MOCK_FAKE_ENGINE_FINAL}" >"$2"
+            if [[ -n ${MOCK_FAKE_ENGINE_RESULT_RECEIPT:-} ]]; then
+                cp -- "$2" "${MOCK_FAKE_ENGINE_RESULT_RECEIPT}"
+            fi
             break
         fi
         shift
@@ -1302,13 +1307,33 @@ EOF_MISSING_FINAL_ENGINE
         'final media file could not be confirmed' 'independent GUI containment refusal'
     assert_file_has_line "${outside_result_path}" 'foreign independent media' \
         'GUI preserves the outside media'
-    printf 'independent valid media\n' >"${OUTPUT_DIR}/independent.webm"
+    # Use one fresh media name and private receipt directory per invocation.
+    inside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inside-result.XXXXXXXX') \
+        || test_error 'Cannot prepare the independent GUI success witnesses.'
+    inside_media="${OUTPUT_DIR}/${inside_case##*/}.webm"
+    printf 'independent valid media\n' >"${inside_media}"
+    inside_resolved=$(realpath -e -- "${inside_media}") \
+        || test_error 'Cannot resolve the independent media fixture.'
     prepare_argument_log 'gui-independent-inside-result'
     assert_status 0 'GUI accepts a successful engine inside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \
-        MOCK_FAKE_ENGINE_FINAL="${OUTPUT_DIR}/independent.webm" \
-        MOCK_FAKE_ENGINE_READY="${TEST_ROOT}/inside-engine-ready" "${GUI_UNDER_TEST}"
-    rm -- "${OUTPUT_DIR}/independent.webm" "${outside_result_path}"
+        MOCK_FAKE_ENGINE_FINAL="${inside_media}" \
+        MOCK_FAKE_ENGINE_READY="${inside_case}/progress-ready" \
+        MOCK_FAKE_ENGINE_RESULT_RECEIPT="${inside_case}/engine-result" \
+        MOCK_QUESTION_ARGS_LOG="${inside_case}/question.bin" "${GUI_UNDER_TEST}"
+    assert_mock_result_path "${inside_case}/engine-result" "${inside_media}" \
+        'the independent engine published the expected inside result'
+    read_arguments "${inside_case}/question.bin" inside_dialog
+    assert_array_contains inside_dialog '--question' 'the GUI displayed its completion question'
+    for option in "${inside_dialog[@]}"; do
+        case ${option} in
+            --text=*) inside_texts+=("${option#--text=}") ;;
+        esac
+    done
+    ((${#inside_texts[@]} == 1)) \
+        && builtin test "${inside_texts[0]}" = $'The download is complete.\n\nFile: '"${inside_resolved}" \
+        || fail 'The completion question did not announce the independently confirmed media.'
+    rm -- "${inside_media}" "${outside_result_path}"
 
     prepare_argument_log 'gui-final-probe-diagnostic'
     final_probe_question_log="${TEST_ROOT}/final-probe-question.bin"
