@@ -3599,6 +3599,39 @@ class TerminalVerdictTests(unittest.TestCase):
                     self.assertEqual(waits, [])
                     self.assertNotIn('parent-kill', kinds)
 
+    def test_refused_direct_child_kill_still_waits_and_preserves_the_failure(self):
+        for route in ('startup', 'finalize', 'timeout'):
+            for ending in ('exit', 'live'):
+                with self.subTest(route=route, ending=ending):
+                    result = self.run_terminal('zenity', f'kill-refusal-{route}-{ending}')
+                    self.assert_terminal_verdict(result, False)
+                    events = result['events']
+                    kinds = [entry['kind'] for entry in events]
+                    injected = 'close-fault' if route == 'startup' else 'window-fault'
+                    self.assertEqual(kinds.count(injected), 1)
+                    self.assertLess(kinds.index(injected), kinds.index('owned-kill-refused'))
+                    attempts = [entry['attempt'] for entry in events if entry['kind'] == 'owned-kill-refused']
+                    expected = [1, 2] if route == 'timeout' and ending == 'live' else [1]
+                    self.assertEqual(attempts, expected)
+                    expected_waits = ([0] if route == 'timeout' else []) + expected
+                    timeout = 5 if route == 'startup' else 10
+                    waits = [(entry['kill_attempts'], entry['timeout'])
+                             for entry in events if entry['kind'] == 'owned-wait-attempt']
+                    self.assertEqual(waits, [(attempt, timeout) for attempt in expected_waits])
+                    errors = result['artifacts']['exported/summary.json']['errors']
+                    self.assertEqual(errors[0], {'phase': 'Scenario qualification failed.',
+                                                 'category': 'OSError', 'errno': errno.EIO})
+                    refusals = [entry for entry in errors if entry.get('errno') == errno.EPERM]
+                    self.assertEqual(len(refusals), len(attempts))
+                    for entry in refusals:
+                        self.assertEqual(entry['category'], 'PermissionError')
+                    for suffix, child in (('fault-before-rescue', dict(state='running', status=None)),
+                                          ('after-rescue', dict(state='exited', status=23) if ending == 'exit'
+                                           else dict(state='running', status=None))):
+                        packet = result['artifacts'][f'private/success.{suffix}.json']
+                        self.assertIs(packet['qualifying'], False)
+                        self.assertEqual(packet['child'], child)
+
     def test_terminal_fixture_refuses_to_turn_a_probe_into_termination(self):
         source = DRIVER.read_text()
         call = 'process.send_signal(signal.SIGTERM)'

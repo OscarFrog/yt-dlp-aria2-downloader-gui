@@ -39,7 +39,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     processes = {}
     active = set()
     snapshot = {'start': 41, 'state': 'S', 'parent': 100, 'group': 100, 'session': 100}
-    startup_close = case in ('startup-log-close', 'startup-admission-close', 'startup-launch-and-close')
+    kill_refusal = case.startswith('kill-refusal-')
+    startup_refusal = case.startswith('kill-refusal-startup-')
+    startup_close = startup_refusal or case in ('startup-log-close', 'startup-admission-close', 'startup-launch-and-close')
     real_read = Path.read_text
     real_write_json = None
     real_export = None
@@ -71,6 +73,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             self.pid = 1000 + len(processes)
             self.returncode = None
             self.cancelled = False
+            self.kill_attempts = 0
             self.row = label_row(self.label)
             processes[self.label] = self
             current['label'] = self.label
@@ -88,7 +91,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 Path(self.env['FIXTURE_EXPECTED_FINAL']).write_bytes(b'media')
 
         def poll(self):
-            if startup_close:
+            if startup_close or kill_refusal:
                 return self.returncode
             self.publish_if_expected()
             scenario = self.env['FIXTURE_SCENARIO']
@@ -108,14 +111,29 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             note('parent-signal', label=self.label)
 
         def terminate(self):
+            if kill_refusal:
+                note('owned-term-attempt')
+                if case.startswith('kill-refusal-finalize-'):
+                    raise PermissionError(errno.EACCES, 'fixture terminate')
+                return
             self.returncode = 143
             note('parent-rescue', label=self.label)
 
         def kill(self):
+            if kill_refusal:
+                self.kill_attempts += 1
+                note('owned-kill-refused', attempt=self.kill_attempts)
+                raise PermissionError(errno.EPERM, 'fixture kill')
             self.returncode = -9
             note('parent-kill', label=self.label)
 
         def wait(self, timeout=None):
+            if kill_refusal:
+                note('owned-wait-attempt', kill_attempts=self.kill_attempts, timeout=timeout)
+                if self.kill_attempts and case.endswith('-exit'):
+                    self.returncode = 23
+                    return self.returncode
+                raise subprocess.TimeoutExpired('fixture', timeout)
             if startup_close:
                 note('owned-wait', status=self.returncode, bounded=timeout is not None and 0 < timeout <= 5)
             status = self.poll()
@@ -128,6 +146,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             self.env = {}
 
         def wait_window(self, _label, _kind):
+            if kill_refusal and not startup_refusal and _label == 'success' and _kind == 'progress':
+                note('window-fault')
+                raise OSError(errno.EIO, 'fixture progress')
             return None
 
         def mapped_windows(self):
@@ -293,7 +314,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             with manager as resource:
                 yield resource
         finally:
-            if case == 'startup-' + phase + '-close' or (case == 'startup-launch-and-close' and phase == 'log'):
+            if (case == 'startup-' + phase + '-close' or
+                    ((case == 'startup-launch-and-close' or startup_refusal) and phase == 'log')):
                 note('close-fault', phase=phase)
                 raise OSError(errno.EIO, 'fixture close')
 

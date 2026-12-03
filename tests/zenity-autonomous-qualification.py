@@ -123,6 +123,19 @@ def launch_gui(env, log, admission):
     return process
 
 
+def kill_and_wait_child(process, timeout):
+    """Wait for the owned direct child even if the rescue signal is refused."""
+    try:
+        process.kill()
+    except BaseException as first:
+        try:
+            process.wait(timeout=timeout)
+        except BaseException as secondary:
+            raise first from secondary
+        raise
+    process.wait(timeout=timeout)
+
+
 def application_leaf_populated(label):
     path = Path('/qualification/trials') / label / 'events'
     events = dict(line.split() for line in path.read_text().splitlines())
@@ -1848,8 +1861,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     # Popen still owns this unreaped direct child; it is
                     # safe to rescue even if no observer sample succeeded.
-                    process.kill()
-                    process.wait(timeout=10)
+                    kill_and_wait_child(process, 10)
         except BaseException as error:
             record_failure('Process cleanup failed.', error)
             record_cleanup(root / (label + '.cleanup-error.json'), {'category': type(error).__name__})
@@ -1864,8 +1876,7 @@ def main():
                     mark_rescue(label)
                 rescue_attempted = True
                 try:
-                    process.kill()
-                    process.wait(timeout=10)
+                    kill_and_wait_child(process, 10)
                 except BaseException as error:
                     record_failure('Direct child cleanup failed.', error)
                     record_cleanup(root / (label + '.parent-cleanup-error.json'),
@@ -2028,8 +2039,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                         record_failure('Direct child remained alive before rescue.')
                         mark_rescue(label)
                         try:
-                            process.kill()
-                            process.wait(timeout=5)
+                            kill_and_wait_child(process, 5)
                         except BaseException as secondary:
                             record_failure('Direct child cleanup failed.', secondary)
                         finally:
