@@ -904,9 +904,15 @@ builtin source "$1" success
 
 
 class EvidenceTests(unittest.TestCase):
-    def reject(self, row):
-        with self.assertRaises(ValueError):
+    def reject(self, row, reason):
+        # Preserve Python containers as well as the distinct JSON boolean and number values.
+        original = copy.deepcopy(row)
+        encoded = json.dumps(original, sort_keys=True)
+        with self.assertRaises(ValueError) as rejected:
             CHECK.validate_scenario(row)
+        self.assertEqual(str(rejected.exception), reason)
+        self.assertEqual(row, original)
+        self.assertEqual(json.dumps(row, sort_keys=True), encoded)
 
     def test_complete_independent_witnesses(self):
         summary = complete_evidence()
@@ -921,7 +927,9 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(missing=key):
                 missing = copy.deepcopy(row)
                 del missing[key]
-                self.reject(missing)
+                reason = ('Missing empty native application scope' if key in ('process_scope', 'terminal_populated')
+                          else 'Incomplete scenario evidence')
+                self.reject(missing, reason)
 
     def test_terminal_observer_refuses_live_process_windows_and_privacy(self):
         witnesses = {
@@ -942,43 +950,53 @@ class EvidenceTests(unittest.TestCase):
                 self.assertNotIn('private-token', str(failure.exception))
 
     def test_missing_observation_cannot_look_like_an_empty_inventory(self):
-        for key in ('final_live', 'final_windows', 'url_in_argv', 'events', 'stage'):
+        for key, reason in (
+            ('final_live', 'Live process residue'), ('final_windows', 'Mapped window residue'),
+            ('url_in_argv', 'URL argument exposure'), ('events', 'Missing dialog evidence'),
+            ('stage', 'Missing stage witness'),
+        ):
             with self.subTest(observation=key):
                 row = evidence()
                 row[key] = None
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_boolean_and_string_values_cannot_impersonate_typed_evidence(self):
-        for key, value in (
-            ('status', False), ('status', '0'), ('output_present', 1),
-            ('output_verified', 'yes'), ('observer_error', 0),
-            ('closure_ns', True), ('exit_ns', '6000000000'),
+        for key, value, reason in (
+            ('status', False, 'Missing collected GUI status'), ('status', '0', 'Missing collected GUI status'),
+            ('output_present', 1, 'Invalid boolean evidence'), ('output_verified', 'yes', 'Invalid boolean evidence'),
+            ('observer_error', 0, 'Invalid boolean evidence'),
+            ('closure_ns', True, 'Semantic shutdown exceeded ten seconds'),
+            ('exit_ns', '6000000000', 'Missing terminal timestamp'),
         ):
             with self.subTest(field=key, value=value):
                 row = evidence()
                 row[key] = value
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_exit_observation_follows_closure_within_deadline(self):
         for exit_ns in (4_999_999_999, 15_000_000_001):
             with self.subTest(exit_ns=exit_ns):
                 row = evidence()
                 row['exit_ns'] = exit_ns
-                self.reject(row)
+                self.reject(row, 'Semantic shutdown exceeded ten seconds')
 
     def test_adapter_failure_cannot_be_relabelled_as_user_cancellation(self):
         row = evidence('cancel-transfer')
         row['events'].append(event('adapter-failed-before-rescue', 4_000_000_000))
-        self.reject(row)
+        self.reject(row, 'Event adapter failed')
 
     def test_success_requires_media_verification_and_visible_success(self):
         for key in ('output_present', 'output_verified', 'result_published', 'result_discovered'):
             row = evidence()
             row[key] = False
-            self.reject(row)
+            if key == 'result_published':
+                row['partial_retained'] = True
+            reason = ('GUI result-file boundary was not observed' if key == 'result_discovered'
+                      else 'Success without the published GUI result and verified media')
+            self.reject(row, reason)
         row = evidence()
         row['events'] = [item for item in row['events'] if item.get('classification') != 'success']
-        self.reject(row)
+        self.reject(row, 'Success lacks an unambiguous real completion dialog')
 
     def test_error_and_success_dialogues_are_not_interchangeable(self):
         for scenario, classification in (('success', 'error'), ('error', 'success')):
@@ -987,30 +1005,41 @@ class EvidenceTests(unittest.TestCase):
                 row['events'].append(event('window-mapped', 4_500_000_000, dialog='question',
                                            classification=classification,
                                            title=f'qualification:{scenario}:question', window=103))
-                self.reject(row)
+                reason = ('Success lacks an unambiguous real completion dialog' if scenario == 'success'
+                          else 'False success dialog')
+                self.reject(row, reason)
 
     def test_error_cannot_be_a_cancel_or_a_completed_download(self):
         for change in ({'status': 0}, {'status': 1}, {'status': 69}, {'status': 130},
                        {'status': 143}, {'output_present': True}):
-            row = evidence('error')
+            if change.get('status') == 0:
+                row = evidence('success', label='error')
+                row['scenario'] = 'error'
+            else:
+                row = evidence('error')
             row.update(change)
-            self.reject(row)
+            if 'output_present' in change:
+                row['partial_retained'] = True
+                reason = 'Controlled HTTP failure unexpectedly produced media'
+            else:
+                reason = 'Error scenario did not report the expected media failure'
+            self.reject(row, reason)
         row = evidence('error')
         row['events'] = [item for item in row['events'] if item['event'] != 'http-error-response']
-        self.reject(row)
+        self.reject(row, 'Error scenario never reached its controlled HTTP failure')
 
     def test_cancellation_is_bound_to_the_requested_active_stage(self):
         for scenario, stage in (('cancel-transfer', 'transfer_active'), ('cancel-ffmpeg', 'ffmpeg_active')):
             with self.subTest(scenario=scenario):
                 row = evidence(scenario)
                 row['stage'][stage] = False
-                self.reject(row)
-                row = evidence(scenario)
-                row['status'] = 0
-                self.reject(row)
+                self.reject(row, 'Cancellation missed its active stage')
+                row = evidence('success', label=scenario)
+                row['scenario'] = scenario
+                self.reject(row, 'Cancellation produced a false result')
                 row = evidence(scenario)
                 row['output_present'] = True
-                self.reject(row)
+                self.reject(row, 'Unconfirmed retained media evidence is contradictory')
 
     def test_cancel_requires_causal_progress_window_and_dialog_response(self):
         for scenario in ('cancel-transfer', 'cancel-ffmpeg', 'cancel-success-race'):
@@ -1050,34 +1079,48 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 row = evidence(scenario)
                 row['status'] = 130
-                self.reject(row)
+                self.reject(row, 'Signal produced a false result')
                 row = evidence(scenario)
-                row['events'] = [item for item in row['events'] if item['event'] != 'window-mapped']
-                self.reject(row)
+                for item in row['events']:
+                    if item['event'] == 'window-mapped':
+                        item.update(dialog='question', title=f'qualification:{scenario}:question')
+                reason = ('Signal window was not mapped before closure' if scenario == 'signal-entry'
+                          else 'No real progress window')
+                self.reject(row, reason)
 
     def test_progress_signal_requires_distinct_bounded_monotonic_values(self):
-        for values in ([10, 10], [99, 10], [-1, 99], [10, 101], [True, 99], []):
+        for values, reason in (
+            ([10, 10], 'Signal preceded observable transfer progress'), ([99, 10], 'Displayed progress moved backwards'),
+            ([-1, 99], 'Invalid progress value'), ([10, 101], 'Invalid progress value'),
+            ([True, 99], 'Invalid progress value'), ([], 'No observed progress protocol'),
+        ):
             with self.subTest(values=values):
                 row = evidence('signal-progress')
                 row['events'] = [item for item in row['events'] if item['event'] != 'progress-value']
                 row['events'].extend(event('progress-value', 2_000_000_000 + index, value=value)
                                      for index, value in enumerate(values))
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_mapped_window_requires_actual_capture_identity(self):
-        for field, value in (
-            ('real_window', False), ('window', True), ('window', 0),
-            ('screenshot', '../outside.ppm'), ('screenshot_sha256', 'unverified'),
-            ('width', 0), ('height', '200'),
+        for field, value, reason in (
+            ('real_window', False, 'Missing real window identity'), ('window', True, 'Missing real window identity'),
+            ('window', 0, 'Missing real window identity'),
+            ('screenshot', '../outside.ppm', 'Missing captured window pixels'),
+            ('screenshot_sha256', 'unverified', 'Missing captured window pixels'),
+            ('width', 0, 'Invalid captured window geometry'), ('height', '200', 'Invalid captured window geometry'),
         ):
             with self.subTest(field=field, value=value):
                 row = evidence()
                 completion = next(item for item in row['events'] if item.get('classification') == 'success')
                 completion[field] = value
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_signal_requires_visible_progress_before_closure(self):
-        for mutation in ('missing-render', 'late-render', 'late-mapping'):
+        for mutation, reason in (
+            ('missing-render', 'Signal preceded visibly rendered transfer progress'),
+            ('late-render', 'Signal preceded visibly rendered transfer progress'),
+            ('late-mapping', 'Signal window was not mapped before closure'),
+        ):
             with self.subTest(mutation=mutation):
                 row = evidence('signal-progress')
                 if mutation == 'missing-render':
@@ -1087,11 +1130,17 @@ class EvidenceTests(unittest.TestCase):
                     for item in row['events']:
                         if item['event'] == kind:
                             item['monotonic_ns'] = row['closure_ns'] + 1
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_new_download_requires_selection_then_fresh_entry_then_cancel(self):
-        for mutation in ('no-selection', 'wrong-status', 'no-entry', 'stale-entry',
-                         'no-second-cancel', 'cancel-before-entry'):
+        for mutation, reason in (
+            ('no-selection', 'The completion choice does not match the attributed question'),
+            ('wrong-status', 'New download did not causally open a fresh real entry'),
+            ('no-entry', 'New download did not causally open a fresh real entry'),
+            ('stale-entry', 'New download did not causally open a fresh real entry'),
+            ('no-second-cancel', 'Second entry did not cancel cleanly'),
+            ('cancel-before-entry', 'Second entry did not cancel cleanly'),
+        ):
             with self.subTest(mutation=mutation):
                 row = evidence('new-download')
                 selected = next(item for item in row['events'] if item.get('selected_action') == 'new-download')
@@ -1111,7 +1160,7 @@ class EvidenceTests(unittest.TestCase):
                     row['events'].remove(canceled)
                 else:
                     canceled['monotonic_ns'] = entry['monotonic_ns'] - 1
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_new_download_accepts_real_extra_button_status_but_not_boolean(self):
         row = evidence('new-download')
@@ -1119,7 +1168,7 @@ class EvidenceTests(unittest.TestCase):
         selected['status'] = 1
         CHECK.validate_scenario(row)
         selected['status'] = False
-        self.reject(row)
+        self.reject(row, 'New download did not causally open a fresh real entry')
 
     def test_completion_choices_require_the_attributed_dialog_and_integer_status(self):
         question_error = 'completion choice does not match the attributed question'
@@ -1155,9 +1204,17 @@ class EvidenceTests(unittest.TestCase):
                         CHECK.validate_scenario(row)
 
     def test_open_folder_preserves_the_viewer_until_gui_exit(self):
-        for mutation in ('wrong-destination', 'no-folder', 'no-exit-observation',
-                         'premature-close', 'no-close', 'no-selection', 'wrong-location-property',
-                         'viewer-failure', 'boolean-viewer-status'):
+        for mutation, reason in (
+            ('wrong-destination', 'Selected destination was not visibly opened'),
+            ('no-folder', 'Selected destination was not visibly opened'),
+            ('no-exit-observation', 'Selected folder did not survive GUI exit'),
+            ('premature-close', 'Isolated file manager did not close after GUI exit'),
+            ('no-close', 'Isolated file manager did not close after GUI exit'),
+            ('no-selection', 'The completion choice does not match the attributed question'),
+            ('wrong-location-property', 'Selected destination was not visibly opened'),
+            ('viewer-failure', 'Isolated file manager did not close after GUI exit'),
+            ('boolean-viewer-status', 'Isolated file manager did not close after GUI exit'),
+        ):
             with self.subTest(mutation=mutation):
                 row = evidence('open-folder')
                 folder = next(item for item in row['events'] if item['event'] == 'folder-mapped')
@@ -1181,17 +1238,24 @@ class EvidenceTests(unittest.TestCase):
                     row['events'].remove(closed)
                 else:
                     row['events'] = [item for item in row['events'] if item.get('selected_action') != 'open-folder']
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_completion_race_preserves_each_valid_outcome(self):
         CHECK.validate_scenario(evidence('cancel-success-race', race_side='before-publication'))
         CHECK.validate_scenario(evidence('cancel-success-race', race_side='after-publication'))
 
     def test_completion_race_cannot_invent_attempts_or_false_failures(self):
-        for mutation in ('early-attempt', 'no-attempt', 'duplicate-attempt', 'contradictory-attempt',
-                         'no-cancel', 'failure-status', 'canceled-published-result',
-                         'disappeared-without-action', 'cancel-before-attempt',
-                         'unverified-published-media', 'missing-side'):
+        for mutation, reason in (
+            ('early-attempt', 'Race attempt was not near completion'), ('no-attempt', 'Missing completion race attempt'),
+            ('duplicate-attempt', 'Missing completion race attempt'), ('contradictory-attempt', 'Race skipped a real action'),
+            ('no-cancel', 'Cancel action and response do not match the mapped progress window'),
+            ('failure-status', 'Completion race produced a false failure'),
+            ('canceled-published-result', 'Failure contradicts the published GUI result'),
+            ('disappeared-without-action', 'Race skipped a real action'),
+            ('cancel-before-attempt', 'Race never attempted a real Cancel action'),
+            ('unverified-published-media', 'Published completion was misclassified'),
+            ('missing-side', 'Missing publication race side'),
+        ):
             with self.subTest(mutation=mutation):
                 row = evidence('cancel-success-race')
                 attempt = next(item for item in row['events'] if item['event'] == 'race-attempt')
@@ -1206,13 +1270,14 @@ class EvidenceTests(unittest.TestCase):
                 elif mutation == 'no-cancel':
                     row['events'] = [item for item in row['events'] if item.get('action') != 'cancel']
                 elif mutation == 'failure-status':
-                    row.update(status=1, output_present=False, output_verified=False)
+                    row.update(status=1, output_present=False, output_verified=False, result_published=False)
                     row['events'] = [item for item in row['events'] if item.get('classification') != 'success']
                 elif mutation == 'canceled-published-result':
                     row['status'] = 130
                 elif mutation == 'disappeared-without-action':
                     attempt.update(mapped=False, action_after_complete=True)
                 elif mutation == 'cancel-before-attempt':
+                    attempt['monotonic_ns'] += 2
                     for item in row['events']:
                         if item.get('action') == 'cancel':
                             item['monotonic_ns'] = attempt['monotonic_ns'] - 1
@@ -1220,7 +1285,7 @@ class EvidenceTests(unittest.TestCase):
                     attempt['final_verified'] = False
                 else:
                     del row['race_side']
-                self.reject(row)
+                self.reject(row, reason)
 
     def test_prepublication_race_requires_live_ffmpeg_and_absent_result_record(self):
         for field, value in (('ffmpeg_active', False), ('result_published', True)):
@@ -1240,14 +1305,16 @@ class EvidenceTests(unittest.TestCase):
                     CHECK.validate_scenario(row)
                     row['result_published'] = True
                     row['partial_retained'] = False
-                    self.reject(row)
+                    self.reject(row, 'Failure contradicts the published GUI result')
 
     def test_no_media_action_cannot_claim_a_retained_partial(self):
         for scenario in ('error', 'signal-entry'):
             with self.subTest(scenario=scenario):
                 row = evidence(scenario)
                 row.update(output_present=True, partial_retained=True)
-                self.reject(row)
+                reason = ('Controlled HTTP failure unexpectedly produced media' if scenario == 'error'
+                          else 'Initial-entry signal unexpectedly launched media work')
+                self.reject(row, reason)
 
     def test_summary_requires_every_scenario_and_ten_independent_race_trials(self):
         summary = complete_evidence()
