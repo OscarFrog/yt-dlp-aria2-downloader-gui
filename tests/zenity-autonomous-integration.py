@@ -1322,21 +1322,29 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(missing_trial=index):
                 broken = copy.deepcopy(summary)
                 del broken['scenarios'][index]
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, r'^All eight ordinary cases and ten races are required\Z'):
                     CHECK.validate_evidence(broken)
         broken = copy.deepcopy(summary)
-        broken['scenarios'][-1]['label'] = broken['scenarios'][-2]['label']
-        with self.assertRaises(ValueError):
+        # Rebuild the window events under the duplicate label. The opposite
+        # race side supplies a different, individually valid trial with that label.
+        duplicate_label = next(row['label'] for row in broken['scenarios']
+                               if row.get('race_side') == 'before-publication')
+        broken['scenarios'][-1] = evidence('cancel-success-race', duplicate_label, 'after-publication')
+        with self.assertRaisesRegex(ValueError, r'^Repeated invocation label\Z'):
+            CHECK.validate_evidence(broken)
+        broken = copy.deepcopy(summary)
+        broken['scenarios'][0] = evidence('error', 'second-error')
+        with self.assertRaisesRegex(ValueError, r'^Incomplete scenario matrix\Z'):
             CHECK.validate_evidence(broken)
         broken = copy.deepcopy(summary)
         broken['scenarios'][-1] = evidence('cancel-success-race', 'extra-before', 'before-publication')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r'^Both publication race sides need five trials\Z'):
             CHECK.validate_evidence(broken)
         for schema in (True, '1', 2):
             with self.subTest(schema=schema):
                 broken = copy.deepcopy(summary)
                 broken['schema'] = schema
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, r'^Invalid qualification schema\Z'):
                     CHECK.validate_evidence(broken)
 
     def test_validation_remains_active_under_python_optimization(self):
