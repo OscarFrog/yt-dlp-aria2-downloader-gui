@@ -2981,7 +2981,8 @@ test_installer_uninstall_lifecycle() {
         bash "${COPIED_PROJECT}/install-gui.sh" uninstall
     assert_text_contains "${ASSERT_OUTPUT}" 'Launcher removed:' \
         'existing launcher removal message'
-    [[ ! -e ${DESKTOP_FILE} ]] || fail 'The desktop launcher was not removed.'
+    [[ ! -e ${DESKTOP_FILE} && ! -L ${DESKTOP_FILE} ]] \
+        || fail 'The desktop launcher was not removed.'
     [[ ! -e ${LAUNCHER_LINK} && ! -L ${LAUNCHER_LINK} ]] \
         || fail 'The stable launcher link was not removed.'
     [[ ! -e ${ICON_FILE} && ! -L ${ICON_FILE} ]] \
@@ -3019,17 +3020,21 @@ test_installer_uninstall_lifecycle() {
     assert_status 0 'uninstall cleans stale installer artifacts' \
         env XDG_DATA_HOME="${DATA_HOME}" \
         bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    [[ ! -e ${LAUNCHER_DIR}/.install.Ab12Cd34 &&
-        ! -e ${LAUNCHER_DIR}/.install.0123456789abcdef01234567 &&
-        ! -e ${LAUNCHER_DIR}/.validate.Zy98Xw76.desktop &&
-        ! -e ${LAUNCHER_DIR}/.launch.0123456789abcdef01234567.backup &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.Ab12Cd34.tmp &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.desktop &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.Ab12Cd34.tmp &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.tmp &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup ]] \
-        || fail 'An exact stale installer artifact remained.'
+    local stale_path
+    for stale_path in \
+        "${LAUNCHER_DIR}/.install.Ab12Cd34" \
+        "${LAUNCHER_DIR}/.install.0123456789abcdef01234567" \
+        "${LAUNCHER_DIR}/.validate.Zy98Xw76.desktop" \
+        "${LAUNCHER_DIR}/.launch.0123456789abcdef01234567.backup" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.Ab12Cd34.tmp" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.desktop" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.Ab12Cd34.tmp" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.tmp" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup"; do
+        [[ ! -e ${stale_path} && ! -L ${stale_path} ]] \
+            || fail "An exact stale installer artifact remained: ${stale_path}"
+    done
     local preserved_decoy
     for preserved_decoy in \
         "${LAUNCHER_DIR}/.install.personal/keep" \
