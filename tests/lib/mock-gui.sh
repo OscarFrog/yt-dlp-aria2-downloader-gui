@@ -319,7 +319,6 @@ test_mock_gui_progress_completion() {
     local new_download_state new_download_tmp progress_check_status
     local renamed_gui
     local -a completion_error_logs=() completion_timeout_logs=()
-    local -a new_download_logs=()
 
     # Regression guard: post-processing progress must never regress.
     prepare_argument_log 'gui-late-progress'
@@ -457,12 +456,9 @@ test_mock_gui_progress_completion() {
         || fail 'The renamed GUI did not request one new download and cancel its second URL dialog.'
     assert_directory_empty "${new_download_tmp}" \
         'renamed New download cleanup left temporary state'
-    shopt -s nullglob
-    new_download_logs=(
-        "${new_download_state}/yt-dlp-aria2-downloader"/download-*.log
-    )
-    shopt -u nullglob
-    assert_equals '0' "${#new_download_logs[@]}" \
+    current_log_count=$(count_retained_log_entries \
+        "${new_download_state}/yt-dlp-aria2-downloader" published) || return "$?"
+    assert_equals '0' "${current_log_count}" \
         'renamed New download retains no successful-session log'
     assert_no_test_processes 'renamed New download left GUI descendants'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
