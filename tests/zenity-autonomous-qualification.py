@@ -9,6 +9,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
+from functools import partial
 import hashlib
 import http.server
 import importlib.util
@@ -57,6 +58,7 @@ def load_module(name, filename):
 class AdmissionInterrupts:
     def __init__(self):
         self.first: BaseException | None = None
+        self.active_error: BaseException | None = None
         self.deferring = True
 
 
@@ -148,6 +150,7 @@ def qualification_interrupt(number, _frame):
         raise error
     if state.first is None:
         state.first = error
+        state.active_error = sys.exception()
     if not state.deferring:
         raise state.first
 
@@ -1946,6 +1949,8 @@ def main():
     events_module = load_module('autonomous_events', 'zenity-x11-events.py')
     rows, gates, active, routes = [], {}, set(), {}
     in_flight = None
+    retirement_interrupts = None
+    recorded_stop = None
     resources = ExitStack()
     session = None
     server = None
@@ -1961,7 +1966,16 @@ def main():
             worker_trace.phase(name)
 
     def record_failure(phase, error=None):
-        nonlocal passed, failure
+        nonlocal passed, failure, recorded_stop
+        if error is not None and error is recorded_stop:
+            return
+        if retirement_interrupts is not None and ADMISSION_INTERRUPTS is retirement_interrupts:
+            pending = retirement_interrupts.first
+            if pending is not None and pending is not recorded_stop:
+                if error is pending:
+                    recorded_stop = pending
+                elif error is None or error is not retirement_interrupts.active_error:
+                    record_failure('Scenario qualification failed.', pending)
         passed = False
         if worker_trace is not None:
             worker_trace.failure(phase == 'Scenario qualification failed.', error)
@@ -2029,13 +2043,49 @@ def main():
             record_failure('Cleanup evidence write failed.', error)
 
     def finalize_trial(label, process, watch):
-        nonlocal diagnostic_label
+        nonlocal diagnostic_label, in_flight
         diagnostic_label = label
         rescue_attempted = False
         fault_measured = False
+
+        @admission_update()
+        def release():
+            nonlocal in_flight, retirement_interrupts, rescue_attempted
+            # The campaign always has a fallback until the mandatory releases own the trial.
+            retirement_interrupts = ADMISSION_INTERRUPTS
+            in_flight = None
+            # Rescue remains possible even if a malformed snapshot or a
+            # failed pidfd interrupted the per-identity rescue above.
+            if process.poll() is None:
+                record_failure('Direct child remained alive before rescue.')
+                if not fault_measured:
+                    save_fault_measurement(label, process, watch)
+                if not rescue_attempted:
+                    mark_rescue(label)
+                rescue_attempted = True
+                try:
+                    kill_and_wait_child(process, 10)
+                except BaseException as error:
+                    record_failure('Direct child cleanup failed.', error)
+                    record_cleanup(root / (label + '.parent-cleanup-error.json'),
+                                   {'category': type(error).__name__})
+            if rescue_attempted:
+                save_fault_measurement(label, process, watch, after=True)
+            try:
+                watch.observer.close()
+            except BaseException as error:
+                record_failure('Native observer cleanup failed.', error)
+            try:
+                watch.result.close()
+            except BaseException as error:
+                record_failure('Result witness cleanup failed.', error)
+                record_cleanup(root / (label + '.result-cleanup-error.json'),
+                               {'category': type(error).__name__})
+
         try:
             state = None
             try:
+                in_flight = release
                 observed = watch.finish()
                 validate_process_observation(observed)
                 state = observed
@@ -2095,33 +2145,7 @@ def main():
             record_failure('Process cleanup failed.', error)
             record_cleanup(root / (label + '.cleanup-error.json'), {'category': type(error).__name__})
         finally:
-            # Rescue remains possible even if a malformed snapshot or a
-            # failed pidfd interrupted the per-identity rescue above.
-            if process.poll() is None:
-                record_failure('Direct child remained alive before rescue.')
-                if not fault_measured:
-                    save_fault_measurement(label, process, watch)
-                if not rescue_attempted:
-                    mark_rescue(label)
-                rescue_attempted = True
-                try:
-                    kill_and_wait_child(process, 10)
-                except BaseException as error:
-                    record_failure('Direct child cleanup failed.', error)
-                    record_cleanup(root / (label + '.parent-cleanup-error.json'),
-                                   {'category': type(error).__name__})
-            if rescue_attempted:
-                save_fault_measurement(label, process, watch, after=True)
-            try:
-                watch.observer.close()
-            except BaseException as error:
-                record_failure('Native observer cleanup failed.', error)
-            try:
-                watch.result.close()
-            except BaseException as error:
-                record_failure('Result witness cleanup failed.', error)
-                record_cleanup(root / (label + '.result-cleanup-error.json'),
-                               {'category': type(error).__name__})
+            release()
 
     old_handlers = {number: signal.signal(number, qualification_interrupt)
                     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
@@ -2273,7 +2297,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     else:
                         process.wait(timeout=5)
                     raise
-                in_flight = (label, process, watch)
+                in_flight = partial(finalize_trial, label, process, watch)
                 starting.pop_all()
             stage = dict(transfer_active=False, ffmpeg_active=False)
             closure = None
@@ -2403,8 +2427,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                             'Captured pixel evidence changed or is absent')
             require(not (root / (label + '.barrier-failed.json')).exists(), 'Transfer barrier expired')
             gates[label].set()
-            trial, in_flight = in_flight, None
-            finalize_trial(*trial)
+            finalize_trial(label, process, watch)
             if errors:
                 break
         if errors:
@@ -2439,7 +2462,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                                                                     errors=errors, scenarios=rows)))
         if in_flight is not None:
             trace_phase('finish-observer')
-            finalize_trial(*in_flight)
+            in_flight()
         trace_phase('close-admissions')
         try:
             resources.close()

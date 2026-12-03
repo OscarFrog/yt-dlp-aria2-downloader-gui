@@ -4081,6 +4081,53 @@ class TerminalVerdictTests(unittest.TestCase):
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
 
+    def test_worker_stop_keeps_terminal_ownership_and_the_first_observed_failure(self):
+        stop = dict(phase='Scenario qualification failed.', category='InterruptedError')
+        sample = dict(phase='Terminal process observation failed.', category='InterruptedError')
+        result_close = dict(phase='Result witness cleanup failed.', category='OSError', errno=errno.EIO)
+        observer_close = dict(phase='Native observer cleanup failed.', category='OSError', errno=errno.EIO)
+        cases = (
+            ('final-stop-entry', 'entry', [stop]),
+            ('final-stop-sample', 'terminal-sample', [sample, dict(phase='Scenario qualification failed.', category='ValueError')]),
+            ('final-stop-close', 'result-close', [stop]),
+            ('final-stop-directory-close', 'directory-close', [stop]),
+            ('final-stop-then-refusal', 'result-close', [stop, result_close]),
+            ('final-refusal-then-stop', 'result-close', [observer_close, stop]),
+            ('final-refusal-being-recorded', 'recording-result-refusal', [result_close, stop]),
+        )
+        for case, point, expected in cases:
+            with self.subTest(case=case):
+                result = self.run_terminal('zenity', case)
+                self.assert_terminal_verdict(result, False)
+                events = result['events']
+                self.assertEqual([row for row in events if row['kind'] == 'launch'],
+                                 [dict(kind='launch', label='success')])
+                self.assertEqual([row for row in events if row['kind'] == 'finalization-stop'],
+                                 [dict(kind='finalization-stop', point=point, label='success', status=0)])
+                self.assertEqual([row for row in events if row['kind'] == 'result-closed'],
+                                 [dict(kind='result-closed', label='success')])
+                self.assertEqual([row for row in events if row['kind'] == 'result-directory-released'],
+                                 [dict(kind='result-directory-released', label='success')])
+                self.assertFalse(any(row['kind'] == 'sample-continued' for row in events))
+                self.assertFalse(any(row['kind'] in ('parent-kill', 'parent-rescue') for row in events))
+                if result_close in expected or observer_close in expected:
+                    owner = 'result' if result_close in expected else 'observer'
+                    fault = dict(kind='release-refusal', owner=owner, errno=errno.EIO)
+                    self.assertEqual([row for row in events if row['kind'] == 'release-refusal'], [fault])
+                    stop_at = next(i for i, row in enumerate(events) if row['kind'] == 'finalization-stop')
+                    self.assertEqual(events.index(fault) < stop_at, expected[0] != stop)
+                summary = result['artifacts']['exported/summary.json']
+                self.assertEqual(summary['errors'], expected)
+                self.assertEqual(summary['failure'], expected[0]['phase'])
+                terminal = result['artifacts']['private/success.final-before-rescue.json']
+                self.assertIs(terminal['terminal_populated'], False)
+                if point == 'terminal-sample':
+                    self.assertIs(terminal['observation_complete'], False)
+                    self.assertNotIn('live', terminal)
+                else:
+                    self.assertEqual((terminal['scope_label'], terminal['live'], terminal['url_in_argv']),
+                                     ('success', {}, []))
+
     def test_startup_close_failure_keeps_the_acquired_child_until_its_status_is_collected(self):
         for case in ('startup-admission-close', 'startup-log-close', 'startup-launch-and-close'):
             with self.subTest(case=case):
@@ -4757,8 +4804,8 @@ class TerminalVerdictTests(unittest.TestCase):
              'missing', 'returncode'),
             ('cleanup-rehabilitates', '    if passed:\n        for row in rows:',
              '    passed = True\n    if passed:\n        for row in rows:', 'earlier-url', 'returncode'),
-            ('early-pass', '            finalize_trial(*trial)',
-             "            print('PASS: premature fixture verdict', flush=True)\n            finalize_trial(*trial)",
+            ('early-pass', '            finalize_trial(label, process, watch)',
+             "            print('PASS: premature fixture verdict', flush=True)\n            finalize_trial(label, process, watch)",
              'final-url', 'message'),
         )
         for name, before, after, case, oracle in changes:

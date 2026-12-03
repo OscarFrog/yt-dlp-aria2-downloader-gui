@@ -863,7 +863,11 @@ descriptors via SCM_RIGHTS. The harness checks descriptor identities, protects
 them from same-user inspection, and passes only the current admission to
 the pre-exec GUI wrapper. The wrapper closes the descriptor before acknowledging
 enrollment. Every trial records its own final inventory and populated flag
-before rescue and closes its observer before the next launch. The global
+before rescue and closes its observer before the next launch. The worker keeps
+a cleanup callback available from launch through final observation. A stop
+can interrupt the terminal sample. Once mandatory child cleanup and witness
+release have begun, the worker finishes them and reports the stop. A later
+release error retains its own phase and errno. The global
 verdict rereads the saved records. The cumulative argv_exit_gaps count records
 argument reads lost to authenticated exits. Command-interface privacy tests
 and actual URL observations remain independent of that count.

@@ -46,10 +46,26 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     real_read = Path.read_text
     real_write_json = None
     real_export = None
+    worker_interrupt = None
+    close_owned_result = None
+    stop_sent = False
+    finalizer_stop = case in ('final-stop-entry', 'final-stop-sample', 'final-stop-close',
+                              'final-stop-directory-close', 'final-stop-then-refusal', 'final-refusal-then-stop',
+                              'final-refusal-being-recorded')
 
     def note(kind, **details):
         notices.append(dict(kind=kind, **details))
         (workspace / 'harness-events.json').write_text(json.dumps(notices))
+
+    def interrupt_finalization(point):
+        nonlocal stop_sent
+        process = processes['success']
+        if (stop_sent or process.returncode != 0 or current['label'] != 'success' or
+                worker_interrupt is None or signal.getsignal(signal.SIGTERM) is not worker_interrupt):
+            raise AssertionError('Finalization signal lacks a completed trial or its own worker handler')
+        stop_sent = True
+        note('finalization-stop', point=point, label=process.label, status=process.returncode)
+        signal.raise_signal(signal.SIGTERM)
 
     def label_row(label):
         if label.startswith('cancel-success-race-'):
@@ -182,6 +198,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         def __init__(self, final, _observer):
             self.final = final
             self.label = current['label']
+            if finalizer_stop:
+                self.parent_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                current['result_directory_fd'] = self.parent_fd
 
         def refresh(self):
             row = processes[self.label].row
@@ -191,7 +210,25 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                         result_published=row['result_published'])
 
         def close(self):
+            if case in ('final-stop-close', 'final-stop-then-refusal', 'final-refusal-then-stop'):
+                interrupt_finalization('result-close')
+            if finalizer_stop:
+                handle = self.parent_fd
+                if close_owned_result is None:
+                    raise AssertionError('The real result-directory release was not installed')
+                close_owned_result(self)
+                try:
+                    os.fstat(handle)
+                except OSError as error:
+                    if error.errno != errno.EBADF or self.parent_fd is not None:
+                        raise
+                else:
+                    raise AssertionError('The real result directory descriptor remained open')
+                note('result-directory-released', label=self.label)
             note('result-closed', label=self.label)
+            if case in ('final-stop-then-refusal', 'final-refusal-being-recorded'):
+                note('release-refusal', owner='result', errno=errno.EIO)
+                raise OSError(errno.EIO, 'fixture result close')
 
     class Watch:
         def __init__(self, observer, path, result):
@@ -248,6 +285,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 self.error = OSError(errno.EIO, 'synthetic terminal observation')
                 note('terminal-observer-refusal', errno=self.error.errno, direct_status=status)
                 raise ValueError('Continuous process observation failed') from self.error
+            if case == 'final-stop-sample' and self.finished == 1:
+                interrupt_finalization('terminal-sample')
+                note('sample-continued')
             if case == 'checkpoint-worker-interrupted':
                 assert self.label == 'cancel-ffmpeg'
                 note('interrupt-at-finish', label=self.label)
@@ -358,8 +398,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         return real_read(path, *args, **kwargs)
 
     def install(frame):
-        nonlocal real_write_json, real_export
+        nonlocal real_write_json, real_export, worker_interrupt, close_owned_result
         namespace = frame.f_globals
+        worker_interrupt = namespace['qualification_interrupt']
+        close_owned_result = namespace['ResultWitness'].close
         real_write_json = namespace['write_json']
         real_export = namespace['export_evidence']
 
@@ -376,9 +418,14 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 return subprocess.CompletedProcess(_args, 0, stdout='x86_64\n', stderr='')
             return subprocess.CompletedProcess(_args, 0, stdout='synthetic tool 1\n', stderr='')
 
+        def close_observer():
+            if case == 'final-refusal-then-stop':
+                note('release-refusal', owner='observer', errno=errno.EIO)
+                raise OSError(errno.EIO, 'fixture observer close')
+
         def load(name, _filename):
             if name == 'autonomous_observer':
-                return types.SimpleNamespace(Observer=lambda _token: types.SimpleNamespace(close=lambda: None,
+                return types.SimpleNamespace(Observer=lambda _token: types.SimpleNamespace(close=close_observer,
                                              use_leaf=lambda label: None, child=lambda proc: None),
                                              observer_binary=lambda: None, close_utilities=lambda: None,
                                              process_row=lambda _path: dict(snapshot))
@@ -444,6 +491,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             return '/synthetic/' + name
 
         def close(handle):
+            if case == 'final-stop-directory-close' and handle == current.get('result_directory_fd') and not stop_sent:
+                interrupt_finalization('directory-close')
             if handle != 70000:
                 os.close(handle)
 
@@ -516,6 +565,18 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         if what == 'return' and frame.f_code.co_name == 'main' and Path(frame.f_code.co_filename) == target:
             (root / 'main-return.json').write_text(json.dumps({'returned': value}))
 
+    def interrupt_entry(code, _offset):
+        if stop_sent or Path(code.co_filename) != target:
+            return
+        if case == 'final-stop-entry' and code.co_qualname == 'main.<locals>.finalize_trial':
+            interrupt_finalization('entry')
+        if case == 'final-refusal-being-recorded' and code.co_qualname == 'main.<locals>.record_failure':
+            caller = sys._getframe(1)
+            error = caller.f_locals['error']
+            if (caller.f_locals['phase'] == 'Result witness cleanup failed.' and
+                    isinstance(error, OSError) and error.errno == errno.EIO and sys.exception() is error):
+                interrupt_finalization('recording-result-refusal')
+
     # The target's entry point is executed verbatim. SystemExit propagates to
     # this child interpreter; the parent observes its real returncode.
     sys.argv = [str(target), '--evidence-dir', str(exported)]
@@ -523,6 +584,12 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         sys.argv.extend(['--isolated-trial', 'cancel-ffmpeg', '--campaign-id', 'a' * 32])
     with mock.patch.object(Path, 'read_text', read), (
             mock.patch.object(Path, 'open', startup_open) if startup_close else nullcontext()):
+        if case in ('final-stop-entry', 'final-refusal-being-recorded'):
+            monitor = sys.monitoring
+            slot = monitor.PROFILER_ID
+            monitor.use_tool_id(slot, 'terminal-finalizer-entry')
+            monitor.register_callback(slot, monitor.events.PY_START, interrupt_entry)
+            monitor.set_events(slot, monitor.events.PY_START)
         sys.settrace(trace)
         sys.setprofile(returned)
         try:
@@ -530,6 +597,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         finally:
             sys.settrace(None)
             sys.setprofile(None)
+            if case in ('final-stop-entry', 'final-refusal-being-recorded'):
+                monitor.set_events(slot, 0)
+                monitor.register_callback(slot, monitor.events.PY_START, None)
+                monitor.free_tool_id(slot)
 
 
 def run_multi(source, case, root):
