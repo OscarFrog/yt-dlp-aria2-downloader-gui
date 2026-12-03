@@ -1191,7 +1191,7 @@ test_mock_signal_cli_leader_exit_descendant() {
     kill -TERM -- "${cli_engine_pid}"
     wait_for_file "${descendant_term_marker}" 10 \
         'leader-exit resistant descendant receives first TERM'
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     kill -TERM -- "${cli_engine_pid}"
     cli_engine_status=0
     wait "${cli_engine_pid}" || cli_engine_status=$?
@@ -1200,7 +1200,7 @@ test_mock_signal_cli_leader_exit_descendant() {
     wait_for_mock_process_to_stop \
         "${descendant_pid}" "${descendant_start_time}" 5 \
         'Repeated TERM left the signal-resistant descendant alive'
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     ((elapsed_milliseconds < 5000)) \
         || fail "Repeated TERM escalation took ${elapsed_milliseconds}ms."
@@ -1233,7 +1233,7 @@ test_mock_signal_cli_worker_registration() {
         worker_identity="${TEST_ROOT}/cli-worker-pre-registration-child-${signal_name}"
         worker_registration_marker="${TEST_ROOT}/cli-worker-pre-registration-${signal_name}.pid"
 
-        signal_started_at=$(date +%s%3N)
+        signal_started_at=$(test_runner_now_ms)
         cli_status=0
         timeout --signal=TERM --kill-after=2s 8s \
             env MOCK_CLI_SOURCE_COPY="${cli_source_copy}" \
@@ -1245,7 +1245,7 @@ test_mock_signal_cli_worker_registration() {
             MOCK_WORKER_SIGNAL_STATUS="${signal_status}" \
             "${CLI_SIGNAL_REGISTRATION_UNDER_TEST}" >"${signal_log}" 2>&1 \
             || cli_status=$?
-        signal_finished_at=$(date +%s%3N)
+        signal_finished_at=$(test_runner_now_ms)
         elapsed_milliseconds=$((signal_finished_at - signal_started_at))
         assert_equals "${signal_status}" "${cli_status}" \
             "CLI worker pre-registration ${signal_name} is deferred and reaped"
@@ -1295,11 +1295,11 @@ test_mock_signal_cli_runtime_preparation() {
         cli_engine_pid=$!
         wait_for_file "${runtime_started_marker}" 10 \
             "runtime preparation ${signal_name} startup"
-        signal_started_at=$(date +%s%3N)
+        signal_started_at=$(test_runner_now_ms)
         kill "-${signal_name}" -- "${cli_engine_pid}"
         cli_engine_status=0
         wait "${cli_engine_pid}" || cli_engine_status=$?
-        signal_finished_at=$(date +%s%3N)
+        signal_finished_at=$(test_runner_now_ms)
         elapsed_milliseconds=$((signal_finished_at - signal_started_at))
         assert_equals "${signal_status}" "${cli_engine_status}" \
             "CLI runtime preparation ${signal_name} exit status"
@@ -4061,11 +4061,11 @@ test_mock_signal_gui_blocked_entry() {
     [[ ${gui_pid} =~ ^[1-9][0-9]*$ ]] \
         || fail "Invalid blocked-entry GUI PID: ${gui_pid}"
 
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     kill -TERM -- "${gui_pid}"
     gui_status=0
     wait "${controller_pid}" || gui_status=$?
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     assert_equals '143' "${gui_status}" 'blocked-entry GUI TERM status'
     ((elapsed_milliseconds < 5000)) \
@@ -4158,7 +4158,7 @@ test_mock_signal_gui_worker_registration() {
     chmod 0600 -- "${gui_source_copy}"
     printf '%s\n' 'Mock scenario: gui-signal-worker-registration'
 
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     gui_status=0
     timeout --signal=TERM --kill-after=2s 8s \
         env MOCK_GUI_SOURCE_COPY="${gui_source_copy}" \
@@ -4168,7 +4168,7 @@ test_mock_signal_gui_worker_registration() {
         MOCK_WORKER_PRE_REGISTRATION_MARKER="${worker_registration_marker}" \
         "${GUI_SIGNAL_REGISTRATION_UNDER_TEST}" >"${signal_log}" 2>&1 \
         || gui_status=$?
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     assert_equals 143 "${gui_status}" \
         'worker pre-registration TERM is deferred and reaped'

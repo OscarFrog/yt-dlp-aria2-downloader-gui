@@ -12,6 +12,8 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck source=tests/lib/test-runner.sh
+source "${PROJECT_DIR}/tests/lib/test-runner.sh"
 
 readonly -a MOCK_GROUPS=(
     engine
