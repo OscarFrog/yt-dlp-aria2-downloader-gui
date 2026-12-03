@@ -487,6 +487,50 @@ test_mock_engine_video_downloads() {
     rm -f -- "${existing_audio_path}"
 }
 
+assert_youtube_hls_remux_input() {
+    local -n remux_argv=$1
+    local expected_input=$2 label=$3
+    local inputs=0 mappings=0
+    local -A option_kind=(
+        [-i]=operand [-map]=operand [-c]=operand [-progress]=operand
+        [-stats_period]=operand [-loglevel]=operand
+        [-hide_banner]=flag [-nostdin]=flag [-nostats]=flag [-dn]=flag
+        [-ignore_unknown]=flag [-y]=flag
+    )
+
+    # The ordinary YouTube profile remuxes every eligible stream from one
+    # repaired file. Consume option operands so their text cannot impersonate
+    # another input or map. The final output pathname belongs to the mock.
+    set -- "${remux_argv[@]}"
+    while (($# > 1)); do
+        [[ -n $1 ]] || fail "${label}: empty single-input FFmpeg argument"
+        # An associative lookup keeps option spellings literal under nocasematch.
+        case ${option_kind["$1"]:-unknown} in
+            operand)
+                (($# >= 3)) || fail "${label}: missing FFmpeg option operand before output"
+                if builtin test "$1" = '-i'; then
+                    ((inputs += 1))
+                    assert_equals "${expected_input}" "$2" "${label}: FFmpeg input"
+                elif builtin test "$1" = '-map'; then
+                    ((inputs > 0)) || fail "${label}: FFmpeg stream mapping precedes its input"
+                    ((mappings += 1))
+                    assert_equals '0' "$2" "${label}: FFmpeg stream mapping"
+                fi
+                shift 2
+                ;;
+            flag)
+                shift
+                ;;
+            *)
+                fail "${label}: unexpected single-input FFmpeg argument"
+                ;;
+        esac
+    done
+    (($# == 1)) && [[ $1 == /* ]] || fail "${label}: missing absolute FFmpeg output"
+    assert_equals 1 "${inputs}" "${label}: FFmpeg input count"
+    assert_equals 1 "${mappings}" "${label}: FFmpeg stream mapping count"
+}
+
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
@@ -561,7 +605,7 @@ test_mock_engine_youtube_hls() {
     read_arguments "${youtube_hls_ffmpeg_args}" youtube_hls_ffmpeg_arguments
     assert_option_value youtube_hls_ffmpeg_arguments '-c' 'copy' \
         'YouTube HLS final remux uses stream copy'
-    assert_array_contains youtube_hls_ffmpeg_arguments \
+    assert_youtube_hls_remux_input youtube_hls_ffmpeg_arguments \
         "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'YouTube HLS remux reads the fixed MP4 intermediate'
 
@@ -639,7 +683,7 @@ test_mock_engine_youtube_hls() {
     youtube_hls_ffmpeg_arguments=()
     read_arguments \
         "${hls_mkv_source_ffmpeg_args}" youtube_hls_ffmpeg_arguments
-    assert_array_contains youtube_hls_ffmpeg_arguments \
+    assert_youtube_hls_remux_input youtube_hls_ffmpeg_arguments \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'YouTube HLS remux reads the transaction-owned MKV source'
     rm -f -- \

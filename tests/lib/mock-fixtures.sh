@@ -930,21 +930,27 @@ case ${1:-} in
         esac
     done
 
-    if [[ -n ${cookie_file} ]]; then
-        if [[ ! -f ${cookie_file} || -L ${cookie_file} ]]; then
-            printf 'Unsafe aria2 cookie file: %s\n' "${cookie_file}" >&2
-            exit 69
-        fi
-        cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
-        if [[ ${cookie_mode} != 600 ]]; then
-            printf 'Unsafe aria2 cookie-file mode %s: %s\n' \
-                "${cookie_mode}" "${cookie_file}" >&2
-            exit 69
-        fi
+    if [[ -z ${input_file} ]]; then
+        printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2
+        exit 64
+    fi
+    input_directory=${input_file%/*}
+    [[ ${input_directory} != "${input_file}" ]] || input_directory=.
+    # The private downloader passes the transaction's physical mode-0600 jar,
+    # including for a plan with no cookies. An empty option cannot exercise it.
+    if [[ ! -f ${cookie_file} || -L ${cookie_file} || -L ${input_directory}/cookies.txt ||
+        ! ${cookie_file} -ef ${input_directory}/cookies.txt ]]; then
+        printf 'Missing or unsafe private aria2 cookie file.\n' >&2
+        exit 69
+    fi
+    cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
+    if [[ ${cookie_mode} != 600 ]]; then
+        printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2
+        exit 69
     fi
 
-    if [[ -z ${input_file} || -z ${download_dir} ]]; then
-        printf 'Unexpected aria2c mock invocation: %q\n' "$*" >&2
+    if [[ -z ${download_dir} ]]; then
+        printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2
         exit 64
     fi
 
