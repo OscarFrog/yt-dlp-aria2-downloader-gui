@@ -2182,11 +2182,86 @@ class EvidenceStreamTests(unittest.TestCase):
             last = event('adapter-failed-before-rescue', 2, title='qualification:success:progress')
             path.write_text(json.dumps(first) + '\n' + json.dumps(last))
             self.assertEqual(CHECK.read_events(path, 'success'), [first])
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, '^Truncated final dialog evidence$'):
                 CHECK.read_events(path, 'success', complete=True)
             with path.open('a') as stream:
                 stream.write('\n')
             self.assertEqual(CHECK.read_events(path, 'success', complete=True), [first, last])
+
+    def test_only_lf_commits_a_dialog_event(self):
+        with tempfile.TemporaryDirectory(prefix='zenity-stream-') as temporary:
+            path = Path(temporary) / 'events.jsonl'
+            row = evidence()
+            positive = [dict(item, label='success') for item in row['events']]
+            failure = event('adapter-failed-before-rescue', 1_500_000_000, label='success')
+            valid = b''.join(json.dumps(item).encode('utf-8') + b'\n' for item in positive)
+            path.write_bytes(valid)
+            row['events'] = CHECK.read_events(path, 'success', complete=True)
+            self.assertEqual(row['events'], positive)
+            CHECK.validate_scenario(row)
+            for separator in (b'\n', b'\r\n', b'\r'):
+                with self.subTest(separator=separator):
+                    path.write_bytes(json.dumps(failure).encode('utf-8') + separator + valid)
+                    if separator == b'\r':
+                        for final in (False, True):
+                            with self.assertRaises(json.JSONDecodeError) as caught:
+                                CHECK.read_events(path, 'success', complete=final)
+                            self.assertEqual(caught.exception.msg, 'Extra data')
+                    else:
+                        row['events'] = CHECK.read_events(path, 'success', complete=True)
+                        self.assertEqual(row['events'], [failure, *positive])
+                        with self.assertRaisesRegex(ValueError, '^Event adapter failed$'):
+                            CHECK.validate_scenario(row)
+
+    def test_only_missing_live_dialog_evidence_is_optional(self):
+        with tempfile.TemporaryDirectory(prefix='zenity-stream-') as temporary:
+            root = Path(temporary)
+            path = root / 'events.jsonl'
+            self.assertEqual(CHECK.read_events(path, 'success'), [])
+            with self.assertRaises(FileNotFoundError) as missing:
+                CHECK.read_events(path, 'success', complete=True)
+            self.assertEqual(missing.exception.errno, errno.ENOENT)
+            refusal = PermissionError(errno.EACCES, 'controlled inspection failure')
+            with mock.patch.object(CHECK.os, 'open', side_effect=refusal) as attempted:
+                with self.assertRaises(PermissionError) as failed:
+                    CHECK.read_events(path, 'success')
+            self.assertIs(failed.exception, refusal)
+            attempted.assert_called_once()
+            opened_path, flags = attempted.call_args.args
+            self.assertEqual(Path(opened_path), path)
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            self.assertTrue(flags & os.O_NONBLOCK)
+            other = root / 'other.jsonl'
+            path.symlink_to(other)
+            for published in (False, True):
+                with self.subTest(published=published):
+                    if published:
+                        other.write_bytes(b'{"label":"success"}\n')
+                    with self.assertRaises(OSError) as linked:
+                        CHECK.read_events(path, 'success', complete=True)
+                    self.assertEqual(linked.exception.errno, errno.ELOOP)
+            with self.assertRaisesRegex(ValueError, '^Dialog evidence must be a regular file$'):
+                CHECK.read_events(Path(os.devnull), 'success')
+
+    def test_dialog_title_and_explicit_label_must_agree(self):
+        with tempfile.TemporaryDirectory(prefix='zenity-stream-') as temporary:
+            path = Path(temporary) / 'events.jsonl'
+            title_only = event('window-mapped', 1, title='qualification:success:progress')
+            label_only = event('http-error-response', 2, label='error', status=404)
+            agreement = event('progress-value', 3, label='success', title='qualification:success:progress', value=10)
+            other = event('progress-value', 4, title='qualification:successor:progress', value=15)
+            path.write_bytes(b''.join(json.dumps(item).encode('ascii') + b'\n'
+                                      for item in (title_only, label_only, agreement, other)))
+            self.assertEqual(CHECK.read_events(path, 'success', complete=True), [title_only, agreement])
+            self.assertEqual(CHECK.read_events(path, 'error', complete=True), [label_only])
+            self.assertEqual(CHECK.read_events(path, 'successor', complete=True), [other])
+            with path.open('ab') as stream:
+                stream.write(json.dumps(dict(agreement, label='error')).encode('ascii') + b'\n')
+            for label in ('success', 'error'):
+                for complete in (False, True):
+                    with self.subTest(label=label, complete=complete):
+                        with self.assertRaisesRegex(ValueError, '^Conflicting dialog event attribution$'):
+                            CHECK.read_events(path, label, complete=complete)
 
     def test_partial_identity_is_never_evidence_for_another_invocation(self):
         with tempfile.TemporaryDirectory(prefix='zenity-stream-') as temporary:

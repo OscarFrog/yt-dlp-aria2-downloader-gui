@@ -1988,7 +1988,13 @@ observations remain unknown. These diagnostics never admit another trial or
 establish the child's natural status, privacy or functional result.
 
 The per-trial JSON, JSONL, log and PPM exports survive removal of the private
-worker roots, including their synthetic media. The default invocation retains
+worker roots, including their synthetic media. The dialog reader opens a
+regular journal without following a symbolic link. A missing journal is
+expected only while waiting for the first event. A live read can defer an
+unfinished final record. LF commits each JSON record and a terminal read
+requires the last record to be complete. An explicit trial label and a
+qualification title on one record must identify the same trial. Inspection and parsing errors
+propagate to the trial. The default invocation retains
 its stop-on-failure behavior. Leaf inventory
 faults report the failing open, read, UTF-8, integer or zero-member check.
 No failed read establishes an empty leaf.

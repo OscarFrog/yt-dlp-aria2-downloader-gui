@@ -666,19 +666,27 @@ def export_evidence(root, evidence, summary):
 
 
 def read_events(path, label, complete=False):
-    if not path.exists():
-        return []
+    with gui_start_scope('dialog evidence') as resources:
+        try:
+            stream = resources.enter_context(open(
+                path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)))
+        except FileNotFoundError:
+            if complete:
+                raise
+            return []
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'Dialog evidence must be a regular file')
+        content = stream.read()
+    # Writers commit a record with LF. A bare CR cannot hide a record in the middle.
+    lines = content.split(b'\n')
+    tail = lines.pop()
+    require(not complete or not tail, 'Truncated final dialog evidence')
     rows = []
-    # Each writer appends one bounded line. Ignore only its currently partial
-    # final line; final observation after child exit requires a complete file.
-    content = path.read_bytes()
-    require(not complete or not content or content.endswith(b'\n'), 'Truncated final dialog evidence')
-    lines = content.splitlines(keepends=True)
     for line in lines:
-        if not line.endswith(b'\n'):
-            continue
         row = json.loads(line)
-        if row.get('title', '').startswith('qualification:' + label + ':') or row.get('label') == label:
+        title_owner = re.match(r'qualification:([^:]+):', row.get('title', ''))
+        if title_owner and 'label' in row:
+            require(row['label'] == title_owner.group(1), 'Conflicting dialog event attribution')
+        if (title_owner and title_owner.group(1) == label) or row.get('label') == label:
             rows.append(row)
     return rows
 
