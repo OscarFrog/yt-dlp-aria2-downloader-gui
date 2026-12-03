@@ -8,8 +8,9 @@ witnesses. These headless controls qualify the verdict, not desktop gestures.
 import copy
 import ctypes
 import errno
+import fcntl
 import hashlib
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -148,7 +150,378 @@ def complete_evidence():
     return {'schema': 1, 'scenarios': rows}
 
 
+NATIVE_ADMISSION_CASES = {
+    'receive': ('valid', 'directory', 'non-socket', 'interrupted', 'received-signal'),
+    'close': ('one', 'all', 'two-errors'),
+}
+
+
 class IsolatedCampaignTests(unittest.TestCase):
+    def assert_native_admission_cases(self, group):
+        # A failed ownership oracle may leave raw descriptors. The worker's exit reclaims only its own table.
+        for case in NATIVE_ADMISSION_CASES[group]:
+            with self.subTest(case=case):
+                result = subprocess.run([sys.executable, '-IB', __file__, '--native-admission-case', group, case],
+                                        capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f'{group}/{case}\n'.encode('ascii'))
+
+    def test_native_admission_releases_all_received_descriptors(self):
+        self.assert_native_admission_cases('receive')
+
+    def exercise_native_admission_receive(self, case):
+        labels = ('first', 'middle', 'last')
+        with tempfile.TemporaryDirectory() as temporary:
+            with ExitStack() as fixture:
+                root = Path(temporary)
+                originals = []
+                for label in labels:
+                    (root / label).mkdir()
+                    members = root / label / 'members'
+                    members.touch()
+                    is_directory = case == 'directory' and label == 'middle'
+                    fd = os.open(members.parent if is_directory else members, os.O_RDONLY if is_directory else os.O_WRONLY)
+                    fixture.callback(os.close, fd)
+                    originals.append(fd)
+                fixture.enter_context(mock.patch.object(CHECK, 'FIRST_QUALIFICATION_SIGNAL', None))
+                previous = signal.signal(signal.SIGTERM, CHECK.qualification_interrupt)
+                fixture.callback(signal.signal, signal.SIGTERM, previous)
+                saved = os.dup(0)
+                inherited = os.get_inheritable(0)
+                fixture.callback(os.close, saved)
+                fixture.callback(os.dup2, saved, 0, inheritable=inherited)
+                if case == 'non-socket':
+                    empty = fixture.enter_context(open(os.devnull, 'rb', buffering=0))
+                    os.dup2(empty.fileno(), 0)
+                else:
+                    tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                    fixture.enter_context(tx)
+                    fixture.enter_context(rx)
+                    os.dup2(rx.fileno(), 0)
+                    packet = ' '.join(labels).encode('ascii')
+                    self.assertEqual(socket.send_fds(tx, [packet], originals), len(packet))
+                received, duplicates = [], []
+                recv, dup = socket.recv_fds, os.dup
+
+                def observe_recv(*args):
+                    result = recv(*args)
+                    received.extend(result[1])
+                    if case == 'received-signal':
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        self.assertEqual(len(received), len(labels))
+                    return result
+
+                def observe_dup(fd):
+                    duplicate = dup(fd)
+                    if fd == 0:
+                        duplicates.append(duplicate)
+                    return duplicate
+
+                registrations = []
+                enter = ExitStack.enter_context
+                resources = ExitStack()
+
+                def register(stack, context):
+                    if stack is resources:
+                        registrations.append(type(context).__name__)
+                        if case == 'interrupted' and len(registrations) == 2:
+                            raise InterruptedError(errno.EINTR, 'fixture registration')
+                    return enter(stack, context)
+
+                library = mock.Mock()
+                library.prctl.return_value = 0
+                with (mock.patch.object(CHECK.ctypes, 'CDLL', return_value=library),
+                      mock.patch.object(CHECK, 'Path', return_value=root),
+                      mock.patch.object(CHECK.socket, 'recv_fds', side_effect=observe_recv),
+                      mock.patch.object(CHECK.os, 'dup', side_effect=observe_dup),
+                      mock.patch.object(ExitStack, 'enter_context', new=register), resources):
+                    if case == 'valid':
+                        admissions = CHECK.trial_admissions(labels, resources)
+                        for label, fd, original in zip(labels, received, originals, strict=True):
+                            with admissions[label] as stream:
+                                self.assertEqual(stream.fileno(), fd)
+                                self.assertTrue(os.path.samestat(os.fstat(fd), os.fstat(original)))
+                                self.assertFalse(os.get_inheritable(fd))
+                            with self.assertRaises(OSError) as closed:
+                                os.fstat(fd)
+                            self.assertEqual(closed.exception.errno, errno.EBADF)
+                    else:
+                        with self.assertRaises(OSError) as refused:
+                            CHECK.trial_admissions(labels, resources)
+                        expected = {'non-socket': errno.ENOTSOCK, 'directory': errno.EISDIR,
+                                    'interrupted': errno.EINTR, 'received-signal': None}
+                        self.assertEqual(refused.exception.errno, expected[case])
+                        if case == 'received-signal':
+                            self.assertIsInstance(refused.exception, InterruptedError)
+                            self.assertIn(f'signal {int(signal.SIGTERM)}', str(refused.exception))
+                        if case == 'interrupted':
+                            self.assertEqual(len(registrations), 2)
+                library.prctl.assert_called_once_with(4, 0, 0, 0, 0)
+                self.assertEqual(len(received), 0 if case == 'non-socket' else 3)
+                for fd in received + duplicates:
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                if case == 'valid':
+                    # This new owner even has the same open file description as the retired admission.
+                    reused_fd = fcntl.fcntl(originals[0], fcntl.F_DUPFD_CLOEXEC, min(received))
+                    self.assertIn(reused_fd, received)
+                    expected_identity = os.fstat(originals[0])
+            if case == 'valid':
+                self.assertTrue(os.path.samestat(os.fstat(reused_fd), expected_identity))
+                os.close(reused_fd)
+
+    def test_native_admission_signals_and_multiple_close_faults(self):
+        self.assert_native_admission_cases('close')
+
+    def exercise_native_admission_close(self, case):
+        with tempfile.TemporaryDirectory() as temporary:
+            with ExitStack() as fixture:
+                acquired = []
+                real_close = os.close
+                events = []
+                first = PermissionError(errno.EACCES, 'first fixture close')
+
+                for index in range(3):
+                    path = Path(temporary) / str(index)
+                    path.touch()
+                    acquired.append(os.open(path, os.O_RDONLY))
+                owned = acquired.copy()
+                fixture.enter_context(mock.patch.object(CHECK, 'FIRST_QUALIFICATION_SIGNAL', None))
+                previous = signal.signal(signal.SIGTERM, CHECK.qualification_interrupt)
+                fixture.callback(signal.signal, signal.SIGTERM, previous)
+
+                def close(fd):
+                    index = acquired.index(fd)
+                    events.append(index)
+                    if len(events) == 1 and case != 'two-errors':
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        events.append('signal returned')
+                    real_close(fd)
+                    if case == 'two-errors':
+                        if index == 2:
+                            raise first
+                        if index == 0:
+                            raise OSError(errno.ENOSPC, 'later fixture close')
+
+                if case == 'one':
+                    stream = fixture.enter_context(os.fdopen(acquired[0], 'rb', buffering=0, closefd=False))
+                    with mock.patch.object(CHECK.os, 'close', side_effect=close), self.assertRaises(InterruptedError):
+                        with CHECK.trial_admission(owned, stream):
+                            self.assertEqual(stream.fileno(), acquired[0])
+                    self.assertEqual(owned, acquired[1:])
+                    self.assertEqual(events, [0, 'signal returned'])
+                    CHECK.close_admissions(owned)
+                else:
+                    with mock.patch.object(CHECK.os, 'close', side_effect=close), self.assertRaises(OSError) as failure:
+                        CHECK.close_admissions(owned)
+                    if case == 'two-errors':
+                        self.assertIs(failure.exception, first)
+                        self.assertEqual(events, [2, 1, 0])
+                        self.assertTrue(any(f'errno {errno.ENOSPC}' in note for note in first.__notes__))
+                    else:
+                        self.assertIsInstance(failure.exception, InterruptedError)
+                        self.assertEqual(events, [2, 'signal returned', 1, 0])
+                self.assertEqual(owned, [])
+                for fd in acquired:
+                    with self.assertRaises(OSError) as released:
+                        os.fstat(fd)
+                    self.assertEqual(released.exception.errno, errno.EBADF)
+                if case == 'one':
+                    reused_fd = os.open(Path(temporary) / '0', os.O_RDONLY)
+                    self.assertIn(reused_fd, acquired)
+                    expected_identity = os.fstat(reused_fd)
+            if case == 'one':
+                self.assertTrue(os.path.samestat(os.fstat(reused_fd), expected_identity))
+                os.close(reused_fd)
+
+    def test_admission_delivers_first_stop_request_after_the_scope_exits(self):
+        with ExitStack() as fixture:
+            fixture.enter_context(mock.patch.object(CHECK, 'FIRST_QUALIFICATION_SIGNAL', None))
+            for number in (signal.SIGHUP, signal.SIGTERM):
+                previous = signal.signal(number, CHECK.qualification_interrupt)
+                fixture.callback(signal.signal, number, previous)
+            with self.assertRaises(InterruptedError) as first:
+                with CHECK.admission_update():
+                    os.kill(os.getpid(), signal.SIGHUP)
+                    self.assertEqual(CHECK.FIRST_QUALIFICATION_SIGNAL, signal.SIGHUP)
+            self.assertIn(f'signal {int(signal.SIGHUP)}', str(first.exception))
+            self.assertIsNone(CHECK.ADMISSION_INTERRUPTS)
+            with self.assertRaises(InterruptedError) as second:
+                os.kill(os.getpid(), signal.SIGTERM)
+            self.assertEqual(str(second.exception), str(first.exception))
+            self.assertTrue(any(f'signal {int(signal.SIGTERM)}' in note for note in second.exception.__notes__))
+
+    def test_admission_summary_reports_both_observations_in_their_witnessed_order(self):
+        for case, expected_order in (('signal-first', 'signal-first'), ('operation-first', 'operation-first'),
+                                     ('unknown', 'unknown'), ('unwinding', 'unknown'), ('same-call', 'unknown'),
+                                     ('signal-only', None), ('error-only', None)):
+            with self.subTest(case=case), ExitStack() as restores:
+                restores.enter_context(mock.patch.object(CHECK, 'ADMISSION_EVENTS', {}))
+                restores.enter_context(mock.patch.object(CHECK, 'FIRST_QUALIFICATION_SIGNAL', None))
+                previous = signal.signal(signal.SIGHUP, CHECK.qualification_interrupt)
+                restores.callback(signal.signal, signal.SIGHUP, previous)
+                primary = OSError(errno.EIO, 'private-admission-secret')
+                with self.assertRaises(OSError) as caught:
+                    with CHECK.admission_phase('acquisition'), CHECK.admission_update():
+                        if case in ('signal-first', 'signal-only', 'unknown'):
+                            os.kill(os.getpid(), signal.SIGHUP)
+                        if case == 'same-call':
+                            with CHECK.admission_operation():
+                                os.kill(os.getpid(), signal.SIGHUP)
+                                raise primary
+                        if case != 'signal-only':
+                            if case == 'unwinding':
+                                try:
+                                    raise primary
+                                except OSError:
+                                    os.kill(os.getpid(), signal.SIGHUP)
+                            if case != 'unknown':
+                                CHECK.admission_operation_failed(primary, at_operation=True)
+                            if case == 'operation-first':
+                                os.kill(os.getpid(), signal.SIGHUP)
+                            raise primary
+                summary = CHECK.admission_summary({'passed': False, 'worker_code': 37})
+                entry = summary['admission_observation']
+                self.assertEqual({'passed': summary['passed'], 'worker_code': summary['worker_code']},
+                                 {'passed': False, 'worker_code': 37})
+                self.assertEqual(entry['observed_order'], expected_order)
+                self.assertEqual(entry['first_signal'], None if case == 'error-only' else
+                                 {'number': int(signal.SIGHUP), 'phase': 'acquisition'})
+                self.assertEqual(entry['first_operation_failure'], None if case == 'signal-only' else
+                                 {'category': 'OSError', 'errno': errno.EIO, 'phase': 'acquisition'})
+                if case != 'signal-only':
+                    self.assertIs(caught.exception, primary)
+                self.assertNotIn('private-admission-secret', json.dumps(summary))
+
+    def test_admission_close_preserves_the_observed_worker_outcome(self):
+        labels = [label for _, label in CHECK.MATRIX]
+        options = SimpleNamespace(watch_diagnostics=False, observer_diagnostics=False, observer_identity_diagnostics=False)
+        for outcome in (0, 37, 'exception'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
+                events = []
+                root = Path(temporary)
+
+                @contextmanager
+                def admission():
+                    events.append('enter')
+                    try:
+                        yield labels[0]
+                    finally:
+                        events.append('close')
+                        raise OSError(errno.ENOSPC, 'fixture close')
+
+                def worker(label, resource, path, argv, campaign, _acquire=None):
+                    self.assertEqual((label, resource, path, argv), (labels[0], labels[0], root / labels[0], []))
+                    self.assertRegex(campaign, r'^[0-9a-f]{32}$')
+                    events.append('worker')
+                    if outcome == 'exception':
+                        raise PermissionError(errno.EACCES, 'fixture worker')
+                    return outcome
+
+                with (mock.patch.object(CHECK, 'trial_admissions', return_value={labels[0]: admission()}),
+                      mock.patch.object(CHECK, 'source_identity', return_value={}),
+                      mock.patch.object(CHECK, 'leaf_identity', return_value={'members': 8}),
+                      mock.patch.object(CHECK, 'wait_empty_leaf', return_value={'terminal_populated': False}),
+                      mock.patch.object(CHECK, 'isolated_trial', side_effect=worker),
+                      mock.patch.object(CHECK, 'read_worker') as evidence,
+                      mock.patch.object(CHECK, 'recover_worker_failure', return_value={'qualifying': False}) as recover,
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(CHECK.isolated_campaign(options, ExitStack(), root), 1)
+                summary = json.loads((root / 'summary.json').read_bytes())
+                row = summary['trials'][0]
+                self.assertEqual(events, ['enter', 'worker', 'close'])
+                evidence.assert_not_called()
+                recover.assert_called_once_with(root / labels[0] / 'export', summary['campaign'], labels[0], {'members': 8})
+                self.assertEqual(row['recovery'], {'qualifying': False})
+                self.assertIs(summary['passed'], False)
+                self.assertEqual([trial['verdict'] for trial in summary['trials']], ['failed'] + ['unexecuted'] * 17)
+                close_error = {'phase': 'admission-close', 'category': 'OSError'}
+                if outcome == 'exception':
+                    self.assertEqual(summary['failure'], {'phase': 'worker', 'category': 'PermissionError'})
+                    self.assertNotIn('code', row)
+                else:
+                    self.assertEqual(row.get('code'), outcome)
+                    self.assertEqual(summary['failure'], close_error)
+                self.assertEqual(summary['first_failed_trial'], {'label': labels[0], 'code': 37} if outcome == 37 else None)
+                self.assertEqual(summary.get('cleanup_failure'), close_error)
+
+    def test_isolated_worker_releases_preserve_its_status_and_ordered_failures(self):
+        opts = SimpleNamespace(watch_diagnostics=False, observer_diagnostics=False, observer_identity_diagnostics=False)
+        cases = ((37, ('receiver',)), (0, ('staging',)), ('refused', ('staging',)),
+                 ('refused', ('receiver', 'sender', 'staging', 'admission')),
+                 (37, ('receiver', 'sender', 'staging', 'admission')))
+        for result, faults in cases:
+            with self.subTest(result=result, faults=faults), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                events = []
+                real_temp, real_pair = tempfile.TemporaryDirectory, socket.socketpair
+
+                class Resource:
+                    def __init__(self, value, name):
+                        self.value, self.name = value, name
+
+                    def __enter__(self):
+                        return self.value.__enter__()
+
+                    def __getattr__(self, key):
+                        return getattr(self.value, key)
+
+                    def __exit__(self, *exc):
+                        self.value.__exit__(*exc)
+                        events.append(self.name)
+                        if self.name in faults:
+                            raise OSError(errno.ENOSPC, 'fixture cleanup')
+
+                def staging(*, prefix, dir):
+                    self.assertEqual((prefix, dir), ('zenity-worker-', '/tmp'))
+                    return Resource(real_temp(prefix=prefix, dir=root), 'staging')
+
+                def pair(*, type):
+                    self.assertEqual(type, socket.SOCK_SEQPACKET)
+                    tx, rx = real_pair(type=type)
+                    return Resource(tx, 'sender'), Resource(rx, 'receiver')
+
+                def worker(command, *, stdin, timeout):
+                    self.assertEqual((command[0], timeout), ('/usr/bin/bwrap', 300))
+                    data, received, flags, _ = socket.recv_fds(stdin, 1024, 1)
+                    with ExitStack() as release:
+                        for fd in received:
+                            release.callback(os.close, fd)
+                        self.assertEqual((data, flags, len(received)), (b'success', 0, 1))
+                        self.assertTrue(os.path.samestat(os.fstat(received[0]), os.fstat(member.fileno())))
+                    events.append('worker')
+                    if result == 'refused':
+                        raise PermissionError(errno.EACCES, 'fixture startup')
+                    return SimpleNamespace(returncode=result)
+
+                with ((root / 'members').open('wb') as member,
+                      mock.patch.object(CHECK, 'trial_admissions', return_value={'success': Resource(nullcontext(member), 'admission')}),
+                      mock.patch.object(CHECK, 'source_identity', return_value={}),
+                      mock.patch.object(CHECK, 'leaf_identity', return_value={'members': 8}),
+                      mock.patch.object(CHECK, 'wait_empty_leaf', return_value={'terminal_populated': False}),
+                      mock.patch.object(CHECK.tempfile, 'TemporaryDirectory', side_effect=staging),
+                      mock.patch.object(CHECK.socket, 'socketpair', side_effect=pair),
+                      mock.patch.object(CHECK.subprocess, 'run', side_effect=worker),
+                      mock.patch.object(CHECK, 'recover_worker_failure', return_value={'qualifying': False}) as recovery,
+                      mock.patch.object(CHECK, 'read_worker') as evidence, redirect_stderr(io.StringIO())):
+                    self.assertEqual(CHECK.isolated_campaign(opts, ExitStack(), root), 1)
+                summary = json.loads((root / 'summary.json').read_bytes())
+                trial = summary['trials'][0]
+                self.assertEqual(events, ['worker', 'receiver', 'sender', 'staging', 'admission'])
+                self.assertFalse(any(root.glob('zenity-worker-*')))
+                evidence.assert_not_called()
+                recovery.assert_called_once_with(root / 'success' / 'export', summary['campaign'], 'success', {'members': 8})
+                self.assertIs(summary['passed'], False)
+                self.assertEqual([row['verdict'] for row in summary['trials']], ['failed'] + ['unexecuted'] * 17)
+                expected = [{'phase': 'admission-close' if key == 'admission' else f'worker-{key}-close',
+                             'category': 'OSError'} for key in faults]
+                self.assertEqual(trial.get('code'), None if result == 'refused' else result)
+                self.assertEqual(summary['first_failed_trial'], {'label': 'success', 'code': 37} if result == 37 else None)
+                self.assertEqual(summary['failure'], {'phase': 'worker', 'category': 'PermissionError'} if result == 'refused' else expected[0])
+                self.assertEqual(summary.get('cleanup_failure'), expected[0])
+                self.assertEqual(summary.get('additional_cleanup_failures', []), expected[1:])
+
     def test_worker_progress_writer_rejects_unbounded_inputs_before_export(self):
         label, campaign = 'success', 'c' * 32
         private = 'private-fixture-marker'
@@ -284,7 +657,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                     (leaf / 'events').write_text('populated 0\n')
                 admissions = {label: nullcontext() for label in labels}
                 launches = []
-                def launch(label, _admission, directory, _options, campaign):
+                def launch(label, _admission, directory, _options, campaign, _acquire=None):
                     launches.append(label)
                     if stage == 'bwrap-unavailable':
                         raise FileNotFoundError(errno.ENOENT, 'private-launch')
@@ -4158,7 +4531,17 @@ class TerminalVerdictTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 6 and sys.argv[1] == '--terminal-proof-worker':
+    if len(sys.argv) == 4 and sys.argv[1] == '--native-admission-case':
+        group, case = sys.argv[2:]
+        if group not in NATIVE_ADMISSION_CASES or case not in NATIVE_ADMISSION_CASES[group]:
+            raise ValueError('Unknown native admission fixture case')
+        fixture = IsolatedCampaignTests()
+        if group == 'receive':
+            fixture.exercise_native_admission_receive(case)
+        else:
+            fixture.exercise_native_admission_close(case)
+        print(f'{group}/{case}')
+    elif len(sys.argv) == 6 and sys.argv[1] == '--terminal-proof-worker':
         fixtures = load_module('terminal_proof_fixtures', PROJECT / 'tests/terminal-proof-fixtures.py')
         program, target, case, workspace = sys.argv[2:]
         if program == 'multi':

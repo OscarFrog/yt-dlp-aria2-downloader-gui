@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -34,6 +35,11 @@ SCENARIOS = ORDINARY + ('cancel-success-race',)
 MATRIX = tuple((name, name) for name in ORDINARY) + tuple(
     ('cancel-success-race', f'cancel-success-race-{index:02}') for index in range(10))
 DIAGNOSTICS = None
+ADMISSION_INTERRUPTS = None
+FIRST_QUALIFICATION_SIGNAL = None
+ADMISSION_PHASE = None
+ADMISSION_OPERATION = None
+ADMISSION_EVENTS = {}
 
 
 def require(condition, message):
@@ -48,27 +54,194 @@ def load_module(name, filename):
     return module
 
 
+class AdmissionInterrupts:
+    def __init__(self):
+        self.first: BaseException | None = None
+        self.deferring = True
+
+
+def admission_operation_failed(error, *, at_operation=False):
+    if ADMISSION_PHASE is None or getattr(error, '_qualification_interrupt', False):
+        return
+    fault = {'phase': ADMISSION_PHASE, 'category': 'other'}
+    if isinstance(error, OSError):
+        fault['category'] = 'OSError'
+        if type(error.errno) is int and 0 < error.errno < 4096:
+            fault['errno'] = error.errno
+    elif isinstance(error, ValueError):
+        fault['category'] = 'ValueError'
+    ADMISSION_EVENTS.setdefault('operation', (fault, at_operation, ADMISSION_OPERATION))
+
+
+@contextmanager
+def admission_operation():
+    """Identify a single syscall while Python may be delivering its result or exception."""
+    global ADMISSION_OPERATION
+    previous = ADMISSION_OPERATION
+    ADMISSION_OPERATION = object()
+    try:
+        yield
+    except OSError as error:
+        admission_operation_failed(error, at_operation=True)
+        raise
+    finally:
+        ADMISSION_OPERATION = previous
+
+
+@contextmanager
+def admission_phase(phase):
+    """Scope an admission observation without deferring signals during blocking work."""
+    global ADMISSION_PHASE
+    previous = ADMISSION_PHASE
+    ADMISSION_PHASE = phase
+    try:
+        yield
+    except BaseException as error:
+        # A first exception seen only at this outer boundary has no precise relative timing.
+        admission_operation_failed(error)
+        raise
+    finally:
+        ADMISSION_PHASE = previous
+
+
+def admission_summary(summary):
+    """Expose at most two controlled first observations and their established order."""
+    events = ADMISSION_EVENTS.copy()
+    signal_entry = events.get('signal')
+    stop = signal_entry[0] if signal_entry else None
+    entry = events.get('operation')
+    if not entry and (not stop or stop['phase'] == 'unknown'):
+        return summary
+    observation = {'first_signal': stop, 'first_operation_failure': entry[0] if entry else None,
+                   'observed_order': None}
+    if signal_entry and entry:
+        signal_first = next(iter(events)) == 'signal'
+        same_unfinished_call = signal_first and signal_entry[2] is not None and signal_entry[2] is entry[2]
+        if entry[1] and signal_entry[1] and signal_entry[0]['phase'] != 'unknown' and not same_unfinished_call:
+            observation['observed_order'] = 'signal-first' if signal_first else 'operation-first'
+        else:
+            observation['observed_order'] = 'unknown'
+    return dict(summary, admission_observation=observation)
+
+
+def qualification_interrupt(number, _frame):
+    global FIRST_QUALIFICATION_SIGNAL
+    # The first stop request ends this invocation, including exception delivery to its caller.
+    if FIRST_QUALIFICATION_SIGNAL is None:
+        FIRST_QUALIFICATION_SIGNAL = number
+        if number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            stop = {'number': int(number), 'phase': ADMISSION_PHASE or 'unknown'}
+            # An exception may already be unwinding inside the operation, before its caller can observe it.
+            known_boundary = 'operation' in ADMISSION_EVENTS or sys.exception() is None
+            ADMISSION_EVENTS.setdefault('signal', (stop, known_boundary, ADMISSION_OPERATION))
+    message = f'Qualification interrupted by signal {number}'
+    error = InterruptedError(f'Qualification interrupted by signal {FIRST_QUALIFICATION_SIGNAL}')
+    setattr(error, '_qualification_interrupt', True)
+    if number != FIRST_QUALIFICATION_SIGNAL:
+        error.add_note(message)
+    state = ADMISSION_INTERRUPTS
+    if state is None:
+        first = sys.exception()
+        if first is not None and getattr(first, '_admission_failure', False):
+            first.add_note(message)
+            return
+        raise error
+    if state.first is None:
+        state.first = error
+    if not state.deferring:
+        raise state.first
+
+@contextmanager
+def admission_update():
+    """Defer campaign signals only through a bounded ownership transition."""
+    global ADMISSION_INTERRUPTS
+    if ADMISSION_INTERRUPTS is not None:
+        yield
+        return
+    state = AdmissionInterrupts()
+    ADMISSION_INTERRUPTS = state
+    try:
+        try:
+            yield
+        except BaseException as first:
+            if state.first is not None and state.first is not first:
+                first.add_note(str(state.first))
+            state.first = first
+        # A signal received during delivery must select the already committed outcome.
+        state.deferring = False
+        if state.first is not None:
+            setattr(state.first, '_admission_failure', True)
+            raise state.first
+    finally:
+        ADMISSION_INTERRUPTS = None
+
+
+@admission_phase('release')
+def close_admissions(received, selected=None):
+    """Retire Linux FDs once, retaining the first close failure and releasing the rest."""
+    first = None
+    with admission_update():
+        closing = tuple(reversed(received)) if selected is None else (selected,)
+        for fd in closing:
+            received.remove(fd)
+            try:
+                with admission_operation():
+                    os.close(fd)
+            except OSError as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note(f'Another admission close failed (errno {error.errno}).')
+        if first is not None:
+            raise first
+
+
+@contextmanager
+def trial_admission(received, stream):
+    """Consume one admission while the campaign owns the unused descriptors."""
+    with gui_start_scope('native admission') as resources:
+        resources.callback(close_admissions, received, stream.fileno())
+        yield resources.enter_context(stream)
+
+
+@admission_phase('acquisition')
 def trial_admissions(labels, resources):
     """Receive one write-only admission per trial from the native launcher."""
     # Other same-UID processes must not reopen the unused capabilities via procfs.
     require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0, 'Cannot protect admission descriptors')
-    with socket.socket(fileno=os.dup(0)) as incoming:
-        data, fds, flags, _ = socket.recv_fds(incoming, 1024, len(labels))
-    handles = [resources.enter_context(os.fdopen(fd, 'wb', buffering=0)) for fd in fds]
+    fds = []
+    # The cleanup sees the whole packet even if signal delivery interrupts validation.
+    resources.callback(lambda: close_admissions(fds))
+    incoming = None
+    try:
+        with admission_update():
+            incoming = socket.socket(fileno=0)
+        # Keep the potentially indefinite wait interruptible; the actual transfer must not block.
+        select.select([incoming], [], [])
+        with admission_update(), gui_start_scope('admission socket mode') as restore:
+            restore.callback(os.set_blocking, 0, os.get_blocking(0))
+            os.set_blocking(0, False)
+            with admission_operation():
+                data, fds, flags, _ = socket.recv_fds(incoming, 1024, len(labels))
+    finally:
+        if incoming is not None:
+            incoming.detach()
+    handles = [resources.enter_context(os.fdopen(fd, 'wb', buffering=0, closefd=False)) for fd in fds]
     with open(os.devnull, 'rb') as empty:
         os.dup2(empty.fileno(), 0)
     require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and
-            data == ' '.join(labels).encode('ascii') and len(handles) == len(labels),
+            data == ' '.join(labels).encode('ascii') and len(fds) == len(labels),
             'Incomplete native cgroup admissions')
-    admissions = dict(zip(labels, handles, strict=True))
+    admissions = {}
     identities = set()
-    for label, handle in admissions.items():
-        fd = handle.fileno()
+    for label, stream in zip(labels, handles, strict=True):
+        fd = stream.fileno()
         os.set_inheritable(fd, False)
         expected = (Path('/qualification/trials') / label / 'members').stat()
         require(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY and
                 os.path.samestat(os.fstat(fd), expected), 'Wrong native cgroup admission')
         identities.add((expected.st_dev, expected.st_ino))
+        admissions[label] = trial_admission(fds, stream)
     require(len(identities) == len(labels), 'Reused native cgroup admission')
     return admissions
 
@@ -87,7 +260,6 @@ def gui_start_scope(phase):
 
 
 def launch_gui(env, log, admission):
-    import select
     reader, writer = os.pipe()
     process = None
     try:
@@ -1279,30 +1451,48 @@ def wait_empty_leaf(label, timeout=5):
         time.sleep(0.025)
 
 
-def isolated_trial(label, admission, output, options, campaign):
+@contextmanager
+def trial_resource(resource, phase, record_failure):
+    """Report each release failure while preserving a prior worker or cleanup exception."""
+    with ExitStack() as owner:
+        value = owner.enter_context(resource)
+        body_failed = True
+        try:
+            yield value
+            body_failed = False
+        finally:
+            try:
+                owner.close()
+            except (Exception, KeyboardInterrupt) as error:
+                record_failure(phase, error)
+                if not body_failed:
+                    raise
+
+
+def isolated_trial(label, admission, output, options, campaign, acquire):
     # The outer namespace already owns its display endpoint, filtered environment
     # and read-only candidate. Shadow all writable fixture roots for each trial.
-    with tempfile.TemporaryDirectory(prefix='zenity-worker-', dir='/tmp') as staging:
-        base = Path(staging)
-        work = base / 'work'
-        work.mkdir(mode=0o700)
-        for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'fixtures', 'var-tmp', 'record'):
-            (work / name).mkdir(mode=0o700)
-        output.mkdir(mode=0o700)
-        command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--as-pid-1',
-                   '--new-session', '--die-with-parent', '--cap-drop', 'ALL', '--dev-bind', '/', '/',
-                   '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/run', '--bind', str(work), '/work',
-                   '--bind', str(work / 'fixtures'), '/tmp', '--perms', '01777', '--dir', '/tmp/.X11-unix',
-                   '--bind', str(work / 'var-tmp'), '/var/tmp', '--bind', str(output), '/work/record',
-                   '--', sys.executable, '-IB', str(Path(__file__).resolve()), '--isolated-trial', label,
-                   '--campaign-id', campaign, '--evidence-dir', '/work/record/export', *options]
-        sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
-        with sender, receiver:
-            require(socket.send_fds(sender, [label.encode('ascii')], [admission.fileno()]) == len(label),
-                    'Incomplete worker admission')
-            # Direct child wait also joins the namespace lifetime. On interrupt
-            # subprocess.run kills and waits for the direct bubblewrap child.
-            return subprocess.run(command, stdin=receiver, timeout=300).returncode
+    staging = acquire(tempfile.TemporaryDirectory(prefix='zenity-worker-', dir='/tmp'), 'worker-staging-close')
+    base = Path(staging)
+    work = base / 'work'
+    work.mkdir(mode=0o700)
+    for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'fixtures', 'var-tmp', 'record'):
+        (work / name).mkdir(mode=0o700)
+    output.mkdir(mode=0o700)
+    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--as-pid-1',
+               '--new-session', '--die-with-parent', '--cap-drop', 'ALL', '--dev-bind', '/', '/',
+               '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/run', '--bind', str(work), '/work',
+               '--bind', str(work / 'fixtures'), '/tmp', '--perms', '01777', '--dir', '/tmp/.X11-unix',
+               '--bind', str(work / 'var-tmp'), '/var/tmp', '--bind', str(output), '/work/record',
+               '--', sys.executable, '-IB', str(Path(__file__).resolve()), '--isolated-trial', label,
+               '--campaign-id', campaign, '--evidence-dir', '/work/record/export', *options]
+    sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    sender = acquire(sender, 'worker-sender-close')
+    receiver = acquire(receiver, 'worker-receiver-close')
+    require(socket.send_fds(sender, [label.encode('ascii')], [admission.fileno()]) == len(label),
+            'Incomplete worker admission')
+    # The parent records this waited status before closing the sockets and staging.
+    return subprocess.run(command, stdin=receiver, timeout=300).returncode
 
 
 def validate_worker_terminal(terminal, label, errors):
@@ -1600,12 +1790,20 @@ def recover_worker_failure(output, campaign, label, leaf):
 
 
 def isolated_campaign(args, resources, evidence):
+    ADMISSION_EVENTS.clear()
     campaign = os.urandom(16).hex()
     labels = [label for _, label in MATRIX]
     verdicts = [dict(label=label, verdict='unexecuted') for label in labels]
     rows = []
     summary = dict(schema=1, scope='campaign', campaign=campaign, passed=False,
                    failure=None, first_failed_trial=None, scenarios=rows, trials=verdicts)
+    cleanup_failures: list[dict[str, str]] = []
+
+    def record_cleanup_failure(phase: str, error: BaseException):
+        fault = dict(phase=phase, category=type(error).__name__)
+        cleanup_failures.append(fault)
+        return fault
+
     step = 'admissions'
     try:
         admissions = trial_admissions(labels, resources)
@@ -1625,11 +1823,16 @@ def isolated_campaign(args, resources, evidence):
             verdict['verdict'] = 'failed'
             write_json(evidence / 'summary.json', summary)
             step = 'worker'
-            with admissions.pop(label) as admission:
-                code = isolated_trial(label, admission, output, options, campaign)
-            verdict['code'] = code
-            if code and summary['first_failed_trial'] is None:
-                summary['first_failed_trial'] = dict(label=label, code=code)
+            with ExitStack() as trial:
+                def acquire(resource, phase):
+                    return trial.enter_context(trial_resource(resource, phase, record_cleanup_failure))
+
+                admission = acquire(admissions.pop(label), 'admission-close')
+                code = isolated_trial(label, admission, output, options, campaign, acquire)
+                verdict['code'] = code
+                if code and summary['first_failed_trial'] is None:
+                    summary['first_failed_trial'] = dict(label=label, code=code)
+                step = 'trial-cleanup'
             step = 'post-rescue-confinement'
             verdict['confinement'] = wait_empty_leaf(label)
             require(leaf_identity(label) == original[label], 'Application leaf changed during trial')
@@ -1648,8 +1851,9 @@ def isolated_campaign(args, resources, evidence):
         validate_evidence(dict(schema=1, scenarios=rows))
         summary['passed'] = True
     except (Exception, KeyboardInterrupt) as error:
-        summary['failure'] = dict(phase=step, category=type(error).__name__)
-        if step in ('worker', 'worker-evidence', 'post-rescue-confinement'):
+        failure_phase = cleanup_failures[0]['phase'] if step == 'trial-cleanup' and cleanup_failures else step
+        summary['failure'] = dict(phase=failure_phase, category=type(error).__name__)
+        if step in ('worker', 'trial-cleanup', 'worker-evidence', 'post-rescue-confinement'):
             try:
                 verdict['recovery'] = recover_worker_failure(output / 'export', campaign, label, original[label])
             except (Exception, KeyboardInterrupt):
@@ -1657,18 +1861,23 @@ def isolated_campaign(args, resources, evidence):
         print('FAIL: isolated campaign: ' + type(error).__name__, file=sys.stderr, flush=True)
     finally:
         try:
-            resources.close()
+            with admission_update():
+                resources.close()
         except (Exception, KeyboardInterrupt) as error:
             summary['passed'] = False
-            close_error = dict(phase='admission-close', category=type(error).__name__)
-            summary['cleanup_failure'] = close_error
+            close_error = record_cleanup_failure('admission-close', error)
             if summary['failure'] is None:
                 summary['failure'] = close_error
         # Keep the previously published, nonpassing checkpoint until the final
         # bytes have been closed and their permissions set successfully.
         final = evidence / '.final-summary.json'
         try:
-            write_json(final, summary)
+            cleanup_fields: dict[str, object] = {}
+            if cleanup_failures:
+                cleanup_fields['cleanup_failure'] = cleanup_failures[0]
+            if len(cleanup_failures) > 1:
+                cleanup_fields['additional_cleanup_failures'] = cleanup_failures[1:]
+            write_json(final, admission_summary({**summary, **cleanup_fields}))
             final.replace(evidence / 'summary.json')
         except (Exception, KeyboardInterrupt) as error:
             print('FAIL: campaign summary export: ' + type(error).__name__, file=sys.stderr, flush=True)
@@ -1677,7 +1886,9 @@ def isolated_campaign(args, resources, evidence):
 
 
 def main():
-    global DIAGNOSTICS
+    global DIAGNOSTICS, FIRST_QUALIFICATION_SIGNAL
+    FIRST_QUALIFICATION_SIGNAL = None
+    ADMISSION_EVENTS.clear()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', type=Path)
     parser.add_argument('--watch-diagnostics', action='store_true',
@@ -1706,11 +1917,9 @@ def main():
     if evidence != root:
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
     if args.isolated_trials:
-        def interrupt(_number, _frame):
-            raise InterruptedError('Qualification interrupted')
         with ExitStack() as handlers:
             for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                handlers.callback(signal.signal, number, signal.signal(number, interrupt))
+                handlers.callback(signal.signal, number, signal.signal(number, qualification_interrupt))
             return isolated_campaign(args, ExitStack(), evidence)
     print(f'Evidence: {evidence}\nPrivate fixture: {root}', flush=True)
     observer_module = load_module('autonomous_observer', 'process-observer.py')
@@ -1894,10 +2103,7 @@ def main():
                 record_cleanup(root / (label + '.result-cleanup-error.json'),
                                {'category': type(error).__name__})
 
-    def interrupted(number, _frame):
-        raise InterruptedError(f'Qualification interrupted by signal {number}')
-
-    old_handlers = {number: signal.signal(number, interrupted)
+    old_handlers = {number: signal.signal(number, qualification_interrupt)
                     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
 
     try:
@@ -2209,8 +2415,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 signal.signal(number, signal.SIG_IGN)
             except BaseException as error:
                 record_failure('Cleanup signal handler setup failed.', error)
-        record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
-                                                  errors=errors, scenarios=rows))
+        record_cleanup(root / 'summary.json', admission_summary(dict(schema=1, passed=False, failure=failure,
+                                                                    errors=errors, scenarios=rows)))
         if in_flight is not None:
             trace_phase('finish-observer')
             finalize_trial(*in_flight)
@@ -2269,13 +2475,13 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             except BaseException as error:
                 DIAGNOSTICS.incomplete = True
                 record_failure('First-failure diagnostic snapshot failed.', error)
-        record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
-                                                  errors=errors, scenarios=rows))
+        record_cleanup(root / 'summary.json', admission_summary(dict(schema=1, passed=False, failure=failure,
+                                                                    errors=errors, scenarios=rows)))
         trace_phase('export')
         try:
-            export_evidence(root, evidence, dict(schema=1, scope='trial' if args.isolated_trial else 'campaign',
-                                                 passed=passed, failure=failure,
-                                                 errors=errors, scenarios=rows))
+            summary = dict(schema=1, scope='trial' if args.isolated_trial else 'campaign', passed=passed,
+                           failure=failure, errors=errors, scenarios=rows)
+            export_evidence(root, evidence, admission_summary(summary))
         except BaseException as error:
             record_failure('Qualification evidence export failed.', error)
             if DIAGNOSTICS is not None:

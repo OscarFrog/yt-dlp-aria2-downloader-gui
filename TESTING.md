@@ -1953,13 +1953,29 @@ python3 -B tests/zenity-autonomous-qualification.py
 For a campaign that collects subsequent verdicts after a failed scenario, pass
 `--isolated-trials --evidence-dir DIR` inside the same delegated launcher.
 The harness receives and authenticates all 18 admissions in canonical order
-before starting the first trial. Its manifest binds one random campaign ID to
-the ordered leaf identities and the complete source inventory. Each child runs
+before starting the first trial. It releases every received descriptor if the
+packet or a stream is rejected. Each trial closes its own admission, and the
+campaign holds the remaining descriptors. Waiting for the packet is interruptible.
+The optional `admission_observation` records the first admission operation
+failure and the first observed HUP, INT or TERM. A stop outside admission has
+phase `unknown` and appears only if an admission operation also failed. The
+report includes a fixed error category, a bounded system errno when
+available and the signal number. With only one observation, `observed_order`
+is null. Two observations have an order only when separate events establish
+it. A signal received during the same unfinished system call that later
+reports a failure leaves their order unknown. The campaign records the
+worker's returned status independently.
+The manifest binds one random campaign ID to the ordered leaf identities and the complete source inventory. Each child runs
 the ordinary scenario, screenshot and pre-rescue checks as PID 1 of its own
 Bubblewrap PID namespace, with a private Xwayland, D-Bus, temporary and state
 roots, and only its own admission. On return the parent waits for an empty
 `cgroup.procs` and `populated 0`, rechecks both leaf inodes and verifies the
-original trial report. Every attempted failure remains in the campaign result.
+original trial report. The campaign records a returned worker status before
+releasing either socket, its temporary staging or its admission. A worker
+exception remains primary if release also fails. The first failing release
+and any subsequent release failures retain their own phases in cleanup order.
+These failures retain diagnostic recovery and stop the campaign. Every
+attempted failure remains in the campaign result.
 Interruption, inconsistent evidence, missing containment or incomplete setup
 stops the matrix. A PASS requires all 18 validated rows in this invocation.
 An admitted isolated worker writes a bounded, non-qualifying progress journal
