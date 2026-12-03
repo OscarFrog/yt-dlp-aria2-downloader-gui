@@ -4982,7 +4982,10 @@ child = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=None if mode == 'pipe' else subprocess.DEVNULL,
                          stderr=None if mode == 'pipe' else subprocess.DEVNULL)
 def stopped(_number, _frame):
-    if mode not in ('unforwarded', 'pipe'): child.terminate()
+    if mode == 'unforwarded':
+        print('HLS fixture withheld consumer TERM', flush=True)
+    elif mode != 'pipe':
+        child.terminate()
     if mode not in ('unforwarded', 'survivor', 'pipe'): child.wait(timeout=3)
     if mode == 'published': (root / 'result').write_text('unexpected successful publication')
     if mode == 'success-message': print('Download completed successfully.')
@@ -5100,10 +5103,11 @@ while True: signal.pause()
             return original_signal(process)
 
         witness.before_signal = corrupt_signal
+        private_refusal = None
         try:
             with ExitStack() as patches:
                 terminal = None
-                if mode in ('published', 'success-message'):
+                if mode in ('published', 'success-message', 'unforwarded'):
                     terminal = patches.enter_context(mock.patch.object(
                         witness, 'verify_completed', wraps=witness.verify_completed))
                 if late_inventory:
@@ -5117,6 +5121,13 @@ while True: signal.pause()
                         timeout=.5 if mode == 'pipe' else 3, grace=.1,
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
+                    if mode == 'unforwarded' and (
+                        terminal is None or terminal.call_count != 1
+                        or type(error) is not AssertionError
+                        or error.args != ('HLS cancellation left an active or uncertain consumer',)
+                    ):
+                        private_refusal = error
+                        raise
                     failure = error
             if restore_mutation:
                 witness.restore_fragment = lambda saved, missing: Path(saved).rename(missing)
@@ -5154,7 +5165,10 @@ while True: signal.pause()
                     self.assertEqual(engine_process.returncode, 143)
                     self.assertTrue(observed)
                     self.assertIs(type(failure), AssertionError)
-                    if mode == 'published':
+                    if mode == 'unforwarded':
+                        self.assertEqual(stdout.splitlines().count(b'HLS fixture withheld consumer TERM'), 1,
+                                         'HLS fixture did not withhold consumer TERM exactly once')
+                    elif mode == 'published':
                         self.assertEqual(str(failure), 'HLS cancellation published a successful result')
                         self.assertTrue(witness.result.is_file(), 'HLS fixture result was not published')
                         self.assertEqual(witness.result.read_bytes(), b'unexpected successful publication')
@@ -5203,6 +5217,9 @@ while True: signal.pause()
                 attempt('barrier join', server.join, 3)
                 attempt('barrier completion', lambda: self.assertFalse(server.is_alive(), 'retry barrier did not close'))
                 attempt('barrier errors', self.assertEqual, server_errors, [])
+            if private_refusal is not None and prior is private_refusal:
+                # Cleanup receives the original refusal before unittest renders its public projection.
+                raise self.failureException(hls_witness_refusal(private_refusal)) from None
 
     def test_hls_cancellation_active_native_consumer(self):
         self.exercise_hls_witness('normal')
