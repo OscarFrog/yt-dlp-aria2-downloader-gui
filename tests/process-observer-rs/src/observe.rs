@@ -38,6 +38,26 @@ fn confirm_disappearance(mut first: Fault, confirm: impl FnOnce() -> Result<()>)
     Err(first)
 }
 
+// Only a positive exit observation on the bound parent's pidfd excuses a
+// missing child inventory. A failed repoll cannot replace that inventory fault.
+fn descendant_inventory(
+    children: Result<BTreeSet<u32>>,
+    exited: impl FnOnce() -> Result<bool>,
+) -> Result<Option<BTreeSet<u32>>> {
+    match children {
+        Ok(candidates) => Ok(Some(candidates)),
+        Err(mut first) if first.vanished() => match exited() {
+            Ok(true) => Ok(None),
+            Ok(false) => Err(first),
+            Err(later) => {
+                first.descendant_repoll_errno = Some(later.errno);
+                Err(first)
+            }
+        },
+        Err(first) => Err(first),
+    }
+}
+
 // Only a successful second census can confirm removal. Once bound, a candidate
 // owns both its procfs directory and pidfd until admission or checked release.
 fn confirm_leaf_member<T>(
@@ -819,10 +839,11 @@ impl Session {
                     continue;
                 }
                 let external = parent.external;
-                let candidates = match parent.children() {
-                    Err(e) if e.vanished() && !e.secondary_close && parent.fd.ready()? => continue,
-                    result => result
-                        .map_err(|e| context(e, pid, parent.key.1, parent.source, "attribution"))?,
+                let Some(candidates) =
+                    descendant_inventory(parent.children(), || parent.fd.ready())
+                        .map_err(|e| context(e, pid, parent.key.1, parent.source, "attribution"))?
+                else {
+                    continue;
                 };
                 for child in candidates {
                     if child == std::process::id() || self.groups.contains_key(&child) {
@@ -1032,6 +1053,50 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn descendant_inventory_repolls_only_clean_disappearances_and_keeps_the_first_fault() {
+        for children in [BTreeSet::new(), BTreeSet::from([17, 29])] {
+            let result = descendant_inventory(Ok(children.clone()), || panic!("unexpected repoll"));
+            assert_eq!(result, Ok(Some(children)));
+        }
+        let hard = Fault::new("inventory", EIO);
+        let close = Fault::new("close", ENOENT);
+        let missing = Fault::new("inventory", ENOENT);
+        let failed_release = checked::<()>(Err(missing), Err(close.clone())).unwrap_err();
+        for first in [hard, close, failed_release] {
+            let result = descendant_inventory(Err(first.clone()), || panic!("unexpected repoll"));
+            assert_eq!(result, Err(first));
+        }
+        for errno in [ENOENT, ESRCH] {
+            for poll in [Some(true), Some(false), None] {
+                let first = Fault::new("inventory", errno);
+                let mut expected = first.clone();
+                let calls = Cell::new(0);
+                let result = descendant_inventory(Err(first), || {
+                    calls.set(calls.get() + 1);
+                    poll.ok_or_else(|| Fault::new("poll", EIO))
+                });
+                assert_eq!(calls.get(), 1);
+                match poll {
+                    Some(true) => assert_eq!(result, Ok(None)),
+                    Some(false) => assert_eq!(result, Err(expected)),
+                    None => {
+                        expected.descendant_repoll_errno = Some(EIO);
+                        assert_eq!(result, Err(expected));
+                        let reply = crate::reply(Err(result.unwrap_err()));
+                        let numbers: Vec<_> = reply
+                            .split([',', '{', '}'])
+                            .filter_map(|field| field.split_once(':'))
+                            .filter(|(name, _)| name.trim() == r#""descendant_repoll_errno""#)
+                            .map(|(_, value)| value.trim())
+                            .collect();
+                        assert_eq!(numbers, ["5"]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn last_exit_check_keeps_the_first_fault_and_failed_cleanup() {

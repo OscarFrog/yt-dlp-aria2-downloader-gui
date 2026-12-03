@@ -92,6 +92,7 @@ pub struct Fault {
     pub secondary_close: bool,
     pub cmdline: Option<Box<CmdlineRead>>,
     pub membership: Option<Box<MembershipRead>>,
+    pub descendant_repoll_errno: Option<i32>,
 }
 pub type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
@@ -111,6 +112,7 @@ impl Fault {
             secondary_close: false,
             cmdline: None,
             membership: None,
+            descendant_repoll_errno: None,
         }
     }
     pub fn io(op: &'static str, e: io::Error) -> Self {

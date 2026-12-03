@@ -950,6 +950,65 @@ class ObservationFailureTests(unittest.TestCase):
                     witness.connection.close.assert_called_once_with()
                     utilities.assert_called_once_with()
 
+    def test_descendant_repoll_refusal_keeps_primary_coordinates_and_bounds_secondary_errno(self):
+        primary = dict(operation='inventory', errno=errno.ENOENT, phase='attribution', source='registered',
+                       pid=43, tid=43, start=71, task_start=71)
+        key = 'descendant_repoll_errno'
+        cases = (
+            ('legacy', {}, None, False),
+            ('double', {key: errno.EIO}, errno.EIO, False),
+            ('descendant', {key: 1, 'source': 'descendant', 'errno': errno.ESRCH}, 1, False),
+            ('known', {key: 4095, 'source': 'known_identity', 'start': 0, 'task_start': 0}, 4095, False),
+            ('boolean', {key: True}, None, True), ('zero', {key: 0}, None, True),
+            ('too large', {key: 4096}, None, True), ('text', {key: 'synthetic-private'}, None, True),
+            ('hard inventory', {key: errno.EIO, 'errno': errno.EACCES}, None, True),
+            ('other operation', {key: errno.EIO, 'operation': 'poll'}, None, True),
+            ('wrong phase', {key: errno.EIO, 'phase': 'query'}, None, True),
+            ('unknown source', {key: errno.EIO, 'source': 'unknown'}, None, True),
+            ('no owner', {key: errno.EIO, 'pid': 0, 'tid': 0}, None, True),
+            ('out-of-range pid', {key: errno.EIO, 'pid': 1 << 31, 'tid': 1 << 31}, None, True),
+            ('other thread', {key: errno.EIO, 'tid': 44}, None, True),
+            ('other generation', {key: errno.EIO, 'task_start': 72}, None, True),
+        )
+        for label, change, secondary, incomplete in cases:
+            packet = dict(primary, **change)
+            raw = (json.dumps({'error': packet}) + '\n{"ok":[[50,60]]}\n{"ok":[[70,80]]}\n').encode()
+            engine = '/fixture/download-video.sh' if label == 'descendant' else None
+            command = b'SAMPLE_RESULT ' + engine.encode().hex().encode() if engine else b'SAMPLE'
+            with self.subTest(case=label), io.BytesIO() as sent, io.BytesIO(raw) as stream:
+                session = observer.Observer('fixture', diagnostics=True, identity_diagnostics=True)
+                channel = object.__new__(observer._Connection)
+                channel.lock = observer.threading.Lock()
+                channel.process = SimpleNamespace(stdin=sent, stdout=stream)
+                session._connection = channel
+                with self.assertRaises(observer.ObservationError) as refusal:
+                    session.sample(result_engine=engine)
+                first = refusal.exception
+                with self.assertRaises(observer.ObservationError) as again:
+                    session.sample()
+                self.assertIs(again.exception, first)
+                self.assertEqual(sent.getvalue(), command + b'\nURL_FINDINGS\nKNOWN\n')
+                self.assertEqual((session.leaks, session.known), ({(50, 60)}, {(70, 80)}))
+                self.assertEqual((first.errno, first.origin), (packet['errno'], 'native'))
+                expected = dict({k: packet[k] for k in primary}, schema=3, complete=True)
+                self.assertEqual(session.identity_failure(first), expected)
+                self.assertIs(type(first.descendant_repoll_errno), type(secondary))
+                self.assertEqual(first.descendant_repoll_errno, secondary)
+                self.assertIs(session.diagnostics_incomplete, incomplete)
+                self.assertEqual(getattr(first, '__notes__', []),
+                                 ['Native descendant pidfd repoll diagnostic unavailable'] if incomplete else [])
+        for command, extra in (('STAT 43', {}), ('SAMPLE_RESULT 00', {}), ('SAMPLE', {'membership_read': {}})):
+            raw = (json.dumps({'error': {**primary, key: errno.EIO, **extra}}) + '\n').encode()
+            with self.subTest(command=command), io.BytesIO() as sent, io.BytesIO(raw) as stream:
+                channel = object.__new__(observer._Connection)
+                channel.lock = observer.threading.Lock()
+                channel.process = SimpleNamespace(stdin=sent, stdout=stream)
+                with self.assertRaises(observer.ObservationError) as refusal:
+                    channel.request(command)
+                self.assertEqual(sent.getvalue(), command.encode() + b'\n')
+                self.assertEqual((refusal.exception.errno, refusal.exception.origin, refusal.exception.detail),
+                                 (errno.EIO, 'protocol', None))
+
     def test_snapshot_requires_the_native_observers_row_and_canonical_process_ids(self):
         row = dict(state='S', parent=1, group=41, session=41, start=17)
         cases = (

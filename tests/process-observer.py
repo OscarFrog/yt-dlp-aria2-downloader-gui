@@ -178,6 +178,8 @@ class ObservationError(OSError):
         self.cmdline_read = None
         self.membership_read = None
         self.membership_incomplete = False
+        self.descendant_repoll_errno = None
+        self.descendant_repoll_incomplete = False
 
 
 def _identities(items):
@@ -298,15 +300,16 @@ class _Connection:
                 raise ValueError('Invalid native response')
             wire = reply['error']
             fields = {'errno', 'operation', 'phase', 'source', *_COORDINATES}
-            if not isinstance(wire, dict) or set(wire) not in (fields, fields | {'membership_read'}):
+            if not isinstance(wire, dict) or set(wire) not in (
+                    fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}):
                 raise ValueError('Invalid native refusal')
             detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
             if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
                 raise ValueError('Unexpected registered group diagnostic')
-            if 'membership_read' in wire and not _is_sample_command(sample_command):
-                raise ValueError('Unexpected membership diagnostic')
+            if ('membership_read' in wire or 'descendant_repoll_errno' in wire) and not _is_sample_command(sample_command):
+                raise ValueError('Unexpected sample diagnostic')
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
             raise ObservationError(errno.EIO, origin='protocol') from None
         native = ObservationError(detail['errno'], detail, origin='native')
@@ -325,6 +328,16 @@ class _Connection:
             except (ValueError, TypeError, KeyError):
                 native.membership_incomplete = True
                 native.add_note('Native membership diagnostic unavailable')
+        elif 'descendant_repoll_errno' in wire:
+            repoll = wire['descendant_repoll_errno']
+            if (detail['operation'] == 'inventory' and detail['errno'] in (errno.ENOENT, errno.ESRCH)
+                    and detail['phase'] == 'attribution' and detail['source'] in ('registered', 'descendant', 'known_identity')
+                    and 0 < detail['pid'] <= 0x7fffffff and detail['pid'] == detail['tid']
+                    and detail['start'] == detail['task_start'] and _number(repoll, 1) and repoll <= 4095):
+                native.descendant_repoll_errno = repoll
+            else:
+                native.descendant_repoll_incomplete = True
+                native.add_note('Native descendant pidfd repoll diagnostic unavailable')
         raise native
 
     def request(self, command):
@@ -624,7 +637,8 @@ class Observer:
             except OSError as error:
                 self.error = error
                 if self._connection is not None and getattr(error, 'detail', None) is not None:
-                    if self.diagnostics_enabled and getattr(error, 'membership_incomplete', False):
+                    if self.diagnostics_enabled and (getattr(error, 'membership_incomplete', False)
+                                                     or getattr(error, 'descendant_repoll_incomplete', False)):
                         self.diagnostics_incomplete = True
                     if self.diagnostics_enabled and error.detail.get('operation') == 'cmdline_read':
                         try:

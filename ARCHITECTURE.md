@@ -1481,6 +1481,10 @@ announce its PID at a private barrier. The native helper authenticates its
 marker and generation there. It pins accepted groups across reparenting and
 can follow current kernel child links. CI terminal inventories cover these
 authenticated consumers. An unobserved historical fork is outside that scope.
+Outside a cgroup, a missing child inventory can be skipped only after a new
+readiness check confirms exit on the bound parent's pidfd. If that check
+fails, the sample retains the inventory errno and the parent's identity. The
+private Python exception also records the repoll errno when available.
 The HLS retry barrier, owner wait statuses, lock contention, private command
 plans, decoded output and cancellation tests supply independent functional evidence.
 

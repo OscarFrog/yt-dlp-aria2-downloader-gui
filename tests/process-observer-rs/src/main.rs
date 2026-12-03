@@ -138,8 +138,11 @@ fn reply(result: Result<String>) -> String {
                     read.stage, read.operation, read.errno, read.read_close_failed, read.both_releases_failed
                 )
             });
+            let repoll = e
+                .descendant_repoll_errno
+                .map_or_else(String::new, |n| format!(",\"descendant_repoll_errno\":{n}"));
             format!(
-                "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"{membership}}}}}",
+                "{{\"error\":{{\"errno\":{},\"operation\":\"{}\",\"phase\":\"{}\",\"pid\":{},\"tid\":{},\"start\":{},\"task_start\":{},\"source\":\"{}\"{membership}{repoll}}}}}",
                 e.errno, e.op, e.phase, e.pid, e.tid, e.start, e.task_start, e.source
             )
         }
