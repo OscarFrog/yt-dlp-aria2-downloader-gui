@@ -13,7 +13,7 @@ readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 
-for required_command in bash cmp grep head mkdir mkfifo mktemp rm sed sleep sort tail timeout tr wc; do
+for required_command in bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep sort tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -480,6 +480,87 @@ EOF_COUNT_READER
         'the observer preserves the reason for the count failure'
 }
 
+# FD 3 holds both ends just for startup, and FD 4 is this test's reader.
+# The caller scopes both redirections to this function. Returning closes the
+# last reader while the real monitor is writing to the full pipe.
+close_progress_reader_during_write() {
+    local fifo=$1 log=$2 worker=$3 result=$4 scenario=$5
+    local ready='' call='' descriptor='' size='' attempt
+    {
+        printf 'ready\n' || exit 70
+        exec bash "${MONITOR}" "${log}" "${worker}" "${result}" video "${scenario}"
+    } >"${fifo}" 3>&- 4<&- &
+    ACTIVE_MONITOR=$!
+    LC_ALL=C IFS= read -r -n 6 -t 5 -u 4 ready && builtin test "${ready}" = ready || return 74
+    exec 3>&- || return 74
+    # Read the public pair as bounded bytes, then fill the same FIFO through a
+    # separate nonblocking description. The monitor keeps its blocking stdout.
+    # FD 4 stays open without further reads until this function returns.
+    python3 -IB - "${fifo}" <<'PY_FILL_PROGRESS_FIFO' || return "$?"
+import fcntl
+import os
+import select
+import sys
+import time
+
+try:
+    deadline = time.monotonic() + 5.0
+    data = b''
+    while data.count(b'\n') < 2:
+        if len(data) == 128:
+            raise SystemExit(65)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([4], [], [], remaining)[0]:
+            raise SystemExit(75)
+        chunk = os.read(4, 128 - len(data))
+        if not chunk:
+            raise SystemExit(65)
+        data += chunk
+    percent, label, _ = data.split(b'\n', 2)
+    if not (1 <= len(percent) <= 3 and percent.isdigit() and int(percent) <= 100
+            and label == b'# Analyzing the webpage...'):
+        raise SystemExit(65)
+
+    flags = os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(sys.argv[1], flags), 'wb', buffering=0) as fill:
+        if not os.path.samestat(os.fstat(4), os.fstat(fill.fileno())):
+            raise OSError
+        budget = fcntl.fcntl(fill, fcntl.F_GETPIPE_SZ)
+        for block in (bytes(min(4096, budget)), b'x'):
+            while True:
+                try:
+                    written = os.write(fill.fileno(), block)
+                except BlockingIOError:
+                    break
+                if written <= 0 or written > budget:
+                    raise OSError
+                budget -= written
+except OSError:
+    raise SystemExit(74) from None
+PY_FILL_PROGRESS_FIFO
+    # Fedora x86_64 write(2) is syscall 1. Its first operand is the descriptor
+    # and its third is the byte count. Only the test's own, unreaped child is
+    # eligible. Neither process memory nor syscall arguments are reported.
+    for ((attempt = 0; attempt <= 300; attempt++)); do
+        if ((attempt > 0)); then
+            sleep 0.01 || return 74
+        fi
+        # shellcheck disable=SC2310 # This predicate distinguishes a departed child from a failed read.
+        process_is_running "${ACTIVE_MONITOR}" || return 66
+        if ! { IFS=' ' read -r call descriptor _ size _ <"/proc/${ACTIVE_MONITOR}/syscall"; } 2>/dev/null; then
+            # shellcheck disable=SC2310 # Recheck the same unreaped child after a procfs read failure.
+            process_is_running "${ACTIVE_MONITOR}" || return 66
+            return 74
+        fi
+        if [[ ${call} == 1 && ${descriptor} =~ ^0x[0-9a-f]{1,8}$ &&
+            ${size} =~ ^0x[0-9a-f]*[1-9a-f][0-9a-f]*$ &&
+            /proc/${ACTIVE_MONITOR}/fd/$((descriptor)) -ef /dev/fd/4 ]]; then
+            return 0
+        fi
+    done
+    return 75
+}
+
 test_monitor_reader_lifecycle() {
     local partial_capture_lines pipe_log pipe_result pipe_scenario_dir
     local pipe_status pipe_worker reader_value_count
@@ -490,30 +571,49 @@ test_monitor_reader_lifecycle() {
     assert_file_has_line "${CAPTURE_FILE}" '# Download ended before the final file was confirmed.' \
         'early cleanup lets the monitor finish observing its worker'
 
-    # Closing the Zenity side of the pipe must end the monitor normally instead of
-    # leaking a SIGPIPE status to the GUI pipeline.
-    pipe_scenario_dir="${TEST_ROOT}/closed-progress-pipe"
+    # Close the only reader with a nonempty write in flight, then inspect the
+    # monitor's own wait status while the download worker is still running.
+    pipe_scenario_dir=$(mktemp -d --tmpdir="${TEST_ROOT}" 'closed-progress-pipe.XXXXXXXX') || return
     pipe_log="${pipe_scenario_dir}/download.log"
     pipe_result="${pipe_scenario_dir}/result.txt"
-    mkdir -p -- "${pipe_scenario_dir}"
     : >"${pipe_log}"
+    mkfifo -- "${pipe_scenario_dir}/progress"
     sleep 300 &
     ACTIVE_WORKER=$!
     pipe_worker=${ACTIVE_WORKER}
     pipe_status=0
-    set +e
-    # The positional parameters are intentionally expanded by the inner Bash.
-    # shellcheck disable=SC2016
-    timeout --signal=TERM --kill-after=1s 5s \
-        bash -o pipefail -c '
-            bash "$1" "$2" "$3" "$4" video "$5" | head -n 2 >/dev/null
-        ' bash "${MONITOR}" "${pipe_log}" "${pipe_worker}" "${pipe_result}" \
-        "${pipe_scenario_dir}"
-    pipe_status=$?
-    set -e
+    # FD 3 and FD 4 deliberately open the same FIFO for the startup handshake.
+    # shellcheck disable=SC2094,SC2310 # The probe returns distinct protocol and observation failures.
+    close_progress_reader_during_write "${pipe_scenario_dir}/progress" "${pipe_log}" "${pipe_worker}" \
+        "${pipe_result}" "${pipe_scenario_dir}" 3<>"${pipe_scenario_dir}/progress" 4<"${pipe_scenario_dir}/progress" \
+        || pipe_status=$?
+    if ((pipe_status != 0)); then
+        local observed_exit=unobserved
+        if [[ -n ${ACTIVE_MONITOR} ]]; then
+            # shellcheck disable=SC2310 # No wait intervals or rescue before the first verdict.
+            poll_child_exit "${ACTIVE_MONITOR}" 0 && observed_exit=${WAITED_PROCESS_STATUS}
+        fi
+        case ${pipe_status} in
+            65) fail "closed progress reader received an incomplete or invalid first update (monitor ${observed_exit})" ;;
+            66) fail "monitor exited before a pending write to the progress reader (monitor ${observed_exit})" ;;
+            75) test_error "could not observe the closed-pipe precondition within its bound (monitor ${observed_exit})" ;;
+            *) test_error "could not inspect the closed progress pipe (probe ${pipe_status}, monitor ${observed_exit})" ;;
+        esac
+    fi
+    wait_for_process_exit "${ACTIVE_MONITOR}" 'monitor with closed progress reader'
+    assert_equals 0 "${WAITED_PROCESS_STATUS}" 'closed progress pipe exits normally'
+
+    # The monitor may exit cleanly even if its test worker has already stopped.
+    # Check the owner's running jobs before sending any cleanup signal.
+    local running_jobs='' worker_exit=unobserved
+    running_jobs=$(builtin jobs -pr) \
+        || test_error 'could not observe the worker after the progress reader closed'
+    if [[ $'\n'${running_jobs}$'\n' != *$'\n'"${pipe_worker}"$'\n'* ]]; then
+        # shellcheck disable=SC2310 # A zero-interval probe can collect an already terminated worker.
+        poll_child_exit "${pipe_worker}" 0 && worker_exit=${WAITED_PROCESS_STATUS}
+        test_error "closed progress reader lost its worker fixture (worker ${worker_exit})"
+    fi
     stop_process_bounded "${pipe_worker}"
-    assert_equals '0' "${pipe_status}" \
-        "closed progress pipe exits normally (status ${pipe_status})"
 
     # A partial record must be retained until its terminating newline arrives.
     start_scenario partial-progress-record audio
