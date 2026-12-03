@@ -9,7 +9,7 @@
 # Caller-owned globals: declare names without assigning values or changing
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
-    TEST_ROOT GUI_UNDER_TEST OUTPUT_DIR \
+    TEST_ROOT TEST_ROOT_FD GUI_UNDER_TEST OUTPUT_DIR \
     PROJECT_DIR MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARG_LOG MOCK_ARIA2_ARG_LOG MOCK_PLAN_ARG_LOG \
     ASSERT_STDOUT ASSERT_STDERR ASSERT_OUTPUT \
@@ -593,12 +593,103 @@ assert_youtube_hls_remux_input() {
     builtin test "${output_codec}" = copy || fail "${label}: FFmpeg output must use stream copy"
 }
 
+# Each phase observes the result record directly below the admitted test root.
+# A broken link still occupies the name. An inspection error has its own status.
+assert_hls_race_result_absent() {
+    (($# == 2)) || test_error 'assert_hls_race_result_absent requires a path and label.'
+    local path=$1 label=$2 status=0
+    python3 -IB - "${path}" "${TEST_ROOT_FD}" <<'PY_RACE_RESULT' || status=$?
+import os
+import sys
+
+parent, name = os.path.split(sys.argv[1])
+try:
+    root = int(sys.argv[2])
+    if not name or not os.path.samestat(os.stat(parent, follow_symlinks=False), os.fstat(root)):
+        raise SystemExit(2)
+    try:
+        os.stat(name, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        raise SystemExit(0)
+except (OSError, ValueError):
+    raise SystemExit(2) from None
+raise SystemExit(3)
+PY_RACE_RESULT
+    case ${status} in
+        0) ;;
+        3) fail "${label}" ;;
+        *) test_error 'Cannot inspect the HLS result name.' ;;
+    esac
+}
+
+# Pin the retained transaction object across the unrelated run. Only the two
+# short-lived observers open its private reference and inspect the mock bytes.
+assert_retained_mock_hls_remux() {
+    (($# == 3)) || test_error 'assert_retained_mock_hls_remux requires a path, reference and label.'
+    local path=$1 reference=$2 label=$3 status=0
+    python3 -IB - "${path}" "${reference}" <<'PY_RETAINED_REMUX' || status=$?
+import os
+import stat
+import sys
+
+path, reference = sys.argv[1:]
+expected = b"mock remuxed media payload\n"
+
+
+def compare_bytes(fd):
+    offset = 0
+    while True:
+        chunk = os.pread(fd, len(expected) + 1 - offset, offset)
+        if not chunk:
+            return 0 if offset == len(expected) else 3
+        if chunk != expected[offset:offset + len(chunk)]:
+            return 3
+        offset += len(chunk)
+
+
+status = 2
+try:
+    try:
+        named = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        parent = os.stat(os.path.dirname(path), follow_symlinks=False)
+        if stat.S_ISDIR(parent.st_mode):
+            status = 3
+    else:
+        held = os.stat(reference, follow_symlinks=False)
+        if not stat.S_ISREG(named.st_mode):
+            status = 3
+        elif stat.S_ISREG(held.st_mode):
+            if not os.path.samestat(named, held):
+                status = 3
+            else:
+                descriptor = os.open(reference, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if os.path.samestat(held, os.fstat(descriptor)):
+                        status = compare_bytes(descriptor)
+                finally:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        status = 4 if status == 3 else 2
+except OSError:
+    status = 2
+raise SystemExit(status)
+PY_RETAINED_REMUX
+    case ${status} in
+        0) ;;
+        3) fail "${label}" ;;
+        4) fail "${label}"$'\nTEST ERROR: Cannot close the retained HLS remux.' ;;
+        *) test_error 'Cannot verify the retained HLS remux.' ;;
+    esac
+}
+
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
-    local hls_mkv_source_result hls_publish_collision_result
+    local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
-    local oversized_hls_duration youtube_hls_failed_result
+    local oversized_hls_duration youtube_hls_failed_result activity_logs
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
     local -a youtube_hls_arguments youtube_hls_ffmpeg_arguments
@@ -609,7 +700,9 @@ test_mock_engine_youtube_hls() {
     # Live refusal applies before the Firefox profile can start a media child.
     prepare_argument_log 'youtube-hls-live-refusal'
     youtube_hls_result="${TEST_ROOT}/youtube-hls-live-result.txt"
-    youtube_hls_ffmpeg_args="${TEST_ROOT}/youtube-hls-live-ffmpeg.bin"
+    youtube_hls_ffmpeg_args=$(mktemp --tmpdir="${TEST_ROOT}" 'youtube-hls-live-ffmpeg.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the live HLS FFmpeg activity log.'
+    activity_logs=$(capture_empty_mock_logs "${youtube_hls_ffmpeg_args}") || exit "$?"
     assert_status 65 'YouTube HLS live refuses private external downloading' \
         env MOCK_PLAN_IS_LIVE=true MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
         "${PROJECT_DIR}/download-video.sh" \
@@ -619,8 +712,9 @@ test_mock_engine_youtube_hls() {
         -- 'https://www.youtube.com/watch?v=synthetic-live'
     assert_text_contains "${ASSERT_OUTPUT}" '[HLS_LIVE_UNSAFE]' \
         'YouTube HLS live refusal diagnostic'
-    [[ ! -e ${youtube_hls_result} && ! -e ${youtube_hls_ffmpeg_args} ]] \
-        || fail 'Refused live HLS launched FFmpeg or published a result.'
+    [[ ! -e ${youtube_hls_result} ]] || fail 'Refused live HLS launched FFmpeg or published a result.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'Refused live HLS launched FFmpeg or published a result.' "${youtube_hls_ffmpeg_args}"
 
     # Scenario: authenticated YouTube HLS profile.
     prepare_argument_log 'youtube-hls-engine'
@@ -700,6 +794,7 @@ test_mock_engine_youtube_hls() {
     printf 'preserve existing MKV\n' >"${hls_existing_target}"
     hls_collision_result="${TEST_ROOT}/youtube-hls-collision-result.txt"
     prepare_argument_log 'youtube-hls-existing-target'
+    activity_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}") || exit "$?"
     assert_status 1 'YouTube HLS refuses an existing MKV before transfer' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
@@ -713,8 +808,10 @@ test_mock_engine_youtube_hls() {
         'existing YouTube HLS MKV diagnostic'
     [[ ! -e ${hls_collision_result} ]] \
         || fail 'An HLS target collision published a result file.'
-    [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mp4" && ! -s ${MOCK_POST_CALL_LOG} ]] \
+    [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'An HLS target collision started a transfer before admission.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'An HLS target collision started a transfer before admission.' "${MOCK_POST_CALL_LOG}"
     rm -f -- "${hls_existing_target}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
     # yt-dlp can already expose the repaired HLS artifact with an MKV suffix.
@@ -762,6 +859,8 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_publish_collision_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-publication-race'
+    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+        'An HLS publication race published a result file.'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'preserve racing MKV destination' \
         'racing YouTube HLS destination is not overwritten'
@@ -775,7 +874,13 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         "The verified remuxed MKV was retained at: ${hls_publish_collision_temps[0]}" \
         'publication race reports the retained remux path'
-    touch -d '2 days ago' -- "${hls_publish_collision_temps[0]}"
+    retained_reference="${TEST_ROOT}/private-retained-hls-remux"
+    ln -PT -- "${hls_publish_collision_temps[0]}" "${retained_reference}" >/dev/null 2>&1 \
+        || test_error 'Cannot retain the HLS remux for comparison.'
+    assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
+        'The HLS publication race did not retain the verified remux.'
+    LC_ALL=C touch -h -d '2 days ago' -- "${retained_reference}" 2>/dev/null \
+        || test_error 'Cannot age the retained HLS remux for the next session.'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
     prepare_argument_log 'retained-hls-remux-survives-next-session'
     assert_status 0 'explicitly retained HLS remux survives the next session' \
@@ -783,10 +888,11 @@ test_mock_engine_youtube_hls() {
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=retained-hls-remux'
-    [[ -f ${hls_publish_collision_temps[0]} ]] \
-        || fail 'A later session deleted an explicitly retained HLS remux.'
-    [[ ! -e ${hls_publish_collision_result} ]] \
-        || fail 'An HLS publication race published a result file.'
+    assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
+        'The next session did not preserve the retained HLS remux.'
+    rm -- "${retained_reference}" 2>/dev/null || test_error 'Cannot release the retained HLS remux reference.'
+    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+        'An unrelated session created the previous HLS result file.'
     rm -f -- \
         "${hls_publish_collision_result}" \
         "${hls_publish_collision_temps[@]}" \
