@@ -338,9 +338,18 @@ assert_installed_rpm_fusion_release() {
     ((comparison < 2)) || test_error "${label}: cannot compare installed-release queries (command status ${actual})."
     ((comparison == 0)) || fail "${label}: expected one query for the installed RPM Fusion release."
     if ((expected == 65)); then
-        assert_file_has_line "${capture}/stderr" \
+        # The private stderr capture belongs to the completed test command.
+        # A failed read and a successful search with no matching line differ.
+        comparison=0
+        # shellcheck disable=SC2310 # The helper returns its one grep command's status.
+        _file_has_exact_line "${capture}/stderr" \
             "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
-            "${label}: installed-release refusal reason"
+            2>/dev/null || comparison=$?
+        case ${comparison} in
+            0) ;;
+            1) fail "${label}: expected the installed-release refusal reason on stderr." ;;
+            *) test_error "${label}: cannot inspect the installed-release stderr (command status ${actual}, reader status ${comparison})." ;;
+        esac
     fi
 }
 
