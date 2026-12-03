@@ -453,23 +453,30 @@ helper, pid, expected = sys.argv[1:]
 spec = importlib.util.spec_from_file_location('mock_stop_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+status = 70
 try:
-    if re.fullmatch(r'[1-9][0-9]*', pid) is None:
-        sys.exit(70)
-    numeric_pid = int(pid)
-    for attempt in range(2):
-        try:
-            row = module.current_process(numeric_pid)
-            break
-        except (ProcessLookupError, InterruptedError):
-            if attempt:
-                raise
-    if row is None or row['start'] != int(expected) or module.threads_are_quiescent(numeric_pid, row):
-        sys.exit(0)
-    # Reserve a distinct status for a confirmed live generation.
-    sys.exit(10)
+    if re.fullmatch(r'[1-9][0-9]*', pid) is not None:
+        numeric_pid = int(pid)
+        for attempt in range(2):
+            try:
+                row = module.current_process(numeric_pid)
+                break
+            except (ProcessLookupError, InterruptedError):
+                if attempt:
+                    raise
+        # Reserve a distinct status for a confirmed live generation.
+        status = 0 if (row is None or row['start'] != int(expected)
+                       or module.threads_are_quiescent(numeric_pid, row)) else 10
 except (OSError, ValueError, IndexError):
-    sys.exit(70)
+    pass
+finally:
+    try:
+        module.close_utilities()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if status == 70 else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
+        status = 70
+sys.exit(status)
 PY_MOCK_STOP
         then
             return 0
@@ -627,37 +634,46 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + token.encode()
 failed = False
-for identity in identities:
-    if not identity:
-        continue
-    pid, start = map(int, identity.split(':'))
-    descriptor = None
+try:
+    for identity in identities:
+        if not identity:
+            continue
+        pid, start = map(int, identity.split(':'))
+        descriptor = None
+        try:
+            try:
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            row = module.current_process(pid)
+            if row is None or row['start'] != start or module.threads_are_quiescent(pid, row):
+                continue
+            # A numeric identity alone never authorizes rescue of an unmarked task.
+            if not module.token_process_is_live(pid, marker):
+                if module.same_process(pid, row):
+                    failed = True
+                continue
+            if not module.same_process(pid, row):
+                continue
+            try:
+                signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
+            except ProcessLookupError:
+                pass
+        except (OSError, ValueError, IndexError):
+            failed = True
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    if failed:
+        print('FAIL: mock rescue could not authenticate every live identity.', file=sys.stderr)
+finally:
     try:
-        try:
-            descriptor = os.pidfd_open(pid)
-        except ProcessLookupError:
-            continue
-        row = module.current_process(pid)
-        if row is None or row['start'] != start or module.threads_are_quiescent(pid, row):
-            continue
-        # A numeric identity alone never authorizes rescue of an unmarked task.
-        if not module.token_process_is_live(pid, marker):
-            if module.same_process(pid, row):
-                failed = True
-            continue
-        if not module.same_process(pid, row):
-            continue
-        try:
-            signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
-        except ProcessLookupError:
-            pass
-    except (OSError, ValueError, IndexError):
+        module.close_utilities()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if failed else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
         failed = True
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 if failed:
-    print('FAIL: mock rescue could not authenticate every live identity.', file=sys.stderr)
     sys.exit(70)
 PY_MOCK_SIGNAL
 }

@@ -2391,6 +2391,7 @@ spec = importlib.util.spec_from_file_location('real_mock_observer', os.fsdecode(
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 current_process = module.current_process
+close_utilities = module.close_utilities
 threads_are_quiescent = module.threads_are_quiescent
 same_process = module.same_process
 def token_process_is_live(pid, marker):
@@ -2435,6 +2436,75 @@ def token_process_is_live(pid, marker):
                 self.assertIsNone(process.poll())
         self.assertEqual(attempt(PROJECT, marker, start).returncode, 0)
         self.assertEqual(process.wait(timeout=3), -signal.SIGTERM)
+
+    def test_mock_wait_and_signal_include_utility_shutdown_in_their_verdict(self):
+        fixture = self.root / 'checked-shutdown'
+        (fixture / 'tests').mkdir(parents=True)
+        (fixture / 'tests/process-observer.py').write_text("""import atexit
+import errno
+import os
+
+active = False
+
+def record(event):
+    with open(os.environ['MOCK_UTILITY_RECEIPT'], 'a', encoding='ascii') as proof:
+        print(event, file=proof)
+
+def current_process(pid):
+    global active
+    active = True
+    if type(pid) is not int:
+        record('invalid PID type')
+        raise ValueError('expected an integer PID')
+    record(f'stat {pid}')
+    if os.environ['MOCK_UTILITY_FAILURE'] in ('query', 'both'):
+        raise PermissionError(errno.EACCES, 'private synthetic query')
+    return None
+
+def close_utilities():
+    global active
+    if active:
+        active = False
+        record('close')
+        if os.environ['MOCK_UTILITY_FAILURE'] in ('close', 'both'):
+            raise OSError(errno.ENOSPC, 'private synthetic shutdown')
+
+atexit.register(close_utilities)
+""", encoding='utf-8')
+        process = subprocess.Popen(['sleep', '30'])
+        self.processes.append(process)
+        script = """source "$1/tests/lib/assert.sh" || exit 5
+source "$1/tests/lib/mock-common.sh" || exit 5
+PROJECT_DIR=$2
+if [[ $3 == signal ]]; then
+    TEST_PROCESS_IDENTITIES=("$4:1")
+    signal_test_processes TERM
+else
+    wait_for_mock_process_to_stop "$4" 1 2 probe
+fi
+"""
+        authentication = b'FAIL: mock rescue could not authenticate every live identity.\n'
+        unknown = b'FAIL: probe: process observation is incomplete\n'
+        for route in ('wait', 'signal'):
+            for fault in ('clean', 'query', 'close', 'both'):
+                with self.subTest(route=route, fault=fault):
+                    receipt = self.root / f'{route}-{fault}.calls'
+                    environment = dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=self.token,
+                                       MOCK_UTILITY_RECEIPT=str(receipt), MOCK_UTILITY_FAILURE=fault)
+                    run = subprocess.run(['bash', '-c', script, 'test', str(PROJECT), str(fixture), route,
+                                          str(process.pid)], env=environment, capture_output=True, timeout=5)
+                    self.assertEqual(receipt.read_text(encoding='ascii'), f'stat {process.pid}\nclose\n')
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(run.returncode, 0 if fault == 'clean' else 1 if route == 'wait' else 70)
+                    self.assertEqual(run.stdout, b'')
+                    notices = authentication if route == 'signal' and fault in ('query', 'both') else b''
+                    if fault == 'close':
+                        notices += b'FAIL: mock process observer shutdown failed.\n'
+                    if fault == 'both':
+                        notices += b'FAIL: mock process observer shutdown also failed.\n'
+                    if route == 'wait' and fault != 'clean':
+                        notices += unknown
+                    self.assertEqual(run.stderr, notices)
 
     def wait_file(self, name, process):
         path = self.root / name
