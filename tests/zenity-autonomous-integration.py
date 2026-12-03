@@ -745,7 +745,14 @@ class IsolatedCampaignTests(unittest.TestCase):
                 self.assertFalse(summary['passed'])
                 self.assertEqual(summary['campaign'], manifest['campaign'])
                 self.assertEqual([entry['label'] for entry in manifest['admissions']], labels)
-                if failure != 'interrupted':
+                if failure == 'interrupted':
+                    self.assertTrue(not reads, 'Interrupted launch reached worker evidence')
+                    self.assertTrue(summary['failure'] == dict(phase='worker', category='InterruptedError'),
+                                    'Interrupted launch lost its original failure')
+                    self.assertTrue(summary['first_failed_trial'] is None, 'Interrupted launch reported a worker result')
+                    self.assertFalse(any('code' in row for row in summary['trials']),
+                                     'A trial reported a status before the first worker returned')
+                else:
                     first = dict(label='success', code=1)
                     if failure == 'scenario':
                         first['report'] = 'success/export/summary.json'
