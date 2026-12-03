@@ -477,6 +477,9 @@ if [[ -n ${MOCK_OUTPUT_DIR:-} ]]; then
     for output_argument in "$@"; do
         if [[ ${output_previous} == --output ]]; then
             effective_template=${output_argument%/*}
+            # The engine emits this constant template for a literal dollar in a directory.
+            literal_dollar_template='%(id&$|$)s'
+            effective_template=${effective_template//"${literal_dollar_template}"/'$'}
             export MOCK_OUTPUT_DIR=${effective_template//%%/%}
             break
         fi

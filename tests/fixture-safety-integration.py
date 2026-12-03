@@ -6,6 +6,7 @@ Every filesystem target is synthetic; no test cleans a real checkout path.
 """
 
 import errno
+import json
 import os
 from pathlib import Path
 import signal
@@ -327,6 +328,41 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         finally:
             if directory.is_dir():
                 directory.chmod(0o700)
+
+    def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
+        factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
+        marker = "<<'EOF_YTDLP'\n"
+        self.assertEqual(factory.count(marker), 1)
+        body, end, _ = factory.split(marker, 1)[1].partition('\nEOF_YTDLP\n')
+        self.assertTrue(end)
+        escaped_dollar = '%(id&$|$)s'
+        names = (
+            ('plain %', 'plain %%'), ('$VAR', escaped_dollar + 'VAR'),
+            ('%$VAR$', '%%' + escaped_dollar + 'VAR' + escaped_dollar),
+            ('literal %(id&$|$)s', 'literal %%(id&' + escaped_dollar + '|' + escaped_dollar + ')s'),
+        )
+        for index, (name, escaped_name) in enumerate(names):
+            with self.subTest(name=name):
+                output = self.base / name
+                output.mkdir()
+                receipt = self.base / f'plan-{index}.calls'
+                capture = self.base / f'plan-{index}.nul'
+                template = str(self.base / escaped_name / '%(title)s.%(ext)s')
+                args = ['--ignore-config', '--output', template, '--dump-single-json']
+                result = subprocess.run(
+                    ['bash', '-c', body, 'mock-ytdlp', *args], cwd=self.checkout,
+                    env=dict(self.environment, YTDLP_NO_PLUGINS='1', VAR='must-not-expand',
+                             MOCK_OUTPUT_DIR=str(output), MOCK_PLAN_ARG_LOG=str(capture),
+                             MOCK_PLAN_CALL_LOG=str(receipt), MOCK_ARG_LOG=str(self.base / 'unused.nul'),
+                             MOCK_POST_CALL_LOG=str(self.base / 'unused.calls')),
+                    capture_output=True, timeout=5, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b'')
+                self.assertEqual(receipt.read_bytes(), b'call\n')
+                self.assertEqual(capture.read_bytes(), b''.join(os.fsencode(arg) + b'\0' for arg in args))
+                self.assertEqual(json.loads(result.stdout)['requested_downloads'][0]['filename'],
+                                 str(output / 'Mock media [abc123].webm'))
 
     def test_mock_ytdlp_assertions_use_effective_options(self):
         merge = b'--merge-output-format'
