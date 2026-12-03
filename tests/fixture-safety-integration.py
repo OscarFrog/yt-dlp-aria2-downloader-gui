@@ -364,6 +364,96 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(json.loads(result.stdout)['requested_downloads'][0]['filename'],
                                  str(output / 'Mock media [abc123].webm'))
 
+    def test_mock_ffprobe_binds_sections_to_the_probe_option(self):
+        factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
+        marker = "<<'EOF_FFPROBE'\n"
+        self.assertEqual(factory.count(marker), 1)
+        body, end, _ = factory.split(marker, 1)[1].partition('\nEOF_FFPROBE\n')
+        self.assertTrue(end)
+        summary = 'format=start_time,duration:stream=codec_type:stream_disposition=attached_pic'
+        packet = 'packet=pts_time,dts_time,duration_time'
+        plain_duration = 'default=noprint_wrappers=1:nokey=1'
+        intervals = ['-read_intervals', '11.000000%']
+        packets = ['-show_packets', '-show_entries', packet, '-of', 'json']
+        summary_args = ['-show_entries', summary, '-of', 'json']
+        timing = {'start_time': '0.000000', 'duration': '120.000000'}
+        streams = [{'codec_type': kind, 'disposition': {'attached_pic': 0}} for kind in ('video', 'audio')]
+        summary_data = {'streams': streams, 'format': timing}
+        video_data = {'packets': [{'pts_time': '12.5', 'dts_time': '12.5', 'duration_time': '0.500000'}]}
+        audio_data = {'packets': [{'pts_time': '14.5', 'dts_time': '14.5', 'duration_time': '0.500000'}]}
+        valid = (
+            (['-v', 'error', *summary_args], summary_data, True),
+            (['-of', 'json', '-show_entries', summary, '-loglevel', 'warning'], summary_data, True),
+            (['-show_entries', 'format=duration', '-of', plain_duration], b'120.000000\n', True),
+            (['-select_streams', 'v:0', '-show_entries', 'stream=index', '-of', 'csv=p=0'], b'0\n', True),
+            (['-show_entries', 'format=start_time,duration', '-of', 'json'], {'format': timing}, False),
+            ([*intervals, '-select_streams', 'V:0', *packets], video_data, False),
+            (['-read_intervals', '11%', '-select_streams', 'a:0', *packets], audio_data, False),
+        )
+        invalid = (
+            (['-v', *summary_args], 1, 'Invalid FFprobe log level in mock probe.'),
+            (['-select_streams', *summary_args], 64, 'Expected one supported FFprobe stream selector.'),
+            (['-show_entries', summary, '-of', 'csv'], 64, 'Expected JSON output for the mock FFprobe section request.'),
+            (['-show_entries', summary, '-show_entries', 'format=duration'], 64, 'Expected one nonempty FFprobe section request.'),
+            (['-read_intervals', '-show_entries', *summary_args], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
+            ([*intervals, *summary_args], 64, 'Unexpected packet or stream restriction in mock FFprobe request.'),
+            (['-show_entries', 'format=duration', '-of', 'json'], 64, 'Expected plain duration output for the mock FFprobe request.'),
+            (['-read_intervals', 'pas-un-temps', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
+            (['-read_intervals', '11%+1', '-select_streams', 'V:0', *packets], 64, 'Expected one decimal FFprobe interval extending to EOF.'),
+            ([*intervals, '-select_streams', '-show_entries', *packets], 64, 'Expected one supported FFprobe stream selector.'),
+            ([*intervals, '-select_streams', 'v:0', *packets], 64, 'Expected packets from one selected media stream to EOF.'),
+            (['-select_streams', 'a:0', *packets], 64, 'Expected packets from one selected media stream to EOF.'),
+            ([*intervals, '-select_streams', 'V:0', *packets[1:]], 64, 'Expected packets from one selected media stream to EOF.'),
+            (['-show_entries', 'other=field', '-of', 'json'], 64, 'Unsupported mock FFprobe section request.'),
+            (['-of', '', *summary_args], 64, 'Expected one nonempty FFprobe output format.'),
+            ([*summary_args, '-of', 'json'], 64, 'Expected one nonempty FFprobe output format.'),
+            (['-show_entries', summary, '-select_streams'], 64, 'Incomplete mock FFprobe request.'),
+        )
+        media = self.base / 'control.wav'
+        media.write_bytes(b'owned media probe fixture')
+        backup = self.base / 'control.wav.before-swap'
+        clean = {k: v for k, v in self.environment.items()
+                 if k != 'MOCK_ARG_LOG' and not k.startswith(('MOCK_FFPROBE_', 'MOCK_NETWORK_'))}
+        settings = dict(clean, MOCK_FFPROBE_VIDEO_TAIL_PTS='12.5', MOCK_FFPROBE_AUDIO_TAIL_PTS='14.5')
+        for i, (options, expected, captured) in enumerate(valid):
+            with self.subTest(valid=options):
+                capture = self.base / f'valid-{i}.nul'
+                args = [*options, str(media)]
+                result = subprocess.run(
+                    ['bash', '-c', body, 'mock-ffprobe', *args], cwd=self.checkout,
+                    env=dict(settings, MOCK_FFPROBE_ARG_LOG=str(capture)), capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b'')
+                if isinstance(expected, bytes):
+                    self.assertEqual(result.stdout, expected)
+                else:
+                    # Python equates the JSON boolean false and the integer 0.
+                    self.assertEqual(
+                        json.dumps(json.loads(result.stdout), sort_keys=True),
+                        json.dumps(expected, sort_keys=True),
+                    )
+                if captured:
+                    self.assertEqual(capture.read_bytes(), b''.join(os.fsencode(arg) + b'\0' for arg in args))
+                else:
+                    self.assertFalse(os.path.lexists(capture))
+        for i, (options, code, message) in enumerate(invalid):
+            with self.subTest(invalid=options):
+                capture = self.base / f'refused-{i}.nul'
+                mutation = self.base / f'mutation-{i}'
+                result = subprocess.run(
+                    ['bash', '-c', body, 'mock-ffprobe', str(media), *options], cwd=self.checkout,
+                    env=dict(settings, MOCK_FFPROBE_ARG_LOG=str(capture), MOCK_NETWORK_REPLACE_AT_PROBE='1',
+                             MOCK_NETWORK_MUTATION_MARKER=str(mutation)), capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, (message + '\n').encode('ascii'))
+                self.assertEqual(result.stdout, b'')
+                self.assertFalse(os.path.lexists(capture))
+                self.assertFalse(os.path.lexists(mutation))
+                self.assertFalse(os.path.lexists(backup))
+                self.assertEqual(media.read_bytes(), b'owned media probe fixture')
+
     def test_mock_ytdlp_assertions_use_effective_options(self):
         merge = b'--merge-output-format'
         report = b'post_process:progress'
