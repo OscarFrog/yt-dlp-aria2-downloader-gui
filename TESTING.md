@@ -736,7 +736,16 @@ status, and reports infrastructure status 70 on cleanup failure after a
 successful run. A supervisor that cannot confirm shutdown keeps its logs.
 The startup stress records monotonic failure time, barrier states and the
 fixture parent/child procfs state before watchdog rescue. A timeout remains a
-failure even if that rescue succeeds. The GUI progress mock similarly retains
+failure even if that rescue succeeds. The runner signal fixtures close their
+shared identity observer before reporting success. The private runner
+controllers then remove their temporary directory. Each release is attempted
+and its failure remains visible alongside any earlier error.
+The run-all signal integration shell fixture checks its private directory
+and parent identities before removal. It verifies absence under that same
+parent afterwards. Its EXIT trap preserves an earlier controller status and
+returns infrastructure status 70 when removal or observation fails after a
+successful run.
+The GUI progress mock similarly retains
 only allowlisted failure categories before removing its private logs; it does
 not expose raw requests or replace the original exit status.
 Provisional supervision precedes every

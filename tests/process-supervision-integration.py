@@ -1366,44 +1366,132 @@ class ObservationFailureTests(unittest.TestCase):
                         child.kill()
                         child.wait(timeout=2)
 
+    def test_run_all_signal_fixture_exit_includes_directory_removal(self):
+        script = PROJECT / 'tests/run-all-signal-integration.sh'
+        worker = '''#!/usr/bin/bash
+set -eu
+if [[ $# == 5 && $1 == -I && $2 == -B && $3 == - && ${4%/*} == "$TMPDIR" ]]; then
+    phase=before
+    [[ -n $5 ]] || phase=admit
+    [[ ! -f $ROOT_PATH ]] || phase=after
+    printf '%s\\n' "$phase" >>"$EVENTS"
+    if [[ $phase == admit ]]; then
+        printf '%s' "$4" >"$ROOT_PATH.initial"
+        case $REMOVAL in
+            initial-missing) /usr/bin/rmdir -- "$4"; printf '%s\\n' removed-before-inspection >>"$EVENTS" ;;
+            invalid-admission) printf '%s\\n' injected-absence >>"$EVENTS"; printf '%s\\n' absent; exit 0 ;;
+        esac
+    fi
+    if [[ $phase == after && $REMOVAL == unobservable ]]; then
+        printf '%s\\n' 'controlled directory observation refusal' >&2
+        exit 70
+    fi
+    exec /usr/bin/python3 "$@"
+fi
+[[ $# == 3 && $1 == -I && $2 == -B && $3 == - ]] || exit 91
+/usr/bin/cat >/dev/null
+printf 'worker\\n' >>"$EVENTS"
+exit "$BODY_STATUS"
+'''
+        remove = '''#!/usr/bin/bash
+set -eu
+[[ $# == 3 && $1 == -rf && $2 == -- && ${3%/*} == "$TMPDIR" && -d $3 && ! -L $3 ]] || exit 92
+printf 'remove\\n' >>"$EVENTS"
+printf '%s' "$3" >"$ROOT_PATH"
+case $REMOVAL in
+    clean) exec /usr/bin/rm "$@" ;;
+    refused) printf '%s\\n' 'private fixture diagnostic' >&2; exit 23 ;;
+    retained | unobservable) exit 0 ;;
+    *) exit 93 ;;
+esac
+'''
+        for result in (0, 73):
+            modes = ('clean', 'refused', 'retained', 'unobservable')
+            for mode in modes + (('initial-missing', 'invalid-admission') if result == 0 else ()):
+                with self.subTest(worker=result, removal=mode), tempfile.TemporaryDirectory() as name:
+                    root = Path(name)
+                    tools, scratch = root / 'bin', root / 'scratch'
+                    tools.mkdir()
+                    scratch.mkdir()
+                    for executable, text in (('python3', worker), ('rm', remove)):
+                        shim = tools / executable
+                        shim.write_text(text, encoding='ascii')
+                        shim.chmod(0o700)
+                    events, receipt = root / 'events', root / 'root-path'
+                    env = {'PATH': f'{tools}:/usr/bin:/bin', 'TMPDIR': str(scratch),
+                           'EVENTS': str(events), 'ROOT_PATH': str(receipt),
+                           'BODY_STATUS': str(result), 'REMOVAL': mode}
+                    answer = subprocess.run(['/usr/bin/bash', str(script)], env=env, capture_output=True, timeout=5)
+                    target = Path(os.fsdecode((root / 'root-path.initial').read_bytes()))
+                    refused_admission = {'initial-missing': 'removed-before-inspection', 'invalid-admission': 'injected-absence'}
+                    if mode in refused_admission:
+                        expected_events = ['admit', refused_admission[mode]]
+                        self.assertFalse(receipt.exists())
+                    else:
+                        expected_events = ['admit', 'worker', 'before', 'remove'] + ([] if mode == 'refused' else ['after'])
+                        self.assertEqual(os.fsdecode(receipt.read_bytes()), str(target))
+                    self.assertEqual(events.read_text(encoding='ascii').splitlines(), expected_events)
+                    self.assertEqual(target.parent, scratch)
+                    self.assertEqual(list(scratch.iterdir()), [] if mode in ('clean', 'initial-missing') else [target])
+                    self.assertEqual(answer.returncode, result if result else 0 if mode == 'clean' else 70)
+                    expected = {'clean': b'',
+                                'refused': b'Error: unable to remove run-all signal fixture (rm status 23).\n',
+                                'retained': b'Error: run-all signal fixture removal was not confirmed.\n',
+                                'unobservable': b'controlled directory observation refusal\n',
+                                'initial-missing': (b'Error: runner log directory observation failed (errno 2).\n'
+                                                    b'Error: run-all signal fixture cleanup lacks an admitted directory identity.\n'),
+                                'invalid-admission': b'Error: run-all signal fixture cleanup lacks an admitted directory identity.\n'}
+                    self.assertEqual(answer.stdout, b'')
+                    self.assertEqual(answer.stderr, expected[mode])
+
     def test_run_all_rescue_attempts_both_children_and_keeps_the_primary(self):
-        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text()
+        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text(encoding='utf-8')
         controller = source.split("<<'PY_CONTROLLER'\n", 1)[1].split('\nPY_CONTROLLER\n', 1)[0]
         [function] = [node for node in ast.parse(controller).body
                       if isinstance(node, ast.FunctionDef) and node.name == 'finish_case']
-        for previous, failed_poll in ((False, False), (True, False), (False, True), (True, True)):
-            with self.subTest(previous=previous, failed_poll=failed_poll):
+        cases = ((False, False, True, False), (True, False, True, False),
+                 (False, True, True, False), (True, True, True, False),
+                 (False, False, False, False), (False, False, False, True),
+                 (False, False, True, True), (True, True, True, True))
+        for previous, failed_poll, failed_rescue, failed_quit in cases:
+            with self.subTest(previous=previous, poll=failed_poll, rescue=failed_rescue, quit=failed_quit):
                 first = AssertionError('original functional failure')
                 poll_error = OSError(errno.EIO, 'controlled poll failure')
                 rescue_error = OSError(errno.EIO, 'controlled rescue failure')
-                rescue = mock.Mock(side_effect=[rescue_error, None])
+                shutdown_error = OSError(errno.ENOSPC, 'controlled shutdown failure')
+                rescue = mock.Mock(side_effect=[rescue_error if failed_rescue else None, None])
+                shutdown = mock.Mock(side_effect=shutdown_error if failed_quit else None)
                 runner = mock.Mock()
                 runner.poll.return_value = 0
                 if failed_poll:
                     runner.poll.side_effect = poll_error
-                namespace = {'sys': sys, 'terminate_if_needed': rescue}
+                namespace = {'sys': sys, 'terminate_if_needed': rescue,
+                             'identity_observer': SimpleNamespace(close_utilities=shutdown)}
                 exec(compile(ast.Module([function], []), str(PROJECT), 'exec'), namespace)
+                finish = namespace['finish_case']
+                if not callable(finish):
+                    self.fail('the extracted finish_case must be callable')
+                seen = None
                 try:
                     try:
                         if previous:
                             raise first
                     finally:
-                        namespace['finish_case'](runner, 'private-fixture', 7, 9)
+                        finish(runner, 'private-fixture', 7, 9)
                 except (AssertionError, OSError) as error:
-                    primary = first if previous else poll_error if failed_poll else rescue_error
-                    self.assertIs(error, primary)
-                    expected_notes = []
-                    if previous and failed_poll:
-                        expected_notes.append('Runner fixture cleanup failed: runner poll.')
-                    if previous or failed_poll:
-                        expected_notes.append('Runner fixture cleanup failed: descendant rescue.')
-                    self.assertEqual(getattr(error, '__notes__', []), expected_notes)
-                else:
-                    self.fail('cleanup accepted a failed rescue')
+                    seen = error
+                faults = [(label, error) for failed, label, error in (
+                    (previous, '', first), (failed_poll, 'runner poll', poll_error),
+                    (failed_rescue, 'descendant rescue', rescue_error),
+                    (failed_quit, 'observer shutdown', shutdown_error)) if failed]
+                self.assertIs(seen, faults[0][1] if faults else None)
+                self.assertEqual(getattr(seen, '__notes__', []),
+                                 [f'Runner fixture cleanup failed: {label}.' for label, _ in faults[1:]])
                 self.assertEqual(rescue.call_args_list, [mock.call(7, 'private-fixture'), mock.call(9, 'private-fixture')])
                 runner.kill.assert_not_called()
                 runner.wait.assert_not_called()
                 runner.stderr.close.assert_called_once_with()
+                shutdown.assert_called_once_with()
 
     def test_each_runner_oracle_propagates_unreadable_environment(self):
         # These names belong to the five fixture environments that launch the children.
@@ -1503,6 +1591,58 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertIs(type(running.call_args.args[0]), int)
                     killing.assert_not_called()
 
+    def test_runner_controllers_close_utilities_before_deciding_the_verdict(self):
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        prefixes = (('PY_STARTUP_STRESS', 'runner-startup-stress-'), ('PY_FINAL_TRANSITION', 'runner-final-transition-'),
+                    ('PY_STOPPED_IDENTITY', 'runner-stopped-identity-'), ('PY_SIGNAL_RESISTANT', 'runner-signal-resistant-'))
+        for tag, prefix in prefixes:
+            body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+            scope, = [node for node in ast.parse(body).body if isinstance(node, ast.With)]
+            # Keep the controller's actual resource boundary. Substitute only its child workload.
+            scope.body = ast.parse('work(temp_dir)').body
+            program = compile(ast.Module([scope], []), tag, 'exec')
+            cases = ((False, False, False), (False, False, True), (False, True, False), (False, True, True),
+                     (True, False, False), (True, False, True), (True, True, False), (True, True, True))
+            for failed_work, failed_close, failed_remove in cases:
+                directory = tempfile.TemporaryDirectory()
+                with self.subTest(tag=tag, work=failed_work, close=failed_close, directory=failed_remove), directory:
+                    primary = observer.ObservationError(errno.EACCES)
+                    secondary = observer.ObservationError(errno.ENOSPC)
+                    remove_error = OSError(errno.EROFS, 'private path must not enter the note')
+                    work = mock.Mock(side_effect=primary if failed_work else None)
+                    quit_error = secondary if failed_close else None
+                    remove = mock.Mock(side_effect=remove_error if failed_remove else directory.cleanup)
+                    factory = mock.Mock(return_value=directory)
+                    # A previously handled error in an outer owner is independent of this workload.
+                    try:
+                        raise LookupError('outer handler')
+                    except LookupError:
+                        with (mock.patch.object(observer, 'close_utilities', side_effect=quit_error) as shutdown,
+                              mock.patch.object(directory, 'cleanup', remove)):
+                            order = mock.Mock()
+                            order.attach_mock(work, 'work')
+                            order.attach_mock(shutdown, 'shutdown')
+                            order.attach_mock(remove, 'remove')
+                            seen = None
+                            try:
+                                exec(program, {'tempfile': SimpleNamespace(TemporaryDirectory=factory),
+                                               'identity_observer': observer, 'work': work})
+                            except OSError as error:
+                                seen = error
+                    factory.assert_called_once_with(prefix=prefix)
+                    work.assert_called_once_with(directory.name)
+                    shutdown.assert_called_once_with()
+                    remove.assert_called_once_with()
+                    self.assertEqual(order.mock_calls, [mock.call.work(directory.name), mock.call.shutdown(), mock.call.remove()])
+                    self.assertEqual(Path(directory.name).is_dir(), failed_remove)
+                    faults = [(error, note) for failed, error, note in (
+                        (failed_work, primary, ''),
+                        (failed_close, secondary, 'Runner fixture observer shutdown also failed (errno 28).'),
+                        (failed_remove, remove_error, 'Runner fixture directory cleanup also failed (errno 30).'),
+                    ) if failed]
+                    self.assertIs(seen, faults[0][0] if faults else None)
+                    self.assertEqual(getattr(seen, '__notes__', []), [note for _, note in faults[1:]])
+
     def test_signal_resistant_controller_requires_a_published_child(self):
         tag = 'PY_SIGNAL_RESISTANT'
         source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
@@ -1517,7 +1657,8 @@ class ObservationFailureTests(unittest.TestCase):
             (None, 71, None), (b'invalid\n', 71, None), (b'123\n', 71, 123),
         )
         for payload, status, published in records:
-            with self.subTest(payload=payload, status=status):
+            with (self.subTest(payload=payload, status=status),
+                  mock.patch.object(observer, 'close_utilities') as shutdown):
                 paths = []
 
                 def execute(argv, *, env, stdout, stderr, timeout, check):
@@ -1553,6 +1694,7 @@ class ObservationFailureTests(unittest.TestCase):
                     exec(controller, namespace)
                 self.assertEqual(len(paths), 1)
                 self.assertFalse(paths[0].parent.exists())
+                shutdown.assert_called_once_with()
                 count = 0 if published is None else 1 if status else 2
                 self.assertEqual(running.call_args_list, [mock.call(published, str(paths[0].parent / 'identity'))] * count)
                 for call in running.call_args_list:

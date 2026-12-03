@@ -457,6 +457,12 @@ def threads_are_quiescent(pid, row):
     return _utility().request('QUIESCENT ' + _id(pid) + ' ' + _id(row['start']))
 
 
+def _note_runner_cleanup_error(first, secondary, operation):
+    number = secondary.errno if isinstance(secondary, OSError) else None
+    detail = f' (errno {number})' if type(number) is int else ''
+    first.add_note(f'{operation} also failed{detail}.')
+
+
 @contextmanager
 def runner_fixture_cleanup():
     """Let an outstanding runner or observation error remain primary during cleanup."""
@@ -466,9 +472,31 @@ def runner_fixture_cleanup():
     except BaseException as secondary:
         if first is None:
             raise
-        number = secondary.errno if isinstance(secondary, OSError) else None
-        detail = f' (errno {number})' if type(number) is int else ''
-        first.add_note(f'Runner fixture cleanup also failed{detail}.')
+        _note_runner_cleanup_error(first, secondary, 'Runner fixture cleanup')
+
+
+@contextmanager
+def runner_fixture_directory(directory):
+    """Release the observer and its private fixture directory in order, preserving the first error."""
+    primary = None
+    try:
+        yield directory.name
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first = primary
+        for operation, release in (('Runner fixture observer shutdown', close_utilities),
+                                   ('Runner fixture directory cleanup', directory.cleanup)):
+            try:
+                release()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    _note_runner_cleanup_error(first, error, operation)
+        if primary is None and first is not None:
+            raise first
 
 
 def token_process_is_live(pid, marker):

@@ -148,7 +148,7 @@ def running(pid: int, token) -> bool:
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-startup-stress-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-startup-stress-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     for iteration in range(30):
         marker = root / f"child-{iteration}.pid"
@@ -335,7 +335,7 @@ def running(pid: int, token) -> bool:
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-final-transition-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-final-transition-")) as temp_dir:
     marker = pathlib.Path(temp_dir) / "child.pid"
     fixture_env = os.environ.copy()
     fixture_env["YTDLP_ARIA2_TEST_CHILD_TOKEN"] = str(marker)
@@ -971,7 +971,7 @@ def running(pid: int, identity_token) -> bool:
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-stopped-identity-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-stopped-identity-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     marker = root / "launcher.pid"
     identity_token = str(root / "identity")
@@ -1091,7 +1091,7 @@ def running(pid: int, identity_token) -> bool:
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-signal-resistant-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     marker = root / "child.pid"
     identity_token = str(root / "identity")
