@@ -54,6 +54,15 @@ for argument in "$@"; do
 done
 [[ -n ${output} ]] || exit 64
 printf '%s\n' fixture >"${output}"
+if [[ -n ${MOCK_RPMFUSION_ORIGINALS:-} ]]; then
+    case ${output##*/} in
+        RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
+        rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
+        *) exit 70 ;;
+    esac
+    [[ ${output} == /* ]] || exit 70
+    ln -sT -- "${output}" "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.download"
+fi
 EOF_CURL
 
     cat >"${mock_bin}/gpg" <<'EOF_GPG'
@@ -246,6 +255,19 @@ if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
             printf '%s\n' attacker-rpmfusion-rpm >"${source_path}"
             ;;
     esac
+    # Read the path recorded by curl while the original is still available.
+    case ${destination_path##*/} in
+        rpmfusion-key.asc) source_role=key ;;
+        rpmfusion-release.rpm) source_role=rpm ;;
+        *) exit 70 ;;
+    esac
+    comparison=0
+    cmp -s -- "${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}.download" \
+        "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.expected" || comparison=$?
+    if ((comparison > 1)); then
+        : >"${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}.error"
+    fi
+    printf '%d\n' "${comparison}" >>"${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}"
     printf 'rpmfusion-stage-copy-source=%s\nrpmfusion-stage-copy-destination=%s\n' \
         "${source_path}" "${destination_path}" >>"${MOCK_STAGE_LOG}"
 fi
@@ -510,8 +532,9 @@ main() {
     local staged_rpm_path=''
     local staged_key_path=''
     local staged_rpmfusion_path=''
+    local rpmfusion_originals='' source_role='' comparison=0
 
-    for command_name in bash chmod mktemp python3 rm sed; do
+    for command_name in bash chmod cmp ln mktemp python3 rm sed; do
         require_test_command "${command_name}"
     done
 
@@ -533,9 +556,27 @@ main() {
         '--setopt=localpkg_gpgcheck=True' \
         'RPM Fusion local package verification remains enabled'
     : >"${TEST_ROOT}/stage.log"
+    rpmfusion_originals=$(mktemp -d -- "${TEST_ROOT}/rpmfusion-originals.XXXXXXXX") \
+        || test_error 'Cannot create private RPM Fusion comparison records.'
+    for source_role in key rpm; do
+        : >"${rpmfusion_originals}/${source_role}" \
+            || test_error 'Cannot prepare a private RPM Fusion comparison record.'
+        printf '%s\n' "attacker-rpmfusion-${source_role}" >"${rpmfusion_originals}/${source_role}.expected" \
+            || test_error 'Cannot prepare a private RPM Fusion comparison reference.'
+    done
+    printf '0\n' >"${rpmfusion_originals}/matched" \
+        || test_error 'Cannot prepare a private RPM Fusion comparison reference.'
     assert_status 0 'RPM Fusion root staging survives source replacement' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPMFUSION_STAGE_MUTATION=1
+        MOCK_RPMFUSION_STAGE_MUTATION=1 MOCK_RPMFUSION_ORIGINALS="${rpmfusion_originals}"
+    for source_role in key rpm; do
+        [[ ! -e ${rpmfusion_originals}/${source_role}.error ]] \
+            || test_error "RPM Fusion ${source_role} original comparison failed."
+        comparison=0
+        cmp -s -- "${rpmfusion_originals}/${source_role}" "${rpmfusion_originals}/matched" || comparison=$?
+        ((comparison < 2)) || test_error "RPM Fusion ${source_role} replacement evidence is unreadable."
+        ((comparison == 0)) || fail "RPM Fusion ${source_role} original replacement was not observed exactly once."
+    done
     assert_file_contains "${TEST_ROOT}/stage.log" \
         'rpmfusion-system-import-content=fixture' \
         'RPM Fusion system import consumes the staged verified certificate'
