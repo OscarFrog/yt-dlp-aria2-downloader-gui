@@ -2005,6 +2005,7 @@ def main():
     resources = ExitStack()
     session = None
     server = None
+    server_serving = False
     passed = False
     failure = None
     errors = []
@@ -2293,7 +2294,10 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         handler = make_media_handler(routes, active, root / 'dialog-events.jsonl')
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A refused start leaves a bound socket without a serve_forever loop to stop.
+        with admission_update():
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            server_serving = True
         base = f'http://127.0.0.1:{server.server_port}'
         for scenario, label in matrix:
             diagnostic_label = label
@@ -2551,8 +2555,16 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 record_failure('Fixture barrier cleanup failed.', error)
         trace_phase('close-server')
         try:
-            if server:
-                server.shutdown()
+            if server is not None:
+                if server_serving:
+                    try:
+                        server.shutdown()
+                    except BaseException as first:
+                        try:
+                            server.server_close()
+                        except BaseException:
+                            first.add_note('Fixture server socket close also failed.')
+                        raise
                 server.server_close()
         except BaseException as error:
             record_failure('Fixture server cleanup failed.', error)

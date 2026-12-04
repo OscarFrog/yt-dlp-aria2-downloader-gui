@@ -146,7 +146,7 @@ def qualification_failure(failures, phase, label=None, error=None):
     failures.append(record)
 
 
-def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures):
+def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures, *, server_serving=True):
     """Collect terminal verdicts before rescue, without abandoning other owned resources."""
     def attempt(phase, operation, label=None):
         try:
@@ -211,8 +211,10 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
     attempt('observer-utilities-close', observer_module.close_utilities)
     for gate in gates.values():
         attempt('gate-release', gate.set)
-    attempt('server-shutdown', server.shutdown)
-    attempt('server-close', server.server_close)
+    if server is not None:
+        if server_serving:
+            attempt('server-shutdown', server.shutdown)
+        attempt('server-close', server.server_close)
     if dialogs is not None:
         attempt('dialogs-close', dialogs.close)
     attempt('failure-evidence', lambda: (root / 'qualification-errors.json').write_text(
@@ -323,7 +325,7 @@ CI_PHASES = {
     'terminal-evidence', 'parent-evidence', 'parent-evidence-mode', 'terminal-parent',
     'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'descendant-rescue-close', 'parent-wait',
     'observer-close', 'observer-utilities-close',
-    'gate-release', 'server-shutdown', 'server-close', 'dialogs-close', 'failure-evidence', 'evidence-export',
+    'gate-release', 'server-start-unmask', 'server-shutdown', 'server-close', 'dialogs-close', 'failure-evidence', 'evidence-export',
 }
 VERSION = r'[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]+)?'
 PASS_LINE = 'PASS: real shared-destination GUI/GUI, GUI/CLI, CLI conflicts, transfer/remux cancellation, D relaunch and decoded contents.'
@@ -532,6 +534,10 @@ def stage_evidence(source, output, *, partial=False, current_stable=False):
                                                       'system-exit', 'exception') and
                         ('errno' not in error or type(error['errno']) is int and 0 < error['errno'] < 4096),
                         'Invalid diagnostic record')
+                if error['phase'] == 'server-start-unmask':
+                    require(index == 1 and row[0]['phase'] == 'scenario' and row[0]['label'] is None
+                            and row[0].get('category') is not None and error['label'] is None
+                            and error.get('category') is not None, 'Unbound server start signal restoration')
                 if error['phase'] == 'launch-log-close':
                     require(index == 1 and row[0]['phase'] == 'scenario' and row[0]['label'] is None
                             and row[0].get('category') is not None and error['label'] in CI_CHILDREN
@@ -747,12 +753,28 @@ def main():
             finally:
                 active.discard(label)
 
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f'http://127.0.0.1:{server.server_port}'
+    server = None
+    server_serving = False
+    server_restore_failure = None
     try:
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # SIGINT must see either the refused start or an owned running server.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        try:
+            thread.start()
+            server_serving = True
+        except BaseException:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            except BaseException as secondary:
+                # A pending SIGINT delivered during restoration cannot replace the start refusal.
+                server_restore_failure = secondary
+            raise
+        else:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        base = f'http://127.0.0.1:{server.server_port}'
         record_fixture_environment(root, evidence)
         for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'bin', 'output 100% $ é'):
             (root / name).mkdir(mode=0o700)
@@ -1149,12 +1171,15 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         succeeded = True
     except BaseException as error:
         qualification_failure(failures, 'scenario', error=error)
+        if server_restore_failure is not None:
+            qualification_failure(failures, 'server-start-unmask', error=server_restore_failure)
         if launch_log_failure is not None:
             qualification_failure(failures, 'launch-log-close', *launch_log_failure)
     finally:
         # An earlier error and every adverse terminal result survive successful rescue.
         # Fixtures are always retained; uncertain consumers never authorize deletion.
-        finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures)
+        finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures,
+                         server_serving=server_serving)
     if succeeded and not failures:
         print('PASS: real shared-destination GUI/GUI, GUI/CLI, CLI conflicts, transfer/remux cancellation, D relaunch and decoded contents.', flush=True)
         print('Qualification passed.', flush=True)
