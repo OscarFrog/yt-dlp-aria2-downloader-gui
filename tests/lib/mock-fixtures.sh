@@ -840,6 +840,9 @@ if [[ ${MOCK_RESULT_TARGET_MISSING:-0} == 1 ]]; then
     rm -f -- "${output_path}"
 else
     printf '%s\n' 'mock media payload' >"${output_path}"
+    if [[ -n ${MOCK_YTDLP_RETAINED_SOURCE:-} ]]; then
+        "${REAL_LN:?}" -PT -- "${output_path}" "${MOCK_YTDLP_RETAINED_SOURCE}" || exit 70
+    fi
 fi
 if [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
     if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then

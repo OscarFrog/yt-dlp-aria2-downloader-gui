@@ -646,12 +646,12 @@ assert_youtube_hls_remux_input() {
     builtin test "${output_codec}" = copy || fail "${label}: FFmpeg output must use stream copy"
 }
 
-# Each phase observes the result record directly below the admitted test root.
+# Observe a name directly below the admitted parent (the test root by default).
 # A broken link still occupies the name. An inspection error has its own status.
 assert_hls_race_result_absent() {
-    (($# == 2)) || test_error 'assert_hls_race_result_absent requires a path and label.'
+    (($# == 2 || $# == 3)) || test_error 'assert_hls_race_result_absent requires a path, label and optional parent descriptor.'
     local path=$1 label=$2 status=0
-    python3 -IB - "${path}" "${TEST_ROOT_FD}" <<'PY_RACE_RESULT' || status=$?
+    python3 -IB - "${path}" "${3-${TEST_ROOT_FD}}" <<'PY_RACE_RESULT' || status=$?
 import os
 import sys
 
@@ -675,18 +675,19 @@ PY_RACE_RESULT
     esac
 }
 
-# Pin the retained transaction object across the unrelated run. Only the two
-# short-lived observers open its private reference and inspect the mock bytes.
+# The fixture pins the transaction object. Inspect the reference and the exact
+# mock payload (the remux output by default, or its input in a refusal case).
+# An admitted parent descriptor also binds the observed source name.
 assert_retained_mock_hls_remux() {
-    (($# == 3)) || test_error 'assert_retained_mock_hls_remux requires a path, reference and label.'
+    (($# >= 3 && $# <= 5)) || test_error 'assert_retained_mock_hls_remux requires a path, reference, label and optional payload and parent descriptor.'
     local path=$1 reference=$2 label=$3 status=0
-    python3 -IB - "${path}" "${reference}" <<'PY_RETAINED_REMUX' || status=$?
+    python3 -IB - "${path}" "${reference}" "${4-mock remuxed media payload}" "${@:5}" <<'PY_RETAINED_REMUX' || status=$?
 import os
 import stat
 import sys
 
-path, reference = sys.argv[1:]
-expected = b"mock remuxed media payload\n"
+path, reference, payload, *parent_fd = sys.argv[1:]
+expected = payload.encode("ascii") + b"\n"
 
 
 def compare_bytes(fd):
@@ -702,17 +703,24 @@ def compare_bytes(fd):
 
 status = 2
 try:
+    directory = None
+    name = path
+    if parent_fd:
+        directory = int(parent_fd[0])
+        parent, name = os.path.split(path)
+        if not name or not os.path.samestat(os.stat(parent, follow_symlinks=False), os.fstat(directory)):
+            raise SystemExit(2)
     try:
-        named = os.stat(path, follow_symlinks=False)
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         parent = os.stat(os.path.dirname(path), follow_symlinks=False)
         if stat.S_ISDIR(parent.st_mode):
             status = 3
     else:
-        held = os.stat(reference, follow_symlinks=False)
         if not stat.S_ISREG(named.st_mode):
-            status = 3
-        elif stat.S_ISREG(held.st_mode):
+            raise SystemExit(3)
+        held = os.stat(reference, follow_symlinks=False)
+        if stat.S_ISREG(held.st_mode):
             if not os.path.samestat(named, held):
                 status = 3
             else:
@@ -725,7 +733,7 @@ try:
                         os.close(descriptor)
                     except OSError:
                         status = 4 if status == 3 else 2
-except OSError:
+except (OSError, ValueError, OverflowError):
     status = 2
 raise SystemExit(status)
 PY_RETAINED_REMUX
@@ -743,7 +751,7 @@ test_mock_engine_youtube_hls() {
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
     local oversized_hls_duration youtube_hls_failed_result activity_logs
-    local duration_capture duration_objects duration_comparison
+    local duration_capture duration_objects duration_comparison oversized_output_fd
     local -a duration_replies=()
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
@@ -1022,6 +1030,8 @@ test_mock_engine_youtube_hls() {
     # 2^64+1 seconds must be rejected before Bash arithmetic. Converting first
     # wraps this value to 1 on a typical 64-bit shell and can turn an absurd
     # source duration into a plausible one-second value.
+    exec {oversized_output_fd}<"${OUTPUT_DIR}" || test_error 'Cannot pin the HLS output directory.'
+    retained_reference="${TEST_ROOT}/oversized-hls-source.reference"
     for oversized_hls_duration in \
         '18446744073709551617.000000' \
         '0000000000000000000018446744073709551617.000000'; do
@@ -1034,6 +1044,7 @@ test_mock_engine_youtube_hls() {
             || test_error 'Cannot prepare the mock source-duration capture.'
         assert_status 65 'oversized HLS source duration is rejected before arithmetic' \
             env MOCK_FFPROBE_DURATION="${oversized_hls_duration}" \
+            MOCK_YTDLP_RETAINED_SOURCE="${retained_reference}" \
             MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
             MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
             "${PROJECT_DIR}/download-video.sh" \
@@ -1059,14 +1070,15 @@ test_mock_engine_youtube_hls() {
             1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
             *) test_error 'Cannot read the mock source-duration reply.' ;;
         esac
-        [[ ! -e ${oversized_duration_result} ]] \
-            || fail 'Oversized HLS duration published a result file.'
-        [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
-            || fail 'Oversized HLS duration did not retain the repaired source.'
-        [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mkv" ]] \
-            || fail 'Oversized HLS duration published an MKV.'
-        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
+        assert_hls_race_result_absent "${oversized_duration_result}" \
+            'Oversized HLS duration published a result file.'
+        assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
+            'Oversized HLS duration did not retain the repaired source.' 'mock media payload' "${oversized_output_fd}"
+        assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+            'Oversized HLS duration published an MKV.' "${oversized_output_fd}"
+        rm -- "${retained_reference}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
     done
+    exec {oversized_output_fd}<&- || test_error 'Cannot close the HLS output directory.'
 
     prepare_argument_log 'youtube-hls-source-duration-missing'
     youtube_hls_source_duration_result="${TEST_ROOT}/youtube-hls-source-duration-result.txt"
