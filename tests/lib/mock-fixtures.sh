@@ -1297,6 +1297,21 @@ if [[ ${tail_probe} == false && ( -n ${interval} || ${show_packets} == true ) ]]
     exit 64
 fi
 
+# Record the duration bytes actually delivered by the ordinary double. A receipt
+# becomes complete only after both the probe and the write to its consumer succeed.
+if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} ]]; then
+    reply=$(mktemp --tmpdir="${MOCK_FFPROBE_DURATION_CAPTURE}" 'reply.XXXXXXXX') || exit 70
+    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${MOCK_FFPROBE_DURATION_SOURCE:?} ]] || exit 70
+    probe_status=0
+    delivery_status=0
+    MOCK_FFPROBE_DURATION_CAPTURE='' "$0" "$@" >"${reply}" || probe_status=$?
+    cat -- "${reply}" || delivery_status=$?
+    ((probe_status == 0)) || exit "${probe_status}"
+    ((delivery_status == 0)) || exit "${delivery_status}"
+    "${REAL_MV:?}" -T -- "${reply}" "${reply}.ok" || exit 70
+    exit 0
+fi
+
 if [[ ${MOCK_NETWORK_REPLACE_AT_PROBE:-0} != 0 && ${summary_probe} == true &&
     ! -e ${MOCK_NETWORK_MUTATION_MARKER:?} ]]; then
     mv -- "${media_path}" "${media_path}.before-swap"

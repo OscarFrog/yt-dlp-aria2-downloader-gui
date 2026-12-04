@@ -743,6 +743,8 @@ test_mock_engine_youtube_hls() {
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
     local oversized_hls_duration youtube_hls_failed_result activity_logs
+    local duration_capture duration_objects duration_comparison
+    local -a duration_replies=()
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
     local -a youtube_hls_arguments youtube_hls_ffmpeg_arguments
@@ -1028,8 +1030,12 @@ test_mock_engine_youtube_hls() {
         rm -f -- "${oversized_duration_result}" \
             "${OUTPUT_DIR}/Mock media [abc123].mp4" \
             "${OUTPUT_DIR}/Mock media [abc123].mkv"
+        duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+            || test_error 'Cannot prepare the mock source-duration capture.'
         assert_status 65 'oversized HLS source duration is rejected before arithmetic' \
             env MOCK_FFPROBE_DURATION="${oversized_hls_duration}" \
+            MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+            MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" --mode video \
             --youtube-hls-firefox --machine-progress \
@@ -1038,6 +1044,21 @@ test_mock_engine_youtube_hls() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'unable to determine the repaired HLS source duration' \
             'oversized HLS duration diagnostic'
+        duration_objects=$(LC_ALL=C find "${duration_capture}" -mindepth 1 -maxdepth 1 \
+            \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
+            || test_error 'Cannot inspect the mock source-duration capture.'
+        [[ ${duration_objects} == '+' ]] \
+            || fail 'The mock source-duration probe did not deliver exactly one complete reply.'
+        duration_replies=("${duration_capture}"/reply.????????.ok)
+        duration_comparison=0
+        {
+            cmp -s -- "${duration_replies[0]}" - || duration_comparison=$?
+        } <<<"${oversized_hls_duration}" || test_error 'Cannot supply the expected mock source duration.'
+        case ${duration_comparison} in
+            0) ;;
+            1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
+            *) test_error 'Cannot read the mock source-duration reply.' ;;
+        esac
         [[ ! -e ${oversized_duration_result} ]] \
             || fail 'Oversized HLS duration published a result file.'
         [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
@@ -2824,6 +2845,27 @@ for value in '12.5' '12,5' '١.5' '１.5'; do
     probe_duration_microseconds actual 'synthetic media'
     if [[ $value == 12.5 ]]; then [[ $actual == 12500000 ]]; else [[ -z $actual ]]; fi
 done
+(
+    # Observe the real decimal comparison. Empty output alone also follows a
+    # missing capture, so it cannot establish consumption of an oversized value.
+    original_compare=$(declare -f compare_decimal_components)
+    eval "duration_compare ${original_compare#* }"
+    compare_decimal_components() {
+        duration_compare "$@"
+        # A safe whole-second bound must leave room for all six fractional digits.
+        if [[ $2 == 18446744073709551617 && ${!1} == 1 && $3 =~ ^[1-9][0-9]{0,12}$ ]] &&
+            ((10#$3 <= (9223372036854775807 - 999999) / 1000000)); then
+            oversized_bound_seen=true
+        fi
+    }
+    for value in '18446744073709551617.000000' '0000000000000000000018446744073709551617.000000'; do
+        oversized_bound_seen=false
+        actual=old
+        printf '%s\n' "$value" >"$PROBE_OUTPUT_FILE"
+        probe_duration_microseconds actual 'synthetic media'
+        [[ -z $actual && $oversized_bound_seen == true ]]
+    done
+)
 OUTPUT_DIR=$1
 OUTPUT_LOCK_ROOT=$1
 for suffix in a1234567 é1234567; do
