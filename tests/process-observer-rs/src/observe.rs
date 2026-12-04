@@ -103,8 +103,8 @@ pub(super) fn check_leaf_member(root: &Dir, pid: u32, before_read: impl Fn()) ->
     .and_then(Group::close)
 }
 
-// A bound descendant transfers to the session only on a positive authentication.
-fn retain_descendant<T>(
+// A bound group transfers to the session only on a positive admission.
+fn retain_bound_group<T>(
     candidate: T,
     authorized: Result<bool>,
     release: impl FnOnce(T) -> Result<()>,
@@ -741,7 +741,31 @@ impl Session {
         if row.start != start || pid == 1 || pid == std::process::id() {
             return Ok(false);
         }
-        let mut g = Group::bind(root, row, "registered")?;
+        let group = Group::bind(root, row, "registered")?;
+        self.register_bound(root, group, admission, Group::close)
+    }
+    fn register_bound(
+        &mut self,
+        root: &Dir,
+        mut g: Group,
+        admission: &str,
+        release: impl FnOnce(Group) -> Result<()>,
+    ) -> Result<bool> {
+        let authorized = self.registration_allowed(root, &mut g, admission);
+        let Some(g) = retain_bound_group(g, authorized, release)? else {
+            return Ok(false);
+        };
+        if g.external {
+            self.externals.insert(g.key);
+        }
+        self.known.insert(g.key);
+        if let Some(old) = self.groups.insert(g.key.0, g) {
+            old.close()?;
+        }
+        Ok(true)
+    }
+    fn registration_allowed(&self, root: &Dir, g: &mut Group, admission: &str) -> Result<bool> {
+        let (pid, start) = g.key;
         let allowed = if admission == "CHILD" {
             let owner = stat(root, std::process::id(), None)?.parent;
             g.row()?.parent == owner
@@ -782,17 +806,6 @@ impl Session {
             g.external = self.allow_external && m.as_ref().is_some_and(|m| m.external);
             m.is_some_and(|m| m.found)
         };
-        if allowed {
-            if g.external {
-                self.externals.insert(g.key);
-            }
-            self.known.insert(g.key);
-            if let Some(old) = self.groups.insert(pid, g) {
-                old.close()?;
-            }
-        } else {
-            g.close()?;
-        }
         Ok(allowed)
     }
     fn auth_parent(&self, g: &Group, row: Row) -> Result<bool> {
@@ -881,7 +894,7 @@ impl Session {
                         let mut group = Group::bind(root, row, "descendant")?;
                         let authorized = self.auth_parent(&group, row);
                         group.external = external;
-                        retain_descendant(group, authorized, Group::close)
+                        retain_bound_group(group, authorized, Group::close)
                     })();
                     match bind {
                         Ok(Some(group)) => {
@@ -1550,7 +1563,7 @@ mod tests {
             for fail_close in [false, true] {
                 let releases = Cell::new(0);
                 let close_fault = Fault::new("close", EIO);
-                let result = retain_descendant(17, authorized.clone(), |candidate| {
+                let result = retain_bound_group(17, authorized.clone(), |candidate| {
                     assert_eq!(candidate, 17);
                     releases.set(releases.get() + 1);
                     if fail_close {
@@ -1578,6 +1591,38 @@ mod tests {
                     assert_eq!(releases.get(), 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn registration_releases_a_group_after_child_recheck_fails() {
+        for fail_close in [false, true] {
+            let (root, group, child) = fixture();
+            let key = group.key;
+            drop(child);
+            assert_eq!(group.fd.event().unwrap(), PidEvent::HungUp);
+
+            let mut session = Session::new(b"PRIVATE_REG_TEST=owned".to_vec(), false);
+            let mut releases = 0;
+            let error = session
+                .register_bound(&root, group, "CHILD", |candidate| {
+                    releases += 1;
+                    assert_eq!(candidate.key, key);
+                    candidate.close().unwrap();
+                    if fail_close {
+                        Err(Fault::new("close", EIO))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(releases, 1);
+            assert_eq!(error.op, "stat");
+            assert!(matches!(error.errno, ENOENT | ESRCH));
+            assert_eq!(error.secondary_close, fail_close);
+            assert!(session.groups.is_empty() && session.known.is_empty());
+            session.close().unwrap();
+            root.close().unwrap();
         }
     }
 
