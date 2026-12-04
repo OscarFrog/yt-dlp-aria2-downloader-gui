@@ -80,7 +80,8 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
         self.bin.mkdir()
         self.home = self.base_dir / "home"
         self.home.mkdir()
-        self.env = dict(os.environ, LC_ALL="C", HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull,
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(LC_ALL="C", HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1",
                         GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_DATE="2026-09-12T00:00:00Z",
                         GIT_COMMITTER_DATE="2026-09-12T00:00:00Z", GH_TOKEN="fictitious-test-token",
@@ -89,11 +90,6 @@ class ShfmtVersionHandoffTests(unittest.TestCase):
                         GITHUB_STEP_SUMMARY=str(self.runtime / "summary"),
                         MOCK_TOOL_LOG=str(self.runtime / "tools.log"), MOCK_UPSTREAM=UPSTREAM,
                         MOCK_ASSET_SHA=ASSET_SHA, MOCK_ASSET_PAYLOAD=PAYLOAD.decode("ascii"))
-        for key in tuple(self.env):
-            if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
-                self.env.pop(key)
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"):
-            self.env.pop(key, None)
         self.env["PATH"] = str(self.bin) + os.pathsep + os.environ["PATH"]
         for relative in (*VERSION_PATHS, PIN_PATH, "scripts/dev-tools/ensure-shfmt.sh", "scripts/check-push-version.py",
                          "scripts/update-published-version.py"):

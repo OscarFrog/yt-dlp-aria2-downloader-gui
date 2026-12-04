@@ -243,6 +243,8 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.base = self.root / "base"
         self.handoff = self.root / "runtime/release-docs-verified"
         self.script = self.root / "publisher.sh"
+        self.git_environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.git_environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
     @staticmethod
     def command(script, *arguments):
@@ -253,8 +255,7 @@ class ReleaseDocsReplay(unittest.TestCase):
 
     def git(self, *arguments, cwd=None):
         return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *map(str, arguments)],
-                              cwd=cwd or self.base,
-                              env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+                              cwd=cwd or self.base, env=self.git_environment,
                               capture_output=True, text=True, timeout=15, check=True)
 
     def initialize_git_source(self):
@@ -277,18 +278,17 @@ class ReleaseDocsReplay(unittest.TestCase):
         script = self.root / "prepare.sh"
         script.write_text(workflow_step("Prepare allowlisted documentation patch"))
         (self.root / "prepare-runtime").mkdir(mode=0o700, exist_ok=True)
-        environment = dict(os.environ, RELEASE_TAG="v" + RELEASE_VERSION, RELEASE_SHA=sha,
+        environment = dict(self.git_environment, RELEASE_TAG="v" + RELEASE_VERSION, RELEASE_SHA=sha,
                            RUNNER_TEMP=str(self.root / "prepare-runtime"),
-                           GITHUB_OUTPUT=str(self.root / "prepare-output"),
-                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                           GITHUB_OUTPUT=str(self.root / "prepare-output"))
         return subprocess.run(["bash", str(script)], cwd=self.base, env=environment,
                               capture_output=True, text=True, timeout=20)
 
     def run_upload_check(self, runtime, context, handoff_id):
         return subprocess.run(
             ["bash", "-c", observed_step(UPLOAD_CHECK)],
-            cwd=self.base, env=dict(os.environ, RUNNER_TEMP=str(runtime), VERSION_CONTEXT=context,
-                                    HANDOFF_ID=handoff_id, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+            cwd=self.base, env=dict(self.git_environment, RUNNER_TEMP=str(runtime),
+                                    VERSION_CONTEXT=context, HANDOFF_ID=handoff_id),
             capture_output=True, text=True, timeout=10,
         )
 
@@ -305,13 +305,12 @@ class ReleaseDocsReplay(unittest.TestCase):
         gh.chmod(0o700)
         script = self.root / "verify.sh"
         script.write_text(observed_step(VERIFY_PATCH), encoding="utf-8")
-        environment = dict(os.environ, RELEASE_TAG="v" + RELEASE_VERSION,
+        environment = dict(self.git_environment, RELEASE_TAG="v" + RELEASE_VERSION,
                            RELEASE_SHA=context["release_sha"], RELEASE_VERSION=RELEASE_VERSION,
                            VERSION_CONTEXT=(self.root / "prepare-runtime/release-docs-candidate/release-docs-metadata.json").read_text().strip(),
                            GITHUB_REPOSITORY="fixture/repository",
                            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-                           RUNNER_TEMP=str(self.root / "prepare-runtime"),
-                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                           RUNNER_TEMP=str(self.root / "prepare-runtime"))
         return subprocess.run(["bash", str(script)], cwd=checkout, env=environment,
                               capture_output=True, text=True, timeout=20)
 
@@ -378,7 +377,7 @@ class ReleaseDocsReplay(unittest.TestCase):
             "release-docs-base-tree.sha256", "release-docs-tested-tree.sha256", "release-docs-metadata.json"))
 
     def run_publisher(self):
-        environment = dict(os.environ, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"],
+        environment = dict(self.git_environment, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"],
                            REPLAY_ROOT=str(self.root), RUNNER_TEMP=str(self.root / "runtime"),
                            GITHUB_REPOSITORY="fixture/repository", GITHUB_STEP_SUMMARY=str(self.root / "summary"),
                            RELEASE_VERSION=RELEASE_VERSION, RELEASE_TAG="v" + RELEASE_VERSION,
