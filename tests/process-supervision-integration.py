@@ -1248,11 +1248,21 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertIs(raised.exception, first)
                     if target is None:
                         self.assertEqual(refused, ['SNAPSHOT'])
-                        self.assertEqual([json.loads(note) for note in first.__notes__],
-                                         [dict(snapshot_failure=public)])
+
+                        def public_fields(pairs):
+                            fields = dict(pairs)
+                            self.assertTrue(len(fields) == len(pairs), 'Duplicate public observation field')
+                            return fields
+
+                        notes = [json.loads(note, object_pairs_hook=public_fields) for note in first.__notes__]
+                        expected = [dict(snapshot_failure=public),
+                                    {'hls_terminal_quiescence': {'success_message': False}}]
+                        # JSON distinguishes booleans from integers; object member order has no meaning.
+                        self.assertTrue(json.dumps(notes, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                                        'Unexpected public HLS observation notes')
                     else:
                         self.assertEqual(refused, [f"STAT {int((case.root / target).read_text())}"])
-                        self.assertFalse(getattr(first, '__notes__', []))
+                        self.assertTrue(not getattr(first, '__notes__', []), 'Unexpected GUI observation notes')
                         self.assertEqual(case.processes[0].returncode, 0,
                                          'GUI launcher must collect its child after the refused observation')
                 finally:
