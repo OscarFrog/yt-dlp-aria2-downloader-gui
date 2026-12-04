@@ -2477,6 +2477,49 @@ os.execve(sys.argv[1], [sys.argv[1]], {'YTDLP_QUALIFICATION_TOKEN':token})
 
 
 @contextmanager
+def fixture_pipes(collect=None):
+    """Own each pipe end immediately and release all ends before collecting the child."""
+    owned = set()
+
+    def open_pipe():
+        ends = os.pipe()
+        owned.update(ends)
+        return ends
+
+    def close_fd(fd):
+        # Linux may release the fd even when close reports an error.
+        owned.remove(fd)
+        os.close(fd)
+
+    primary = None
+    try:
+        yield open_pipe, close_fd
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first = primary
+        while owned:
+            try:
+                os.close(owned.pop())
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Fixture pipe cleanup also failed.')
+        if collect is not None:
+            try:
+                collect()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Fixture process collection also failed.')
+        if primary is None and first is not None:
+            raise first
+
+
+@contextmanager
 def observe_foreign_hls_process(foreign, marker):
     """Read both independent observations before rescue and preserve child failure."""
     primary = None
@@ -3013,12 +3056,10 @@ runpy.run_path(script, run_name='__main__')
             with self.subTest(premature_publication=mutant):
                 case = self.root / ('premature-ready' if mutant else 'complete-ready')
                 case.mkdir()
-                opened_read, opened_write = os.pipe()
-                proceed_read, proceed_write = os.pipe()
-                release_read, release_write = os.pipe()
-                descriptors = [opened_read, opened_write, proceed_read, proceed_write,
-                               release_read, release_write]
-                try:
+                with fixture_pipes() as (open_pipe, close_fd):
+                    opened_read, opened_write = open_pipe()
+                    proceed_read, proceed_write = open_pipe()
+                    release_read, release_write = open_pipe()
                     process = subprocess.Popen(
                         [sys.executable, '-I', '-B', str(driver),
                          str(premature if mutant else script), str(case),
@@ -3029,8 +3070,7 @@ runpy.run_path(script, run_name='__main__')
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.processes.append(process)
                     for descriptor in (opened_write, proceed_read, release_read):
-                        os.close(descriptor)
-                        descriptors.remove(descriptor)
+                        close_fd(descriptor)
                     self.assertTrue(select.select([opened_read], [], [], 3)[0],
                                     'readiness writer did not open its file')
                     self.assertEqual(os.read(opened_read, 1), b'O')
@@ -3056,9 +3096,6 @@ runpy.run_path(script, run_name='__main__')
                     os.write(release_write, b'R')
                     out, err = process.communicate(timeout=3)
                     self.assertEqual(process.returncode, 0, (out, err))
-                finally:
-                    for descriptor in descriptors:
-                        os.close(descriptor)
 
     def test_timed_supervisor_retains_zombie_leader_live_thread(self):
         module = self.supervisor_module()
@@ -3411,15 +3448,12 @@ os._exit(0)
                 case = self.root / f'final-{case_name}-{mutant}'
                 case.mkdir()
                 stop = case / 'stop'
-                child_read, child_write = os.pipe()
-                release_read, release_write = os.pipe()
-                report_read, report_write = os.pipe()
-                proceed_read, proceed_write = os.pipe()
-                request_read, request_write = os.pipe()
-                descriptors = [child_read, child_write, release_read, release_write,
-                               report_read, report_write, proceed_read, proceed_write,
-                               request_read, request_write]
-                try:
+                with fixture_pipes() as (open_pipe, close_fd):
+                    child_read, child_write = open_pipe()
+                    release_read, release_write = open_pipe()
+                    report_read, report_write = open_pipe()
+                    proceed_read, proceed_write = open_pipe()
+                    request_read, request_write = open_pipe()
                     consumer = subprocess.Popen(
                         [sys.executable, '-I', '-B', '-c', consumer_code,
                          str(child_write), str(release_read)],
@@ -3453,8 +3487,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     self.processes.append(verdict)
                     for descriptor in (child_write, release_read, report_write,
                                        proceed_read, request_read):
-                        os.close(descriptor)
-                        descriptors.remove(descriptor)
+                        close_fd(descriptor)
                     if case_name == 'denied':
                         self.assertTrue(select.select([report_read], [], [], 3)[0], 'observer did not admit the child')
                         self.assertEqual(os.read(report_read, 1), b'A')
@@ -3510,9 +3543,6 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         self.assertEqual(verdict.returncode, 1, (out, err))
                         self.assertIn(b'PermissionError: final procfs root denied', err)
                         self.assertFalse(final['live'], 'stale successful JSON was not the control')
-                finally:
-                    for descriptor in descriptors:
-                        os.close(descriptor)
 
     def test_engine_gui_detect_and_retire_zombie_main_thread(self):
         script = self.thread_fixture()
@@ -4158,12 +4188,11 @@ os._exit(0)
             return int(parts[1])
 
         def assert_refuses_late_fork(code, filename, expected_inventories, *, session_probe=False):
-            report_read, report_write = os.pipe()
-            trigger_read, trigger_write = os.pipe()
-            release_read, release_write = os.pipe()
-            open_fds = {report_read, report_write, trigger_read, trigger_write,
-                        release_read, release_write}
-            try:
+            # EOF releases the retained children after the verdict.
+            with fixture_pipes() as (open_pipe, close_fd):
+                report_read, report_write = open_pipe()
+                trigger_read, trigger_write = open_pipe()
+                release_read, release_write = open_pipe()
                 process = subprocess.Popen(
                     [sys.executable, '-B', '-c', program, str(report_write),
                      str(trigger_read), str(release_read)],
@@ -4172,8 +4201,7 @@ os._exit(0)
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 self.processes.append(process)
                 for fd in (report_write, trigger_read, release_read):
-                    os.close(fd)
-                    open_fds.remove(fd)
+                    close_fd(fd)
                 orphan = self.remember_adoptee(record(report_read, 'A'))
                 if session_probe:
                     # Match the timed helper's unreaped direct-child SID pin.
@@ -4249,11 +4277,6 @@ os._exit(0)
                                  (held_pipe.st_dev, held_pipe.st_ino))
                 os.kill(-process.pid, 0)
                 self.assertNotEqual(verdict, 0, 'group predicate accepted a live late-fork child')
-            finally:
-                # EOF releases live fixtures only after the safety assertion.
-                # tearDown reaps the deliberately retained orphan zombies.
-                for fd in open_fds:
-                    os.close(fd)
 
         for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
                                  ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')):
@@ -4425,15 +4448,19 @@ esac
             (root / 'probe.sh').write_text(wrapper)
             (root / 'definitions.sh').write_text('' if mode == 'sentinel' else code)
             (root / 'sentinel.sh').write_text(code if mode == 'sentinel' else '')
-            report_read, report_write = os.pipe()
-            trigger_read, trigger_write = os.pipe()
-            release_read, release_write = os.pipe()
-            events_read, events_write = os.pipe()
-            ack_read, ack_write = os.pipe()
-            open_fds = {report_read, report_write, trigger_read, trigger_write,
-                        release_read, release_write, events_read, events_write, ack_read, ack_write}
             process = None
-            try:
+
+            def collect_process():
+                if process is not None:
+                    process.communicate(timeout=5)
+
+            # Release the pipes before collecting the child, including on failure.
+            with fixture_pipes(collect_process) as (open_pipe, close_fd):
+                report_read, report_write = open_pipe()
+                trigger_read, trigger_write = open_pipe()
+                release_read, release_write = open_pipe()
+                events_read, events_write = open_pipe()
+                ack_read, ack_write = open_pipe()
                 process = subprocess.Popen(
                     ['bash', str(root / 'probe.sh')],
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token,
@@ -4445,8 +4472,7 @@ esac
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 self.processes.append(process)
                 for fd in (report_write, trigger_read, release_read, events_write, ack_read):
-                    os.close(fd)
-                    open_fds.remove(fd)
+                    close_fd(fd)
                 orphan = self.remember_adoptee(int(record(report_read)[0]))
                 # The departed leader can precede its child's readiness write.
                 # Begin enumeration only after the witness has published it.
@@ -4479,8 +4505,7 @@ esac
                     self.assertTrue(verdict[3].isdigit(), 'completion discarded its wait handle')
                 # The sentinel must subsequently accept zombie-only presence,
                 # retain the original command status, and exclude itself.
-                os.close(release_write)
-                open_fds.remove(release_write)
+                close_fd(release_write)
                 deadline = time.monotonic() + 3
                 while fields(late_child)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'B did not release its descriptor')
@@ -4490,12 +4515,6 @@ esac
                     self.assertEqual(record(events_read), ['exit', '23'])
                 process.communicate(timeout=5)
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
-            finally:
-                # Preserve both zombies and the live FD until the verdict.
-                for fd in open_fds:
-                    os.close(fd)
-                if process is not None:
-                    process.communicate(timeout=5)
 
         engine = self.source_without_main('download-video.sh')
         gui = self.source_without_main('download-video-gui.sh')
@@ -4694,11 +4713,6 @@ else:
     os.write(report, (str(os.getpid()) + "\\n").encode())
     fork_child()
 '''
-        report_read, report_write = os.pipe()
-        trigger_read, trigger_write = os.pipe()
-        release_read, release_write = os.pipe()
-        open_fds = {report_read, report_write, trigger_read, trigger_write,
-                    release_read, release_write}
         real_read = Path.read_text
         real_iterdir = Path.iterdir
         real_signal = signal.pidfd_send_signal
@@ -4715,7 +4729,11 @@ else:
             self.assertTrue(select.select([report_read], [], [], 3)[0], 'fixture readiness timed out')
             return int(os.read(report_read, 100).strip())
 
-        try:
+        # Release only after the production verdict and live-FD oracle.
+        with fixture_pipes() as (open_pipe, close_fd):
+            report_read, report_write = open_pipe()
+            trigger_read, trigger_write = open_pipe()
+            release_read, release_write = open_pipe()
             process = subprocess.Popen(
                 [sys.executable, '-B', '-c', program, str(report_write), str(trigger_read),
                  str(release_read), 'threaded' if threaded else 'single'],
@@ -4724,14 +4742,12 @@ else:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             self.processes.append(process)
             for fd in (report_write, trigger_read, release_read):
-                os.close(fd)
-                open_fds.remove(fd)
+                close_fd(fd)
             thread_id = record()
             identity = fields(process.pid)
             main_children = Path(f'/proc/{process.pid}/task/{process.pid}/children')
             if foreign_stat_race:
-                foreign_read, foreign_write = os.pipe()
-                open_fds.update((foreign_read, foreign_write))
+                foreign_read, foreign_write = open_pipe()
                 foreign = subprocess.Popen(
                     [sys.executable, '-I', '-B', '-c',
                      'import os,sys; os.read(int(sys.argv[1]),1)', str(foreign_read)],
@@ -4739,8 +4755,7 @@ else:
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.processes.append(foreign)
-                os.close(foreign_read)
-                open_fds.remove(foreign_read)
+                close_fd(foreign_read)
                 self.assertNotEqual(int(fields(foreign.pid)[3]), int(identity[3]))
             if threaded:
                 os.write(trigger_write, b'F')
@@ -4792,8 +4807,7 @@ else:
                     # An open proc stat can yield ESRCH after actual exit/reap.
                     # Do not fabricate an errno or waive production's veto.
                     with path.open() as held:
-                        os.close(foreign_write)
-                        open_fds.remove(foreign_write)
+                        close_fd(foreign_write)
                         self.assertEqual(foreign.wait(timeout=3), 0)
                         try:
                             held.read()
@@ -4850,10 +4864,6 @@ else:
                 self.assertIsNone(late_child, 'unfrozen escalation let the startup child escape')
                 self.assertTrue(select.select([report_read], [], [], 3)[0], 'fork child retained report FD')
                 self.assertEqual(os.read(report_read, 100), b'', 'fork ran after the empty-children read')
-        finally:
-            # Release/reap only after the production verdict and live-FD oracle.
-            for fd in open_fds:
-                os.close(fd)
 
     def test_escalation_freezes_startup_fork(self):
         for filename, code in self.escalation_sources():
