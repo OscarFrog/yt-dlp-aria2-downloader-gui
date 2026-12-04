@@ -34,10 +34,51 @@ version=${version_output##* }
 [[ ${version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || fail "Invalid project version: ${version}"
 
-root=$(mktemp -d)
+root=''
+suite_complete=false
+exit_status=0
+stage_signal=0
+checks_active=false
+
+# shellcheck disable=SC2329 # Invoked by the HUP, INT and TERM traps.
+record_staging_signal() {
+    local frame
+    for frame in "${FUNCNAME[@]:1}"; do
+        if builtin test "${frame}" = record_staging_signal; then
+            return 0
+        fi
+    done
+    ((stage_signal == 0)) || return 0
+    stage_signal=$1
+    # wait -p sets this variable when it has acquired the child's result.
+    # An error already acquired takes priority when the next command saves it.
+    if [[ -v completed_pid && ${result_saved:-false} == false ]]; then
+        return 0
+    fi
+    exit_status=$((exit_status != 0 ? exit_status : stage_signal))
+    if [[ ${checks_active} == true && -n ${root} ]]; then
+        mkdir -- "${root}/.stop-staging-checks" 2>/dev/null || {
+            (printf '%s\n' 'Error: unable to notify the package staging checks.' >&2) || :
+        }
+    fi
+}
 
 cleanup() {
-    rm -rf -- "${root}"
+    exit_status=$((exit_status != 0 ? exit_status : stage_signal))
+    if ((exit_status == 0)) && [[ ${suite_complete} != true ]]; then
+        exit_status=$((exit_status != 0 ? exit_status : 1))
+        (printf '%s\n' 'Error: package staging checks ended before completion.' >&2) || :
+    fi
+    [[ -z ${root} ]] || rm -rf -- "${root}" 2>/dev/null || {
+        exit_status=$((exit_status != 0 ? exit_status : $?))
+        (printf '%s\n' 'Error: unable to remove the package staging directory.' >&2) || :
+    }
+    # The stage is settled. Seal the verdict before writing its public record.
+    trap '' HUP INT TERM
+    if ((exit_status == 0)); then
+        printf 'Packaging integration tests passed.\n' || exit_status=$?
+    fi
+    exit "${exit_status}"
 }
 
 test_rpm_transaction_routing() {
@@ -261,18 +302,55 @@ test_packaged_install_tree() {
     assert_package_helper_behavior "${root}/usr/bin/yt-dlp-aria2-downloader"
 }
 
-main() {
-    trap cleanup EXIT
+run_staging_checks() {
+    local -r stage_stop_record="${root}/.stop-staging-checks"
+    # The owner alone removes the stage. Its stop record binds cancellation to
+    # this worker without signaling a numeric PID after it may have exited.
+    set -eT
+    trap 'if [[ -e ${stage_stop_record} || -L ${stage_stop_record} ]]; then exit 125; fi' DEBUG
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-
     test_rpm_build_target_refusal
     test_rpm_transaction_routing
     test_rejected_private_directories
     test_alternate_private_directory
     test_packaged_install_tree
-    printf 'Packaging integration tests passed.\n'
+    mkdir -- "${root}/.staging-checks-complete"
+}
+
+main() {
+    local worker completed_pid raw_status result_saved=false
+    trap 'record_staging_signal 129' HUP
+    trap 'record_staging_signal 130' INT
+    trap 'record_staging_signal 143' TERM
+    if ((stage_signal == 0)); then
+        root=$(
+            trap '' HUP INT TERM
+            exec mktemp -d
+        ) || exit "$((exit_status != 0 ? exit_status : $?))"
+    fi
+    checks_active=true
+    if ((stage_signal == 0)); then
+        # Explicit stdin preserves both an open stream and an already closed fd.
+        run_staging_checks <&0 &
+        worker=$!
+        while [[ ! -v completed_pid ]]; do
+            raw_status=0
+            wait -p completed_pid "${worker}" || raw_status=$?
+            if [[ ! -v completed_pid ]] && ((raw_status <= 128)); then
+                (printf '%s\n' 'Error: staging child wait failed; retaining its private directory.' >&2) || :
+                exit "$((exit_status != 0 ? exit_status : 70))"
+            fi
+        done
+        exit_status=$((exit_status != 0 ? exit_status : raw_status != 0 ? raw_status : stage_signal))
+        result_saved=true
+        if [[ -d ${root}/.staging-checks-complete && ! -L ${root}/.staging-checks-complete ]]; then
+            suite_complete=true
+        fi
+    fi
+    checks_active=false
+    cleanup
 }
 
 main "$@"
