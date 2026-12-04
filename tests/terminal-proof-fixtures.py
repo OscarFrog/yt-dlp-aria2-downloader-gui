@@ -858,8 +858,10 @@ def run_multi(source, case, root):
             self.returncode = 0
             server.values['active'].discard(self.label)
         def send_signal(self, number):
+            if number != signal.SIGTERM:
+                raise ValueError('The terminal witness models only SIGTERM here')
             if startup:
-                assert number == signal.SIGTERM and self.returncode is None
+                assert self.returncode is None
                 launch_trace['direct_rescues'] += 1
             if self.label == 'stopping-owner' and child_state == 'T':
                 self.cancel_pending = True

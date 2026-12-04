@@ -4496,6 +4496,28 @@ class TerminalVerdictTests(unittest.TestCase):
                     self.assertIs(packet['qualifying'], False)
                     self.assertEqual(packet['child'], dict(state='exited', status=0))
 
+    def test_multi_fixture_refuses_a_signal_probe_without_stopping_the_child(self):
+        driver = PROJECT / 'tests/multi-instance-real.py'
+        original = driver.read_text()
+        call = '        truncated[1].send_signal(signal.SIGTERM)'
+        self.assertEqual(original.count(call), 1)
+        probe = """        try:
+            truncated[1].send_signal(0)
+        except ValueError as error:
+            rejection = dict(label=truncated[0], status=truncated[1].poll(),
+                             expected=str(error) == 'The terminal witness models only SIGTERM here')
+            (root / 'harness-events.json').write_text(json.dumps([rejection]))
+            raise"""
+        with tempfile.TemporaryDirectory(prefix='multi-signal-probe-') as temporary:
+            directory = Path(temporary) / 'tests'
+            directory.mkdir()
+            target = directory / driver.name
+            target.write_text(original.replace(call, probe))
+            (directory / 'process-observer.py').write_bytes((driver.parent / 'process-observer.py').read_bytes())
+            result = self.run_terminal('multi', 'clean', target)
+        self.assertEqual(result['events'], [dict(label='truncated-owner', status=None, expected=True)])
+        self.assert_terminal_verdict(result, False)
+
     def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
         source = DRIVER.read_text()
         call = "session.progress_action(label, 'cancel')"
