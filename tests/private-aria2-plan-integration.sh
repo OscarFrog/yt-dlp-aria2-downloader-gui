@@ -2950,20 +2950,22 @@ source.write_text("payload\n", encoding="utf-8")
 original_identity = (source.lstat().st_dev, source.lstat().st_ino)
 moved = []
 real_match = module.path_matches_identity
+post_link_error = OSError("injected post-link verification failure")
 raised = False
 
 def injected_match(path, identity):
     global raised
     if path == destination and not raised:
         raised = True
-        raise OSError("injected post-link verification failure")
+        raise post_link_error
     return real_match(path, identity)
 
 module.path_matches_identity = injected_match
 try:
     module.publish_without_overwrite(source, destination, moved)
-except OSError:
-    pass
+except OSError as error:
+    if not raised or error is not post_link_error:
+        raise
 else:
     raise SystemExit("post-link fault injection did not fail")
 finally:
