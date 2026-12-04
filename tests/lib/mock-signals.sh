@@ -2544,22 +2544,53 @@ def run_case(control, wanted, status=7, stat_steps=()):
         log.write_text('bounded fixture diagnostic\n')
         log.with_suffix('.trace').write_text('separate fixture trace\n')
         worker_errors = (root / 'worker.stderr').open('w+')
-        thread_pipe = os.pipe() if control.startswith('thread-') else ()
-        pipe = os.pipe() if control == 'leader-exit-descendant' else ()
-        command = [sys.executable, '-c', worker_source, str(status)]
-        if control == 'real-opaque-comm':
-            command.append('opaque')
-        if thread_pipe:
-            kind = 'threads-nondumpable' if control == 'thread-late-nondumpable' else 'threads'
-            command.extend((kind, str(thread_pipe[0])))
-        if pipe:
-            command.append(str(pipe[0]))
-        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=worker_errors, text=True, pass_fds=pipe[:1] + thread_pipe[:1])
-        if thread_pipe:
-            os.close(thread_pipe[0])
-        if pipe:
-            os.close(pipe[0])
+        thread_pipe = pipe = ()
+        worker = None
+        read_end = None
+        try:
+            if control.startswith('thread-'):
+                thread_pipe = os.pipe()
+            elif control == 'leader-exit-descendant':
+                pipe = os.pipe()
+            gate = thread_pipe or pipe
+            read_end = gate[0] if gate else None
+            command = [sys.executable, '-c', worker_source, str(status)]
+            if control == 'real-opaque-comm':
+                command.append('opaque')
+            if thread_pipe:
+                kind = 'threads-nondumpable' if control == 'thread-late-nondumpable' else 'threads'
+                command.extend((kind, str(read_end)))
+            if pipe:
+                command.append(str(read_end))
+            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=worker_errors, text=True, pass_fds=gate[:1])
+            if read_end is not None:
+                # A failed Linux close may already have released this number.
+                descriptor, read_end = read_end, None
+                os.close(descriptor)
+        except BaseException as first:
+            def recover(phase, operation, *args, **kwargs):
+                try:
+                    operation(*args, **kwargs)
+                except BaseException:
+                    first.add_note(f'Worker fixture admission cleanup also failed during {phase}.')
+                    return False
+                return True
+
+            if read_end is not None:
+                recover('gate read close', os.close, read_end)
+            for gate in (thread_pipe, pipe):
+                if gate:
+                    recover('gate write close', os.close, gate[1])
+            if worker is not None:
+                # The child can now drain its own descendant and exit on stdin EOF.
+                recover('worker stdin close', worker.stdin.close)
+                if not recover('worker wait', worker.wait, timeout=2):
+                    recover('worker kill', worker.kill)
+                    recover('worker final wait', worker.wait, timeout=2)
+                recover('worker stdout close', worker.stdout.close)
+            recover('diagnostic stream close', worker_errors.close)
+            raise
         released = False
         def release():
             nonlocal released
