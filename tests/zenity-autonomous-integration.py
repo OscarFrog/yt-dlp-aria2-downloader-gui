@@ -41,6 +41,35 @@ def load_module(name, path):
     return module
 
 
+def record_public_clock(stamps):
+    """Observe the clock reads of the driver under test, in order."""
+    clock = CHECK.time.monotonic_ns
+    proxy = mock.Mock(wraps=CHECK.time)
+
+    def read():
+        stamp = clock()
+        stamps.append(stamp)
+        return stamp
+
+    proxy.monotonic_ns.side_effect = read
+    return mock.patch.object(CHECK, 'time', proxy)
+
+
+def remove_recorded_clocks(records, key, stamps):
+    """Remove only exact, typed readings from a decoded copy of the public evidence."""
+    actual = [record.pop(key, None) for record in records]
+    if len(actual) != len(stamps) or any(type(value) is not int or value != stamp
+                                         for value, stamp in zip(actual, stamps)):
+        raise AssertionError('Public diagnostic clock differs from its observed reading')
+
+
+def unique_diagnostic_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise AssertionError('Repeated field in public diagnostic JSON')
+    return fields
+
+
 CHECK = load_module('autonomous_qualification', DRIVER)
 ADAPTER = load_module('autonomous_events', PROJECT / 'tests/zenity-x11-events.py')
 
@@ -657,16 +686,18 @@ class IsolatedCampaignTests(unittest.TestCase):
                     (leaf / 'events').write_text('populated 0\n')
                 admissions = {label: nullcontext() for label in labels}
                 launches = []
+                stamps = []
                 def launch(label, _admission, directory, _options, campaign, _acquire=None):
-                    launches.append(label)
+                    launches.append((label, campaign))
                     if stage == 'bwrap-unavailable':
                         raise FileNotFoundError(errno.ENOENT, 'private-launch')
                     if stage == 'short-worker':
                         return 2
                     (directory / 'export').mkdir(mode=0o700, parents=True)
-                    trace = CHECK.WorkerFailureTrace(directory / 'export', campaign, label)
-                    trace.failure(True, OSError(errno.ENOSPC, 'private-failure'))
-                    trace.phase('finish-observer')
+                    with record_public_clock(stamps):
+                        trace = CHECK.WorkerFailureTrace(directory / 'export', campaign, label)
+                        trace.failure(True, OSError(errno.ENOSPC, 'private-failure'))
+                        trace.phase('finish-observer')
                     members = leaves / label / 'members'
                     if stage == 'changed-leaf':
                         members.rename(members.with_suffix('.previous'))
@@ -679,8 +710,8 @@ class IsolatedCampaignTests(unittest.TestCase):
                       mock.patch.object(CHECK, 'isolated_trial', side_effect=launch),
                       redirect_stderr(io.StringIO())):
                     self.assertEqual(CHECK.isolated_campaign(options, mock.Mock(), output), 1)
-                summary = json.loads((output / 'summary.json').read_bytes())
-                self.assertEqual(launches, [labels[0]])
+                summary = json.loads((output / 'summary.json').read_bytes(), object_pairs_hook=unique_diagnostic_fields)
+                self.assertTrue(launches == [(labels[0], summary['campaign'])], 'Unexpected worker launch or campaign')
                 self.assertEqual([s['verdict'] for s in summary['trials']], ['failed'] + ['unexecuted'] * 17)
                 row = summary['trials'][0]
                 recovered = row['recovery']
@@ -698,7 +729,14 @@ class IsolatedCampaignTests(unittest.TestCase):
                     progress = recovered['worker_progress']['records']
                     self.assertEqual((progress[1]['category'], progress[1]['errno']), ('OSError', errno.ENOSPC))
                     self.assertEqual(progress[-1]['phase'], 'finish-observer')
-                    self.assertNotIn('12345', json.dumps(summary))
+                    searchable = copy.deepcopy(summary)
+                    campaign = searchable.pop('campaign')
+                    self.assertTrue(type(campaign) is str and re.fullmatch('[0-9a-f]{32}', campaign) is not None,
+                                    'Invalid public campaign identifier')
+                    records = searchable['trials'][0]['recovery']['worker_progress']['records']
+                    self.assertTrue(records[0].pop('campaign', None) == campaign, 'Worker progress belongs to another campaign')
+                    remove_recorded_clocks(records, 'at_ns', stamps)
+                    self.assertFalse('12345' in json.dumps(searchable), 'Private member reached the campaign summary')
                 else:
                     self.assertEqual(recovered['worker_progress']['state'], 'absent')
                 self.assertEqual(recovered['leaf_after_failure'], dict(state='unavailable') if stage == 'changed-leaf'
@@ -3498,9 +3536,11 @@ class PublicationWitnessTests(unittest.TestCase):
                             reads.append(path)
                         return data
 
+                    stamps = []
                     with mock.patch.object(channel, 'process', stdin=request, stdout=reply), \
                             mock.patch.object(CHECK, 'DIAGNOSTICS', diagnostic), storage, \
                             mock.patch.object(CHECK, 'read_engine_argv', observe_read), \
+                            record_public_clock(stamps), \
                             mock.patch.object(diagnostic, 'capture', wraps=diagnostic.capture) as captured:
                         watch = CHECK.Watch(state_reader, root / 'success.topology.jsonl', result)
                         watch.thread.join(timeout=3)
@@ -3544,10 +3584,31 @@ class PublicationWitnessTests(unittest.TestCase):
                     CHECK.write_json(root / 'watch-first-failure-summary.json', saved)
                     CHECK.export_evidence(root, exported, dict(passed=False, scenarios=[], errors=[]))
                     self.assertFalse(json.loads((exported / 'summary.json').read_bytes())['passed'])
-                    dump = b''.join(path.read_bytes() for path in exported.iterdir())
-                    for token in (*tokens, 'argv-sentinel', str(self.record), str(watched_argv),
-                                  *(str(v) for v in private.values())):
-                        self.assertNotIn(os.fsencode(token), dump)
+                    paths = list(exported.iterdir())
+                    diagnostics = {'watch-first-failure-summary.json', 'watch-first-failure.jsonl'}
+                    self.assertTrue(diagnostics <= {path.name for path in paths}, 'Missing public STAT diagnostic')
+                    for path in paths:
+                        data = path.read_bytes()
+                        self.assertFalse(any(os.fsencode(token) in data for token in
+                                             (*tokens, 'argv-sentinel', str(self.record), str(watched_argv))),
+                                         'Private STAT text reached the public export')
+                        admitted = []
+                        if path.name in diagnostics:
+                            if path.suffix == '.jsonl':
+                                events = [json.loads(line, object_pairs_hook=unique_diagnostic_fields)
+                                          for line in data.splitlines()]
+                                admitted = [] if sink_fails else stamps
+                            else:
+                                events = json.loads(data, object_pairs_hook=unique_diagnostic_fields)['events']
+                                admitted = stamps
+                            remove_recorded_clocks(events, 'monotonic_ns', admitted)
+                        # Every admitted stamp is an exact JSON integer. Preserve the byte scan
+                        # everywhere else, including strings and unrecognized fields.
+                        clock_bytes = [str(stamp).encode('ascii') for stamp in admitted]
+                        for value in private.values():
+                            marker = str(value).encode('ascii')
+                            self.assertTrue(data.count(marker) == sum(stamp.count(marker) for stamp in clock_bytes),
+                                            'Private STAT coordinates reached the public export')
                     self.assertFalse((exported / 'success.topology.jsonl').exists())
 
     def test_watch_check_cannot_record_a_propagation_as_initial(self):
@@ -3589,8 +3650,17 @@ class PublicationWitnessTests(unittest.TestCase):
         self.assertEqual((events[0]['kind'], events[0]['operation'], events[0]['errno']),
                          ('initial', 'result-observe', errno.EIO))
         self.assertEqual(events[0]['stat_failure']['stage'], 'before-argv')
-        self.assertTrue(all(e['kind'] == 'propagation' and e['first_sequence'] == 1 for e in events[1:]))
-        self.assertEqual([json.loads(line) for line in diagnostic.path.read_text().splitlines()], events)
+        later = events[1:]
+        self.assertTrue(
+            len(later) == 1 and (later[0].get('kind'), later[0].get('operation')) == ('propagation', 'watch-check')
+            and type(events[0].get('sequence')) is int and type(later[0].get('first_sequence')) is int
+            and later[0]['first_sequence'] == events[0]['sequence'] == 1
+            and type(later[0].get('sequence')) is int and later[0]['sequence'] == 2,
+            'Expected one watch-check propagation linked to the initial failure')
+        stored = [json.loads(line, object_pairs_hook=unique_diagnostic_fields)
+                  for line in diagnostic.path.read_bytes().splitlines()]
+        self.assertTrue(json.dumps(stored, sort_keys=True) == json.dumps(events, sort_keys=True),
+                        'Stored failure events differ from the observed chronology')
         self.assertIsNone(self.witness.published_ns)
 
     def test_first_stat_refusal_precedes_argv_and_respects_diagnostic_options(self):
