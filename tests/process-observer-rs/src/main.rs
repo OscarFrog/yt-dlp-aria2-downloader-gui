@@ -210,6 +210,60 @@ fn main() {
 mod tests {
     use super::*;
 
+    // Check the actual JSON tree without putting a serialized response in argv.
+    pub(super) fn assert_error_integer(wire: &str, field: &str, expected: i32) {
+        use std::process::{Command, Stdio};
+
+        const CHECK: &str = r#"
+import json
+import sys
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+def reject_constant(token):
+    raise ValueError("nonfinite JSON value")
+
+try:
+    text = sys.stdin.buffer.read().decode("utf-8")
+    packet = json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+    if type(packet) is not dict or set(packet) != {"error"} or type(packet["error"]) is not dict:
+        sys.exit(65)
+    fields = {"errno", "operation", "phase", "pid", "tid", "start", "task_start", "source", sys.argv[1]}
+    if set(packet["error"]) != fields:
+        sys.exit(65)
+    value = packet["error"][sys.argv[1]]
+    if type(value) is not int or value != int(sys.argv[2]):
+        sys.exit(65)
+except (ValueError, RecursionError):
+    sys.exit(65)
+"#;
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-IB", "-c", CHECK, field])
+            .arg(expected.to_string())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start the JSON checker");
+        let sent = child
+            .stdin
+            .take()
+            .expect("piped input")
+            .write_all(wire.as_bytes());
+        let status = child.wait();
+        sent.expect("send the complete test response");
+        let status = status.expect("wait for the JSON checker");
+        assert!(
+            status.success(),
+            "invalid error.{field} for {expected}: {status}"
+        );
+    }
+
     #[derive(Default)]
     struct RefusingWriter {
         refuse_write: bool,

@@ -1118,13 +1118,7 @@ mod tests {
                         expected.descendant_repoll_errno = Some(EIO);
                         assert_eq!(result, Err(expected));
                         let reply = crate::reply(&Err(result.unwrap_err()));
-                        let numbers: Vec<_> = reply
-                            .split([',', '{', '}'])
-                            .filter_map(|field| field.split_once(':'))
-                            .filter(|(name, _)| name.trim() == r#""descendant_repoll_errno""#)
-                            .map(|(_, value)| value.trim())
-                            .collect();
-                        assert_eq!(numbers, ["5"]);
+                        crate::tests::assert_error_integer(&reply, "descendant_repoll_errno", EIO);
                     }
                 }
             }
