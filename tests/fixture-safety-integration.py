@@ -1715,7 +1715,18 @@ test_mock_gui_relative_xdg_fallback
         self.assert_foreign_preserved()
 
     def test_failed_probe_chdir_never_launches_gui(self):
-        result = self.relative_probe(extra="cd() { return 17; }\n")
+        result = self.relative_probe(extra=r"""
+cd() {
+    local -a homes=("${TEST_ROOT}"/*/home)
+    [[ $# == 2 && $1 == -- && ${#homes[@]} == 1 && -d ${homes[0]} && ! -L ${homes[0]} &&
+        $2/home == "${homes[0]}" && ! -L $2 ]] || return 64
+    printf '%s\n' 'refused' >>"${OBSERVED_ROOT}.cd" || return 74
+    return 17
+}
+""")
+        call = self.base / "observed-root.cd"
+        self.assertTrue(call.is_file(), "the injected cd refusal was not reached on the private directory")
+        self.assertEqual(call.read_bytes(), b"refused\n", "expected exactly one injected cd refusal")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertFalse((self.base / "probe-cwd").exists())
         self.assertFalse((self.home / ".config").exists())
