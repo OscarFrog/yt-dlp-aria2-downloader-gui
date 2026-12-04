@@ -733,6 +733,11 @@ orphaned group members while that original child still provides authority.
 The handoff oracle retains its 0.8-second pending-signal deadline and injects a
 slow orphan lookup to prove that unrelated discovery cannot delay delivery to
 the known child. Grace-period and final cleanup measurements remain separate.
+When Bash dispatches another managed signal inside an active runner signal
+handler, the first callback retains its signal and status through startup
+deferral or immediate cleanup. The regression observes both callbacks in the
+same Bash process; it makes no assumption about kernel delivery order for
+signals that have yet to enter a handler.
 The runner integration suite qualifies this transition, pending fatal signals,
 status/output preservation and rejection of provisional group identity. It
 also sends real terminal Ctrl-C during scheduler polling, incomplete identity

@@ -1016,6 +1016,15 @@ test_runner_handle_signal() {
     (($# == 2)) || return 2
     local signal_name=$1
     local exit_status=$2
+    local frame
+
+    # Bash can dispatch another signal after entering this handler and before
+    # it records the first request or ignores the remaining signals.
+    for frame in "${FUNCNAME[@]:1}"; do
+        if builtin test "${frame}" = test_runner_handle_signal; then
+            return 0
+        fi
+    done
 
     # Once a signal has been deferred, it remains authoritative even if child
     # registration has just transitioned to its completed state. This also

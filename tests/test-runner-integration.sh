@@ -22,6 +22,39 @@ source "${SCRIPT_DIR}/lib/project-files.sh"
 # shellcheck source=lib/test-runner.sh
 source "${SCRIPT_DIR}/lib/test-runner.sh"
 
+test_first_dispatched_signal() {
+    local starting expected
+
+    for starting in true false; do
+        assert_status 129 "first dispatched HUP survives nested TERM (startup=${starting})" \
+            timeout --signal=KILL 5s bash -s -- "${SCRIPT_DIR}/lib/test-runner.sh" "${starting}" <<'BASH_FIRST_SIGNAL'
+set -euT
+source "$1"
+TEST_RUNNER_STARTING_CHILD=$2
+nested_sent=false
+at_handler_entry() {
+    if [[ ${FUNCNAME[1]:-} == test_runner_handle_signal && ${nested_sent} == false ]]; then
+        nested_sent=true
+        printf 'first HUP callback entered\n'
+        kill -TERM "${BASHPID}"
+    fi
+}
+trap at_handler_entry DEBUG
+trap 'test_runner_handle_signal HUP 129' HUP
+trap 'printf "nested TERM dispatched\n"; test_runner_handle_signal TERM 143' TERM
+kill -HUP "${BASHPID}"
+printf 'deferred=%s/%s\n' "${TEST_RUNNER_DEFERRED_SIGNAL}" "${TEST_RUNNER_DEFERRED_STATUS}"
+test_runner_finish_start_transition
+exit 92
+BASH_FIRST_SIGNAL
+        expected=$'first HUP callback entered\nnested TERM dispatched'
+        if [[ ${starting} == true ]]; then
+            expected+=$'\ndeferred=HUP/129'
+        fi
+        assert_equals "${expected}" "${ASSERT_OUTPUT}" "first callback and nested dispatch (startup=${starting})"
+    done
+}
+
 test_completion_record_bytes() {
     local receipt="${TEST_RUNNER_LOG_DIR}/completion-record" stamp='unchanged' wire status
 
@@ -4729,6 +4762,7 @@ main() {
         'all concurrent child start-time slots are released'
 
     test_completion_record_bytes
+    test_first_dispatched_signal
     test_startup_signal_registration_stress
     test_startup_signal_final_transition
     test_parallel_repeat_runner
