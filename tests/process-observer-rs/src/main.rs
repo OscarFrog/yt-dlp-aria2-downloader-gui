@@ -2,7 +2,7 @@
 //! Persistent qualification observer. Private, bounded requests over anonymous pipes.
 mod linux;
 mod observe;
-use linux::{Dir, EINVAL, EIO, Fault, Result};
+use linux::{Dir, EINVAL, Fault, Result};
 use observe::{EngineQuery, Session, quiescent, rows_json, snapshot, stat, token};
 use std::io::{self, BufRead, Read, Write};
 
@@ -127,7 +127,7 @@ fn command(cmd: &[&str], root: &Dir, session: &mut Option<Session>) -> Result<St
         _ => Err(invalid()),
     }
 }
-fn reply(result: Result<String>) -> String {
+fn reply(result: &Result<String>) -> String {
     match result {
         Ok(value) => format!("{{\"ok\":{value}}}"),
         Err(e) => {
@@ -151,6 +151,17 @@ fn reply(result: Result<String>) -> String {
         }
     }
 }
+fn write_reply(out: &mut impl Write, response: Result<String>) -> Result<()> {
+    // A delivered refusal is a protocol response. On a broken channel the earlier fault stays primary.
+    writeln!(out, "{}", reply(&response))
+        .and_then(|()| out.flush())
+        .map_err(|error| {
+            response
+                .err()
+                .unwrap_or_else(|| Fault::io("protocol", error))
+        })
+}
+
 fn serve() -> Result<()> {
     if !linux::platform() {
         return Err(invalid());
@@ -174,24 +185,14 @@ fn serve() -> Result<()> {
         }
         let line = std::str::from_utf8(&buf).map_err(|_| invalid())?;
         let cmd: Vec<_> = line.split_ascii_whitespace().collect();
-        let quit = cmd == ["QUIT"];
-        let response = if quit {
-            linux::checked(
+        if cmd == ["QUIT"] {
+            let closed = linux::checked(
                 session.take().map(Session::close).unwrap_or(Ok(())),
                 root.close(),
-            )
-            .map(|()| "true".to_string())
-        } else {
-            let payload = reply(command(&cmd, &root, &mut session));
-            writeln!(output, "{payload}")
-                .and_then(|()| output.flush())
-                .map_err(|_| Fault::new("protocol", EIO))?;
-            continue;
-        };
-        writeln!(output, "{}", reply(response))
-            .and_then(|()| output.flush())
-            .map_err(|_| Fault::new("protocol", EIO))?;
-        return Ok(());
+            );
+            return write_reply(&mut output, closed.map(|()| "true".to_string()));
+        }
+        write_reply(&mut output, command(&cmd, &root, &mut session))?;
     }
     linux::checked(
         session.take().map(Session::close).unwrap_or(Ok(())),
@@ -202,5 +203,76 @@ fn main() {
     if serve().is_err() {
         eprintln!("qualification observer: service stopped");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RefusingWriter {
+        refuse_write: bool,
+        wrote: bool,
+        flushed: bool,
+        bytes: Vec<u8>,
+    }
+    impl Write for RefusingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.wrote = true;
+            if self.refuse_write {
+                return Err(io::Error::from_raw_os_error(32)); // EPIPE on supported Fedora.
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed = true;
+            Err(io::Error::from_raw_os_error(28)) // ENOSPC on supported Fedora.
+        }
+    }
+
+    #[test]
+    fn response_preserves_the_transport_errno_or_the_earlier_refusal() {
+        for refuse_write in [true, false] {
+            for earlier in [false, true] {
+                let mut out = RefusingWriter {
+                    refuse_write,
+                    ..Default::default()
+                };
+                let primary = Fault::new("close", 4);
+                let response = if earlier {
+                    Err(primary.clone())
+                } else {
+                    Ok("true".to_string())
+                };
+                let error = write_reply(&mut out, response).unwrap_err();
+                assert!(out.wrote);
+                assert_eq!(out.flushed, !refuse_write);
+                if earlier {
+                    assert_eq!(error, primary);
+                } else {
+                    assert_eq!(error.op, "protocol");
+                    assert_eq!(error.errno, if refuse_write { 32 } else { 28 });
+                }
+                if refuse_write {
+                    assert!(out.bytes.is_empty());
+                } else if earlier {
+                    let wire = String::from_utf8(out.bytes).unwrap();
+                    assert!(wire.contains("\"errno\":4,\"operation\":\"close\""));
+                    assert!(wire.ends_with("}}\n"));
+                } else {
+                    assert_eq!(out.bytes, b"{\"ok\":true}\n");
+                }
+            }
+        }
+        let mut delivered = Vec::new();
+        write_reply(&mut delivered, Err(Fault::new("close", 4))).unwrap();
+        assert!(
+            String::from_utf8(delivered)
+                .unwrap()
+                .contains("\"operation\":\"close\"")
+        );
     }
 }

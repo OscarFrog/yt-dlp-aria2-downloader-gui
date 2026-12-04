@@ -835,7 +835,7 @@ mod tests {
                 assert_eq!(reached, stage, "registered stat read {stage} did not run");
                 let first = failure.expect("invalid registered stat granted a group");
                 assert_eq!((first.op, first.errno), ("registered_group_sentinel", EIO));
-                let serialized = crate::reply(Err(first));
+                let serialized = crate::reply(&Err(first));
                 let ranks: Vec<_> = serialized
                     .split([',', '{', '}'])
                     .filter_map(|field| field.strip_prefix(r#""registered_group_read":"#))

@@ -1117,7 +1117,7 @@ mod tests {
                     None => {
                         expected.descendant_repoll_errno = Some(EIO);
                         assert_eq!(result, Err(expected));
-                        let reply = crate::reply(Err(result.unwrap_err()));
+                        let reply = crate::reply(&Err(result.unwrap_err()));
                         let numbers: Vec<_> = reply
                             .split([',', '{', '}'])
                             .filter_map(|field| field.split_once(':'))
