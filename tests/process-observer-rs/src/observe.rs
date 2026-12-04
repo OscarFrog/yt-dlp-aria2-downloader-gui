@@ -103,6 +103,18 @@ pub(super) fn check_leaf_member(root: &Dir, pid: u32, before_read: impl Fn()) ->
     .and_then(Group::close)
 }
 
+// A bound descendant transfers to the session only on a positive authentication.
+fn retain_descendant<T>(
+    candidate: T,
+    authorized: Result<bool>,
+    release: impl FnOnce(T) -> Result<()>,
+) -> Result<Option<T>> {
+    match authorized {
+        Ok(true) => Ok(Some(candidate)),
+        other => checked(other.map(|_| None), release(candidate)),
+    }
+}
+
 fn snapshot_row(
     pid: u32,
     row: Result<Row>,
@@ -867,13 +879,9 @@ impl Session {
                             return Ok(None);
                         }
                         let mut group = Group::bind(root, row, "descendant")?;
-                        if self.auth_parent(&group, row)? {
-                            group.external = external;
-                            Ok(Some(group))
-                        } else {
-                            group.close()?;
-                            Ok(None)
-                        }
+                        let authorized = self.auth_parent(&group, row);
+                        group.external = external;
+                        retain_descendant(group, authorized, Group::close)
                     })();
                     match bind {
                         Ok(Some(group)) => {
@@ -1533,6 +1541,43 @@ mod tests {
                 (failures > 0).then_some(crate::linux::EINVAL)
             );
             assert_eq!(detail.both_releases_failed, failures == 2);
+        }
+    }
+
+    #[test]
+    fn descendant_authentication_collects_release_status() {
+        for authorized in [Ok(true), Ok(false), Err(Fault::new("stat", ENOENT))] {
+            for fail_close in [false, true] {
+                let releases = Cell::new(0);
+                let close_fault = Fault::new("close", EIO);
+                let result = retain_descendant(17, authorized.clone(), |candidate| {
+                    assert_eq!(candidate, 17);
+                    releases.set(releases.get() + 1);
+                    if fail_close {
+                        Err(close_fault.clone())
+                    } else {
+                        Ok(())
+                    }
+                });
+                match authorized.as_ref() {
+                    Ok(true) => {
+                        assert_eq!(result.unwrap(), Some(17));
+                        assert_eq!(releases.get(), 0);
+                    }
+                    Ok(false) if !fail_close => assert_eq!(result.unwrap(), None),
+                    Ok(false) => assert_eq!(result.unwrap_err(), close_fault),
+                    Err(first) => {
+                        let found = result.unwrap_err();
+                        assert_eq!(found.sequence, first.sequence);
+                        assert_eq!((found.op, found.errno), (first.op, first.errno));
+                        assert_eq!(found.secondary_close, fail_close);
+                        assert_eq!(found.vanished(), !fail_close);
+                    }
+                }
+                if !matches!(authorized, Ok(true)) {
+                    assert_eq!(releases.get(), 1);
+                }
+            }
         }
     }
 
