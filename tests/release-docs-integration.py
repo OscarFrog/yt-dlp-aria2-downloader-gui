@@ -136,7 +136,9 @@ if method != "GET":
     else:
         require(route in ("git/refs", "git/refs/heads/" + state["branch"]))
         if method == "PATCH":
-            require(payload == {"sha": "2" * 40, "force": False})
+            require(isinstance(payload, dict) and payload.keys() == {"sha", "force"} and payload["sha"] == "2" * 40)
+            if payload["force"] is not False:
+                raise AssertionError("invalid simulated API request: force must be JSON false")
         else:
             require(payload == {"ref": "refs/heads/" + state["branch"], "sha": "2" * 40})
         if state["scenario"] == "ref-race":
@@ -441,11 +443,11 @@ class ReleaseDocsReplay(unittest.TestCase):
             self.assertEqual((sibling / relative).read_bytes(), contents)
 
     def test_api_oracle_rejects_forced_ref_updates_under_optimization(self):
-        for level in ("1", "2"):
-            with self.subTest(optimization=level):
+        for level, force in (("1", True), ("1", 0), ("2", True), ("2", 0)):
+            with self.subTest(optimization=level, force=force):
                 self.prepare()
                 payload = self.root / "unsafe-ref-update.json"
-                payload.write_text(json.dumps({"sha": "2" * 40, "force": True}))
+                payload.write_text(json.dumps({"sha": "2" * 40, "force": force}))
                 result = subprocess.run(
                     [str(self.root / "bin/gh"), "api", "repos/fixture/repository/git/refs/heads/" + BRANCH,
                      "--method", "PATCH", "--input", str(payload)],
@@ -453,7 +455,8 @@ class ReleaseDocsReplay(unittest.TestCase):
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertNotEqual(result.returncode, 0, "optimized API oracle accepted a forced update")
-                self.assertIn("invalid simulated API request", result.stderr)
+                self.assertTrue(result.stderr.rstrip().endswith(
+                    "AssertionError: invalid simulated API request: force must be JSON false"), "wrong fixture refusal")
                 state = json.loads((self.root / "api-state.json").read_text())
                 self.assertEqual(state["target_sha"], ZERO)
 
@@ -480,6 +483,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(state["writes"][-1], ["PATCH", "git/refs/heads/" + BRANCH,
                                                {"sha": "2" * 40, "force": False}])
+        self.assertIs(state["writes"][-1][2]["force"], False)
 
     def test_changed_main_refuses_source_publication(self):
         self.prepare(scenario="main-race")
@@ -495,6 +499,7 @@ class ReleaseDocsReplay(unittest.TestCase):
                 ref_writes = [entry for entry in state["writes"] if entry[1].startswith("git/refs")]
                 self.assertEqual(ref_writes, [["PATCH", "git/refs/heads/" + BRANCH,
                                                {"sha": "2" * 40, "force": False}]])
+                self.assertIs(ref_writes[0][2]["force"], False)
                 self.assertEqual(state["target_sha"], TARGET if scenario == "ref-race" else "2" * 40)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("Prepared exact", result.stdout)
@@ -741,13 +746,17 @@ class ReleaseDocsReplay(unittest.TestCase):
     def test_published_update_accepts_older_release_but_refuses_future_or_downgrade(self):
         self.command("update-published-version.py", RELEASE_VERSION, "--root", self.base)
         before = {path: (self.base / path).read_bytes() for path in PATHS}
-        for rejected in ("100.0.2", "99.9.9"):
+        for rejected, expected in (
+            ("100.0.2", "Error: release version exceeds the checked-out development contract: requested 100.0.2, found 100.0.1"),
+            ("99.9.9", "Error: published release updates must increase monotonically: 100.0.0 -> 99.9.9"),
+        ):
             with self.subTest(version=rejected):
                 result = subprocess.run([
                     "python3", "-B", str(PROJECT / "scripts/update-published-version.py"),
                     rejected, "--root", str(self.base),
                 ], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertTrue(result.stderr.splitlines()[-1:] == [expected], "unexpected published-version refusal")
                 self.assertEqual({path: (self.base / path).read_bytes() for path in PATHS}, before)
 
 
