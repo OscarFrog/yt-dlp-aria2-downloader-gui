@@ -4999,7 +4999,27 @@ def stopped(_number, _frame):
     (root / 'consumer-term').touch()
     if mode != 'survivor': raise SystemExit(143)
 signal.signal(signal.SIGTERM, stopped)
-(root / 'ready').write_text(str(os.getpid()))
+leader = os.pidfd_open(os.getppid()) if mode == 'pipe' else None
+try:
+    (root / 'ready').write_text(str(os.getpid()))
+    if leader is not None:
+        # The stream is still held by this consumer after its actual parent exits.
+        import select
+        poller = select.poll()
+        poller.register(leader, select.POLLIN)
+        if poller.poll(3000) not in ([(leader, select.POLLIN)], [(leader, select.POLLIN | select.POLLHUP)]):
+            raise RuntimeError('No exit observation for the HLS pipe leader')
+finally:
+    if leader is not None:
+        primary = sys.exception()
+        try:
+            os.close(leader)
+        except OSError as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f'HLS leader handle close also failed (errno {cleanup.errno})')
+if leader is not None:
+    print('HLS consumer held stdout after leader exit', flush=True)
 while True: signal.pause()
 ''')
         engine = self.root / 'engine.py'
@@ -5018,7 +5038,9 @@ child = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
 def stopped(_number, _frame):
     if mode == 'unforwarded':
         print('HLS fixture withheld consumer TERM', flush=True)
-    elif mode != 'pipe':
+    elif mode == 'pipe':
+        print('HLS pipe leader received TERM', flush=True)
+    else:
         child.terminate()
     if mode not in ('unforwarded', 'survivor', 'pipe'): child.wait(timeout=3)
     if mode == 'published': (root / 'result').write_text('unexpected successful publication')
@@ -5155,6 +5177,9 @@ while True: signal.pause()
                         timeout=.5 if mode == 'pipe' else 3, grace=.1,
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
+                    if mode == 'pipe' and type(error) is not subprocess.TimeoutExpired:
+                        private_refusal = error
+                        raise
                     if mode == 'unforwarded' and (
                         terminal is None or terminal.call_count != 1
                         or type(error) is not AssertionError
@@ -5210,6 +5235,21 @@ while True: signal.pause()
                         self.assertEqual(str(failure), 'HLS cancellation reported a successful download')
                         self.assertIn(b'Download completed successfully.', stdout.splitlines(),
                                       'HLS fixture success message was not emitted')
+                if mode == 'pipe':
+                    engine_process, = process_holder
+                    self.assertIs(type(failure), subprocess.TimeoutExpired)
+                    self.assertTrue(failure.cmd == [sys.executable, str(engine)] and failure.timeout == .5,
+                                    'Wrong deadline or command for the held pipe')
+                    # Only bytes from the initial timeout can establish events before capture_engine's rescue.
+                    lines = (failure.output or b'').splitlines()
+                    self.assertTrue(b'HLS pipe leader received TERM' in lines, 'Nominal pipe-leader TERM not observed')
+                    self.assertTrue(b'HLS consumer held stdout after leader exit' in lines,
+                                    'Consumer did not report the leader exit on its inherited pipe')
+                    self.assertEqual(engine_process.poll(), 143)
+                    self.assertIsNotNone(witness.consumer)
+                    pid, start = witness.consumer
+                    self.assertTrue((pid, str(start)) in observed and alive.get(str(pid), {}).get('start') == start,
+                                    'The attributed HLS pipe owner was not live at the verdict')
                 if mode == 'premature':
                     engine_process, = process_holder
                     self.assertEqual(int((self.root / 'ready').read_text()), engine_process.pid)
@@ -5226,7 +5266,7 @@ while True: signal.pause()
                 self.assertTrue(refused_shutdown.called, 'the shutdown quiescence check did not sample the refused census')
                 self.assertEqual(observed, [], 'cancellation was reported after the refused census')
                 self.assertTrue(preservation, 'uncertain identity lost fixture preservation')
-            if mode == 'unforwarded':
+            if mode in ('unforwarded', 'pipe'):
                 self.assertFalse((self.root / 'consumer-term').exists())
             if mode == 'survivor':
                 self.assertTrue((self.root / 'consumer-term').exists())
