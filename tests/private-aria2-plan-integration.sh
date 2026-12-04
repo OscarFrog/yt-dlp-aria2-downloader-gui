@@ -1364,7 +1364,7 @@ import tempfile
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 spec = importlib.util.spec_from_file_location("network_publication", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -1724,9 +1724,25 @@ for magic, local in (
             0 if local else 1)
     assert probe.call_count == 4
 
-with patch.object(module.ctypes, "CDLL", return_value=SimpleNamespace(
-        fstatfs=Mock(return_value=-1))), patch.object(module.ctypes, "get_errno", return_value=errno.EIO):
+failed_probe = Mock(return_value=-1)
+with (patch.object(module.ctypes, "CDLL", return_value=SimpleNamespace(fstatfs=failed_probe)) as load_libc,
+      patch.object(module.ctypes, "get_errno", return_value=errno.EIO) as read_errno):
     assert module.media_local_safe(argparse.Namespace(output_dir=str(candidate))) == 1
+    failed_probe.assert_called_once()
+    read_errno.assert_called_once_with()
+    # The public refusal hides errno. Check it at the descriptor boundary.
+    with module.directory_descriptor(candidate) as descriptor:
+        try:
+            module.filesystem_type(descriptor)
+        except OSError as error:
+            assert error.errno == errno.EIO, "failed fstatfs reported a different errno"
+        else:
+            raise AssertionError("failed fstatfs returned a filesystem type")
+        assert failed_probe.call_count == 2 and failed_probe.call_args.args[0] == descriptor, \
+            "descriptor probe missed the second fstatfs"
+assert read_errno.call_args_list == [call(), call()], "fstatfs did not read both saved errno values"
+assert load_libc.call_args_list == [call(None, use_errno=True), call(None, use_errno=True)], \
+    "fstatfs must enable ctypes errno exchange"
 
 for invalid in (Path("relative"), root / "absent"):
     with patch.object(module, "private_root_candidates", return_value=[(invalid, True), (fallback, False)]):
