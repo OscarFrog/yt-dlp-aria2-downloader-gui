@@ -367,19 +367,23 @@ class IsolatedCampaignTests(unittest.TestCase):
     def test_admission_delivers_first_stop_request_after_the_scope_exits(self):
         with ExitStack() as fixture:
             fixture.enter_context(mock.patch.object(CHECK, 'FIRST_QUALIFICATION_SIGNAL', None))
+            fixture.enter_context(mock.patch.object(CHECK, 'ADMISSION_EVENTS', {}))
             for number in (signal.SIGHUP, signal.SIGTERM):
                 previous = signal.signal(number, CHECK.qualification_interrupt)
                 fixture.callback(signal.signal, number, previous)
+            received_in_scope = None
             with self.assertRaises(InterruptedError) as first:
                 with CHECK.admission_update():
                     os.kill(os.getpid(), signal.SIGHUP)
-                    self.assertEqual(CHECK.FIRST_QUALIFICATION_SIGNAL, signal.SIGHUP)
-            self.assertIn(f'signal {int(signal.SIGHUP)}', str(first.exception))
+                    received_in_scope = CHECK.FIRST_QUALIFICATION_SIGNAL
+            self.assertEqual(received_in_scope, signal.SIGHUP, 'The stop request interrupted the admission update')
+            self.assertEqual(re.findall(r'\bsignal ([0-9]+)\b', str(first.exception)), [str(int(signal.SIGHUP))])
             self.assertIsNone(CHECK.ADMISSION_INTERRUPTS)
             with self.assertRaises(InterruptedError) as second:
                 os.kill(os.getpid(), signal.SIGTERM)
             self.assertEqual(str(second.exception), str(first.exception))
-            self.assertTrue(any(f'signal {int(signal.SIGTERM)}' in note for note in second.exception.__notes__))
+            self.assertTrue(any(re.search(rf'\bsignal {int(signal.SIGTERM)}\b', note)
+                                for note in second.exception.__notes__))
 
     def test_admission_summary_reports_both_observations_in_their_witnessed_order(self):
         for case, expected_order in (('signal-first', 'signal-first'), ('operation-first', 'operation-first'),
