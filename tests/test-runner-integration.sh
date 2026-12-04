@@ -4046,20 +4046,41 @@ match = re.search(r'if ! (python3 [^\n]+) <<\x27PY_READY_DOCTOR\x27\n(.*?)\nPY_R
 if match is None:
     raise AssertionError("cannot locate the actual doctor readiness oracle")
 flags = shlex.split(match[1].split('"${doctor_output}"', 1)[0])[1:]
+# Read the actual exception class and its single string argument in the child.
+# Python's human-readable traceback allows newlines inside exception messages.
+exception_probe = """import sys
+def record_error(kind, error, traceback):
+    if kind is AssertionError and len(error.args) == 1 and type(error.args[0]) is str:
+        print(ascii(error.args[0]), file=sys.stderr)
+    else:
+        print("unexpected exception", file=sys.stderr)
+sys.excepthook = record_error
+"""
 report = {"schema_version": 1, "ready": True, "required": {"failed": 0},
           "checks": [{"id": name, "status": "pass"} for name in
                      ("python-version", "private-temp", "loopback-bind", "external-https", "shfmt-cache",
                       "shfmt-ready", "repository-state")]}
+# Keep both optimization controls and vary only one JSON field per malformed report.
 for optimize in ("1", "2"):
-    for ready in (True, False):
+    for ready, version, failed, expected_error in (
+        (True, 1, 0, None),
+        (False, 1, 0, "invalid doctor ready"),
+        (True, True, 0, "invalid doctor schema_version"),
+        (True, 1.0, 0, "invalid doctor schema_version"),
+        (True, 1, False, "invalid doctor required.failed"),
+        (True, 1, 0.0, "invalid doctor required.failed"),
+    ):
         report["ready"] = ready
-        result = subprocess.run([sys.executable, *flags, json.dumps(report)], input=match[2],
+        report["schema_version"] = version
+        report["required"]["failed"] = failed
+        result = subprocess.run([sys.executable, *flags, json.dumps(report)], input=exception_probe + match[2],
                                 text=True, capture_output=True, timeout=5,
                                 env=os.environ | {"PYTHONOPTIMIZE": optimize})
-        if ready and result.returncode:
-            raise AssertionError("the unmodified doctor positive control failed")
-        if not ready and (result.returncode == 0 or "AssertionError" not in result.stderr):
-            raise AssertionError("optimized Python disabled the actual doctor readiness oracle")
+        if expected_error is None:
+            if result.returncode:
+                raise AssertionError("the unmodified doctor positive control failed")
+        elif result.returncode != 1 or result.stderr != ascii(expected_error) + "\n":
+            raise AssertionError("the doctor readiness oracle did not reject the malformed report as expected")
 PY_DOCTOR_OPTIMIZATION
 }
 
@@ -4237,9 +4258,11 @@ import sys
 
 report = json.loads(sys.argv[1])
 checks = {item["id"]: item for item in report["checks"]}
-assert report["schema_version"] == 1
-assert report["ready"] is True
-assert report["required"]["failed"] == 0
+version = report["schema_version"]
+failed = report["required"]["failed"]
+assert type(version) is int and version == 1, "invalid doctor schema_version"
+assert report["ready"] is True, "invalid doctor ready"
+assert type(failed) is int and failed == 0, "invalid doctor required.failed"
 assert checks["python-version"]["status"] == "pass"
 assert checks["private-temp"]["status"] == "pass"
 assert checks["loopback-bind"]["status"] == "pass"
@@ -4276,8 +4299,10 @@ output, format_name, reason = sys.argv[1:]
 if format_name == 'json':
     report = json.loads(output)
     checks = {item['id']: item for item in report['checks']}
-    assert report['schema_version'] == 1 and report['ready'] is False
-    assert report['required']['failed'] == 1
+    version = report['schema_version']
+    failed = report['required']['failed']
+    assert type(version) is int and version == 1 and report['ready'] is False
+    assert type(failed) is int and failed == 1
     assert checks['private-temp']['level'] == 'required'
     assert checks['private-temp']['status'] == 'fail'
     detail = checks['private-temp']['detail']
@@ -4321,8 +4346,9 @@ missing_checks = [
     item for item in report["checks"]
     if item["level"] == "optional" and item["status"] == "missing"
 ]
-assert report["optional"]["missing"] == len(missing_checks)
-assert report["optional"]["missing"] >= 1
+missing = report["optional"]["missing"]
+assert type(missing) is int and missing == len(missing_checks)
+assert missing >= 1
 assert checks["external-https"]["status"] == "missing"
 PY_OFFLINE_DOCTOR
     then
@@ -4345,8 +4371,9 @@ import sys
 
 report = json.loads(sys.argv[1])
 checks = {item["id"]: item for item in report["checks"]}
+failed = report["required"]["failed"]
 assert report["ready"] is False
-assert report["required"]["failed"] == 1
+assert type(failed) is int and failed == 1
 assert checks["loopback-bind"]["status"] == "fail"
 PY_BLOCKED_DOCTOR
     then
