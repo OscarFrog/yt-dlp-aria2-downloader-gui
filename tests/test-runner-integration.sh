@@ -4203,7 +4203,15 @@ set -euo pipefail
 
 case ${DOCTOR_MOCK_ARIA2_MODE:-normal} in
     control)
-        printf 'aria2 version \001control\n'
+        printf 'aria2 version \001control é中\n'
+        ;;
+    malformed)
+        printf 'aria2 version \377malformed\n'
+        ;;
+    partial-character)
+        # A partial scalar at the capture boundary exercises the byte contract
+        # without requiring an oversized producer to win a pipe-close race.
+        printf '%4095s\303' ''
         ;;
     flood)
         while :; do
@@ -4509,27 +4517,36 @@ PY_ARCHIVE_GIT_DOCTOR
         fi
     fi
 
-    assert_status 0 'doctor JSON escapes non-standard C0 control characters' \
-        env \
-        DOCTOR_MOCK_ARIA2_MODE=control \
-        DOCTOR_REAL_ARIA2="${real_aria2}" \
-        DOCTOR_REAL_GIT="${real_git}" \
-        DOCTOR_REAL_PYTHON="${real_python}" \
-        PATH="${doctor_mock_bin}:${PATH}" \
-        SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
-        "${run_all}" --doctor --json
-    doctor_output=${ASSERT_OUTPUT}
-    if ! python3 -I -B - "${doctor_output}" <<'PY_CONTROL_JSON_DOCTOR'
+    for aria2_probe_mode in control malformed partial-character; do
+        assert_status 0 "doctor JSON escapes the ${aria2_probe_mode} version" \
+            env \
+            DOCTOR_MOCK_ARIA2_MODE="${aria2_probe_mode}" \
+            DOCTOR_REAL_ARIA2="${real_aria2}" \
+            DOCTOR_REAL_GIT="${real_git}" \
+            DOCTOR_REAL_PYTHON="${real_python}" \
+            PATH="${doctor_mock_bin}:${PATH}" \
+            SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
+            "${run_all}" --doctor --json
+        doctor_output=${ASSERT_OUTPUT}
+        if ! python3 -I -B - "${aria2_probe_mode}" "${doctor_output}" <<'PY_CONTROL_JSON_DOCTOR'
 import json
+import os
 import sys
 
-report = json.loads(sys.argv[1])
+report = json.loads(os.fsencode(sys.argv[2]).decode("utf-8"))
 checks = {item["id"]: item for item in report["checks"]}
-assert checks["version:aria2c"]["detail"] == "aria2 version \x01control"
+expected = {
+    "control": "aria2 version \x01control é中",
+    "malformed": r"non-UTF-8 bytes (Bash-quoted): $'aria2 version \377malformed'",
+    "partial-character": "non-UTF-8 bytes (Bash-quoted): $'" + " " * 4095 + r"\303'",
+}
+assert checks["version:aria2c"]["status"] == "pass"
+assert checks["version:aria2c"]["detail"] == expected[sys.argv[1]]
 PY_CONTROL_JSON_DOCTOR
-    then
-        fail 'doctor C0-control JSON report is invalid'
-    fi
+        then
+            fail "doctor ${aria2_probe_mode} JSON report is invalid"
+        fi
+    done
 
     for aria2_probe_mode in flood stall; do
         assert_status 0 "doctor bounds ${aria2_probe_mode} version output" \

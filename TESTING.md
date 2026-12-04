@@ -585,6 +585,12 @@ The `ready` field is true exactly when no required check failed. Doctor mode is
 exclusive: it cannot be combined with `--fast`, `--full`, `--jobs`, or `--list`.
 Passing `--json` without `--doctor` is rejected.
 
+Doctor emits UTF-8 JSON. A string containing malformed UTF-8 bytes, including
+a version probe truncated inside a character, appears as a diagnostic prefixed
+with `non-UTF-8 bytes (Bash-quoted): ` followed by its ASCII Bash-quoted bytes.
+Valid Unicode text keeps its original characters. The detail is for display.
+A tool can itself emit text beginning with the same prefix.
+
 Readiness covers those probes, not every qualification prerequisite. The
 `private-temp` probe checks creation and cleanup below `${TMPDIR:-/tmp}` and
 uses the actual `private-aria2-plan.py` descriptor validators in a bounded,

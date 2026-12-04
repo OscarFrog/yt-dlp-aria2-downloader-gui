@@ -873,10 +873,25 @@ doctor_report_repository_state() {
 doctor_json_string() {
     (($# == 1)) || return 2
     local value=$1
+    local LC_ALL=C
     local control_character=''
     local escape_sequence=''
     local octal_code=''
     local control_code=0
+
+    # A probe or path can contain arbitrary bytes; a bounded probe can also
+    # end mid-character. Preserve valid Unicode and render other values as
+    # printable byte diagnostics, even when Python is the missing capability.
+    if [[ ${value} == *[$'\x80'-$'\xff']* ]]; then
+        local tail=$'[\x80-\xbf]'
+        local two=$'[\xc2-\xdf]'
+        local three=$'\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f]'
+        local four=$'\xf0[\x90-\xbf]|[\xf1-\xf3][\x80-\xbf]|\xf4[\x80-\x8f]'
+        local utf8=$'^([\x01-\x7f]|'"${two}${tail}|(${three})${tail}|(${four})${tail}{2})*$"
+        if [[ ! ${value} =~ ${utf8} ]]; then
+            printf -v value 'non-UTF-8 bytes (Bash-quoted): %q' "${value}"
+        fi
+    fi
 
     value=${value//\\/\\\\}
     value=${value//\"/\\\"}
