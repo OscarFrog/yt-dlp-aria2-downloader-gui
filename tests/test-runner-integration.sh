@@ -1604,6 +1604,35 @@ def stop(process, records):
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
+def finish_monitor_case(case, process, records, *, terminal=None):
+    """Keep the original verdict while attempting each independent release."""
+    primary = sys.exception()
+    first = primary
+
+    def attempt(label, operation, *arguments):
+        nonlocal first
+        try:
+            operation(*arguments)
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                first.add_note(f"Monitor fixture {label} also failed.")
+
+    if terminal is not None:
+        master, slave, events = terminal
+        if primary is not None:
+            attempt("terminal observation", terminal_failure_evidence,
+                    case, process, records, events, master, primary)
+    attempt("barrier release", (case / "release").touch)
+    attempt("process collection", stop, process, records)
+    if terminal is not None:
+        attempt("slave close", os.close, slave)
+        attempt("master close", os.close, master)
+    if primary is None and first is not None:
+        raise first
+
+
 mode_observer = r'''
 set -euo pipefail
 set +m
@@ -1854,8 +1883,7 @@ try:
                 for record in records:
                     assert_stopped(record, f"monitor case {index} stage={stage} signal={fatal}")
             finally:
-                (case / "release").touch()
-                stop(process, records)
+                finish_monitor_case(case, process, records)
 
         # A terminal sends INT to the foreground utility's group, which differs
         # from a kill(INT) directed at the monitor-mode runner itself. Exercise
@@ -2046,14 +2074,8 @@ exec /usr/bin/rm "$@"
                         assert_stopped(
                             record, f"terminal case {entrypoint} stage={stage} repeated={repeated}",
                         )
-                except BaseException as error:
-                    terminal_failure_evidence(case, process, records, events, master, error)
-                    raise
                 finally:
-                    (case / "release").touch()
-                    stop(process, records)
-                    os.close(slave)
-                    os.close(master)
+                    finish_monitor_case(case, process, records, terminal=(master, slave, events))
 except Interrupted as error:
     raise SystemExit(128 + error.number)
 
