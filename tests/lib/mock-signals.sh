@@ -2538,8 +2538,15 @@ def await_terminal(worker):
 
 
 def run_case(control, wanted, status=7, stat_steps=()):
-    with tempfile.TemporaryDirectory(prefix='observer-control-') as directory:
-        root = Path(directory)
+    def note_secondary(error, template, *values):
+        try:
+            error.add_note(template.format(*values))
+        except BaseException:
+            pass  # Failure to attach diagnostics cannot replace the original error.
+
+    directory = tempfile.TemporaryDirectory(prefix='observer-control-')
+    try:
+        root = Path(directory.name)
         log = root / 'worker.log'
         log.write_text('bounded fixture diagnostic\n')
         log.with_suffix('.trace').write_text('separate fixture trace\n')
@@ -2547,6 +2554,30 @@ def run_case(control, wanted, status=7, stat_steps=()):
         thread_pipe = pipe = ()
         worker = None
         read_end = None
+        first_error = None
+        cleanup_stage = 'admission'
+
+        def remember(phase, error):
+            nonlocal first_error
+            if first_error is None:
+                first_error = error
+            else:
+                note_secondary(first_error, 'Worker fixture {} cleanup also failed during {}.', cleanup_stage, phase)
+
+        def recover(phase, operation, *args, **kwargs):
+            try:
+                operation(*args, **kwargs)
+            except BaseException as error:
+                remember(phase, error)
+                return False
+            return True
+
+        def close_stream(phase, stream):
+            if not recover(phase, stream.close) and not stream.closed:
+                # The owned Python stream can still be open if interrupted
+                # before its close. Never retry a raw Linux descriptor number.
+                recover(phase, stream.close)
+
         try:
             if control.startswith('thread-'):
                 thread_pipe = os.pipe()
@@ -2569,14 +2600,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 descriptor, read_end = read_end, None
                 os.close(descriptor)
         except BaseException as first:
-            def recover(phase, operation, *args, **kwargs):
-                try:
-                    operation(*args, **kwargs)
-                except BaseException:
-                    first.add_note(f'Worker fixture admission cleanup also failed during {phase}.')
-                    return False
-                return True
-
+            first_error = first
             if read_end is not None:
                 recover('gate read close', os.close, read_end)
             for gate in (thread_pipe, pipe):
@@ -2584,13 +2608,14 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     recover('gate write close', os.close, gate[1])
             if worker is not None:
                 # The child can now drain its own descendant and exit on stdin EOF.
-                recover('worker stdin close', worker.stdin.close)
+                close_stream('worker stdin close', worker.stdin)
                 if not recover('worker wait', worker.wait, timeout=2):
                     recover('worker kill', worker.kill)
                     recover('worker final wait', worker.wait, timeout=2)
-                recover('worker stdout close', worker.stdout.close)
-            recover('diagnostic stream close', worker_errors.close)
+                close_stream('worker stdout close', worker.stdout)
+            close_stream('diagnostic stream close', worker_errors)
             raise
+        cleanup_stage = 'final'
         released = False
         def release():
             nonlocal released
@@ -3162,42 +3187,29 @@ def run_case(control, wanted, status=7, stat_steps=()):
             assert worker_errors.read() == '', 'unexpected child stderr'
             if control in ('live-owner-change', 'termination-during-read'):
                 assert states and states[0] not in ('Z', 'X') and released, (control, states)
-            print('PASS {} observer={} wait={} signals={} reads={}'.format(
-                control, observer_status, child_status, len(signals), len(reads)))
+        except BaseException as first:
+            first_error = first
+            raise
         finally:
-            if before is None:
-                # The startup record is untrusted. Release only this fixture's
-                # own gates; no numeric identity from that record is needed.
-                if thread_pipe:
-                    os.close(thread_pipe[1])
-                    thread_pipe = ()
-                if pipe:
-                    os.close(pipe[1])
-                    pipe = ()
-                worker.stdin.close()
-            if before is not None and descendant_identity and not descendant_reaped:
+            scenario_error = first_error
+
+            def stop_known(pid, start, open_handle):
                 try:
-                    fd = real_pidfd_open(descendant_identity[0])
-                    try:
-                        if int(proc_fields(descendant_identity[0])[19]) == descendant_identity[1]:
-                            real_pidfd_signal(fd, signal.SIGKILL)
-                    finally:
-                        os.close(fd)
+                    fd = open_handle(pid)
+                except ProcessLookupError:
+                    return
+                try:
+                    if int(proc_fields(pid)[19]) == start:
+                        real_pidfd_signal(fd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            if worker.returncode is None:
-                # Independent recovery: kernel handle plus fresh known start-time.
-                try:
-                    fd = os.pidfd_open(worker.pid)
-                    try:
-                        if before is not None and int(proc_fields(worker.pid)[19]) == before:
-                            real_pidfd_signal(fd, signal.SIGKILL)
-                    finally:
-                        os.close(fd)
-                except ProcessLookupError:
-                    pass
-                worker.wait(timeout=2)
-            if before is not None and descendant_identity and not descendant_reaped:
+                except BaseException as error:
+                    remember('authenticated signal', error)
+                finally:
+                    recover('pidfd close', os.close, fd)
+
+            def reap_descendant():
+                nonlocal descendant_reaped
                 until = clock() + 2
                 while clock() < until:
                     try:
@@ -3208,15 +3220,48 @@ def run_case(control, wanted, status=7, stat_steps=()):
                         break
                     time.sleep(.005)
                 assert descendant_reaped, 'external descendant recovery not harvested'
-            if thread_pipe:
-                os.close(thread_pipe[1])
-            if anchor is not None:
-                os.close(anchor)
-            if pipe:
-                os.close(pipe[1])
-            worker_errors.close()
-            worker.stdin.close()
-            worker.stdout.close()
+
+            if before is None:
+                # The startup record is untrusted. Release only this fixture's
+                # gates and direct child's stdin. Never signal a reported PID.
+                for gate in (thread_pipe, pipe):
+                    if gate:
+                        recover('gate write close', os.close, gate[1])
+                close_stream('worker stdin close', worker.stdin)
+            elif descendant_identity and not descendant_reaped:
+                recover('descendant stop', stop_known, *descendant_identity, real_pidfd_open)
+
+            if worker.returncode is None:
+                if before is not None:
+                    recover('worker stop', stop_known, worker.pid, before, os.pidfd_open)
+                if not recover('worker wait', worker.wait, timeout=2):
+                    recover('worker final wait', worker.wait, timeout=2)
+
+            if before is not None:
+                if descendant_identity and not descendant_reaped:
+                    recover('descendant wait', reap_descendant)
+                if thread_pipe:
+                    recover('thread gate close', os.close, thread_pipe[1])
+                if anchor is not None:
+                    recover('anchor close', os.close, anchor)
+                if pipe:
+                    recover('descendant gate close', os.close, pipe[1])
+            close_stream('diagnostic stream close', worker_errors)
+            if before is not None:
+                close_stream('worker stdin close', worker.stdin)
+            close_stream('worker stdout close', worker.stdout)
+            if scenario_error is None and first_error is not None:
+                raise first_error
+    except BaseException as first:
+        try:
+            directory.cleanup()
+        except BaseException:
+            note_secondary(first, 'Worker fixture temporary directory cleanup also failed.')
+        raise
+    else:
+        directory.cleanup()
+    print('PASS {} observer={} wait={} signals={} reads={}'.format(
+        control, observer_status, child_status, len(signals), len(reads)))
 
 
 def check_delivery(case):
