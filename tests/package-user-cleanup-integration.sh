@@ -30,10 +30,34 @@ cleanup() {
     fi
 }
 
+# Assign the terminal entry's device, inode and mode to the caller's variable.
+# Only ENOENT establishes absence. A dangling link still occupies the name.
+cleanup_test_path_identity() {
+    local output_name=$1 path=$2 observed=''
+    observed=$(
+        python3 -IB - "${path}" <<'PY_CLEANUP_IDENTITY'
+import os
+import sys
+
+try:
+    entry = os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print('absent')
+except OSError:
+    raise SystemExit(2) from None
+else:
+    print(f'{entry.st_dev}:{entry.st_ino}:{entry.st_mode}')
+PY_CLEANUP_IDENTITY
+    ) || test_error 'Cannot inspect the cleanup fixture entry.'
+    [[ ${observed} == absent || ${observed} =~ ^[0123456789]+:[0123456789]+:[0123456789]+$ ]] \
+        || test_error 'Invalid cleanup fixture identity.'
+    printf -v "${output_name}" '%s' "${observed}"
+}
+
 assert_absent() {
-    local path=$1
-    [[ ! -e ${path} && ! -L ${path} ]] \
-        || fail "path should have been removed: ${path}"
+    local path=$1 identity=''
+    cleanup_test_path_identity identity "${path}"
+    [[ ${identity} == absent ]] || fail "path should have been removed: ${path}"
 }
 
 assert_present() {
@@ -128,7 +152,7 @@ require_cleanup_test_environment() {
     local command_name=''
 
     for command_name in \
-        bash chmod cmp grep ln mkdir mktemp readlink rm sed stat touch; do
+        bash chmod cmp cp grep ln mkdir mktemp python3 readlink rm sed stat touch; do
         require_test_command "${command_name}"
     done
     [[ -x ${HELPER} ]] || fail "cleanup helper is not executable: ${HELPER}"
@@ -229,6 +253,9 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
     local modified_home="${root}/home-modified-launcher"
     local modified_data="${modified_home}/.local/share"
     local modified_desktop="${modified_data}/applications/${APP_ID}.desktop"
+    local modified_pin="${root}/modified-desktop.pin"
+    local saved_contents="${root}/modified-desktop.contents"
+    local before='' after='' status=0
     local mode_home="${root}/home-mode-modified-launcher"
     local mode_data="${mode_home}/.local/share"
     local mode_desktop="${mode_data}/applications/${APP_ID}.desktop"
@@ -251,8 +278,23 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
     write_portable_desktop \
         "${modified_desktop}" "${modified_data}" video-x-generic
     printf '%s\n' 'X-User-Modified=true' >>"${modified_desktop}"
+    # Keep the original inode alive and save its bytes independently before
+    # migration. Both fixture references live outside the home under test.
+    ln -PT -- "${modified_desktop}" "${modified_pin}" \
+        || test_error 'Cannot pin the modified desktop fixture.'
+    cp -T -- "${modified_pin}" "${saved_contents}" \
+        || test_error 'Cannot save the modified desktop fixture.'
+    cleanup_test_path_identity before "${modified_pin}"
+    [[ ${before} != absent ]] || test_error 'Pinned desktop entry disappeared.'
     bash "${HELPER}" --user-home-migrate-launcher "${modified_home}"
-    assert_present "${modified_desktop}"
+    cleanup_test_path_identity after "${modified_desktop}"
+    [[ ${before} == "${after}" ]] || fail 'Migration replaced or changed the modified desktop entry.'
+    cmp -s -- "${modified_pin}" "${saved_contents}" || status=$?
+    case ${status} in
+        0) ;;
+        1) fail 'Migration changed the modified desktop contents.' ;;
+        *) test_error "Cannot compare the modified desktop contents (status ${status})." ;;
+    esac
 
     write_portable_desktop \
         "${mode_desktop}" "${mode_data}" video-x-generic
@@ -428,25 +470,82 @@ test_control_character_marker() {
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local control_candidate="${root}/control"$'\033'"candidate"
-    local control_output=''
+    local capture=''
+    local finding=''
     local control_status=0
+    local read_status=0
 
     mkdir -p "${default_data}/${APP_ID}"
     printf '%s\n' "${control_candidate}" >"${marker}"
     chmod 600 -- "${marker}"
 
-    control_output=$(bash "${HELPER}" --user-home "${home}" 2>&1) \
-        || control_status=$?
+    capture=$(mktemp -d -- "${root}/marker-output.XXXXXXXX") \
+        || test_error 'Cannot create private marker output capture.'
+    {
+        { bash "${HELPER}" --user-home "${home}" || control_status=$?; } \
+            >"${capture}/stdout" 2>"${capture}/stderr"
+    } 2>/dev/null || test_error 'Cannot open private marker output capture.'
     if ((control_status != 0)); then
+        # Either captured stream can contain raw marker bytes on failure.
         printf 'FAIL: control-character marker cleanup returned %d.\n' \
             "${control_status}" >&2
-        printf '%s\n' "${control_output}" >&2
-        exit 65
     fi
-    [[ ${control_output} != *$'\033'* ]] \
-        || fail 'cleanup reflected an ESC control character from a marker into diagnostics'
-    [[ ${control_output} == *'ignoring invalid or multi-line runtime location marker:'* ]] \
-        || fail 'cleanup did not diagnose a control-character marker as invalid'
+
+    finding=$(
+        python3 -IB - "${capture}/stdout" "${capture}/stderr" "${marker}" 2>/dev/null <<'PY_MARKER_CHANNELS'
+import os
+import stat
+import sys
+
+warning = b"\nWarning: ignoring invalid or multi-line runtime location marker:"
+expected = warning + b" " + os.fsencode(sys.argv[3]) + b"\n"
+warned = [False, False]
+escaped = False
+incomplete = False
+for index, needle in enumerate((warning, expected)):
+    tail = b"\n"
+    try:
+        fd = os.open(sys.argv[index + 1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular capture")
+            while block := os.read(fd, 65536):
+                escaped |= b"\x1b" in block
+                window = tail + block
+                warned[index] |= needle in window
+                tail = window[-(len(needle) - 1):]
+        finally:
+            os.close(fd)
+    except OSError:
+        incomplete = True
+finding = "missing"
+if escaped:
+    finding = "escape"
+elif warned[0]:
+    finding = "stdout"
+elif warned[1]:
+    finding = "accepted"
+print(finding)
+sys.exit(2 if incomplete else 0)
+PY_MARKER_CHANNELS
+    ) || read_status=$?
+    if ((read_status != 0)); then
+        printf 'TEST ERROR: Cannot inspect captured marker output (status %d).\n' \
+            "${read_status}" >&2
+    fi
+    ((control_status == 0)) || exit 65
+    # A positive observation survives a failed read of the other stream.
+    case ${finding} in
+        escape) fail 'cleanup reflected an ESC control character from a marker into diagnostics' ;;
+        stdout) fail 'cleanup wrote the invalid-marker warning to stdout' ;;
+        *) ;;
+    esac
+    ((read_status == 0)) || exit 2
+    case ${finding} in
+        accepted) ;;
+        missing) fail 'cleanup did not diagnose a control-character marker as invalid' ;;
+        *) test_error 'Invalid marker output observation.' ;;
+    esac
 }
 
 test_unavailable_home() {
