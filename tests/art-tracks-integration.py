@@ -1282,24 +1282,36 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue)
         plan, expected, options = self.apply(catalogue, selection)
-        with self.assertRaises(ARTE.ArteError):
+        with self.assertRaises(ARTE.ArteError) as refused:
             ARTE.validate_selection(catalogue, dict(selection, version=2.0))
-        with self.assertRaises(ARTE.ArteError):
+        self.assertTrue(str(refused.exception) == "Selection schema is invalid or obsolete; select the tracks again",
+                        "Unexpected rejection of the selection version")
+        with self.assertRaises(ARTE.ArteError) as refused:
             ARTE.validate_plan_provenance(plan, dict(expected, version=True))
+        self.assertTrue(str(refused.exception) == "Executed plan does not match the validation expectation",
+                        "Unexpected rejection of the expectation version")
         plan["arte_selection"]["version"] = 2.0
-        with self.assertRaises(ARTE.ArteError):
+        with self.assertRaises(ARTE.ArteError) as refused:
             ARTE.validate_plan_provenance(plan, dict(expected, plan_digest=ARTE.canonical_digest(plan)))
+        self.assertTrue(str(refused.exception) == "Selection provenance is obsolete or invalid",
+                        "Unexpected rejection of the plan binding version")
+        options_output = "\0".join([*options["argv"], ""]).encode("utf-8")
+        commands = (
+            ("options", "--options", options, options_output, b"[TRACK_SELECTION] Native transfer options are invalid\n"),
+            ("subtitle-languages", "--expected", expected, b"fr\n", b"[TRACK_SELECTION] Subtitle expectation is invalid\n"),
+        )
         with tempfile.TemporaryDirectory() as directory:
-            for name, flag, document in (("options", "--options", options),
-                                         ("subtitle-languages", "--expected", expected)):
-                for index, version in enumerate((True, 1.0)):
-                    with self.subTest(command=name, version=version):
+            for name, flag, document, valid_output, refusal in commands:
+                cases = ((1, 0, valid_output, b""), (True, 65, b"", refusal), (1.0, 65, b"", refusal))
+                for index, (version, status, stdout, stderr) in enumerate(cases):
+                    with self.subTest(command=name, version_type=type(version).__name__):
                         path = Path(directory) / f"{name}-{index}.json"
                         ARTE.write_json(path, dict(document, version=version))
                         result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"),
                                                  name, flag, path], capture_output=True)
-                        self.assertEqual(result.returncode, 65)
-                        self.assertEqual(result.stdout, b"")
+                        self.assertEqual(result.returncode, status)
+                        self.assertTrue(result.stdout == stdout, "Unexpected ARTE version command output")
+                        self.assertTrue(result.stderr == stderr, "Unexpected ARTE version command diagnostic")
 
     def test_unmatched_extra_subtitle_is_not_silently_dropped(self):
         self.plan["subtitles"]["en"] = [{"url": BASE + "english.vtt", "ext": "vtt"}]
