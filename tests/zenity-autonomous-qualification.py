@@ -8,6 +8,7 @@ events and process identities; reject missing evidence before any fixture rescue
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
 import fcntl
 from functools import partial
 import hashlib
@@ -318,7 +319,7 @@ def application_leaf_populated(label):
     return events['populated'] == '1'
 
 
-def validate_progress_cancel(row, mapped):
+def validate_progress_cancel(row, mapped, *, observed_through_ns):
     # X11 records the intended target before sending the key pair. The real
     # Zenity child's subsequent response completes the evidence for the action.
     title = f"qualification:{row['label']}:progress"
@@ -331,10 +332,13 @@ def validate_progress_cancel(row, mapped):
     action, window, response = actions[0], windows[0], responses[0]
     require(action.get('event') == 'input-action' and action.get('real_window') is True and
             action.get('title') == title and
+            window.get('real_window') is True and type(window.get('window')) is int and window['window'] > 0 and
             type(action.get('window')) is int and action['window'] == window['window'] and
             type(response.get('status')) is int and response['status'] == 1 and
+            all(type(value) is int and value > 0 for value in (window.get('monotonic_ns'), row['closure_ns'],
+                action.get('monotonic_ns'), response.get('monotonic_ns'), observed_through_ns)) and
             window['monotonic_ns'] <= row['closure_ns'] <= action['monotonic_ns'] <=
-            response['monotonic_ns'] <= row['exit_ns'], reason)
+            response['monotonic_ns'] <= observed_through_ns, reason)
     return action['monotonic_ns']
 
 
@@ -442,7 +446,7 @@ def validate_scenario(row):
             require(any(event.get('event') == 'progress-rendered' and
                         5 <= event.get('value', 0) < 99 and event['monotonic_ns'] < row['closure_ns']
                         for event in events), 'Cancellation preceded visibly rendered transfer progress')
-        validate_progress_cancel(row, mapped)
+        validate_progress_cancel(row, mapped, observed_through_ns=row['exit_ns'])
     elif scenario == 'cancel-success-race':
         attempts = [event for event in events if event.get('event') == 'race-attempt']
         require(len(attempts) == 1 and type(attempts[0].get('mapped')) is bool and
@@ -462,7 +466,7 @@ def validate_scenario(row):
             require(row['status'] == 0 and attempt.get('final_present') is True and
                     attempt.get('result_published') is True and attempt.get('final_verified') is True,
                     'Published completion was misclassified')
-        require(validate_progress_cancel(row, mapped) >= attempt['monotonic_ns'],
+        require(validate_progress_cancel(row, mapped, observed_through_ns=row['exit_ns']) >= attempt['monotonic_ns'],
                 'Race never attempted a real Cancel action')
     if scenario not in ('new-download', 'open-folder'):
         return
@@ -1365,6 +1369,29 @@ def read_fault_measurement(path, label, phase):
     else:
         validate_fault_measurement(packet, label, phase)
     return packet
+
+
+def wait_after_progress_cancel(process, cancel_child, watch, first, label, closure_ns, observed):
+    """Use only the original shutdown budget and the owned child after a confirmed remux Cancel."""
+    cause = first.__cause__
+    detail = getattr(cause, 'detail', None)
+    if (cancel_child is not process or not isinstance(cause, OSError) or cause is not watch.error or
+            cause is not watch.observer.error or getattr(cause, 'origin', None) != 'native' or
+            cause.errno != errno.ESRCH or not isinstance(detail, dict) or detail.get('complete') is not True or
+            detail.get('errno') != errno.ESRCH or detail.get('operation') != 'cmdline_read' or
+            detail.get('phase') != 'sample' or detail.get('source') != 'registered'):
+        return
+    try:
+        events = observed()
+        mapped = [event for event in events if event.get('event') == 'window-mapped']
+        validate_progress_cancel(dict(label=label, events=events, closure_ns=closure_ns), mapped,
+                                 observed_through_ns=time.monotonic_ns())
+        remaining_ns = closure_ns + 10_000_000_000 - time.monotonic_ns()
+        if remaining_ns > 0:
+            process.wait(timeout=remaining_ns / 1_000_000_000)
+    except BaseException as secondary:
+        # Keep the watch wrapper, its native cause and positive findings intact for finalization.
+        first.add_note('Passive child observation: ' + type(secondary).__name__)
 
 
 def wait_until(predicate, message, watch=None, timeout=20):
@@ -2337,6 +2364,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     raise
             stage = dict(transfer_active=False, ffmpeg_active=False)
             closure = None
+            cancel_child = None
             dialog_file = root / 'dialog-events.jsonl'
 
             def observed(complete=False):
@@ -2380,6 +2408,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     stage['ffmpeg_active'] = True
                     closure = time.monotonic_ns()
                     session.progress_action(label, 'cancel')
+                    # child() authenticated this Popen before the live FFmpeg and the completed X11 gesture.
+                    cancel_child = process
                 if scenario == 'cancel-success-race':
                     threshold = 97 if race_side == 'before-publication' else 100
                     wait_until(lambda: any(event.get('event') == 'progress-value' and event['value'] >= threshold
@@ -2411,8 +2441,12 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                                                      result_published=watch.result_state()['result_published'],
                                                      ffmpeg_active=ffmpeg_active)) + '\n')
                     session.progress_action(label, 'cancel')
-            wait_until(lambda: process.poll() is not None, 'GUI did not terminate', watch,
-                       timeout=10 if closure is not None else 30)
+            try:
+                wait_until(lambda: process.poll() is not None, 'GUI did not terminate', watch,
+                           timeout=10 if closure is not None else 30)
+            except ValueError as first:
+                wait_after_progress_cancel(process, cancel_child, watch, first, label, closure, observed)
+                raise
             exited = time.monotonic_ns()
             present = final.is_file()
             verified = False

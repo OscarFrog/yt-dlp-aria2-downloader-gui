@@ -2188,6 +2188,16 @@ cannot qualify an unsuccessful export. Multi-instance records ordered, controlle
 failure categories in `qualification-errors.json` and preserves its private
 fixture when observation or cleanup is uncertain.
 
+In `cancel-ffmpeg`, a native registered-task `cmdline_read` refusal with
+`ESRCH` may interrupt the wait for the authenticated GUI child after Cancel.
+If the live remux was attributed, the gesture returned and its mapped progress
+window, action and Zenity response are correlated, the driver may wait
+passively for that same child until the original ten-second shutdown deadline.
+The time at which the response is observed bounds the event evidence. The
+pre-rescue measurement reports the child's collected status when available.
+The first observation failure and any positive URL findings retain their
+verdicts. A missing action or response gives no additional waiting time.
+
 The multi-instance driver registers a launched child before closing its log.
 If launch admission and log closure both fail, the partial report retains the
 admission error first and the log-close category and errno second.

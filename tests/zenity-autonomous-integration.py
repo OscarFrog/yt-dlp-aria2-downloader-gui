@@ -1101,6 +1101,72 @@ class EvidenceTests(unittest.TestCase):
         row['events'] = [item for item in row['events'] if item['event'] != 'http-error-response']
         self.reject(row, 'Error scenario never reached its controlled HTTP failure')
 
+    def test_passive_child_wait_requires_the_held_fault_action_and_remaining_budget(self):
+        for case in ('status', 'timeout', 'wait-error', 'evidence-error', 'missing-child', 'other-child', 'no-action',
+                     'no-response', 'wrong-window', 'unmapped-window', 'future-response', 'deadline', 'budget-spent',
+                     'unrelated-wrapper', 'other-observer-error', 'other-origin', 'other-errno', 'other-operation',
+                     'other-phase', 'other-source', 'incomplete-detail'):
+            with self.subTest(case=case):
+                row = evidence('cancel-ffmpeg')
+                events = row['events']
+                action = next(e for e in events if e.get('action') == 'cancel')
+                response = next(e for e in events if e['event'] == 'dialog-result')
+                window = next(e for e in events if e['event'] == 'window-mapped')
+                seconds = 1_000_000_000
+                clock = [7 * seconds, 9 * seconds]
+                child = mock.Mock(spec=['wait'])
+                passive = None if case == 'missing-child' else object() if case == 'other-child' else child
+                native = ProcessLookupError(errno.EACCES if case == 'other-errno' else errno.ESRCH, 'fixture')
+                native.origin = 'protocol' if case == 'other-origin' else 'native'
+                native.detail = dict(complete=case != 'incomplete-detail', errno=native.errno,
+                                     operation='cmdline_open' if case == 'other-operation' else 'cmdline_read',
+                                     phase='protocol' if case == 'other-phase' else 'sample',
+                                     source='descendant' if case == 'other-source' else 'registered')
+                watch = SimpleNamespace(error=native, observer=SimpleNamespace(error=native, leaks={(41, 12)}))
+                first = ValueError('Continuous process observation failed')
+                first.__cause__ = native
+                observed = mock.Mock(return_value=events)
+                if case == 'unrelated-wrapper':
+                    watch.error = ValueError()
+                elif case == 'other-observer-error':
+                    watch.observer.error = ValueError()
+                elif case == 'no-action':
+                    events.remove(action)
+                elif case == 'no-response':
+                    events.remove(response)
+                elif case == 'wrong-window':
+                    action['window'] += 1
+                elif case == 'unmapped-window':
+                    window['real_window'] = False
+                elif case == 'future-response':
+                    response['monotonic_ns'] = clock[0] + 1
+                elif case == 'deadline':
+                    clock[:] = [15 * seconds, 15 * seconds]
+                elif case == 'budget-spent':
+                    clock[1] = 16 * seconds
+                elif case == 'evidence-error':
+                    observed.side_effect = OSError(errno.EIO, 'fixture')
+                elif case == 'timeout':
+                    child.wait.side_effect = subprocess.TimeoutExpired('fixture', 6)
+                elif case == 'wait-error':
+                    child.wait.side_effect = ChildProcessError(errno.ECHILD, 'fixture')
+                with mock.patch.object(CHECK.time, 'monotonic_ns', side_effect=clock):
+                    CHECK.wait_after_progress_cancel(child, passive, watch, first, row['label'], row['closure_ns'], observed)
+                if case in ('status', 'timeout', 'wait-error', 'evidence-error', 'no-action', 'no-response', 'wrong-window',
+                            'unmapped-window', 'future-response', 'deadline', 'budget-spent'):
+                    observed.assert_called_once_with()
+                else:
+                    observed.assert_not_called()
+                if case in ('status', 'timeout', 'wait-error'):
+                    child.wait.assert_called_once_with(timeout=6)
+                else:
+                    child.wait.assert_not_called()
+                self.assertIs(first.__cause__, native)
+                self.assertEqual(watch.observer.leaks, {(41, 12)})
+                if case in ('evidence-error', 'timeout', 'wait-error'):
+                    kind = {'evidence-error': 'OSError', 'timeout': 'TimeoutExpired', 'wait-error': 'ChildProcessError'}[case]
+                    self.assertIn('Passive child observation: ' + kind, first.__notes__)
+
     def test_cancellation_is_bound_to_the_requested_active_stage(self):
         for scenario, stage in (('cancel-transfer', 'transfer_active'), ('cancel-ffmpeg', 'ffmpeg_active')):
             with self.subTest(scenario=scenario):
@@ -4559,6 +4625,24 @@ class TerminalVerdictTests(unittest.TestCase):
         self.assertEqual(refusals, [dict(kind='unsupported-progress-action', label='cancel-transfer')])
         before = result['artifacts']['private/cancel-transfer.fault-before-rescue.json']
         self.assertEqual(before['child'], dict(state='running', status=None))
+
+    def test_remux_cancel_keeps_first_fault_and_collects_only_the_owned_child(self):
+        outcome = self.run_terminal('zenity', 'remux-cmdline-after-cancel')
+        self.assert_terminal_verdict(outcome, False)
+        events = outcome['events']
+        self.assertEqual([e for e in events if e['kind'] in ('remux-cancel-sent', 'cmdline-refusal', 'passive-child-wait')],
+                         [dict(kind='remux-cancel-sent', label='cancel-ffmpeg'),
+                          dict(kind='cmdline-refusal', status=None), dict(kind='passive-child-wait', timeout=8)])
+        self.assertEqual([e for e in events if e['kind'] == 'recorded-initial-wrapper'],
+                         [dict(kind='recorded-initial-wrapper', exact=True)])
+        self.assertFalse(any(e['kind'] in ('parent-rescue', 'parent-kill') for e in events))
+        files = outcome['artifacts']
+        self.assertEqual(files['private/cancel-ffmpeg.fault-before-rescue.json']['child'],
+                         dict(state='exited', status=130))
+        self.assertIs(files['private/cancel-ffmpeg.final-before-rescue.json']['observation_complete'], False)
+        errors = files['private/summary.json']['errors']
+        self.assertEqual(errors[0], dict(phase='Scenario qualification failed.', category='ValueError'))
+        self.assertIn(dict(phase='URL argument exposure in incomplete observation.'), errors)
 
     def test_missing_current_remux_prevents_cancel_and_preserves_pre_rescue_status(self):
         label = 'cancel-success-race-00'

@@ -43,6 +43,7 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
     snapshot = {'start': 41, 'state': 'S', 'parent': 100, 'group': 100, 'session': 100}
     kill_refusal = case.startswith('kill-refusal-')
     stale_live = case in ('stale-live-gone', 'stale-live-rebound')
+    remux_fault = case == 'remux-cmdline-after-cancel'
     startup_transfer = case in ('startup-transfer-register', 'startup-transfer-pop',
                                 'startup-watch-refusal', 'startup-owner-factory-failure', 'startup-owner-cleanup-failure')
     child = None
@@ -179,6 +180,9 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                     self.returncode = 23
                     return self.returncode
                 raise subprocess.TimeoutExpired('fixture', timeout)
+            if remux_fault and self.label == 'cancel-ffmpeg' and self.cancelled and self.returncode is None:
+                note('passive-child-wait', timeout=timeout)
+                self.returncode = 130
             if startup_close:
                 note('owned-wait', status=self.returncode, bounded=timeout is not None and 0 < timeout <= 5)
             status = self.poll()
@@ -215,7 +219,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 note('unexpected-progress-action', label=label)
             process = processes[label]
             process.cancelled = True
-            process.returncode = process.row['status']
+            if remux_fault and label == 'cancel-ffmpeg':
+                note('remux-cancel-sent', label=label)
+            else:
+                process.returncode = process.row['status']
 
         def close(self):
             note('session-closed')
@@ -328,6 +335,18 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             return 'unknown'
 
         def check(self):
+            if remux_fault and self.label == 'cancel-ffmpeg' and processes[self.label].cancelled:
+                if self.error is None:
+                    self.error = ProcessLookupError(errno.ESRCH, 'fixture cmdline read')
+                    self.error.origin = 'native'
+                    self.error.detail = dict(complete=True, errno=errno.ESRCH, operation='cmdline_read',
+                                             phase='sample', source='registered')
+                    self.observer.error = self.error
+                    self.observer.leaks = {(70000, 41)}
+                    note('cmdline-refusal', status=processes[self.label].poll())
+                wrapper = ValueError('Continuous process observation failed')
+                current.setdefault('first_remux_wrapper', (wrapper, self.error))
+                raise wrapper from self.error
             if stale_live and self.label == 'success' and self.last is None:
                 assert processes[self.label].poll() is None
                 previous = self.sample()
@@ -338,6 +357,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
                 raise OSError(errno.EACCES, 'synthetic attributed observation error')
 
         def finish(self):
+            if remux_fault and self.error is not None:
+                self.check()
             if sampler_stop is not None and sampler is not None:
                 raise AssertionError('A partial startup cannot request a qualifying final sample')
             if stale_live and self.label == 'success':
@@ -535,6 +556,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             process = processes.get(current['label'])
             if process is None:
                 return 0
+            if remux_fault and process.label == 'cancel-ffmpeg' and process.cancelled:
+                return 7_000_000_000  # The response was recorded at 5.2 s, and the original deadline is 15 s.
             return process.row['closure_ns'] if process.returncode is None else process.row['exit_ns']
 
         def events(_path, label, complete=False):
@@ -637,6 +660,11 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         return trace
 
     def returned(frame, what, value):
+        if (remux_fault and what == 'call' and frame.f_code.co_qualname == 'main.<locals>.record_failure'
+                and Path(frame.f_code.co_filename) == target and frame.f_locals['phase'] == 'Scenario qualification failed.'):
+            first, cause = current['first_remux_wrapper']
+            error = frame.f_locals['error']
+            note('recorded-initial-wrapper', exact=error is first and error.__cause__ is cause)
         if what == 'return' and frame.f_code.co_name == 'main' and Path(frame.f_code.co_filename) == target:
             (root / 'main-return.json').write_text(json.dumps({'returned': value}))
 
