@@ -5480,6 +5480,47 @@ while True: signal.pause()
                     pass
             read.assert_called_once_with()
 
+    def test_hls_terminal_refusal_keeps_independent_stream_evidence(self):
+        module = self.hls_witness_module()
+        terminal = module.CancellationWitness.verify_completed
+        process = subprocess.CompletedProcess(['fixture'], 143)
+        output = self.root / 'hls-terminal-output'
+        output.mkdir()
+        marker = b'Download completed successfully.'
+        cases = ((b'PRIVATE OUT', b'PRIVATE ERR', False),
+                 (b'PRIVATE OUT\n' + marker, b'', True),
+                 (b'', marker + b'\nPRIVATE ERR', True),
+                 (marker[:9], marker[9:], False))
+        for stdout, stderr, seen in cases:
+            with self.subTest(success_message=seen):
+                fault = module.observer.ObservationError(errno.EIO, origin='native')
+                fault.add_note('original observation')
+                census = mock.Mock(side_effect=fault)
+                witness = SimpleNamespace(consumer=(17, 1), descendants_at_signal=((17, 1),),
+                                          completed=False, quiescent=census, output=output,
+                                          result=output / 'result')
+                with self.assertRaises(module.observer.ObservationError) as first:
+                    terminal(witness, process, stdout, stderr)
+                census.assert_called_once_with()
+                self.assertIs(first.exception, fault)
+                self.assertEqual(len(fault.__notes__), 2)
+                self.assertEqual(fault.__notes__[0], 'original observation')
+                public = json.loads(fault.__notes__[1])
+                self.assertEqual(set(public), {'hls_terminal_quiescence'})
+                self.assertEqual(set(public['hls_terminal_quiescence']), {'success_message'})
+                self.assertIs(public['hls_terminal_quiescence']['success_message'], seen)
+                self.assertFalse(witness.completed)
+
+                witness.quiescent = mock.Mock(return_value=True)
+                if seen:
+                    with self.assertRaises(AssertionError) as refusal:
+                        terminal(witness, process, stdout, stderr)
+                    self.assertEqual(refusal.exception.args, ('HLS cancellation reported a successful download',))
+                else:
+                    terminal(witness, process, stdout, stderr)
+                witness.quiescent.assert_called_once_with()
+                self.assertIs(witness.completed, not seen)
+
     def test_hls_witness_refusal_projection(self):
         try:
             raise PermissionError(errno.EACCES, 'PRIVATE_SENTINEL')

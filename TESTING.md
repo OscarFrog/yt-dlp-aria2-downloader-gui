@@ -2798,6 +2798,13 @@ no-sighand tuple. The last category requires the original record to match
 the enumerated PID and the full stat layout. All five refuse the census. The
 public packet carries no PID, field value or start tick. Other commands retain
 their existing stat diagnostics.
+After `communicate` returns the captured streams, an observation refusal during the
+HLS terminal quiescence check retains its primary error. When both streams are
+available as bytes, the private controller may attach a public
+`hls_terminal_quiescence` note. Its `success_message` boolean records whether
+either stream contained the complete fixed success message. The note contains
+only that boolean. The failed census and the final scenario verdict remain open.
+
 An HLS capture-loop census refusal can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
 according to whether the nominal SIGTERM call has returned at that iteration.

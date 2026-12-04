@@ -367,7 +367,20 @@ class CancellationWitness:
             raise AssertionError('HLS engine ended before an observed retry cancellation')
         if process.returncode != 143:
             raise AssertionError('HLS cancellation did not preserve status 143')
-        if not self.quiescent():
+        success_message = b'Download completed successfully.'
+        try:
+            quiet = self.quiescent()
+        except observer.ObservationError as first:
+            # communicate already delivered both streams. Retain the native refusal
+            # while reporting only whether either captured stream contained the marker.
+            try:
+                if type(stdout) is bytes and type(stderr) is bytes:
+                    seen = 'true' if success_message in stdout or success_message in stderr else 'false'
+                    first.add_note('{"hls_terminal_quiescence":{"success_message":' + seen + '}}')
+            except BaseException:
+                pass
+            raise
+        if not quiet:
             raise AssertionError('HLS cancellation left an active or uncertain consumer')
         try:
             self.result.lstat()
@@ -379,7 +392,7 @@ class CancellationWitness:
             published = True
         if published:
             raise AssertionError('HLS cancellation published a successful result')
-        if b'Download completed successfully.' in stdout + stderr:
+        if success_message in stdout or success_message in stderr:
             raise AssertionError('HLS cancellation reported a successful download')
         self.completed = True
 

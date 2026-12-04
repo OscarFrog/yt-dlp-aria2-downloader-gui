@@ -1102,7 +1102,7 @@ try:
     assert attempts > 1, ("fragment was not retried", attempts)
     assert completed.returncode != 0, "missing middle HLS fragment was reported successful"
     assert not result.exists(), "missing HLS fragment published a success record"
-    assert b"Download completed successfully." not in completed.stdout + completed.stderr
+    assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
     assert not list(output.glob("*.mkv")), "missing HLS fragment published final media"
     if local_hls_output:
         assert list(output.glob("*.part")) and list(output.glob("*.ytdl")), "resumable HLS state was not retained"
@@ -1160,7 +1160,7 @@ for label, fragment, mode, transient in (
         assert Path(result.read_text().strip()).is_file()
     else:
         assert completed.returncode != 0 and not result.exists(), label
-        assert b"Download completed successfully." not in completed.stdout + completed.stderr
+        assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
         assert not list(output.glob("*.mkv")), "missing fragment published final media"
         assert not list(output.glob("*.m4a")), "missing audio fragment published final media"
 print("Missing terminal video and audio HLS fail; temporary audio loss succeeds after retry.")
@@ -1195,7 +1195,7 @@ finally:
 assert completed.returncode == 143, ("cancellation status", completed.returncode)
 assert observed, "no descendant observed during fragment transfer"
 assert not result.exists() and not list(output.glob("*.mkv"))
-assert b"Download completed successfully." not in completed.stdout + completed.stderr
+assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
 print("Cancellation during HLS fragment retry stops without publishing a successful result.")
 
 

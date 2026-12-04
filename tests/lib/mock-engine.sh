@@ -2387,7 +2387,7 @@ for name, status in cases.items():
         assert 'not a validated final result' not in result.stderr, name
     else:
         assert not list(destination.iterdir()), (name, 'refused media was published')
-        assert 'Download completed successfully.' not in result.stdout + result.stderr, name
+        assert all('Download completed successfully.' not in stream for stream in (result.stdout, result.stderr)), name
         if name not in ('partial-cancel', 'stale-planning-status'):
             assert 'preserving local media for inspection' in result.stderr, name
             assert 'will not be resumed or published automatically' in result.stderr, name
