@@ -556,7 +556,13 @@ PROJECT_DIR=/fixture
 GH_TOKEN=fixture-token
 REQUIRE_EXTENDED_QUALIFICATION=0
 result=unpublished
-python3() { printf '{"commit":"forged-success"}'; return 17; }
+python3() {
+    [[ $# == 5 && $1 == -I && $2 == /fixture/scripts/ci-validation.py && $3 == verify &&
+        $4 == --commit && $5 == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || return 91
+    printf '{"commit":"forged-success"}' || return 92
+    printf '%s\\n' 'fixture proof verifier wrote its response' >&2
+    return 17
+}
 if collect_content_qualification OscarFrog/yt-dlp-aria2-downloader-gui aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa result; then
     exit 99
 else
@@ -568,6 +574,8 @@ fi
                                 timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr.splitlines().count(b"fixture proof verifier wrote its response"), 1,
+                         "proof verifier did not record the expected call")
         self.assertIn(b"content-bound source qualification was refused", result.stderr)
 
     def test_event_is_bounded_and_requires_canonical_pr(self):
@@ -2449,21 +2457,23 @@ verify_media
                 binary = run / "yt-dlp-venv/bin"
                 binary.mkdir(parents=True)
                 pip = binary / "pip"
-                pip.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$CHECK_ARGUMENTS"\nexit "$CHECK_STATUS"\n')
+                pip.write_text('#!/bin/bash\nprintf "%s\\0" "$0" "$@" >>"$CHECK_ARGUMENTS" || exit 92\nexit "$CHECK_STATUS"\n')
                 pip.chmod(0o755)
                 (binary / "yt-dlp").symlink_to("/usr/bin/true")
                 for status in (23, 0):
                     with self.subTest(workflow=workflow, status=status):
                         prefix = "set -Eeuo pipefail\npython3() { return 0; }\ntimeout() { return 0; }\n"
+                        arguments = run / f"args-{status}"
                         env = dict(os.environ, RUNNER_TEMP=str(run), GITHUB_PATH=str(run/"path"),
-                                   CHECK_ARGUMENTS=str(run/"args"), CHECK_STATUS=str(status))
+                                   CHECK_ARGUMENTS=str(arguments), CHECK_STATUS=str(status))
                         result = subprocess.run(["bash", "-c", prefix + script], cwd=PROJECT, env=env,
                                                 capture_output=True, timeout=5)
                         self.assertEqual(result.returncode, status, result.stderr)
-                        self.assertEqual((run/"args").read_text().splitlines(),
-                                         ["--isolated", "install", "--disable-pip-version-check", "--index-url",
-                                          "https://pypi.org/simple", "--only-binary=:all:", "--require-hashes",
-                                          "--requirement", lock])
+                        self.assertTrue(arguments.is_file(), "pinned pip invocation did not record its arguments")
+                        self.assertEqual(arguments.read_bytes().split(b"\0"),
+                                         [os.fsencode(pip), b"--isolated", b"install", b"--disable-pip-version-check",
+                                          b"--index-url", b"https://pypi.org/simple", b"--only-binary=:all:",
+                                          b"--require-hashes", b"--requirement", os.fsencode(lock), b""])
                         self.assertEqual((run/"path").exists(), status == 0)
 
     def test_deno_bootstrap_refuses_bad_digest_before_extracting_or_executing(self):
