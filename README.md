@@ -200,9 +200,13 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
 - Audio starts with a reliably identified original version. If the original
   version is unknown, it falls back to French, then the site's default or another
   ordinary track, with an explanation. You can select several tracks.
+  Regional language codes keep their region. If a saved choice is refused after equivalent language codes such as `fra-ca` or `nl` and `nld` are recognised, analyse the programme again. An accepted saved plan keeps its confirmed tracks. A new analysis may update the subtitle proposal even when the audio track ID stays the same.
 - Subtitles follow the selected default audio: none for French audio; otherwise
   full French subtitles when uniquely available for a reliably identified language.
   You can change this choice.
+  A subtitle identified by its extractor key alone keeps its region, for example
+  `pt-BR` or `fr-CA-forced`. If a saved selection is refused after a new analysis,
+  select the corresponding regional track again.
 - **No subtitles**, or leaving all subtitle rows unchecked, produces no subtitle
   tracks. Choose that option or specific tracks. Checking both is a conflict:
   correct the selection before downloading.
@@ -214,7 +218,11 @@ Subtitles for deaf or hard-of-hearing viewers and explicitly identified comfort 
 on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
+When assembling the selected tracks, the downloader compares packet timestamps with the source.
+Conflicting decode times that prevent a reliable match stop publication of the MKV.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
+If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
+
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.

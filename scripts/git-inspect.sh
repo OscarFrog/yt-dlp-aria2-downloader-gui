@@ -11,7 +11,7 @@ umask 077
 
 usage() {
     printf '%s\n' \
-        'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory'
+        'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push'
 }
 
 main() {
@@ -23,6 +23,7 @@ main() {
     local env_binary=''
     local git_binary=''
     local project_dir=''
+    local current_dir=''
     local script_source=${BASH_SOURCE[0]}
     local script_dir=''
     local branch_name=''
@@ -47,6 +48,17 @@ main() {
     }
     script_dir=$(cd -- "${script_source%/*}" && pwd -P)
     project_dir=$(cd -- "${script_dir}/.." && pwd -P)
+
+    # The maintenance receipt must see the same Git configuration as the
+    # subsequent normal push. Only its fixed, reviewed action uses this route.
+    if [[ ${action} == attest-push ]]; then
+        current_dir=$(pwd -P) || return "$?"
+        [[ ${current_dir} == "${project_dir}" ]] || {
+            printf 'Error: push attestation requires the candidate checkout root.\n' >&2
+            return 65
+        }
+        exec /usr/bin/python3 -IB "${project_dir}/scripts/check-push-version.py" attest-push
+    fi
 
     # Start Git with a closed environment so inherited trace destinations,
     # repository redirections, loaders, helpers, and configuration injection

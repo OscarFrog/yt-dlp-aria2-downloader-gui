@@ -181,6 +181,7 @@ class ProofTests(unittest.TestCase):
     def test_minimum_shell_and_shared_destination_steps_cannot_be_missing_or_skipped(self):
         checks = (
             (1, "Fedora 45 non-root", "Check Python with reviewed Ruff"),
+            (1, "Fedora 45 non-root", "Check Python supervision contracts with ty"),
             (1, "Fedora 45 non-root", "Verify Fedora 45 userspace"),
             (1, "Fedora 45 non-root", "Run validation"),
             (4, "Fedora 45 shared destination (pinned yt-dlp)", "Install verified Deno for shared-destination qualification"),
@@ -357,9 +358,18 @@ class ProofTests(unittest.TestCase):
 
     def test_forged_or_missing_identity_is_rejected(self):
         job = next(job for job in self.jobs() if job["name"].startswith(CHECK.IDENTITY_PREFIX))
-        for identity in ("Source identity refs/pull/23/merge", "Source identity " + OTHER, "Other identity"):
+        # The other commit exists. Its tree, rather than a missing mock response,
+        # must cause the verifier to reject the well-formed object identity.
+        self.api.responses[f"git/commits/{OTHER}"] = {
+            "sha": OTHER, "tree": {"sha": "1" * 40}, "parents": [{"sha": BASE}, {"sha": HEAD}],
+        }
+        for identity, reason in (
+            ("Source identity refs/pull/23/merge", "Invalid Git object identity"),
+            ("Source identity " + OTHER, "Qualified Git tree differs"),
+            ("Other identity", "Exactly one GitHub source identity job is required"),
+        ):
             job["name"] = identity
-            with self.subTest(identity=identity), self.assertRaises((CHECK.Refusal, KeyError)):
+            with self.subTest(identity=identity), self.assertRaisesRegex(CHECK.Refusal, reason):
                 self.verify()
 
     def test_successful_job_cannot_hide_missing_failed_or_skipped_qualification_steps(self):
@@ -453,12 +463,22 @@ class ProofTests(unittest.TestCase):
 
     def test_full_original_pr_rerun_after_merge_can_renew_proof(self):
         self.api.responses["pulls/23"]["merged_at"] = "2026-08-01T11:00:00Z"
-        for index in range(1, 6):
-            self.run_data(index)["run_attempt"] = 2
-            old = f"actions/runs/{index * 100}/attempts/1/jobs?per_page=100&page=1"
-            new = f"actions/runs/{index * 100}/attempts/2/jobs?per_page=100&page=1"
+        expected = []
+        for filename in ("shell.yml", "packages.yml", "qualification.yml", "real-tools.yml", "stress.yml"):
+            workflow = self.api.responses[f"actions/workflows/{filename}"]
+            run = self.run_data(workflow["id"])
+            run_id = run["id"]
+            expected.append((f".github/workflows/{filename}", run_id, 2))
+            run["run_attempt"] = 2
+            old = f"actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1"
+            new = f"actions/runs/{run_id}/attempts/2/jobs?per_page=100&page=1"
             self.api.responses[new] = self.api.responses.pop(old)
-        self.assertTrue(all(item["run_attempt"] == 2 for item in self.verify()["qualifications"]))
+        qualifications = self.verify()["qualifications"]
+        self.assertCountEqual([(item["workflow"], item["run_id"], item["run_attempt"])
+                               for item in qualifications], expected)
+        for item in qualifications:
+            self.assertIs(type(item["run_id"]), int)
+            self.assertIs(type(item["run_attempt"]), int)
 
     def test_rerun_started_during_verification_is_rejected(self):
         self.api.transforms["actions/runs/100"] = lambda run: dict(run, run_attempt=2)
@@ -536,7 +556,13 @@ PROJECT_DIR=/fixture
 GH_TOKEN=fixture-token
 REQUIRE_EXTENDED_QUALIFICATION=0
 result=unpublished
-python3() { printf '{"commit":"forged-success"}'; return 17; }
+python3() {
+    [[ $# == 5 && $1 == -I && $2 == /fixture/scripts/ci-validation.py && $3 == verify &&
+        $4 == --commit && $5 == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || return 91
+    printf '{"commit":"forged-success"}' || return 92
+    printf '%s\\n' 'fixture proof verifier wrote its response' >&2
+    return 17
+}
 if collect_content_qualification OscarFrog/yt-dlp-aria2-downloader-gui aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa result; then
     exit 99
 else
@@ -548,19 +574,30 @@ fi
                                 timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr.splitlines().count(b"fixture proof verifier wrote its response"), 1,
+                         "proof verifier did not record the expected call")
         self.assertIn(b"content-bound source qualification was refused", result.stderr)
 
     def test_event_is_bounded_and_requires_canonical_pr(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "event.json"
-            path.write_text(json.dumps({"pull_request": self.api.responses["pulls/23"]}), encoding="utf-8")
+            pull = self.api.responses["pulls/23"]
+            path.write_text(json.dumps({"pull_request": pull}), encoding="utf-8")
             with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(path)):
                 self.assertEqual(CHECK.event_pull()["number"], 23)
                 with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
-                    with self.assertRaises(CHECK.Refusal):
+                    with self.assertRaisesRegex(CHECK.Refusal, "requires a pull_request event"):
                         CHECK.event_pull()
+                for repository, branch in (("fixture/other", "main"), (CHECK.REPOSITORY, "other-branch")):
+                    with self.subTest(repository=repository, branch=branch):
+                        other = copy.deepcopy(pull)
+                        other["base"]["repo"]["full_name"] = repository
+                        other["base"]["ref"] = branch
+                        path.write_text(json.dumps({"pull_request": other}), encoding="utf-8")
+                        with self.assertRaisesRegex(CHECK.Refusal, "PR targeting the canonical main branch"):
+                            CHECK.event_pull()
                 path.write_bytes(b" " * (CHECK.MAX_BYTES + 1))
-                with self.assertRaises(CHECK.Refusal):
+                with self.assertRaisesRegex(CHECK.Refusal, "event metadata exceeds the supported size"):
                     CHECK.event_pull()
 
     def test_token_never_enters_arguments_or_error_output(self):
@@ -679,6 +716,8 @@ class ScheduledProofTests(unittest.TestCase):
                 case.run(result)
                 self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
                 self.assertEqual(result.testsRun, 1)
+                self.assertEqual((result.skipped, result.expectedFailures), ([], []))
+                self.assertEqual(case.api.calls.count("actions/runs/600"), 2)
 
     def test_required_weekly_steps_must_each_succeed_exactly_once(self):
         original = copy.deepcopy(self.jobs[1]["steps"])
@@ -808,22 +847,28 @@ retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbb
 select_latest_successful_schedule() { printf '%s' "$1"; }
 assert_schedule_fresh() { return 0; }
 python3() {
-    [[ $* == '-I /fixture/scripts/ci-validation.py verify-schedule --commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --run-id 600' ]] || return 99
+    printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
     printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
     return "${CHECK_STATUS}"
 }
 if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_result shfmt_result; then
-    [[ ${CHECK_STATUS} == 0 ]]
-    [[ $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
+    [[ ${CHECK_STATUS} == 0 && $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
 else
     status=$?
     [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_result} == unpublished && ${shfmt_result} == unpublished ]]
 fi
 '''
         for status in (0, 17):
-            with self.subTest(status=status):
-                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status)),
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                journal = Path(temporary) / "python-argv"
+                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status),
+                                                                         CHECK_ARGV=str(journal)),
                                         capture_output=True, timeout=10, check=False)
+                self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                self.assertEqual(journal.read_bytes().split(b"\0"),
+                                 [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                                  b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
+                                 "Wrong scheduled verifier argv")
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
                 if status:
@@ -2013,28 +2058,34 @@ class WaitBudgetTests(unittest.TestCase):
                 api.assert_not_called()
 
     def test_default_wait_stays_45_minutes_and_explicit_75_accepts_later_proof(self):
+        event = fixture().responses["pulls/23"]
+        completed = ({"id": 1}, {"id": 100})
         for explicit, accepted in ((False, False), (True, True)):
             clock = [0]
             calls = []
 
-            def required(*_args):
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull), (SOURCE, event))
                 calls.append(clock[0])
                 if len(calls) == 1:
+                    self.assertEqual(verified, {})
+                    verified["shell.yml"] = completed
                     clock[0] = 46 * 60
                     raise CHECK.Pending("incomplete fixture")
-                return {"real-tools.yml": 400}
+                self.assertEqual(verified, {"shell.yml": completed})
+                return {"shell.yml": 100, "real-tools.yml": 400}
 
             arguments = ["ci-validation", "wait-required", "--commit", SOURCE]
             if explicit:
                 arguments += ["--timeout-minutes", "75"]
             with self.subTest(explicit=explicit), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, patch.object(sys, "argv", arguments), \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required), \
+                    patch.object(sys, "argv", arguments), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = required
                 self.assertEqual(CHECK.main(), 0 if accepted else 1)
                 self.assertEqual(len(calls), 2 if accepted else 1)
                 self.assertEqual("qualification accepted" in output.getvalue(), accepted)
@@ -2042,20 +2093,27 @@ class WaitBudgetTests(unittest.TestCase):
                     self.assertIn("within 45 minutes", errors.getvalue())
 
     def test_explicit_wait_still_expires_and_preserves_interruption(self):
+        event = fixture().responses["pulls/23"]
         for interrupted in (False, True):
             clock = [0]
+
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull, verified), (SOURCE, event, {}))
+                if interrupted:
+                    raise CHECK.Interrupted(CHECK.signal.SIGTERM)
+                raise CHECK.Pending("incomplete fixture")
+
             with self.subTest(interrupted=interrupted), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required) as gate, \
                     patch.object(sys, "argv", ["ci-validation", "wait-required", "--commit", SOURCE,
                                                "--timeout-minutes", "75"]), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = (CHECK.Interrupted(CHECK.signal.SIGTERM)
-                                                               if interrupted else CHECK.Pending("incomplete fixture"))
                 self.assertEqual(CHECK.main(), 143 if interrupted else 1)
+                self.assertTrue(gate.called)
                 self.assertNotIn("qualification accepted", output.getvalue())
                 if interrupted:
                     self.assertIn("interrupted; no proof was accepted", errors.getvalue())
@@ -2399,21 +2457,23 @@ verify_media
                 binary = run / "yt-dlp-venv/bin"
                 binary.mkdir(parents=True)
                 pip = binary / "pip"
-                pip.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$CHECK_ARGUMENTS"\nexit "$CHECK_STATUS"\n')
+                pip.write_text('#!/bin/bash\nprintf "%s\\0" "$0" "$@" >>"$CHECK_ARGUMENTS" || exit 92\nexit "$CHECK_STATUS"\n')
                 pip.chmod(0o755)
                 (binary / "yt-dlp").symlink_to("/usr/bin/true")
                 for status in (23, 0):
                     with self.subTest(workflow=workflow, status=status):
                         prefix = "set -Eeuo pipefail\npython3() { return 0; }\ntimeout() { return 0; }\n"
+                        arguments = run / f"args-{status}"
                         env = dict(os.environ, RUNNER_TEMP=str(run), GITHUB_PATH=str(run/"path"),
-                                   CHECK_ARGUMENTS=str(run/"args"), CHECK_STATUS=str(status))
+                                   CHECK_ARGUMENTS=str(arguments), CHECK_STATUS=str(status))
                         result = subprocess.run(["bash", "-c", prefix + script], cwd=PROJECT, env=env,
                                                 capture_output=True, timeout=5)
                         self.assertEqual(result.returncode, status, result.stderr)
-                        self.assertEqual((run/"args").read_text().splitlines(),
-                                         ["--isolated", "install", "--disable-pip-version-check", "--index-url",
-                                          "https://pypi.org/simple", "--only-binary=:all:", "--require-hashes",
-                                          "--requirement", lock])
+                        self.assertTrue(arguments.is_file(), "pinned pip invocation did not record its arguments")
+                        self.assertEqual(arguments.read_bytes().split(b"\0"),
+                                         [os.fsencode(pip), b"--isolated", b"install", b"--disable-pip-version-check",
+                                          b"--index-url", b"https://pypi.org/simple", b"--only-binary=:all:",
+                                          b"--require-hashes", b"--requirement", os.fsencode(lock), b""])
                         self.assertEqual((run/"path").exists(), status == 0)
 
     def test_deno_bootstrap_refuses_bad_digest_before_extracting_or_executing(self):
@@ -2797,6 +2857,331 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    def test_directory_close_failure_preserves_primary_and_releases_child(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for cleanup_failure in (False, True):
+                with self.subTest(cleanup_failure=cleanup_failure):
+                    real_open, real_close = os.open, os.close
+                    opened, closed = [], []
+                    primary = OSError(errno.EIO, "injected after closing the parent")
+
+                    def open_directory(*args, **kwargs):
+                        handle = real_open(*args, **kwargs)
+                        opened.append(handle)
+                        return handle
+
+                    def close_directory(handle):
+                        closed.append(handle)
+                        real_close(handle)
+                        if len(closed) == 1:
+                            raise primary
+                        if cleanup_failure:
+                            raise OSError(errno.EIO, "injected after closing the child")
+
+                    try:
+                        with patch.object(self.helper.os, "open", open_directory), \
+                                patch.object(self.helper.os, "close", close_directory), self.assertRaises(OSError) as failure:
+                            self.helper.private_directory(temporary)
+                        self.assertIs(failure.exception, primary)
+                        self.assertEqual(bool(getattr(primary, "__notes__", ())), cleanup_failure)
+                        self.assertEqual(len(opened), 2)
+                        self.assertEqual(closed, opened)
+                        for handle in opened:
+                            with self.assertRaises(OSError) as invalid:
+                                os.fstat(handle)
+                            self.assertEqual(invalid.exception.errno, errno.EBADF)
+                    finally:
+                        for handle in set(opened) - set(closed):
+                            real_close(handle)
+
+    def test_passive_close_consumes_each_log_even_after_two_errors(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            reader = helper.LogReader(directory)
+            real_close = os.close
+            try:
+                reader.attach()
+                owned = {record["fd"] for record in reader.logs.values()}
+                self.assertEqual(len(owned), 2)
+                attempts = []
+                first = OSError(errno.EIO, "private first close")
+                second = OSError(errno.ENOSPC, "private second close")
+
+                def refuse_after_close(handle):
+                    self.assertIn(handle, owned)
+                    attempts.append(handle)
+                    real_close(handle)
+                    raise first if len(attempts) == 1 else second
+
+                try:
+                    with patch.object(os, "close", side_effect=refuse_after_close):
+                        with self.assertRaises(OSError) as failure:
+                            reader.close()
+                        self.assertIs(failure.exception, first)
+                        self.assertEqual(set(attempts), owned)
+                        self.assertEqual(len(attempts), 2)
+                        self.assertEqual(reader.logs, {})
+                        reader.close()
+                        self.assertEqual(len(attempts), 2)
+                    self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
+                    for handle in owned:
+                        with self.assertRaises(OSError) as released:
+                            os.fstat(handle)
+                        self.assertEqual(released.exception.errno, errno.EBADF)
+                finally:
+                    for handle in owned - set(attempts):
+                        real_close(handle)
+            finally:
+                real_close(directory)
+
+    def test_passive_sample_error_survives_two_log_and_directory_close_errors(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            first = OSError(errno.ESTALE, "private sample failure")
+            real_close, real_directory = os.close, helper.private_directory
+            owned, attempts = {}, []
+
+            def open_directory(path):
+                handle = real_directory(path)
+                if path == str(diagnostics):
+                    owned[handle] = "directory"
+                return handle
+
+            def failed_sample(reader, *, final):
+                self.assertFalse(final)
+                reader.attach()
+                owned.update((record["fd"], name) for name, record in reader.logs.items())
+                self.assertEqual(set(owned.values()), {"directory", *helper.LOG_NAMES})
+                raise first
+
+            def refuse_after_close(handle):
+                real_close(handle)
+                if handle in owned:
+                    attempts.append(handle)
+                    raise OSError(errno.EIO, "private close message")
+
+            try:
+                with (patch.object(helper, "private_directory", side_effect=open_directory),
+                      patch.object(helper.LogReader, "sample", failed_sample),
+                      patch.object(os, "close", side_effect=refuse_after_close)):
+                    with self.assertRaises(OSError) as failure:
+                        helper.observe(str(diagnostics))
+                self.assertIs(failure.exception, first)
+                self.assertEqual(sorted(attempts), sorted(owned))
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
+                for handle in owned:
+                    with self.assertRaises(OSError) as released:
+                        os.fstat(handle)
+                    self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for handle in set(owned) - set(attempts):
+                    real_close(handle)
+
+    def test_passive_publish_link_error_survives_close_of_both_directories(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            real_close, real_directory = os.close, helper.private_directory
+            owned, attempts = {}, []
+            first = OSError(errno.EROFS, "private publication failure")
+
+            def open_directory(path):
+                handle = real_directory(path)
+                owned[handle] = path
+                return handle
+
+            def refuse_after_close(handle):
+                real_close(handle)
+                if handle in owned:
+                    attempts.append(handle)
+                    raise OSError(errno.EBUSY, "private close message")
+
+            try:
+                with (patch.object(helper, "private_directory", side_effect=open_directory),
+                      patch.object(os, "close", side_effect=refuse_after_close),
+                      patch.object(os, "link", side_effect=first) as link):
+                    with self.assertRaises(OSError) as failure:
+                        helper.publish(str(diagnostics), str(logs))
+                self.assertIs(failure.exception, first)
+                self.assertEqual(set(owned.values()), {str(diagnostics), str(logs)})
+                self.assertEqual(sorted(attempts), sorted(owned))
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
+                link.assert_called_once()
+                self.assertFalse((diagnostics / "logs.json").exists())
+                for handle in owned:
+                    with self.assertRaises(OSError) as released:
+                        os.fstat(handle)
+                    self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for handle in set(owned) - set(attempts):
+                    real_close(handle)
+
+    def test_partial_attach_releases_the_only_log_then_admits_both_on_retry(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            reader = helper.LogReader(directory)
+            first, second = helper.LOG_NAMES
+            record = logs / second
+            record.chmod(0o644)
+            admitted = []
+            open_file = helper.private_file
+
+            def record_open(parent, name, **kwargs):
+                handle = open_file(parent, name, **kwargs)
+                if name == first:
+                    admitted.append(handle)
+                return handle
+
+            try:
+                with patch.object(helper, "private_file", side_effect=record_open):
+                    with self.assertRaisesRegex(ValueError, "^file is not private, regular and owned$"):
+                        reader.attach()
+                self.assertEqual(len(admitted), 1)
+                self.assertFalse(reader.attached)
+                self.assertEqual(reader.logs, {})
+                with self.assertRaises(OSError) as released:
+                    os.fstat(admitted[0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+                record.chmod(0o600)
+                self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
+                self.assertTrue(reader.attached)
+            finally:
+                reader.close()
+                os.close(directory)
+
+    def test_failed_private_file_stat_is_never_a_missing_rendezvous(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            first = FileNotFoundError(errno.ENOENT, "private stat failure")
+            real_close = os.close
+            attempts = []
+
+            def refuse_after_close(handle):
+                attempts.append(handle)
+                real_close(handle)
+                raise OSError(errno.EIO, "private close failure")
+
+            reader = helper.LogReader(directory)
+            try:
+                with (patch.object(os, "fstat", side_effect=first),
+                      patch.object(os, "close", side_effect=refuse_after_close)):
+                    with self.assertRaises(FileNotFoundError) as failure:
+                        reader.attach()
+                self.assertIs(failure.exception, first)
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."])
+                self.assertEqual(len(attempts), 1)
+                with self.assertRaises(OSError) as released:
+                    os.fstat(attempts[0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+                self.assertFalse(reader.attached)
+                self.assertFalse(reader.logs)
+            finally:
+                reader.close()
+                real_close(directory)
+
+    def test_publish_requires_complete_progress_before_linking_rendezvous(self):
+        helper = self.helper
+        real_write = os.write
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled), tempfile.TemporaryDirectory() as temporary:
+                diagnostics, logs = self.directories(Path(temporary))
+                calls = []
+
+                def partial(handle, remainder):
+                    calls.append(len(remainder))
+                    if stalled and len(calls) > 1:
+                        return 0
+                    return real_write(handle, remainder[:5])
+
+                with patch.object(os, "write", side_effect=partial):
+                    if stalled:
+                        with self.assertRaises(OSError) as failure:
+                            helper.publish(str(diagnostics), str(logs))
+                        self.assertEqual(failure.exception.errno, errno.EIO)
+                    else:
+                        helper.publish(str(diagnostics), str(logs))
+                self.assertGreater(len(calls), 1)
+                self.assertEqual(calls[0] - calls[1], 5)
+                if stalled:
+                    self.assertFalse((diagnostics / "logs.json").exists())
+                else:
+                    metadata = logs.stat()
+                    self.assertEqual(json.loads((diagnostics / "logs.json").read_bytes()),
+                                     {"directory": str(logs), "device": metadata.st_dev, "inode": metadata.st_ino})
+
+    def test_counter_keeps_the_read_errno_if_close_also_fails(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "aggregate"
+            path.write_bytes(b"unused")
+            real_close = os.close
+            calls = []
+
+            def refuse_after_close(handle):
+                calls.append(handle)
+                real_close(handle)
+                raise OSError(errno.EIO, "private cleanup message")
+
+            with (patch.object(os, "read", side_effect=OSError(errno.EACCES, "private read message")) as read,
+                  patch.object(os, "close", side_effect=refuse_after_close)):
+                self.assertEqual(helper.counter(path), {"error": "PermissionError", "errno": errno.EACCES})
+            self.assertEqual(calls, [read.call_args.args[0]])
+            with self.assertRaises(OSError) as released:
+                os.fstat(calls[0])
+            self.assertEqual(released.exception.errno, errno.EBADF)
+
+    def test_rendezvous_read_admits_short_reads_and_refuses_a_valid_prefix_followed_by_data(self):
+        helper = self.helper
+        for trailing in (False, True):
+            with self.subTest(trailing=trailing), tempfile.TemporaryDirectory() as temporary:
+                diagnostics, logs = self.directories(Path(temporary))
+                helper.publish(str(diagnostics), str(logs))
+                record = diagnostics / "logs.json"
+                original_size = record.stat().st_size
+                if trailing:
+                    with record.open("ab") as stream:
+                        stream.write(b"unexpected")
+                directory = helper.private_directory(str(diagnostics))
+                reader = helper.LogReader(directory)
+                real_read = os.read
+                counts = []
+
+                def short_read(handle, limit):
+                    if os.fstat(handle).st_ino != record.stat().st_ino:
+                        self.fail("unexpected descriptor while reading rendezvous")
+                    chunk = real_read(handle, min(limit, original_size if trailing else 7))
+                    counts.append(len(chunk))
+                    return chunk
+
+                try:
+                    with patch.object(os, "read", side_effect=short_read):
+                        if trailing:
+                            with self.assertRaisesRegex(json.JSONDecodeError, "Extra data"):
+                                reader.attach()
+                            self.assertFalse(reader.attached)
+                            self.assertEqual(reader.logs, {})
+                        else:
+                            reader.attach()
+                            self.assertTrue(reader.attached)
+                            self.assertEqual(set(reader.logs), set(helper.LOG_NAMES))
+                    self.assertGreater(len(counts), 1)
+                    self.assertEqual(sum(counts), record.stat().st_size)
+                    self.assertEqual(counts[-1], 0)
+                finally:
+                    reader.close()
+                    os.close(directory)
+
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
         accepted = b"Mock scenario: config-crlf"
@@ -2859,8 +3244,13 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         diagnostics.chmod(0o755)
                     owner = os.geteuid() + (1 if variant == "wrong-owner" else 0)
                     with patch.object(helper.os, "geteuid", return_value=owner):
-                        with self.assertRaises((OSError, ValueError)):
-                            helper.private_directory(target)
+                        if variant in ("directory-link", "ancestor-link"):
+                            with self.assertRaises(OSError) as failure:
+                                helper.private_directory(target)
+                            self.assertEqual(failure.exception.errno, errno.ENOTDIR)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "^directory is not private and owned$"):
+                                helper.private_directory(target)
                     continue
                 record = diagnostics / "logs.json"
                 if variant == "record-link":
@@ -2881,8 +3271,18 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 directory = helper.private_directory(str(diagnostics))
                 reader = helper.LogReader(directory)
                 try:
-                    with self.assertRaises((OSError, ValueError)):
-                        reader.sample()
+                    if variant in ("record-link", "log-link"):
+                        with self.assertRaises(OSError) as failure:
+                            reader.sample()
+                        self.assertEqual(failure.exception.errno, errno.ELOOP)
+                    else:
+                        reason = {"oversize-record": "rendezvous exceeds bound",
+                                  "wrong-identity": "runner directory identity changed",
+                                  "log-fifo": "file is not private, regular and owned"}[variant]
+                        with self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                            reader.sample()
+                    self.assertFalse(reader.attached)
+                    self.assertFalse(reader.logs)
                 finally:
                     reader.close()
                     os.close(directory)
@@ -2984,11 +3384,13 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             try:
                 with patch.object(helper.os, "open", side_effect=record_open), \
                         patch.object(helper.os, "fstat", side_effect=OSError(5, "fixture")):
-                    with self.assertRaises(OSError):
+                    with self.assertRaises(OSError) as failed_stat:
                         helper.private_file(directory, "done")
+                    self.assertEqual(failed_stat.exception.errno, errno.EIO)
                 self.assertEqual(len(opened), 1)
-                with self.assertRaises(OSError):
+                with self.assertRaises(OSError) as released:
                     os.fstat(opened[0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
             finally:
                 os.close(directory)
 
@@ -3013,7 +3415,7 @@ parse_arguments() { DOCTOR_ONLY=false; LIST_ONLY=false; PROFILE=full; JOBS=4; }
 validate_shell_file_arrays() { :; }
 validate_suite_manifest() { :; }
 test_runner_initialize() { TEST_RUNNER_LOG_DIR=${CHECK_LOGS}; }
-cleanup() { :; }
+test_runner_exit_cleanup() { printf 'runner EXIT fixture reached\n'; }
 test_runner_now_ms() { printf '1\n'; }
 test_runner_format_duration() { printf -v "$2" '0.000s'; }
 run_static_validation() {
@@ -3031,6 +3433,7 @@ run_integration_suites() { run_static_validation; }
                                              YTDLP_ARIA2_CI_DIAGNOSTICS_DIR=str(diagnostics)),
                                     capture_output=True, text=True, timeout=5, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines().count("runner EXIT fixture reached"), 1)
             self.assertEqual(result.stdout.count("child environment clean"), 2)
             self.assertEqual(json.loads((diagnostics / "logs.json").read_text())["directory"], str(logs))
 
@@ -3148,6 +3551,45 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
 
     def write_fixture(self, name, value):
         (self.fixture / name).write_text(json.dumps(value) + '\n')
+
+    def test_scripted_dialog_refuses_an_incomplete_opening_record(self):
+        executable = self.root / 'zenity'
+        self.driver.write_scripted_zenity(executable)
+        program = compile(executable.read_bytes(), str(executable), 'exec')
+        real_write = os.write
+        for label, count in (('zero', 0), ('prefix', 5)):
+            with self.subTest(label=label):
+                record = self.root / (label + '.dialogs.log')
+                observed = []
+
+                def write_prefix(handle, payload):
+                    observed.append((handle, os.fstat(handle), payload))
+                    return real_write(handle, payload[:count])
+
+                old_mask = os.umask(0o077)
+                try:
+                    with (patch.dict(os.environ, FIXTURE_LABEL=label, FIXTURE_DIALOG_LOG_DIR=str(self.root)),
+                          patch.object(sys, 'argv', [str(executable), '--version']),
+                          patch.object(os, 'write', side_effect=write_prefix),
+                          contextlib.redirect_stdout(io.StringIO()) as output,
+                          contextlib.redirect_stderr(io.StringIO()) as errors,
+                          self.assertRaises(SystemExit) as failure):
+                        exec(program, {'__name__': '__main__'})
+                finally:
+                    os.umask(old_mask)
+                self.assertEqual(failure.exception.code, 70)
+                self.assertEqual(errors.getvalue(), 'Scripted Zenity fixture failed\n')
+                self.assertEqual(output.getvalue(), '')
+                self.assertEqual(len(observed), 1)
+                handle, identity, payload = observed[0]
+                self.assertTrue(os.path.samestat(identity, record.stat()))
+                self.assertTrue(payload.endswith(b'\n'))
+                row = json.loads(payload)
+                self.assertEqual((row['label'], row['event'], row['dialog']), (label, 'dialog-opened', 'version'))
+                self.assertEqual(record.read_bytes(), payload[:count])
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(handle)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def fill(self):
         # Construct the simulated transcript from the scenario contract, independently of
@@ -3285,6 +3727,35 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
                 self.require_rejection()
                 p.write_bytes(valid)
 
+    def test_only_complete_scripted_dialog_records_are_exported(self):
+        self.fill()
+        name = 'cycle0-A.dialogs.log'
+        log = self.fixture / name
+        data = log.read_bytes()
+        self.assertTrue(data.endswith(b'\n'))
+        lines = data.splitlines(keepends=True)
+        self.assertGreaterEqual(len(lines), 2)
+        for damaged in (data[:-1], data.replace(b'\n', b'\r')):
+            with self.subTest(damage=damaged[-1:]):
+                log.write_bytes(damaged)
+                self.require_rejection()
+
+        failure = self.log.replace(self.driver.PASS_LINE, '').replace(
+            'Qualification passed.', 'Qualification FAILED; evidence preserved.'
+        ).replace('PASS (60.000s)', 'FAIL (status 1, 60.000s)')
+        (self.private / 'qualification.log').write_text(failure)
+        for index, (damaged, expected) in enumerate(((data[:-1], lines[:-1]), (lines[0][:-1], []))):
+            with self.subTest(complete=len(expected)):
+                out = self.output.with_name(f'partial-dialog-{index}')
+                log.write_bytes(damaged)
+                self.driver.stage_evidence(self.private, out, partial=True)
+                self.assertIn('Qualification FAILED', (out / 'qualification.log').read_text())
+                exported = out / self.fixture.name / name
+                if expected:
+                    self.assertEqual(exported.read_bytes(), b''.join(expected))
+                else:
+                    self.assertFalse(exported.exists())
+
     def test_foreign_link_special_files_and_old_host_paths_are_refused(self):
         self.fill()
         name = self.fixture / 'foreign.json'
@@ -3323,18 +3794,44 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         self.write_fixture('events.json', [*rows, [5, 'truncated-other', 'bytes-served-barrier']])
         self.require_rejection()
 
+    def test_partial_export_binds_launch_close_to_the_original_scenario(self):
+        primary = dict(phase='scenario', label=None, category='operating-system-error', errno=13)
+        close = dict(phase='launch-log-close', label='cycle0-A', category='operating-system-error')
+        later = dict(phase='terminal-observation', label='cycle0-A')
+        cases = {
+            'no-errno': ([primary, close], True),
+            'orphan': ([close], False),
+            'wrong-parent': ([later, close], False),
+            'late': ([primary, later, close], False),
+            'parent-label': ([dict(primary, label='cycle0-A'), close], False),
+            'no-primary-category': ([{'phase': 'scenario', 'label': None}, close], False),
+            'no-label': ([primary, dict(close, label=None)], False),
+            'no-category': ([primary, {'phase': 'launch-log-close', 'label': 'cycle0-A'}], False),
+            'repeated': ([primary, close, close], False),
+        }
+        (self.private / 'qualification.log').write_text(
+            'Evidence: ' + str(self.fixture) + '\nQualification FAILED; evidence preserved.\n'
+            'Shared-destination real tools 1/1: FAIL (status 1, 2.124s)\n')
+        for case, (rows, admitted) in cases.items():
+            with self.subTest(case=case):
+                self.write_fixture('qualification-errors.json', rows)
+                output = self.root / ('public-launch-' + case)
+                self.driver.stage_evidence(self.private, output, partial=True)
+                published = output / self.fixture.name / 'qualification-errors.json'
+                self.assertTrue((output / 'qualification.log').is_file())
+                self.assertEqual(published.exists(), admitted)
+                if admitted:
+                    self.assertEqual(json.loads(published.read_bytes()), rows)
+
+
     def test_partial_export_keeps_actual_failure_and_excludes_invalid_bytes(self):
-        self.write_fixture(
-            'qualification-errors.json',
-            [
-                {
-                    'phase': 'terminal-observation',
-                    'label': 'stopping-owner',
-                    'category': 'operating-system-error',
-                    'errno': 5,
-                }
-            ],
-        )
+        phases = [('scenario', 13), ('launch-log-close', 5), ('terminal-observation', 5),
+                  ('descendant-rescue', 1), ('descendant-rescue-close', 5),
+                  ('observer-close', 5), ('observer-utilities-close', 9)]
+        records = [dict(phase=phase, label=None if phase in ('scenario', 'observer-utilities-close') else 'stopping-owner',
+                        category='operating-system-error', errno=number)
+                   for phase, number in phases]
+        self.write_fixture('qualification-errors.json', records)
         self.write_fixture('cycle0-A.log', self.raw_lines)
         (self.fixture / 'events.json').write_text(self.raw_lines)
         (self.private / 'qualification.log').write_text(
@@ -3343,7 +3840,12 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         )
         self.driver.stage_evidence(self.private, self.output, partial=True)
         public = self.output / self.fixture.name
-        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes())[0]['errno'], 5)
+        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes()), records)
+        self.write_fixture('qualification-errors.json', [*records, dict(phase='unknown', label=None)])
+        other = self.root / 'unknown-phase-export'
+        self.driver.stage_evidence(self.private, other, partial=True)
+        self.assertFalse((other / self.fixture.name / 'qualification-errors.json').exists())
+        self.assertIn('FAIL (status 1', (other / 'qualification.log').read_text())
         self.assertFalse((public / 'events.json').exists())
         self.assertFalse((public / 'cycle0-A.log').exists())
         self.assertIn('FAIL (status 1', (self.output / 'qualification.log').read_text())

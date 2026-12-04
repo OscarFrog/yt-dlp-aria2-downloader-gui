@@ -1191,7 +1191,7 @@ test_mock_signal_cli_leader_exit_descendant() {
     kill -TERM -- "${cli_engine_pid}"
     wait_for_file "${descendant_term_marker}" 10 \
         'leader-exit resistant descendant receives first TERM'
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     kill -TERM -- "${cli_engine_pid}"
     cli_engine_status=0
     wait "${cli_engine_pid}" || cli_engine_status=$?
@@ -1200,7 +1200,7 @@ test_mock_signal_cli_leader_exit_descendant() {
     wait_for_mock_process_to_stop \
         "${descendant_pid}" "${descendant_start_time}" 5 \
         'Repeated TERM left the signal-resistant descendant alive'
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     ((elapsed_milliseconds < 5000)) \
         || fail "Repeated TERM escalation took ${elapsed_milliseconds}ms."
@@ -1233,7 +1233,7 @@ test_mock_signal_cli_worker_registration() {
         worker_identity="${TEST_ROOT}/cli-worker-pre-registration-child-${signal_name}"
         worker_registration_marker="${TEST_ROOT}/cli-worker-pre-registration-${signal_name}.pid"
 
-        signal_started_at=$(date +%s%3N)
+        signal_started_at=$(test_runner_now_ms)
         cli_status=0
         timeout --signal=TERM --kill-after=2s 8s \
             env MOCK_CLI_SOURCE_COPY="${cli_source_copy}" \
@@ -1245,7 +1245,7 @@ test_mock_signal_cli_worker_registration() {
             MOCK_WORKER_SIGNAL_STATUS="${signal_status}" \
             "${CLI_SIGNAL_REGISTRATION_UNDER_TEST}" >"${signal_log}" 2>&1 \
             || cli_status=$?
-        signal_finished_at=$(date +%s%3N)
+        signal_finished_at=$(test_runner_now_ms)
         elapsed_milliseconds=$((signal_finished_at - signal_started_at))
         assert_equals "${signal_status}" "${cli_status}" \
             "CLI worker pre-registration ${signal_name} is deferred and reaped"
@@ -1295,11 +1295,11 @@ test_mock_signal_cli_runtime_preparation() {
         cli_engine_pid=$!
         wait_for_file "${runtime_started_marker}" 10 \
             "runtime preparation ${signal_name} startup"
-        signal_started_at=$(date +%s%3N)
+        signal_started_at=$(test_runner_now_ms)
         kill "-${signal_name}" -- "${cli_engine_pid}"
         cli_engine_status=0
         wait "${cli_engine_pid}" || cli_engine_status=$?
-        signal_finished_at=$(date +%s%3N)
+        signal_finished_at=$(test_runner_now_ms)
         elapsed_milliseconds=$((signal_finished_at - signal_started_at))
         assert_equals "${signal_status}" "${cli_engine_status}" \
             "CLI runtime preparation ${signal_name} exit status"
@@ -1616,38 +1616,57 @@ def parse_stat(data, target):
     # Linux emits fields 1..52 and a final LF. Only comm can contain arbitrary
     # non-NUL bytes, including LF or an apparent ") state ppid" separator.
     header = f"{target} (".encode("ascii")
-    def reject(issue):
-        raise EvidenceError("stat_parse", issue)
+    def reject(issue, rule=None, field=None):
+        failure = EvidenceError("stat_parse", issue)
+        # A rule and field position explain the refusal without disclosing comm or field bytes.
+        if rule is not None:
+            failure.details["stat_rule"] = rule
+        if field is not None:
+            failure.details["stat_field"] = field
+        raise failure
     if not data:
         reject("empty")
-    if len(data) > 4096 or b"\0" in data or not data.startswith(header):
-        reject("malformed")
+    if len(data) > 4096:
+        reject("malformed", "record-size")
+    if b"\0" in data:
+        reject("malformed", "embedded-nul")
+    if not data.startswith(header):
+        reject("malformed", "pid-prefix", 1)
     complete = data.endswith(b"\n")
     payload = data[len(header):-1] if complete else data[len(header):]
     comm, sep, suffix = payload.rpartition(b") ")
     if not sep:
-        reject("ambiguous" if not complete and len(payload) <= 64 else "malformed")
+        if not complete and len(payload) <= 64:
+            reject("ambiguous")
+        reject("malformed", "command-delimiter", 2)
     fields = suffix.split(b" ")
-    if len(comm) > 64 or len(fields) > 50 or fields[0] not in states:
-        reject("malformed")
+    if len(comm) > 64:
+        reject("malformed", "command-length", 2)
+    if len(fields) > 50:
+        reject("malformed", "field-count")
+    if fields[0] not in states:
+        reject("malformed", "task-state", 3)
     if complete and len(fields) != 50:
-        reject("malformed")
+        reject("malformed", "field-count")
+    # do_task_stat can lose sighand after sampling the state. It then emits
+    # these four defaults together, while start_boottime remains independent.
+    no_sighand = complete and fields[1:4] == [b"0", b"-1", b"-1"] and fields[17] == b"0"
     for number, field in enumerate(fields[1:], 4):
         tail = not complete and number == len(fields) + 2
-        if number in (4, 5, 6, 20) and field.startswith(b"-"):
-            reject("malformed")
+        if number in (4, 5, 6, 20) and field.startswith(b"-") and not (no_sighand and number in (5, 6)):
+            reject("malformed", "negative-field", number)
         if number in (21, 36, 37) and field not in ((b"", b"0") if tail else (b"0",)):
-            reject("malformed")
+            reject("malformed", "obsolete-field", number)
         digits = field[1:] if number in signed_fields and field.startswith(b"-") else field
         if tail and not digits and field in (b"", b"-") and (not field or number in signed_fields):
             continue
         if (not digits.isdigit() or len(digits) > 20
                 or (len(digits) > 1 and digits.startswith(b"0")) or field == b"-0"):
-            reject("malformed")
+            reject("malformed", "number-format", number)
         width = 32 if number in (4, 5, 6, 7, 8, 9, 38, 39, 40, 41, 52) else 64
         limit = 1 << (width - (number in signed_fields))
         if not -limit <= int(field) < limit:
-            reject("malformed")
+            reject("malformed", "number-range", number)
         if not complete and target == pid and number in (4, 22):
             expected = str(parent if number == 4 else expected_start).encode("ascii")
             if (tail and not expected.startswith(field)) or (not tail and field != expected):
@@ -1659,8 +1678,11 @@ def parse_stat(data, target):
         # recovery; eligibility derives exclusively from the prior launch pin.
         reject("partial" if len(fields) >= 3 else "ambiguous")
     start, ppid, pgid, sid = (int(fields[index]) for index in (19, 1, 2, 3))
+    if no_sighand and start > 0:
+        # This record identifies neither a parent nor a process group.
+        return dict(start=start, record_issue="sighand-unavailable", error="UnavailableIdentity")
     if start <= 0 or min(ppid, pgid, sid) < 0:
-        reject("malformed")
+        reject("malformed", "identity-range")
     return dict(state=fields[0].decode("ascii"), ppid=ppid, pgid=pgid, sid=sid, start=start)
 
 
@@ -2169,6 +2191,17 @@ def observe(group):
             if gap is not None and not saw_live:
                 raise EvidenceError("stat_recheck", "no-prior-matching-child")
             group_done = group.retired()
+        elif (current.get("record_issue") == "sighand-unavailable" and
+              observation in ("exit", "reap", "harvest")):
+            if current["start"] != expected_start:
+                report("identity-rejected", [current])
+                raise SystemExit(65)
+            if group.bind():
+                group_done = ready(group.fd)
+                if not group_done:
+                    raise EvidenceError("pidfd_poll", "group-still-live")
+            else:
+                group_done = group.retired()
         elif "error" in current:
             report("process-record-unavailable-or-invalid", [current])
             raise SystemExit(65)
@@ -2413,7 +2446,8 @@ test_mock_pre_env_observer_controls() {
     local pre_env_address pre_env_elapsed_ns pre_env_launch_budget
     local +x pre_env_ticket
     local child_pid child_start child_status control expected_status observed_status
-    local tested_start tested_parent release_status
+    local tested_start tested_parent release_status expected_observer_status first_elapsed
+    local captured_identity capture_status
     local ready release started unused elapsed observer_log worker_log
     local parent_pid=${BASHPID}
     local -a observer_options=()
@@ -2434,6 +2468,7 @@ import json
 import io
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -2481,7 +2516,10 @@ if descendant == 0:
     os.read(int(sys.argv[2]), 1)
     os._exit(0)
 print("ready", descendant, flush=True)
-sys.stdin.readline()
+if not sys.stdin.readline() and descendant > 0:
+    # On a rejected startup the parent closes the descendant's release pipe
+    # and our stdin. Harvest our own child before its untrusted PID is needed.
+    os.waitpid(descendant, 0)
 sys.exit(int(sys.argv[1]))
 '''
 
@@ -2500,28 +2538,84 @@ def await_terminal(worker):
 
 
 def run_case(control, wanted, status=7, stat_steps=()):
-    with tempfile.TemporaryDirectory(prefix='observer-control-') as directory:
-        root = Path(directory)
+    def note_secondary(error, template, *values):
+        try:
+            error.add_note(template.format(*values))
+        except BaseException:
+            pass  # Failure to attach diagnostics cannot replace the original error.
+
+    directory = tempfile.TemporaryDirectory(prefix='observer-control-')
+    try:
+        root = Path(directory.name)
         log = root / 'worker.log'
         log.write_text('bounded fixture diagnostic\n')
         log.with_suffix('.trace').write_text('separate fixture trace\n')
         worker_errors = (root / 'worker.stderr').open('w+')
-        thread_pipe = os.pipe() if control.startswith('thread-') else ()
-        pipe = os.pipe() if control == 'leader-exit-descendant' else ()
-        command = [sys.executable, '-c', worker_source, str(status)]
-        if control == 'real-opaque-comm':
-            command.append('opaque')
-        if thread_pipe:
-            kind = 'threads-nondumpable' if control == 'thread-late-nondumpable' else 'threads'
-            command.extend((kind, str(thread_pipe[0])))
-        if pipe:
-            command.append(str(pipe[0]))
-        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=worker_errors, text=True, pass_fds=pipe[:1] + thread_pipe[:1])
-        if thread_pipe:
-            os.close(thread_pipe[0])
-        if pipe:
-            os.close(pipe[0])
+        thread_pipe = pipe = ()
+        worker = None
+        read_end = None
+        first_error = None
+        cleanup_stage = 'admission'
+
+        def remember(phase, error):
+            nonlocal first_error
+            if first_error is None:
+                first_error = error
+            else:
+                note_secondary(first_error, 'Worker fixture {} cleanup also failed during {}.', cleanup_stage, phase)
+
+        def recover(phase, operation, *args, **kwargs):
+            try:
+                operation(*args, **kwargs)
+            except BaseException as error:
+                remember(phase, error)
+                return False
+            return True
+
+        def close_stream(phase, stream):
+            if not recover(phase, stream.close) and not stream.closed:
+                # The owned Python stream can still be open if interrupted
+                # before its close. Never retry a raw Linux descriptor number.
+                recover(phase, stream.close)
+
+        try:
+            if control.startswith('thread-'):
+                thread_pipe = os.pipe()
+            elif control == 'leader-exit-descendant':
+                pipe = os.pipe()
+            gate = thread_pipe or pipe
+            read_end = gate[0] if gate else None
+            command = [sys.executable, '-c', worker_source, str(status)]
+            if control == 'real-opaque-comm':
+                command.append('opaque')
+            if thread_pipe:
+                kind = 'threads-nondumpable' if control == 'thread-late-nondumpable' else 'threads'
+                command.extend((kind, str(read_end)))
+            if pipe:
+                command.append(str(read_end))
+            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=worker_errors, text=True, pass_fds=gate[:1])
+            if read_end is not None:
+                # A failed Linux close may already have released this number.
+                descriptor, read_end = read_end, None
+                os.close(descriptor)
+        except BaseException as first:
+            first_error = first
+            if read_end is not None:
+                recover('gate read close', os.close, read_end)
+            for gate in (thread_pipe, pipe):
+                if gate:
+                    recover('gate write close', os.close, gate[1])
+            if worker is not None:
+                # The child can now drain its own descendant and exit on stdin EOF.
+                close_stream('worker stdin close', worker.stdin)
+                if not recover('worker wait', worker.wait, timeout=2):
+                    recover('worker kill', worker.kill)
+                    recover('worker final wait', worker.wait, timeout=2)
+                close_stream('worker stdout close', worker.stdout)
+            close_stream('diagnostic stream close', worker_errors)
+            raise
+        cleanup_stage = 'final'
         released = False
         def release():
             nonlocal released
@@ -2577,6 +2671,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 parent += 1
             def owner_stat(path, *args, **kwargs):
                 if path == Path(proc_path).parent:
+                    if control == 'retiring-hidden' and reads:
+                        raise FileNotFoundError(errno.ENOENT, 'controlled hidden process directory')
                     if control == 'cleanup-root-pin-EIO' and observed_fd is not None:
                         raise OSError(errno.EIO, 'controlled cleanup binding failure')
                     if last_missing:
@@ -2605,7 +2701,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     raise PermissionError('controlled diagnostic read denial')
                 if control == 'cleanup-partial-inventory' and str(path).endswith('/children'):
                     raise OSError(errno.EIO, 'controlled incomplete children inventory')
-                if str(path) != proc_path:
+                anchored_stat = control in ('retiring-capture', 'retiring-signal') and path == Path(f'/proc/self/fd/{anchor}/stat')
+                if str(path) != proc_path and not anchored_stat:
                     return real_path_open(path, *args, **kwargs)
                 reads.append(str(path))
                 if control.startswith('cleanup-root-') and len(reads) >= 2:
@@ -2656,6 +2753,24 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 prefix, body = raw.rsplit(') ', 1)
                 fields = body.split()
                 states.append(fields[0])
+                if step and step.startswith('retiring-'):
+                    # Model the complete do_task_stat record when lock_task_sighand fails.
+                    # Kernel task-state sampling precedes acquisition of that lock.
+                    fields[1:4] = ['0', '-1', '-1']
+                    fields[17] = '0'
+                    if step == 'retiring-wrong-start':
+                        fields[19] = str(expected_start + 1)
+                    if step == 'retiring-corrupt':
+                        fields[8] = 'FIXTURE_PRIVATE_STAT'
+                    if step in ('retiring-terminal', 'retiring-reaped', 'retiring-late', 'retiring-marker',
+                                'retiring-reap-late', 'retiring-harvest-late'):
+                        release()
+                        await_terminal(worker)
+                    if step == 'retiring-reaped':
+                        assert worker.wait(timeout=1) == status
+                    if step in ('retiring-late', 'retiring-reap-late', 'retiring-harvest-late'):
+                        namespace['clock_ns'] = lambda: started_ns + duration_ns
+                    return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step == 'empty-at-reap':
                     last_missing = True
                     release()
@@ -2665,6 +2780,18 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     return io.BytesIO(b'')
                 if step == 'malformed':
                     return io.BytesIO(b'not a process record')
+                if step == 'embedded-nul':
+                    return io.BytesIO(b'FIXTURE_PRIVATE_STAT\x00')
+                if step == 'missing-comm-end':
+                    return io.BytesIO(f'{worker.pid} (FIXTURE_PRIVATE_STAT\n'.encode())
+                if step == 'long-comm':
+                    prefix = f'{worker.pid} (' + 'FIXTURE_PRIVATE_STAT' * 4
+                if step == 'out-of-range':
+                    fields[5] = str(1 << 32)
+                if step == 'zero-start':
+                    fields[19] = '0'
+                if step in ('long-comm', 'out-of-range', 'zero-start'):
+                    return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step == 'bad-header':
                     fields[0] = 'Z'
                     return io.BytesIO((str(worker.pid) + ') ' + ' '.join(fields)).encode())
@@ -2696,7 +2823,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     fields[index] = value
                     return io.BytesIO((prefix + ') ' + ' '.join(fields) + '\n').encode())
                 if step in ('bad-number', 'bad-short'):
-                    fields[4] = 'BAD'
+                    fields[4] = 'FIXTURE_PRIVATE_STAT'
                     body = ' '.join(fields[:8] if step == 'bad-short' else fields)
                     return io.BytesIO((prefix + ') ' + body + ('' if step == 'bad-short' else '\n')).encode())
                 if step in ('wrong-ppid', 'foreign-pid', 'unicode-number', 'signed-unsigned', 'too-few',
@@ -2731,7 +2858,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     raise PermissionError(errno.EACCES, 'controlled group open')
                 if control == 'pidfd-open-error':
                     raise PermissionError('controlled pidfd acquisition error')
-                fd = real_pidfd_open(os.getpid() if control in ('unbound-fd', 'cleanup-foreign-fd', 'cleanup-close-error') else target, *args, **kwargs)
+                fd = real_pidfd_open(os.getpid() if control in ('unbound-fd', 'cleanup-foreign-fd', 'cleanup-close-error', 'retiring-foreign') else target, *args, **kwargs)
                 observed_fd = fd
                 if control in ('cleanup-record-error', 'pidfd-pin-race'):
                     cleanup_fault = 'read-error' if control == 'cleanup-record-error' else 'changed-start'
@@ -2773,6 +2900,10 @@ def run_case(control, wanted, status=7, stat_steps=()):
                         drift = {'just-before': -10_000_000, 'at-limit': 0}.get(control, 10_000_000)
                         namespace['clock_ns'] = lambda: started_ns + duration_ns + drift
                     events = self.poller.poll(timeout)
+                    if control.startswith('retiring-'):
+                        assert observed_fd is not None
+                        assert int(Path(f'/proc/self/fdinfo/{observed_fd}').read_text().split('Pid:\t')[1].splitlines()[0]) == worker.pid
+                        pending_polls.append(bool(events))
                     if thread_pipe:
                         if not pending_polls:
                             assert not events and not os.waitid(os.P_PID, worker.pid, os.WEXITED|os.WNOHANG|os.WNOWAIT)
@@ -2802,7 +2933,11 @@ def run_case(control, wanted, status=7, stat_steps=()):
             if control == 'cut-matches-expected':
                 expected_start //= 10   # Simulate an older identity with the same PID.
                 receipt = receipt.replace(str(before) + ':', str(expected_start) + ':', 1)
-            mode = 'marker' if control == 'marker-gap' else 'exit'
+            mode = {'marker-gap': 'marker', 'retiring-marker': 'marker', 'retiring-capture': 'capture',
+                    'retiring-signal': 'signal-TERM', 'retiring-reap-late': 'reap',
+                    'retiring-harvest-late': 'harvest'}.get(control, 'exit')
+            if control == 'retiring-marker':
+                (root/'absent').touch()
             arguments = ['observer', mode, str(anchor), receipt, str(worker.pid), str(expected_start), str(parent),
                          str(started_ns), str(duration_ns), control, str(log), str(root/'absent')]
             out, err = io.StringIO(), io.StringIO()
@@ -2839,6 +2974,8 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 finally:
                     os.close(fd)
                 assert closes == [observed_fd] and len(reads) == 3 and not signals
+            if control in ('retiring-terminal', 'retiring-reaped'):
+                assert Path(proc_path).parent.exists() == (control == 'retiring-terminal')
             if control in ('expired-cleanup-130', 'capture-error', 'cleanup-root-missing'):
                 await_terminal(worker)
                 child_status = worker.wait(timeout=1)
@@ -2855,10 +2992,18 @@ def run_case(control, wanted, status=7, stat_steps=()):
             if thread_pipe:
                 assert pending_polls == [False, True], (control, pending_polls)
                 assert len(closes) == 1, (control, closes)
+            if control.startswith('retiring-'):
+                expected_polls = {'retiring-terminal': [True], 'retiring-late': [True],
+                                  'retiring-live': [False], 'retiring-reap-late': [True],
+                                  'retiring-harvest-late': [True]}.get(control, [])
+                assert pending_polls == expected_polls, (control, pending_polls)
+                assert not signals and 'FIXTURE_PRIVATE_STAT' not in err.getvalue(), control
             if stat_steps:
                 assert len(reads) == len(stat_steps), (control, len(reads))
                 if not wanted:
-                    if stat_steps[-1] == 'absent':
+                    if control in ('retiring-terminal', 'retiring-reaped', 'retiring-harvest-late'):
+                        assert namespace['group_done'] and namespace['current']['record_issue'] == 'sighand-unavailable'
+                    elif stat_steps[-1] == 'absent':
                         assert namespace['group_done'] and not Path(proc_path).parent.exists()
                     else:
                         seen = namespace['current']
@@ -2889,6 +3034,50 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 if control in ('unreadable-proc', 'truncated-proc'):
                     assert 'error' in reports[0]['initial_observation']
                 initial = reports[0]['initial_observation']
+                expected_rules = {
+                    'malformed-record': ('pid-prefix', 1), 'empty-then-bad-header': ('pid-prefix', 1),
+                    'foreign-pid': ('pid-prefix', 1), 'too-large': ('record-size', None),
+                    'embedded-nul': ('embedded-nul', None), 'missing-comm-end': ('command-delimiter', 2),
+                    'long-comm': ('command-length', 2), 'too-few': ('field-count', None),
+                    'extra-field': ('field-count', None), 'obsolete-state': ('task-state', 3),
+                    'negative-pgid': ('negative-field', 5), 'nonzero-obsolete': ('obsolete-field', 21),
+                    'bad-number': ('number-format', 7), 'unicode-number': ('number-format', 22),
+                    'signed-unsigned': ('number-format', 9), 'out-of-range': ('number-range', 8),
+                    'zero-start': ('identity-range', None), 'corrupt-short-no-reopen': ('number-format', 7),
+                }
+                if control.startswith('retiring-'):
+                    assert initial.get('record_issue') == {
+                        'retiring-live': 'sighand-unavailable', 'retiring-marker': 'sighand-unavailable',
+                        'retiring-late': 'sighand-unavailable', 'retiring-wrong-start': 'sighand-unavailable',
+                        'retiring-corrupt': 'malformed', 'retiring-foreign': 'sighand-unavailable',
+                        'retiring-hidden': 'sighand-unavailable', 'retiring-signal': 'sighand-unavailable',
+                        'retiring-capture': 'sighand-unavailable', 'retiring-reap-late': 'sighand-unavailable'}[control], control
+                    if control == 'retiring-live':
+                        assert initial['evidence_error']['record_issue'] == 'group-still-live'
+                    if control in ('retiring-hidden', 'retiring-foreign'):
+                        expected_operation, expected_issue = {
+                            'retiring-hidden': ('launch_signal_zero', 'still-exists'),
+                            'retiring-foreign': ('fdinfo_identity', 'unbound-pidfd')}[control]
+                        evidence = initial['evidence_error']
+                        assert (evidence['operation'], evidence['record_issue']) == (expected_operation, expected_issue)
+                    if control == 'retiring-wrong-start':
+                        assert reports[0]['phase'] == 'identity-rejected'
+                    if control == 'retiring-corrupt':
+                        assert (initial['stat_rule'], initial['stat_field']) == ('number-format', 11)
+                    if control == 'retiring-capture':
+                        assert reads == [f'/proc/self/fd/{anchor}/stat']
+                        assert initial['evidence_error']['record_issue'] == 'live-child-not-authenticated'
+                    if control == 'retiring-signal':
+                        assert reads == [f'/proc/self/fd/{anchor}/stat']
+                        assert reports[0]['phase'] == 'signal-source-unavailable'
+                    if control in ('retiring-late', 'retiring-reap-late'):
+                        assert reports[0]['phase'] == 'functional-deadline-expired-after-exit'
+                    if control == 'retiring-marker':
+                        assert reports[0]['phase'] == 'process-record-unavailable-or-invalid'
+                if control in expected_rules:
+                    assert initial['operation'] == 'stat_parse' and initial['record_issue'] == 'malformed', control
+                    assert (initial.get('stat_rule'), initial.get('stat_field')) == expected_rules[control], control
+                    assert 'FIXTURE_PRIVATE_STAT' not in err.getvalue(), 'stat record contents disclosed'
                 if control == 'unreadable-proc':
                     assert initial['error'] == 'PermissionError' and len(reads) == 1
                 if control == 'truncated-proc':
@@ -2924,10 +3113,25 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     wanted_op = {'group-open-error':'pidfd_open', 'poll-error':'pidfd_poll', 'poll-and-close':'pidfd_poll',
                                  'close-error':'pidfd_close', 'poll-unexpected':'pidfd_poll', 'unbound-fd':'fdinfo_identity'}[control]
                     assert initial['evidence_error']['operation'] == wanted_op
-                if control in ('close-error', 'poll-and-close', 'expiry-and-close'):
+                if control in ('close-error', 'poll-and-close', 'expiry-and-close', 'cleanup-close-error'):
                     assert len(closes) == 1
-                if control in ('poll-and-close', 'expiry-and-close'):
-                    assert 'PRE_ENV_SECONDARY ' in err.getvalue() and '"operation": "pidfd_close"' in err.getvalue()
+                if control in ('poll-and-close', 'expiry-and-close', 'cleanup-close-error'):
+                    # The primary report may describe the same close. Check
+                    # the separate record produced by the one injected EIO.
+                    prefix = 'PRE_ENV_SECONDARY '
+                    secondary = [line.removeprefix(prefix) for line in err.getvalue().splitlines()
+                                 if line.startswith(prefix)]
+                    assert len(secondary) == 1, (control, 'expected one secondary close diagnostic')
+                    def unique_fields(pairs):
+                        fields = dict(pairs)
+                        assert len(fields) == len(pairs), (control, 'duplicate secondary close diagnostic field')
+                        return fields
+
+                    detail = json.loads(secondary[0], object_pairs_hook=unique_fields)
+                    operation = 'cleanup_close' if control == 'cleanup-close-error' else 'pidfd_close'
+                    assert (isinstance(detail, dict) and detail.get('operation') == operation
+                            and type(detail.get('errno')) is int and detail['errno'] == errno.EIO), (
+                                control, 'unexpected secondary close diagnostic')
                 if control in ('anchor-eio', 'anchor-lost', 'absence-eperm'):
                     detail = initial['evidence_error']
                     if control == 'anchor-lost':
@@ -2959,8 +3163,6 @@ def run_case(control, wanted, status=7, stat_steps=()):
                                and x.get('errno') == errno.ENOENT for x in reports[-1]['limits'])
                 if control in ('expired-cleanup-130', 'capture-error', 'cleanup-root-missing'):
                     assert reports[-1]['phase'] == 'known-identities-stopped', (control, reports[-1]['phase'])
-                if control == 'cleanup-close-error':
-                    assert len(closes) == 1 and 'cleanup_close' in err.getvalue()
                 if control == 'read-close-failure':
                     assert (initial['operation'], initial['errno']) == ('stat_read', errno.ESRCH)
                     assert (initial['secondary']['operation'], initial['secondary']['errno']) == ('stat_close', errno.EIO)
@@ -2970,8 +3172,10 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 if control in ('cleanup-record-error', 'pidfd-open-error', 'pidfd-pin-race', 'cleanup-foreign-fd', 'cleanup-close-error'):
                     assert reports[-1]['phase'] == 'cleanup-incomplete-or-uncertain'
                     assert reports[-1]['limits']
+            elif control == 'retiring-harvest-late':
+                assert not out.getvalue(), (control, 'diagnostic harvest emitted a functional duration')
             else:
-                assert out.getvalue().strip().isdigit(), (control, out.getvalue())
+                assert re.fullmatch(r"[0-9]+\n", out.getvalue()), (control, "invalid elapsed duration output")
             if 'owner' in control and control != 'owner-metadata-error':
                 assert namespace['current']['proc_owner'] == os.getuid() + 1
             if control == 'owner-metadata-error':
@@ -2996,32 +3200,29 @@ def run_case(control, wanted, status=7, stat_steps=()):
             assert worker_errors.read() == '', 'unexpected child stderr'
             if control in ('live-owner-change', 'termination-during-read'):
                 assert states and states[0] not in ('Z', 'X') and released, (control, states)
-            print('PASS {} observer={} wait={} signals={} reads={}'.format(
-                control, observer_status, child_status, len(signals), len(reads)))
+        except BaseException as first:
+            first_error = first
+            raise
         finally:
-            if descendant_identity and not descendant_reaped:
+            scenario_error = first_error
+
+            def stop_known(pid, start, open_handle):
                 try:
-                    fd = real_pidfd_open(descendant_identity[0])
-                    try:
-                        if int(proc_fields(descendant_identity[0])[19]) == descendant_identity[1]:
-                            real_pidfd_signal(fd, signal.SIGKILL)
-                    finally:
-                        os.close(fd)
+                    fd = open_handle(pid)
+                except ProcessLookupError:
+                    return
+                try:
+                    if int(proc_fields(pid)[19]) == start:
+                        real_pidfd_signal(fd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            if worker.returncode is None:
-                # Independent recovery: kernel handle plus fresh known start-time.
-                try:
-                    fd = os.pidfd_open(worker.pid)
-                    try:
-                        if before is not None and int(proc_fields(worker.pid)[19]) == before:
-                            real_pidfd_signal(fd, signal.SIGKILL)
-                    finally:
-                        os.close(fd)
-                except ProcessLookupError:
-                    pass
-                worker.wait(timeout=2)
-            if descendant_identity and not descendant_reaped:
+                except BaseException as error:
+                    remember('authenticated signal', error)
+                finally:
+                    recover('pidfd close', os.close, fd)
+
+            def reap_descendant():
+                nonlocal descendant_reaped
                 until = clock() + 2
                 while clock() < until:
                     try:
@@ -3032,15 +3233,48 @@ def run_case(control, wanted, status=7, stat_steps=()):
                         break
                     time.sleep(.005)
                 assert descendant_reaped, 'external descendant recovery not harvested'
-            if thread_pipe:
-                os.close(thread_pipe[1])
-            if anchor is not None:
-                os.close(anchor)
-            if pipe:
-                os.close(pipe[1])
-            worker_errors.close()
-            worker.stdin.close()
-            worker.stdout.close()
+
+            if before is None:
+                # The startup record is untrusted. Release only this fixture's
+                # gates and direct child's stdin. Never signal a reported PID.
+                for gate in (thread_pipe, pipe):
+                    if gate:
+                        recover('gate write close', os.close, gate[1])
+                close_stream('worker stdin close', worker.stdin)
+            elif descendant_identity and not descendant_reaped:
+                recover('descendant stop', stop_known, *descendant_identity, real_pidfd_open)
+
+            if worker.returncode is None:
+                if before is not None:
+                    recover('worker stop', stop_known, worker.pid, before, os.pidfd_open)
+                if not recover('worker wait', worker.wait, timeout=2):
+                    recover('worker final wait', worker.wait, timeout=2)
+
+            if before is not None:
+                if descendant_identity and not descendant_reaped:
+                    recover('descendant wait', reap_descendant)
+                if thread_pipe:
+                    recover('thread gate close', os.close, thread_pipe[1])
+                if anchor is not None:
+                    recover('anchor close', os.close, anchor)
+                if pipe:
+                    recover('descendant gate close', os.close, pipe[1])
+            close_stream('diagnostic stream close', worker_errors)
+            if before is not None:
+                close_stream('worker stdin close', worker.stdin)
+            close_stream('worker stdout close', worker.stdout)
+            if scenario_error is None and first_error is not None:
+                raise first_error
+    except BaseException as first:
+        try:
+            directory.cleanup()
+        except BaseException:
+            note_secondary(first, 'Worker fixture temporary directory cleanup also failed.')
+        raise
+    else:
+        directory.cleanup()
+    print('PASS {} observer={} wait={} signals={} reads={}'.format(
+        control, observer_status, child_status, len(signals), len(reads)))
 
 
 def check_delivery(case):
@@ -3053,9 +3287,6 @@ os.write(1,b'R')
 os.read(0,1)
 os._exit(7)
 """
-    def start():
-        return subprocess.Popen([sys.executable, '-IB', '-c', script],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     def invoke(mode, handle, token, ticks):
         out, err = io.StringIO(), io.StringIO()
         args = [mode, handle, token, child.pid, ticks, os.getpid(),
@@ -3070,15 +3301,20 @@ os._exit(7)
 
     before = set(os.listdir('/proc/self/fd'))
     with contextlib.ExitStack() as stack:
-        child, other = start(), start()
         def finish(worker):
             if worker.poll() is None:
                 worker.stdin.close()
                 worker.wait(timeout=2)
             worker.stdin.close()
             worker.stdout.close()
-        for worker in (child, other):
+        def start():
+            worker = subprocess.Popen([sys.executable, '-IB', '-c', script],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            # Own each worker before another launch or readiness check can fail.
             stack.callback(finish, worker)
+            return worker
+        child, other = start(), start()
+        for worker in (child, other):
             assert worker.stdout.read(1) == b'R'
         def anchor_for(worker):
             fd = os.open(f'/proc/{worker.pid}', os.O_RDONLY | os.O_DIRECTORY)
@@ -3200,6 +3436,13 @@ try:
         ('poll-unexpected', 65, 130, ('terminal',)), ('unbound-fd', 65, 130, ('terminal',)),
         ('close-error', 65, 130, ('terminal',)), ('poll-and-close', 65, 130, ('terminal',)),
         ('replaced-directory', 65, 130, ('empty', 'terminal')),
+        ('retiring-terminal', 0, 143, ('retiring-terminal',)), ('retiring-reaped', 0, 143, ('retiring-reaped',)),
+        ('retiring-live', 65, 143, ('retiring-live',)), ('retiring-marker', 65, 143, ('retiring-marker',)),
+        ('retiring-wrong-start', 65, 143, ('retiring-wrong-start',)), ('retiring-corrupt', 65, 143, ('retiring-corrupt',)),
+        ('retiring-late', 124, 143, ('retiring-late',)),
+        ('retiring-hidden', 65, 143, ('retiring-hidden',)), ('retiring-foreign', 65, 143, ('retiring-foreign',)),
+        ('retiring-capture', 65, 143, ('retiring-capture',)), ('retiring-signal', 65, 143, ('retiring-signal',)),
+        ('retiring-reap-late', 124, 143, ('retiring-reap-late',)), ('retiring-harvest-late', 0, 143, ('retiring-harvest-late',)),
         ('thread-direct', 0, 130, ('valid', 'valid')), ('thread-gap', 0, 130, ('empty', 'valid', 'valid')),
         ('thread-late', 124, 130, ('valid', 'valid')),
         ('thread-late-nondumpable', 124, 130, ('valid', 'valid')))
@@ -3208,6 +3451,8 @@ try:
     cases += tuple((name, 65, 130, ('empty', name)) for name in
                    ('bad-number', 'foreign-pid', 'wrong-ppid', 'unicode-number', 'signed-unsigned', 'too-few',
                     'newline-absent', 'extra-field', 'too-large', 'obsolete-state', 'negative-pgid', 'nonzero-obsolete'))
+    cases += tuple((name, 65, 130, (name,)) for name in
+                   ('embedded-nul', 'missing-comm-end', 'long-comm', 'out-of-range', 'zero-start'))
     cases += tuple(('cleanup-root-' + fault, 124, 7) for fault in ('missing', 'persistent', 'EACCES', 'EIO', 'pin-EIO'))
     cases += (('cleanup-partial-inventory', 124, 7), ('cleanup-still-live', 124, 7))
     cases += (('corrupt-short-no-reopen', 65, 130, ('bad-short',)),)
@@ -3259,6 +3504,7 @@ PY_PRE_ENV_CONTROL
             check_mock_pre_env_descriptors "${child_pid}" || fail 'Pre-env descriptor isolation failed.'
         fi
         read -r started unused </proc/uptime
+        elapsed=''
         observed_status=0
         if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
             tested_start=${child_start}
@@ -3273,11 +3519,12 @@ PY_PRE_ENV_CONTROL
                 "${child_pid}" "${tested_start}" "${tested_parent}" \
                 "${started}" 1 "${control}" "${worker_log}" "${ready}" \
                 2>"${observer_log}" || observed_status=$?
-            assert_equals 65 "${observed_status}" 'pre-env observer rejects unauthenticated identity'
-            # shellcheck disable=SC2310 # Failure is explicitly preserved by this predicate.
+            # Capture while the worker is still behind its gate. Report assertion
+            # failures only after the parent has released and collected this child.
+            capture_status=0
             read_mock_pre_env_result unused --capture "${child_pid}" 0 "${parent_pid}" 0 0 verify /dev/null \
-                || fail 'Pre-env observer signaled an unauthenticated child.'
-            assert_equals "${pre_env_identity}" "${unused}" 'rejected identity remains alive'
+                || capture_status=$?
+            captured_identity=${unused}
             : >"${release}"
         elif [[ ${control} == no-publication || ${control} == marker-absent ]]; then
             observer_options=()
@@ -3312,11 +3559,8 @@ PY_PRE_ENV_CONTROL
                 2>"${observer_log}" || observed_status=$?
             assert_equals 0 "${observed_status}" 'pre-env observer only observes termination'
         fi
-        if ((observed_status == 0)); then
-            [[ ${elapsed} =~ ^[0-9]+$ ]] || fail 'Observer elapsed time is invalid.'
-        else
-            assert_equals '' "${elapsed}" 'failed observer never publishes a success duration'
-        fi
+        expected_observer_status=${observed_status}
+        first_elapsed=${elapsed}
         release_status=0
         if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
             read -r started unused </proc/uptime
@@ -3352,6 +3596,53 @@ PY_PRE_ENV_CONTROL
         else
             reap_mock_pre_env_child "${child_pid}" "${child_start}" child_status \
                 "${control}" observed_status "${started}" 1 elapsed
+            if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
+                assert_equals 65 "${expected_observer_status}" 'pre-env observer rejects unauthenticated identity'
+                # An invalid time budget also returns 65 before checking the child.
+                python3 -I -B - "${observer_log}" "${control}" "${child_pid}" "${child_start}" "${parent_pid}" <<'PY_PRE_ENV_IDENTITY_REFUSAL' || return
+import json
+import sys
+
+path, scenario, pid, start, parent = sys.argv[1:]
+prefix = b"PRE_ENV_DIAGNOSTIC "
+try:
+    with open(path, "rb") as source:
+        reports = [json.loads(line[len(prefix):].decode("utf-8")) for line in source if line.startswith(prefix)]
+    if len(reports) != 1:
+        raise SystemExit("FAIL: expected one pre-env launch identity refusal.")
+    report = reports[0]
+    pid, start, parent = map(int, (pid, start, parent))
+    if scenario == "foreign-parent":
+        parent += 1
+    elif scenario in ("identity-rejection", "identity-rejection-130"):
+        start += 1
+    else:
+        print("TEST ERROR: unexpected pre-env identity control.", file=sys.stderr)
+        raise SystemExit(2)
+    expected = report["expected"]
+    observed = report["initial_observation"]
+    error = observed["evidence_error"]
+    matches = (report["scenario"] == scenario and report["phase"] == "identity-rejected"
+               and expected == {"pid": pid, "start": start, "ppid": parent}
+               and all(type(value) is int for value in expected.values())
+               and type(observed["pid"]) is int and observed["pid"] == pid
+               and error["operation"] == "launch_identity" and error["record_issue"] == "identity-rejected")
+except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    print("TEST ERROR: pre-env launch identity diagnostic unreadable or malformed.", file=sys.stderr)
+    raise SystemExit(2)
+if not matches:
+    raise SystemExit("FAIL: pre-env diagnostic did not confirm this launch identity refusal.")
+PY_PRE_ENV_IDENTITY_REFUSAL
+                ((capture_status == 0)) || fail 'Pre-env observer could not confirm the child after identity refusal.'
+                assert_equals "${pre_env_identity}" "${captured_identity}" 'rejected identity remains alive'
+            fi
+            assert_equals "${expected_observer_status}" "${observed_status}" \
+                "pre-env ${control} final observer verdict"
+        fi
+        if ((expected_observer_status == 0)); then
+            [[ ${first_elapsed} =~ ^[0123456789]+$ ]] || fail 'Observer elapsed time is invalid.'
+        else
+            assert_equals '' "${first_elapsed}" 'failed observer never publishes a success duration'
         fi
         assert_equals "${expected_status}" "${child_status}" \
             "pre-env observer ${control} retains the real child status"
@@ -3540,7 +3831,7 @@ test_mock_signal_cli_pre_env_registration() {
 
 test_mock_signal_registration_handoff() {
     local source_copy="${TEST_ROOT}/download-video-registration-handoff.sh"
-    local handoff_status=0
+    local handoff_status=0 handoff_evidence=''
     local late_first_status=0
 
     write_mock_signal_functions download-video.sh >"${source_copy}"
@@ -3549,7 +3840,8 @@ test_mock_signal_registration_handoff() {
     # The DEBUG trap injects TERM after the critical-section flag is cleared.
     # HUP must already own the requested status at that exact handoff boundary.
     # shellcheck disable=SC2016 # Variables belong to the intentionally nested shell.
-    bash -c '
+    handoff_evidence=$(
+        bash -c '
         set -euo pipefail
         set -T
         source "$1"
@@ -3560,15 +3852,22 @@ test_mock_signal_registration_handoff() {
             if [[ ${SIGNAL_REGISTRATION_ACTIVE} == false &&
                 ${BASH_COMMAND} == "REGISTRATION_ESCALATION_REQUESTED=false" ]]; then
                 trap - DEBUG
-                request_shutdown TERM 143
+                set -- TERM 143
+                printf "%s %s %s %s\n" "${DEFERRED_SIGNAL_NAME}" "${DEFERRED_SIGNAL_STATUS}" "$@"
+                request_shutdown "$@"
+                # With no worker, the handler exits with the first request.
+                exit 70
             fi
         }
 
         trap inject_second_signal DEBUG
         finish_signal_registration
-    ' bash "${source_copy}" || handoff_status=$?
+    ' bash "${source_copy}"
+    ) || handoff_status=$?
     assert_equals 129 "${handoff_status}" \
         'registration handoff preserves the first HUP status'
+    assert_equals 'HUP 129 TERM 143' "${handoff_evidence}" \
+        'registration handoff observes the deferred HUP and the second TERM request'
 
     # Inject the first signal after finish_signal_registration has initialized
     # its local state but immediately before it closes the registration flag.
@@ -3843,6 +4142,28 @@ test_mock_signal_gui_session() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The blocked Zenity fixture writes one signal name without a line terminator.
+assert_zenity_term_receipt() {
+    (($# == 2)) || test_error "assert_zenity_term_receipt requires 2 arguments; got $#."
+    local receipt=$1 label=$2
+    local -a stage_status=()
+    local -
+    set -o pipefail
+
+    # A bare dash is a filename here, while cmp reserves it for its stream.
+    [[ ${receipt} != - ]] || receipt=./-
+    [[ -f ${receipt} ]] || test_error "${label}: no regular Zenity termination receipt."
+    if printf '%s' TERM | cmp -s -- - "${receipt}"; then
+        return 0
+    else
+        stage_status=("${PIPESTATUS[@]}")
+    fi
+    if ((stage_status[0] != 0 || stage_status[1] != 1)); then
+        test_error "${label}: unable to compare Zenity termination receipt (printf ${stage_status[0]}, cmp ${stage_status[1]})."
+    fi
+    fail "${label}: incorrect Zenity termination receipt."
+}
+
 test_mock_signal_gui_blocked_entry() {
     local controller_pid elapsed_milliseconds gui_pid gui_status signal_finished_at
     local signal_log signal_pid_file signal_started_at signal_tmpdir
@@ -3874,18 +4195,18 @@ test_mock_signal_gui_blocked_entry() {
     [[ ${gui_pid} =~ ^[1-9][0-9]*$ ]] \
         || fail "Invalid blocked-entry GUI PID: ${gui_pid}"
 
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     kill -TERM -- "${gui_pid}"
     gui_status=0
     wait "${controller_pid}" || gui_status=$?
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     assert_equals '143' "${gui_status}" 'blocked-entry GUI TERM status'
     ((elapsed_milliseconds < 5000)) \
         || fail "Blocked-entry TERM handling took ${elapsed_milliseconds}ms."
     wait_for_file "${zenity_termination_marker}" 5 \
         'blocked-entry Zenity receives TERM'
-    assert_file_contains "${zenity_termination_marker}" TERM \
+    assert_zenity_term_receipt "${zenity_termination_marker}" \
         'blocked-entry Zenity termination signal'
     assert_directory_empty "${signal_tmpdir}" \
         'blocked-entry cleanup left private temporary state'
@@ -3939,7 +4260,7 @@ test_mock_signal_gui_zenity_diagnostic_cleanup() {
             "Zenity diagnostic ${diagnostic_mode} TERM status"
         wait_for_file "${zenity_termination_marker}" 5 \
             "Zenity diagnostic ${diagnostic_mode} receives TERM"
-        assert_file_contains "${zenity_termination_marker}" TERM \
+        assert_zenity_term_receipt "${zenity_termination_marker}" \
             "Zenity diagnostic ${diagnostic_mode} termination signal"
         assert_directory_empty "${signal_tmpdir}" \
             "Zenity diagnostic ${diagnostic_mode} cleanup left temporary state"
@@ -3971,7 +4292,7 @@ test_mock_signal_gui_worker_registration() {
     chmod 0600 -- "${gui_source_copy}"
     printf '%s\n' 'Mock scenario: gui-signal-worker-registration'
 
-    signal_started_at=$(date +%s%3N)
+    signal_started_at=$(test_runner_now_ms)
     gui_status=0
     timeout --signal=TERM --kill-after=2s 8s \
         env MOCK_GUI_SOURCE_COPY="${gui_source_copy}" \
@@ -3981,7 +4302,7 @@ test_mock_signal_gui_worker_registration() {
         MOCK_WORKER_PRE_REGISTRATION_MARKER="${worker_registration_marker}" \
         "${GUI_SIGNAL_REGISTRATION_UNDER_TEST}" >"${signal_log}" 2>&1 \
         || gui_status=$?
-    signal_finished_at=$(date +%s%3N)
+    signal_finished_at=$(test_runner_now_ms)
     elapsed_milliseconds=$((signal_finished_at - signal_started_at))
     assert_equals 143 "${gui_status}" \
         'worker pre-registration TERM is deferred and reaped'
@@ -4339,7 +4660,7 @@ test_mock_signal_gui_blocked_progress() {
         if ((observer_status != 0)); then
             fail "Blocked-progress ${signal_name} shutdown observer failed with status ${observer_status}; child=${gui_status}."
         fi
-        [[ ${elapsed_milliseconds} =~ ^[0-9]+$ ]] \
+        [[ ${elapsed_milliseconds} =~ ^[0123456789]+$ ]] \
             || fail "Blocked-progress ${signal_name}: invalid elapsed duration."
         assert_equals "${expected_status}" "${gui_status}" \
             "blocked-progress GUI ${signal_name} status"
@@ -4352,7 +4673,7 @@ test_mock_signal_gui_blocked_progress() {
             "blocked-progress ${signal_name} worker receives TERM"
         wait_for_file "${zenity_termination_marker}" 5 \
             "blocked-progress ${signal_name} Zenity receives TERM"
-        assert_file_contains "${zenity_termination_marker}" TERM \
+        assert_zenity_term_receipt "${zenity_termination_marker}" \
             "blocked-progress ${signal_name} Zenity termination signal"
         assert_directory_empty "${signal_tmpdir}" \
             "blocked-progress ${signal_name} cleanup left temporary state"

@@ -606,14 +606,6 @@ environment = dict(os.environ, ASSEMBLED_SEED=str(seed),
 requests = root / "http-requests.log"
 aria2_invocations = Path(os.environ["ARIA2_INVOCATION_LOG"])
 
-def process_identity(pid):
-    try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
-        return fields[0], int(fields[1]), fields[19]
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation=None,
                    cancel_observed=None):
     # The standalone engine owns separate worker sessions. Killing only its
@@ -644,7 +636,7 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
         cancellation_sent = False
         while True:
             if cancellation is not None:
-                cancellation.sample()
+                cancellation.sample(capture_after_term=cancellation_sent)
                 if not cancellation_sent and cancellation.ready():
                     identities = cancellation.before_signal(process)
                     if cancel_observed is not None:
@@ -1110,7 +1102,7 @@ try:
     assert attempts > 1, ("fragment was not retried", attempts)
     assert completed.returncode != 0, "missing middle HLS fragment was reported successful"
     assert not result.exists(), "missing HLS fragment published a success record"
-    assert b"Download completed successfully." not in completed.stdout + completed.stderr
+    assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
     assert not list(output.glob("*.mkv")), "missing HLS fragment published final media"
     if local_hls_output:
         assert list(output.glob("*.part")) and list(output.glob("*.ytdl")), "resumable HLS state was not retained"
@@ -1168,7 +1160,7 @@ for label, fragment, mode, transient in (
         assert Path(result.read_text().strip()).is_file()
     else:
         assert completed.returncode != 0 and not result.exists(), label
-        assert b"Download completed successfully." not in completed.stdout + completed.stderr
+        assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
         assert not list(output.glob("*.mkv")), "missing fragment published final media"
         assert not list(output.glob("*.m4a")), "missing audio fragment published final media"
 print("Missing terminal video and audio HLS fail; temporary audio loss succeeds after retry.")
@@ -1199,17 +1191,11 @@ try:
         cancellation=witness,
     )
 finally:
-    try:
-        witness.restore_fragment(saved, missing)
-    finally:
-        witness.close()
+    witness.close(primary=sys.exception(), restore=(saved, missing))
 assert completed.returncode == 143, ("cancellation status", completed.returncode)
 assert observed, "no descendant observed during fragment transfer"
-for pid, start in observed:
-    identity = process_identity(pid)
-    assert identity is None or identity[2] != start or identity[0] == "Z", ("descendant survived cancellation", pid)
 assert not result.exists() and not list(output.glob("*.mkv"))
-assert b"Download completed successfully." not in completed.stdout + completed.stderr
+assert all(b"Download completed successfully." not in stream for stream in (completed.stdout, completed.stderr))
 print("Cancellation during HLS fragment retry stops without publishing a successful result.")
 
 

@@ -27,6 +27,7 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
+FIXTURE_FRAME_WIDTH, FIXTURE_FRAME_HEIGHT = 160, 90
 spec = importlib.util.spec_from_file_location('observer', PROJECT / 'tests/process-observer.py')
 observer_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(observer_module)
@@ -49,6 +50,9 @@ def wait_until(predicate, message, timeout=20):
 def decoded_hash(path):
     data = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(path),
                                     '-map', '0:v:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+    require(bool(data), 'Media decoder returned no video frames')
+    require(len(data) % (FIXTURE_FRAME_WIDTH * FIXTURE_FRAME_HEIGHT * 3) == 0,
+            'Media decoder returned an incomplete RGB frame')
     return hashlib.sha256(data).hexdigest()
 
 
@@ -142,7 +146,7 @@ def qualification_failure(failures, phase, label=None, error=None):
     failures.append(record)
 
 
-def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures):
+def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures, *, server_serving=True):
     """Collect terminal verdicts before rescue, without abandoning other owned resources."""
     def attempt(phase, operation, label=None):
         try:
@@ -177,17 +181,27 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
         # A failed observation supplies no invented empty state or new rescue authority.
         if state is not None:
             for pid, row in state['live'].items():
+                handle = None
                 try:
+                    try:
+                        handle = os.pidfd_open(int(pid))
+                    except ProcessLookupError:
+                        continue
+                    # The first sample predates handle acquisition. Only the
+                    # same generation may receive a signal through this handle.
                     current = observer_module.current_process(int(pid))
                     if current and current['start'] == row['start']:
                         try:
-                            os.kill(int(pid), signal.SIGKILL)
+                            signal.pidfd_send_signal(handle, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
                     elif current:
                         qualification_failure(failures, 'rescue-identity-changed', label)
                 except BaseException as error:
                     qualification_failure(failures, 'descendant-rescue', label, error)
+                finally:
+                    if handle is not None:
+                        attempt('descendant-rescue-close', lambda: os.close(handle), label)
         try:
             if process.poll() is None:
                 process.wait(timeout=10)
@@ -197,8 +211,10 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
     attempt('observer-utilities-close', observer_module.close_utilities)
     for gate in gates.values():
         attempt('gate-release', gate.set)
-    attempt('server-shutdown', server.shutdown)
-    attempt('server-close', server.server_close)
+    if server is not None:
+        if server_serving:
+            attempt('server-shutdown', server.shutdown)
+        attempt('server-close', server.server_close)
     if dialogs is not None:
         attempt('dialogs-close', dialogs.close)
     attempt('failure-evidence', lambda: (root / 'qualification-errors.json').write_text(
@@ -210,6 +226,86 @@ def finalize_fixture(root, evidence, processes, gates, server, dialogs, events, 
         attempt('failure-evidence', lambda: (root / 'qualification-errors.json').write_text(
             json.dumps(failures, indent=2) + '\n'))
 
+
+
+# The real-event launcher selects these paths independently of its event file.
+# A TERM can reach stopping-owner before its progress process starts.
+NATIVE_DIALOG_ACTIONS = {
+    'entry-window-close': {'entry': 'window-close'}, 'entry-cancel': {'entry': 'cancel'},
+    'cycle0-A': {'info': 'window-close'}, 'cycle1-A': {'info': 'window-close'},
+    'cycle0-B': {'question': 'window-close'}, 'cycle0-C': {'question': 'window-close'},
+    'cycle1-C': {'question': 'window-close'},
+    'new-download': {'question': 'new-download', 'entry': 'window-close'},
+    'stopping-owner': {},
+}
+NATIVE_PROGRESS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', 'new-download'}
+NATIVE_PROGRESS_ACTIONS = {'cycle0-A': 'window-close', 'cycle1-A': 'cancel'}
+
+
+def validate_native_dialogs(rows, labels):
+    """Reconcile native requests, responses and post-cleanup receipts after the selected GUIs exit."""
+    expected = {f'qualification:{label}:{kind}': action for label in labels
+                for kind, action in NATIVE_DIALOG_ACTIONS[label].items()}
+    progress = {f'qualification:{label}:progress' for label in labels & NATIVE_PROGRESS}
+    optional = {'qualification:stopping-owner:progress'} if 'stopping-owner' in labels else set()
+    gestures = {f'qualification:{label}:progress': action for label, action in NATIVE_PROGRESS_ACTIONS.items()
+                if label in labels}
+    steps = ('dialog-request', 'input-action', 'dialog-action-complete', 'dialog-result', 'adapter-completed')
+    require(rows and isinstance(rows[0], dict) and rows[0].get('event') == 'keyboard-readiness-before-dialogs',
+            'native keyboard readiness missing')
+    keyboard = rows[0]
+    pairs, attempts = keyboard.get('completed_pairs'), keyboard.get('attempts')
+    require(keyboard.get('title') == 'qualification:keyboard-readiness' and
+            type(pairs) is int and type(attempts) is int and 2 <= pairs <= attempts,
+            'native keyboard readiness incomplete')
+    owners, chains, targets, execs, inputs = {}, {}, {}, {}, {}
+    for row in rows[1:]:
+        require(isinstance(row, dict), 'invalid native dialog event')
+        ev, title, stamp = row.get('event'), row.get('title'), row.get('monotonic_ns')
+        require(type(title) is str and type(stamp) is int and stamp > 0, 'invalid native dialog identity')
+        require(ev not in ('adapter-failed-before-rescue', 'adapter-cleanup-failed'),
+                'native adapter reported a failure')
+        if ev == 'input-action':
+            require(type(row.get('window')) is int and row['window'] > 0 and row.get('real_window') is True
+                    and row.get('human_gesture') is False, 'native action target')
+            if 'invocation' not in row:
+                require(title in gestures and title not in inputs and row.get('action') == gestures[title],
+                        'unexpected native progress gesture')
+                inputs[title] = stamp
+                continue
+        token = row.get('invocation')
+        require(type(token) is str and re.fullmatch('[0-9a-f]{32}', token), 'invalid native invocation')
+        if ev in ('dialog-request', 'dialog-exec-request'):
+            require(token not in owners, 'duplicate native invocation')
+            owners[token] = title
+        if ev == 'dialog-exec-request':
+            require(title in progress | optional and title not in execs, 'unexpected native exec request')
+            execs[title] = stamp
+            continue
+        require(title in expected, 'unexpected native dialog')
+        chain = chains.setdefault(title, [])
+        require(len(chain) < len(steps) and ev == steps[len(chain)] and owners.get(token) == title
+                and (not chain or chain[-1][0] == token and chain[-1][1] <= stamp),
+                'native dialog event sequence')
+        if ev in ('dialog-request', 'input-action', 'dialog-action-complete'):
+            require(row.get('action') == expected[title], 'native dialog action')
+        if ev == 'input-action':
+            targets[title] = row['window']
+        elif ev == 'dialog-action-complete':
+            require(type(row.get('window')) is int and row['window'] == targets[title], 'native action target')
+        elif ev == 'dialog-result':
+            new_download = expected[title] == 'new-download'
+            require(type(row.get('status')) is int and row['status'] in ((0, 1) if new_download else (1,))
+                    and row.get('selected_new_download') is new_download, 'native dialog response')
+        chain.append((token, stamp))
+    require(chains.keys() == expected.keys(), 'expected native dialog request missing')
+    require(all(len(chain) == len(steps) for chain in chains.values()), 'native dialog acknowledgement missing')
+    require(progress <= execs.keys(), 'expected native progress request missing')
+    require(inputs.keys() == gestures.keys() and all(execs[title] <= stamp for title, stamp in inputs.items()),
+            'native progress gesture missing or out of order')
+    if 'new-download' in labels:
+        require(chains['qualification:new-download:question'][-1][1] <=
+                chains['qualification:new-download:entry'][0][1], 'native restart dialog order')
 
 
 # The CI fixture has two coordination roots and the scripted-dialog matrix.
@@ -225,10 +321,11 @@ CI_CHILDREN = {
 }
 CI_DIALOGS = {'cycle0-A', 'cycle0-B', 'cycle0-C', 'cycle1-A', 'cycle1-C', 'stopping-owner'}
 CI_PHASES = {
-    'scenario', 'events-write', 'terminal-observation', 'terminal-live', 'terminal-url',
+    'scenario', 'launch-log-close', 'events-write', 'terminal-observation', 'terminal-live', 'terminal-url',
     'terminal-evidence', 'parent-evidence', 'parent-evidence-mode', 'terminal-parent',
-    'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'parent-wait',
-    'gate-release', 'server-shutdown', 'server-close', 'dialogs-close', 'failure-evidence', 'evidence-export',
+    'parent-rescue', 'rescue-identity-changed', 'descendant-rescue', 'descendant-rescue-close', 'parent-wait',
+    'observer-close', 'observer-utilities-close',
+    'gate-release', 'server-start-unmask', 'server-shutdown', 'server-close', 'dialogs-close', 'failure-evidence', 'evidence-export',
 }
 VERSION = r'[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]+)?'
 PASS_LINE = 'PASS: real shared-destination GUI/GUI, GUI/CLI, CLI conflicts, transfer/remux cancellation, D relaunch and decoded contents.'
@@ -282,7 +379,11 @@ def public_events(rows, partial):
 
 
 def public_dialogs(data, label, partial):
-    rows = [public_json(line) for line in data.splitlines()]
+    # The writer appends a newline with each record. A parseable prefix can
+    # still be a short write. Only complete records may enter the public log.
+    complete, newline, tail = data.rpartition(b'\n')
+    require(newline and (partial or not tail), 'Incomplete scripted dialog log')
+    rows = [public_json(line) for line in complete.split(b'\n')]
     for row in rows:
         keys = {'monotonic_ns', 'label', 'event', 'dialog', 'status', 'dialog_error'}
         require(isinstance(row, dict) and set(row) in (keys, keys | {'dialog_error_sha256'}) and
@@ -426,13 +527,21 @@ def stage_evidence(source, output, *, partial=False, current_stable=False):
                     'Unexpected runtime identity')
         elif name == 'qualification-errors.json':
             require(isinstance(row, list) and (partial or not row), 'Fixture recorded qualification errors')
-            for error in row:
+            for index, error in enumerate(row):
                 require(isinstance(error, dict) and {'phase','label'} <= set(error) <= {'phase','label','category','errno'}
                         and error['phase'] in CI_PHASES and error['label'] in (None, *CI_CHILDREN)
                         and error.get('category') in (None, 'operating-system-error', 'assertion', 'interrupt',
                                                       'system-exit', 'exception') and
                         ('errno' not in error or type(error['errno']) is int and 0 < error['errno'] < 4096),
                         'Invalid diagnostic record')
+                if error['phase'] == 'server-start-unmask':
+                    require(index == 1 and row[0]['phase'] == 'scenario' and row[0]['label'] is None
+                            and row[0].get('category') is not None and error['label'] is None
+                            and error.get('category') is not None, 'Unbound server start signal restoration')
+                if error['phase'] == 'launch-log-close':
+                    require(index == 1 and row[0]['phase'] == 'scenario' and row[0]['label'] is None
+                            and row[0].get('category') is not None and error['label'] in CI_CHILDREN
+                            and error.get('category') == 'operating-system-error', 'Unbound launch close diagnostic')
         elif name.endswith('.status.log'):
             label = name.removesuffix('.status.log')
             require(isinstance(row, dict) and set(row) == {'monotonic_ns', 'label', 'parent_status', 'event'}
@@ -543,11 +652,18 @@ def record(event, status=None):
     if is_error:
         row['dialog_error_sha256'] = hashlib.sha256(dialog_text.encode()).hexdigest()
     target = Path(os.environ['FIXTURE_DIALOG_LOG_DIR']) / (label + '.dialogs.log')
+    payload = (json.dumps(row) + '\\n').encode('utf-8')
     fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, (json.dumps(row) + '\\n').encode())
-    finally:
-        os.close(fd)
+        if os.write(fd, payload) != len(payload):
+            raise OSError('Incomplete scripted dialog record')
+    except BaseException as primary:
+        try:
+            os.close(fd)
+        except OSError:
+            primary.add_note('Scripted dialog record close also failed')
+        raise
+    os.close(fd)
 record('dialog-opened')
 try:
     status = 0
@@ -561,9 +677,14 @@ try:
     elif kind not in ('error', 'info', 'text-info'):
         raise RuntimeError('Unsupported scripted dialog')
     record('dialog-result', status)
-except Exception:
-    record('fixture-adapter-failed', 70)
-    sys.exit(70)
+except Exception as primary:
+    try:
+        record('fixture-adapter-failed', 70)
+    except Exception:
+        primary.add_note('Could not record the scripted dialog failure')
+    else:
+        sys.exit(70)
+    raise
 sys.exit(status)
 '''
     # Even a trace-opening failure must not become Zenity's ordinary Cancel.
@@ -591,6 +712,7 @@ def main():
     expected_final = {}
     succeeded = False
     failures = []
+    launch_log_failure = None
     dialogs = None
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -631,12 +753,28 @@ def main():
             finally:
                 active.discard(label)
 
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f'http://127.0.0.1:{server.server_port}'
+    server = None
+    server_serving = False
+    server_restore_failure = None
     try:
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # SIGINT must see either the refused start or an owned running server.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        try:
+            thread.start()
+            server_serving = True
+        except BaseException:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            except BaseException as secondary:
+                # A pending SIGINT delivered during restoration cannot replace the start refusal.
+                server_restore_failure = secondary
+            raise
+        else:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        base = f'http://127.0.0.1:{server.server_port}'
         record_fixture_environment(root, evidence)
         for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'bin', 'output 100% $ é'):
             (root / name).mkdir(mode=0o700)
@@ -737,7 +875,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         for index, color in enumerate(('red', 'green', 'blue', 'yellow')):
             path = root / f'source-{index}.mp4'
             subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
-                            f'color=c={color}:s=160x90:r=10,noise=alls=20:allf=t+u:all_seed={index + 1}', '-f', 'lavfi', '-i',
+                            f'color=c={color}:s={FIXTURE_FRAME_WIDTH}x{FIXTURE_FRAME_HEIGHT}:r=10,noise=alls=20:allf=t+u:all_seed={index + 1}', '-f', 'lavfi', '-i',
                             f'sine=frequency={440 + index * 220}', '-t', '4', '-c:v', 'libx264',
                             '-preset', 'ultrafast', '-crf', '0', '-c:a', 'aac', '-movflags', '+faststart', str(path)], check=True)
         expected = [decoded_hash(root / f'source-{i}.mp4') for i in range(4)]
@@ -746,6 +884,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         def launch(label, index=0, *, gui=False, title=None, ident=None, native=False, slow=False,
                    plan_gate=False, destination=None, request_label=None, mode='video', alternate_runtime=False,
                    engine=None):
+            nonlocal launch_log_failure
             media[label] = root / f'source-{index}.mp4'
             gates.setdefault(label, threading.Event())
             seed = root / f'{label}.json'
@@ -774,13 +913,21 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 url_file.chmod(0o600)
                 args += ['--url-file', str(url_file), '--output-dir', str(destination or output),
                          '--result-file', str(result), '--mode', mode]
-            log = (root / f'{label}.log').open('wb')
-            process = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
-            log.close()
             obs = observer_module.Observer(token)
-            entry = (label, process, obs, index)
-            processes.append(entry)
-            obs.child(process)
+            log = (root / f'{label}.log').open('wb')
+            try:
+                process = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+                entry = (label, process, obs, index)
+                processes.append(entry)
+                obs.child(process)
+            except BaseException as first:
+                try:
+                    log.close()
+                except OSError as close_error:
+                    launch_log_failure = (label, close_error)
+                    raise first from close_error
+                raise
+            log.close()
             expected_final[process.pid] = output / f'{title or label} [{ident or label}].mkv'
             events.append((time.monotonic_ns(), label, 'launched'))
             return entry
@@ -810,14 +957,12 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             terminal_observation(obs.sample())
 
         if dialogs is not None:
+            completed_gui = set()
             for label in ('entry-window-close', 'entry-cancel'):
                 finish(launch(label, gui=True), check_media=False)
+                completed_gui.add(label)
                 outcomes = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-                require(any(row.get('event') == 'dialog-result' and row['status'] == 1
-                            and row['title'] == f'qualification:{label}:entry' for row in outcomes),
-                        f'{label} did not return a real dialog cancellation result')
-                require(not any(row.get('event') == 'adapter-failed-before-rescue' for row in outcomes),
-                        'event injection failed before the graphical verdict')
+                validate_native_dialogs(outcomes, completed_gui)
 
         # GUI/GUI and GUI/CLI share every HOME/XDG/runtime root, plus destination.
         for cycle, modes in enumerate(((True, True, True), (True, False, True), (False, False, False))):
@@ -866,10 +1011,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             require((root / 'new-download.new-download').is_file(),
                     'real completion dialog did not restart the GUI')
             dialog_events = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-            require(any(row['title'] == 'qualification:new-download:entry'
-                        and row.get('event') == 'dialog-result' and row['status'] == 1
-                        for row in dialog_events),
-                    'New download did not present a new real entry dialog')
+            validate_native_dialogs(dialog_events, set(NATIVE_DIALOG_ACTIONS) - {'stopping-owner'})
 
         # Distinct URLs with identical reserved filenames conflict in two CLIs;
         # a path alias and a different XDG_RUNTIME_DIR still use the same inode.
@@ -1018,8 +1160,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns), 'external identity changed')
         if dialogs is not None:
             outcomes = [json.loads(line) for line in (root / 'dialog-events.jsonl').read_text().splitlines()]
-            require(not any(row.get('event') == 'adapter-failed-before-rescue' for row in outcomes),
-                    'an event adapter failure cannot be converted into a passing graphical verdict')
+            validate_native_dialogs(outcomes, set(NATIVE_DIALOG_ACTIONS))
         else:
             for label, *_ in processes:
                 trace = root / (label + '.dialogs.log')
@@ -1030,10 +1171,15 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         succeeded = True
     except BaseException as error:
         qualification_failure(failures, 'scenario', error=error)
+        if server_restore_failure is not None:
+            qualification_failure(failures, 'server-start-unmask', error=server_restore_failure)
+        if launch_log_failure is not None:
+            qualification_failure(failures, 'launch-log-close', *launch_log_failure)
     finally:
         # An earlier error and every adverse terminal result survive successful rescue.
         # Fixtures are always retained; uncertain consumers never authorize deletion.
-        finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures)
+        finalize_fixture(root, evidence, processes, gates, server, dialogs, events, failures,
+                         server_serving=server_serving)
     if succeeded and not failures:
         print('PASS: real shared-destination GUI/GUI, GUI/CLI, CLI conflicts, transfer/remux cancellation, D relaunch and decoded contents.', flush=True)
         print('Qualification passed.', flush=True)

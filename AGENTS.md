@@ -103,8 +103,16 @@ Treat established safety, privacy, trust-boundary, packaging, release,
 installation, runtime-preservation, and cleanup behavior as intentional unless
 the task explicitly changes it.
 
-Across Bash, Python and Rust, document resource ownership and caller contracts,
-preserve primary errors and private data, and test observable behavior.
+For every new or changed function, method, callback, FFI declaration or call
+site, verify its contract and affected uses, including behavior changes with
+the same signature. Identify the actual target, bind arguments to parameters,
+and check value domains, units, results, errors, side effects and resource
+ownership. Follow the [call contract review](TESTING.md#call-contract-review)
+for production, tests, tools, scripts and code embedded in Bash or workflows.
+For a changed test, fixture or oracle, trace its selection by the runner and
+verify which observation establishes its verdict.
+Preserve primary errors and private data. State unresolved questions and limit
+each verification claim to its supporting evidence.
 
 Prefer the smallest coherent change that satisfies the task and preserves
 behavior outside its scope.
@@ -116,6 +124,33 @@ documentation or policy in the same change when applicable.
 Permanent comments explain durable intent, constraints, fallbacks, or caller
 contracts. Keep chronological findings in commits, pull requests, issues,
 `CHANGELOG.md`, or qualification reports.
+
+### Locale independence
+
+- Machine-facing behavior and formats must not depend implicitly on the
+  inherited `LANG` or `LC_*` settings. This requirement applies to Bash, Python
+  and Rust, including production code, tests, fixtures, harnesses, tools and
+  embedded workflow code.
+- Define numeric syntax, decimal separators, text encodings, comparisons, case
+  conversions and ordering explicitly wherever they affect a machine-readable
+  contract. Do not infer these conventions from the user's regional settings.
+- Apply `LC_ALL=C` narrowly to external probes whose textual output must be
+  parsed, as specified in the [shell data-handling contract](SHELL_STYLE.md#security-and-data-handling-contract)
+  and illustrated by the [locale-stabilized probes](TESTING.md#locale-stabilized-probes).
+  Preserve the user's locale and the graphical session's locale. Localized
+  user-facing presentation remains permitted at an explicit presentation boundary.
+- Prefer structured output, exit statuses and documented error identifiers over
+  translated human-readable messages. When textual parsing is necessary,
+  stabilize the relevant command's locale and validate the expected output format.
+- Preserve valid Unicode inputs and the project's byte-preserving filesystem
+  and kernel-data contracts. Locale independence must not introduce blanket
+  ASCII restrictions. Select encoding and decoding behavior explicitly where
+  required. `LC_ALL=C` alone does not establish a UTF-8 contract.
+- For a new or changed function, method or call that crosses a locale-sensitive
+  boundary, verify this invariant as part of the [call contract review](TESTING.md#call-contract-review).
+  Use relevant contrasting locale cases in the existing tests, including
+  numeric-format or message-language differences where applicable. Record the
+  cases actually exercised and any remaining limitation.
 
 ## Code Review Rules
 
@@ -244,12 +279,15 @@ Ask the maintainer when a decision falls outside the task or a genuine blocker
 prevents progress.
 
 For unattended repository inspection, use the tracked
-`scripts/git-inspect.sh` helper. It accepts only fixed summary, log, status,
-inventory, diff and diff-check actions, rejects caller-provided Git arguments, and runs under
+`scripts/git-inspect.sh` helper. Its summary, log, status, inventory, diff
+and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
-`allow` rule. Its closed Git invocation trusts only the canonical physical path
+`allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. The fixed `attest-push` action
+reports local evidence for the assigned `fix/function-contracts` push from the
+maintenance checkout. Its explicit review and effective-environment checks are
+described in `TESTING.md`. Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

@@ -3,6 +3,7 @@
 
 import argparse
 import atexit
+from contextlib import contextmanager
 import errno
 import importlib.util
 import json
@@ -16,9 +17,18 @@ import threading
 import time
 
 
-_OPERATIONS = frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
+_SNAPSHOT_GROUP = frozenset(('snapshot_group_missing', 'snapshot_group_syntax', 'snapshot_group_range',
+                             'snapshot_group_negative', 'snapshot_group_sentinel'))
+_REGISTERED_GROUP = frozenset(('registered_group_missing', 'registered_group_syntax', 'registered_group_range',
+                               'registered_group_negative', 'registered_group_sentinel'))
+_CLASSIFIED_GROUP = _SNAPSHOT_GROUP | _REGISTERED_GROUP
+_OPERATIONS = _CLASSIFIED_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
-                         'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit'))
+                         'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
+                         'generation_stat_open', 'generation_stat_read', 'result_argv', 'stat_pid', 'stat_state',
+                         'stat_parent', 'stat_group', 'stat_session',
+                         'stat_flags', 'stat_threads', 'stat_start', 'stat_parse', 'inventory_incomplete', 'members_open', 'members_read',
+                         'members_utf8', 'members_integer', 'members_zero'))
 _PHASES = frozenset(('discovery', 'attribution', 'sample', 'query', 'protocol'))
 _SOURCES = frozenset(('unknown', 'marker', 'known_identity', 'descendant', 'registered'))
 _COORDINATES = ('pid', 'tid', 'start', 'task_start')
@@ -29,6 +39,12 @@ def _number(value, lower=0):
     return type(value) is int and lower <= value <= (1 << 64) - 1
 
 
+def _valid_row(row):
+    return (isinstance(row, dict) and set(row) == {'state', 'start', 'parent', 'group', 'session'}
+            and row['state'] in tuple('RSDTtWXxKPIwZ') and _number(row['start'])
+            and all(_number(row[k]) and row[k] <= 0xffffffff for k in ('parent', 'group', 'session')))
+
+
 def copy_diagnostic(packet):
     if (not isinstance(packet, dict) or set(packet) != _DETAILS
             or type(packet['schema']) is not int or packet['schema'] != 3
@@ -36,12 +52,86 @@ def copy_diagnostic(packet):
             or packet['errno'] > 4095 or packet['operation'] not in _OPERATIONS
             or packet['phase'] not in _PHASES or packet['source'] not in _SOURCES):
         raise ValueError('Invalid native observation diagnostic')
+    if packet['operation'] in _SNAPSHOT_GROUP and (packet['complete'], packet['errno'], packet['phase'], packet['source']) != (
+            True, errno.EIO, 'query', 'unknown'):
+        raise ValueError('Invalid snapshot group diagnostic')
+    if packet['operation'] in _REGISTERED_GROUP and (packet['complete'], packet['errno'], packet['phase'], packet['source']) != (
+            True, errno.EIO, 'attribution', 'registered'):
+        raise ValueError('Invalid registered group diagnostic')
     return dict(packet)
+
+
+def _is_sample_command(command):
+    if command == 'SAMPLE':
+        return True
+    fields = command.split(' ')
+    if len(fields) not in (2, 3) or fields[0] != 'SAMPLE_RESULT':
+        return False
+    for field, suffix in zip(fields[1:], (b'/download-video.sh', b'/result.txt')):
+        if not 0 < len(field) <= 8192 or len(field) % 2 or re.fullmatch(r'[0-9a-fA-F]+', field) is None:
+            return False
+        path = bytes.fromhex(field)
+        if not path.startswith(b'/') or not path.endswith(suffix) or 0 in path:
+            return False
+    return True
+
+
+def copy_cmdline_read(packet):
+    """Closed metadata for the failing read on the already authenticated task."""
+    fields = {'attempt', 'prefix_bytes', 'task', 'pidfd'}
+    sampled = {'sampled_state', 'sampled_exiting'}
+    if (not isinstance(packet, dict) or set(packet) not in (fields, fields | sampled)
+            or not _number(packet['attempt'], 1) or packet['attempt'] > (1 << 32) - 1
+            or not _number(packet['prefix_bytes']) or packet['prefix_bytes'] > 8 * 1024 * 1024
+            or packet['prefix_bytes'] > (packet['attempt'] - 1) * 4096
+            or packet['task'] not in ('leader', 'thread')
+            or packet['pidfd'] not in ('running', 'exited', 'hung_up', 'unavailable')
+            or ('sampled_state' in packet and (
+                packet['sampled_state'] not in tuple('RSDTtWXxKPIwZ')
+                or type(packet['sampled_exiting']) is not bool))):
+        raise ValueError('Invalid native command-line read diagnostic')
+    return dict(packet)
+
+
+def copy_membership_read(packet, primary):
+    """Project the first failing leaf read and the checked release of an already bound group."""
+    fields = {'stage', 'operation', 'errno', 'read_close_failed', 'release_errno', 'both_releases_failed'}
+    if not isinstance(packet, dict) or set(packet) != fields:
+        raise ValueError('Invalid native membership diagnostic fields')
+    step, op, number, release = (packet[key] for key in ('stage', 'operation', 'errno', 'release_errno'))
+    if (step not in ('enumerate', 'confirm-bound', 'confirm-missing')
+            or op not in ('members_open', 'members_read', 'members_utf8', 'members_integer', 'members_zero', 'close')
+            or not _number(number, 1) or number > 4095
+            or (op in ('members_utf8', 'members_integer', 'members_zero') and number != errno.EIO)
+            or type(packet['read_close_failed']) is not bool or type(packet['both_releases_failed']) is not bool
+            or (op == 'close' and not packet['read_close_failed'])
+            or (op == 'members_open' and packet['read_close_failed'])
+            or (release is not None and (step != 'confirm-bound' or not _number(release, 1) or release > 4095))
+            or (packet['both_releases_failed'] and release is None)):
+        raise ValueError('Invalid native membership diagnostic')
+    scope = ('query', 'unknown') if step == 'enumerate' else ('attribution', 'registered')
+    if (primary['complete'] is not True or (primary['phase'], primary['source']) != scope
+            or (step == 'confirm-missing' and (primary['errno'] not in (errno.ENOENT, errno.ESRCH)
+                or primary['operation'] not in ('group_open', 'stat', 'pidfd_open', 'fdinfo', 'poll')))
+            or (step != 'confirm-missing' and (primary['operation'], primary['errno']) != (op, number))):
+        raise ValueError('Membership diagnostic does not match the primary observation fault')
+    return dict(packet)
+
+
+def copy_registered_group_read(rank, primary):
+    """Validate the read ordinal against the already checked primary diagnostic."""
+    if type(rank) is not int or rank not in (1, 2, 3) or primary['operation'] not in _REGISTERED_GROUP:
+        raise ValueError('Invalid registered group read')
+    return rank
 
 
 def copy_identity_diagnostic(packet):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
+    if packet['operation'] in _CLASSIFIED_GROUP and not (
+            0 < packet['pid'] <= 0xffffffff and packet['pid'] == packet['tid'] and packet['start'] == packet['task_start'] == 0):
+        scope = 'snapshot' if packet['operation'] in _SNAPSHOT_GROUP else 'registered'
+        raise ValueError(f'Invalid {scope} group coordinates')
     return dict(copy_diagnostic({k: packet[k] for k in _DETAILS}), **{k: packet[k] for k in _COORDINATES})
 
 
@@ -49,6 +139,9 @@ def copy_identity_export(packet):
     if set(packet) != _DETAILS.union(('group', 'task')):
         raise ValueError('Invalid public observation coordinates')
     result = copy_diagnostic({k: packet[k] for k in _DETAILS})
+    if result['operation'] in _CLASSIFIED_GROUP and (packet['group'] is not None or packet['task'] is not None):
+        scope = 'snapshot' if result['operation'] in _SNAPSHOT_GROUP else 'registered'
+        raise ValueError(f'Invalid public {scope} group alias')
     for name, prefix in (('group', 'g'), ('task', 't')):
         alias = packet[name]
         if alias is not None and not (isinstance(alias, str) and re.fullmatch(prefix + '[1-9][0-9]{0,3}', alias)):
@@ -84,9 +177,95 @@ class IdentityProjection:
 
 class ObservationError(OSError):
     """One native refusal; its text contains no fixture data."""
-    def __init__(self, number, detail=None):
+    def __init__(self, number, detail=None, *, origin=None):
         super().__init__(number, 'Incomplete process observation')
         self.detail = detail
+        self.origin = origin
+        self.result_stat_stage = None
+        self.cmdline_read = None
+        self.membership_read = None
+        self.membership_incomplete = False
+        self.registered_group_read = None
+        self.registered_group_read_incomplete = False
+        self.descendant_repoll_errno = None
+        self.descendant_repoll_incomplete = False
+
+
+def _identities(items):
+    """Validate native PID/start pairs before Python integer equality or hashing."""
+    if not isinstance(items, list):
+        raise ObservationError(errno.EIO, origin='protocol')
+    result = set()
+    for item in items:
+        if (not isinstance(item, list) or len(item) != 2 or not _number(item[0], 1) or
+                item[0] > 0x7fffffff or not _number(item[1]) or tuple(item) in result):
+            raise ObservationError(errno.EIO, origin='protocol')
+        result.add(tuple(item))
+    return result
+
+
+def _validate_sample(state, known, external, *, result_query):
+    fields = {'monotonic_ns', 'live', 'zombies', 'url_in_argv', 'known', 'external'}
+    if result_query:
+        fields.add('result_candidates')
+    if (not fields <= state.keys() <= fields | {'argv_exit_gaps'} or not _number(state['monotonic_ns']) or
+            ('argv_exit_gaps' in state and not _number(state['argv_exit_gaps'])) or
+            not isinstance(state['live'], dict) or not isinstance(state['zombies'], list)):
+        raise ObservationError(errno.EIO, origin='protocol')
+    for key, row in state['live'].items():
+        if (not isinstance(key, str) or not re.fullmatch(r'[1-9][0-9]{0,9}', key) or
+                not _valid_row(row) or (int(key), row['start']) not in known or (int(key), row['start']) in external):
+            raise ObservationError(errno.EIO, origin='protocol')
+    zombies = state['zombies']
+    if (any(not _number(pid, 1) or pid > 0x7fffffff or str(pid) in state['live'] for pid in zombies)
+            or len(zombies) != len(set(zombies))):
+        raise ObservationError(errno.EIO, origin='protocol')
+
+
+def _validate_result_candidates(state, has_operand):
+    candidates, live = state['result_candidates'], state['live']
+    if not isinstance(candidates, list):
+        raise ObservationError(errno.EIO, origin='protocol')
+    pids = set()
+    for item in candidates:
+        if (not isinstance(item, list) or len(item) != 3 or not _number(item[0], 1) or
+                not _number(item[1]) or type(item[2]) is not bool or (item[2] and not has_operand)):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pid, start, _ = item
+        row = live.get(str(pid))
+        if (pid in pids or row is None or row['state'] in ('Z', 'X', 'x') or
+                (row['start'], row['group'], row['session']) != (start, pid, pid)):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pids.add(pid)
+
+
+def copy_stat_failure(packet):
+    """Validate the public part of a result-file STAT failure without process coordinates."""
+    fields = {'stage', 'origin', 'errno'}
+    if (not isinstance(packet, dict) or packet.get('stage') not in ('before-argv', 'after-argv')
+            or packet.get('origin') not in ('native', 'protocol', 'transport')
+            or not _number(packet.get('errno'), 1) or packet['errno'] > 4095):
+        raise ValueError('Invalid result STAT diagnostic')
+    if packet['origin'] == 'native':
+        if set(packet) != fields.union(('native',)):
+            raise ValueError('Invalid native result STAT diagnostic')
+        native = copy_diagnostic(packet['native'])
+        if not native['complete'] or native['errno'] != packet['errno']:
+            raise ValueError('Inconsistent native result STAT diagnostic')
+        return dict(packet, native=native)
+    if set(packet) != fields:
+        raise ValueError('Invalid result STAT diagnostic fields')
+    return dict(packet)
+
+
+def result_stat_failure(error):
+    if not isinstance(error, ObservationError) or error.result_stat_stage is None or error.origin is None:
+        return None
+    packet = dict(stage=error.result_stat_stage, origin=error.origin, errno=error.errno)
+    if error.origin == 'native':
+        detail = copy_identity_diagnostic(error.detail)
+        packet['native'] = {key: detail[key] for key in _DETAILS}
+    return copy_stat_failure(packet)
 
 
 @cache
@@ -106,19 +285,75 @@ class _Connection:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _reply(raw):
+    def _reply(raw, *, stat=False, generation=False, snapshot=False, sample_command=''):
+        def unique_fields(pairs):
+            row = dict(pairs)
+            if len(row) != len(pairs):
+                raise ValueError('Duplicate native response field')
+            return row
+
         try:
             if not raw.endswith(b'\n'):
                 raise ValueError('Incomplete native response')
-            reply = json.loads(raw)
+            reply = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_fields)
             if isinstance(reply, dict) and set(reply) == {'ok'}:
-                return reply['ok']
+                row = reply['ok']
+                if generation and row is not None:
+                    if not _number(row, 1):
+                        raise ValueError('Invalid native STAT generation')
+                elif stat and row is not None:
+                    if not _valid_row(row):
+                        raise ValueError('Invalid native STAT response')
+                return row
             if not isinstance(reply, dict) or set(reply) != {'error'}:
                 raise ValueError('Invalid native response')
-            detail = copy_identity_diagnostic(dict(reply['error'], schema=3, complete=True))
-        except (ValueError, TypeError, KeyError, UnicodeError):
-            raise ObservationError(errno.EIO) from None
-        raise ObservationError(detail['errno'], detail)
+            wire = reply['error']
+            fields = {'errno', 'operation', 'phase', 'source', *_COORDINATES}
+            if not isinstance(wire, dict) or set(wire) not in (
+                    fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}, fields | {'registered_group_read'}):
+                raise ValueError('Invalid native refusal')
+            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
+            if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
+                raise ValueError('Unexpected snapshot group diagnostic')
+            if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
+                raise ValueError('Unexpected registered group diagnostic')
+            if fields != set(wire) and not _is_sample_command(sample_command):
+                raise ValueError('Unexpected sample diagnostic')
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+            raise ObservationError(errno.EIO, origin='protocol') from None
+        native = ObservationError(detail['errno'], detail, origin='native')
+        if 'membership_read' in wire:
+            try:
+                membership = copy_membership_read(wire['membership_read'], detail)
+                if membership['stage'] == 'enumerate':
+                    valid = all(detail[key] == 0 for key in _COORDINATES)
+                else:
+                    valid = (0 < detail['pid'] <= 0xffffffff and detail['pid'] == detail['tid']
+                             and detail['start'] == detail['task_start']
+                             and (membership['stage'] == 'confirm-bound' or detail['start'] == 0))
+                if not valid:
+                    raise ValueError('Invalid membership coordinates')
+                native.membership_read = membership
+            except (ValueError, TypeError, KeyError):
+                native.membership_incomplete = True
+                native.add_note('Native membership diagnostic unavailable')
+        elif 'registered_group_read' in wire:
+            try:
+                native.registered_group_read = copy_registered_group_read(wire['registered_group_read'], detail)
+            except ValueError:
+                native.registered_group_read_incomplete = True
+                native.add_note('Native registered group read unavailable')
+        elif 'descendant_repoll_errno' in wire:
+            repoll = wire['descendant_repoll_errno']
+            if (detail['operation'] == 'inventory' and detail['errno'] in (errno.ENOENT, errno.ESRCH)
+                    and detail['phase'] == 'attribution' and detail['source'] in ('registered', 'descendant', 'known_identity')
+                    and 0 < detail['pid'] <= 0x7fffffff and detail['pid'] == detail['tid']
+                    and detail['start'] == detail['task_start'] and _number(repoll, 1) and repoll <= 4095):
+                native.descendant_repoll_errno = repoll
+            else:
+                native.descendant_repoll_incomplete = True
+                native.add_note('Native descendant pidfd repoll diagnostic unavailable')
+        raise native
 
     def request(self, command):
         with self.lock:
@@ -127,8 +362,16 @@ class _Connection:
                 self.process.stdin.flush()
                 raw = self.process.stdout.readline(8 * 1024 * 1024)
             except (ValueError, OSError) as error:
-                raise ObservationError(getattr(error, 'errno', None) or errno.EIO) from None
-            return self._reply(raw)
+                raise ObservationError(getattr(error, 'errno', None) or errno.EIO, origin='transport') from None
+            generation = re.fullmatch(r'STAT [1-9][0-9]* GENERATION', command) is not None
+            value = self._reply(raw, stat=command.startswith('STAT '), generation=generation,
+                                snapshot=command == 'SNAPSHOT', sample_command=command)
+            verb = command.partition(' ')[0]
+            if verb in ('INIT', 'LEAF') and value is not True:
+                raise ObservationError(errno.EIO, origin='protocol')
+            if verb in ('TOKEN', 'QUIESCENT', 'REGISTER', 'ROOT', 'CHILD') and type(value) is not bool:
+                raise ObservationError(errno.EIO, origin='protocol')
+            return value
 
     def close(self):
         # QUIT reports checked close errors before reaping only our own child.
@@ -186,6 +429,13 @@ def current_process(pid):
     return _stat(_utility(), pid)
 
 
+def process_generation(pid):
+    """Read the start tick of a leader already attributed by the caller's live inventory."""
+    if not isinstance(pid, str) or not re.fullmatch(r'[1-9][0-9]*', pid):
+        raise ValueError('Invalid process identity')
+    return _utility().request('STAT ' + _id(int(pid)) + ' GENERATION')
+
+
 def process_row(path):
     match = re.fullmatch(r'/proc/([1-9][0-9]*)(?:/task/([1-9][0-9]*))?/stat', str(path))
     if not match:
@@ -202,11 +452,79 @@ def same_process(pid, row):
 
 
 def snapshot():
-    return {int(pid): row for pid, row in _utility().request('SNAPSHOT').items()}
+    try:
+        channel = _utility()
+        rows = channel.request('SNAPSHOT')
+    except ObservationError as error:
+        # Keep the original native refusal. Only its six validated public
+        # fields may accompany the exception in a test controller's traceback.
+        if error.detail is not None:
+            try:
+                public = copy_diagnostic({k: error.detail[k] for k in
+                                          ('schema', 'complete', 'errno', 'operation', 'phase', 'source')})
+                error.add_note(json.dumps({'snapshot_failure': public}, separators=(',', ':')))
+            except (KeyError, TypeError, ValueError):
+                pass
+        raise
+    # The native census requires its own row. Keep that invariant across the
+    # wire before cancellation witnesses use the table to follow descendants.
+    if not isinstance(rows, dict) or str(channel.process.pid) not in rows:
+        raise ObservationError(errno.EIO, origin='protocol')
+    result = {}
+    for key, row in rows.items():
+        if not isinstance(key, str) or not re.fullmatch(r'[1-9][0-9]{0,9}', key) or not _valid_row(row):
+            raise ObservationError(errno.EIO, origin='protocol')
+        pid = int(key)
+        if pid > 0x7fffffff:
+            raise ObservationError(errno.EIO, origin='protocol')
+        result[pid] = row
+    return result
 
 
 def threads_are_quiescent(pid, row):
     return _utility().request('QUIESCENT ' + _id(pid) + ' ' + _id(row['start']))
+
+
+def _note_runner_cleanup_error(first, secondary, operation):
+    number = secondary.errno if isinstance(secondary, OSError) else None
+    detail = f' (errno {number})' if type(number) is int else ''
+    first.add_note(f'{operation} also failed{detail}.')
+
+
+@contextmanager
+def runner_fixture_cleanup():
+    """Let an outstanding runner or observation error remain primary during cleanup."""
+    first = sys.exception()
+    try:
+        yield
+    except BaseException as secondary:
+        if first is None:
+            raise
+        _note_runner_cleanup_error(first, secondary, 'Runner fixture cleanup')
+
+
+@contextmanager
+def runner_fixture_directory(directory):
+    """Release the observer and its private fixture directory in order, preserving the first error."""
+    primary = None
+    try:
+        yield directory.name
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first = primary
+        for operation, release in (('Runner fixture observer shutdown', close_utilities),
+                                   ('Runner fixture directory cleanup', directory.cleanup)):
+            try:
+                release()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    _note_runner_cleanup_error(first, error, operation)
+        if primary is None and first is not None:
+            raise first
 
 
 def token_process_is_live(pid, marker):
@@ -219,7 +537,7 @@ class Observer:
                  diagnostics=False, identity_diagnostics=False):
         if identity_diagnostics and not diagnostics:
             raise ValueError('Identity diagnostics require observer diagnostics')
-        self.marker = marker_name.encode() + b'=' + token.encode()
+        self.marker = os.fsencode(marker_name + '=' + token)
         self.known = set()
         self.external = set()
         self.leaks = set()
@@ -305,26 +623,60 @@ class Observer:
             self._channel().request('LEAF ' + label)
 
 
-    def sample(self):
+    def sample(self, *, result_engine=None, admitted_result=None):
         with self._lock:
             if self.error is not None:
                 raise self.error
             try:
-                state = self._channel().request('SAMPLE')
-                self.known = {tuple(identity) for identity in state.pop('known')}
-                self.external = {tuple(identity) for identity in state.pop('external')}
-                self.leaks = {tuple(identity) for identity in state['url_in_argv']}
+                command = 'SAMPLE'
+                if result_engine is not None:
+                    command = 'SAMPLE_RESULT ' + os.fsencode(result_engine).hex()
+                if admitted_result is not None:
+                    if result_engine is None:
+                        raise ValueError('A previously admitted result requires the engine query')
+                    command += ' ' + os.fsencode(admitted_result).hex()
+                if len(command) + 1 > 16384:
+                    raise ValueError('Observer request exceeds the native frame bound')
+                state = self._channel().request(command)
+                if not isinstance(state, dict):
+                    raise ObservationError(errno.EIO, origin='protocol')
+                self.leaks.update(_identities(state.get('url_in_argv')))
+                known, external = _identities(state.get('known')), _identities(state.get('external'))
+                _validate_sample(state, known, external, result_query=result_engine is not None)
+                if result_engine is not None:
+                    _validate_result_candidates(state, admitted_result is not None)
+                self.known, self.external = known, external
+                del state['known'], state['external']
                 state['url_in_argv'] = sorted(self.leaks)
                 return state
             except OSError as error:
                 self.error = error
                 if self._connection is not None and getattr(error, 'detail', None) is not None:
-                    # A failed sample supplies no live or privacy verdict. Retain
-                    # only identities the native session authenticated before it failed.
+                    if self.diagnostics_enabled and (getattr(error, 'membership_incomplete', False)
+                                                     or getattr(error, 'registered_group_read_incomplete', False)
+                                                     or getattr(error, 'descendant_repoll_incomplete', False)):
+                        self.diagnostics_incomplete = True
+                    if self.diagnostics_enabled and error.detail.get('operation') == 'cmdline_read':
+                        try:
+                            read = copy_cmdline_read(self._connection.request('CMDLINE_FAILURE'))
+                            task = 'leader' if error.detail['pid'] == error.detail['tid'] else 'thread'
+                            if read['task'] != task:
+                                raise ValueError('Native task role changed')
+                            error.cmdline_read = read
+                        except (OSError, ValueError, TypeError, KeyError):
+                            self.diagnostics_incomplete = True
+                            error.add_note('Native command-line read diagnostic unavailable')
+                    # Keep positive observations across an incomplete sample. These
+                    # identities convey neither a clean verdict nor signal authority.
                     try:
-                        identities = self._connection.request('KNOWN')
-                        self.known = {tuple(identity) for identity in identities}
+                        self.leaks.update(_identities(self._connection.request('URL_FINDINGS')))
                     except (OSError, ValueError, TypeError):
+                        self.diagnostics_incomplete = True
+                        error.add_note('Native positive observation inventory unavailable')
+                    try:
+                        self.known = _identities(self._connection.request('KNOWN'))
+                    except (OSError, ValueError, TypeError):
+                        self.diagnostics_incomplete = True
                         error.add_note('Native authenticated identity inventory unavailable')
                 raise
 
@@ -399,9 +751,16 @@ def main():
                 temporary.write_text(json.dumps(state))
                 os.replace(temporary, args.evidence / 'processes-current.json')
                 if stopping:
-                    return
+                    break
                 time.sleep(0.05)
-    finally:
+    except BaseException as primary:
+        try:
+            observer.close()
+        except OSError as secondary:
+            if secondary is not primary:
+                primary.add_note('Observer shutdown also failed')
+        raise
+    else:
         observer.close()
 
 

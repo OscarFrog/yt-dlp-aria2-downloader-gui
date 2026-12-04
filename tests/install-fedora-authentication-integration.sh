@@ -54,6 +54,15 @@ for argument in "$@"; do
 done
 [[ -n ${output} ]] || exit 64
 printf '%s\n' fixture >"${output}"
+if [[ -n ${MOCK_RPMFUSION_ORIGINALS:-} ]]; then
+    case ${output##*/} in
+        RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
+        rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
+        *) exit 70 ;;
+    esac
+    [[ ${output} == /* ]] || exit 70
+    ln -sT -- "${output}" "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.download"
+fi
 EOF_CURL
 
     cat >"${mock_bin}/gpg" <<'EOF_GPG'
@@ -111,6 +120,10 @@ if [[ ${1:-} == -E && ${2:-} == '%{_arch}' ]]; then
     exit 0
 fi
 if [[ ${1:-} == -q ]]; then
+    if [[ -n ${MOCK_INSTALLED_QUERY_LOG:-} ]]; then
+        printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
+        [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
+    fi
     [[ ${3:-} == '%{NEVRA}\n' ]] || exit 64
     if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
         printf '%s\n' \
@@ -131,7 +144,14 @@ if [[ ${1:-} == -qp ]]; then
         [[ ${argument} == --qf ]] && previous=--qf
     done
     if [[ ${query_format} == *OPENPGP* ]]; then
-        printf '%s\n' signed
+        if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+            [[ $# == 5 && $2 == --qf && $3 == '%|OPENPGP?{signed}:{unsigned}|\n' &&
+                $4 == -- && $5 == /tmp/yt-dlp-aria2-downloader-rpmfusion.*/rpmfusion-release.rpm ]] || exit 64
+            printf 'metadata %s\n' "${MOCK_FUSION_SIGNATURE:?}" >>"${MOCK_FUSION_EVENTS}"
+            printf '%s\n' "${MOCK_FUSION_SIGNATURE}"
+        else
+            printf '%s\n' signed
+        fi
         exit 0
     fi
     if [[ ${*: -1} == */application.rpm ]]; then
@@ -153,6 +173,16 @@ EOF_RPM
     cat >"${mock_bin}/rpmkeys" <<'EOF_RPMKEYS'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+    case ${*: -2:1} in
+        --checksig) event=verify ;;
+        --import)
+            if [[ $1 == --define ]]; then event=isolated-import; else event=system-import; fi
+            ;;
+        *) exit 64 ;;
+    esac
+    printf '%s\n' "${event}" >>"${MOCK_FUSION_EVENTS}"
+fi
 if [[ " $* " == *' --checksig '* && ${MOCK_RPMKEYS_CHECK_FAIL:-0} == 1 ]]; then
     exit 1
 fi
@@ -185,6 +215,9 @@ EOF_RPMKEYS
 #!/usr/bin/env bash
 set -euo pipefail
 : "${MOCK_DNF_LOG:?}"
+if [[ -n ${MOCK_FUSION_EVENTS:-} && ${*: -1} == */rpmfusion-release.rpm ]]; then
+    printf 'dnf\n' >>"${MOCK_FUSION_EVENTS}"
+fi
 printf '%q ' "$@" >>"${MOCK_DNF_LOG}"
 printf '\n' >>"${MOCK_DNF_LOG}"
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */application.rpm ]]; then
@@ -226,6 +259,19 @@ if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
             printf '%s\n' attacker-rpmfusion-rpm >"${source_path}"
             ;;
     esac
+    # Read the path recorded by curl while the original is still available.
+    case ${destination_path##*/} in
+        rpmfusion-key.asc) source_role=key ;;
+        rpmfusion-release.rpm) source_role=rpm ;;
+        *) exit 70 ;;
+    esac
+    comparison=0
+    cmp -s -- "${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}.download" \
+        "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.expected" || comparison=$?
+    if ((comparison > 1)); then
+        : >"${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}.error"
+    fi
+    printf '%d\n' "${comparison}" >>"${MOCK_RPMFUSION_ORIGINALS:?}/${source_role}"
     printf 'rpmfusion-stage-copy-source=%s\nrpmfusion-stage-copy-destination=%s\n' \
         "${source_path}" "${destination_path}" >>"${MOCK_STAGE_LOG}"
 fi
@@ -271,6 +317,42 @@ run_enable_rpm_fusion() {
         bash "${library_copy}" 45
 }
 
+# Verify the installed-package query and preserve the child's diagnostic channel.
+assert_installed_rpm_fusion_release() {
+    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and NEVRA.'
+    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 nevra=$5
+    local capture='' actual=0 comparison=0
+    capture=$(mktemp -d -- "${TEST_ROOT}/installed-rpm-query.XXXXXXXX") \
+        || test_error 'Cannot prepare the installed RPM Fusion query records.'
+    printf '%s\0' -q --qf '%{NEVRA}\n' rpmfusion-free-release >"${capture}/expected" \
+        || test_error 'Cannot prepare the installed RPM Fusion query reference.'
+    : >"${capture}/query" || test_error 'Cannot prepare the installed RPM Fusion argument record.'
+    {
+        # shellcheck disable=SC2310 # The wrapper executes one env command whose status is captured here.
+        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
+            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_NEVRA="${nevra}" \
+            MOCK_INSTALLED_QUERY_LOG="${capture}/query" MOCK_CURL_FAIL=1 || actual=$?
+    } >"${capture}/stdout" 2>"${capture}/stderr" || test_error 'Cannot capture the installed RPM Fusion command output.'
+    assert_equals "${expected}" "${actual}" "${label}"
+    cmp -s -- "${capture}/expected" "${capture}/query" || comparison=$?
+    ((comparison < 2)) || test_error "${label}: cannot compare installed-release queries (command status ${actual})."
+    ((comparison == 0)) || fail "${label}: expected one query for the installed RPM Fusion release."
+    if ((expected == 65)); then
+        # The private stderr capture belongs to the completed test command.
+        # A failed read and a successful search with no matching line differ.
+        comparison=0
+        # shellcheck disable=SC2310 # The helper returns its one grep command's status.
+        _file_has_exact_line "${capture}/stderr" \
+            "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
+            2>/dev/null || comparison=$?
+        case ${comparison} in
+            0) ;;
+            1) fail "${label}: expected the installed-release refusal reason on stderr." ;;
+            *) test_error "${label}: cannot inspect the installed-release stderr (command status ${actual}, reader status ${comparison})." ;;
+        esac
+    fi
+}
+
 write_project_key_listing() {
     local path=$1
     local primary_validity=$2
@@ -301,6 +383,41 @@ run_project_key_validation() {
 
     bash -c 'source "$1"; listing=$(<"$2"); validate_rpm_signing_certificate "$listing"' \
         bash "${library_copy}" "${listing}"
+}
+
+# Status 65 has several causes. Drain both streams and keep the child status
+# even when its output does not match. Only fixture labels and statuses may
+# appear in failure reports. The text contract permits trailing empty lines.
+assert_project_key_refusal() {
+    (($# == 4)) || test_error 'assert_project_key_refusal requires a label, reason, library, and listing.'
+    local label=$1
+    local reason=$2
+    local library_copy=$3
+    local listing=$4
+    local -a outcome=()
+
+    # Bash can diagnose a signaled pipeline on its own stderr. Collect the two
+    # statuses before allowing controlled diagnostics back onto that stream.
+    {
+        # shellcheck disable=SC2251,SC2310 # Capture both statuses. The runner's sole bash -c returns the validator's status.
+        ! run_project_key_validation "${library_copy}" "${listing}" 2>&1 \
+            | LC_ALL=C awk -v expected="Error: ${reason}" \
+                'NR == 1 { matched = ($0 == expected); next }
+                 length($0) != 0 { matched = 0 }
+                 END { if (!matched) exit 3 }'
+        outcome=("${PIPESTATUS[@]}")
+    } 2>/dev/null
+    # Status 3 is a completed comparison with differing output. Other reader
+    # failures can affect the producer through its pipe, so report both states.
+    if ((outcome[1] != 0 && outcome[1] != 3)); then
+        test_error "${label}: observed command status ${outcome[0]}, diagnostic checker status ${outcome[1]}."
+    fi
+    if ((outcome[0] != 65)); then
+        fail "${label}: expected status 65, got ${outcome[0]}, diagnostic checker status ${outcome[1]}."
+    fi
+    if ((outcome[1] != 0)); then
+        fail "${label}: unexpected diagnostic at status 65."
+    fi
 }
 
 run_application_stage_mutation() {
@@ -455,8 +572,9 @@ main() {
     local staged_rpm_path=''
     local staged_key_path=''
     local staged_rpmfusion_path=''
+    local rpmfusion_originals='' source_role='' comparison=0
 
-    for command_name in bash chmod mktemp python3 rm sed; do
+    for command_name in bash chmod cmp ln mktemp python3 rm sed; do
         require_test_command "${command_name}"
     done
 
@@ -478,9 +596,27 @@ main() {
         '--setopt=localpkg_gpgcheck=True' \
         'RPM Fusion local package verification remains enabled'
     : >"${TEST_ROOT}/stage.log"
+    rpmfusion_originals=$(mktemp -d -- "${TEST_ROOT}/rpmfusion-originals.XXXXXXXX") \
+        || test_error 'Cannot create private RPM Fusion comparison records.'
+    for source_role in key rpm; do
+        : >"${rpmfusion_originals}/${source_role}" \
+            || test_error 'Cannot prepare a private RPM Fusion comparison record.'
+        printf '%s\n' "attacker-rpmfusion-${source_role}" >"${rpmfusion_originals}/${source_role}.expected" \
+            || test_error 'Cannot prepare a private RPM Fusion comparison reference.'
+    done
+    printf '0\n' >"${rpmfusion_originals}/matched" \
+        || test_error 'Cannot prepare a private RPM Fusion comparison reference.'
     assert_status 0 'RPM Fusion root staging survives source replacement' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPMFUSION_STAGE_MUTATION=1
+        MOCK_RPMFUSION_STAGE_MUTATION=1 MOCK_RPMFUSION_ORIGINALS="${rpmfusion_originals}"
+    for source_role in key rpm; do
+        [[ ! -e ${rpmfusion_originals}/${source_role}.error ]] \
+            || test_error "RPM Fusion ${source_role} original comparison failed."
+        comparison=0
+        cmp -s -- "${rpmfusion_originals}/${source_role}" "${rpmfusion_originals}/matched" || comparison=$?
+        ((comparison < 2)) || test_error "RPM Fusion ${source_role} replacement evidence is unreadable."
+        ((comparison == 0)) || fail "RPM Fusion ${source_role} original replacement was not observed exactly once."
+    done
     assert_file_contains "${TEST_ROOT}/stage.log" \
         'rpmfusion-system-import-content=fixture' \
         'RPM Fusion system import consumes the staged verified certificate'
@@ -499,13 +635,10 @@ main() {
         || fail 'RPM Fusion DNF did not use root staging.'
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
-    assert_status 0 'qualified installed RPM Fusion release is accepted' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_INSTALLED=1
-    assert_status 65 'unqualified installed RPM Fusion release is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_INSTALLED=1 \
-        MOCK_INSTALLED_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
+    assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-2.noarch
+    assert_installed_rpm_fusion_release 65 'unqualified installed RPM Fusion release is rejected' \
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-99.noarch
 
     assert_status 65 'wrong RPM Fusion fingerprint is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
@@ -516,9 +649,25 @@ main() {
     assert_status 65 'wrong RPM Fusion NEVRA is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
-    assert_status 65 'unsigned RPM Fusion package is rejected' \
+    local signature_events="${TEST_ROOT}/rpmfusion-signature-events"
+    : >"${signature_events}"
+    assert_status 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPMKEYS_CHECK_FAIL=1
+        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=unsigned
+    assert_text_contains "${ASSERT_OUTPUT}" 'RPM Fusion bootstrap package has no OpenPGP signature.' \
+        'unsigned RPM Fusion refusal reason'
+    assert_equals 'metadata unsigned' "$(<"${signature_events}")" \
+        'unsigned RPM Fusion bootstrap stops before keyring operations and DNF'
+
+    : >"${signature_events}"
+    assert_status 65 'RPM Fusion bootstrap rejects a failing isolated signature check' \
+        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
+        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=signed MOCK_RPMKEYS_CHECK_FAIL=1
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'RPM OpenPGP signature verification failed against the isolated pinned certificate.' \
+        'invalid RPM Fusion signature refusal reason'
+    assert_equals $'metadata signed\nisolated-import\nverify' "$(<"${signature_events}")" \
+        'invalid RPM Fusion signature stops before system key import and DNF'
     assert_status 69 'RPM Fusion network failure is bounded' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_CURL_FAIL=1
@@ -573,38 +722,45 @@ main() {
     write_project_key_listing "${project_key_listing}" - c \
         0000000000000000000000000000000000000000 \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a wrong primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a wrong primary' \
+        'unexpected RPM signing primary fingerprint: 0000000000000000000000000000000000000000' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" e c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects an expired primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an expired primary' \
+        'the pinned RPM signing primary certificate is revoked or expired.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" r c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a revoked primary' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a revoked primary' \
+        'the pinned RPM signing primary certificate is revoked or expired.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - cs \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects primary signing' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects primary signing' \
+        'the pinned RPM primary certificate must remain certification-only.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         e s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects an expired signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an expired signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 0.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         r s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
-    assert_status 65 'project RPM certificate rejects a revoked signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects a revoked signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 0.' \
+        "${library_copy}" "${project_key_listing}"
     write_project_key_listing "${project_key_listing}" - c \
         7B54065FE061E78ED2C96252E3BE996196ABEA7F \
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245 true
-    assert_status 65 'project RPM certificate rejects an extra signing subkey' \
-        run_project_key_validation "${library_copy}" "${project_key_listing}"
+    assert_project_key_refusal 'project RPM certificate rejects an extra signing subkey' \
+        'the pinned RPM certificate must contain exactly one usable signing subkey; found 2.' \
+        "${library_copy}" "${project_key_listing}"
 
     source_rpm="${TEST_ROOT}/application.rpm"
     source_key="${TEST_ROOT}/project-signing-key.asc"

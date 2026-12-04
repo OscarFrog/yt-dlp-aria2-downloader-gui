@@ -105,7 +105,7 @@ PY_DEFERRED_SIGNAL_ACK
 set -euo pipefail
 
 : "${MOCK_RUNTIME_MANAGER_LOG:?}"
-printf '%s\0' "$@" >"${MOCK_RUNTIME_MANAGER_LOG}"
+printf '%s\0' "$@" >>"${MOCK_RUNTIME_MANAGER_LOG}"
 if [[ ${MOCK_RUNTIME_MANAGER_BLOCK:-0} == 1 ]]; then
     : "${MOCK_RUNTIME_STARTED_MARKER:?}"
     : "${MOCK_RUNTIME_TERMINATION_MARKER:?}"
@@ -477,6 +477,9 @@ if [[ -n ${MOCK_OUTPUT_DIR:-} ]]; then
     for output_argument in "$@"; do
         if [[ ${output_previous} == --output ]]; then
             effective_template=${output_argument%/*}
+            # The engine emits this constant template for a literal dollar in a directory.
+            literal_dollar_template='%(id&$|$)s'
+            effective_template=${effective_template//"${literal_dollar_template}"/'$'}
             export MOCK_OUTPUT_DIR=${effective_template//%%/%}
             break
         fi
@@ -512,10 +515,20 @@ for argument in "$@"; do
         batch_previous='--batch-file'
     fi
 done
-if [[ -n ${batch_file} && -n ${MOCK_URL_SEEN_LOG:-} ]]; then
-    batch_url=''
+plan_url_seen_log=''
+if [[ ${dump_single_json} == true ]]; then
+    plan_url_seen_log=${MOCK_PLAN_URL_SEEN_LOG:-}
+fi
+batch_url=''
+if [[ -n ${batch_file} && (-n ${MOCK_URL_SEEN_LOG:-} || -n ${plan_url_seen_log}) ]]; then
     IFS= read -r batch_url <"${batch_file}"
-    printf '%s\n' "${batch_url}" >"${MOCK_URL_SEEN_LOG}"
+    if [[ -n ${MOCK_URL_SEEN_LOG:-} ]]; then
+        printf '%s\n' "${batch_url}" >"${MOCK_URL_SEEN_LOG}"
+    fi
+fi
+if [[ -n ${plan_url_seen_log} ]]; then
+    # Record every PLAN input, including a missing batch as an empty line.
+    printf '%s\n' "${batch_url}" >>"${plan_url_seen_log}"
 fi
 
 plan_youtube_hls=false
@@ -827,6 +840,9 @@ if [[ ${MOCK_RESULT_TARGET_MISSING:-0} == 1 ]]; then
     rm -f -- "${output_path}"
 else
     printf '%s\n' 'mock media payload' >"${output_path}"
+    if [[ -n ${MOCK_YTDLP_RETAINED_SOURCE:-} ]]; then
+        "${REAL_LN:?}" -PT -- "${output_path}" "${MOCK_YTDLP_RETAINED_SOURCE}" || exit 70
+    fi
 fi
 if [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
     if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then
@@ -930,21 +946,27 @@ case ${1:-} in
         esac
     done
 
-    if [[ -n ${cookie_file} ]]; then
-        if [[ ! -f ${cookie_file} || -L ${cookie_file} ]]; then
-            printf 'Unsafe aria2 cookie file: %s\n' "${cookie_file}" >&2
-            exit 69
-        fi
-        cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
-        if [[ ${cookie_mode} != 600 ]]; then
-            printf 'Unsafe aria2 cookie-file mode %s: %s\n' \
-                "${cookie_mode}" "${cookie_file}" >&2
-            exit 69
-        fi
+    if [[ -z ${input_file} ]]; then
+        printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2
+        exit 64
+    fi
+    input_directory=${input_file%/*}
+    [[ ${input_directory} != "${input_file}" ]] || input_directory=.
+    # The private downloader passes the transaction's physical mode-0600 jar,
+    # including for a plan with no cookies. An empty option cannot exercise it.
+    if [[ ! -f ${cookie_file} || -L ${cookie_file} || -L ${input_directory}/cookies.txt ||
+        ! ${cookie_file} -ef ${input_directory}/cookies.txt ]]; then
+        printf 'Missing or unsafe private aria2 cookie file.\n' >&2
+        exit 69
+    fi
+    cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
+    if [[ ${cookie_mode} != 600 ]]; then
+        printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2
+        exit 69
     fi
 
-    if [[ -z ${input_file} || -z ${download_dir} ]]; then
-        printf 'Unexpected aria2c mock invocation: %q\n' "$*" >&2
+    if [[ -z ${download_dir} ]]; then
+        printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2
         exit 64
     fi
 
@@ -1033,20 +1055,43 @@ while True:
         esac
     done <"${input_file}"
 
+    # Preserve the specific generation before its name is published by mv.
+    pin_aria2_replacement() {
+        [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] || return 0
+        if ! ln -PT -- "$1" "${MOCK_ARIA2_REPLACEMENT_IDENTITIES}.$2" 2>/dev/null; then
+            printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2
+            return 74
+        fi
+    }
+
+    replaced_files=()
     if [[ ${MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT:-0} == 1 ]]; then
         input_replacement="${input_file}.replacement"
         printf '%s\n' 'foreign aria2 input replacement' \
             >"${input_replacement}"
         chmod 600 -- "${input_replacement}"
+        pin_aria2_replacement "${input_replacement}" aria2.input
         mv -Tf -- "${input_replacement}" "${input_file}"
+        replaced_files+=("${input_file}")
     fi
     if [[ ${MOCK_REPLACE_ARIA2_MANIFEST_BEFORE_EXIT:-0} == 1 ]]; then
         manifest_path="${input_file%/*}/manifest.json"
         manifest_replacement="${manifest_path}.replacement"
         cp -- "${manifest_path}" "${manifest_replacement}"
+        pin_aria2_replacement "${manifest_replacement}" manifest.json
         rm -f -- "${manifest_path}"
         mv -T -- "${manifest_replacement}" "${manifest_path}"
         chmod 600 -- "${manifest_path}"
+        replaced_files+=("${manifest_path}")
+    fi
+    if [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] && ((${#replaced_files[@]})); then
+        # A failed stat may already have written a plausible first identity.
+        if ! replacement_records=$(LC_ALL=C stat --printf='%d:%i\n' -- "${replaced_files[@]}" 2>/dev/null) \
+            || ! mapfile -t replacement_ids <<<"${replacement_records}" \
+            || ! printf '%s\0' "${replacement_ids[@]}" 2>/dev/null >>"${MOCK_ARIA2_REPLACEMENT_IDENTITIES}"; then
+            printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2
+            exit 74
+        fi
     fi
 
     if [[ ${MOCK_ARIA_NO_PERCENT:-0} == 1 ]]; then
@@ -1135,44 +1180,140 @@ case ${1:-} in
 esac
 
 selector=''
+entries=''
+probe_format=''
+interval=''
+show_packets=false
+media_path=''
+probe_next=''
+shopt -u nocasematch
+for argument in "$@"; do
+    if [[ -n ${probe_next} ]]; then
+        case ${probe_next} in
+            -v | -loglevel)
+                case ${argument} in
+                    quiet | panic | fatal | error | warning | info | verbose | debug | trace \
+                        | -8 | 0 | 8 | 16 | 24 | 32 | 40 | 48 | 56) ;;
+                    *)
+                        printf '%s\n' 'Invalid FFprobe log level in mock probe.' >&2
+                        exit 1
+                        ;;
+                esac
+                ;;
+            -show_entries)
+                [[ -z ${entries} && -n ${argument} ]] || {
+                    printf '%s\n' 'Expected one nonempty FFprobe section request.' >&2
+                    exit 64
+                }
+                entries=${argument}
+                ;;
+            -select_streams)
+                if [[ -n ${selector} || ( ${argument} != V:0 && ${argument} != v:0 && ${argument} != a:0 ) ]]; then
+                    printf '%s\n' 'Expected one supported FFprobe stream selector.' >&2
+                    exit 64
+                fi
+                selector=${argument}
+                ;;
+            -of | -print_format)
+                if [[ -n ${probe_format} || -z ${argument} ]]; then
+                    printf '%s\n' 'Expected one nonempty FFprobe output format.' >&2
+                    exit 64
+                fi
+                probe_format=${argument}
+                ;;
+            -read_intervals)
+                if [[ -n ${interval} || ! ${argument} =~ ^[0123456789]+(\.[0123456789]+)?%$ ]]; then
+                    printf '%s\n' 'Expected one decimal FFprobe interval extending to EOF.' >&2
+                    exit 64
+                fi
+                interval=${argument}
+                ;;
+        esac
+        probe_next=''
+        continue
+    fi
+    case ${argument} in
+        -v | -loglevel | -show_entries | -select_streams | -of | -print_format | -read_intervals)
+            probe_next=${argument}
+            ;;
+        -show_packets) show_packets=true ;;
+        -*)
+            printf '%s\n' 'Unsupported option in mock FFprobe request.' >&2
+            exit 64
+            ;;
+        *)
+            [[ -z ${media_path} && -n ${argument} ]] || {
+                printf '%s\n' 'Expected one mock FFprobe media input.' >&2
+                exit 64
+            }
+            media_path=${argument}
+            ;;
+    esac
+done
+if [[ -n ${probe_next} || -z ${entries} || -z ${media_path} ]]; then
+    printf '%s\n' 'Incomplete mock FFprobe request.' >&2
+    exit 64
+fi
+
+# Admit the complete probe before recording argv or swapping the owned media.
 duration_probe=false
 timeline_probe=false
 summary_probe=false
 tail_probe=false
-show_packets=false
-media_path=''
-probe_previous=''
-for argument in "$@"; do
-    media_path=${argument}
-
-    case ${argument} in
-        format=duration)
-            duration_probe=true
-            ;;
-        format=start_time,duration)
-            timeline_probe=true
-            ;;
-        format=start_time,duration:stream=codec_type:stream_disposition=attached_pic)
-            summary_probe=true
-            ;;
-        packet=pts_time,dts_time,duration_time)
-            tail_probe=true
-            ;;
-        -show_packets)
-            show_packets=true
-            ;;
-        *) ;;
-    esac
-
-    if [[ ${probe_previous} == '-select_streams' ]]; then
-        selector=${argument}
-        probe_previous=''
-        continue
+case ${entries} in
+    format=duration)
+        duration_probe=true
+        if [[ ${probe_format} != default=noprint_wrappers=1:nokey=1 ]]; then
+            printf '%s\n' 'Expected plain duration output for the mock FFprobe request.' >&2
+            exit 64
+        fi
+        ;;
+    format=start_time,duration) timeline_probe=true ;;
+    format=start_time,duration:stream=codec_type:stream_disposition=attached_pic) summary_probe=true ;;
+    packet=pts_time,dts_time,duration_time)
+        tail_probe=true
+        if [[ ${show_packets} != true || -z ${interval} || ( ${selector} != V:0 && ${selector} != a:0 ) ]]; then
+            printf '%s\n' 'Expected packets from one selected media stream to EOF.' >&2
+            exit 64
+        fi
+        ;;
+    stream=index)
+        if [[ ${probe_format} != csv=p=0 || -z ${selector} ]]; then
+            printf '%s\n' 'Expected CSV indices for one selected stream.' >&2
+            exit 64
+        fi
+        ;;
+    *)
+        printf '%s\n' 'Unsupported mock FFprobe section request.' >&2
+        exit 64
+        ;;
+esac
+if [[ ${summary_probe} == true || ${timeline_probe} == true || ${tail_probe} == true ]]; then
+    if [[ ${probe_format} != json ]]; then
+        printf '%s\n' 'Expected JSON output for the mock FFprobe section request.' >&2
+        exit 64
     fi
-    if [[ ${argument} == '-select_streams' ]]; then
-        probe_previous='-select_streams'
-    fi
-done
+fi
+if [[ ${tail_probe} == false && ( -n ${interval} || ${show_packets} == true ) ]] ||
+    [[ ${entries} != stream=index && ${tail_probe} == false && -n ${selector} ]]; then
+    printf '%s\n' 'Unexpected packet or stream restriction in mock FFprobe request.' >&2
+    exit 64
+fi
+
+# Record the duration bytes actually delivered by the ordinary double. A receipt
+# becomes complete only after both the probe and the write to its consumer succeed.
+if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} ]]; then
+    reply=$(mktemp --tmpdir="${MOCK_FFPROBE_DURATION_CAPTURE}" 'reply.XXXXXXXX') || exit 70
+    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${MOCK_FFPROBE_DURATION_SOURCE:?} ]] || exit 70
+    probe_status=0
+    delivery_status=0
+    MOCK_FFPROBE_DURATION_CAPTURE='' "$0" "$@" >"${reply}" || probe_status=$?
+    cat -- "${reply}" || delivery_status=$?
+    ((probe_status == 0)) || exit "${probe_status}"
+    ((delivery_status == 0)) || exit "${delivery_status}"
+    "${REAL_MV:?}" -T -- "${reply}" "${reply}.ok" || exit 70
+    exit 0
+fi
 
 if [[ ${MOCK_NETWORK_REPLACE_AT_PROBE:-0} != 0 && ${summary_probe} == true &&
     ! -e ${MOCK_NETWORK_MUTATION_MARKER:?} ]]; then
@@ -1210,6 +1351,12 @@ fi
 if [[ ${summary_probe} == true ]]; then
     ffprobe_audio_mode=false
     stream_json=''
+
+    if [[ -n ${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG:-} ]]; then
+        # The audio scenario compares this probe's file with the published result.
+        LC_ALL=C stat -L --printf='%d:%i\0' -- "${media_path}" \
+            >>"${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG}" || exit 70
+    fi
 
     if [[ -f ${MOCK_ARG_LOG:-} ]]; then
         while IFS= read -r -d '' ffprobe_mode_argument; do
@@ -1249,11 +1396,6 @@ if [[ ${timeline_probe} == true ]]; then
     exit 0
 fi
 if [[ ${tail_probe} == true ]]; then
-    [[ ${show_packets} == true ]] || {
-        printf '%s\n' 'VAL-001 tail probe omitted -show_packets.' >&2
-        exit 64
-    }
-
     tail_pts=${MOCK_FFPROBE_TAIL_PTS:-119.500000}
     tail_dts=${MOCK_FFPROBE_TAIL_DTS:-${tail_pts}}
     tail_duration=${MOCK_FFPROBE_TAIL_DURATION:-0.500000}
@@ -1380,13 +1522,11 @@ if [[ ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
     fi
 fi
 link_status=0
-if [[ ${MOCK_HLS_HARDLINK_UNAVAILABLE:-0} == 1 &&
-    ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
-    ${destination} == *.mkv ]]; then
-    link_status=95
-elif [[ ${MOCK_RESULT_HARDLINK_UNAVAILABLE:-0} == 1 &&
-    ${source_path} == /proc/[1-9]*/fd/[0-9]* &&
-    ${destination##*/} == result-hardlink-fallback.txt ]]; then
+if [[ -n ${MOCK_HARDLINK_UNAVAILABLE_AT:-} &&
+    ${destination} == "${MOCK_HARDLINK_UNAVAILABLE_AT}" &&
+    $# == 4 && $1 == -LT && $2 == -- &&
+    ${source_path} == /proc/[1-9]*/fd/[0-9]* ]]; then
+    printf '%s\n' 'refused descriptor link' >>"${MOCK_HARDLINK_FAILURE_RECEIPT:?}"
     link_status=95
 else
     "${REAL_LN:?}" "$@" || link_status=$?
@@ -1542,12 +1682,15 @@ emit_mock_file_error() {
     fi
 }
 
-case " $* " in
-    *' --entry '*)
+# Every production invocation places its dialog mode first. Option values may
+# contain whitespace and words that look like another mode or option.
+case ${1:-} in
+    --entry)
         block_for_signal entry
         if [[ ${MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD:-0} == 1 &&
             -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
             -e ${MOCK_NEW_DOWNLOAD_ONCE_MARKER} ]]; then
+            printf '%s\n' 'cancelled-second-entry' >>"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
             exit 1
         fi
         if [[ ${MOCK_INVALID_URL_THEN_CANCEL:-0} == 1 ]]; then
@@ -1574,7 +1717,7 @@ case " $* " in
         printf '%s\n' \
             "${MOCK_ZENITY_ENTRY_VALUE:-https://example.com/watch?v=abc123}"
         ;;
-    *' --list '*)
+    --list)
         if [[ -n ${MOCK_LIST_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" > "${MOCK_LIST_ARGS_LOG}"
         fi
@@ -1594,18 +1737,23 @@ case " $* " in
         fi
         printf '%s\n' "${MOCK_PROFILE:-Audio track (native format)}"
         ;;
-    *' --file-selection '*)
-        if [[ " $* " == *' --ok-label='* ]] \
-            || [[ " $* " == *' --cancel-label='* ]]; then
-            printf '%s\n' \
-                'custom button labels are unsupported for file selection' >&2
-            exit 2
-        fi
+    --file-selection)
+        has_filename=false
+        for argument in "$@"; do
+            case ${argument} in
+                --ok-label=* | --cancel-label=*)
+                    printf '%s\n' 'custom button labels are unsupported for file selection' >&2
+                    exit 2
+                    ;;
+                --filename=*) has_filename=true ;;
+                *) ;;
+            esac
+        done
         if [[ -n ${MOCK_FILE_SELECTION_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >> "${MOCK_FILE_SELECTION_ARGS_LOG}"
         fi
         if [[ -n ${MOCK_ZENITY_FILE_STATUS_WITH_FILENAME:-} ]] \
-            && [[ " $* " == *' --filename='* ]]; then
+            && [[ ${has_filename} == true ]]; then
             emit_mock_file_error
             exit "${MOCK_ZENITY_FILE_STATUS_WITH_FILENAME}"
         fi
@@ -1615,7 +1763,7 @@ case " $* " in
         fi
         printf '%s\n' "${MOCK_OUTPUT_DIR}"
         ;;
-    *' --progress '*)
+    --progress)
         if [[ -n ${MOCK_FAKE_ENGINE_READY:-} ]]; then
             printf ready >"${MOCK_FAKE_ENGINE_READY}"
         fi
@@ -1681,20 +1829,29 @@ case " $* " in
             fi
         done
         ;;
-    *' --question '*)
+    --question)
         block_for_signal question
         if [[ -n ${MOCK_QUESTION_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_QUESTION_ARGS_LOG}"
         fi
+        completion_question=false
+        for argument in "$@"; do
+            case ${argument} in
+                '--text=The download is complete.' | '--text=The download is complete.'$'\n'*)
+                    completion_question=true
+                    ;;
+                *) ;;
+            esac
+        done
         if [[ -n ${MOCK_NEW_DOWNLOAD_ONCE_MARKER:-} &&
-            " $* " == *'The download is complete.'* &&
+            ${completion_question} == true &&
             ! -e ${MOCK_NEW_DOWNLOAD_ONCE_MARKER} ]]; then
-            : >"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
+            printf '%s\n' 'requested-new-download' >"${MOCK_NEW_DOWNLOAD_ONCE_MARKER}"
             printf '%s' 'New download'
             exit 1
         fi
         if [[ -n ${MOCK_COMPLETION_QUESTION_STATUS:-} &&
-            " $* " == *'The download is complete.'* ]]; then
+            ${completion_question} == true ]]; then
             if [[ -n ${MOCK_COMPLETION_QUESTION_ERROR:-} ]]; then
                 printf '%s\n' "${MOCK_COMPLETION_QUESTION_ERROR}" >&2
             fi
@@ -1703,13 +1860,13 @@ case " $* " in
         printf '%s' "${MOCK_QUESTION_OUTPUT:-}"
         exit "${MOCK_QUESTION_STATUS:-1}"
         ;;
-    *' --info '*)
+    --info)
         if [[ -n ${MOCK_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_INFO_ARGS_LOG}"
         fi
         exit 0
         ;;
-    *' --text-info '*)
+    --text-info)
         block_for_signal text-info
         if [[ -n ${MOCK_TEXT_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_TEXT_INFO_ARGS_LOG}"
@@ -1727,7 +1884,7 @@ case " $* " in
         fi
         exit "${MOCK_TEXT_INFO_STATUS:-0}"
         ;;
-    *' --error '*)
+    --error)
         if [[ -n ${MOCK_ERROR_CAPTURE:-} ]]; then
             printf '%s\n' "$*" >> "${MOCK_ERROR_CAPTURE}"
             exit 0

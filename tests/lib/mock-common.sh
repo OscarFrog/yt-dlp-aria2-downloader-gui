@@ -38,15 +38,87 @@ prepare_argument_log() {
     : >"${MOCK_PLAN_CALL_LOG}"
 }
 
+# Pin the prepared empty mock logs until their scenario's final observation.
+# All paths and these private hard links share TEST_ROOT. Its existing EXIT
+# cleanup owns the references, including when a later assertion exits early.
+capture_empty_mock_logs() {
+    (($# >= 1)) || test_error 'capture_empty_mock_logs requires at least one path.'
+    local reference path held index=0
+    reference=$(mktemp -d --tmpdir="${TEST_ROOT}" 'mock-log-references.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot create private mock log references.'
+    for path in "$@"; do
+        held="${reference}/${index}"
+        [[ -f ${path} && ! -L ${path} ]] \
+            || test_error 'A prepared mock activity log is missing or not a regular file.'
+        ln -PT -- "${path}" "${held}" >/dev/null 2>&1 \
+            || test_error 'Cannot retain a prepared mock activity log.'
+        [[ ! -L ${held} && -f ${held} && ! -L ${path} && ${held} -ef ${path} ]] \
+            || test_error 'A prepared mock activity log changed during admission.'
+        cmp -s -- "${held}" /dev/null >/dev/null 2>&1 \
+            || test_error 'A prepared mock activity log must be empty and readable.'
+        ((index += 1))
+    done
+    printf '%s/%d\n' "${reference}" "${index}"
+}
+
+# Only data read from a retained object prove activity. Keep a broken name or
+# failed read visible even when another observation already proves the failure.
+assert_mock_logs_stayed_empty() {
+    (($# >= 3)) || test_error 'assert_mock_logs_stayed_empty requires a reference, a label and paths.'
+    local reference=${1%/*} count=${1##*/} label=$2 path held status index=0
+    local observed=false incomplete=false
+    shift 2
+    builtin test "$#" = "${count}" || test_error 'Prepared mock activity log count changed.'
+    for path in "$@"; do
+        held="${reference}/${index}"
+        if [[ ! -f ${held} || -L ${held} ]]; then
+            incomplete=true
+        else
+            if [[ ! -f ${path} || -L ${path} || ! ${path} -ef ${held} ]]; then
+                incomplete=true
+            fi
+            status=0
+            cmp -s -- "${held}" /dev/null 2>/dev/null || status=$?
+            case ${status} in
+                0) ;;
+                1) observed=true ;;
+                *) incomplete=true ;;
+            esac
+        fi
+        ((index += 1))
+    done
+    if [[ ${observed} == true ]]; then
+        if [[ ${incomplete} == true ]]; then
+            fail "${label}"$'\nTEST ERROR: A prepared mock activity log could not be verified.'
+        fi
+        fail "${label}"
+    fi
+    [[ ${incomplete} == false ]] || test_error 'A prepared mock activity log could not be verified.'
+}
+
 read_arguments() {
     local file=$1
     local output_array=$2
     local -n output_ref=${output_array}
+    # Bash character lengths must count bytes for this binary fixture protocol.
+    local LC_ALL=C
+    local argument='' recorded_size decoded_size=0
     output_ref=()
     [[ -f ${file} ]] || fail "Argument log is missing: ${file}"
     [[ -s ${file} ]] || fail "Argument log is empty: ${file}"
-    # shellcheck disable=SC2034 # Assigned through a nameref to the caller array.
-    mapfile -d '' -t output_ref <"${file}"
+    {
+        # The producer has finished. Measure and decode the same opened log.
+        recorded_size=$(stat -Lc '%s' -- /proc/self/fd/0) || fail "Cannot measure argument log: ${file}"
+        while IFS= read -r -d '' argument; do
+            # shellcheck disable=SC2034 # Return each complete argument through the nameref.
+            output_ref+=("${argument}")
+            decoded_size=$((decoded_size + ${#argument} + 1))
+        done
+    } <"${file}" || fail "Cannot open argument log: ${file}"
+    # EOF also ends a partial read. Every byte of this finished mock capture
+    # must belong to a complete NUL-terminated argument.
+    ((recorded_size > 0 && decoded_size == recorded_size)) \
+        || fail "Incomplete argument log: ${file}"
 }
 
 assert_array_contains() {
@@ -57,7 +129,7 @@ assert_array_contains() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} == "${expected}" ]] && return 0
+        builtin test "${value}" = "${expected}" && return 0
     done
     fail "${label}: missing array element: ${expected}"
 }
@@ -70,7 +142,10 @@ assert_array_contains_prefix() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} == "${expected_prefix}"* ]] && return 0
+        # Prefix removal treats the quoted operand literally, including in a multibyte locale.
+        if [[ -z ${expected_prefix} ]] || builtin test "${value#"${expected_prefix}"}" != "${value}"; then
+            return 0
+        fi
     done
 
     fail "${label}: missing array element with prefix: ${expected_prefix}"
@@ -84,14 +159,15 @@ assert_array_not_contains() {
     local value
 
     for value in "${array_ref[@]}"; do
-        [[ ${value} != "${unexpected}" ]] \
+        builtin test "${value}" != "${unexpected}" \
             || fail "${label}: unexpected array element: ${unexpected}"
     done
 }
 
 assert_diagnostic_question() {
     (($# == 3)) || return 2
-    local arguments_text=''
+    local argument
+    local -a question_texts=()
     local question_log=$1
     local expected_message=$2
     local label=$3
@@ -104,10 +180,17 @@ assert_diagnostic_question() {
         "${label} View log action"
     assert_array_contains question_arguments '--cancel-label=Close' \
         "${label} Close action"
-    arguments_text=$(printf '%s\n' "${question_arguments[@]}")
-    assert_text_contains "${arguments_text}" "${expected_message}" \
+    # The GUI emits each value-bearing question option as one --name=value
+    # argument. Only the --text value describes the body shown to the user.
+    for argument in "${question_arguments[@]}"; do
+        if builtin test "${argument#--text=}" != "${argument}"; then
+            question_texts+=("${argument#--text=}")
+        fi
+    done
+    assert_equals 1 "${#question_texts[@]}" "${label} exactly one question text"
+    assert_text_contains "${question_texts[0]}" "${expected_message}" \
         "${label} user-facing message"
-    assert_text_contains "${arguments_text}" 'Select View log to inspect' \
+    assert_text_contains "${question_texts[0]}" 'Select View log to inspect' \
         "${label} identifies the available diagnostic action"
 }
 
@@ -115,25 +198,41 @@ assert_retained_log_identity_footer() {
     (($# == 2)) || return 2
     local retained_log=$1
     local label=$2
-    local actual_footer=''
     local expected_footer=''
     local resolved_log=''
     local retained_name=''
+    local status=0
 
     resolved_log=$(realpath -e -- "${retained_log}") \
         || fail "${label}: unable to resolve retained log: ${retained_log}"
     retained_name=${resolved_log##*/}
-    printf -v expected_footer '%s\n%s\n%s\n%s\n%s\n%s' \
+    printf -v expected_footer '\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         '============================================================' \
         'Diagnostic log information' \
         '============================================================' \
         "Log file name: ${retained_name}" \
         "Log full path: ${resolved_log}" \
         '============================================================'
-    actual_footer=$(tail -n 6 -- "${retained_log}") \
-        || fail "${label}: unable to read retained-log footer."
-    assert_equals "${expected_footer}" "${actual_footer}" \
-        "${label} exact terminal identity footer"
+    # Keep every byte of the observed suffix, including NUL and the final LF.
+    python3 -IB - "${resolved_log}" "${expected_footer}" <<'PY_FOOTER' || status=$?
+import os
+import sys
+
+expected = os.fsencode(sys.argv[2])
+try:
+    with open(sys.argv[1], 'rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - len(expected)))
+        actual = stream.read(len(expected) + 1)
+except OSError:
+    raise SystemExit(2) from None
+raise SystemExit(0 if actual == expected else 1)
+PY_FOOTER
+    case ${status} in
+        0) ;;
+        1) fail "${label}: retained-log terminal identity footer differs." ;;
+        *) test_error "${label}: unable to read retained-log footer (status ${status})." ;;
+    esac
     assert_file_not_contains "${retained_log}" 'live-download-log.' \
         "${label} excludes the live temporary log"
     assert_file_not_contains "${retained_log}" 'log-snapshot.' \
@@ -144,16 +243,46 @@ assert_retained_log_identity_footer() {
         "${label} excludes the temporary GUI session"
 }
 
+count_retained_log_entries() {
+    (($# == 2)) || return 2
+    python3 -I -B - "$1" "$2" <<'PY_COUNT_LOG_ENTRIES'
+import os
+import sys
+
+directory, kind = sys.argv[1:]
+if kind not in ("published", "staging"):
+    sys.exit(2)
+try:
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # A fresh fixture may have no state directory yet.
+        print(0)
+        sys.exit(0)
+    try:
+        count = 0
+        with os.scandir(descriptor) as entries:
+            for entry in entries:
+                if kind == "published" and entry.name.startswith("download-") and entry.name.endswith(".log"):
+                    if not entry.is_file(follow_symlinks=False):
+                        raise ValueError("unexpected published entry type")
+                    count += 1
+                elif kind == "staging" and entry.name.startswith(".download-") and entry.name.endswith(".log.part"):
+                    count += 1
+    finally:
+        os.close(descriptor)
+except (OSError, ValueError):
+    print("TEST ERROR: unable to inspect retained-log entries.", file=sys.stderr)
+    sys.exit(2)
+print(count)
+PY_COUNT_LOG_ENTRIES
+}
+
 assert_no_retained_log_staging() {
     (($# == 2)) || return 2
-    local log_dir=$1
-    local label=$2
-    local staging_file=''
-
-    for staging_file in "${log_dir}"/.download-*.log.part; do
-        [[ -e ${staging_file} || -L ${staging_file} ]] || continue
-        fail "${label}: retained-log staging file remains: ${staging_file}"
-    done
+    local count
+    count=$(count_retained_log_entries "$1" staging) || return "$?"
+    [[ ${count} == 0 ]] || fail "$2: retained-log staging file remains."
 }
 
 assert_gui_profile_menu() {
@@ -172,7 +301,8 @@ assert_gui_profile_menu() {
     local selected_label=''
     local row_start=-1 row_index selected_count=0
     local config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
-    local url_file=''
+    local url_file='' prepared_logs=''
+    local -a pipeline_logs=()
     local engine_arguments_log="${TEST_ROOT}/profile-engine-arguments.bin"
     local engine_acknowledgement_log="${TEST_ROOT}/profile-engine-acknowledgement.bin"
     local file_selection_log="${TEST_ROOT}/profile-destination.bin"
@@ -198,6 +328,10 @@ assert_gui_profile_menu() {
     fi
 
     prepare_argument_log "${scenario}"
+    pipeline_logs=("${MOCK_PLAN_ARG_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"
+        "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}")
+    prepared_logs=$(capture_empty_mock_logs "${pipeline_logs[@]}") || exit "$?"
+    : >"${LIST_ARGS_LOG}"
     : >"${file_selection_log}"
     : >"${engine_arguments_log}"
     : >"${engine_acknowledgement_log}"
@@ -212,8 +346,8 @@ assert_gui_profile_menu() {
         "${GUI_UNDER_TEST}"
     read_arguments "${LIST_ARGS_LOG}" profile_arguments
     for row_index in "${!profile_arguments[@]}"; do
-        if [[ ${profile_arguments[row_index]} == TRUE ||
-            ${profile_arguments[row_index]} == FALSE ]]; then
+        if builtin test "${profile_arguments[row_index]}" = TRUE \
+            || builtin test "${profile_arguments[row_index]}" = FALSE; then
             row_start=${row_index}
             break
         fi
@@ -224,14 +358,12 @@ assert_gui_profile_menu() {
     assert_equals "${video_label}" "${profile_rows[1]}" "${label} video profile"
     assert_equals 'Audio track (native format)' "${profile_rows[3]}" "${label} audio profile"
     for row_index in 0 2; do
-        case ${profile_rows[row_index]} in
-            TRUE)
-                ((selected_count += 1))
-                selected_label=${profile_rows[row_index + 1]}
-                ;;
-            FALSE) ;;
-            *) fail "${label}: invalid radiolist selection state." ;;
-        esac
+        if builtin test "${profile_rows[row_index]}" = TRUE; then
+            ((selected_count += 1))
+            selected_label=${profile_rows[row_index + 1]}
+        elif builtin test "${profile_rows[row_index]}" != FALSE; then
+            fail "${label}: invalid radiolist selection state."
+        fi
     done
     assert_equals 1 "${selected_count}" "${label} exactly one default selection"
     if [[ ${expected_profile} == audio ]]; then
@@ -297,10 +429,8 @@ assert_gui_profile_menu() {
         "profile=${expected_profile}" "${label} real GUI profile persistence"
     [[ ! -e ${url_file%/*} && ! -L ${url_file%/*} ]] \
         || fail "${label}: the private GUI session was not cleaned up."
-    [[ ! -s ${MOCK_PLAN_ARG_LOG} &&
-        ! -s ${MOCK_ARG_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} &&
-        ! -s ${MOCK_PLAN_CALL_LOG} && ! -s ${MOCK_POST_CALL_LOG} ]] \
-        || fail "${label}: the engine sentinel started the download pipeline."
+    assert_mock_logs_stayed_empty "${prepared_logs}" \
+        "${label}: the engine sentinel started the download pipeline." "${pipeline_logs[@]}"
     assert_no_test_processes "${label}: GUI-to-engine handoff left a process"
 }
 
@@ -315,7 +445,7 @@ assert_option_value() {
     local index
 
     for ((index = 0; index < ${#array_ref[@]}; index++)); do
-        if [[ ${array_ref[index]} == "${option}" ]]; then
+        if builtin test "${array_ref[index]}" = "${option}"; then
             ((occurrence += 1))
             if ((occurrence == desired_occurrence)); then
                 ((index + 1 < ${#array_ref[@]})) \
@@ -327,6 +457,26 @@ assert_option_value() {
     done
 
     fail "${label}: occurrence ${desired_occurrence} of ${option} was not found"
+}
+
+# Other command doubles use literal argv assertions. For yt-dlp the observable
+# value can depend on later writes, a named stream, or the end of options.
+assert_ytdlp_option_value() {
+    local -n captured_argv=$1
+    local option=$2 expected=$3 label=$4 rank=${5:-1}
+    local reader=${BASH_SOURCE[0]%/*}/mock-ytdlp-options.py
+    local -a statuses
+
+    ((${#captured_argv[@]})) || fail "${label}: empty yt-dlp argument vector"
+    # Negation defers errexit until both the NUL writer and reader are checked.
+    ! printf '%s\0' "${captured_argv[@]}" | python3 -IB "${reader}" "${option}" "${expected}" "${rank}"
+    statuses=("${PIPESTATUS[@]}")
+    ((statuses[0] == 0)) || test_error "${label}: unable to transmit captured yt-dlp arguments"
+    case ${statuses[1]} in
+        0) return 0 ;;
+        1) fail "${label}: effective yt-dlp ${option} differs or is missing" ;;
+        *) test_error "${label}: unable to interpret captured yt-dlp arguments" ;;
+    esac
 }
 
 wait_for_file() {
@@ -376,35 +526,44 @@ wait_for_mock_process_to_stop() {
         if python3 -I -B - "${PROJECT_DIR}/tests/process-observer.py" \
             "${pid}" "${expected_start_time}" <<'PY_MOCK_STOP'
 import importlib.util
-from pathlib import Path
+import re
 import sys
 
 helper, pid, expected = sys.argv[1:]
 spec = importlib.util.spec_from_file_location('mock_stop_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+status = 70
 try:
-    for attempt in range(2):
-        try:
-            row = module.process_row(Path(f'/proc/{pid}/stat'))
-            break
-        except FileNotFoundError:
-            sys.exit(0)
-        except (ProcessLookupError, InterruptedError):
-            if attempt:
-                raise
-    if row['start'] != int(expected) or module.threads_are_quiescent(int(pid), row):
-        sys.exit(0)
-    sys.exit(1)
+    if re.fullmatch(r'[1-9][0-9]*', pid) is not None:
+        numeric_pid = int(pid)
+        for attempt in range(2):
+            try:
+                row = module.current_process(numeric_pid)
+                break
+            except (ProcessLookupError, InterruptedError):
+                if attempt:
+                    raise
+        # Reserve a distinct status for a confirmed live generation.
+        status = 0 if (row is None or row['start'] != int(expected)
+                       or module.threads_are_quiescent(numeric_pid, row)) else 10
 except (OSError, ValueError, IndexError):
-    sys.exit(70)
+    pass
+finally:
+    try:
+        module.close_utilities()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if status == 70 else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
+        status = 70
+sys.exit(status)
 PY_MOCK_STOP
         then
             return 0
         else
             observation_status=$?
         fi
-        ((observation_status == 1)) || fail "${label}: process observation is incomplete"
+        ((observation_status == 10)) || fail "${label}: process observation is incomplete"
         sleep 0.1
     done
 
@@ -437,8 +596,10 @@ assert_directory_empty() {
     local label=$2
     local unexpected_path=''
 
+    [[ -d ${directory} && ! -L ${directory} ]] \
+        || fail "${label}: expected a physical directory: ${directory}"
     unexpected_path=$(find "${directory}" -mindepth 1 -maxdepth 1 \
-        -print -quit)
+        -print -quit) || fail "${label}: cannot inspect directory: ${directory}"
     [[ -z ${unexpected_path} ]] \
         || fail "${label}: unexpected path remains: ${unexpected_path}"
 }
@@ -472,6 +633,7 @@ find_test_processes() {
     local -x YTDLP_ARIA2_MOCK_PROCESS_TOKEN="${YTDLP_ARIA2_MOCK_PROCESS_TOKEN:?mock process token is absent}"
     local observations=''
     local pid start_time
+    local -a next_pids=() next_identities=()
     local -a previous_identities=("${TEST_PROCESS_IDENTITIES[@]:-}")
 
     if ! observations=$(
@@ -523,14 +685,15 @@ PY_MOCK_OBSERVATION
     ); then
         return 70
     fi
-    TEST_PROCESS_PIDS=()
-    TEST_PROCESS_IDENTITIES=()
     while read -r pid start_time; do
         [[ -n ${pid} ]] || continue
         [[ ${pid} =~ ^[1-9][0-9]*$ && ${start_time} =~ ^[1-9][0-9]*$ ]] || return 70
-        TEST_PROCESS_PIDS+=("${pid}")
-        TEST_PROCESS_IDENTITIES+=("${pid}:${start_time}")
+        next_pids+=("${pid}")
+        next_identities+=("${pid}:${start_time}")
     done <<<"${observations}"
+    # A refused transcript cannot retire a previously known live generation.
+    TEST_PROCESS_PIDS=("${next_pids[@]}")
+    TEST_PROCESS_IDENTITIES=("${next_identities[@]}")
 }
 
 signal_test_processes() {
@@ -541,7 +704,6 @@ signal_test_processes() {
         "${requested_signal}" "${TEST_PROCESS_IDENTITIES[@]:-}" <<'PY_MOCK_SIGNAL'
 import importlib.util
 import os
-from pathlib import Path
 import signal
 import sys
 
@@ -550,35 +712,48 @@ token = os.environ['YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
 spec = importlib.util.spec_from_file_location('mock_signal_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + token.encode()
+marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.fsencode(token)
 failed = False
-for identity in identities:
-    if not identity:
-        continue
-    pid, start = map(int, identity.split(':'))
-    descriptor = None
+try:
+    for identity in identities:
+        if not identity:
+            continue
+        pid, start = map(int, identity.split(':'))
+        descriptor = None
+        try:
+            try:
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            row = module.current_process(pid)
+            if row is None or row['start'] != start or module.threads_are_quiescent(pid, row):
+                continue
+            # A numeric identity alone never authorizes rescue of an unmarked task.
+            if not module.token_process_is_live(pid, marker):
+                if module.same_process(pid, row):
+                    failed = True
+                continue
+            if not module.same_process(pid, row):
+                continue
+            try:
+                signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
+            except ProcessLookupError:
+                pass
+        except (OSError, ValueError, IndexError):
+            failed = True
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    if failed:
+        print('FAIL: mock rescue could not authenticate every live identity.', file=sys.stderr)
+finally:
     try:
-        descriptor = os.pidfd_open(pid)
-        row = module.process_row(Path(f'/proc/{pid}/stat'))
-        if row['start'] != start or module.threads_are_quiescent(pid, row):
-            continue
-        # A numeric identity alone never authorizes rescue of an unmarked task.
-        if not module.token_process_is_live(pid, marker):
-            if module.same_process(pid, row):
-                failed = True
-            continue
-        if not module.same_process(pid, row):
-            continue
-        signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + requested))
-    except (FileNotFoundError, ProcessLookupError):
-        pass
-    except (OSError, ValueError, IndexError):
+        module.close_utilities()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if failed else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
         failed = True
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 if failed:
-    print('FAIL: mock rescue could not authenticate every live identity.', file=sys.stderr)
     sys.exit(70)
 PY_MOCK_SIGNAL
 }
@@ -721,19 +896,9 @@ cleanup_test_root() {
     exit "${status}"
 }
 
-count_logs() (
-    local log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
-    local -a logs=()
-
-    if [[ ! -d ${log_dir} ]]; then
-        printf '0\n'
-        return 0
-    fi
-
-    shopt -s nullglob
-    logs=("${log_dir}"/download-*.log)
-    printf '%d\n' "${#logs[@]}"
-)
+count_logs() {
+    count_retained_log_entries "${XDG_STATE_HOME}/yt-dlp-aria2-downloader" published
+}
 
 test_mock_cleanup_owner_guard() {
     printf '%s\n' 'Mock scenario: cleanup-owner-guard'

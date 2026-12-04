@@ -34,6 +34,7 @@ ITERATION_LOGS=()
 ITERATION_COMPLETIONS=()
 ITERATION_STARTS=()
 ITERATION_ENDS=()
+ITERATION_CLOCK_STATUSES=()
 ITERATION_STATUSES=()
 SLOT_ITERATIONS=()
 
@@ -63,7 +64,7 @@ normalize_count() {
     local output_name=$4
     local normalized_value
 
-    if [[ ! ${raw_value} =~ ^0*([0-9]{1,3})$ ]]; then
+    if [[ ! ${raw_value} =~ ^0*([0123456789]{1,3})$ ]]; then
         printf 'Error: %s must be an integer from 1 through %d: %s\n' \
             "${label}" "${maximum}" "${raw_value}" >&2
         return 2
@@ -136,6 +137,8 @@ parse_arguments() {
     normalize_count "${raw_runs}" 100 'repetition count' RUNS
     normalize_count "${raw_jobs}" 32 'repetition concurrency' JOBS
     ((JOBS <= RUNS)) || JOBS=${RUNS}
+    # Count UTF-8 characters consistently and restore the caller’s locale on return.
+    local LC_ALL=C.UTF-8
     if [[ -z ${LABEL} || ${LABEL} == *$'\n'* || ${LABEL} == *$'\r'* ||
         ${#LABEL} -gt 160 ]]; then
         printf 'Error: --label must be one non-empty line of at most 160 characters.\n' >&2
@@ -145,19 +148,6 @@ parse_arguments() {
         printf 'Error: no qualification command was provided after --.\n' >&2
         return 2
     fi
-}
-
-cleanup() {
-    local status=$?
-    local signal_name=TERM
-
-    # Monitor mode can deliver terminal INT only to a foreground utility.
-    # Bash then exits 130 without dispatching our INT trap.
-    trap '' HUP INT TERM
-    trap - EXIT
-    ((status != 130)) || signal_name=INT
-    test_runner_cleanup "${signal_name}"
-    exit "${status}"
 }
 
 start_iteration() {
@@ -193,10 +183,14 @@ collect_iteration() {
     [[ -n ${completed_slot} ]] || return "${status}"
     iteration=${SLOT_ITERATIONS[${completed_slot}]}
     # Missing completion metadata falls back to the observed reap time.
+    ITERATION_CLOCK_STATUSES[iteration]=0
     # shellcheck disable=SC2310
     if ! test_runner_read_completion \
         "${ITERATION_COMPLETIONS[${iteration}]}" end_ms; then
-        end_ms=$(test_runner_now_ms)
+        end_ms=$(test_runner_now_ms) || {
+            ITERATION_CLOCK_STATUSES[iteration]=$?
+            end_ms=''
+        }
     fi
     ITERATION_ENDS[iteration]=${end_ms}
     ITERATION_STATUSES[iteration]=${status}
@@ -205,31 +199,26 @@ collect_iteration() {
 
 report_iterations() {
     local iteration
-    local duration
     local status=0
     local first_failure=0
+    local report_failure=0
+    local elapsed_ms
 
     for ((iteration = 1; iteration <= RUNS; iteration++)); do
         status=${ITERATION_STATUSES[${iteration}]}
-        test_runner_format_duration \
-            "$((ITERATION_ENDS[iteration] - ITERATION_STARTS[iteration]))" \
-            duration
-        printf '\n=== %s %d/%d ===\n' "${LABEL}" "${iteration}" "${RUNS}"
-        cat -- "${ITERATION_LOGS[${iteration}]}"
-        if ((status == 0)); then
-            printf '%s %d/%d: PASS (%s)\n' \
-                "${LABEL}" "${iteration}" "${RUNS}" "${duration}"
-        else
-            printf '%s %d/%d: FAIL (status %d, %s)\n' \
-                "${LABEL}" "${iteration}" "${RUNS}" "${status}" "${duration}" >&2
-            ((first_failure != 0)) || first_failure=${status}
+        elapsed_ms=''
+        if [[ -n ${ITERATION_ENDS[iteration]} ]]; then
+            elapsed_ms=$((ITERATION_ENDS[iteration] - ITERATION_STARTS[iteration]))
         fi
-        rm -f -- \
-            "${ITERATION_LOGS[${iteration}]}" \
-            "${ITERATION_COMPLETIONS[${iteration}]}"
+        test_runner_report_result \
+            "${LABEL} ${iteration}/${RUNS}" "${status}" \
+            "${elapsed_ms}" \
+            "${ITERATION_LOGS[${iteration}]}" "${ITERATION_COMPLETIONS[${iteration}]}" \
+            first_failure report_failure "${ITERATION_CLOCK_STATUSES[iteration]}"
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_repetitions() {
@@ -267,7 +256,7 @@ main() {
         }
     done
 
-    trap cleanup EXIT
+    trap test_runner_exit_cleanup EXIT
     trap 'test_runner_handle_signal HUP 129' HUP
     trap 'test_runner_handle_signal INT 130' INT
     trap 'test_runner_handle_signal TERM 143' TERM

@@ -10,6 +10,7 @@ local FFmpeg round trips protect the source-to-MKV text and timestamp contract.
 from __future__ import annotations
 
 import copy
+import errno
 import importlib.util
 import os
 import shutil
@@ -199,6 +200,25 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(SUBS.SubtitleError, "zero byte"):
             SUBS.parse_webvtt(b"WEBVTT\n\n\0")
 
+        first = b"00:00.000 --> 00:01.000\nfirst"
+        second = b"00:01.000 --> 00:02.000\nsecond"
+        vtt = b"WEBVTT\n\n"
+        srt = b"1\n00:00:00,000 --> 00:00:01,000\nfirst"
+        with mock.patch.object(SUBS, "MAX_CUES", 1):
+            one = SUBS.parse_webvtt(vtt + first)
+            two = SUBS.parse_webvtt(vtt + second)
+            self.assertEqual([cue["text"] for cue in one["cues"]], ["first"])
+            self.assertEqual([cue["text"] for cue in SUBS.parse_srt(srt)], ["first"])
+            assembled, _timeline = SUBS.normalize_fragments([one])
+            self.assertEqual([cue["text"] for cue in assembled], ["first"])
+
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle has too many cues$"):
+                SUBS.parse_webvtt(vtt + first + b"\n\n" + second)
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^SRT exceeds the cue limit$"):
+                SUBS.parse_srt(srt + b"\n\n2\n00:00:01,000 --> 00:00:02,000\nsecond")
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle assembled cue count exceeds the limit$"):
+                SUBS.normalize_fragments([one, two])
+
     def test_no_map_and_late_first_cue_are_not_shifted(self):
         cues, timeline = SUBS.normalize_fragments([SUBS.parse_webvtt(VTT)])
         self.assertEqual(cues[0]["start_ms"], 46080)
@@ -289,13 +309,11 @@ class ParserTests(unittest.TestCase):
 
 class ConversionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
-        self.directory = Path(self.temp.name)
+        temporary = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
         self.plan, self.expected = sample_plan()
         SUBS.write_private_bytes(self.directory / "source.fr.vtt", VTT)
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def fake_ffmpeg(self, mode):
         path = self.directory / "ffmpeg-fixture"
@@ -317,6 +335,179 @@ else:
         path.write_text(script)
         path.chmod(0o700)
         return str(path)
+
+    def test_private_read_and_conversion_retain_primary_close_fault(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "input"
+            source.write_bytes(b"WEBVTT")
+            source.chmod(0o600)
+            real_open, real_close = os.open, os.close
+            for operation in ("read", "conversion-close", "open-error", "conversion-error", "timeout"):
+                with self.subTest(operation=operation):
+                    destination = source.with_name(operation)
+                    if operation == "open-error":
+                        destination.touch()
+                    owned, attempts = [], []
+                    first = OSError(errno.EIO, "post-close failure")
+
+                    def opening(path, *args, **kwargs):
+                        fd = real_open(path, *args, **kwargs)
+                        if path in (source, source.name, destination, temporary):
+                            owned.append(fd)
+                        return fd
+
+                    def closing(fd):
+                        if fd not in owned:
+                            return real_close(fd)
+                        attempts.append(fd)
+                        real_close(fd)
+                        raise first if len(attempts) == 1 else OSError(errno.EBADF, "secondary close failure")
+
+                    try:
+                        with (mock.patch.object(os, "open", side_effect=opening),
+                              mock.patch.object(os, "close", side_effect=closing),
+                              self.assertRaises((OSError, SUBS.SubtitleError)) as caught):
+                            if operation == "read":
+                                with mock.patch.object(TRACKS, "private_parent",
+                                                       side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
+                                    SUBS.read_private_bytes(source)
+                            elif operation == "timeout":
+                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)) as run:
+                                    SUBS.ffmpeg_convert("/usr/bin/true", source, destination)
+                            else:
+                                binary = str(source.with_name("absent")) if operation == "conversion-error" else "/usr/bin/true"
+                                SUBS.ffmpeg_convert(binary, source, destination)
+                        if operation == "timeout":
+                            self.assertIsInstance(caught.exception, SUBS.SubtitleError)
+                            self.assertEqual(str(caught.exception), "Subtitle conversion exceeded its deadline")
+                            run.assert_called_once()
+                            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                            self.assertEqual(len(owned), 2)
+                            self.assertEqual(run.call_args.kwargs["pass_fds"], tuple(owned))
+                        elif operation in ("open-error", "conversion-error"):
+                            self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
+                        else:
+                            self.assertIs(caught.exception, first)
+                        self.assertCountEqual(attempts, owned)
+                    finally:
+                        for fd in set(owned) - set(attempts):
+                            real_close(fd)
+
+    def test_controlled_preparation_refuses_an_existing_output(self):
+        target = self.directory / "prepared.fr.srt"
+        stale = b"1\n00:00:00,000 --> 00:00:01,000\nold text\n\n"
+        SUBS.write_private_bytes(target, stale)
+        before = target.stat()
+        actual_cues = SUBS.normalized_cues(SUBS.parse_webvtt(VTT)["cues"])
+        self.assertNotEqual(SUBS.parse_srt(stale), actual_cues)
+        with mock.patch.object(SUBS, "ffmpeg_capability", wraps=SUBS.ffmpeg_capability) as capability:
+            with self.assertRaises(FileExistsError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        capability.assert_called_once()
+        self.assertEqual((refused.exception.errno, refused.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(target.read_bytes(), stale)
+        after = target.stat()
+        self.assertEqual((after.st_dev, after.st_ino, after.st_mtime_ns),
+                         (before.st_dev, before.st_ino, before.st_mtime_ns))
+
+
+    @staticmethod
+    def close_test_fds(owned, close):
+        while owned:
+            close(owned.pop())
+
+    def test_private_write_keeps_create_refusal_on_parent_close_error(self):
+        target = self.directory / "existing"
+        target.write_bytes(b"untouched")
+        parent = os.open(self.directory, os.O_DIRECTORY)
+        real_open, real_close = os.open, os.close
+        owned = {parent}
+        self.addCleanup(self.close_test_fds, owned, real_close)
+        refusals = []
+        attempts = []
+
+        def opening(*args, **kwargs):
+            try:
+                return real_open(*args, **kwargs)
+            except FileExistsError as error:
+                refusals.append(error)
+                raise
+
+        def closing(fd):
+            attempts.append(fd)
+            real_close(fd)
+            owned.remove(fd)
+            raise OSError(errno.EIO, "secondary")
+
+        with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+              mock.patch.object(os, "open", side_effect=opening),
+              mock.patch.object(os, "close", side_effect=closing),
+              self.assertRaises(OSError) as caught):
+            SUBS.write_private_bytes(target, b"new")
+        self.assertEqual(len(refusals), 1)
+        self.assertIs(caught.exception, refusals[0])
+        self.assertEqual((caught.exception.errno, caught.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(attempts, [parent])
+        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(caught.exception, "__notes__", ())))
+        with self.assertRaises(OSError) as closed:
+            os.fstat(parent)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
+    def test_private_write_observes_short_zero_and_failed_progress(self):
+        for mode in ("short", "zero", "error"):
+            with self.subTest(mode=mode):
+                target = self.directory / mode
+                source = b"abcdef"
+                first = OSError(errno.ENOSPC, "write refused")
+                real_write, real_close = os.write, os.close
+                parent = os.open(self.directory, os.O_DIRECTORY)
+                owned = {parent}
+                self.addCleanup(self.close_test_fds, owned, real_close)
+                writes, attempts = [], []
+
+                def write(fd, data):
+                    owned.add(fd)
+                    writes.append((fd, bytes(data)))
+                    if len(writes) == 1:
+                        return real_write(fd, data[:2])
+                    if mode == "zero":
+                        return 0
+                    if mode == "error":
+                        raise first
+                    return real_write(fd, data)
+
+                def close(fd):
+                    real_close(fd)
+                    owned.remove(fd)
+                    attempts.append(fd)
+                    if fd != parent:
+                        if mode == "error":
+                            raise OSError(errno.EIO, "secondary")
+
+                with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+                      mock.patch.object(os, "write", side_effect=write),
+                      mock.patch.object(os, "close", side_effect=close)):
+                    if mode == "short":
+                        SUBS.write_private_bytes(target, source)
+                    elif mode == "zero":
+                        with self.assertRaisesRegex(SUBS.SubtitleError, "^Prepared subtitle write made no progress$"):
+                            SUBS.write_private_bytes(target, source)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            SUBS.write_private_bytes(target, source)
+                        self.assertIs(caught.exception, first)
+                        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(first, "__notes__", ())))
+                self.assertEqual([data for _, data in writes], [source, source[2:]])
+                fd = writes[0][0]
+                self.assertEqual([number for number, _ in writes], [fd, fd])
+                self.assertNotEqual(fd, parent)
+                self.assertEqual(attempts, [fd, parent])
+                for number in (fd, parent):
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(number)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(target.read_bytes(), source if mode == "short" else source[:2])
 
     def test_zero_exit_empty_srt_is_not_success(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
@@ -395,8 +586,41 @@ else:
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
         self.prepare_hls([first], first, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")
-        with self.assertRaises(FileNotFoundError):
-            SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        missing = self.directory / "source.fr.vtt.part-Frag2"
+        ffmpeg = self.fake_ffmpeg("empty")
+        fixture = self.directory.stat()
+        failed_parents = set()
+        parent_errors = []
+        original_open = os.open
+
+        def observe_open(path, flags, *args, dir_fd=None):
+            try:
+                return original_open(path, flags, *args, dir_fd=dir_fd)
+            except FileNotFoundError as error:
+                target = Path(os.fsdecode(path))
+                if target.name == missing.name and error.errno == errno.ENOENT:
+                    try:
+                        parent = os.stat(target.parent, dir_fd=dir_fd)
+                    except OSError as inspection:
+                        parent_errors.append(inspection.errno)
+                    else:
+                        failed_parents.add((parent.st_dev, parent.st_ino))
+                raise
+
+        with (mock.patch.object(SUBS, "read_private_bytes", wraps=SUBS.read_private_bytes) as reader,
+              mock.patch.object(os, "open", observe_open)):
+            with self.assertRaises(FileNotFoundError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=ffmpeg)
+        reader.assert_any_call(missing)
+        self.assertEqual(refused.exception.errno, errno.ENOENT)
+        reported = Path(os.fsdecode(refused.exception.filename))
+        self.assertEqual(reported.name, missing.name)
+        if reported != Path(missing.name):
+            self.assertTrue(reported.is_absolute() and os.path.samestat(fixture, reported.parent.stat()))
+        self.assertEqual(parent_errors, [], "Could not identify the missing fragment's directory")
+        self.assertEqual(failed_parents, {(fixture.st_dev, fixture.st_ino)})
+        self.assertTrue(os.path.samestat(fixture, self.directory.stat(follow_symlinks=False)))
+        self.assertNotIn("prepared.fr.srt", os.listdir(self.directory))
 
     def test_aggregate_byte_limit_is_checked_before_parsing_next_fragment(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")

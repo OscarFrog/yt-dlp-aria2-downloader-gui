@@ -36,18 +36,20 @@ spec.loader.exec_module(observer)
 
 @contextmanager
 def denied_procfs_enumeration(error):
-    """Inject failures at the public OS operations used to enumerate /proc."""
+    """Expose whether this scope reached the denied /proc enumeration."""
+    attempted = mock.Mock(name='procfs enumeration')
     with ExitStack() as stack:
         for name in ('scandir', 'listdir'):
             original = getattr(os, name)
 
             def denied(path='.', original=original):
                 if not isinstance(path, int) and os.fspath(path) == '/proc':
+                    attempted()
                     raise error
                 return original(path)
 
             stack.enter_context(mock.patch.object(os, name, side_effect=denied))
-        yield
+        yield attempted
 
 
 class DisplayReadinessTests(unittest.TestCase):
@@ -119,23 +121,1224 @@ class DisplayReadinessTests(unittest.TestCase):
 
     def test_display_number_rejects_incomplete_and_invalid_frames(self):
         read_number = self.helper().read_display_number
-        for payload in (b'', b'17', b'not-a-number\n', b'1' * 33 + b'\n'):
+        for payload in (b'', b'17', b'not-a-number\n', b'1' * 33 + b'\n',
+                        b' 17\n', b'17\t\n', b'17\r\n'):
             with self.subTest(payload=payload):
                 reader, writer = os.pipe()
                 try:
                     os.write(writer, payload)
                     os.close(writer)
                     writer = None
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaisesRegex(RuntimeError, r'^Invalid dedicated Xwayland display$'):
                         read_number(reader)
                 finally:
                     os.close(reader)
                     if writer is not None:
                         os.close(writer)
 
+    def test_complete_display_number_survives_writer_exit(self):
+        read_number = self.helper().read_display_number
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as source:
+            with os.fdopen(writer, 'wb') as producer:
+                self.assertEqual(producer.write(b'17\n'), 3)
+            self.assertEqual(read_number(source.fileno()), b'17')
+
 
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
+
+    def test_subreaper_refusal_stops_process_fixture_admission(self):
+        with mock.patch.object(ctypes, 'CDLL') as library, \
+                mock.patch.object(ctypes, 'get_errno', return_value=errno.EPERM), \
+                mock.patch.object(tempfile, 'TemporaryDirectory') as workspace:
+            library.return_value.prctl.return_value = -1
+            with self.assertRaises(PermissionError) as caught:
+                ProcessTests().setUp()
+        self.assertEqual(caught.exception.errno, errno.EPERM)
+        library.assert_called_once_with(None, use_errno=True)
+        library.return_value.prctl.assert_called_once_with(36, 1, 0, 0, 0)
+        workspace.assert_not_called()
+
+    def test_capability_probe_restores_mask_and_preserves_first_failure(self):
+        module = ProcessTests.supervisor_module()
+        command = ['supervisor', '--check-capabilities']
+        target = Path('/fixture/101/stat')
+        row = ['S', '0', '101', '101', *(['0'] * 15), '14']
+        old_mask = {signal.SIGUSR1}
+        blocked = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        for mode in ('nominal', 'send-close', 'close', 'close-restore',
+                     'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
+                     'send-reap-close-restore', 'supervise-send-close',
+                     'send-kill-close-restore', 'kill', 'interrupt-restore',
+                     'send-interrupt-restore', 'interrupt-send-close',
+                     'child-complete', 'child-interrupted'):
+            with self.subTest(mode=mode), ExitStack() as patches:
+                events = []
+                denied = PermissionError(errno.EACCES, 'private probe marker')
+                close_fault = OSError(errno.EIO, 'private close marker')
+                restore_fault = OSError(errno.EINVAL, 'private mask marker')
+                reap_fault = OSError(errno.ECHILD, 'private reap marker')
+                kill_fault = OSError(errno.EPERM, 'private kill marker')
+                interrupt = KeyboardInterrupt()
+                child = mode.startswith('child-')
+                interrupted_restore = mode in ('interrupt-restore', 'send-interrupt-restore')
+
+                def operation(name, expected, value=None, error=None):
+                    def call(*args):
+                        self.assertEqual(args, expected, name)
+                        events.append(name)
+                        if error is not None:
+                            raise error
+                        return value
+                    return call
+
+                def mask(how, values):
+                    if how == signal.SIG_BLOCK:
+                        return operation('block', (blocked,), old_mask)(values)
+                    self.assertEqual(how, signal.SIG_SETMASK)
+                    self.assertIs(values, old_mask)
+                    return operation('restore', (old_mask,), error=(
+                        interrupt if interrupted_restore else restore_fault if 'restore' in mode else None))(values)
+
+                def send(descriptor, number):
+                    return operation(f'send-{int(number)}', (912, number), error=(
+                        interrupt if mode == 'interrupt-send-close' and number == 0 else
+                        denied if number == 0 and 'send' in mode else None))(descriptor, number)
+
+                def waitid(kind, pid, options):
+                    self.assertEqual((kind, pid), (os.P_PID, 813))
+                    replies = {os.WSTOPPED | os.WNOWAIT: SimpleNamespace(si_code=os.CLD_STOPPED),
+                               os.WEXITED | os.WNOHANG | os.WNOWAIT: None,
+                               os.WEXITED | os.WNOWAIT: SimpleNamespace()}
+                    events.append('waitid')
+                    return replies[options]
+
+                # Only these process APIs exist on the injected modules.
+                fake_os = SimpleNamespace(
+                    getpid=lambda: 101, fork=operation('fork', (), 0 if child else 813,
+                                                      denied if 'fork' in mode else None),
+                    pidfd_open=operation('open', (813,), 912),
+                    kill=operation('kill', (813, signal.SIGKILL), error=kill_fault if 'kill' in mode else None),
+                    waitpid=operation('reap', (813, 0), (813, 0), reap_fault if 'reap' in mode else None),
+                    waitid=waitid,
+                    close=operation('close', (912,), error=close_fault if 'close' in mode else None),
+                    waitstatus_to_exitcode=os.waitstatus_to_exitcode,
+                    **{name: getattr(os, name) for name in
+                       ('P_PID', 'WEXITED', 'WSTOPPED', 'WNOWAIT', 'WNOHANG', 'CLD_STOPPED')})
+                fake_signal = SimpleNamespace(
+                    pthread_sigmask=mask, pidfd_send_signal=send,
+                    **{name: getattr(signal, name) for name in
+                       ('SIG_BLOCK', 'SIG_SETMASK', 'SIGHUP', 'SIGINT', 'SIGTERM',
+                        'SIGCONT', 'SIGKILL', 'SIGSTOP')})
+                patches.enter_context(mock.patch.object(module, 'os', fake_os))
+                patches.enter_context(mock.patch.object(module, 'signal', fake_signal))
+                patches.enter_context(mock.patch.object(module, 'process_paths', return_value=[target]))
+                patches.enter_context(mock.patch.object(module, 'process_stat', return_value=row))
+                read = patches.enter_context(mock.patch.object(Path, 'read_text', autospec=True,
+                                                               return_value=''))
+                if child:
+                    exit_status = 1 if mode == 'child-interrupted' else 0
+                    terminated = SystemExit(exit_status)
+                    fake_os._exit = operation('exit', (exit_status,), error=terminated)
+                    sleep = operation('sleep', (2,), error=interrupt if exit_status else None)
+                    patches.enter_context(mock.patch.object(module, 'time', SimpleNamespace(sleep=sleep)))
+                    # The mock never exits this Python interpreter.
+                    with self.assertRaises((SystemExit, KeyboardInterrupt)) as stopped:
+                        module.check_capabilities()
+                    self.assertEqual(events, ['block', 'fork', 'sleep', 'exit'])
+                    self.assertIs(stopped.exception, terminated)
+                    continue
+                if 'interrupt' in mode:
+                    patches.enter_context(mock.patch.object(sys, 'argv', command))
+                    output = patches.enter_context(redirect_stderr(io.StringIO()))
+                    with self.assertRaises((OSError, KeyboardInterrupt)) as interrupted:
+                        module.main()
+                elif mode.startswith(('cli', 'supervise')):
+                    patches.enter_context(mock.patch.object(sys, 'argv', command))
+                    output = patches.enter_context(redirect_stderr(io.StringIO()))
+                    status = module.main() if mode.startswith('cli') else module.supervise(['unstarted'], 1, .1)
+                    self.assertEqual(status, 69)
+                elif mode == 'nominal':
+                    self.assertIsNone(module.check_capabilities())
+                else:
+                    with self.assertRaises(OSError) as caught:
+                        module.check_capabilities()
+
+                read.assert_called_once_with(Path('/proc/101/task/101/children'))
+                expected = ['block', 'fork']
+                if 'fork' not in mode:
+                    expected.extend(('open', 'send-0'))
+                    if 'send' not in mode:
+                        expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
+                                         f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
+                                         'waitid'))
+                    expected.append('kill')
+                    if 'kill' not in mode:
+                        expected.append('reap')
+                    expected.append('close')
+                with self.subTest(observation='owned cleanup phases and injections'):
+                    self.assertEqual(events, expected + ['restore'])
+                if 'interrupt' in mode:
+                    self.assertIs(interrupted.exception, interrupt)
+                    self.assertEqual(output.getvalue(), '')
+                    if mode == 'send-interrupt-restore':
+                        self.assertIs(interrupt.__context__, denied)
+                        self.assertTrue(interrupt.__suppress_context__)
+                    elif mode == 'interrupt-send-close':
+                        self.assertEqual(interrupt.__notes__, ['capability probe pidfd close failed'])
+                elif mode.startswith(('cli', 'supervise')):
+                    self.assertEqual(output.getvalue(),
+                                     'Error: required Linux process supervision capabilities are unavailable. '
+                                     f'cause=PermissionError errno={errno.EACCES}\n')
+                elif mode != 'nominal':
+                    if 'fork' in mode or 'send' in mode:
+                        primary = denied
+                    elif 'kill' in mode:
+                        primary = kill_fault
+                    elif 'close' in mode:
+                        primary = close_fault
+                    else:
+                        primary = restore_fault
+                    self.assertIs(caught.exception, primary)
+                    notes = []
+                    if ('reap' in mode or 'kill' in mode) and primary is not kill_fault:
+                        notes.append('capability probe child retirement failed')
+                    if 'send' in mode and 'close' in mode:
+                        notes.append('capability probe pidfd close failed')
+                    if 'restore' in mode and primary is not restore_fault:
+                        notes.append('capability probe mask restore failed')
+                    self.assertEqual(getattr(primary, '__notes__', []), notes)
+
+    def test_session_presence_requires_a_valid_identity_for_each_census_row(self):
+        module = ProcessTests.supervisor_module()
+        anchor, other = Path('/fixture/101/stat'), Path('/fixture/102/stat')
+        anchor_row = ['Z', '1', '101', '101', *(['0'] * 15), '14']
+        foreign = ['S', '1', '102', '102', *(['0'] * 15), '15']
+        sentinel = ['R', '0', '-1', '-1', *(['0'] * 15), '15']
+        cases = {
+            'foreign': ([foreign, foreign], False),
+            'namespace-zero': ([['S', '0', '0', '0', *foreign[4:]]] * 2, False),
+            'terminal-sentinel': ([sentinel] * 2, True),
+            'sentinel-in-second-scan': ([foreign, sentinel], True),
+            'negative-session': ([[*foreign[:3], '-2', *foreign[4:]]] * 2, True),
+            'missing-start': ([foreign[:4]] * 2, True),
+            'invalid-start': ([[*foreign[:19], 'invalid']] * 2, True),
+        }
+        for case, (rows, must_wait) in cases.items():
+            with self.subTest(case=case):
+                consumed, anchor_events = [], []
+                def read(path):
+                    if path == anchor:
+                        anchor_events.append(("read", anchor_row[19]))
+                        return anchor_row
+                    self.assertEqual(path, other)
+                    self.assertLess(len(consumed), len(rows), 'unexpected extra census read')
+                    value = rows[len(consumed)]
+                    consumed.append(value)
+                    return value
+                def quiescent(pid, start):
+                    self.assertEqual((pid, start), ('101', '14'))
+                    anchor_events.append(('quiescent', start))
+                    return True
+                with (mock.patch.object(module, 'process_paths', return_value=[anchor, other]),
+                      mock.patch.object(module, 'process_stat', side_effect=read),
+                      mock.patch.object(module, 'process_quiescent', side_effect=quiescent)):
+                    observed = module.session_alive(101)
+                self.assertTrue(consumed, 'the controlled foreign row was never reached')
+                if case == 'sentinel-in-second-scan' or not must_wait:
+                    self.assertEqual(consumed, rows, 'the second census was never reached')
+                if not must_wait:
+                    self.assertEqual(anchor_events, [('read', '14'), ('quiescent', '14')] * 2,
+                                     'absence requires both observations of the pinned generation')
+                self.assertEqual(observed, must_wait, 'malformed census must keep the owner waiting')
+
+    def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
+        module = ProcessTests.hls_witness_module()
+        for phase in ('credentials', 'observation', 'blocking', 'wrong-peer', 'accepted'):
+            with self.subTest(phase=phase), tempfile.TemporaryFile() as owned:
+                witness = module.CancellationWitness.__new__(module.CancellationWitness)
+                witness.listener = mock.Mock()
+                witness.connection = None
+                witness.server_pid, witness.server_start = 101, 9
+                witness.request_time = None
+                connection = mock.Mock()
+                descriptor = owned.fileno()
+                witness.listener.accept.return_value = (connection, None)
+                first = OSError(errno.EACCES, 'private peer fixture')
+                second = OSError(errno.EIO, 'private close fixture')
+                peer = 202 if phase == 'wrong-peer' else 101
+                connection.getsockopt.return_value = module.struct.pack('3i', peer, 1, 1)
+                if phase == 'credentials':
+                    connection.getsockopt.side_effect = first
+                if phase == 'blocking':
+                    connection.setblocking.side_effect = first
+                connection.recv.side_effect = BlockingIOError()
+
+                def close():
+                    owned.close()
+                    if phase != 'accepted':
+                        raise second
+
+                connection.close.side_effect = close
+                who = mock.Mock(return_value={'start': 9}, side_effect=first if phase == 'observation' else None)
+                with mock.patch.object(module, 'identity', who):
+                    if phase == 'accepted':
+                        self.assertFalse(witness.ready())
+                        self.assertIs(witness.connection, connection)
+                        connection.close.assert_not_called()
+                        connection.recv.assert_called_once_with(64)
+                        witness.connection.close()
+                    else:
+                        with self.assertRaises((OSError, AssertionError)) as caught:
+                            witness.ready()
+                        if phase == 'wrong-peer':
+                            self.assertIs(type(caught.exception), AssertionError)
+                            self.assertEqual(str(caught.exception), 'HLS retry barrier has an unexpected peer')
+                        else:
+                            self.assertIs(caught.exception, first)
+                        self.assertEqual(getattr(caught.exception, '__notes__', []),
+                                         [f'HLS cleanup also failed (unadmitted connection, errno {errno.EIO})'])
+                        self.assertIsNone(witness.connection)
+                        connection.recv.assert_not_called()
+                witness.listener.accept.assert_called_once_with()
+                connection.getsockopt.assert_called_once_with(
+                    module.socket.SOL_SOCKET, module.socket.SO_PEERCRED, module.struct.calcsize('3i'))
+                self.assertEqual(who.call_args_list, [] if phase == 'credentials' else [mock.call(peer)])
+                self.assertEqual(connection.setblocking.call_args_list,
+                                 [mock.call(False)] if phase in ('blocking', 'accepted') else [])
+                connection.close.assert_called_once_with()
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(descriptor)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_native_boolean_verdicts_require_the_exact_wire_type(self):
+        module = ProcessTests.hls_witness_module()
+        native = module.observer
+        channel = native._Connection.__new__(native._Connection)
+        channel.lock = native.threading.Lock()
+        channel.process = mock.Mock()
+
+        @contextmanager
+        def reply(command, value):
+            channel.process.reset_mock()
+            channel.process.stdout.readline.return_value = json.dumps({'ok': value}).encode() + b'\n'
+            yield
+            channel.process.stdin.write.assert_called_once_with(command.encode('ascii') + b'\n')
+            channel.process.stdin.flush.assert_called_once_with()
+            channel.process.stdout.readline.assert_called_once()
+
+        commands = ('TOKEN 27 41', 'QUIESCENT 27 5', 'REGISTER 27 5', 'ROOT 27 5', 'CHILD 27 5')
+        acknowledgements = ('INIT 41 0', 'LEAF fixture')
+        for command in (*commands, *acknowledgements):
+            for invalid in (None, 0, 1, 'false', [], {}):
+                with self.subTest(command=command, payload=type(invalid).__name__, value=invalid), reply(command, invalid):
+                    with self.assertRaises(native.ObservationError) as caught:
+                        channel.request(command)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+            with self.subTest(command=command, value=True), reply(command, True):
+                self.assertIs(channel.request(command), True)
+            with self.subTest(command=command, value=False), reply(command, False):
+                if command in commands:
+                    self.assertIs(channel.request(command), False)
+                else:
+                    with self.assertRaises(native.ObservationError) as caught:
+                        channel.request(command)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'protocol'))
+
+        row = dict(state='S', start=5, parent=1, group=27, session=27)
+        witness = module.CancellationWitness.__new__(module.CancellationWitness)
+        witness.records, witness.descriptors = {}, {}
+        witness.descendants_at_signal = ((27, 5),)
+        witness.sample = mock.Mock(return_value={})
+        with mock.patch.object(module, 'identity', return_value=row) as identity, \
+                mock.patch.object(native, '_utility', return_value=channel):
+            for value, expected in ((False, False), (True, True), ('false', None)):
+                with self.subTest(verdict=value), reply('QUIESCENT 27 5', value):
+                    identity.reset_mock()
+                    if expected is None:
+                        with self.assertRaises(native.ObservationError) as refusal:
+                            witness.quiescent()
+                        self.assertEqual((refusal.exception.errno, refusal.exception.origin), (errno.EIO, 'protocol'))
+                    else:
+                        self.assertIs(witness.quiescent(), expected)
+                    identity.assert_called_once_with(27)
+
+    def test_hls_cancellation_requires_observed_absence_of_publication(self):
+        module = ProcessTests.hls_witness_module()
+        for case in ('clear', 'result', 'dangling-result', 'media', 'result-unreadable', 'output-unreadable', 'output-partial', 'missing-output'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                witness = module.CancellationWitness.__new__(module.CancellationWitness)
+                witness.completed = False
+                witness.consumer = (72, 4)
+                witness.descendants_at_signal = (witness.consumer,)
+                witness.quiescent = mock.Mock(return_value=True)
+                witness.result = root / 'result'
+                witness.output = root / 'output'
+                if case != 'missing-output':
+                    witness.output.mkdir(mode=0o700)
+                if case in ('result', 'result-unreadable'):
+                    witness.result.write_bytes(b'fixture result')
+                if case == 'dangling-result':
+                    witness.result.symlink_to('absent-fixture')
+                if case in ('media', 'output-unreadable', 'output-partial'):
+                    (witness.output / 'final.mkv').write_bytes(b'fixture media')
+                if case == 'output-partial':
+                    (witness.output / 'first.partial').touch()
+                saved, missing = root / 'saved', root / 'missing'
+                saved.write_bytes(b'fixture fragment')
+                denied = OSError(errno.EIO, 'private fixture read')
+                calls = []
+
+                def checked(original, kind):
+                    def observe(path, *args, **kwargs):
+                        if ((case == 'result-unreadable' and kind == 'result' and Path(path) == witness.result)
+                                or (case == 'output-unreadable' and kind == 'output' and Path(path) == witness.output)):
+                            calls.append(kind)
+                            raise denied
+                        if case == 'output-partial' and kind == 'output' and Path(path) == witness.output:
+                            @contextmanager
+                            def partial():
+                                with original(path, *args, **kwargs) as entries:
+                                    first = next(entry for entry in entries if entry.name == 'first.partial')
+                                    def remaining():
+                                        calls.append('first entry')
+                                        yield first
+                                        calls.append('read refused')
+                                        raise denied
+                                    yield remaining()
+                            return partial()
+                        return original(path, *args, **kwargs)
+                    return observe
+
+                with mock.patch.object(os, 'stat', checked(os.stat, 'result')), \
+                        mock.patch.object(os, 'lstat', checked(os.lstat, 'result')), \
+                        mock.patch.object(os, 'scandir', checked(os.scandir, 'output')):
+                    def finish():
+                        witness.verify_completed(SimpleNamespace(returncode=143), b'', b'')
+
+                    if case == 'clear':
+                        finish()
+                    elif case in ('result-unreadable', 'output-unreadable', 'output-partial'):
+                        with self.assertRaises(OSError) as caught:
+                            finish()
+                        self.assertIs(caught.exception, denied)
+                    elif case == 'missing-output':
+                        with self.assertRaises(FileNotFoundError) as caught:
+                            finish()
+                        self.assertEqual((caught.exception.errno, caught.exception.filename),
+                                         (errno.ENOENT, str(witness.output)))
+                    else:
+                        with self.assertRaisesRegex(AssertionError, '^HLS cancellation published a successful result$'):
+                            finish()
+                expected_calls = [case.split('-')[0]] if case.endswith('unreadable') else []
+                if case == 'output-partial':
+                    expected_calls = ['first entry', 'read refused']
+                self.assertEqual(calls, expected_calls)
+                self.assertIs(witness.completed, case == 'clear')
+                witness.quiescent.assert_called_once_with()
+                witness.restore_fragment(saved, missing)
+                self.assertEqual(saved.exists(), case != 'clear')
+                self.assertEqual(missing.exists(), case == 'clear')
+
+    def test_observer_cli_preserves_snapshot_and_shutdown_errors(self):
+        for block_record in (False, True):
+            for fail_close in (False, True):
+                with self.subTest(record=block_record, close=fail_close), tempfile.TemporaryDirectory() as root:
+                    evidence = Path(root)
+                    record = evidence / 'processes-current.json'
+                    stop = evidence / 'stop'
+                    stop.touch()
+                    session = evidence / 'session'
+                    session.write_text('111\n')
+                    if block_record:
+                        record.mkdir()
+                    close_error = observer.ObservationError(errno.EIO)
+                    state = {'monotonic_ns': 19, 'live': {}, 'url_in_argv': []}
+                    argv = ['observer', root, str(stop), str(session), str(evidence / 'viewer')]
+                    with mock.patch.object(sys, 'argv', argv), \
+                            mock.patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(b'fixture\n'))), \
+                            mock.patch.object(observer, 'Observer', autospec=True) as factory:
+                        watcher = factory.return_value
+                        watcher.sample.return_value = state
+                        if fail_close:
+                            watcher.close.side_effect = close_error
+                        if block_record:
+                            with self.assertRaises(IsADirectoryError) as caught:
+                                observer.main()
+                            self.assertEqual(caught.exception.errno, errno.EISDIR)
+                            self.assertEqual(Path(caught.exception.filename2), record)
+                            self.assertEqual(getattr(caught.exception, '__notes__', []),
+                                             ['Observer shutdown also failed'] if fail_close else [])
+                            self.assertTrue(record.is_dir())
+                        elif fail_close:
+                            with self.assertRaises(observer.ObservationError) as caught:
+                                observer.main()
+                            self.assertIs(caught.exception, close_error)
+                        else:
+                            observer.main()
+                        factory.assert_called_once_with('fixture')
+                        self.assertEqual(watcher.method_calls, [mock.call.claim(111), mock.call.sample(), mock.call.close()])
+                    self.assertEqual(json.loads((evidence / 'process-topology.jsonl').read_text()), state)
+                    if not block_record:
+                        self.assertEqual(json.loads(record.read_text()), state)
+
+    def test_observer_build_directory_close_preserves_the_build_verdict(self):
+        module_spec = importlib.util.spec_from_file_location('observer_build_case', PROJECT / 'tests/observer_build.py')
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+        for case in ('cached', 'open', 'lock', 'lock-close', 'cargo', 'cargo-close', 'close'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as private:
+                module.observer_binary.cache_clear()
+                target = Path(private)
+                binary = target / 'release' / module.OUTPUT
+                if not case.startswith('cargo'):
+                    binary.parent.mkdir()
+                    binary.touch(mode=0o700)
+                phases = []
+                handles = []
+                primary = PermissionError(errno.EACCES, 'controlled qualification operation')
+                secondary = OSError(errno.EIO, 'controlled directory close')
+
+                def open_target(path, flags):
+                    phases.append('open')
+                    self.assertEqual((path, flags), (target, os.O_DIRECTORY | os.O_NOFOLLOW))
+                    if case == 'open':
+                        raise primary
+                    handles.append(os.open(path, flags))
+                    return handles[-1]
+
+                def lock_target(descriptor, operation):
+                    phases.append('lock')
+                    self.assertEqual((descriptor, operation), (handles[-1], module.fcntl.LOCK_EX))
+                    if case.startswith('lock'):
+                        raise primary
+
+                def build(*args):
+                    phases.append('cargo')
+                    self.assertEqual(args, ('build', '--frozen', '--release', '--manifest-path',
+                                            str(module.CRATE / 'Cargo.toml')))
+                    raise primary
+
+                def close_target(descriptor):
+                    phases.append('close')
+                    self.assertEqual(handles, [descriptor])
+                    os.close(descriptor)
+                    if case.endswith('close'):
+                        raise secondary
+
+                controlled_os = SimpleNamespace(open=open_target, close=close_target, access=os.access,
+                                                geteuid=os.geteuid, X_OK=os.X_OK,
+                                                O_DIRECTORY=os.O_DIRECTORY, O_NOFOLLOW=os.O_NOFOLLOW)
+                try:
+                    with mock.patch.object(module, 'os', controlled_os), \
+                            mock.patch.object(module, 'build_directory', return_value=target), \
+                            mock.patch.object(module, 'cargo', side_effect=build), \
+                            mock.patch.object(module.fcntl, 'flock', side_effect=lock_target):
+                        if case == 'cached':
+                            self.assertEqual(module.observer_binary(), binary)
+                        else:
+                            with self.assertRaises(OSError) as caught:
+                                module.observer_binary()
+                            self.assertIs(caught.exception, secondary if case == 'close' else primary)
+                            expected = ['qualification build directory close also failed'] if case in ('lock-close', 'cargo-close') else []
+                            self.assertEqual(getattr(caught.exception, '__notes__', []), expected)
+                    expected_steps = ['open'] if case == 'open' else ['open', 'lock']
+                    if case.startswith('cargo'):
+                        expected_steps.append('cargo')
+                    if case != 'open':
+                        expected_steps.append('close')
+                    self.assertEqual(phases, expected_steps)
+                    if handles:
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(handles[0])
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
+                finally:
+                    if handles and 'close' not in phases:
+                        os.close(handles[0])
+
+    def test_hls_generation_admission_owns_each_pidfd_once(self):
+        module = ProcessTests.hls_witness_module()
+        for state in ('accepted', 'absent', 'replaced', 'observation-error', 'observation-and-close-error'):
+            with self.subTest(state=state):
+                witness = object.__new__(module.CancellationWitness)
+                witness.records, witness.descriptors = {}, {}
+                first = PermissionError(errno.EACCES, 'synthetic first')
+                current = {'start': 7} if state == 'accepted' else {'start': 8}
+                file_ops = mock.Mock(spec=os)
+                file_ops.pidfd_open.return_value = 815
+                identity = mock.Mock(return_value=None if state == 'absent' else current)
+                if state.startswith('observation'):
+                    identity.side_effect = first
+                if state.endswith('close-error'):
+                    file_ops.close.side_effect = OSError(errno.EIO, 'synthetic secondary')
+                with mock.patch.object(module, 'os', file_ops), mock.patch.object(module, 'identity', identity):
+                    if state.startswith('observation'):
+                        with self.assertRaises(PermissionError) as caught:
+                            witness.remember(773, {'start': 7})
+                        self.assertIs(caught.exception, first)
+                        if state.endswith('close-error'):
+                            self.assertTrue(any('close' in note for note in first.__notes__))
+                    elif state == 'replaced':
+                        with self.assertRaisesRegex(AssertionError, 'identity changed'):
+                            witness.remember(773, {'start': 7})
+                    else:
+                        witness.remember(773, {'start': 7})
+                        if state == 'accepted':
+                            witness.remember(773, {'start': 7})
+                identity.assert_called_once_with(773)
+                file_ops.pidfd_open.assert_called_once_with(773)
+                self.assertEqual(witness.descriptors, {(773, 7): 815} if state == 'accepted' else {})
+                self.assertEqual(witness.records, {(773, 7): {'start': 7}} if state == 'accepted' else {})
+                self.assertEqual(file_ops.close.call_args_list, [] if state == 'accepted' else [mock.call(815)])
+                file_ops.kill.assert_not_called()
+
+    def test_hls_failed_admission_restores_only_owned_resources(self):
+        module = ProcessTests.hls_witness_module()
+        for case in ('socket-creation', 'existing-socket', 'existing-config', 'write', 'replacements',
+                     'before-identification', 'secondary-close-and-restore', 'already-subreaper'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                address, config = root / 'hls-cancel.sock', root / 'hls-cancel.json'
+                if case == 'existing-socket':
+                    address.write_bytes(b'keep socket path')
+                if case == 'existing-config':
+                    config.write_bytes(b'keep configuration')
+                primary = OSError(errno.ENOSPC, 'synthetic first')
+                prior = int(case == 'already-subreaper')
+                transitions = []
+                def prctl(op, value, *_):
+                    if op == 37:
+                        ctypes.cast(value, ctypes.POINTER(ctypes.c_int)).contents.value = prior
+                    else:
+                        transitions.append(value)
+                        if case == 'secondary-close-and-restore' and value == 0:
+                            return -1
+                    return 0
+
+                # Model one bound socket inode with an exclusively created
+                # private file. The managed test needs no socket capability.
+                import stat
+                socket_identity = None
+                original_lstat = Path.lstat
+                def bind(name):
+                    nonlocal socket_identity
+                    Path(name).touch(exist_ok=False)
+                    socket_identity = original_lstat(Path(name))
+                    if case == 'before-identification':
+                        address.rename(root / 'original.sock')
+                        address.write_bytes(b'keep replacement socket path')
+                def lstat(path):
+                    info = original_lstat(path)
+                    if socket_identity and os.path.samestat(info, socket_identity):
+                        fields = list(info)
+                        fields[0] = stat.S_IFSOCK | stat.S_IMODE(info.st_mode)
+                        return os.stat_result(fields)
+                    return info
+                wrapped = mock.Mock()
+                wrapped.bind.side_effect = bind
+                if case == 'secondary-close-and-restore':
+                    wrapped.close.side_effect = OSError(errno.EIO, 'synthetic close')
+                def write(*_):
+                    if case == 'replacements':
+                        address.rename(root / 'original.sock')
+                        config.rename(root / 'original.json')
+                        address.write_bytes(b'keep replacement socket path')
+                        config.write_bytes(b'keep replacement configuration')
+                    raise primary
+                opened, closed = [], []
+                real_open, real_close = os.open, os.close
+                def open_config(path, flags, mode):
+                    fd = real_open(path, flags, mode)
+                    self.assertEqual(path, config)
+                    opened.append(fd)
+                    return fd
+                def close_config(fd):
+                    closed.append(fd)
+                    real_close(fd)
+                create = mock.Mock(return_value=wrapped)
+                if case == 'socket-creation':
+                    create.side_effect = primary
+                with (mock.patch.object(module, 'direct_children', return_value=set()),
+                      mock.patch.object(module, 'identity', return_value={'start': 1}),
+                      mock.patch.object(module.ctypes, 'CDLL', return_value=SimpleNamespace(prctl=prctl)),
+                      mock.patch.object(module.socket, 'socket', create),
+                      mock.patch.object(Path, 'lstat', lstat),
+                      mock.patch.object(module, 'os', SimpleNamespace(**{**vars(os), 'open': open_config, 'close': close_config})),
+                      mock.patch.object(module.json, 'dump', side_effect=write)):
+                    if case == 'before-identification':
+                        with self.assertRaisesRegex(AssertionError, 'socket identity changed'):
+                            module.CancellationWitness(root, 'fragment', 'binary', 99)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            module.CancellationWitness(root, 'fragment', 'binary', 99)
+                        if case not in ('existing-socket', 'existing-config'):
+                            self.assertIs(caught.exception, primary)
+                self.assertEqual(closed, opened)
+                for fd in opened:
+                    with self.assertRaises(OSError) as invalid:
+                        os.fstat(fd)
+                    self.assertEqual(invalid.exception.errno, errno.EBADF)
+                self.assertEqual(transitions, [1] if prior else [1, 0])
+                self.assertEqual(wrapped.close.call_count, int(case != 'socket-creation'))
+                if case == 'existing-socket':
+                    self.assertEqual(address.read_bytes(), b'keep socket path')
+                elif case in ('replacements', 'before-identification'):
+                    self.assertEqual(address.read_bytes(), b'keep replacement socket path')
+                else:
+                    self.assertFalse(address.exists())
+                if case == 'existing-config':
+                    self.assertEqual(config.read_bytes(), b'keep configuration')
+                elif case == 'replacements':
+                    self.assertEqual(config.read_bytes(), b'keep replacement configuration')
+                else:
+                    self.assertFalse(config.exists())
+                if case == 'secondary-close-and-restore':
+                    self.assertTrue(any('listener' in note for note in primary.__notes__))
+                    self.assertTrue(any('subreaper' in note for note in primary.__notes__))
+
+
+    def test_hls_capture_loop_note_preserves_the_original_census_refusal(self):
+        module = ProcessTests.hls_witness_module()
+        witness = object.__new__(module.CancellationWitness)
+        for flag, stage in ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
+                            (None, None)):
+            with self.subTest(flag=flag):
+                first = module.observer.ObservationError(errno.EIO, origin='native')
+                first.add_note('existing observer note')
+                with mock.patch.object(module.observer, 'snapshot', side_effect=first) as snapshot:
+                    with self.assertRaises(module.observer.ObservationError) as caught:
+                        witness.sample(capture_after_term=flag)
+                snapshot.assert_called_once_with()
+                self.assertIs(caught.exception, first)
+                self.assertEqual(first.__notes__[:1], ['existing observer note'])
+                self.assertEqual([json.loads(note) for note in first.__notes__[1:]],
+                                 [] if stage is None else [dict(hls_capture_loop=stage)])
+
+        original = module.observer.ObservationError(errno.EIO, origin='native')
+        with (mock.patch.object(module.observer, 'snapshot', side_effect=original) as snapshot,
+              mock.patch.object(original, 'add_note', side_effect=MemoryError('private note failure')) as note):
+            with self.assertRaises(module.observer.ObservationError) as caught:
+                witness.sample(capture_after_term=False)
+        self.assertIs(caught.exception, original)
+        snapshot.assert_called_once_with()
+        note.assert_called_once()
+
+        unrelated = PermissionError(errno.EACCES, 'private fixture value')
+        with mock.patch.object(module.observer, 'snapshot', side_effect=unrelated) as snapshot:
+            with self.assertRaises(PermissionError) as caught:
+                witness.sample(capture_after_term=True)
+        self.assertIs(caught.exception, unrelated)
+        snapshot.assert_called_once_with()
+        self.assertFalse(getattr(unrelated, '__notes__', []))
+
+    def test_hls_final_descendant_verdict_requires_an_observed_identity(self):
+        module = ProcessTests.hls_witness_module()
+        pid, start, descriptor = 321, 87, 18
+        for case, reply in (
+            ('absent', FileNotFoundError(errno.ENOENT, 'fixture absent')),
+            ('reused', {'state': 'S', 'start': start + 1}),
+            ('quiescent', {'state': 'Z', 'start': start}),
+            ('survived', {'state': 'S', 'start': start}),
+            ('zombie-live-thread', {'state': 'Z', 'start': start}),
+            ('thread-error', {'state': 'Z', 'start': start}),
+            ('permission', PermissionError(errno.EACCES, 'fixture denied')),
+            ('io', OSError(errno.EIO, 'fixture stat failure')),
+            ('malformed', ValueError('fixture malformed observation')),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                saved, missing = root / 'saved', root / 'missing'
+                saved.write_bytes(b'fixture')
+                witness = object.__new__(module.CancellationWitness)
+                witness.result, witness.output = root / 'result', root
+                witness.completed = False
+                engine_pid = pid - 1
+                engine = SimpleNamespace(pid=engine_pid, returncode=143)
+                engine_row = dict(start=11, parent=4, group=engine_pid, session=engine_pid)
+                consumer_row = dict(start=start, parent=engine_pid, group=pid, session=pid)
+                witness.engine = engine_pid, engine_row['start']
+                witness.executable = b'/fixture/native'
+                witness.marker = b'YTDLP_QUALIFICATION_TOKEN=fixture'
+                witness.ready = mock.Mock(return_value=True)
+                witness.sample = mock.Mock(return_value={engine_pid: engine_row, pid: consumer_row})
+                fixtures = {f'/proc/{engine_pid}/cmdline': b'engine\0',
+                            f'/proc/{pid}/cmdline': witness.executable + b'\0--load-info-json\0',
+                            f'/proc/{pid}/environ': witness.marker + b'\0'}
+                with (mock.patch.object(Path, 'open', autospec=True,
+                                        side_effect=lambda path, mode: io.BytesIO(fixtures[str(path)])),
+                      mock.patch.object(module, 'identity', side_effect=[consumer_row, consumer_row])):
+                    self.assertEqual(witness.before_signal(engine), [(pid, str(start))])
+                self.assertEqual(witness.consumer, (pid, start))
+                witness.records = {witness.consumer: {}}
+                witness.descriptors = {witness.consumer: descriptor}
+                witness.sample = mock.Mock(side_effect=[{}, {}])
+                poller = mock.Mock()
+                poller.poll.return_value = [(descriptor, select.POLLIN)]
+                thread_error = OSError(errno.EIO, 'fixture thread observation failed')
+                failed = case not in ('absent', 'reused', 'quiescent')
+                with (mock.patch.object(module.select, 'poll', return_value=poller),
+                      mock.patch.object(module.observer, 'process_row', side_effect=[reply]) as read,
+                      mock.patch.object(module.observer, 'threads_are_quiescent', side_effect=[
+                          thread_error if case == 'thread-error' else case == 'quiescent']) as quiet):
+                    if isinstance(reply, (PermissionError, ValueError)) or case in ('io', 'thread-error'):
+                        error = thread_error if case == 'thread-error' else reply
+                        with self.assertRaises(type(error)) as caught:
+                            witness.verify_completed(engine, b'', b'')
+                        self.assertIs(caught.exception, error)
+                    elif failed:
+                        with self.assertRaisesRegex(AssertionError, 'active or uncertain consumer'):
+                            witness.verify_completed(engine, b'', b'')
+                    else:
+                        witness.verify_completed(engine, b'', b'')
+                self.assertEqual(witness.sample.call_count, 2)
+                poller.register.assert_called_once_with(descriptor, select.POLLIN)
+                poller.poll.assert_called_once_with(0)
+                read.assert_called_once_with(Path(f'/proc/{pid}/stat'))
+                if case in ('quiescent', 'survived', 'zombie-live-thread', 'thread-error'):
+                    quiet.assert_called_once_with(pid, reply)
+                else:
+                    quiet.assert_not_called()
+                self.assertIs(witness.completed, not failed)
+                witness.restore_fragment(saved, missing)
+                self.assertEqual(saved.exists(), failed)
+                self.assertEqual(missing.exists(), not failed)
+
+    def test_hls_terminal_cleanup_keeps_first_error_and_attempts_all_owned_resources(self):
+        module = ProcessTests.hls_witness_module()
+        script = (PROJECT / 'tests/real-tools-integration.sh').read_text()
+        source = script.split("<<'PY_EXISTING_ASSEMBLED'\n", 1)[1].split('\nPY_EXISTING_ASSEMBLED\n', 1)[0]
+        [capture] = [node for node in ast.parse(source).body if isinstance(node, ast.Try)
+                     and isinstance(node.body[0], ast.Assign) and isinstance(node.body[0].value, ast.Call)
+                     and isinstance(node.body[0].value.func, ast.Name) and node.body[0].value.func.id == 'capture_engine']
+        block = compile(ast.Module(body=[capture], type_ignores=[]), 'actual-hls-control', 'exec')
+        for case in ('capture', 'restore', 'close', 'clean', 'replaced'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                witness = object.__new__(module.CancellationWitness)
+                witness.closed = False
+                witness.completed = case != 'capture'
+                witness.configuration, witness.address = root / 'configuration', root / 'socket'
+                for path in (witness.configuration, witness.address):
+                    path.write_bytes(b'owned')
+                witness.configuration_identity = witness.configuration.lstat()
+                witness.address_identity = witness.address.lstat()
+                if case == 'replaced':
+                    witness.configuration.rename(root / 'original')
+                    witness.configuration.write_bytes(b'foreign')
+                witness.connection, witness.listener = mock.Mock(), mock.Mock()
+                witness.engine = (73, 1)
+                witness.descriptors = {(73, 1): 7, (74, 2): 8, (75, 3): 9}
+                witness.previous_subreaper = 0
+                witness.libc = mock.Mock()
+                witness.libc.prctl.return_value = 0
+                initial = OSError(errno.ENOSPC, 'private-marker')
+                failure = OSError(errno.EIO, 'private-secondary')
+                if case in ('capture', 'restore', 'close'):
+                    witness.connection.close.side_effect = failure
+                file_ops = SimpleNamespace(path=os.path, P_PIDFD=os.P_PIDFD, WEXITED=os.WEXITED,
+                                           WNOHANG=os.WNOHANG, waitid=mock.Mock(), close=mock.Mock())
+                file_ops.waitid.side_effect = [ChildProcessError(), None]
+                file_ops.close.side_effect = [PermissionError(errno.EACCES, 'private-fd'), None, None] if case == 'capture' else None
+                saved, missing = root / 'saved', root / 'missing'
+                if case != 'restore':
+                    saved.write_bytes(b'fragment')
+                def run(*_argv, **_options):
+                    if case == 'capture':
+                        raise initial
+                    return None
+                scope = dict(project=root, saved=saved, missing=missing, hls_url='fixture', output=root, result=root,
+                             hls_environment={}, observed=[], witness=witness, capture_engine=run, sys=sys)
+                with (mock.patch.object(module, 'os', file_ops),
+                      mock.patch.object(module.observer, 'close_utilities') as utilities):
+                    if case == 'clean':
+                        exec(block, scope)
+                    else:
+                        with self.assertRaises((OSError, AssertionError)) as caught:
+                            exec(block, scope)
+                        if case == 'capture':
+                            self.assertIs(caught.exception, initial)
+                            self.assertEqual(len(initial.__notes__), 2)
+                            self.assertNotIn('private-', str(initial.__notes__))
+                        elif case == 'restore':
+                            self.assertIsInstance(caught.exception, FileNotFoundError)
+                            self.assertTrue(any('connection' in note for note in caught.exception.__notes__))
+                        elif case == 'close':
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            self.assertRegex(str(caught.exception), 'replaced')
+                    calls = [mock.call(fd) for fd in (7, 8, 9)]
+                    self.assertEqual(file_ops.close.call_args_list, calls)
+                    self.assertEqual(file_ops.waitid.call_count, 0 if case == 'capture' else 2)
+                    if case != 'capture':
+                        self.assertEqual([call.args[1] for call in file_ops.waitid.call_args_list], [8, 9])
+                    self.assertEqual(witness.libc.prctl.call_count, int(case != 'capture'))
+                    self.assertEqual(witness.configuration.exists(), case in ('capture', 'replaced'))
+                    if case == 'replaced':
+                        self.assertEqual(witness.configuration.read_bytes(), b'foreign')
+                    self.assertEqual(witness.address.exists(), case == 'capture')
+                    self.assertEqual(saved.exists(), case == 'capture')
+                    self.assertEqual(missing.exists(), case not in ('capture', 'restore'))
+                    witness.close()
+                    self.assertEqual(file_ops.close.call_args_list, calls)
+                    witness.listener.close.assert_called_once_with()
+                    witness.connection.close.assert_called_once_with()
+                    utilities.assert_called_once_with()
+
+    def test_descendant_repoll_refusal_keeps_primary_coordinates_and_bounds_secondary_errno(self):
+        primary = dict(operation='inventory', errno=errno.ENOENT, phase='attribution', source='registered',
+                       pid=43, tid=43, start=71, task_start=71)
+        key = 'descendant_repoll_errno'
+        cases = (
+            ('legacy', {}, None, False),
+            ('double', {key: errno.EIO}, errno.EIO, False),
+            ('descendant', {key: 1, 'source': 'descendant', 'errno': errno.ESRCH}, 1, False),
+            ('known', {key: 4095, 'source': 'known_identity', 'start': 0, 'task_start': 0}, 4095, False),
+            ('boolean', {key: True}, None, True), ('zero', {key: 0}, None, True),
+            ('too large', {key: 4096}, None, True), ('text', {key: 'synthetic-private'}, None, True),
+            ('hard inventory', {key: errno.EIO, 'errno': errno.EACCES}, None, True),
+            ('other operation', {key: errno.EIO, 'operation': 'poll'}, None, True),
+            ('wrong phase', {key: errno.EIO, 'phase': 'query'}, None, True),
+            ('unknown source', {key: errno.EIO, 'source': 'unknown'}, None, True),
+            ('no owner', {key: errno.EIO, 'pid': 0, 'tid': 0}, None, True),
+            ('out-of-range pid', {key: errno.EIO, 'pid': 1 << 31, 'tid': 1 << 31}, None, True),
+            ('other thread', {key: errno.EIO, 'tid': 44}, None, True),
+            ('other generation', {key: errno.EIO, 'task_start': 72}, None, True),
+        )
+        for label, change, secondary, incomplete in cases:
+            packet = dict(primary, **change)
+            raw = (json.dumps({'error': packet}) + '\n{"ok":[[50,60]]}\n{"ok":[[70,80]]}\n').encode()
+            engine = '/fixture/download-video.sh' if label == 'descendant' else None
+            command = b'SAMPLE_RESULT ' + engine.encode().hex().encode() if engine else b'SAMPLE'
+            with self.subTest(case=label), io.BytesIO() as sent, io.BytesIO(raw) as stream:
+                session = observer.Observer('fixture', diagnostics=True, identity_diagnostics=True)
+                channel = object.__new__(observer._Connection)
+                channel.lock = observer.threading.Lock()
+                channel.process = SimpleNamespace(stdin=sent, stdout=stream)
+                session._connection = channel
+                with self.assertRaises(observer.ObservationError) as refusal:
+                    session.sample(result_engine=engine)
+                first = refusal.exception
+                with self.assertRaises(observer.ObservationError) as again:
+                    session.sample()
+                self.assertIs(again.exception, first)
+                self.assertEqual(sent.getvalue(), command + b'\nURL_FINDINGS\nKNOWN\n')
+                self.assertEqual((session.leaks, session.known), ({(50, 60)}, {(70, 80)}))
+                self.assertEqual((first.errno, first.origin), (packet['errno'], 'native'))
+                expected = dict({k: packet[k] for k in primary}, schema=3, complete=True)
+                self.assertEqual(session.identity_failure(first), expected)
+                self.assertIs(type(first.descendant_repoll_errno), type(secondary))
+                self.assertEqual(first.descendant_repoll_errno, secondary)
+                self.assertIs(session.diagnostics_incomplete, incomplete)
+                self.assertEqual(getattr(first, '__notes__', []),
+                                 ['Native descendant pidfd repoll diagnostic unavailable'] if incomplete else [])
+        for command, extra in (('STAT 43', {}), ('SAMPLE_RESULT 00', {}), ('SAMPLE', {'membership_read': {}})):
+            raw = (json.dumps({'error': {**primary, key: errno.EIO, **extra}}) + '\n').encode()
+            with self.subTest(command=command), io.BytesIO() as sent, io.BytesIO(raw) as stream:
+                channel = object.__new__(observer._Connection)
+                channel.lock = observer.threading.Lock()
+                channel.process = SimpleNamespace(stdin=sent, stdout=stream)
+                with self.assertRaises(observer.ObservationError) as refusal:
+                    channel.request(command)
+                self.assertEqual(sent.getvalue(), command.encode() + b'\n')
+                self.assertEqual((refusal.exception.errno, refusal.exception.origin, refusal.exception.detail),
+                                 (errno.EIO, 'protocol', None))
+
+    def test_snapshot_requires_the_native_observers_row_and_canonical_process_ids(self):
+        row = dict(state='S', parent=1, group=41, session=41, start=17)
+        cases = (
+            ('usable census', {'41': row, '52': dict(row, state='R')}, True),
+            ('empty census', {}, False),
+            ('observer missing', {'52': row}, False),
+            ('non-object', [], False),
+            ('null row', {'41': None}, False),
+            ('missing field', {'41': row, '52': {'state': 'S'}}, False),
+            ('invalid generation', {'41': dict(row, start=True)}, False),
+            ('ambiguous process id', {'41': row, '041': row}, False),
+            ('zero process id', {'41': row, '0': row}, False),
+            ('out-of-range process id', {'41': row, '2147483648': row}, False),
+        )
+        for label, rows, accepted in cases:
+            with self.subTest(case=label), io.BytesIO() as sent, \
+                    io.BytesIO((json.dumps({'ok': rows}) + '\n').encode()) as reply:
+                conn = object.__new__(observer._Connection)
+                conn.lock = observer.threading.Lock()
+                conn.process = SimpleNamespace(pid=41, stdin=sent, stdout=reply)
+                with mock.patch.object(observer, '_utility', return_value=conn):
+                    if accepted:
+                        self.assertEqual(observer.snapshot(), {41: row, 52: dict(row, state='R')})
+                    else:
+                        with self.assertRaises(observer.ObservationError) as caught:
+                            observer.snapshot()
+                        self.assertEqual((caught.exception.errno, caught.exception.origin, caught.exception.detail),
+                                         (errno.EIO, 'protocol', None))
+                self.assertEqual(sent.getvalue(), b'SNAPSHOT\n')
+
+    def test_snapshot_refusal_preserves_exception_and_only_reports_public_fields(self):
+        for operation in ('stat', 'stat_parse', 'stat_pid', 'stat_state', 'stat_parent',
+                          'stat_group', 'stat_session', 'stat_flags', 'stat_threads', 'stat_start'):
+            with self.subTest(operation=operation):
+                public = dict(schema=3, complete=True, errno=errno.EIO, operation=operation,
+                              phase='query', source='unknown')
+                failure = observer.ObservationError(errno.EIO, dict(public, pid=245, tid=246, start=78, task_start=91))
+                with mock.patch.object(observer, '_utility') as utility:
+                    utility.return_value.request.side_effect = failure
+                    with self.assertRaises(observer.ObservationError) as raised:
+                        observer.snapshot()
+                    utility.return_value.request.assert_called_once_with('SNAPSHOT')
+                self.assertIs(raised.exception, failure)
+                self.assertEqual([json.loads(note) for note in failure.__notes__], [dict(snapshot_failure=public)])
+
+
+    def test_snapshot_group_refusal_codes_cross_only_the_public_projection(self):
+        public = dict(schema=3, complete=True, errno=errno.EIO, phase='query', source='unknown')
+        coordinates = dict(pid=321, tid=321, start=0, task_start=0)
+        for operation in ('snapshot_group_missing', 'snapshot_group_syntax', 'snapshot_group_range',
+                          'snapshot_group_negative', 'snapshot_group_sentinel'):
+            with self.subTest(operation=operation):
+                detail = dict(public, operation=operation)
+                wire = {k: detail[k] for k in ('errno', 'operation', 'phase', 'source')}
+                def connection(response, coords=coordinates):
+                    conn = object.__new__(observer._Connection)
+                    conn.lock = observer.threading.Lock()
+                    payload = (json.dumps({'error': dict(response, **coords)}) + '\n').encode()
+                    conn.process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(payload))
+                    self.addCleanup(conn.process.stdin.close)
+                    self.addCleanup(conn.process.stdout.close)
+                    return conn
+
+                conn = connection(wire)
+                with mock.patch.object(observer, '_utility', return_value=conn):
+                    with self.assertRaises(observer.ObservationError) as reported:
+                        observer.snapshot()
+                self.assertEqual(conn.process.stdin.getvalue(), b'SNAPSHOT\n')
+                self.assertEqual((reported.exception.errno, reported.exception.origin), (errno.EIO, 'native'))
+                self.assertEqual([json.loads(v) for v in reported.exception.__notes__],
+                                 [{'snapshot_failure': detail}])
+                for altered, command in ((wire, 'STAT 321'), (dict(wire, phase='sample'), 'SNAPSHOT'),
+                                         (dict(wire, source='descendant'), 'SNAPSHOT'), (dict(wire, errno=errno.ESRCH), 'SNAPSHOT'),
+                                         (dict(wire, operation='snapshot_group_unregistered'), 'SNAPSHOT')):
+                    with self.assertRaises(observer.ObservationError) as rejected:
+                        connection(altered).request(command)
+                    self.assertEqual((rejected.exception.errno, rejected.exception.origin, rejected.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+
+                for invalid in (dict(tid=320), dict(pid=0, tid=0), dict(pid=1 << 32, tid=1 << 32),
+                                dict(start=5), dict(task_start=5)):
+                    with self.assertRaises(observer.ObservationError) as rejected:
+                        connection(wire, dict(coordinates, **invalid)).request('SNAPSHOT')
+                    self.assertEqual((rejected.exception.errno, rejected.exception.origin, rejected.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+                with self.assertRaisesRegex(ValueError, '^Invalid snapshot group diagnostic$'):
+                    observer.copy_diagnostic(dict(detail, complete=False))
+                with self.assertRaisesRegex(ValueError, '^Invalid public snapshot group alias$'):
+                    observer.copy_identity_export(dict(detail, group='g1', task=None))
+                self.assertEqual(observer.copy_identity_export(dict(detail, group=None, task=None)),
+                                 dict(detail, group=None, task=None))
+
+    def test_registered_group_refusal_remains_scoped_to_failed_sample(self):
+        coords = dict(pid=321, tid=321, start=0, task_start=0)
+        scope = dict(errno=errno.EIO, phase='attribution', source='registered')
+
+        def connection(detail, coordinates):
+            conn = object.__new__(observer._Connection)
+            conn.lock = observer.threading.Lock()
+            payload = (json.dumps({'error': dict(detail, **coordinates)}) + '\n').encode()
+            conn.process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(payload))
+            self.addCleanup(conn.process.stdin.close)
+            self.addCleanup(conn.process.stdout.close)
+            return conn
+
+        for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel'):
+            wire = dict(scope, operation='registered_group_' + reason)
+            expected = dict(wire, schema=3, complete=True)
+            with self.subTest(reason=reason):
+                script = b'/fixture/download-video.sh'.hex()
+                result = b'/fixture/result.txt'.hex()
+                for cmd in ('SAMPLE', 'SAMPLE_RESULT ' + script, 'SAMPLE_RESULT ' + script + ' ' + result):
+                    with self.assertRaises(observer.ObservationError) as caught:
+                        connection(wire, coords).request(cmd)
+                    self.assertEqual((caught.exception.errno, caught.exception.origin), (errno.EIO, 'native'))
+                    self.assertEqual(caught.exception.detail, dict(expected, **coords))
+                    public = observer.IdentityProjection().project(caught.exception.detail)
+                    self.assertEqual(observer.copy_identity_export(public), dict(expected, group=None, task=None))
+                for cmd, change, private in (
+                        ('STAT 321', {}, {}), ('SNAPSHOT', {}, {}), ('REGISTER 321 0', {}, {}),
+                        ('SAMPLE ignored', {}, {}), ('SAMPLE_RESULT ', {}, {}), ('SAMPLE_RESULT abc', {}, {}),
+                        ('SAMPLE_RESULT zz', {}, {}), ('SAMPLE_RESULT ' + '41' * 4097, {}, {}),
+                        ('SAMPLE_RESULT ' + b'relative/download-video.sh'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + b'/wrong'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + b'/a\x00/download-video.sh'.hex(), {}, {}),
+                        ('SAMPLE_RESULT ' + script + ' ' + script, {}, {}),
+                        ('SAMPLE_RESULT ' + script + ' ' + result + ' ' + result, {}, {}),
+                        ('SAMPLE', {'source': 'known_identity'}, {}), ('SAMPLE', {'phase': 'query'}, {}),
+                        ('SAMPLE', {'errno': errno.ESRCH}, {}), ('SAMPLE', {}, {'tid': 322}),
+                        ('SAMPLE', {}, {'start': 5}), ('SAMPLE', {}, {'task_start': 5}),
+                        ('SAMPLE', {}, {'pid': 0, 'tid': 0}),
+                        ('SAMPLE', {'operation': 'registered_group_other'}, {})):
+                    with self.assertRaises(observer.ObservationError) as bad:
+                        connection(dict(wire, **change), dict(coords, **private)).request(cmd)
+                    self.assertEqual((bad.exception.errno, bad.exception.origin, bad.exception.detail),
+                                     (errno.EIO, 'protocol', None))
+                with self.assertRaisesRegex(ValueError, '^Invalid registered group diagnostic$'):
+                    observer.copy_diagnostic(dict(expected, complete=False))
+                with self.assertRaisesRegex(ValueError, '^Invalid public registered group alias$'):
+                    observer.copy_identity_export(dict(expected, group='g1', task=None))
+
+    def test_failed_gui_identity_and_hls_snapshot_collect_owned_children(self):
+        gui = 'test_gui_kill_before_pgid_registration_preserves_child_owner'
+        scenarios = (
+            (gui, ('ready', 'owner'), 'owner'),
+            (gui, ('ready', 'owner'), 'ready'),
+            ('test_hls_cancellation_late_inventory_mutation_is_detected', ('ready', 'orphan'), None),
+        )
+        for method, markers, target in scenarios:
+            with self.subTest(method=method, target=target), ExitStack() as resources:
+                case = ProcessTests(method)
+                case.setUp()
+                resources.callback(case.doCleanups)
+                client = observer
+                snapshot_refusal_due = True
+                if target is None:
+                    module = case.hls_witness_module()
+                    client = module.observer
+                    resources.enter_context(mock.patch.object(case, 'hls_witness_module', return_value=module))
+                    snapshot_refusal_due = False
+                    verify_completed = module.CancellationWitness.verify_completed
+
+                    def refuse_terminal_snapshot(witness, process, stdout, stderr):
+                        nonlocal snapshot_refusal_due
+                        snapshot_refusal_due = True
+                        return verify_completed(witness, process, stdout, stderr)
+
+                    resources.enter_context(mock.patch.object(
+                        module.CancellationWitness, 'verify_completed', new=refuse_terminal_snapshot))
+                public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat',
+                              phase='query', source='unknown')
+                first = (client.ObservationError(errno.EIO, dict(public, pid=1, start=2, tid=1, task_start=2),
+                                                 origin='native') if target is None else
+                         client.ObservationError(errno.EIO, origin='transport'))
+                original = client._Connection.request
+                descriptors = []
+                refused = []
+
+                def refuse_once(connection, command):
+                    nonlocal snapshot_refusal_due
+                    relevant = (command == 'SNAPSHOT' if target is None else
+                                (case.root / 'checked').exists() and
+                                command == f"STAT {int((case.root / target).read_text())}")
+                    if relevant and not descriptors:
+                        pids = [process.pid for process in case.processes]
+                        pids.extend(int((case.root / marker).read_text()) for marker in markers)
+                        for pid in pids:
+                            descriptor = os.pidfd_open(pid)
+                            descriptors.append(descriptor)
+                            resources.callback(os.close, descriptor)
+                    if relevant and snapshot_refusal_due:
+                        snapshot_refusal_due = False
+                        refused.append(command)
+                        raise first
+                    return original(connection, command)
+
+                try:
+                    with mock.patch.object(client._Connection, 'request', new=refuse_once):
+                        with self.assertRaises(client.ObservationError) as raised:
+                            getattr(case, method)()
+                    self.assertIs(raised.exception, first)
+                    if target is None:
+                        self.assertEqual(refused, ['SNAPSHOT'])
+
+                        def public_fields(pairs):
+                            fields = dict(pairs)
+                            self.assertTrue(len(fields) == len(pairs), 'Duplicate public observation field')
+                            return fields
+
+                        notes = [json.loads(note, object_pairs_hook=public_fields) for note in first.__notes__]
+                        expected = [dict(snapshot_failure=public),
+                                    {'hls_terminal_quiescence': {'success_message': False}}]
+                        # JSON distinguishes booleans from integers; object member order has no meaning.
+                        self.assertTrue(json.dumps(notes, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                                        'Unexpected public HLS observation notes')
+                    else:
+                        self.assertEqual(refused, [f"STAT {int((case.root / target).read_text())}"])
+                        self.assertTrue(not getattr(first, '__notes__', []), 'Unexpected GUI observation notes')
+                        self.assertEqual(case.processes[0].returncode, 0,
+                                         'GUI launcher must collect its child after the refused observation')
+                finally:
+                    case.tearDown()
+                self.assertEqual(len(descriptors), 3)
+                for descriptor in descriptors:
+                    self.assertTrue(select.select([descriptor], [], [], 0)[0], 'owned process still active')
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+    def test_timeout_subgroup_refusal_keeps_owner_until_shutdown(self):
+        for finish_error in (None, OSError(errno.EIO, 'private test detail'),
+                             subprocess.TimeoutExpired('private test command', 10)):
+            with self.subTest(finish_error=type(finish_error).__name__), ExitStack() as handles:
+                method = 'test_gui_stops_timeout_subgroup_after_leader_exit'
+                case = ProcessTests(method)
+                case.setUp()
+                public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
+                              phase='attribution', source='descendant')
+                first = observer.ObservationError(errno.EIO, dict(public, pid=0, tid=0, start=0, task_start=0))
+                request = observer._Connection.request
+                descriptors = []
+
+                def reject_sample(connection, command):
+                    if command == 'SAMPLE' and not descriptors:
+                        consumer = int((case.root / 'ready').read_text())
+                        timeout, = case.adoptees
+                        for pid, start in ((case.processes[0].pid, None), (consumer, None), timeout):
+                            row = observer.current_process(pid)
+                            self.assertIsNotNone(row)
+                            if start is not None:
+                                self.assertEqual(row['start'], start)
+                            entries = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                            self.assertIn(case.observer.marker, entries)
+                            self.assertNotIn(b'YTDLP_QUALIFICATION_EXTERNAL=1', entries)
+                            descriptor = os.pidfd_open(pid)
+                            handles.callback(os.close, descriptor)
+                            self.assertTrue(observer.same_process(pid, row))
+                            descriptors.append(descriptor)
+                        raise first
+                    return request(connection, command)
+
+                def finish(owner, timeout):
+                    result = ProcessTests.finish(case, owner, timeout)
+                    if finish_error is not None:
+                        raise finish_error
+                    return result
+
+                output = io.StringIO()
+                try:
+                    with mock.patch.object(observer._Connection, 'request', new=reject_sample), \
+                            mock.patch.object(case, 'finish', side_effect=finish), redirect_stderr(output):
+                        with self.assertRaises(observer.ObservationError) as raised:
+                            getattr(case, method)()
+                    self.assertIs(raised.exception, first)
+                    self.assertEqual(json.loads(output.getvalue())['process_first_failure']['diagnostic'], public)
+                    notes = ['Timeout fixture owner collection incomplete'] if finish_error is not None else []
+                    self.assertEqual(getattr(first, '__notes__', []), notes)
+                    self.assertEqual(case.processes[0].returncode, 0, 'fixture owner was not collected before rescue')
+                    self.assertTrue((case.root / 'term').is_file())
+                    self.assertTrue((case.root / 'stopped').is_file())
+                finally:
+                    # A broken implementation may return before the owner finishes.
+                    # Let that same Popen collect its subtree before the test exits.
+                    for owner in case.processes:
+                        if owner.returncode is None:
+                            owner.communicate(timeout=10)
+                    with self.assertRaises(observer.ObservationError) as terminal:
+                        case.tearDown()
+                    self.assertIs(terminal.exception, first)
+                self.assertTrue(case.root.is_dir(), 'a refused observation must retain its fixture')
+                self.assertEqual(len(descriptors), 3)
+                for descriptor in descriptors:
+                    self.assertTrue(select.select([descriptor], [], [], 0)[0], 'fixture process still active')
+                    with self.assertRaises(ChildProcessError):
+                        os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
     def test_failed_oracle_still_rescues_owned_child_and_preserves_unknown_root(self):
         for denied in (False, True):
@@ -188,37 +1391,420 @@ class ObservationFailureTests(unittest.TestCase):
             # The synthetic Popen never created a process or inherited an FD.
             shutil.rmtree(root)
 
+    def test_run_all_rescue_binds_the_owned_pidfd_before_observation(self):
+        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text()
+        controller = source.split("<<'PY_CONTROLLER'\n", 1)[1].split('\nPY_CONTROLLER\n', 1)[0]
+        [function] = [node for node in ast.parse(controller).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'terminate_if_needed']
+        for case in ('owned', 'wrong-token', 'absent', 'exited', 'observer-error', 'send-error', 'close-error'):
+            with self.subTest(case=case), subprocess.Popen([sys.executable, '-I', '-B', '-c',
+                                                            'import time; time.sleep(10)']) as child:
+                opened = []
+                events = []
+                problem = OSError(errno.EIO, 'controlled observation or send failure')
+                close_error = OSError(errno.EBADF, 'controlled close failure')
+
+                def open_pidfd(pid):
+                    self.assertEqual(pid, child.pid)
+                    events.append('open')
+                    if case == 'absent':
+                        raise ProcessLookupError(errno.ESRCH, 'fixture disappeared before pinning')
+                    handle = os.pidfd_open(child.pid)
+                    opened.append(handle)
+                    return handle
+
+                def observe(pid, token):
+                    self.assertEqual((pid, token), (child.pid, 'owned-fixture'))
+                    events.append('observe')
+                    if case == 'exited':
+                        child.terminate()
+                        child.wait(timeout=2)
+                    if case == 'observer-error':
+                        raise problem
+                    return case != 'wrong-token'
+
+                def send(handle, number):
+                    self.assertEqual((opened, number), ([handle], signal.SIGKILL))
+                    events.append('send')
+                    if case == 'send-error':
+                        raise problem
+                    signal.pidfd_send_signal(handle, number)
+
+                def close(handle):
+                    self.assertEqual(opened, [handle])
+                    events.append('close')
+                    os.close(handle)
+                    if case in ('observer-error', 'close-error'):
+                        raise close_error
+
+                namespace = {'os': SimpleNamespace(pidfd_open=open_pidfd, close=close,
+                                                   kill=lambda *_: self.fail('numeric rescue signal')),
+                             'signal': SimpleNamespace(SIGKILL=signal.SIGKILL, pidfd_send_signal=send),
+                             'running': observe}
+                exec(compile(ast.Module([function], []), str(PROJECT), 'exec'), namespace)
+                try:
+                    if case in ('observer-error', 'send-error', 'close-error'):
+                        with self.assertRaises(OSError) as caught:
+                            namespace['terminate_if_needed'](child.pid, 'owned-fixture')
+                        self.assertIs(caught.exception, close_error if case == 'close-error' else problem)
+                        if case == 'observer-error':
+                            self.assertEqual(getattr(caught.exception, '__notes__', []), ['Rescue pidfd close also failed (errno 9).'])
+                    else:
+                        namespace['terminate_if_needed'](child.pid, 'owned-fixture')
+                    if case == 'absent':
+                        self.assertEqual(events, ['open'])
+                        self.assertIsNone(child.poll())
+                        continue
+                    sent = case not in ('wrong-token', 'observer-error')
+                    self.assertEqual(events, ['open', 'observe'] + (['send'] if sent else []) + ['close'])
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(opened[0])
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                    if case in ('owned', 'close-error'):
+                        self.assertEqual(child.wait(timeout=2), -signal.SIGKILL)
+                    elif case == 'exited':
+                        self.assertEqual(child.returncode, -signal.SIGTERM)
+                    else:
+                        self.assertIsNone(child.poll())
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=2)
+
+    def test_run_all_signal_fixture_exit_includes_directory_removal(self):
+        script = PROJECT / 'tests/run-all-signal-integration.sh'
+        worker = '''#!/usr/bin/bash
+set -eu
+if [[ $# == 5 && $1 == -I && $2 == -B && $3 == - && ${4%/*} == "$TMPDIR" ]]; then
+    phase=before
+    [[ -n $5 ]] || phase=admit
+    [[ ! -f $ROOT_PATH ]] || phase=after
+    printf '%s\\n' "$phase" >>"$EVENTS"
+    if [[ $phase == admit ]]; then
+        printf '%s' "$4" >"$ROOT_PATH.initial"
+        case $REMOVAL in
+            initial-missing) /usr/bin/rmdir -- "$4"; printf '%s\\n' removed-before-inspection >>"$EVENTS" ;;
+            invalid-admission) printf '%s\\n' injected-absence >>"$EVENTS"; printf '%s\\n' absent; exit 0 ;;
+        esac
+    fi
+    if [[ $phase == after && $REMOVAL == unobservable ]]; then
+        printf '%s\\n' 'controlled directory observation refusal' >&2
+        exit 70
+    fi
+    exec /usr/bin/python3 "$@"
+fi
+[[ $# == 3 && $1 == -I && $2 == -B && $3 == - ]] || exit 91
+/usr/bin/cat >/dev/null
+printf 'worker\\n' >>"$EVENTS"
+exit "$BODY_STATUS"
+'''
+        remove = '''#!/usr/bin/bash
+set -eu
+[[ $# == 3 && $1 == -rf && $2 == -- && ${3%/*} == "$TMPDIR" && -d $3 && ! -L $3 ]] || exit 92
+printf 'remove\\n' >>"$EVENTS"
+printf '%s' "$3" >"$ROOT_PATH"
+case $REMOVAL in
+    clean) exec /usr/bin/rm "$@" ;;
+    refused) printf '%s\\n' 'private fixture diagnostic' >&2; exit 23 ;;
+    retained | unobservable) exit 0 ;;
+    *) exit 93 ;;
+esac
+'''
+        for result in (0, 73):
+            modes = ('clean', 'refused', 'retained', 'unobservable')
+            for mode in modes + (('initial-missing', 'invalid-admission') if result == 0 else ()):
+                with self.subTest(worker=result, removal=mode), tempfile.TemporaryDirectory() as name:
+                    root = Path(name)
+                    tools, scratch = root / 'bin', root / 'scratch'
+                    tools.mkdir()
+                    scratch.mkdir()
+                    for executable, text in (('python3', worker), ('rm', remove)):
+                        shim = tools / executable
+                        shim.write_text(text, encoding='ascii')
+                        shim.chmod(0o700)
+                    events, receipt = root / 'events', root / 'root-path'
+                    env = {'PATH': f'{tools}:/usr/bin:/bin', 'TMPDIR': str(scratch),
+                           'EVENTS': str(events), 'ROOT_PATH': str(receipt),
+                           'BODY_STATUS': str(result), 'REMOVAL': mode}
+                    answer = subprocess.run(['/usr/bin/bash', str(script)], env=env, capture_output=True, timeout=5)
+                    target = Path(os.fsdecode((root / 'root-path.initial').read_bytes()))
+                    refused_admission = {'initial-missing': 'removed-before-inspection', 'invalid-admission': 'injected-absence'}
+                    if mode in refused_admission:
+                        expected_events = ['admit', refused_admission[mode]]
+                        self.assertFalse(receipt.exists())
+                    else:
+                        expected_events = ['admit', 'worker', 'before', 'remove'] + ([] if mode == 'refused' else ['after'])
+                        self.assertEqual(os.fsdecode(receipt.read_bytes()), str(target))
+                    self.assertEqual(events.read_text(encoding='ascii').splitlines(), expected_events)
+                    self.assertEqual(target.parent, scratch)
+                    self.assertEqual(list(scratch.iterdir()), [] if mode in ('clean', 'initial-missing') else [target])
+                    self.assertEqual(answer.returncode, result if result else 0 if mode == 'clean' else 70)
+                    expected = {'clean': b'',
+                                'refused': b'Error: unable to remove run-all signal fixture (rm status 23).\n',
+                                'retained': b'Error: run-all signal fixture removal was not confirmed.\n',
+                                'unobservable': b'controlled directory observation refusal\n',
+                                'initial-missing': (b'Error: runner log directory observation failed (errno 2).\n'
+                                                    b'Error: run-all signal fixture cleanup lacks an admitted directory identity.\n'),
+                                'invalid-admission': b'Error: run-all signal fixture cleanup lacks an admitted directory identity.\n'}
+                    self.assertEqual(answer.stdout, b'')
+                    self.assertEqual(answer.stderr, expected[mode])
+
+    def test_run_all_rescue_attempts_both_children_and_keeps_the_primary(self):
+        source = (PROJECT / 'tests/run-all-signal-integration.sh').read_text(encoding='utf-8')
+        controller = source.split("<<'PY_CONTROLLER'\n", 1)[1].split('\nPY_CONTROLLER\n', 1)[0]
+        [function] = [node for node in ast.parse(controller).body
+                      if isinstance(node, ast.FunctionDef) and node.name == 'finish_case']
+        cases = ((False, False, True, False), (True, False, True, False),
+                 (False, True, True, False), (True, True, True, False),
+                 (False, False, False, False), (False, False, False, True),
+                 (False, False, True, True), (True, True, True, True))
+        for previous, failed_poll, failed_rescue, failed_quit in cases:
+            with self.subTest(previous=previous, poll=failed_poll, rescue=failed_rescue, quit=failed_quit):
+                first = AssertionError('original functional failure')
+                poll_error = OSError(errno.EIO, 'controlled poll failure')
+                rescue_error = OSError(errno.EIO, 'controlled rescue failure')
+                shutdown_error = OSError(errno.ENOSPC, 'controlled shutdown failure')
+                rescue = mock.Mock(side_effect=[rescue_error if failed_rescue else None, None])
+                shutdown = mock.Mock(side_effect=shutdown_error if failed_quit else None)
+                runner = mock.Mock()
+                runner.poll.return_value = 0
+                if failed_poll:
+                    runner.poll.side_effect = poll_error
+                namespace = {'sys': sys, 'terminate_if_needed': rescue,
+                             'identity_observer': SimpleNamespace(close_utilities=shutdown)}
+                exec(compile(ast.Module([function], []), str(PROJECT), 'exec'), namespace)
+                finish = namespace['finish_case']
+                if not callable(finish):
+                    self.fail('the extracted finish_case must be callable')
+                seen = None
+                try:
+                    try:
+                        if previous:
+                            raise first
+                    finally:
+                        finish(runner, 'private-fixture', 7, 9)
+                except (AssertionError, OSError) as error:
+                    seen = error
+                faults = [(label, error) for failed, label, error in (
+                    (previous, '', first), (failed_poll, 'runner poll', poll_error),
+                    (failed_rescue, 'descendant rescue', rescue_error),
+                    (failed_quit, 'observer shutdown', shutdown_error)) if failed]
+                self.assertIs(seen, faults[0][1] if faults else None)
+                self.assertEqual(getattr(seen, '__notes__', []),
+                                 [f'Runner fixture cleanup failed: {label}.' for label, _ in faults[1:]])
+                self.assertEqual(rescue.call_args_list, [mock.call(7, 'private-fixture'), mock.call(9, 'private-fixture')])
+                runner.kill.assert_not_called()
+                runner.wait.assert_not_called()
+                runner.stderr.close.assert_called_once_with()
+                shutdown.assert_called_once_with()
+
     def test_each_runner_oracle_propagates_unreadable_environment(self):
-        examined = 0
-        for relative in ('tests/run-all-signal-integration.sh', 'tests/test-runner-integration.sh'):
-            source = (PROJECT / relative).read_text()
+        # These names belong to the five fixture environments that launch the children.
+        markers = {
+            'tests/run-all-signal-integration.sh': {
+                'PY_CONTROLLER': b'YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN=',
+            },
+            'tests/test-runner-integration.sh': {
+                'PY_STARTUP_STRESS': b'YTDLP_ARIA2_TEST_CHILD_TOKEN=',
+                'PY_FINAL_TRANSITION': b'YTDLP_ARIA2_TEST_CHILD_TOKEN=',
+                'PY_STOPPED_IDENTITY': b'YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN=',
+                'PY_SIGNAL_RESISTANT': b'YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN=',
+            },
+        }
+        for relative, expected in markers.items():
+            source = (PROJECT / relative).read_text(encoding='utf-8')
+            examined = set()
             for match in re.finditer(r"<<'(?P<tag>PY_[A-Z_]+)'\n(?P<body>.*?)\n(?P=tag)(?:\n|$)",
                                      source, re.S):
-                body = match['body']
-                tree = ast.parse(body)
-                function = next((node for node in tree.body
-                                 if isinstance(node, ast.FunctionDef) and node.name == 'running'), None)
-                if function is None:
+                tree = ast.parse(match['body'])
+                definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'running']
+                if not definitions:
                     continue
-                examined += 1
-                namespace = {'identity_observer': observer}
-                exec(compile(ast.Module(body=[function], type_ignores=[]),
-                             relative + ':' + match['tag'], 'exec'), namespace)
-                token_name = re.search(r'YTDLP_ARIA2_[A-Z_]+TOKEN',
-                                       ast.get_source_segment(body, function)).group()
-                token, pid = 'public-fixture', 123
-                marker = (token_name + '=' + token).encode()
-                with mock.patch.object(observer, 'token_process_is_live', return_value=True) as check:
-                    self.assertTrue(namespace['running'](pid, token))
-                    check.assert_called_once_with(pid, marker)
-                for number in (errno.EACCES, errno.EIO):
-                    first = observer.ObservationError(number)
-                    with self.subTest(file=relative, heredoc=match['tag'], errno=number), \
-                            mock.patch.object(observer, 'token_process_is_live', side_effect=first):
-                        with self.assertRaises(observer.ObservationError) as caught:
-                            namespace['running'](pid, token)
-                        self.assertIs(caught.exception, first)
-        self.assertEqual(examined, 5, 'a runner oracle escaped the failure matrix')
+                tag = match['tag']
+                self.assertEqual(len(definitions), 1, (relative, tag))
+                function = definitions[0]
+                self.assertIn(tag, expected)
+                self.assertNotIn(tag, examined)
+                examined.add(tag)
+                namespace = {'identity_observer': observer, 'os': os}
+                exec(compile(ast.Module(body=[function], type_ignores=[]), relative + ':' + tag, 'exec'), namespace)
+                for data in (b'public-fixture', b'public-fixture-\xff'):
+                    token = os.fsdecode(data)
+                    argument = Path(token) if tag in ('PY_STARTUP_STRESS', 'PY_FINAL_TRANSITION') else token
+                    pid, marker = 123, expected[tag] + data
+                    for outcome in (False, True, errno.EACCES, errno.EIO):
+                        with self.subTest(file=relative, heredoc=tag, token=data, outcome=outcome), \
+                                mock.patch.object(observer, 'token_process_is_live') as check:
+                            if type(outcome) is bool:
+                                check.return_value = outcome
+                                self.assertIs(namespace['running'](pid, argument), outcome)
+                            else:
+                                first = observer.ObservationError(outcome)
+                                check.side_effect = first
+                                with self.assertRaises(observer.ObservationError) as caught:
+                                    namespace['running'](pid, argument)
+                                self.assertIs(caught.exception, first)
+                            check.assert_called_once_with(pid, marker)
+                            self.assertIs(type(check.call_args.args[0]), int)
+            self.assertEqual(examined, set(expected))
+
+
+    def test_runner_controller_cleanup_keeps_the_first_fault(self):
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        for tag in ('PY_STARTUP_STRESS', 'PY_FINAL_TRANSITION', 'PY_STOPPED_IDENTITY', 'PY_SIGNAL_RESISTANT'):
+            body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+            # Select the actual try that observes a child and rechecks it in its own cleanup.
+            scopes = [node for node in ast.walk(ast.parse(body)) if isinstance(node, ast.Try)
+                      and all(any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                  and call.func.id == 'running' for statement in statements for call in ast.walk(statement))
+                              for statements in (node.body, node.finalbody))]
+            self.assertEqual(len(scopes), 1, tag)
+            cleanup = compile(ast.Module(body=scopes[0].finalbody, type_ignores=[]), tag, 'exec')
+            cases = [(False, False, False), (False, False, True), (True, False, False), (True, False, True)]
+            if tag == 'PY_STOPPED_IDENTITY':
+                cases.extend(((False, True, True), (True, True, True)))
+            for prior, parent_failed, failed in cases:
+                with self.subTest(tag=tag, prior=prior, parent_failed=parent_failed, failed=failed):
+                    primary = observer.ObservationError(errno.EACCES)
+                    parent_error = observer.ObservationError(errno.EBUSY)
+                    secondary = observer.ObservationError(errno.EIO)
+                    running = mock.Mock(return_value=False, side_effect=secondary if failed else None)
+                    runner = mock.Mock()
+                    runner.poll.return_value = 0
+                    runner.poll.side_effect = parent_error if parent_failed else None
+                    killing = mock.Mock()
+                    namespace = {'running': running, 'child_pid': 123, 'marker': 'private-fixture',
+                                 'identity_token': 'private-fixture', 'identity_observer': observer,
+                                 'runner': runner, 'os': SimpleNamespace(kill=killing), 'signal': signal}
+                    try:
+                        try:
+                            if prior:
+                                raise primary
+                        finally:
+                            exec(cleanup, namespace)
+                    except OSError as cause:
+                        self.assertIs(cause, primary if prior else parent_error if parent_failed else secondary)
+                    else:
+                        self.assertFalse(prior or parent_failed or failed)
+                    expected_notes = []
+                    if prior and parent_failed:
+                        expected_notes.append(f'Runner fixture cleanup also failed (errno {errno.EBUSY}).')
+                    if (prior or parent_failed) and failed:
+                        expected_notes.append(f'Runner fixture cleanup also failed (errno {errno.EIO}).')
+                    self.assertEqual(getattr(primary if prior else parent_error, '__notes__', []), expected_notes)
+                    running.assert_called_once_with(123, 'private-fixture')
+                    self.assertIs(type(running.call_args.args[0]), int)
+                    killing.assert_not_called()
+
+    def test_runner_controllers_close_utilities_before_deciding_the_verdict(self):
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        prefixes = (('PY_STARTUP_STRESS', 'runner-startup-stress-'), ('PY_FINAL_TRANSITION', 'runner-final-transition-'),
+                    ('PY_STOPPED_IDENTITY', 'runner-stopped-identity-'), ('PY_SIGNAL_RESISTANT', 'runner-signal-resistant-'))
+        for tag, prefix in prefixes:
+            body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+            scope, = [node for node in ast.parse(body).body if isinstance(node, ast.With)]
+            # Keep the controller's actual resource boundary. Substitute only its child workload.
+            scope.body = ast.parse('work(temp_dir)').body
+            program = compile(ast.Module([scope], []), tag, 'exec')
+            cases = ((False, False, False), (False, False, True), (False, True, False), (False, True, True),
+                     (True, False, False), (True, False, True), (True, True, False), (True, True, True))
+            for failed_work, failed_close, failed_remove in cases:
+                directory = tempfile.TemporaryDirectory()
+                with self.subTest(tag=tag, work=failed_work, close=failed_close, directory=failed_remove), directory:
+                    primary = observer.ObservationError(errno.EACCES)
+                    secondary = observer.ObservationError(errno.ENOSPC)
+                    remove_error = OSError(errno.EROFS, 'private path must not enter the note')
+                    work = mock.Mock(side_effect=primary if failed_work else None)
+                    quit_error = secondary if failed_close else None
+                    remove = mock.Mock(side_effect=remove_error if failed_remove else directory.cleanup)
+                    factory = mock.Mock(return_value=directory)
+                    # A previously handled error in an outer owner is independent of this workload.
+                    try:
+                        raise LookupError('outer handler')
+                    except LookupError:
+                        with (mock.patch.object(observer, 'close_utilities', side_effect=quit_error) as shutdown,
+                              mock.patch.object(directory, 'cleanup', remove)):
+                            order = mock.Mock()
+                            order.attach_mock(work, 'work')
+                            order.attach_mock(shutdown, 'shutdown')
+                            order.attach_mock(remove, 'remove')
+                            seen = None
+                            try:
+                                exec(program, {'tempfile': SimpleNamespace(TemporaryDirectory=factory),
+                                               'identity_observer': observer, 'work': work})
+                            except OSError as error:
+                                seen = error
+                    factory.assert_called_once_with(prefix=prefix)
+                    work.assert_called_once_with(directory.name)
+                    shutdown.assert_called_once_with()
+                    remove.assert_called_once_with()
+                    self.assertEqual(order.mock_calls, [mock.call.work(directory.name), mock.call.shutdown(), mock.call.remove()])
+                    self.assertEqual(Path(directory.name).is_dir(), failed_remove)
+                    faults = [(error, note) for failed, error, note in (
+                        (failed_work, primary, ''),
+                        (failed_close, secondary, 'Runner fixture observer shutdown also failed (errno 28).'),
+                        (failed_remove, remove_error, 'Runner fixture directory cleanup also failed (errno 30).'),
+                    ) if failed]
+                    self.assertIs(seen, faults[0][0] if faults else None)
+                    self.assertEqual(getattr(seen, '__notes__', []), [note for _, note in faults[1:]])
+
+    def test_signal_resistant_controller_requires_a_published_child(self):
+        tag = 'PY_SIGNAL_RESISTANT'
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        body = source.split(f"<<'{tag}'\n", 1)[1].split(f'\n{tag}\n', 1)[0]
+        scope, = [item for item in ast.parse(body).body if isinstance(item, ast.With)]
+        controller = compile(ast.Module(body=[scope], type_ignores=[]), tag, 'exec')
+        records = (
+            (None, 0, None), (b'0\n', 0, None), (b'-1\n', 0, None), (b'+123\n', 0, None),
+            (b'0123\n', 0, None), (b'1_23\n', 0, None), (b' 123\n', 0, None), (b'123', 0, None),
+            (b'123\n\n', 0, None), (b'1' * 30 + b'\n', 0, None), (b'\xff\n', 0, None),
+            (b'2147483648\n', 0, None), (b'2147483647\n', 0, 2147483647), (b'123\n', 0, 123),
+            (None, 71, None), (b'invalid\n', 71, None), (b'123\n', 71, 123),
+        )
+        for payload, status, published in records:
+            with (self.subTest(payload=payload, status=status),
+                  mock.patch.object(observer, 'close_utilities') as shutdown):
+                paths = []
+
+                def execute(argv, *, env, stdout, stderr, timeout, check):
+                    marker = Path(argv[5])
+                    paths.append(marker)
+                    self.assertEqual(argv, ['bash', '-c', 'inert fixture', 'bash', 'fixture library', str(marker), 'fixture sleep'])
+                    self.assertEqual(env, {'YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN': str(marker.parent / 'identity')})
+                    self.assertEqual((stdout, stderr, timeout), (subprocess.DEVNULL, subprocess.PIPE, 5))
+                    self.assertIs(check, False)
+                    if payload is not None:
+                        marker.write_bytes(payload)
+                    return subprocess.CompletedProcess(argv, status, None, b'')
+
+                running = mock.Mock(return_value=False)
+                killing = mock.Mock()
+                namespace = {'tempfile': tempfile, 'pathlib': SimpleNamespace(Path=Path),
+                             'os': SimpleNamespace(environ={}, kill=killing), 'signal': signal,
+                             'time': time, 're': re, 'identity_observer': observer, 'running': running,
+                             'subprocess': SimpleNamespace(run=execute, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE),
+                             'fixture': 'inert fixture', 'library': 'fixture library', 'sleep_path': 'fixture sleep'}
+                if status:
+                    with self.assertRaisesRegex(AssertionError, 'signal-resistant fixture failed') as caught:
+                        exec(controller, namespace)
+                    notes = ['Runner fixture cleanup also failed.'] if payload is not None and published is None else []
+                    self.assertEqual(getattr(caught.exception, '__notes__', []), notes)
+                elif published is None and payload is not None:
+                    with self.assertRaisesRegex(AssertionError, 'published an invalid child PID'):
+                        exec(controller, namespace)
+                elif payload is None:
+                    with self.assertRaisesRegex(AssertionError, 'did not publish a positive child PID'):
+                        exec(controller, namespace)
+                else:
+                    exec(controller, namespace)
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].parent.exists())
+                shutdown.assert_called_once_with()
+                count = 0 if published is None else 1 if status else 2
+                self.assertEqual(running.call_args_list, [mock.call(published, str(paths[0].parent / 'identity'))] * count)
+                for call in running.call_args_list:
+                    self.assertIs(type(call.args[0]), int)
+                killing.assert_not_called()
 
 
 class TeardownRescueTests(unittest.TestCase):
@@ -902,8 +2488,131 @@ os.execve(sys.argv[1], [sys.argv[1]], {'YTDLP_QUALIFICATION_TOKEN':token})
             observer.close_utilities()
 
 
+@contextmanager
+def fixture_pipes(collect=None):
+    """Own each pipe end immediately and release all ends before collecting the child."""
+    owned = set()
+
+    def open_pipe():
+        ends = os.pipe()
+        owned.update(ends)
+        return ends
+
+    def close_fd(fd):
+        # Linux may release the fd even when close reports an error.
+        owned.remove(fd)
+        os.close(fd)
+
+    primary = None
+    try:
+        yield open_pipe, close_fd
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        first = primary
+        while owned:
+            try:
+                os.close(owned.pop())
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Fixture pipe cleanup also failed.')
+        if collect is not None:
+            try:
+                collect()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Fixture process collection also failed.')
+        if primary is None and first is not None:
+            raise first
+
+
+@contextmanager
+def observe_foreign_hls_process(foreign, marker):
+    """Read both independent observations before rescue and preserve child failure."""
+    primary = None
+    try:
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            status = foreign.poll()
+            process_state = 'running' if status is None else f'exited({status})'
+        except OSError:
+            process_state = 'unknown'
+        try:
+            marker.lstat()
+            signal_marker = 'present'
+        except FileNotFoundError:
+            signal_marker = 'absent'
+        except OSError:
+            signal_marker = 'unknown'
+        observation = f'foreign HLS process {process_state}, signal marker {signal_marker}'
+        if primary is not None:
+            primary.add_note(observation)
+        elif process_state != 'running' or signal_marker != 'absent':
+            raise AssertionError(observation)
+
+
+HLS_FRAME_SOURCES = {
+    os.fsencode(Path(__file__).resolve()): 'test',
+    os.fsencode(PROJECT / 'tests/hls-cancellation-witness.py'): 'witness',
+    os.fsencode(PROJECT / 'tests/process-observer.py'): 'observer',
+    b'real-hls-capture': 'capture',
+}
+
+
+def hls_witness_refusal(error):
+    """Project the original capture refusal without its text, argv or frame locals."""
+    kind = ('timeout' if isinstance(error, subprocess.TimeoutExpired) else
+            'permission' if isinstance(error, PermissionError) else
+            'assertion' if isinstance(error, AssertionError) else 'other')
+    number = error.errno if isinstance(error, OSError) else None
+    number = number if type(number) is int and 0 < number <= 4095 else 0
+    locations = []
+    frame = error.__traceback__
+    while frame:
+        source = HLS_FRAME_SOURCES.get(os.fsencode(frame.tb_frame.f_code.co_filename))
+        if source and 0 < frame.tb_lineno < 1_000_000:
+            locations.append(f'{source}:{frame.tb_lineno}')
+        frame = frame.tb_next
+    return f'HLS witness refused {kind} errno={number} at ' + (','.join(locations[-6:]) or 'unavailable')
+
+
+def check_isolated_hls_control(result):
+    """Admit a completed positive witness and keep child diagnostics private."""
+    if result.returncode == 0:
+        if result.stdout != b'HLS positive control completed\n':
+            raise AssertionError('isolated HLS positive control did not confirm completion')
+        return
+
+    locations = []
+    refusal = None
+    for line in result.stderr.splitlines():
+        safe = re.fullmatch(
+            rb'AssertionError: (HLS witness refused (?:assertion|permission|timeout|other) errno=([0-9]{1,4}) at '
+            rb'(?:unavailable|(?:test|witness|observer|capture):[1-9][0-9]{0,5}'
+            rb'(?:,(?:test|witness|observer|capture):[1-9][0-9]{0,5}){0,5}))', line)
+        if refusal is None and safe and int(safe[2]) <= 4095:
+            refusal = safe[1].decode('ascii')
+        frame = re.fullmatch(rb'  File "([^"]+)", line ([1-9][0-9]{0,5}), in [\w.<>]+', line)
+        if frame and frame[1] in HLS_FRAME_SOURCES:
+            locations.append(f'{HLS_FRAME_SOURCES[frame[1]]}:{int(frame[2])}')
+    where = ', '.join(locations[-6:]) or 'unavailable'
+    detail = f', {refusal}' if refusal is not None else ''
+    raise AssertionError(f'isolated HLS positive control exited {result.returncode}, frames {where}{detail}')
+
+
 class ProcessTests(unittest.TestCase):
     def setUp(self):
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'process fixture cannot enable child subreaping')
         # Only a confirmed terminal observation permits explicit cleanup.
         self.temp = tempfile.TemporaryDirectory(prefix='process-contract-', delete=False)
         self.root = Path(self.temp.name)
@@ -912,7 +2621,6 @@ class ProcessTests(unittest.TestCase):
         self.processes = []
         self.first_refusal_reported = False
         self.adoptees = set()
-        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
 
     @staticmethod
     def adopted_rows():
@@ -1064,9 +2772,11 @@ class ProcessTests(unittest.TestCase):
         return p
 
     def test_mock_rescue_requires_token_and_current_start_identity(self):
-        source = (PROJECT / 'tests/lib/mock-common.sh').read_text()
+        source = (PROJECT / 'tests/lib/mock-common.sh').read_text(encoding='utf-8')
         function = re.search(r'^signal_test_processes\(\) \{\n.*?^\}\n', source, re.M | re.S).group()
-        marker = self.token + '-mock'
+        marker_root = self.root / os.fsdecode(b'mock-\xff')
+        marker_root.mkdir(mode=0o700)
+        marker = str(marker_root)
         process = subprocess.Popen(['sleep', '30'],
                                    env=dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=marker))
         self.processes.append(process)
@@ -1090,21 +2800,125 @@ signal_test_processes TERM
         (fake_project / 'tests').mkdir(parents=True)
         (fake_project / 'tests/process-observer.py').write_text('''import importlib.util
 import errno
-spec = importlib.util.spec_from_file_location('real_mock_observer', REAL_HELPER)
+import os
+spec = importlib.util.spec_from_file_location('real_mock_observer', os.fsdecode(REAL_HELPER))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-process_row = module.process_row
+current_process = module.current_process
+close_utilities = module.close_utilities
 threads_are_quiescent = module.threads_are_quiescent
 same_process = module.same_process
 def token_process_is_live(pid, marker):
+    expected_marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environb[b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
+    if type(pid) is not int or marker != expected_marker:
+        raise AssertionError('Unexpected token-read arguments')
+    with open(__file__ + '.reached', 'a', encoding='ascii') as proof:
+        print(pid, file=proof)
     raise PermissionError(errno.EACCES, 'synthetic private error')
-'''.replace('REAL_HELPER', repr(str(PROJECT / 'tests/process-observer.py'))))
+'''.replace('REAL_HELPER', repr(os.fsencode(PROJECT / 'tests/process-observer.py'))), encoding='utf-8')
         refused = attempt(fake_project, marker, start)
         self.assertEqual(refused.returncode, 70)
         self.assertNotIn(b'synthetic private error', refused.stderr)
+        reached = fake_project / 'tests/process-observer.py.reached'
+        self.assertTrue(reached.is_file(), 'mock rescue did not reach the injected token read')
+        self.assertEqual(reached.read_text(encoding='ascii'), f'{process.pid}\n')
         self.assertIsNone(process.poll(), 'rescue converted unknown ownership into signal authority')
+        missing = self.root / 'missing-build-helper'
+        (missing / 'tests').mkdir(parents=True)
+        shutil.copyfile(PROJECT / 'tests/process-observer.py', missing / 'tests/process-observer.py')
+        with self.subTest(operation='signal with unavailable observer'):
+            rejected = attempt(missing, marker, start)
+            self.assertEqual(rejected.returncode, 70)
+            self.assertEqual(rejected.stdout, b'')
+            self.assertIn(b'mock rescue could not authenticate', rejected.stderr)
+            self.assertIsNone(process.poll())
+        waiting = ['bash', '-c', 'source "$1/tests/lib/assert.sh"; source "$1/tests/lib/mock-common.sh"; '
+                   'PROJECT_DIR=$2; wait_for_mock_process_to_stop "$3" "$4" 2 probe',
+                   'mock-wait', str(PROJECT)]
+        diagnostic = b'FAIL: probe: process observation is incomplete\n'
+        pid = str(process.pid)
+        arabic_pid = ''.join(chr(0x660 + int(digit)) for digit in pid).encode('utf-8')
+        for project, operand, generation, code in (
+                (missing, pid, start, 1), (PROJECT, pid, start + 1, 0), (PROJECT, '0' + pid, start + 1, 1),
+                (PROJECT, '+' + pid, start + 1, 1), (PROJECT, ' ' + pid + ' ', start + 1, 1),
+                (PROJECT, arabic_pid, start + 1, 1)):
+            with self.subTest(operation='wait', project=project.name, operand=operand):
+                result = subprocess.run([*waiting, str(project), operand, str(generation)], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, b'')
+                self.assertEqual(result.stderr, diagnostic if code else b'')
+                self.assertIsNone(process.poll())
         self.assertEqual(attempt(PROJECT, marker, start).returncode, 0)
         self.assertEqual(process.wait(timeout=3), -signal.SIGTERM)
+
+    def test_mock_wait_and_signal_include_utility_shutdown_in_their_verdict(self):
+        fixture = self.root / 'checked-shutdown'
+        (fixture / 'tests').mkdir(parents=True)
+        (fixture / 'tests/process-observer.py').write_text("""import atexit
+import errno
+import os
+
+active = False
+
+def record(event):
+    with open(os.environ['MOCK_UTILITY_RECEIPT'], 'a', encoding='ascii') as proof:
+        print(event, file=proof)
+
+def current_process(pid):
+    global active
+    active = True
+    if type(pid) is not int:
+        record('invalid PID type')
+        raise ValueError('expected an integer PID')
+    record(f'stat {pid}')
+    if os.environ['MOCK_UTILITY_FAILURE'] in ('query', 'both'):
+        raise PermissionError(errno.EACCES, 'private synthetic query')
+    return None
+
+def close_utilities():
+    global active
+    if active:
+        active = False
+        record('close')
+        if os.environ['MOCK_UTILITY_FAILURE'] in ('close', 'both'):
+            raise OSError(errno.ENOSPC, 'private synthetic shutdown')
+
+atexit.register(close_utilities)
+""", encoding='utf-8')
+        process = subprocess.Popen(['sleep', '30'])
+        self.processes.append(process)
+        script = """source "$1/tests/lib/assert.sh" || exit 5
+source "$1/tests/lib/mock-common.sh" || exit 5
+PROJECT_DIR=$2
+if [[ $3 == signal ]]; then
+    TEST_PROCESS_IDENTITIES=("$4:1")
+    signal_test_processes TERM
+else
+    wait_for_mock_process_to_stop "$4" 1 2 probe
+fi
+"""
+        authentication = b'FAIL: mock rescue could not authenticate every live identity.\n'
+        unknown = b'FAIL: probe: process observation is incomplete\n'
+        for route in ('wait', 'signal'):
+            for fault in ('clean', 'query', 'close', 'both'):
+                with self.subTest(route=route, fault=fault):
+                    receipt = self.root / f'{route}-{fault}.calls'
+                    environment = dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=self.token,
+                                       MOCK_UTILITY_RECEIPT=str(receipt), MOCK_UTILITY_FAILURE=fault)
+                    run = subprocess.run(['bash', '-c', script, 'test', str(PROJECT), str(fixture), route,
+                                          str(process.pid)], env=environment, capture_output=True, timeout=5)
+                    self.assertEqual(receipt.read_text(encoding='ascii'), f'stat {process.pid}\nclose\n')
+                    self.assertIsNone(process.poll())
+                    self.assertEqual(run.returncode, 0 if fault == 'clean' else 1 if route == 'wait' else 70)
+                    self.assertEqual(run.stdout, b'')
+                    notices = authentication if route == 'signal' and fault in ('query', 'both') else b''
+                    if fault == 'close':
+                        notices += b'FAIL: mock process observer shutdown failed.\n'
+                    if fault == 'both':
+                        notices += b'FAIL: mock process observer shutdown also failed.\n'
+                    if route == 'wait' and fault != 'clean':
+                        notices += unknown
+                    self.assertEqual(run.stderr, notices)
 
     def wait_file(self, name, process):
         path = self.root / name
@@ -1182,7 +2996,8 @@ while True:
 ''')
         return script
 
-    def supervisor_module(self):
+    @staticmethod
+    def supervisor_module():
         spec = importlib.util.spec_from_file_location(
             'process_supervisor', PROJECT / 'private-process-supervisor.py')
         module = importlib.util.module_from_spec(spec)
@@ -1253,12 +3068,10 @@ runpy.run_path(script, run_name='__main__')
             with self.subTest(premature_publication=mutant):
                 case = self.root / ('premature-ready' if mutant else 'complete-ready')
                 case.mkdir()
-                opened_read, opened_write = os.pipe()
-                proceed_read, proceed_write = os.pipe()
-                release_read, release_write = os.pipe()
-                descriptors = [opened_read, opened_write, proceed_read, proceed_write,
-                               release_read, release_write]
-                try:
+                with fixture_pipes() as (open_pipe, close_fd):
+                    opened_read, opened_write = open_pipe()
+                    proceed_read, proceed_write = open_pipe()
+                    release_read, release_write = open_pipe()
                     process = subprocess.Popen(
                         [sys.executable, '-I', '-B', str(driver),
                          str(premature if mutant else script), str(case),
@@ -1269,8 +3082,7 @@ runpy.run_path(script, run_name='__main__')
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.processes.append(process)
                     for descriptor in (opened_write, proceed_read, release_read):
-                        os.close(descriptor)
-                        descriptors.remove(descriptor)
+                        close_fd(descriptor)
                     self.assertTrue(select.select([opened_read], [], [], 3)[0],
                                     'readiness writer did not open its file')
                     self.assertEqual(os.read(opened_read, 1), b'O')
@@ -1296,9 +3108,6 @@ runpy.run_path(script, run_name='__main__')
                     os.write(release_write, b'R')
                     out, err = process.communicate(timeout=3)
                     self.assertEqual(process.returncode, 0, (out, err))
-                finally:
-                    for descriptor in descriptors:
-                        os.close(descriptor)
 
     def test_timed_supervisor_retains_zombie_leader_live_thread(self):
         module = self.supervisor_module()
@@ -1394,9 +3203,22 @@ runpy.run_path(script, run_name='__main__')
     def test_finish_reaps_only_revalidated_known_children(self):
         gates = set()
 
+        def close_gates(primary=None):
+            first = primary
+            while gates:
+                try:
+                    os.close(gates.pop())
+                except OSError as error:
+                    if first is None:
+                        first = error
+                    else:
+                        first.add_note(f'Orphan fixture pipe close failed: errno={error.errno}')
+            if primary is None and first is not None:
+                raise first
+
         def orphan(marked):
             read_end, write_end = os.pipe()
-            gates.add(write_end)
+            gates.update((read_end, write_end))
             environment = dict(os.environ)
             environment.pop('YTDLP_QUALIFICATION_TOKEN', None)
             if marked:
@@ -1412,6 +3234,7 @@ os._exit(7)
 ''', str(read_end)], pass_fds=(read_end,), start_new_session=True,
                 env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.processes.append(launcher)
+            gates.remove(read_end)
             os.close(read_end)
             self.assertTrue(select.select([launcher.stdout], [], [], 3)[0])
             pid = int(launcher.stdout.readline())
@@ -1429,9 +3252,7 @@ os._exit(7)
             # A numeric PID in the registry is insufficient: this deliberately
             # stale identity must not grant permission to harvest its status.
             self.observer.known.add((unrelated, unrelated_row['start'] + 1))
-            for fd in tuple(gates):
-                os.close(fd)
-                gates.remove(fd)
+            close_gates()
             for pid in (known, unrelated):
                 deadline = time.monotonic() + 3
                 while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
@@ -1476,8 +3297,7 @@ while Path('/proc/' + sys.argv[1]).exists():
             # Harvest this deliberately excluded witness only after the verdict.
             self.assertEqual(os.waitpid(unrelated, 0)[1], 7 << 8)
         finally:
-            for fd in gates:
-                os.close(fd)
+            close_gates(sys.exception())
 
     def test_observer_detects_orphan_zombie_leader_live_thread(self):
         script = self.thread_fixture()
@@ -1583,12 +3403,12 @@ assert_no_residual_processes "$2" "$2/stop"
     def test_observer_final_sample_follows_the_stop_request(self):
         source = (PROJECT / 'tests/process-observer.py').read_text()
         before = '                stopping = args.stop.exists()\n'
-        after = '                if stopping:\n                    return\n'
+        after = '                if stopping:\n                    break\n'
         self.assertEqual(source.count(before), 1)
         self.assertEqual(source.count(after), 1)
         premature = self.root / 'premature-final-observer.py'
         premature.write_text(source.replace(
-            after, '                if args.stop.exists():\n                    return\n'))
+            after, '                if args.stop.exists():\n                    break\n'))
         harness = self.root / 'final-observer-harness.sh'
         harness.write_text((PROJECT / 'tests/zenity-real-session-qualification.sh')
                            .read_text().rsplit('\nmain "$@"', 1)[0])
@@ -1640,15 +3460,12 @@ os._exit(0)
                 case = self.root / f'final-{case_name}-{mutant}'
                 case.mkdir()
                 stop = case / 'stop'
-                child_read, child_write = os.pipe()
-                release_read, release_write = os.pipe()
-                report_read, report_write = os.pipe()
-                proceed_read, proceed_write = os.pipe()
-                request_read, request_write = os.pipe()
-                descriptors = [child_read, child_write, release_read, release_write,
-                               report_read, report_write, proceed_read, proceed_write,
-                               request_read, request_write]
-                try:
+                with fixture_pipes() as (open_pipe, close_fd):
+                    child_read, child_write = open_pipe()
+                    release_read, release_write = open_pipe()
+                    report_read, report_write = open_pipe()
+                    proceed_read, proceed_write = open_pipe()
+                    request_read, request_write = open_pipe()
                     consumer = subprocess.Popen(
                         [sys.executable, '-I', '-B', '-c', consumer_code,
                          str(child_write), str(release_read)],
@@ -1682,8 +3499,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     self.processes.append(verdict)
                     for descriptor in (child_write, release_read, report_write,
                                        proceed_read, request_read):
-                        os.close(descriptor)
-                        descriptors.remove(descriptor)
+                        close_fd(descriptor)
                     if case_name == 'denied':
                         self.assertTrue(select.select([report_read], [], [], 3)[0], 'observer did not admit the child')
                         self.assertEqual(os.read(report_read, 1), b'A')
@@ -1739,9 +3555,6 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         self.assertEqual(verdict.returncode, 1, (out, err))
                         self.assertIn(b'PermissionError: final procfs root denied', err)
                         self.assertFalse(final['live'], 'stale successful JSON was not the control')
-                finally:
-                    for descriptor in descriptors:
-                        os.close(descriptor)
 
     def test_engine_gui_detect_and_retire_zombie_main_thread(self):
         script = self.thread_fixture()
@@ -1919,15 +3732,27 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         for filename, code in self.escalation_sources():
             namespace = {}
             exec(compile(code.rsplit('\ntry:\n    retire', 1)[0], filename, 'exec'), namespace)
-            namespaces.append(namespace)
-        for error in (PermissionError('denied'), FileNotFoundError('missing'), OSError('I/O failure')):
-            with self.subTest(error=type(error).__name__), denied_procfs_enumeration(error):
-                # An impossible SID would be absent in a successful inventory;
-                # failed enumeration must still report uncertainty/presence.
-                self.assertTrue(module.session_alive(-1))
-                for namespace in namespaces:
-                    with self.assertRaises(OSError):
+            namespaces.append((filename, namespace))
+        self.assertCountEqual([name for name, _ in namespaces], ('download-video.sh', 'download-video-gui.sh'))
+        failures = ((PermissionError, 'denied'), (FileNotFoundError, 'missing'), (OSError, 'I/O failure'))
+        for error_type, message in failures:
+            with self.subTest(error=error_type.__name__):
+                # The supervisor maps a scan failure to conservative presence.
+                with denied_procfs_enumeration(error_type(message)) as attempted:
+                    self.assertIs(module.session_alive(-1), True)
+                    attempted.assert_called()
+                for filename, namespace in namespaces:
+                    fault = error_type(message)
+                    with denied_procfs_enumeration(fault) as attempted, self.assertRaises(OSError) as refused:
                         namespace['other_session_members_quiescent'](os.getpid(), os.getsid(0))
+                    attempted.assert_called()
+                    # An unrelated cleanup error also receives an implicit context.
+                    cause = refused.exception
+                    seen = set()
+                    while cause is not fault and cause is not None and id(cause) not in seen:
+                        seen.add(id(cause))
+                        cause = cause.__cause__
+                    self.assertIs(cause, fault, filename)
 
     def test_error_after_stop_resumes_the_authenticated_parent(self):
         child = self.child()
@@ -1979,8 +3804,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             state['reads'] += 1
             return '42001 (fixture) ' + ' '.join(fields)
 
-        def pidfd_send(descriptor, number):
-            self.assertEqual((descriptor, number), (900001, signal.SIGKILL))
+        def pidfd_send(_descriptor, _number):
             # The original exited after the second read. The handle remains
             # attached to that original, rather than its numeric replacement.
             self.assertEqual(state['reads'], 2)
@@ -1991,11 +3815,13 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
         with mock.patch.object(module, 'process_paths', return_value=[path]), \
                 mock.patch.object(Path, 'read_text', read), \
-                mock.patch.object(os, 'pidfd_open', return_value=900001), \
+                mock.patch.object(os, 'pidfd_open', return_value=900001) as opened, \
                 mock.patch.object(os, 'close') as close, \
-                mock.patch.object(signal, 'pidfd_send_signal', pidfd_send), \
+                mock.patch.object(signal, 'pidfd_send_signal', side_effect=pidfd_send) as send, \
                 mock.patch.object(os, 'kill', numeric_send):
             module.signal_session(42000, signal.SIGKILL)
+            opened.assert_called_once_with(42001)
+            send.assert_called_once_with(900001, signal.SIGKILL)
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
 
@@ -2386,12 +4212,11 @@ os._exit(0)
             return int(parts[1])
 
         def assert_refuses_late_fork(code, filename, expected_inventories, *, session_probe=False):
-            report_read, report_write = os.pipe()
-            trigger_read, trigger_write = os.pipe()
-            release_read, release_write = os.pipe()
-            open_fds = {report_read, report_write, trigger_read, trigger_write,
-                        release_read, release_write}
-            try:
+            # EOF releases the retained children after the verdict.
+            with fixture_pipes() as (open_pipe, close_fd):
+                report_read, report_write = open_pipe()
+                trigger_read, trigger_write = open_pipe()
+                release_read, release_write = open_pipe()
                 process = subprocess.Popen(
                     [sys.executable, '-B', '-c', program, str(report_write),
                      str(trigger_read), str(release_read)],
@@ -2400,8 +4225,7 @@ os._exit(0)
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 self.processes.append(process)
                 for fd in (report_write, trigger_read, release_read):
-                    os.close(fd)
-                    open_fds.remove(fd)
+                    close_fd(fd)
                 orphan = self.remember_adoptee(record(report_read, 'A'))
                 if session_probe:
                     # Match the timed helper's unreaped direct-child SID pin.
@@ -2477,11 +4301,6 @@ os._exit(0)
                                  (held_pipe.st_dev, held_pipe.st_ino))
                 os.kill(-process.pid, 0)
                 self.assertNotEqual(verdict, 0, 'group predicate accepted a live late-fork child')
-            finally:
-                # EOF releases live fixtures only after the safety assertion.
-                # tearDown reaps the deliberately retained orphan zombies.
-                for fd in open_fds:
-                    os.close(fd)
 
         for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
                                  ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')):
@@ -2653,15 +4472,19 @@ esac
             (root / 'probe.sh').write_text(wrapper)
             (root / 'definitions.sh').write_text('' if mode == 'sentinel' else code)
             (root / 'sentinel.sh').write_text(code if mode == 'sentinel' else '')
-            report_read, report_write = os.pipe()
-            trigger_read, trigger_write = os.pipe()
-            release_read, release_write = os.pipe()
-            events_read, events_write = os.pipe()
-            ack_read, ack_write = os.pipe()
-            open_fds = {report_read, report_write, trigger_read, trigger_write,
-                        release_read, release_write, events_read, events_write, ack_read, ack_write}
             process = None
-            try:
+
+            def collect_process():
+                if process is not None:
+                    process.communicate(timeout=5)
+
+            # Release the pipes before collecting the child, including on failure.
+            with fixture_pipes(collect_process) as (open_pipe, close_fd):
+                report_read, report_write = open_pipe()
+                trigger_read, trigger_write = open_pipe()
+                release_read, release_write = open_pipe()
+                events_read, events_write = open_pipe()
+                ack_read, ack_write = open_pipe()
                 process = subprocess.Popen(
                     ['bash', str(root / 'probe.sh')],
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token,
@@ -2673,8 +4496,7 @@ esac
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 self.processes.append(process)
                 for fd in (report_write, trigger_read, release_read, events_write, ack_read):
-                    os.close(fd)
-                    open_fds.remove(fd)
+                    close_fd(fd)
                 orphan = self.remember_adoptee(int(record(report_read)[0]))
                 # The departed leader can precede its child's readiness write.
                 # Begin enumeration only after the witness has published it.
@@ -2707,8 +4529,7 @@ esac
                     self.assertTrue(verdict[3].isdigit(), 'completion discarded its wait handle')
                 # The sentinel must subsequently accept zombie-only presence,
                 # retain the original command status, and exclude itself.
-                os.close(release_write)
-                open_fds.remove(release_write)
+                close_fd(release_write)
                 deadline = time.monotonic() + 3
                 while fields(late_child)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'B did not release its descriptor')
@@ -2718,12 +4539,6 @@ esac
                     self.assertEqual(record(events_read), ['exit', '23'])
                 process.communicate(timeout=5)
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
-            finally:
-                # Preserve both zombies and the live FD until the verdict.
-                for fd in open_fds:
-                    os.close(fd)
-                if process is not None:
-                    process.communicate(timeout=5)
 
         engine = self.source_without_main('download-video.sh')
         gui = self.source_without_main('download-video-gui.sh')
@@ -2922,11 +4737,6 @@ else:
     os.write(report, (str(os.getpid()) + "\\n").encode())
     fork_child()
 '''
-        report_read, report_write = os.pipe()
-        trigger_read, trigger_write = os.pipe()
-        release_read, release_write = os.pipe()
-        open_fds = {report_read, report_write, trigger_read, trigger_write,
-                    release_read, release_write}
         real_read = Path.read_text
         real_iterdir = Path.iterdir
         real_signal = signal.pidfd_send_signal
@@ -2943,7 +4753,11 @@ else:
             self.assertTrue(select.select([report_read], [], [], 3)[0], 'fixture readiness timed out')
             return int(os.read(report_read, 100).strip())
 
-        try:
+        # Release only after the production verdict and live-FD oracle.
+        with fixture_pipes() as (open_pipe, close_fd):
+            report_read, report_write = open_pipe()
+            trigger_read, trigger_write = open_pipe()
+            release_read, release_write = open_pipe()
             process = subprocess.Popen(
                 [sys.executable, '-B', '-c', program, str(report_write), str(trigger_read),
                  str(release_read), 'threaded' if threaded else 'single'],
@@ -2952,14 +4766,12 @@ else:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             self.processes.append(process)
             for fd in (report_write, trigger_read, release_read):
-                os.close(fd)
-                open_fds.remove(fd)
+                close_fd(fd)
             thread_id = record()
             identity = fields(process.pid)
             main_children = Path(f'/proc/{process.pid}/task/{process.pid}/children')
             if foreign_stat_race:
-                foreign_read, foreign_write = os.pipe()
-                open_fds.update((foreign_read, foreign_write))
+                foreign_read, foreign_write = open_pipe()
                 foreign = subprocess.Popen(
                     [sys.executable, '-I', '-B', '-c',
                      'import os,sys; os.read(int(sys.argv[1]),1)', str(foreign_read)],
@@ -2967,8 +4779,7 @@ else:
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.processes.append(foreign)
-                os.close(foreign_read)
-                open_fds.remove(foreign_read)
+                close_fd(foreign_read)
                 self.assertNotEqual(int(fields(foreign.pid)[3]), int(identity[3]))
             if threaded:
                 os.write(trigger_write, b'F')
@@ -3020,8 +4831,7 @@ else:
                     # An open proc stat can yield ESRCH after actual exit/reap.
                     # Do not fabricate an errno or waive production's veto.
                     with path.open() as held:
-                        os.close(foreign_write)
-                        open_fds.remove(foreign_write)
+                        close_fd(foreign_write)
                         self.assertEqual(foreign.wait(timeout=3), 0)
                         try:
                             held.read()
@@ -3078,10 +4888,6 @@ else:
                 self.assertIsNone(late_child, 'unfrozen escalation let the startup child escape')
                 self.assertTrue(select.select([report_read], [], [], 3)[0], 'fork child retained report FD')
                 self.assertEqual(os.read(report_read, 100), b'', 'fork ran after the empty-children read')
-        finally:
-            # Release/reap only after the production verdict and live-FD oracle.
-            for fd in open_fds:
-                os.close(fd)
 
     def test_escalation_freezes_startup_fork(self):
         for filename, code in self.escalation_sources():
@@ -3150,18 +4956,45 @@ while [[ ! -e $2/release ]]; do sleep .01; done
 wait "$WORKER_PID"
 ''')
         process = self.launch(['bash', str(wrapper), str(source), str(self.root)])
-        self.wait_file('gui-ready', process)
-        child_pid = int(self.wait_file('ready', process))
-        owner_pid = int(self.wait_file('owner', process))
-        process.send_signal(signal.SIGUSR1)
-        self.wait_file('checked', process)
-        current = observer.snapshot()
-        self.assertIn(owner_pid, current, 'GUI killed the registered owner before PGID recovery')
-        self.assertNotIn(current[owner_pid]['state'], ('Z', 'X', 'T', 't'))
-        self.assertIn(child_pid, current)
-        self.assertNotIn(current[child_pid]['state'], ('Z', 'X'))
-        self.assertTrue(any(path.resolve() == self.root / 'resource'
-                            for path in Path(f'/proc/{child_pid}/fd').iterdir()))
+        try:
+            self.wait_file('gui-ready', process)
+            child_pid = int(self.wait_file('ready', process))
+            owner_pid = int(self.wait_file('owner', process))
+            descriptors = []
+            for pid in (owner_pid, child_pid):
+                descriptor = os.pidfd_open(pid)
+                self.addCleanup(os.close, descriptor)
+                descriptors.append(descriptor)
+
+            def live_generations():
+                owner = observer.current_process(owner_pid)
+                consumer = observer.current_process(child_pid)
+                self.assertIsNotNone(owner, 'registered owner disappeared')
+                self.assertIsNotNone(consumer, 'registered consumer disappeared')
+                self.assertEqual((owner['parent'], owner['group'], owner['session']),
+                                 (process.pid, process.pid, process.pid), 'owner left the GUI topology')
+                self.assertEqual((consumer['parent'], consumer['group'], consumer['session']),
+                                 (owner_pid, child_pid, child_pid), 'consumer left the owner topology')
+                self.assertNotIn(owner['state'], ('Z', 'X', 'x', 'T', 't'))
+                self.assertNotIn(consumer['state'], ('Z', 'X', 'x'))
+                return owner['start'], consumer['start']
+
+            before = live_generations()
+            process.send_signal(signal.SIGUSR1)
+            self.wait_file('checked', process)
+            self.assertEqual(live_generations(), before, 'a registered process generation changed')
+            self.assertTrue(any(path.resolve() == self.root / 'resource'
+                                for path in Path(f'/proc/{child_pid}/fd').iterdir()))
+            self.assertFalse(select.select(descriptors, [], [], 0)[0], 'a registered process exited')
+        except BaseException as primary:
+            # Release the private barrier so the launcher can wait for its own
+            # child. A failing sample remains the verdict even if all exit.
+            try:
+                (self.root / 'release').touch()
+                process.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                primary.add_note('GUI fixture release incomplete; teardown will rescue owned children')
+            raise
         (self.root / 'release').touch()
         process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0)
@@ -3200,7 +5033,27 @@ def stopped(_number, _frame):
     (root / 'consumer-term').touch()
     if mode != 'survivor': raise SystemExit(143)
 signal.signal(signal.SIGTERM, stopped)
-(root / 'ready').write_text(str(os.getpid()))
+leader = os.pidfd_open(os.getppid()) if mode == 'pipe' else None
+try:
+    (root / 'ready').write_text(str(os.getpid()))
+    if leader is not None:
+        # The stream is still held by this consumer after its actual parent exits.
+        import select
+        poller = select.poll()
+        poller.register(leader, select.POLLIN)
+        if poller.poll(3000) not in ([(leader, select.POLLIN)], [(leader, select.POLLIN | select.POLLHUP)]):
+            raise RuntimeError('No exit observation for the HLS pipe leader')
+finally:
+    if leader is not None:
+        primary = sys.exception()
+        try:
+            os.close(leader)
+        except OSError as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f'HLS leader handle close also failed (errno {cleanup.errno})')
+if leader is not None:
+    print('HLS consumer held stdout after leader exit', flush=True)
 while True: signal.pause()
 ''')
         engine = self.root / 'engine.py'
@@ -3217,12 +5070,18 @@ child = subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=None if mode == 'pipe' else subprocess.DEVNULL,
                          stderr=None if mode == 'pipe' else subprocess.DEVNULL)
 def stopped(_number, _frame):
-    if mode not in ('unforwarded', 'pipe'): child.terminate()
+    if mode == 'unforwarded':
+        print('HLS fixture withheld consumer TERM', flush=True)
+    elif mode == 'pipe':
+        print('HLS pipe leader received TERM', flush=True)
+    else:
+        child.terminate()
     if mode not in ('unforwarded', 'survivor', 'pipe'): child.wait(timeout=3)
     if mode == 'published': (root / 'result').write_text('unexpected successful publication')
     if mode == 'success-message': print('Download completed successfully.')
     raise SystemExit(143)
 signal.signal(signal.SIGTERM, stopped)
+(root / 'engine-term-ready').write_text('ready')
 if mode == 'absent': (root / 'ready').write_text(str(child.pid))
 while True: signal.pause()
 ''')
@@ -3239,6 +5098,7 @@ while True: signal.pause()
             return children
 
         module.direct_children = engine_children
+        (self.root / 'output').mkdir(mode=0o700)
         witness = module.CancellationWitness(
             self.root, '/hls/missing.ts', str(native), os.getpid(), token=self.token)
         stopping = threading.Event()
@@ -3271,7 +5131,10 @@ while True: signal.pause()
                         if isinstance(node, ast.FunctionDef) and node.name == 'capture_engine')
         process_holder = []
 
+        placeholder_seen = False
+
         def launch(*arguments, **keywords):
+            nonlocal placeholder_seen
             process = subprocess.Popen(*arguments, **keywords)
             process_holder.append(process)
             self.processes.append(process)
@@ -3280,9 +5143,13 @@ while True: signal.pause()
             self.observer.child(process)
             if mode == 'premature':
                 return process
+            # The consumer and the engine publish readiness independently.
+            self.wait_file('engine-term-ready', process)
             consumer = int(self.wait_file('ready', process))
             row = self.observer.stat(consumer)
-            if row is not None and mode != 'absent':
+            if mode == 'absent':
+                placeholder_seen = row is not None and row['parent'] == process.pid
+            elif row is not None:
                 self.observer.claim(consumer)
             if mode == 'detached':
                 self.observer.claim(int(self.wait_file('orphan', process)))
@@ -3296,36 +5163,68 @@ while True: signal.pause()
         observed, failure, result = [], None, None
         original_children = module.direct_children
         original_signal = witness.before_signal
-        persistent_patches = []
+        unreadable = PermissionError(errno.EACCES, 'controlled HLS census refusal')
+        refused_snapshot = mock.Mock(side_effect=unreadable)
+        shutdown_error = PermissionError(errno.EACCES, 'controlled HLS shutdown census refusal')
+        refused_shutdown = mock.Mock(side_effect=shutdown_error)
+        real_quiescent = mock.Mock(wraps=witness.quiescent)
+
+        def observe_shutdown():
+            with mock.patch.object(module.observer, 'snapshot', refused_shutdown):
+                return real_quiescent()
+
+        admission = {('absent', None): ('before_signal', 'HLS cancellation requires one active native consumer'),
+                     ('normal', 'identity'): ('before_signal', 'HLS engine identity changed before cancellation'),
+                     ('normal', 'peer'): ('ready', 'HLS retry barrier has an unexpected peer')}.get((mode, corruption))
+        admission_code = getattr(witness, admission[0]).__code__ if admission is not None else None
+        changed_engine = False
+        peer_seen = False
         if corruption == 'peer':
             witness.server_pid += 1
+            original_ready = witness.ready
+
+            def observe_peer():
+                nonlocal peer_seen
+                with mock.patch.object(module, 'identity', wraps=module.identity) as peer_identity:
+                    try:
+                        return original_ready()
+                    finally:
+                        calls = peer_identity.call_args_list
+                        peer_seen = bool(calls) and all(call == mock.call(os.getpid()) for call in calls)
+
+            witness.ready = observe_peer
 
         def corrupt_signal(process):
             if corruption == 'identity':
                 original_identity = module.identity
 
                 def changed(pid):
+                    nonlocal changed_engine
                     row = original_identity(pid)
                     if row is not None and pid == process.pid:
+                        changed_engine = True
                         row = dict(row, start=row['start'] + 1)
                     return row
 
                 with mock.patch.object(module, 'identity', side_effect=changed):
                     return original_signal(process)
             if corruption == 'persistent-unreadable':
-                patcher = mock.patch.object(module.observer, 'snapshot',
-                                            side_effect=PermissionError('controlled'))
-                patcher.start()
-                persistent_patches.append(patcher)
+                patches.enter_context(mock.patch.object(module.observer, 'snapshot', refused_snapshot))
+                patches.enter_context(mock.patch.object(witness, 'quiescent', observe_shutdown))
                 return original_signal(process)
             if corruption == 'unreadable':
-                with mock.patch.object(module.observer, 'snapshot', side_effect=PermissionError('controlled')):
+                with mock.patch.object(module.observer, 'snapshot', refused_snapshot):
                     return original_signal(process)
             return original_signal(process)
 
         witness.before_signal = corrupt_signal
+        private_refusal = None
         try:
             with ExitStack() as patches:
+                terminal = None
+                if mode in ('published', 'success-message', 'unforwarded'):
+                    terminal = patches.enter_context(mock.patch.object(
+                        witness, 'verify_completed', wraps=witness.verify_completed))
                 if late_inventory:
                     patches.enter_context(mock.patch.object(
                         module, 'direct_children', side_effect=lambda: original_children() & {
@@ -3337,10 +5236,30 @@ while True: signal.pause()
                         timeout=.5 if mode == 'pipe' else 3, grace=.1,
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
+                    if admission is not None:
+                        # Only the admission method itself may issue the expected refusal.
+                        origin = error.__traceback__
+                        while origin.tb_next is not None:
+                            origin = origin.tb_next
+                        if (type(error) is not AssertionError or error.args != (admission[1],)
+                                or origin.tb_frame.f_code is not admission_code or len(process_holder) != 1
+                                or witness.engine is None or witness.engine[0] != process_holder[0].pid or observed
+                                or (mode == 'absent' and not placeholder_seen)
+                                or (corruption == 'identity' and not changed_engine)
+                                or (corruption == 'peer' and not peer_seen)):
+                            private_refusal = error
+                            raise
+                    if mode == 'pipe' and type(error) is not subprocess.TimeoutExpired:
+                        private_refusal = error
+                        raise
+                    if mode == 'unforwarded' and (
+                        terminal is None or terminal.call_count != 1
+                        or type(error) is not AssertionError
+                        or error.args != ('HLS cancellation left an active or uncertain consumer',)
+                    ):
+                        private_refusal = error
+                        raise
                     failure = error
-            for patcher in persistent_patches:
-                patcher.stop()
-            persistent_patches.clear()
             if restore_mutation:
                 witness.restore_fragment = lambda saved, missing: Path(saved).rename(missing)
             witness.restore_fragment(self.root / 'saved-fragment', self.root / 'restored-fragment')
@@ -3348,7 +5267,8 @@ while True: signal.pause()
             preservation = (self.root / 'preserve-active-engine').exists()
             # Verdicts precede witness close, rescue, harvesting or fixture removal.
             if mode == 'normal' and corruption is None:
-                self.assertIsNone(failure)
+                if failure is not None:
+                    self.fail(hls_witness_refusal(failure))
                 self.assertEqual(result.returncode, 143)
                 self.assertTrue(observed)
                 self.assertTrue(witness.completed)
@@ -3365,6 +5285,43 @@ while True: signal.pause()
             else:
                 self.assertIsNotNone(failure, 'HLS witness accepted an invalid cancellation')
                 self.assertFalse(witness.completed)
+                if corruption == 'unreadable':
+                    refused_snapshot.assert_called_once_with()
+                    self.assertIs(failure, unreadable)
+                    self.assertFalse(observed)
+                if terminal is not None:
+                    terminal.assert_called_once()
+                    engine_process, stdout, _stderr = terminal.call_args.args
+                    self.assertIs(engine_process, process_holder[0])
+                    self.assertEqual(engine_process.returncode, 143)
+                    self.assertTrue(observed)
+                    self.assertIs(type(failure), AssertionError)
+                    if mode == 'unforwarded':
+                        self.assertEqual(stdout.splitlines().count(b'HLS fixture withheld consumer TERM'), 1,
+                                         'HLS fixture did not withhold consumer TERM exactly once')
+                    elif mode == 'published':
+                        self.assertEqual(str(failure), 'HLS cancellation published a successful result')
+                        self.assertTrue(witness.result.is_file(), 'HLS fixture result was not published')
+                        self.assertEqual(witness.result.read_bytes(), b'unexpected successful publication')
+                    else:
+                        self.assertEqual(str(failure), 'HLS cancellation reported a successful download')
+                        self.assertIn(b'Download completed successfully.', stdout.splitlines(),
+                                      'HLS fixture success message was not emitted')
+                if mode == 'pipe':
+                    engine_process, = process_holder
+                    self.assertIs(type(failure), subprocess.TimeoutExpired)
+                    self.assertTrue(failure.cmd == [sys.executable, str(engine)] and failure.timeout == .5,
+                                    'Wrong deadline or command for the held pipe')
+                    # Only bytes from the initial timeout can establish events before capture_engine's rescue.
+                    lines = (failure.output or b'').splitlines()
+                    self.assertTrue(b'HLS pipe leader received TERM' in lines, 'Nominal pipe-leader TERM not observed')
+                    self.assertTrue(b'HLS consumer held stdout after leader exit' in lines,
+                                    'Consumer did not report the leader exit on its inherited pipe')
+                    self.assertEqual(engine_process.poll(), 143)
+                    self.assertIsNotNone(witness.consumer)
+                    pid, start = witness.consumer
+                    self.assertTrue((pid, str(start)) in observed and alive.get(str(pid), {}).get('start') == start,
+                                    'The attributed HLS pipe owner was not live at the verdict')
                 if mode == 'premature':
                     engine_process, = process_holder
                     self.assertEqual(int((self.root / 'ready').read_text()), engine_process.pid)
@@ -3375,8 +5332,13 @@ while True: signal.pause()
                     self.assertTrue(alive, 'negative control was rescued before its verdict')
                     self.assertTrue(preservation, 'live consumer lost fixture preservation')
             if corruption == 'persistent-unreadable':
+                self.assertTrue(refused_snapshot.called, 'initial census injection was not reached')
+                self.assertIs(failure, unreadable, 'initial census refusal did not remain primary')
+                self.assertTrue(real_quiescent.called, 'bounded engine cleanup never reached the quiescence check')
+                self.assertTrue(refused_shutdown.called, 'the shutdown quiescence check did not sample the refused census')
+                self.assertEqual(observed, [], 'cancellation was reported after the refused census')
                 self.assertTrue(preservation, 'uncertain identity lost fixture preservation')
-            if mode == 'unforwarded':
+            if mode in ('unforwarded', 'pipe'):
                 self.assertFalse((self.root / 'consumer-term').exists())
             if mode == 'survivor':
                 self.assertTrue((self.root / 'consumer-term').exists())
@@ -3394,16 +5356,21 @@ while True: signal.pause()
             else:
                 assert_preserved()
         finally:
-            for patcher in persistent_patches:
-                patcher.stop()
-            stopping.set()
-            witness.close()
-            server.join(3)
-            self.assertFalse(server.is_alive(), 'retry barrier did not close')
-            self.assertEqual(server_errors, [])
+            prior = sys.exception()
+            with module.cleanup_steps(prior) as attempt:
+                attempt('barrier stop', stopping.set)
+                attempt('witness close', lambda: witness.close(primary=prior))
+                attempt('barrier join', server.join, 3)
+                attempt('barrier completion', lambda: self.assertFalse(server.is_alive(), 'retry barrier did not close'))
+                attempt('barrier errors', self.assertEqual, server_errors, [])
+            if private_refusal is not None and prior is private_refusal:
+                # Cleanup receives the original refusal before unittest renders its public projection.
+                raise self.failureException(hls_witness_refusal(private_refusal)) from None
 
     def test_hls_cancellation_active_native_consumer(self):
         self.exercise_hls_witness('normal')
+        if sys.argv[1:] == ['ProcessTests.test_hls_cancellation_active_native_consumer']:
+            print('HLS positive control completed', flush=True)
 
     def test_hls_cancellation_rejects_surviving_consumer(self):
         self.exercise_hls_witness('survivor')
@@ -3485,14 +5452,99 @@ while True: signal.pause()
         self.wait_file('foreign-ready', foreign)
         # The HLS controller is a sibling of this separately marked process,
         # so neither ancestry nor subreaping can grant authority over it.
-        result = subprocess.run(
-            [sys.executable, '-I', '-B', str(PROJECT / 'tests/process-supervision-integration.py'),
-             'ProcessTests.test_hls_cancellation_active_native_consumer'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
-        self.assertEqual(result.returncode, 0, 'isolated HLS positive control failed')
-        self.assertIsNone(foreign.poll(), 'HLS witness terminated an unrelated process')
-        self.assertFalse((self.root / 'foreign-signalled').exists(),
-                         'HLS witness signalled an unrelated process')
+        with observe_foreign_hls_process(foreign, self.root / 'foreign-signalled'):
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', str(PROJECT / 'tests/process-supervision-integration.py'),
+                 'ProcessTests.test_hls_cancellation_active_native_consumer'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+            check_isolated_hls_control(result)
+
+    def test_isolated_hls_result_checks_completion_and_exports_only_known_frames(self):
+        marker = b'HLS positive control completed\n'
+        check_isolated_hls_control(subprocess.CompletedProcess([], 0, marker, b''))
+        for absent in (b'', marker + marker, b'private child output'):
+            with self.subTest(receipt=len(absent)), self.assertRaisesRegex(
+                    AssertionError, '^isolated HLS positive control did not confirm completion$'):
+                check_isolated_hls_control(subprocess.CompletedProcess([], 0, absent, b''))
+        diagnostic = (b'  File "real-hls-capture", line 34, in capture_engine\n'
+                      b'  File "/private/fixture", line 99, in secret\nPRIVATE_FIXTURE\n')
+        with self.assertRaisesRegex(AssertionError, '^isolated HLS positive control exited 1, frames capture:34$'):
+            check_isolated_hls_control(subprocess.CompletedProcess([], 1, marker, diagnostic))
+
+    def test_hls_child_failure_retains_both_foreign_observations_before_rescue(self):
+        process = mock.Mock()
+        marker = self.root / 'foreign-signalled'
+        marker.touch()
+        process.poll.return_value = -signal.SIGTERM
+        child = subprocess.TimeoutExpired(['controlled-child'], 8)
+        with self.assertRaises(subprocess.TimeoutExpired) as observed:
+            with observe_foreign_hls_process(process, marker):
+                raise child
+        self.assertIs(observed.exception, child)
+        process.poll.assert_called_once_with()
+        self.assertEqual(child.__notes__, ['foreign HLS process exited(-15), signal marker present'])
+        process.poll.side_effect = OSError(errno.EIO, 'private process refusal')
+        with mock.patch.object(Path, 'lstat', side_effect=PermissionError('private marker refusal')) as read:
+            with self.assertRaisesRegex(AssertionError, '^foreign HLS process unknown, signal marker unknown$'):
+                with observe_foreign_hls_process(process, marker):
+                    pass
+            read.assert_called_once_with()
+
+    def test_hls_terminal_refusal_keeps_independent_stream_evidence(self):
+        module = self.hls_witness_module()
+        terminal = module.CancellationWitness.verify_completed
+        process = subprocess.CompletedProcess(['fixture'], 143)
+        output = self.root / 'hls-terminal-output'
+        output.mkdir()
+        marker = b'Download completed successfully.'
+        cases = ((b'PRIVATE OUT', b'PRIVATE ERR', False),
+                 (b'PRIVATE OUT\n' + marker, b'', True),
+                 (b'', marker + b'\nPRIVATE ERR', True),
+                 (marker[:9], marker[9:], False))
+        for stdout, stderr, seen in cases:
+            with self.subTest(success_message=seen):
+                fault = module.observer.ObservationError(errno.EIO, origin='native')
+                fault.add_note('original observation')
+                census = mock.Mock(side_effect=fault)
+                witness = SimpleNamespace(consumer=(17, 1), descendants_at_signal=((17, 1),),
+                                          completed=False, quiescent=census, output=output,
+                                          result=output / 'result')
+                with self.assertRaises(module.observer.ObservationError) as first:
+                    terminal(witness, process, stdout, stderr)
+                census.assert_called_once_with()
+                self.assertIs(first.exception, fault)
+                self.assertEqual(len(fault.__notes__), 2)
+                self.assertEqual(fault.__notes__[0], 'original observation')
+                public = json.loads(fault.__notes__[1])
+                self.assertEqual(set(public), {'hls_terminal_quiescence'})
+                self.assertEqual(set(public['hls_terminal_quiescence']), {'success_message'})
+                self.assertIs(public['hls_terminal_quiescence']['success_message'], seen)
+                self.assertFalse(witness.completed)
+
+                witness.quiescent = mock.Mock(return_value=True)
+                if seen:
+                    with self.assertRaises(AssertionError) as refusal:
+                        terminal(witness, process, stdout, stderr)
+                    self.assertEqual(refusal.exception.args, ('HLS cancellation reported a successful download',))
+                else:
+                    terminal(witness, process, stdout, stderr)
+                witness.quiescent.assert_called_once_with()
+                self.assertIs(witness.completed, not seen)
+
+    def test_hls_witness_refusal_projection(self):
+        try:
+            raise PermissionError(errno.EACCES, 'PRIVATE_SENTINEL')
+        except PermissionError as denied:
+            public = hls_witness_refusal(denied)
+        self.assertRegex(public, r'^HLS witness refused permission errno=13 at test:[1-9][0-9]{0,5}$')
+        record = ('AssertionError: ' + public).encode()
+        child = subprocess.CompletedProcess([], 1, b'', record)
+        with self.assertRaises(AssertionError) as observed:
+            check_isolated_hls_control(child)
+        self.assertEqual(str(observed.exception), f'isolated HLS positive control exited 1, frames unavailable, {public}')
+        child.stderr = record + b' PRIVATE_SENTINEL'
+        with self.assertRaisesRegex(AssertionError, '^isolated HLS positive control exited 1, frames unavailable$'):
+            check_isolated_hls_control(child)
 
     def test_hls_cancellation_preserves_uncertain_cleanup(self):
         self.exercise_hls_witness('normal', corruption='persistent-unreadable')
@@ -3569,6 +5621,14 @@ assert_no_residual_processes "$2" "$2/stop"
         descriptors = {101: 201, 102: 202}
         cases = ('valid', 'missing', 'reused', 'privacy', 'terminal-before', 'terminal-after',
                  'esrch', 'eacces', 'eio', 'missing-ack')
+        refusals = {
+            'missing': 'fixture missing from initial observation',
+            'reused': 'initial fixture identity changed',
+            'privacy': 'initial fixture observation found a URL',
+            'terminal-before': 'fixture terminated before initial observation',
+            'terminal-after': 'fixture terminated during initial observation',
+            'missing-ack': 'launcher acknowledgement was not written',
+        }
         for case in cases:
             with self.subTest(case=case):
                 state = {'live': {str(pid): dict(row) for pid, row in identities.items()},
@@ -3616,17 +5676,18 @@ assert_no_residual_processes "$2" "$2/stop"
                                 self.admit_timeout_launcher(identities, descriptors, writes)
                             self.assertIs(caught.exception, error)
                         else:
-                            with self.assertRaises(self.failureException):
+                            with self.assertRaisesRegex(self.failureException, re.escape(refusals[case]) + '$'):
                                 self.admit_timeout_launcher(identities, descriptors, writes)
-                    if case == 'valid':
-                        self.assertEqual(os.read(reads, 2), b'R')
+                    if case in ('valid', 'missing-ack'):
                         self.assertEqual(events, [('pidfd', 201), ('pidfd', 202), ('sample',),
                                                   ('pidfd', 201), ('pidfd', 202), ('ack',)])
                     else:
+                        self.assertNotIn(('ack',), events)
+                    if case == 'valid':
+                        self.assertEqual(os.read(reads, 2), b'R')
+                    else:
                         with self.assertRaises(BlockingIOError):
                             os.read(reads, 1)
-                        if case != 'missing-ack':
-                            self.assertNotIn(('ack',), events)
                 finally:
                     os.close(reads)
                     os.close(writes)
@@ -3746,6 +5807,35 @@ exit "$?"
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.sample_consumers()['live'])
 
+    def release_engine_producer(self, engine, consumer):
+        """Bind the command producer while gated, then witness its exit before signaling the engine."""
+        pid = int(self.wait_file('producer', engine))
+        before = self.observer.stat(pid)
+        self.assertIsNotNone(before, 'producer vanished before admission')
+        descriptor = os.pidfd_open(pid)
+        try:
+            current = self.observer.stat(pid)
+            child = self.observer.stat(consumer)
+            self.assertIsNotNone(current, 'producer vanished during admission')
+            self.assertIsNotNone(child, 'consumer vanished during producer admission')
+            self.assertEqual(current['start'], before['start'], 'producer generation changed')
+            self.assertEqual(child['parent'], pid, 'fixture consumer belongs to another producer')
+            self.assertTrue(self.observer.register(pid, before['start']), 'producer marker did not authenticate')
+            self.assertFalse(self.timeout_pidfd_terminal(descriptor), 'producer exited before release')
+            (self.root / 'release-producer').touch(exist_ok=False)
+            self.assertTrue(select.select([descriptor], [], [], 5)[0], 'producer did not exit after release')
+            self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'producer exit was not confirmed')
+            self.assertEqual((self.root / 'producer-released').read_bytes(), b'released',
+                             'producer did not acknowledge its release')
+        except BaseException as primary:
+            try:
+                os.close(descriptor)
+            except OSError as secondary:
+                primary.add_note(f'Producer pidfd close failed: errno={secondary.errno}')
+            raise
+        else:
+            os.close(descriptor)
+
     def engine_case(self, reuse):
         self.child(slow=True)
         source = self.root / 'engine-functions.sh'
@@ -3759,7 +5849,16 @@ trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
 exec {OUTPUT_LOCK_FD}>"$2/lock"
 flock -x "$OUTPUT_LOCK_FD"
-run_supervised_command bash -c 'python3 "$1" & while [[ ! -s $2/ready ]]; do sleep .01; done' bash "$2/consumer.py" "$2"
+run_supervised_command bash -c '
+    printf "%s" "$BASHPID" >"$2/producer.tmp" && mv -T -- "$2/producer.tmp" "$2/producer" || exit 125
+    python3 "$1" &
+    deadline=$((SECONDS + 15))
+    while [[ ! -e $2/release-producer ]]; do
+        ((SECONDS < deadline)) || exit 125
+        sleep .01
+    done
+    printf released >"$2/producer-released" || exit 125
+' bash "$2/consumer.py" "$2"
 status=$DOWNLOAD_STATUS
 # This marker represents the first resource mutation allowed by quiescence.
 rm -- "$2/resource"
@@ -3767,10 +5866,9 @@ printf '%s\\n' "$status" >"$2/cleaned"
 exit "$status"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(reuse).lower()])
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
         self.sample_consumers()
-        # The producer wrapper exited; the consumer still owns its descriptor.
-        time.sleep(.15)
+        self.release_engine_producer(p, consumer)
         self.assertIsNone(p.poll(), 'wrapper exit incorrectly authorized engine cleanup')
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
@@ -3853,11 +5951,15 @@ while ! recover_worker_pgid "$WORKER_PID"; do
     sleep .01
 done
 trap 'stop_worker || exit 125; exit 143' TERM
+printf ready >"$FIXTURE_ROOT/gui-term-ready"
 wait "$WORKER_PID"
 ''')
             arguments = ['bash', str(wrapper), str(source), str(self.root), *arguments]
         p = self.launch(arguments)
         self.wait_file('ready', p)
+        if gui:
+            # The probe consumer can start before the GUI wrapper installs its trap.
+            self.wait_file('gui-term-ready', p)
         self.assertTrue((self.root / 'probe.json').exists())
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
@@ -3971,20 +6073,47 @@ REUSE_CURRENT_SESSION=false
 trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
 trap 'signal_download_worker KILL' USR1
-kill() {
-    builtin kill "$@"
-    if [[ $1 == -KILL && ${3:-} == "-${DOWNLOAD_WORKER_PGID}" ]]; then
-        # Let Bash reap the main sentinel before another authorization check.
-        # Escalation of other groups must already have happened at this point.
-        sleep .1
-    fi
-}
-run_supervised_command python3 "$3" --timeout 30 --grace 20 -- python3 "$2/consumer.py"
+run_supervised_command python3 "$2/observe-force.py" "$3" --timeout 30 --grace 20 -- python3 "$2/consumer.py"
 exit "$DOWNLOAD_STATUS"
+''')
+        # Pin the outer sentinel before the timed helper starts its private
+        # consumer. Record its state on both sides of the first successful
+        # KILL of that exact consumer, while the timed helper is still alive.
+        (self.root / 'observe-force.py').write_text(r'''import os, re, runpy, select, signal, sys
+from pathlib import Path
+from unittest import mock
+root = Path(__file__).parent
+source = sys.argv.pop(1)
+sentinel = os.getsid(0)
+sentinel_fd = os.pidfd_open(sentinel)
+send = signal.pidfd_send_signal
+
+def observe(descriptor, number, *args):
+    evidence = root / 'force-order'
+    if number == signal.SIGKILL and not evidence.exists() and (root / 'ready').exists():
+        fields = Path(f'/proc/self/fdinfo/{descriptor}').read_text()
+        target = re.search(r'^Pid:[ \t]+([0-9]+)$', fields, re.M)
+        if target and target[1] == (root / 'ready').read_text():
+            before = not select.select([sentinel_fd], [], [], 0)[0]
+            result = send(descriptor, number, *args)
+            after = not select.select([sentinel_fd], [], [], 0)[0]
+            evidence.write_text(f'{sentinel} {target[1]} {int(before)} {int(after)}')
+            return result
+    return send(descriptor, number, *args)
+
+try:
+    with mock.patch.object(signal, 'pidfd_send_signal', observe):
+        runpy.run_path(source, run_name='__main__')
+finally:
+    os.close(sentinel_fd)
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root),
                          str(PROJECT / 'private-process-supervisor.py')])
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
+        supervisor = observer.current_process(consumer)['parent']
+        sentinel = os.getsid(supervisor)
+        self.assertNotEqual(sentinel, os.getsid(consumer))
+        self.assertNotEqual(sentinel, os.getsid(p.pid))
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
@@ -3992,6 +6121,12 @@ exit "$DOWNLOAD_STATUS"
         out, err = self.finish(p)
         self.assertEqual(p.returncode, 143, (out, err))
         self.assertFalse(self.sample_consumers()['live'], 'CLI lost subgroup authority before escalation')
+        evidence = self.root / 'force-order'
+        self.assertTrue(evidence.is_file(), 'timed KILL of the admitted consumer was not observed')
+        identity, target, before, after = evidence.read_text().split()
+        self.assertEqual((identity, target), (str(sentinel), str(consumer)))
+        self.assertEqual(before, '1', 'outer sentinel had already exited before consumer escalation')
+        self.assertEqual(after, '1', 'outer sentinel exited during observation of consumer escalation')
 
     def test_gui_stops_timeout_subgroup_after_leader_exit(self):
         self.child(resistant=True)
@@ -4023,7 +6158,16 @@ printf stopped >"$2/stopped"
         status = self.wait_file('timeout.stat', p)
         pid, _, fields = status.rpartition(') ')
         self.adoptees.add((int(pid.split(' (', 1)[0]), int(fields.split()[19])))
-        self.sample_consumers()
+        try:
+            self.sample_consumers()
+        except observer.ObservationError as primary:
+            # The owner releases its own barrier, stops the timeout subgroup and
+            # waits without further input. Let it finish before teardown intervenes.
+            try:
+                self.finish(p, 10)
+            except (OSError, subprocess.TimeoutExpired):
+                primary.add_note('Timeout fixture owner collection incomplete')
+            raise
         out, err = self.finish(p, 10)
         self.assertEqual(p.returncode, 0, (out, err))
         self.assertFalse(self.sample_consumers()['live'], 'GUI claimed complete closure with a live timed probe')
@@ -4035,6 +6179,7 @@ class YtdlpDiagnosticFixture(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ytdlp-diagnostics-')
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         source = Path(os.environ.get('YTDLP_PRIVACY_TEST_SOURCE', PROJECT / 'download-video.sh')).read_text()
         self.source = source[source.index('run_supervised_ytdlp() {'):source.index('\nremove_recorded_private_aria2_sensitive_file()')]
@@ -4045,9 +6190,6 @@ run_supervised_command() { "$@"; DOWNLOAD_STATUS=$?; }
 run_supervised_ytdlp "$@"
 exit "$DOWNLOAD_STATUS"
 ''')
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def run_pipeline(self, payload, status=23, wrapper=None, memory_limit=False):
         import resource
@@ -4139,6 +6281,9 @@ os.write(1, b"complete")
             self.assertNotIn(b'Traceback', result.stderr)
 
     def test_descendant_holding_stderr_delays_completion_until_eof(self):
+        # Removing the hold also releases a late descendant during fixture cleanup.
+        hold = self.root / 'hold'
+        hold.touch(exist_ok=False)
         child = self.root / 'descendant.py'
         child.write_text('''import os, time
 from pathlib import Path
@@ -4149,7 +6294,7 @@ if os.fork():
     os._exit(23)
 os.close(1)
 (root / "child-ready").write_text("yes")
-while not (root / "release").exists():
+while (root / "hold").exists():
     time.sleep(.01)
 os.write(2, b"PRIVATE_DESCENDANT\\n")
 os._exit(0)
@@ -4171,14 +6316,15 @@ os._exit(0)
             while time.monotonic() < observation_end:
                 self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
                 time.sleep(.01)
-            (self.root / 'release').touch()
+            self.assertIsNone(p.poll(), 'pipeline returned before descendant EOF')
+            hold.unlink()
             out, err = p.communicate(timeout=5)
             self.assertEqual(p.returncode, 23)
             self.assertEqual(out, b'')
             self.assertIn(b'[YTDLP_DIAGNOSTIC]', err)
             self.assertNotIn(b'PRIVATE_', err)
         finally:
-            (self.root / 'release').touch()
+            hold.unlink(missing_ok=True)
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGKILL)
             p.communicate(timeout=5)
@@ -4370,6 +6516,7 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
                 pass
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -4405,7 +6552,6 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
                     self.assertIn(category, result.stderr)
         finally:
             server.shutdown()
-            server.server_close()
             thread.join(5)
 
 

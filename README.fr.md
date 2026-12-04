@@ -206,9 +206,13 @@ continuer depuis les sous-titres lance le téléchargement.
   fiable. Si la VO est inconnue, il choisit le français, puis la piste par
   défaut du site ou une autre piste ordinaire, avec une explication. Vous pouvez
   sélectionner plusieurs pistes.
+  Les codes de langue régionaux conservent leur région. Si une sélection enregistrée est refusée après la reconnaissance de codes équivalents comme `fra-ca` ou `nl` et `nld`, relancez l’analyse du programme. Un plan enregistré qui reste admis conserve les pistes confirmées. Une nouvelle analyse peut modifier la proposition de sous-titres même si l’identifiant de la piste audio reste le même.
 - Les sous-titres dépendent de l'audio par défaut choisi : aucun pour le
   français ; sinon, des sous-titres français complets lorsqu'ils sont disponibles
   sans ambiguïté pour une langue identifiée de façon fiable. Ce choix reste modifiable.
+  Un sous-titre identifié uniquement par sa clé d’extracteur conserve sa région,
+  par exemple `pt-BR` ou `fr-CA-forced`. Si une sélection enregistrée est refusée
+  après une nouvelle analyse, choisissez à nouveau la piste régionale correspondante.
 - **No subtitles**, ou toutes les lignes de sous-titres décochées, produit un
   fichier sans aucune piste de sous-titres. Choisissez cette option ou des pistes
   précises. Cocher les deux crée un conflit : il faut corriger la sélection avant de télécharger.
@@ -222,7 +226,11 @@ identifiées comme confort audio sont exclus. L'audiodescription reste disponibl
 La disponibilité dépend du programme, du territoire et des droits.
 
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.
+Lors de l’assemblage des pistes sélectionnées, le téléchargeur compare les horodatages des paquets à ceux de la source.
+Si des temps de décodage contradictoires empêchent une correspondance fiable, il interrompt la publication du MKV.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
+Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
+
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne
 et les horaires. Les positions de la source ne sont pas conservées ; la présentation
 dépend du lecteur. Une mise en forme/horloge non prise en charge ou une piste

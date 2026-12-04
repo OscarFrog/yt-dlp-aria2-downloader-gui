@@ -249,27 +249,16 @@ INTEGRATION_SUITE_LOGS=()
 INTEGRATION_SUITE_COMPLETIONS=()
 INTEGRATION_SUITE_STARTS=()
 INTEGRATION_SUITE_ENDS=()
+INTEGRATION_SUITE_CLOCK_STATUSES=()
 INTEGRATION_SUITE_STATUSES=()
 INTEGRATION_SLOT_SUITE_INDEX=()
 STATIC_VALIDATION_LOGS=()
 STATIC_VALIDATION_COMPLETIONS=()
 STATIC_VALIDATION_STARTS=()
 STATIC_VALIDATION_ENDS=()
+STATIC_VALIDATION_CLOCK_STATUSES=()
 STATIC_VALIDATION_STATUSES=()
 STATIC_VALIDATION_SLOT_INDEX=()
-
-cleanup() {
-    local status=$?
-    local signal_name=TERM
-
-    # Monitor mode can deliver terminal INT only to a foreground utility.
-    # Preserve it on the EXIT path and keep repeated Ctrl+C out of cleanup.
-    trap '' HUP INT TERM
-    trap - EXIT
-    ((status != 130)) || signal_name=INT
-    test_runner_cleanup "${signal_name}"
-    exit "${status}"
-}
 
 usage() {
     cat <<'EOF_USAGE'
@@ -310,7 +299,7 @@ validate_jobs() {
 
     # Bound decimal syntax before arithmetic so an oversized argv value cannot
     # wrap Bash's fixed-width integer and enter the accepted range.
-    if [[ ! ${candidate} =~ ^[0-9]{1,2}$ ]]; then
+    if [[ ! ${candidate} =~ ^[0123456789]{1,2}$ ]]; then
         printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
             "${candidate}" >&2
         return 2
@@ -884,10 +873,25 @@ doctor_report_repository_state() {
 doctor_json_string() {
     (($# == 1)) || return 2
     local value=$1
+    local LC_ALL=C
     local control_character=''
     local escape_sequence=''
     local octal_code=''
     local control_code=0
+
+    # A probe or path can contain arbitrary bytes; a bounded probe can also
+    # end mid-character. Preserve valid Unicode and render other values as
+    # printable byte diagnostics, even when Python is the missing capability.
+    if [[ ${value} == *[$'\x80'-$'\xff']* ]]; then
+        local tail=$'[\x80-\xbf]'
+        local two=$'[\xc2-\xdf]'
+        local three=$'\xe0[\xa0-\xbf]|[\xe1-\xec\xee-\xef][\x80-\xbf]|\xed[\x80-\x9f]'
+        local four=$'\xf0[\x90-\xbf]|[\xf1-\xf3][\x80-\xbf]|\xf4[\x80-\x8f]'
+        local utf8=$'^([\x01-\x7f]|'"${two}${tail}|(${three})${tail}|(${four})${tail}{2})*$"
+        if [[ ! ${value} =~ ${utf8} ]]; then
+            printf -v value 'non-UTF-8 bytes (Bash-quoted): %q' "${value}"
+        fi
+    fi
 
     value=${value//\\/\\\\}
     value=${value//\"/\\\"}
@@ -1288,6 +1292,7 @@ initialize_static_validation_schedule() {
     STATIC_VALIDATION_COMPLETIONS=()
     STATIC_VALIDATION_STARTS=()
     STATIC_VALIDATION_ENDS=()
+    STATIC_VALIDATION_CLOCK_STATUSES=()
     STATIC_VALIDATION_STATUSES=()
     STATIC_VALIDATION_SLOT_INDEX=()
 }
@@ -1351,15 +1356,19 @@ collect_completed_static_validation() {
     [[ -n ${completed_slot} ]] || return "${status}"
     validation_index=${STATIC_VALIDATION_SLOT_INDEX[${completed_slot}]}
     # Missing completion metadata falls back to the conservative reap time.
+    STATIC_VALIDATION_CLOCK_STATUSES[validation_index]=0
     # shellcheck disable=SC2310
     if ! test_runner_read_completion \
         "${STATIC_VALIDATION_COMPLETIONS[${validation_index}]}" end_ms; then
-        end_ms=$(test_runner_now_ms)
+        end_ms=$(test_runner_now_ms) || {
+            STATIC_VALIDATION_CLOCK_STATUSES[validation_index]=$?
+            end_ms=''
+        }
     fi
     STATIC_VALIDATION_ENDS[validation_index]=${end_ms}
     STATIC_VALIDATION_STATUSES[validation_index]=${status}
     printf 'Runner event: phase=static task=%s event=complete monotonic_ms=%s status=%d\n' \
-        "${STATIC_VALIDATION_IDS[validation_index]}" "${end_ms}" "${status}"
+        "${STATIC_VALIDATION_IDS[validation_index]}" "${end_ms:-unavailable}" "${status}"
     unset 'STATIC_VALIDATION_SLOT_INDEX[completed_slot]'
 }
 
@@ -1367,32 +1376,28 @@ report_static_validations() {
     local validation_index
     local validation_id
     local label
-    local duration
     local status=0
     local first_failure=0
+    local report_failure=0
+    local elapsed_ms
 
     for validation_index in "${!STATIC_VALIDATION_IDS[@]}"; do
         validation_id=${STATIC_VALIDATION_IDS[${validation_index}]}
         label=${STATIC_VALIDATION_LABELS[${validation_id}]}
         status=${STATIC_VALIDATION_STATUSES[${validation_index}]}
-        test_runner_format_duration \
-            "$((STATIC_VALIDATION_ENDS[validation_index] - STATIC_VALIDATION_STARTS[validation_index]))" \
-            duration
-        printf '\n=== %s ===\n' "${label}"
-        cat -- "${STATIC_VALIDATION_LOGS[${validation_index}]}"
-        if ((status == 0)); then
-            printf '%s: PASS (%s)\n' "${label}" "${duration}"
-        else
-            printf '%s: FAIL (status %d, %s)\n' \
-                "${label}" "${status}" "${duration}" >&2
-            ((first_failure != 0)) || first_failure=${status}
+        elapsed_ms=''
+        if [[ -n ${STATIC_VALIDATION_ENDS[validation_index]} ]]; then
+            elapsed_ms=$((STATIC_VALIDATION_ENDS[validation_index] - STATIC_VALIDATION_STARTS[validation_index]))
         fi
-        rm -f -- \
-            "${STATIC_VALIDATION_LOGS[${validation_index}]}" \
-            "${STATIC_VALIDATION_COMPLETIONS[${validation_index}]}"
+        test_runner_report_result \
+            "${label}" "${status}" \
+            "${elapsed_ms}" \
+            "${STATIC_VALIDATION_LOGS[${validation_index}]}" "${STATIC_VALIDATION_COMPLETIONS[${validation_index}]}" \
+            first_failure report_failure "${STATIC_VALIDATION_CLOCK_STATUSES[validation_index]}"
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_static_validations() {
@@ -1478,6 +1483,7 @@ initialize_integration_schedule() {
     INTEGRATION_SUITE_COMPLETIONS=()
     INTEGRATION_SUITE_STARTS=()
     INTEGRATION_SUITE_ENDS=()
+    INTEGRATION_SUITE_CLOCK_STATUSES=()
     INTEGRATION_SUITE_STATUSES=()
     INTEGRATION_SLOT_SUITE_INDEX=()
 }
@@ -1522,15 +1528,19 @@ collect_completed_integration_suite() {
     [[ -n ${completed_slot} ]] || return "${status}"
     suite_index=${INTEGRATION_SLOT_SUITE_INDEX[${completed_slot}]}
     # A missing record falls back to the conservative observed completion time.
+    INTEGRATION_SUITE_CLOCK_STATUSES[suite_index]=0
     # shellcheck disable=SC2310
     if ! test_runner_read_completion \
         "${INTEGRATION_SUITE_COMPLETIONS[${suite_index}]}" end_ms; then
-        end_ms=$(test_runner_now_ms)
+        end_ms=$(test_runner_now_ms) || {
+            INTEGRATION_SUITE_CLOCK_STATUSES[suite_index]=$?
+            end_ms=''
+        }
     fi
     INTEGRATION_SUITE_ENDS[suite_index]=${end_ms}
     INTEGRATION_SUITE_STATUSES[suite_index]=${status}
     printf 'Runner event: phase=integration task=%s event=complete monotonic_ms=%s status=%d\n' \
-        "${INTEGRATION_SUITE_IDS[suite_index]}" "${end_ms}" "${status}"
+        "${INTEGRATION_SUITE_IDS[suite_index]}" "${end_ms:-unavailable}" "${status}"
     unset 'INTEGRATION_SLOT_SUITE_INDEX[completed_slot]'
 }
 
@@ -1538,35 +1548,28 @@ report_integration_suites() {
     local suite_index=''
     local suite_id=''
     local label=''
-    local duration=''
     local status=0
     local first_failure=0
+    local report_failure=0
+    local elapsed_ms
 
     for suite_index in "${!INTEGRATION_SUITE_IDS[@]}"; do
         suite_id=${INTEGRATION_SUITE_IDS[${suite_index}]}
         label=${SUITE_LABELS[${suite_id}]}
         status=${INTEGRATION_SUITE_STATUSES[${suite_index}]}
-        test_runner_format_duration \
-            "$((INTEGRATION_SUITE_ENDS[suite_index] - INTEGRATION_SUITE_STARTS[suite_index]))" \
-            duration
-
-        printf '\n=== %s ===\n' "${label}"
-        cat -- "${INTEGRATION_SUITE_LOGS[${suite_index}]}"
-        if ((status == 0)); then
-            printf '%s: PASS (%s)\n' "${label}" "${duration}"
-        else
-            printf '%s: FAIL (status %d, %s)\n' \
-                "${label}" "${status}" "${duration}" >&2
-            if ((first_failure == 0)); then
-                first_failure=${status}
-            fi
+        elapsed_ms=''
+        if [[ -n ${INTEGRATION_SUITE_ENDS[suite_index]} ]]; then
+            elapsed_ms=$((INTEGRATION_SUITE_ENDS[suite_index] - INTEGRATION_SUITE_STARTS[suite_index]))
         fi
-        rm -f -- \
-            "${INTEGRATION_SUITE_LOGS[${suite_index}]}" \
-            "${INTEGRATION_SUITE_COMPLETIONS[${suite_index}]}"
+        test_runner_report_result \
+            "${label}" "${status}" \
+            "${elapsed_ms}" \
+            "${INTEGRATION_SUITE_LOGS[${suite_index}]}" "${INTEGRATION_SUITE_COMPLETIONS[${suite_index}]}" \
+            first_failure report_failure "${INTEGRATION_SUITE_CLOCK_STATUSES[suite_index]}"
     done
 
     ((first_failure == 0)) || return "${first_failure}"
+    return "${report_failure}"
 }
 
 run_integration_suites() {
@@ -1637,7 +1640,7 @@ main() {
 
     cd -- "${PROJECT_DIR}"
     test_runner_initialize
-    trap cleanup EXIT
+    trap test_runner_exit_cleanup EXIT
     trap 'test_runner_handle_signal HUP 129' HUP
     trap 'test_runner_handle_signal INT 130' INT
     trap 'test_runner_handle_signal TERM 143' TERM

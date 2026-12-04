@@ -6,6 +6,7 @@ project. It is intentionally independent of a particular release date.
 ## Contents
 
 - [Codex session setup and task routing](#codex-session-setup-and-task-routing)
+- [Call contract review](#call-contract-review)
 - [Python changes](#python-changes)
 - [Workflow syntax qualification](#workflow-syntax-qualification)
 - [Environment diagnosis](#environment-diagnosis)
@@ -90,6 +91,16 @@ change, not repeated identical test runs. External GitHub reads still need
 their own authorized network access; a hermetic full pass does not check live
 release-tag availability.
 
+Schedule one native FULL run for a frozen candidate. A suite or mock group
+that passed in FULL can use that result for its individual qualification.
+Match the commit, tree, environment, tool versions and requested selection.
+Link the canonical suite ID to its start, completion, exit status and log.
+Keep individual skips visible. If FULL stops early, retain the successful
+groups and record which groups failed, were interrupted or never started.
+Apply the same rule to checks shared with FAST. Run a separate selection when
+its parameters or environment differ, or when it answers a specific diagnostic
+question.
+
 A task prompt only needs the problem, current/expected behavior, observable
 acceptance criteria, task-specific constraints and any limit on the standing
 delivery authority in `AGENTS.md`.
@@ -120,6 +131,58 @@ these gates. Retain the source branch and verify its SHA after the merge.
 Check the squash commit on `main` and the successful source-identity job of
 `promotion.yml` for that exact commit.
 
+## Call contract review
+
+Apply this procedure to both sides of a changed call, including indirect calls
+and behavior changes that preserve the signature.
+
+1. **Identify the target and affected uses before editing.** Read the
+   declaration and relevant implementation. Follow receiver construction,
+   callback registration, dispatch tables, CLI entry points and embedded code
+   as applicable. For an external command or API with an uncertain contract,
+   consult the interface for the version actually used. For a declaration
+   without a direct caller, record how it is reached or what remains unknown.
+2. **Bind actual inputs to the contract.** Trace expressions back to their
+   producers. Map each argument to its parameter, including order, names,
+   omitted defaults, variable arguments and expansions. For a command, map
+   the resulting argv to its options and operands. Check accepted and rejected
+   types, units, formats, bounds and conversions. Establish each precondition
+   on every path that reaches the use. Name units where helpful, use named
+   arguments or structured values where they clarify the interface, and
+   validate external data at the boundary that owns the decision. When a
+   result promises validation of a whole collection, check every required
+   element before returning that result.
+3. **Follow the result and the effects.** Define or read the guarantees for
+   success, absence, failure, partial completion and interruption. Trace them
+   to the consumer and its error handler. Check mutations, publication,
+   acquisition, transfer and cleanup on each relevant path, including
+   cancellation and an error during cleanup. Keep the original failure
+   identifiable. Read the producer, wire representation and consumer together
+   for argv, streams, JSON, process status and descriptor transfers.
+4. **Choose evidence for each claim.** Record the target, the argument binding,
+   the value and behavior constraints examined, and the paths actually
+   exercised. A source reference can establish an unambiguous binding. Use
+   the owning suite and an observable result for behavioral guarantees.
+   Where feasible, demonstrate a fix with the same test failing on the faulty
+   version and passing on the correction. Use a disposable copy for mutations
+   and derive the expected result from the contract. In the PR or qualification
+   report, identify the source version, tests or source locations, assumptions
+   and remaining gaps. Leave unresolved dispatches and unexercised paths explicit.
+
+For a new or changed test function, fixture, call or oracle, follow its actual
+runner selection (including parameters and generated cases) through setup,
+injection, observation, verdict and cleanup. Verify that the intended action
+occurred and the assertion ran against fresh evidence. For a demonstrated
+false pass, retain a negative control that fails for the expected reason.
+Record worker status, observed application status, observer failures and
+cleanup after rescue separately whenever they affect the verdict.
+
+| Interface | Checks specific to the changed boundary |
+| --- | --- |
+| Bash | Count arguments after `shift`, quoting, array expansion and `"$@"`, including empty values. Trace output variables, namerefs and shared globals. Follow stdout, stderr and status through pipelines, substitutions and contexts that suppress `errexit`. Check trap order, signals, child collection and the final status. |
+| Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
+| Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
+
 ## Python changes
 
 The production minimum is Fedora Python 3.15 with standard-library dependencies. Read
@@ -131,11 +194,24 @@ tests from the route table, including the Bash side when applicable.
 
 `test-static.sh` validates every `PYTHON_FILES` module's SPDX/docstring identity
 and parses it with Python 3.15's grammar. This detects newer syntax but does not
-prove runtime/API behavior under Python 3.15. The existing Bash integration
-suites and stdlib `unittest` tests are the behavioral test entry points; pytest
-and type checkers are not project requirements. Ruff provides the separate
-static check described below. Static analysis, compilation or typing alone
-cannot establish exception, subprocess or cancellation behavior.
+prove runtime/API behavior under Python 3.15. Use the existing Bash integration
+suites and stdlib `unittest` tests for runtime behavior. Ruff provides the
+separate lint check described below.
+
+The Fedora non-root CI job installs `ty-0.0.84-1.fc45.x86_64` from the Fedora
+45 base repository and runs `./test-static.sh --python-types`. To reproduce
+it locally, make that RPM's `ty` available on PATH and run the same entry point.
+It checks `private-aria2-plan.py`, `private-art-media.py`,
+`private-art-subtitle.py`, `private-art-tracks.py`, `private-launcher-manager.py`,
+`private-process-supervisor.py`, `scripts/ci-validation-diagnostics.py` and
+`tests/observer_build.py` against Python 3.15. Methods accessed through the
+subtitle helper's dynamic module loader still need review at both ends.
+The evidence verifier requires success for the step named
+`Check Python supervision contracts with ty`. Keeping it separate lets the
+offline FULL suite run without the development RPM. The checker detects
+invalid argument bindings and incompatible annotated types in this scope.
+Arguments with the same static type can still have different units or owners.
+Use behavioral tests for process identity, exceptions, timeouts and cleanup.
 The Fedora checkout jobs run the complete suite on the native interpreters. The non-root job retains the passive diagnostics for timeouts and failed children. Each checkout suite has a seven-minute command budget within the ten-minute job. The Git-free archive exercises the packaged source separately.
 
 Fedora's seven-minute command leaves 170 seconds within its ten-minute job cap
@@ -393,6 +469,21 @@ with no custom hook configuration or pre-push hook, activate this tracked path:
 git config --local core.hooksPath .githooks
 ```
 
+For the assigned `fix/function-contracts` push to `origin` in
+`OscarFrog/yt-dlp-aria2-downloader-gui`, submit the fixed maintenance action
+`./scripts/git-inspect.sh attest-push` for explicit review before its first use.
+After approval, invoke it without additional arguments from the physical root
+of the checkout that will supply the push. Use the same Git configuration and
+relevant environment as the proposed push. The action works offline and reports
+local source identities and bounded verdicts for the destination and pre-push
+hook. It admits the literal canonical GitHub HTTPS URL, with or without the
+`.git` suffix. Applicable URL rewrites, transport overrides, split destinations
+and unsupported transports require separate review. It relies on ordinary TLS
+and the current identity of the repository at GitHub. The receipt describes
+local push configuration. It does not establish write access to GitHub.
+Repeat it after a change to the source, checkout, hook, Git configuration
+or relevant environment. The push retains its own review and pre-push checks.
+
 `.githooks/pre-push` checks the actual commit IDs Git intends to send. Coherent
 working-tree edits cannot repair incoherent committed version carriers. It refuses the whole
 push before updating remote refs if any source update fails. Pure deletions,
@@ -494,6 +585,12 @@ The `ready` field is true exactly when no required check failed. Doctor mode is
 exclusive: it cannot be combined with `--fast`, `--full`, `--jobs`, or `--list`.
 Passing `--json` without `--doctor` is rejected.
 
+Doctor emits UTF-8 JSON. A string containing malformed UTF-8 bytes, including
+a version probe truncated inside a character, appears as a diagnostic prefixed
+with `non-UTF-8 bytes (Bash-quoted): ` followed by its ASCII Bash-quoted bytes.
+Valid Unicode text keeps its original characters. The detail is for display.
+A tool can itself emit text beginning with the same prefix.
+
 Readiness covers those probes, not every qualification prerequisite. The
 `private-temp` probe checks creation and cleanup below `${TMPDIR:-/tmp}` and
 uses the actual `private-aria2-plan.py` descriptor validators in a bounded,
@@ -580,7 +677,11 @@ interleaved logs. The integration manifest starts the latency-dominant signal
 and runner suites first. Separate compact start/completion events expose the
 already recorded monotonic timestamps and statuses as tasks progress, so an
 outer timeout cannot erase the distinction between completed and active tasks.
-Detailed suite logs retain their canonical order. The manifest then
+If both the completion record and the fallback clock are unavailable, the
+completion event uses `monotonic_ms=unavailable`. The runner reports the
+clock status separately, replays the child log, and continues collecting
+the remaining tasks. A child failure takes precedence over a reporting
+error. Detailed suite logs retain their canonical order. The manifest then
 staggers CPU-heavy mocks with wait-heavy suites.
 The scheduler immediately reuses a slot when any suite finishes; a short suite
 therefore cannot leave a worker idle while an unrelated long suite is still
@@ -632,6 +733,11 @@ orphaned group members while that original child still provides authority.
 The handoff oracle retains its 0.8-second pending-signal deadline and injects a
 slow orphan lookup to prove that unrelated discovery cannot delay delivery to
 the known child. Grace-period and final cleanup measurements remain separate.
+When Bash dispatches another managed signal inside an active runner signal
+handler, the first callback retains its signal and status through startup
+deferral or immediate cleanup. The regression observes both callbacks in the
+same Bash process; it makes no assumption about kernel delivery order for
+signals that have yet to enter a handler.
 The runner integration suite qualifies this transition, pending fatal signals,
 status/output preservation and rejection of provisional group identity. It
 also sends real terminal Ctrl-C during scheduler polling, incomplete identity
@@ -641,9 +747,26 @@ handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner reports a failed removal of its log directory and retains the
+path for inspection or retry. It checks the device and inode of the parent
+and scratch leaf before removal, then verifies the leaf is absent under the
+same parent. An identity check that fails just after allocation leaves the
+leaf in place and reports its generated basename for recovery under the
+selected temporary directory. Its EXIT handler keeps a prior command or signal
+status, and reports infrastructure status 70 on cleanup failure after a
+successful run. A supervisor that cannot confirm shutdown keeps its logs.
 The startup stress records monotonic failure time, barrier states and the
 fixture parent/child procfs state before watchdog rescue. A timeout remains a
-failure even if that rescue succeeds. The GUI progress mock similarly retains
+failure even if that rescue succeeds. The runner signal fixtures close their
+shared identity observer before reporting success. The private runner
+controllers then remove their temporary directory. Each release is attempted
+and its failure remains visible alongside any earlier error.
+The run-all signal integration shell fixture checks its private directory
+and parent identities before removal. It verifies absence under that same
+parent afterwards. Its EXIT trap preserves an earlier controller status and
+returns infrastructure status 70 when removal or observation fails after a
+successful run.
+The GUI progress mock similarly retains
 only allowlisted failure categories before removing its private logs; it does
 not expose raw requests or replace the original exit status.
 Provisional supervision precedes every
@@ -705,6 +828,9 @@ required before releasing the fixture-preservation guard. The engine's Popen
 status stays with its owner; orphan collection occurs only after the verdict
 and is not evidence of application reaping. The helper is source-only and does
 not change the engine, retries, FFmpeg generation or production supervision.
+The transient unreadable-identity regression injects a single census refusal
+at the authenticated retry. It checks the exact permission exception and
+that the observer saw no completed cancellation before the refusal.
 Adversarial controls in the existing process-supervision suite cover survivors,
 detached orphans, missing or prematurely stopped producers, omitted signals,
 late inventories and uncertain or replaced identities, alongside valid
@@ -758,7 +884,16 @@ descriptors via SCM_RIGHTS. The harness checks descriptor identities, protects
 them from same-user inspection, and passes only the current admission to
 the pre-exec GUI wrapper. The wrapper closes the descriptor before acknowledging
 enrollment. Every trial records its own final inventory and populated flag
-before rescue and closes its observer before the next launch. The global
+before rescue and closes its observer before the next launch. The worker keeps
+a cleanup callback available from launch through final observation. Once the
+watcher starts, this callback takes over the startup resources before a stop
+can release them. The startup regression observes an owned child already
+running at handoff and checks its collection before the fixture's own rescue.
+A failed construction stops any acquired sampler before its observer and
+result are retired. A stop can interrupt the terminal sample. Once mandatory
+child cleanup and witness
+release have begun, the worker finishes them and reports the stop. A later
+release error retains its own phase and errno. The global
 verdict rereads the saved records. The cumulative argv_exit_gaps count records
 argument reads lost to authenticated exits. Command-interface privacy tests
 and actual URL observations remain independent of that count.
@@ -816,6 +951,18 @@ functions without changing shell state:
 | `mock-runtime.sh` | `runtime-compat`, `runtime-validation` and the historical interleaved `runtime` aggregate |
 
 The `test_mock_*` functions retain their assertions and parameterized cases.
+Shared file assertions accept a relative filename of `-`. Whole-line
+assertions take one LF-free expected value, including an empty value. Only LF
+separates records in the file. A last record may end at EOF.
+
+The yt-dlp option assertions read the NUL-delimited arguments from the capture
+selected by each scenario. The PLAN capture supplies the output template.
+The POST capture supplies the admitted replay filename. The reader accounts for option
+operands, the end of options, overrides, and phase or protocol scopes. For
+the two metadata fields cleared before embedding, later admitted actions must
+preserve the empty value. An option or transformation outside the fixture's
+supported syntax produces a test error.
+
 The crash/residue scenario shares one dedicated destination for its crash,
 conflicting retry and independent-media control; its active checkpoint cannot
 contaminate unrelated scenarios. The isolated `engine-staging` group additionally
@@ -1095,6 +1242,11 @@ The automated suite checks, among other things:
   behavior under a hostile inherited locale;
 - aria2 help lines containing short-option aliases and builds that omit the
   optional netrc capability;
+- the portable installer test waits for the stable launcher's marker when GIO is
+  available. `GIO_LAUNCH_TIMEOUT` accepts 1 through 9223372036854775807 seconds in
+  ASCII decimal without leading zeroes, with a default of 20 for an unset or
+  empty value. The wait compares elapsed seconds with the requested duration.
+  An out-of-range value fails before the GIO launch.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal, including refusal to mutate through a symbolic-link XDG root,
@@ -1187,6 +1339,7 @@ The automated suite checks, among other things:
 - real two-origin aria2 qualification proving that replay-safe direct
   headers can stay on private aria2 while `Referer`, `Cookie`, `Authorization`,
   proxy authorization and non-allowlisted custom headers force native yt-dlp;
+- an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - an unsafe helper mutation proving the cross-origin credential-replay risk when
   that native-fallback guard is removed, while protected runs keep secrets out
   of aria2 argv and captured output;
@@ -1310,6 +1463,10 @@ Discovery must fetch only master metadata. Exact resource identity can resolve
 aliases before display; unknown or contradictory subtitle languages are retained
 in private quarantine, never selected or fetched. Consistent distinct resources
 remain available, with selected alias content compared after confirmation.
+For content-based aliases, exercise direct WebVTT resources and HLS segments
+with a valid signature, an invalid signature and invalid UTF-8. Compare
+the original bytes. Resuming a plan that removed an alias must verify a
+content proof issued under this admission rule.
 The none mode must make no subtitle resource requests. Regression coverage
 includes obsolete/forged provenance attempting to restore a quarantined track.
 The GUI mock requires exactly two checklists, Cancel/Continue only, and No
@@ -1359,6 +1516,16 @@ appearance of native Zenity dialogs.
 Longer synthetic sources with widely spaced video keyframes additionally check
 that packet-tail probes reach EOF in both source and remuxed containers. A
 fixed-length interval after an inexact seek is not a comparable media endpoint.
+The five-second initial A/V windows pair individual packet occurrences in
+presentation order, including repeated PTS. Every packet strictly inside
+the shared window beyond one tick of either edge needs a distinct peer.
+Edge packets may differ between reads. Among maximum-cardinality pairings
+covering both interiors, the comparison preserves all exact PTS matches
+when jointly possible. If conflicting exact matches prevent that choice,
+an ambiguous known DTS within the same one-tick neighbourhood fails the
+qualification. A wider PTS gap separates independent groups of candidates.
+An absent initial DTS supplies no comparison. If both windows report DTS,
+at least one pair must have two known decode timestamps.
 Clock tolerances remain unchanged; altered clocks and truncated media must
 still fail. AAC terminal-frame regressions cover two successive copy remuxes:
 either preserving the shortened final duration or proving its bounded nominal
@@ -1831,6 +1998,55 @@ binary under the same admission checks. Run from the source checkout:
 python3 -B tests/zenity-autonomous-qualification.py
 ```
 
+For a campaign that collects subsequent verdicts after a failed scenario, pass
+`--isolated-trials --evidence-dir DIR` inside the same delegated launcher.
+The harness receives and authenticates all 18 admissions in canonical order
+before starting the first trial. It releases every received descriptor if the
+packet or a stream is rejected. Each trial closes its own admission, and the
+campaign holds the remaining descriptors. Waiting for the packet is interruptible.
+The optional `admission_observation` records the first admission operation
+failure and the first observed HUP, INT or TERM. A stop outside admission has
+phase `unknown` and appears only if an admission operation also failed. The
+report includes a fixed error category, a bounded system errno when
+available and the signal number. With only one observation, `observed_order`
+is null. Two observations have an order only when separate events establish
+it. A signal received during the same unfinished system call that later
+reports a failure leaves their order unknown. The campaign records the
+worker's returned status independently.
+The manifest binds one random campaign ID to the ordered leaf identities and the complete source inventory. Each child runs
+the ordinary scenario, screenshot and pre-rescue checks as PID 1 of its own
+Bubblewrap PID namespace, with a private Xwayland, D-Bus, temporary and state
+roots, and only its own admission. On return the parent waits for an empty
+`cgroup.procs` and `populated 0`, rechecks both leaf inodes and verifies the
+original trial report. The campaign records a returned worker status before
+releasing either socket, its temporary staging or its admission. A worker
+exception remains primary if release also fails. The first failing release
+and any subsequent release failures retain their own phases in cleanup order.
+These failures retain diagnostic recovery and stop the campaign. Every
+attempted failure remains in the campaign result.
+Interruption, inconsistent evidence, missing containment or incomplete setup
+stops the matrix. A PASS requires all 18 validated rows in this invocation.
+An admitted isolated worker writes a bounded, non-qualifying progress journal
+to its fresh export. On its first failure it records a closed category, errno
+when available and candidate source line numbers. Later entries identify
+cleanup operations reached and successfully acquired before/after measurements.
+If the worker or its evidence is unavailable, the parent retains the validated
+prefix and independently samples the original leaf after failure. Missing
+observations remain unknown. These diagnostics never admit another trial or
+establish the child's natural status, privacy or functional result.
+
+The per-trial JSON, JSONL, log and PPM exports survive removal of the private
+worker roots, including their synthetic media. The dialog reader opens a
+regular journal without following a symbolic link. A missing journal is
+expected only while waiting for the first event. A live read can defer an
+unfinished final record. LF commits each JSON record and a terminal read
+requires the last record to be complete. An explicit trial label and a
+qualification title on one record must identify the same trial. Inspection and parsing errors
+propagate to the trial. The default invocation retains
+its stop-on-failure behavior. Leaf inventory
+faults report the failing open, read, UTF-8, integer or zero-member check.
+No failed read establishes an empty leaf.
+
 This entry point uses private HOME/XDG roots, loopback media fixtures, real
 download/remux tools and the isolated display adapter in
 `tests/zenity-x11-events.py`. It reports its local evidence directory. The
@@ -1859,6 +2075,11 @@ renderers are outside this qualification.
 | `open-folder` | The actual Open folder control starts isolated Nautilus; its `OpenLocations` D-Bus property equals the selected directory URI, its window is captured and survives GUI exit, and its owned primary later exits with status 0. |
 | `signal-entry` | TERM is sent only to the GUI PID after the real entry window is mapped; status is 143 with no residual application process or window. |
 | `signal-progress` | TERM is sent only to the GUI PID after a real progress window and active transfer are observed; status is 143 with no residual application process or window. |
+
+For each Cancel action, match the mapped progress window ID and trial title.
+Check the event order through the progress dialog's cancellation response
+and the GUI's exit. The dialog's response and the application's final status
+are separate observations, especially after publication.
 
 The five pre-publication races require progress of at least 97%, a live real
 FFmpeg remux and absence of the engine's confirmed result record before the
@@ -1889,6 +2110,21 @@ retain a partial under that name. Qualification preserves those permitted
 partials and records them as unconfirmed; it never promotes them to successful
 results or requires their deletion. A confirmed result must name the expected
 contained file and pass the content check.
+
+During process sampling, the result witness asks the native observer to
+recognize the GUI's engine command. A complete argument read must identify
+the Bash script and its fixed option prefix in an attributed session leader.
+The launching shell can carry those arguments before it executes the script,
+even with the same PID and start time. The native reply supplies the witness
+with the generation and whether the result operand matches its admitted path.
+These private candidates are removed before the sample is written.
+
+Initial discovery checks the generation on both sides of the argument read
+and opens the private result parent. A fresh positive sample for the same
+generation and operand can reuse that held parent. Publication still requires
+checking the named parent's identity and reading and validating the result
+record through its held descriptor. URL observation covers every
+attributed group, including positive findings from a partial read.
 
 Each scenario records source/environment identity, mapped-window and monotonic
 event evidence, dialog responses, GUI status, output assertions, privacy
@@ -1922,6 +2158,22 @@ PASS. Fixture rescue is bounded, restricted to authenticated owned processes,
 and cannot repair a failing verdict. Individual application, event and
 shutdown deadlines remain unchanged.
 
+On the result witness's `STAT … GENERATION` route, native failures distinguish
+opening the admitted task's `stat` file (`generation_stat_open`) from reading
+its bytes (`generation_stat_read`). The diagnostic also identifies whether
+the generation check preceded or followed the command-line read. Protocol and
+transport errors keep their own origins. Other procfs operations retain their
+operation-specific disappearance rules.
+
+After a failure, the worker may poll its owned GUI process and inspect the
+result record through a previously acquired private parent descriptor. The
+before-rescue record reports a running, exited or unknown child and a result
+state of parent not acquired, record absent, record verified or unknown.
+The worker preserves the initial verdict. If rescue runs, a separate record
+labels the later child status. Both measurements have `qualifying=false`.
+Admission of a failed worker that attempted rescue requires the ordered
+before-rescue measurement, rescue marker and after-rescue measurement.
+
 `python3 -B tests/zenity-autonomous-integration.py` exercises the evidence
 validator with valid controls and rejected incomplete or contradictory
 records. This headless proof protects the oracle; only the complete real run
@@ -1947,9 +2199,58 @@ cannot qualify an unsuccessful export. Multi-instance records ordered, controlle
 failure categories in `qualification-errors.json` and preserves its private
 fixture when observation or cleanup is uncertain.
 
+In `cancel-ffmpeg`, a native registered-task `cmdline_read` refusal with
+`ESRCH` may interrupt the wait for the authenticated GUI child after Cancel.
+If the live remux was attributed, the gesture returned and its mapped progress
+window, action and Zenity response are correlated, the driver may wait
+passively for that same child until the original ten-second shutdown deadline.
+The time at which the response is observed bounds the event evidence. The
+pre-rescue measurement reports the child's collected status when available.
+The first observation failure and any positive URL findings retain their
+verdicts. A missing action or response gives no additional waiting time.
+
+The multi-instance driver registers a launched child before closing its log.
+If launch admission and log closure both fail, the partial report retains the
+admission error first and the log-close category and errno second.
+
+Multi-instance rescue opens a pidfd, rechecks the observed generation, sends
+through that descriptor and closes it. The partial evidence record retains
+signal-delivery and close failures in their observed order. If the validation
+runner cannot publish a child's completion time, it returns infrastructure
+status 70 and records the child's collected exit code or signal in the worker
+log. For the native file-manager trial, the failure event records the current
+phase and any known viewer or quit-client status before rescue.
+
 The optional `--watch-diagnostics` records the first failure. Add
 `--observer-diagnostics` for the native operation, phase, attribution and
-errno. The additional `--observer-identity-diagnostics` option requires
+errno. Failure to acquire optional metadata marks the diagnostic summary
+incomplete even when the primary native refusal is fully identified.
+An unavailable positive-observation or authenticated-identity inventory after
+the refusal also marks this summary incomplete. Previously observed positives
+are retained and the independent inventory is still requested.
+The result witness requests the process leader's start tick on both
+sides of its argv read. The live inventory supplies the leader attribution.
+For a failed cgroup membership read, the optional diagnostic identifies initial
+enumeration, confirmation of a bound group, or confirmation after an attempted
+binding reported a disappearance. A failed confirmation preserves the earlier
+binding error and records the membership operation and errno separately. A bound
+group releases its directory and pidfd on a failed confirmation. The diagnostic
+records a failed membership-file close, the first group release errno when known,
+and whether both group releases failed. A zero PID still refuses the entire
+sample. Older records without the stage cannot distinguish these cases.
+This projection checks the complete Fedora Linux stat
+record and its PID. For a positive start tick it accepts the kernel's paired
+unavailable process group and session only with zero parent and thread count.
+It returns a tick only, and an absent process directory yields null. Attributed
+group queries, sampling and supervision retain their full-row checks.
+On the result witness's STAT requests, the public failure records
+whether the query came before or after reading argv, and whether a validated
+native refusal, a nonconforming reply, or a transport error caused it.
+Only a validated native refusal contributes native operation details. A complete
+diagnostic still describes a failed observation. Further sampling and result
+refreshes preserve that refusal through terminal validation.
+
+The additional `--observer-identity-diagnostics` option requires
 both switches and permits fixture-local identity correlation. Public
 records use bounded aliases. Keep numerical mappings in the private fixture.
 These options affect diagnostic output and may affect timing. The verdict
@@ -2067,6 +2368,11 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
+The disposable capability probe retires its child, attempts pidfd closure and
+restores the caller's signal mask even after a failed close. A cleanup OS error
+keeps an earlier failure primary. A Python interrupt delivered while restoring
+the mask propagates without printing a preceding private exception. If the
+probe child's sleep raises, it exits immediately without running caller code.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,
@@ -2099,8 +2405,10 @@ loop after the first signal handler returns, so a second INT tests escalation
 instead of signal coalescing while an instrumented handler is still active.
 Uncertain-stop fixtures publish their first escalation
 observation once, so retries cannot truncate a witness while it is being read.
-The runtime contention fixture uses exec for its lock-holding sleep: the waited
-PID owns the descriptor whose lifetime the assertion measures.
+The runtime contention fixture holds the update lock in a foreground subshell.
+The read-only lookup has a two-second deadline. Both the lookup and the
+contended update close the fixture's lock descriptor before execution. The
+test verifies that it can acquire the lock again after the subshell exits.
 Session-leader retirement additionally requires two complete
 quiescent inventories of its other members. A running,
 missing or unreadable thread, or changed task inventory, must also refuse KILL.
@@ -2177,7 +2485,12 @@ YTDLP_QUALIFY_ZENITY_EVENTS=1 ./tests/repeat-qualification.sh --runs 1 --jobs 1 
 
 `tests/zenity-x11-events.py` starts a dedicated X11 server and a private bus
 without service activation. Startup reads the complete newline-terminated
-Xwayland display reply before closing its pipe. A canonical headless regression
+Xwayland display reply before closing its pipe. The private bus must also
+return a newline-terminated Unix address within ten seconds and 4096 bytes
+including the newline. It requires one Unix path or abstract endpoint from
+the daemon configured for this fixture. Startup retains ownership of each
+child before closing its log and preserves its first error during cleanup.
+A canonical headless regression
 uses a real pipe with a separately gated newline and rejects the premature-read
 control, incomplete EOF, malformed replies and oversized frames. Before semantic keyboard actions,
 a disposable private window must receive two complete KeyPress/KeyRelease pairs
@@ -2482,6 +2795,85 @@ Public correlation uses fixture-local aliases. Teardown propagates the saved
 error. A traceback may therefore report the same refusal again. Read the
 packet alongside the method name and the runner's iteration header. The
 diagnostic path also accepts synthetic errors in closed test fixtures.
+
+A refused native `SNAPSHOT` adds a `snapshot_failure` note to the original
+exception when the observer supplied validated detail. Its public fields are
+`schema`, `complete`, `errno`, `operation`, `phase` and `source`.
+`complete` describes the diagnostic packet. The snapshot itself failed.
+`stat_parse` identifies a malformed stat record. Invalid PID, state, parent,
+group, session, flags, thread count and start time each have a field-specific
+operation. Every such refusal preserves EIO and omits the field value.
+On a refused group field, `SNAPSHOT` distinguishes a missing field, invalid
+syntax, an unsigned overflow, a negative value, and the complete Linux
+no-sighand tuple. The last category requires the original record to match
+the enumerated PID and the full stat layout. All five refuse the census. The
+public packet carries no PID, field value or start tick. Other commands retain
+their existing stat diagnostics.
+After `communicate` returns the captured streams, an observation refusal during the
+HLS terminal quiescence check retains its primary error. When both streams are
+available as bytes, the private controller may attach a public
+`hls_terminal_quiescence` note. Its `success_message` boolean records whether
+either stream contained the complete fixed success message. The note contains
+only that boolean. The failed census and the final scenario verdict remain open.
+
+An HLS capture-loop census refusal can carry a separate `hls_capture_loop`
+note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
+according to whether the nominal SIGTERM call has returned at that iteration.
+This note identifies the controller step only. The original observation error
+and its six-field snapshot diagnostic remain authoritative. Other census sites
+do not have this note.
+During SAMPLE or SAMPLE_RESULT, binding a new member of the trial cgroup uses
+the same original stat bytes and expected leader PID to distinguish a missing,
+malformed, out-of-range or negative pgrp and a strictly validated kernel
+sentinel. These five registered_group diagnoses retain EIO, attribution phase
+and registered source. The candidate has no established generation or public
+alias. None of the five grants disappearance, group membership or argv coverage.
+For these refusals, the optional integer `registered_group_read` in the
+Watch failure event identifies the initial stat (1), the confirmation before
+pidfd binding (2), or the confirmation after binding (3). A historical
+event without this field leaves the read unknown. An invalid ordinal marks
+the diagnostic incomplete and preserves the original refusal.
+`inventory_incomplete` identifies a census missing the observer itself. On a
+successful wire reply, the Python client also requires the native child's PID
+in the table and checks each canonical positive Linux PID and stat row before
+handing that table to a cancellation witness. A malformed success is a
+protocol error (`EIO`).
+The system operations retain their own labels. The detached HLS regression
+exercises a refused census and checks collection through held pidfds. The GUI
+registration test checks its two announced processes directly before and after
+the signal. It verifies both generations, their parent, group and session,
+the consumer's open resource and both live pidfds. A refused post-signal STAT
+for either process remains the test error even if releasing the fixture then
+lets the launcher collect its child normally.
+
+Before opening a sampled leader's cmdline, the observer polls the pidfd bound
+to that group's generation. A terminal event at this point increments
+`argv_exit_gaps` by one and leaves the sample without an argv observation. A running
+group still requires the read even when the sampled leader has PF_EXITING set.
+The environment-marker lookup retains its own admission path.
+
+A successful cmdline open can be followed by ESRCH on the first read or after
+a prefix. The native qualification observer retains positive URL detections
+from that prefix and propagates the original read error. The terminal evidence
+records the incomplete observation separately from its positive findings.
+When available, the separate read diagnostic reports the failed read's ordinal,
+the number of bytes already received, the task role and the bound pidfd state.
+The optional paired fields `sampled_state` and `sampled_exiting` describe the
+authenticated task row already read before the failed argument read. The latter
+records the PF_EXITING bit. The pidfd observation is taken after the failure.
+Collecting a child or seeing its pidfd become readable cannot establish the
+contents of the unread portion. The deterministic fixtures cover EOF, a read failure
+before any byte, and failures after neutral and URL-bearing prefixes. After
+an observer refusal, the driver polls the owned child and attempts a fresh,
+non-qualifying result observation through its previously admitted directory.
+An unavailable observation stays explicit before rescue.
+If terminal observation fails, an older live identity guides a fresh identity
+check before rescue. A live-residue finding requires a current observation
+of a live process or a still-running owned child. The harness records the
+rescue attempt even if the earlier identity has already disappeared.
+A pre-publication cancellation still requires the live remux observation.
+Failure to close the topology stream after a failed write is a secondary
+diagnostic. The first write error remains available to the caller.
 
 The runtime-manager job runs each hardening group once: `validation`,
 `rollback-admission`, `recovery`, `cache-identity` and `transactions`. Each group

@@ -677,8 +677,8 @@ check_aria2_runtime() {
     # routing HTTPS through yt-dlp's native transport on affected builds.
     ARIA2_HTTPS_DIRECT_SAFE=true
     compare_versions "${aria2_version}" '1.38.0'
-    if [[ ${VERSION_PARSE_VALID} == true && ${VERSION_AT_LEAST} != true ]] \
-        && grep -Fq 'GnuTLS/' <<<"${aria2_version_output}"; then
+    if [[ ${VERSION_PARSE_VALID} == true && ${VERSION_AT_LEAST} != true &&
+        ${aria2_version_output} == *GnuTLS/* ]]; then
         ARIA2_HTTPS_DIRECT_SAFE=false
     fi
 }
@@ -2242,11 +2242,15 @@ private_aria2_staging_candidate_is_safe() {
     # entry before granting any deletion authority. Never rescan for deletion.
     # shellcheck disable=SC2312 # The producer's $! is explicitly waited below, separately from mapfile.
     mapfile -d '' -t inventory < <(
-        find "${candidate}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null
+        find "${candidate}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null && printf '\0'
     ) || inventory_status=$?
     inventory_pid=$!
     wait "${inventory_pid}" || inventory_status=$?
-    ((inventory_status == 0)) || return 1
+    ((inventory_status == 0 && ${#inventory[@]} > 0)) || return 1
+    # The producer appends an empty record after find succeeds. A partial
+    # final pathname consumes that delimiter and leaves no empty record.
+    [[ -z ${inventory[-1]} ]] || return 1
+    unset 'inventory[-1]'
 
     for entry in "${inventory[@]}"; do
         entry_name=${entry##*/}
@@ -2314,12 +2318,16 @@ report_abandoned_private_aria2_staging() {
 
 capture_media_probe() {
     local capture_file="${PRIVATE_ARIA2_METADATA}/probe.json"
+    local capture_status=0
     PROBE_OUTPUT_FILE=${capture_file}
+    # A redirection can fail before supervision records a new worker status.
+    # shellcheck disable=SC2310
     LC_ALL=C run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 15 --grace 2 -- ffprobe "$@" >"${capture_file}" 2>/dev/null
+        --timeout 15 --grace 2 -- ffprobe "$@" 2>/dev/null >"${capture_file}" || capture_status=$?
     if [[ -n ${REQUESTED_EXIT_STATUS} ]]; then
         exit "${REQUESTED_EXIT_STATUS}"
     fi
+    ((capture_status == 0)) || return "${capture_status}"
     if ((DOWNLOAD_STATUS != 0)); then
         return "${DOWNLOAD_STATUS}"
     fi
@@ -2340,13 +2348,15 @@ probe_media_summary() {
     summary_value=$(python3 -c '
 import json
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
 
 try:
     payload = json.load(sys.stdin)
 except (TypeError, ValueError, json.JSONDecodeError):
     raise SystemExit(2)
 
+if not isinstance(payload, dict):
+    raise SystemExit(2)
 streams = payload.get("streams", [])
 if not isinstance(streams, list):
     raise SystemExit(2)
@@ -2380,11 +2390,14 @@ def parse_microseconds(raw_value, *, require_positive):
         value = Decimal(str(raw_value))
     except (InvalidOperation, ValueError):
         return "-"
-    if not value.is_finite() or abs(value) > limit:
+    if not value.is_finite() or value.copy_abs() > limit:
         return "-"
     if require_positive and value <= 0:
         return "-"
-    return str(int(value * scale))
+    # The bounded result has at most 19 integer digits. Rounding towards zero
+    # preserves them even when the input has many more fractional digits.
+    with localcontext(rounding=ROUND_DOWN):
+        return str(int(value * scale))
 
 start_microseconds = parse_microseconds(
     format_info.get("start_time"),
@@ -2464,15 +2477,24 @@ validate_stream_tail_reaches_target() {
     python3 -c '
 import json
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_FLOOR, getcontext
 
+# The threshold has at most 19 significant digits. Rounding an endpoint up
+# could accept a packet ending strictly before that representable threshold.
+getcontext().rounding = ROUND_FLOOR
 threshold = Decimal(sys.argv[1])
 try:
     payload = json.load(sys.stdin)
 except (TypeError, ValueError, json.JSONDecodeError):
     raise SystemExit(2)
 
-for packet in payload.get("packets", []):
+if not isinstance(payload, dict):
+    raise SystemExit(2)
+packets = payload.get("packets", [])
+if not isinstance(packets, list) or any(not isinstance(packet, dict) for packet in packets):
+    raise SystemExit(2)
+
+for packet in packets:
     raw_timestamp = packet.get("pts_time")
     if raw_timestamp in (None, "N/A"):
         raw_timestamp = packet.get("dts_time")
@@ -2496,7 +2518,11 @@ for packet in payload.get("packets", []):
         except (InvalidOperation, ValueError):
             pass
 
-    if timestamp + packet_duration >= threshold:
+    try:
+        endpoint = timestamp + packet_duration
+    except Overflow:
+        raise SystemExit(2)
+    if endpoint >= threshold:
         raise SystemExit(0)
 
 raise SystemExit(1)
@@ -4772,7 +4798,7 @@ finalize_download() {
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --records "${ARTE_COMPONENT_RECORDS}"; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            printf '%s\n' 'Warning: the validated MKV was published, but changed or ambiguous source components were preserved.' >&2
+            printf '%s\n' 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.' >&2
         fi
         ARTE_MEDIA_VALIDATION_PENDING=false
     fi

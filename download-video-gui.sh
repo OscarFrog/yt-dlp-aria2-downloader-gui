@@ -2927,17 +2927,29 @@ messages = {
 
 def read_private(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    primary = None
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or info.st_size > 65536):
             raise ValueError('unsafe private track state')
-        payload = os.read(fd, 65537)
-        if len(payload) > 65536:
-            raise ValueError('oversized private track state')
-        return payload.decode('utf-8')
+        payload = bytearray()
+        while len(payload) <= 65536:
+            chunk = os.read(fd, 65537 - len(payload))
+            if not chunk:
+                return payload.decode('utf-8')
+            payload.extend(chunk)
+        raise ValueError('oversized private track state')
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError as later:
+            if primary is None:
+                raise
+            primary.add_note(f'Private track close also failed (errno {later.errno}).')
 
 try:
     catalogue = json.loads(read_private(sys.argv[1]))

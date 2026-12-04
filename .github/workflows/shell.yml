@@ -33,7 +33,7 @@ jobs:
           printf 'Userspace %s; shared host kernel %s; kernel arch %s; RPM arch %s\n' \
             "${PRETTY_NAME}" "$(uname -r)" "${kernel_arch}" "${rpm_arch}"
           [[ ${kernel_arch} == x86_64 && ${rpm_arch} == x86_64 ]]
-          dnf -y --setopt=install_weak_deps=False install git python3
+          dnf -y --setopt=install_weak_deps=False install git-core python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - name: Install validation tools
         run: |
-          dnf --repo=fedora --repo=updates -y install cargo clippy gcc rust rustfmt aria2 bash coreutils curl desktop-file-utils diffutils findutils git gnupg2 grep jq procps-ng python3 python3-pip sed ShellCheck unzip util-linux tar gzip which file shadow-utils
+          dnf --repo=fedora --repo=updates -y install cargo clippy gcc rust rustfmt aria2 bash coreutils curl desktop-file-utils diffutils findutils git gnupg2 grep jq procps-ng python3 python3-pip sed ShellCheck unzip util-linux tar gzip which file shadow-utils ty-0.0.84-1.fc45.x86_64
           useradd --create-home qualification
           chown -R qualification:qualification -- "${GITHUB_WORKSPACE}"
       - name: Install reviewed workflow linter
@@ -123,6 +123,8 @@ jobs:
             --requirement scripts/dev-tools/ruff-requirements.txt
           source tests/lib/project-files.sh
           "${tool_dir}/bin/ruff" check --no-cache --config ruff.toml "${PYTHON_FILES[@]}"
+      - name: Check Python supervision contracts with ty
+        run: runuser -u qualification -- bash ./test-static.sh --python-types
       - name: Run validation
         run: |
           runuser -u qualification -- bash -se <<'FEDORA_FULL'

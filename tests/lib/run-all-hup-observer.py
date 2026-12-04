@@ -83,7 +83,7 @@ INSERTIONS = (
     ("        TEST_RUNNER_DEFERRED_STATUS=${exit_status}\n", "        TEST_RUNNER_DEFERRED_STATUS=${exit_status}\n        _run_all_hup_trace deferred \"${signal_name}\"\n"),
     ("    trap '' HUP INT TERM\n    test_runner_terminate_children", "    trap '' HUP INT TERM\n    _run_all_hup_trace guard \"${signal_name}\"\n    test_runner_terminate_children"),
     ('    kill "-${signal_name}" -- "${signal_target}" 2>/dev/null || return\n',
-     '    _run_all_hup_trace transmit "${signal_name}" "${signal_target}"\n    kill "-${signal_name}" -- "${signal_target}" 2>/dev/null || return\n'),
+     '    kill "-${signal_name}" -- "${signal_target}" 2>/dev/null || return\n    _run_all_hup_trace transmit "${signal_name}" "${signal_target}"\n'),
     ("test_runner_cleanup() {\n", "test_runner_cleanup() {\n    _run_all_hup_trace cleanup\n"),
 )
 EVENTS = frozenset(("child", "startup", "startup_closed", "wait", "waited", "poll", "trap", "deferred", "guard",
@@ -106,7 +106,7 @@ def read_bounded(path: Path, limit: int) -> bytes:
 
 
 def process_identity(pid: int) -> dict:
-    fields = read_bounded(Path(f"/proc/{pid}/stat"), 4096).decode("ascii").rsplit(") ", 1)[1].split()
+    fields = read_bounded(Path(f"/proc/{pid}/stat"), 4096).rsplit(b") ", 1)[1].decode("ascii").split()
     if (len(fields) < 20 or not re.fullmatch(r"[A-Za-z]", fields[0])
             or not all(re.fullmatch(r"[0-9]{1,20}", fields[index]) for index in (1, 2, 3, 19))):
         raise ValueError("invalid identity")
@@ -119,7 +119,7 @@ def process_state(pid: int) -> dict:
     result = {"pid": pid}
     try:
         result = process_identity(pid)
-        status = read_bounded(Path(f"/proc/{pid}/status"), 16384).decode("ascii")
+        status = read_bounded(Path(f"/proc/{pid}/status"), 16384).decode("ascii", "surrogateescape")
         result["signals"] = {}
         for name in ("SigIgn", "SigBlk", "SigPnd", "ShdPnd", "SigCgt"):
             match = re.search(rf"^{name}:\s*([0-9a-fA-F]{{1,16}})$", status, re.M)
@@ -231,8 +231,10 @@ class HupObserver:
         events = []
         try:
             content = read_bounded(self.trace_path, 16384).decode("ascii")
-            for line in content.splitlines():
-                fields = line.split()
+            if not content.endswith("\n"):
+                raise ValueError("incomplete observation")
+            for line in content[:-1].split("\n"):
+                fields = line.split(" ")
                 if (len(fields) != 8 or fields[0] not in EVENTS
                         or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{2}", fields[1])
                         or not re.fullmatch(r"[0-9]{1,10}", fields[2]) or int(fields[2]) != self.pid
@@ -254,8 +256,28 @@ class HupObserver:
     def complete(self) -> bool:
         events = self.trace()
         names = {item["event"] for item in events}
-        return (not self.errors and not names.intersection({"clock_unavailable", "critical_limit"})
-                and {"child", "startup", "startup_closed", "waited", "trap", "guard", "transmit", "cleanup"}.issubset(names))
+        if (self.errors or names.intersection({"clock_unavailable", "critical_limit"})
+                or not {"startup", "startup_closed"}.issubset(names)):
+            return False
+        registered, signaled = set(), set()
+        trapped = guarded = waited = False
+        for item in events:
+            event, target = item["event"], item["target"]
+            if event == "child" and target > 0:
+                registered.add(target)
+            elif event == "trap" and item["signal"] == "HUP":
+                trapped = True
+            elif event == "guard" and trapped and item["signal"] == "HUP":
+                guarded = True
+            elif event == "transmit" and guarded and item["signal"] == "HUP" and abs(target) in registered:
+                # The runner records its child PID as the slot PGID. A direct
+                # signal uses +PID and a group signal uses -PGID.
+                signaled.add(abs(target))
+            elif event == "waited" and target in signaled:
+                waited = True
+            elif event == "cleanup" and waited:
+                return True
+        return False
 
     def report(self) -> None:
         events = self.trace()
@@ -279,16 +301,33 @@ def check_contract(project: Path, test_root: Path) -> None:
     observer = HupObserver(project, control_root)
     observer.pid = os.getpid()
     uptime = (observer.uptime_origin_ms + 10) / 1000
-    required = ("child", "startup", "startup_closed", "waited", "trap", "guard", "transmit", "cleanup")
-    valid = "".join(f"{event} {uptime:.2f} {observer.pid} false none HUP 1 129\n" for event in required)
+    phases = (("child", "none", 51, 0), ("startup", "none", 0, 0), ("startup_closed", "none", 0, 0),
+              ("trap", "HUP", 0, 0), ("guard", "HUP", 0, 0), ("transmit", "HUP", -51, 0),
+              ("waited", "none", 51, 129), ("cleanup", "none", 0, 0))
+    lines = [f"{event} {uptime:.2f} {observer.pid} false none {number} {target} {status}\n"
+             for event, number, target, status in phases]
+    valid = "".join(lines)
     observer.trace_path.write_text(valid, encoding="ascii")
     if not observer.complete() or any(path.stat().st_mode & 0o777 != 0o600 for path in (
             observer.trace_path, observer.runner_path, observer.library_path)):
         raise AssertionError("Python-HUP diagnostic positive control failed")
 
+    observer.trace_path.write_text(valid.replace(" HUP -51 ", " HUP 51 "), encoding="ascii")
+    if not observer.complete():
+        raise AssertionError("Python-HUP diagnostic lost an authenticated direct signal")
+    for incomplete in (valid.replace(" HUP ", " none "), valid.replace(" HUP -51 ", " HUP 0 "),
+                       valid.replace(" HUP -51 ", " HUP -52 "), valid.replace(" none 51 129", " none 52 129"),
+                       "".join([*lines[:3], lines[4], lines[3], *lines[5:]])):
+        observer.trace_path.write_text(incomplete, encoding="ascii")
+        if observer.complete():
+            raise AssertionError("Python-HUP diagnostic accepted an incomplete signal sequence")
+
     sentinel = b"SYNTHETIC-PRIVATE-HUP-OBSERVER-CANARY"
     for value in (b"", sentinel, b"\xff" + sentinel, b"x" * 16385,
-                  valid.encode() * 11, valid.replace(" 129\n", " 999\n").encode()):
+                  valid.encode() * 11, valid.replace(" 129\n", " 999\n").encode(),
+                  valid.encode()[:-1], valid.encode()[:-2], valid.replace("\n", "\v", 1).encode(),
+                  valid[:-1].encode() + b"\r\n", valid.replace(" ", "\v", 1).encode(),
+                  valid.replace(" ", "\t", 1).encode(), valid.replace(" ", "  ", 1).encode()):
         observer.errors = []
         observer.trace_path.write_bytes(value)
         if observer.complete():
@@ -310,6 +349,16 @@ def check_contract(project: Path, test_root: Path) -> None:
     with mock.patch.object(module, "read_bounded", side_effect=FileNotFoundError):
         if process_state(1) != {"pid": 1, "state": "absent"}:
             raise AssertionError("Python-HUP diagnostic lost confirmed absence")
+    # Kernel task names can contain arbitrary bytes; only numeric metadata
+    # crosses this diagnostic boundary. Check both the stat and status readers.
+    for comm in ("café".encode("utf-8"), b"fixture-\xff)"):
+        stat_record = b"1 (" + comm + b") S 2 3 3 " + b"0 " * 15 + b"10\n"
+        status_record = b"Name:\t" + comm + b"\nSigIgn:\t00ab\n"
+        with mock.patch.object(module, "read_bounded", side_effect=[stat_record, status_record, stat_record]), \
+                mock.patch.object(os, "readlink", return_value="/dev/null"):
+            state = process_state(1)
+        if (state.get("starttime"), state.get("signals", {}).get("SigIgn")) != (10, "00ab"):
+            raise AssertionError("Python-HUP diagnostic lost numeric fields around a non-ASCII task name")
     identities = [dict(pid=1, state="S", ppid=2, pgid=3, sid=3, starttime=start) for start in (10, 11)]
     with mock.patch.object(module, "process_identity", side_effect=identities), \
             mock.patch.object(module, "read_bounded", return_value=b"SigIgn:\t0000\n"), \

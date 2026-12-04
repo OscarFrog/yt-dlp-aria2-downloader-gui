@@ -20,12 +20,11 @@ for command_name in awk ffmpeg ffprobe grep mktemp sleep tail; do
     }
 done
 
-TEST_ROOT=$(mktemp -d)
-readonly TEST_ROOT
+TEST_ROOT=''
 WORKER_PID=''
 MONITOR_PID=''
 WAIT_SECONDS=${FFMPEG_REAL_PROGRESS_WAIT_SECONDS:-20}
-[[ ${WAIT_SECONDS} =~ ^[0-9]{1,3}$ ]] || {
+[[ ${WAIT_SECONDS} =~ ^[0123456789]{1,3}$ ]] || {
     printf 'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be an integer between 1 and 120.\n' >&2
     exit 64
 }
@@ -46,7 +45,9 @@ cleanup() {
         kill -TERM -- "${WORKER_PID}" 2>/dev/null || true
         wait "${WORKER_PID}" 2>/dev/null || true
     fi
-    rm -rf -- "${TEST_ROOT}" || true
+    if [[ -n ${TEST_ROOT} ]]; then
+        rm -rf -- "${TEST_ROOT}" || true
+    fi
 }
 
 create_real_ffmpeg_fixture() {
@@ -64,10 +65,13 @@ probe_duration_us() {
     local duration_us
 
     duration_us=$(
-        ffprobe -v error -show_entries format=duration \
+        LC_ALL=C ffprobe -v error -show_entries format=duration \
             -of default=noprint_wrappers=1:nokey=1 "${input}" \
-            | awk '{printf "%.0f\n", $1 * 1000000}'
-    )
+            | LC_ALL=C awk '
+                NR == 1 && /^[0-9]+([.][0-9]+)?$/ { seconds = $0; valid = 1 }
+                END { if (NR == 1 && valid) printf "%.0f\n", seconds * 1000000 }
+            '
+    ) || return
     [[ ${duration_us} =~ ^[1-9][0-9]*$ ]] || {
         printf 'FAIL: unable to determine real FFmpeg input duration.\n' >&2
         exit 65
@@ -254,7 +258,7 @@ test_real_ffmpeg_progress_run() {
 }
 
 main() {
-    local input="${TEST_ROOT}/input.mp4"
+    local input
     local duration_us
     local run
 
@@ -262,6 +266,10 @@ main() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
+    TEST_ROOT=$(mktemp -d)
+    readonly TEST_ROOT
+    input="${TEST_ROOT}/input.mp4"
 
     # The three stability runs consume the same immutable input. Building and
     # probing that fixture once preserves three independent FFmpeg/monitor

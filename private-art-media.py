@@ -10,10 +10,17 @@ This module is deliberately non-executable and is invoked with python3.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
+from collections import deque
+from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
+from functools import partial
 import hashlib
+from heapq import merge
 import importlib.util
+import io
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
 import re
@@ -51,9 +58,38 @@ class MediaError(Exception):
     """A public, controlled validation reason without media URLs or paths."""
 
 
+@contextmanager
+def release_media_resource(release, phase: str):
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError as secondary:
+            number = secondary.errno
+            if type(number) is not int or not 1 <= number <= 4095:
+                number = "unknown"
+            primary.add_note(f"Media {phase} also failed (errno {number}).")
+        raise
+    else:
+        release()
+
+
+@contextmanager
+def private_media_stream(path: Path | str, flags: int, mode: str):
+    """Keep ownership of the descriptor across stream admission and final flush."""
+    if flags & os.O_CREAT:
+        descriptor = os.open(path, flags, 0o600)
+    else:
+        descriptor = os.open(path, flags)
+    with release_media_resource(partial(os.close, descriptor), "descriptor close"):
+        handle = os.fdopen(descriptor, mode, closefd=False)
+        with release_media_resource(handle.close, "stream close"):
+            yield handle
+
+
 def read_private_json(path: Path) -> dict:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(descriptor, "rb") as handle:
+    with private_media_stream(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
         metadata = os.fstat(handle.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
                 or stat.S_IMODE(metadata.st_mode) & 0o077
@@ -72,8 +108,7 @@ def write_private_json(path: Path, value: dict) -> None:
     data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
     if len(data) > MAX_JSON_BYTES:
         raise MediaError("Probe result exceeds the size limit")
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
+    with private_media_stream(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, "wb") as handle:
         handle.write(data)
 
 
@@ -91,6 +126,22 @@ def decimal_value(value: object, *, positive: bool = False) -> Decimal | None:
     return parsed
 
 
+def probe_count(value: object) -> int | None:
+    """Read an unsigned count emitted from an FFprobe signed int field."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        value = int(value)
+    if type(value) is int and 0 <= value <= 2_147_483_647:
+        return value
+    return None
+
+
+def packet_bytes(packet: object) -> int:
+    size = probe_count(packet.get("size")) if isinstance(packet, dict) else None
+    if size is None:
+        raise MediaError("Packet probe returned an invalid byte count")
+    return size
+
+
 def language(value: object) -> str:
     if not isinstance(value, str) or not 2 <= len(value) <= 32:
         raise MediaError("Track language is missing or invalid")
@@ -103,8 +154,13 @@ def language(value: object) -> str:
     return LANGUAGES.get(base, base)
 
 
+def version_one(document: dict) -> bool:
+    version = document.get("version")
+    return type(version) is int and version == 1
+
+
 def checked_expected(expected: dict) -> None:
-    if expected.get("version") != 1 or expected.get("policy") != POLICY:
+    if not version_one(expected) or expected.get("policy") != POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
     video = expected.get("video")
     audio = expected.get("audio")
@@ -176,7 +232,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
         return {"tracks": []}
     reference = read_private_json(path)
     tracks = reference.get("tracks")
-    if (reference.get("version") != 1 or reference.get("selection_digest") != expected.get("selection_digest")
+    if (not version_one(reference) or reference.get("selection_digest") != expected.get("selection_digest")
             or reference.get("plan_digest") != expected.get("plan_digest") or not isinstance(tracks, list)
             or len(tracks) != len(expected["subtitles"])
             or any(not isinstance(entry, dict) for entry in tracks)
@@ -190,8 +246,7 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
                 or Path(subtitle_path) != path.parent / f"prepared.{selected['id']}.srt"
                 or entry.get("source_identity") != selected.get("source_identity")):
             raise MediaError("Prepared subtitle path is invalid")
-        descriptor = os.open(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(descriptor, "rb") as handle:
+        with private_media_stream(subtitle_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
             metadata = os.fstat(handle.fileno())
             if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
                     or stat.S_IMODE(metadata.st_mode) & 0o077 or metadata.st_size > MAX_JSON_BYTES):
@@ -233,21 +288,46 @@ def remux_arguments(expected: dict, plan: dict, reference: Path | None = None) -
     return result
 
 
+def finish_media_probe(process, selector, primary: BaseException | None) -> None:
+    failure = primary
+
+    def attempt(phase, operation):
+        nonlocal failure
+        try:
+            operation()
+            return True
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                number = error.errno if isinstance(error, OSError) and type(error.errno) is int else 'unknown'
+                failure.add_note(f'Media probe cleanup also failed during {phase} (errno {number}).')
+            return False
+
+    if selector is not None:
+        attempt('selector-close', selector.close)
+    if process.returncode is None:
+        attempt('kill', process.kill)
+    # The owned Popen may have reported a transient wait or failed first
+    # termination. Keep both reap attempts bounded even if signaling failed.
+    wait = partial(process.wait, timeout=3)
+    if not attempt('wait', wait):
+        if process.returncode is None:
+            attempt('rescue-kill', process.kill)
+        attempt('rescue-wait', wait)
+    if process.stdout is not None:
+        attempt('stdout-close', process.stdout.close)
+    if primary is None and failure is not None:
+        raise failure
+
+
 def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PROBE_BYTES,
                    timeout: int = 15, output_file_limit: int | None = None,
                    watched_outputs: list[Path] | None = None) -> bytes:
     """Bound both output memory and child lifetime without creating a new group."""
-    def limit_child_files() -> None:
-        # This helper has no threads. Restrict only the child's regular-file
-        # writes; the parent and its supervised process group keep their limits.
-        resource.setrlimit(resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
-
-    process = subprocess.Popen([executable, "-v", "error", *arguments],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               preexec_fn=limit_child_files if output_file_limit is not None else None)
-    data = bytearray()
-    deadline = time.monotonic() + timeout
-
+    # Restrict only the child's regular-file writes. This helper has no threads.
+    child_limit = (partial(resource.setrlimit, resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
+                   if output_file_limit is not None else None)
     def check_output_files() -> None:
         if watched_outputs is not None:
             total = 0
@@ -259,25 +339,32 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
             if total > 64 * 1024 * 1024:
                 raise MediaError("Extracted subtitles exceed the total size limit")
 
+    selector = None
+    primary = None
+    process = subprocess.Popen([executable, "-v", "error", *arguments],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               preexec_fn=child_limit)
     try:
+        data = bytearray()
+        deadline = time.monotonic() + timeout
         if process.stdout is None:
             raise MediaError("Media probe could not be opened")
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while selector.get_map():
-                check_output_files()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise MediaError("Media probe timed out")
-                events = selector.select(min(remaining, 0.5))
-                for key, _ in events:
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise MediaError("Media probe exceeds the size limit")
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while selector.get_map():
+            check_output_files()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MediaError("Media probe timed out")
+            events = selector.select(min(remaining, 0.5))
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise MediaError("Media probe exceeds the size limit")
         try:
             status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as exc:
@@ -285,12 +372,11 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
         if status != 0:
             raise MediaError("Media probe failed")
         check_output_files()
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        if process.stdout is not None:
-            process.stdout.close()
+        finish_media_probe(process, selector, primary)
     return bytes(data)
 
 
@@ -309,7 +395,7 @@ def duration_from_stream(stream: dict) -> Decimal | None:
     duration = tags.get("DURATION", tags.get("duration")) if isinstance(tags, dict) else None
     if isinstance(duration, str) and len(duration) <= 32:
         fields = duration.split(":")
-        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+        if len(fields) == 3 and fields[0].isdecimal() and fields[1].isdecimal():
             seconds = decimal_value(fields[2])
             if seconds is not None and 0 <= seconds < 60 and int(fields[1]) < 60:
                 end = Decimal(fields[0]) * 3600 + Decimal(fields[1]) * 60 + seconds
@@ -371,42 +457,53 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     ]).get("packets", [])
     end = None
     terminal = None
+    last_pts = None
+    unranked = None
     packet_durations = []
     count = 0
     for packet in packets:
         if not isinstance(packet, dict):
             raise MediaError("Packet probe returned an invalid packet")
-        timestamp = decimal_value(packet.get("pts_time"))
-        if timestamp is None:
-            timestamp = decimal_value(packet.get("dts_time"))
-        size = decimal_value(packet.get("size"), positive=True)
-        if timestamp is None or size is None:
+        size = packet_bytes(packet)
+        if size == 0:
             continue
+        pts = decimal_value(packet.get("pts_time"))
+        dts = decimal_value(packet.get("dts_time"))
         packet_duration = decimal_value(packet.get("duration_time"), positive=True) or Decimal(0)
+        if pts is None or last_pts is None or pts > last_pts:
+            observed = {"pts": str(pts) if pts is not None else None, "dts": str(dts) if dts is not None else None,
+                        "duration": str(packet_duration), "size": str(size), "data_hash": packet.get("data_hash")}
+            if pts is None:
+                # A payload without presentation time cannot be ranked against
+                # the others, even when its decode time is smaller.
+                unranked = observed
+            else:
+                terminal, last_pts = observed, pts
+        timestamp = pts if pts is not None else dts
+        if timestamp is None:
+            continue
         if packet_duration > 0:
             packet_durations.append(packet_duration)
         packet_end = timestamp + packet_duration
         end = packet_end if end is None else max(end, packet_end)
-        if terminal is None or timestamp > Decimal(terminal["pts"]):
-            dts = decimal_value(packet.get("dts_time"))
-            terminal = {"pts": str(timestamp), "dts": str(dts) if dts is not None else None,
-                        "duration": str(packet_duration), "size": str(size), "data_hash": packet.get("data_hash")}
         count += 1
     evidence = {
         "duration": str(duration), "start": str(start), "target": str(threshold),
         "end": str(end) if end is not None else None, "count": count,
         "tail_complete": True, "tail_seek": str(seek),
-        "terminal_packet": terminal, "declared_end": str(start + duration),
+        "terminal_packet": terminal if unranked is None else None, "declared_end": str(start + duration),
         "nominal_packet_duration": str(sorted(packet_durations)[len(packet_durations) // 2]) if packet_durations else None,
         "duration_packet_count": len(packet_durations),
     }
+    if unranked is not None:
+        evidence["unranked_packet"] = unranked
     head = run_probe([
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
     ]).get("packets", [])
+    head = [packet for packet in head if packet_bytes(packet) > 0]
     for field in ("pts_time", "dts_time"):
-        values = [decimal_value(packet.get(field)) for packet in head if isinstance(packet, dict)
-                  and decimal_value(packet.get("size"), positive=True) is not None]
+        values = [decimal_value(packet.get(field)) for packet in head]
         values = [value for value in values if value is not None]
         if not values and field == "pts_time":
             raise MediaError("Stream has no initial packet timestamp")
@@ -414,7 +511,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     evidence["head_timestamps"] = [
         {"pts": str(decimal_value(packet.get("pts_time"))),
          "dts": str(decimal_value(packet.get("dts_time"))) if decimal_value(packet.get("dts_time")) is not None else None}
-        for packet in head if isinstance(packet, dict) and decimal_value(packet.get("pts_time")) is not None
+        for packet in head if decimal_value(packet.get("pts_time")) is not None
     ]
     return evidence
 
@@ -478,7 +575,7 @@ def probe_components(plan: dict, expected: dict) -> dict:
 
 def validate_component_records(records: dict, expected: dict, plan: dict) -> list[Path]:
     paths = component_paths(plan, expected)
-    if (records.get("version") != 1 or records.get("plan_digest") != expected["plan_digest"]
+    if (not version_one(records) or records.get("plan_digest") != expected["plan_digest"]
             or records.get("selection_digest") != expected["selection_digest"]
             or not isinstance(records.get("files"), list) or len(records["files"]) != len(paths)):
         raise MediaError("Source timing evidence does not match the executed plan")
@@ -507,8 +604,13 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
             if not stat.S_ISREG(current.st_mode) or file_identity(current) != entry["identity"]:
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
-    finally:
-        os.close(descriptor)
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError as secondary:
+            primary.add_note(f"Component directory cleanup also failed (errno {secondary.errno}).")
+        raise
+    os.close(descriptor)
 
 
 def probe_media(path: Path, expected: dict, *, source: bool = False, reference: Path | None = None) -> dict:
@@ -536,22 +638,24 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             "-select_streams", str(stream["index"]), "-read_intervals", "%+#1",
             "-show_packets", "-show_entries", "packet=pts_time,size", str(path),
         ]).get("packets", [])
-        present = any(isinstance(packet, dict) and decimal_value(packet.get("size"), positive=True)
-                      is not None for packet in packets)
+        present = any(packet_bytes(packet) > 0 for packet in packets)
         result["packet_evidence"][str(stream["index"])] = {"count": int(present)}
     if not source:
         prepared = read_subtitle_reference(reference, expected)
         parser = subtitle_parser() if subtitles else None
         result["subtitle_cues"] = {}
         if subtitles:
+            # check_counts and read_subtitle_reference established this for every selected subtitle.
+            assert reference is not None
             if any(stream.get("codec_name") != "subrip" for stream in subtitles):
                 raise MediaError("Final subtitle is not the verified SubRip stream")
             # Read a feature-length container once for all subtitles. The input
             # size budgets a conservative local scan without a short-clip-only
             # deadline; output files remain bounded by the kernel and parser.
             extraction_timeout = min(1800, max(60, 60 + metadata.st_size // (4 * 1024 * 1024)))
-            with tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent) as directory:
-                outputs = [Path(directory) / f"{index}.srt" for index in range(len(subtitles))]
+            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent)
+            with release_media_resource(workspace.cleanup, "subtitle workspace cleanup"):
+                outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
                 arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
                 for index, output in enumerate(outputs):
                     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -561,8 +665,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                                watched_outputs=outputs)
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
-                    descriptor = os.open(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    with os.fdopen(descriptor, "rb") as handle:
+                    with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:
                         observed = os.fstat(handle.fileno())
                         if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != os.geteuid()
                                 or stat.S_IMODE(observed.st_mode) & 0o077 or observed.st_size > MAX_SUBTITLE_BYTES):
@@ -670,6 +773,146 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                 raise MediaError("Output retains unexpected stream metadata")
 
 
+def initial_packet_clocks(evidence: dict) -> list[tuple[Decimal, Decimal | None]]:
+    packets = evidence.get("head_timestamps")
+    if not isinstance(packets, list) or not packets:
+        raise MediaError("Initial packet clock evidence is unavailable")
+    clocks = []
+    for packet in packets:
+        if not isinstance(packet, dict):
+            raise MediaError("Invalid initial packet clock")
+        pts = decimal_value(packet.get("pts"))
+        dts = decimal_value(packet.get("dts"))
+        if pts is None or (packet.get("dts") is not None and dts is None):
+            raise MediaError("Invalid initial packet clock")
+        clocks.append((pts, dts))
+    return sorted(clocks, key=lambda clock: clock[0])
+
+
+def pair_initial_packet_clocks(old, new, allowance):
+    """Pair sorted packet occurrences; only the two edges can differ in count."""
+    low = max(old[0][0], new[0][0]) + allowance
+    high = min(old[-1][0], new[-1][0]) - allowance
+
+    def ordered_pairs(left, right, width, *, inner=False):
+        # The earliest eligible point leaves the largest remaining suffix.
+        position = 0
+        pairs = []
+        for index, (pts, _) in enumerate(left):
+            if inner and not low < pts < high:
+                continue
+            while position < len(right) and right[position][0] < pts - width:
+                position += 1
+            if position < len(right) and right[position][0] <= pts + width:
+                pairs.append((index, position))
+                position += 1
+            elif inner:
+                return None
+        return pairs
+
+    def cover(left_pairs, right_pairs):
+        # Retain every left endpoint of the first matching and every right
+        # endpoint of the second. Each alternating path starts at a missing
+        # right endpoint. The paths are disjoint and visited once.
+        partners = dict(left_pairs)
+        from_right = {j: i for i, j in right_pairs}
+        for target in from_right.keys() - set(partners.values()):
+            while target in from_right:
+                i = from_right[target]
+                displaced = partners.get(i)
+                partners[i] = target
+                if displaced is None:
+                    break
+                target = displaced
+        return partners.items()
+
+    def window(left, right):
+        maximum = ordered_pairs(left, right, allowance)
+        if len(maximum) == len(left) == len(right):
+            return maximum
+        source_required = ordered_pairs(left, right, allowance, inner=True)
+        if source_required is None:
+            raise MediaError("Source packet timestamps have no complete corresponding window")
+        output_required = ordered_pairs(right, left, allowance, inner=True)
+        if output_required is None:
+            raise MediaError("Presentation timestamps changed within the initial packet window")
+        with_output = cover(maximum, ((i, j) for j, i in output_required))
+        chosen = dict(cover(source_required, with_output))
+        # Sorted matching keeps each selected endpoint. Uncrossing two
+        # admissible PTS pairs preserves the bound on both differences.
+        return list(zip(sorted(chosen), sorted(chosen.values())))
+
+    def choose(old, new):
+        selected = window(old, new)
+        if not selected:
+            return ()
+        if len(selected) == len(old) == len(new):
+            return zip(old, new)
+        exact = ordered_pairs(old, new, Decimal(0))
+        anchored = []
+        first = second = 0
+        for i, j in [*exact, (len(old), len(new))]:
+            try:
+                gap = window(old[first:i], new[second:j])
+            except MediaError:
+                break
+            anchored.extend((a + first, b + second) for a, b in gap)
+            if i < len(old):
+                anchored.append((i, j))
+            first, second = i + 1, j + 1
+        else:
+            if len(anchored) == len(selected):
+                # Every exact occurrence fits, alongside a maximum number of
+                # distinct pairs and every interior timestamp.
+                return ((old[i], new[j]) for i, j in anchored)
+
+        # The exact anchors compete with a required or maximal correspondence.
+        # A neighbouring PTS must not certify a known DTS that another nearby
+        # presentation timestamp could contradict. Track the range of known decode clocks in
+        # the moving one-tick PTS window; each index enters and leaves once.
+        smallest, largest = deque(), deque()
+        position = 0
+        for pts, right_dts in new:
+            while position < len(old) and old[position][0] <= pts + allowance:
+                left_dts = old[position][1]
+                if left_dts is not None:
+                    while smallest and old[smallest[-1]][1] >= left_dts:
+                        smallest.pop()
+                    while largest and old[largest[-1]][1] <= left_dts:
+                        largest.pop()
+                    smallest.append(position)
+                    largest.append(position)
+                position += 1
+            for queue in (smallest, largest):
+                while queue and old[queue[0]][0] < pts - allowance:
+                    queue.popleft()
+            if right_dts is not None and smallest and (old[smallest[0]][1] < right_dts - allowance
+                                                       or old[largest[0]][1] > right_dts + allowance):
+                raise MediaError("Packet decode timestamps cannot be attributed within the initial packet window")
+        return ((old[i], new[j]) for i, j in selected)
+
+    if len(old) == len(new) and all(abs(a[0] - b[0]) <= allowance for a, b in zip(old, new)):
+        # Every position must be paired at maximal cardinality, in order.
+        return zip(old, new)
+
+    # A gap wider than one tick disconnects the data on its two sides. An
+    # ambiguous edge in one part cannot invalidate known DTS in another.
+    result = []
+    old_start = new_start = 0
+    previous = None
+    for pts in merge((row[0] for row in old), (row[0] for row in new)):
+        if previous is not None and pts - previous > allowance:
+            i = bisect_left(old, pts, lo=old_start, key=itemgetter(0))
+            j = bisect_left(new, pts, lo=new_start, key=itemgetter(0))
+            result.extend(choose(old[old_start:i], new[new_start:j]))
+            old_start, new_start = i, j
+        previous = pts
+    result.extend(choose(old[old_start:], new[new_start:]))
+    if not result:
+        raise MediaError("Source packet timestamps have no complete corresponding window")
+    return result
+
+
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
         if stream.get("codec_name") != previous.get("codec_name"):
@@ -685,6 +928,9 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
         if old_pts is None or new_pts is None or abs(old_pts - new_pts) > allowance:
             raise MediaError("The terminal packet presentation timestamps changed or are unavailable")
         old_dts, new_dts = decimal_value(old_terminal.get("dts")), decimal_value(new_terminal.get("dts"))
+        if ((old_terminal.get("dts") is not None and old_dts is None)
+                or (new_terminal.get("dts") is not None and new_dts is None)):
+            raise MediaError("Invalid terminal packet decode timestamp")
         if old_dts is not None and new_dts is not None and abs(old_dts - new_dts) > allowance:
             raise MediaError("The terminal packet decode timestamps changed")
         for key in ("first_pts_time", "end"):
@@ -699,36 +945,17 @@ def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], s
                 delta = abs(left - right) * 1000
                 difference = f"{delta:.3f}" if delta <= 1000000 else "more than 1000000"
                 raise MediaError(f"Output {kind} timestamps changed at the {boundary} ({difference} ms difference from the source clock)")
-        old = sorted(before.get("head_timestamps") or [], key=lambda item: Decimal(item["pts"]))
-        new = sorted(after.get("head_timestamps") or [], key=lambda item: Decimal(item["pts"]))
-        if not old or not new:
-            raise MediaError("Initial packet clock evidence is unavailable")
-        position = 0
-        matches = set()
+        old = initial_packet_clocks(before)
+        new = initial_packet_clocks(after)
         dts_comparisons = 0
-        common_start = max(Decimal(old[0]["pts"]), Decimal(new[0]["pts"]))
-        common_end = min(Decimal(old[-1]["pts"]), Decimal(new[-1]["pts"]))
-        for packet in new:
-            pts = Decimal(packet["pts"])
-            while position < len(old) and Decimal(old[position]["pts"]) < pts - allowance:
-                position += 1
-            if position >= len(old) or abs(Decimal(old[position]["pts"]) - pts) > allowance:
-                if common_start + allowance < pts < common_end - allowance:
-                    raise MediaError("Presentation timestamps changed within the initial packet window")
-                continue
-            matches.add(position)
-            # Matroska can omit initial DTS for reordered B-frames. Compare
-            # known DTS for the same PTS, never the first available DTS values.
-            left, right = decimal_value(old[position].get("dts")), decimal_value(packet.get("dts"))
+        for (_, left), (_, right) in pair_initial_packet_clocks(old, new, allowance):
+            # Matroska may omit DTS for reordered B-frames.
             if left is not None and right is not None:
                 dts_comparisons += 1
                 if abs(left - right) > allowance:
                     raise MediaError("Packet decode timestamps changed for corresponding packets")
-        if not matches or any(index not in matches and common_start + allowance < Decimal(packet["pts"]) < common_end - allowance
-                              for index, packet in enumerate(old)):
-            raise MediaError("Source packet timestamps have no complete corresponding window")
-        if (any(packet.get("dts") is not None for packet in old)
-                and any(packet.get("dts") is not None for packet in new) and dts_comparisons == 0):
+        if (any(dts is not None for _, dts in old)
+                and any(dts is not None for _, dts in new) and dts_comparisons == 0):
             raise MediaError("Known decode timestamps could not be compared")
 
 
@@ -740,16 +967,17 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
     does not prove identical decoder padding/trimming, and is never authority
     to change presentation/decode timestamps or accept a missing final packet.
     """
+    frequency = probe_count(original.get("sample_rate"))
     if (original.get("codec_name") != "aac" or current.get("codec_name") != "aac"
-            or not original.get("sample_rate") or original["sample_rate"] != current.get("sample_rate")):
+            or not frequency or frequency != probe_count(current.get("sample_rate"))):
         return False
     old = before.get("terminal_packet") or {}
     new = after.get("terminal_packet") or {}
     digest = old.get("data_hash")
+    size = probe_count(old.get("size"))
     if (not isinstance(digest, str) or not digest.startswith("SHA256:") or len(digest) != 71
             or any(character not in "0123456789abcdefABCDEF" for character in digest[7:])
-            or digest != new.get("data_hash") or old.get("size") != new.get("size")
-            or decimal_value(old.get("size"), positive=True) is None):
+            or digest != new.get("data_hash") or not size or size != probe_count(new.get("size"))):
         return False
     old_duration = decimal_value(old.get("duration"), positive=True)
     new_duration = decimal_value(new.get("duration"), positive=True)
@@ -759,9 +987,9 @@ def aac_partial_terminal_frame(original: dict, current: dict, before: dict, afte
     old_declared, new_declared = decimal_value(before.get("declared_end")), decimal_value(after.get("declared_end"))
     old_pts, new_pts = decimal_value(old.get("pts")), decimal_value(new.get("pts"))
     old_dts, new_dts = decimal_value(old.get("dts")), decimal_value(new.get("dts"))
-    values = (old_duration, new_duration, nominal, new_nominal, old_end, new_end,
-              old_declared, new_declared, old_pts, new_pts, old_dts, new_dts)
-    if any(value is None for value in values):
+    if (old_duration is None or new_duration is None or nominal is None or new_nominal is None
+            or old_end is None or new_end is None or old_declared is None or new_declared is None
+            or old_pts is None or new_pts is None or old_dts is None or new_dts is None):
         return False
     if (type(before.get("duration_packet_count")) is not int or before["duration_packet_count"] < 3
             or type(after.get("duration_packet_count")) is not int or after["duration_packet_count"] < 3):
@@ -786,7 +1014,7 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
     for stream in (current, original):
         value = stream.get("time_base")
         fields = value.split("/") if isinstance(value, str) else []
-        if len(fields) != 2 or any(not part.isdigit() or len(part) > 12 for part in fields):
+        if len(fields) != 2 or any(len(part) > 12 or not part.isdecimal() for part in fields):
             raise MediaError("Stream time base is unavailable")
         numerator, denominator = map(Decimal, fields)
         if numerator <= 0 or denominator <= 0 or numerator / denominator > Decimal("0.001"):
@@ -798,6 +1026,21 @@ def clock_tolerance(current: dict, original: dict) -> Decimal:
 
 
 def main() -> int:
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse interprets a missing diagnostic stream as stdout.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            return run_cli()
+    if stream is sys.__stderr__:
+        # A failed buffered flush at interpreter shutdown can replace the CLI status.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                return run_cli()
+    return run_cli()
+
+
+def run_cli() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Validate private media assembly")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -845,7 +1088,8 @@ def main() -> int:
                            components=read_private_json(args.components) if args.components else None)
     except (MediaError, OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError, IndexError) as exc:
         message = str(exc) if isinstance(exc, MediaError) else "Media validation could not read valid private data"
-        print(f"Error [MEDIA_VALIDATION]: {message}.", file=sys.stderr)
+        with suppress(OSError):
+            print(f"Error [MEDIA_VALIDATION]: {message}.", file=sys.stderr)
         return 65
     return 0
 

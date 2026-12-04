@@ -32,7 +32,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 
 
 APP_ID = "yt-dlp-aria2-downloader"
@@ -66,7 +66,7 @@ EMBEDDED_ICON = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 AnchorHook = Callable[[], None]
 SHUTDOWN_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-SIGNAL_EXIT_STATUSES = {
+SIGNAL_EXIT_STATUSES: dict[int, int] = {
     signal.SIGHUP: 129,
     signal.SIGINT: 130,
     signal.SIGTERM: 143,
@@ -267,17 +267,17 @@ def open_child_directory(
                 f"unable to open installation directory: {display_path}"
             ) from exc
 
-        descriptor_stat = os.fstat(directory_fd)
-        if (
-            descriptor_stat.st_dev == path_stat.st_dev
-            and descriptor_stat.st_ino == path_stat.st_ino
-        ):
-            try:
+        try:
+            descriptor_stat = os.fstat(directory_fd)
+            if (
+                descriptor_stat.st_dev == path_stat.st_dev
+                and descriptor_stat.st_ino == path_stat.st_ino
+            ):
                 validate_directory_ancestor(directory_fd, display_path)
-            except BaseException:
-                os.close(directory_fd)
-                raise
-            return directory_fd
+                return directory_fd
+        except BaseException:
+            close_fd_best_effort(directory_fd)
+            raise
         os.close(directory_fd)
 
     raise LauncherError(
@@ -287,30 +287,7 @@ def open_child_directory(
 
 def open_data_home(data_home: str, *, create: bool) -> int | None:
     components = data_home_components(data_home)
-    current_fd = os.open("/", directory_open_flags())
-    current_display = "/"
-
-    try:
-        for component in components:
-            next_display = child_display_path(current_display, component)
-            next_fd = open_child_directory(
-                current_fd,
-                component,
-                next_display,
-                create=create,
-                missing_ok=not create,
-            )
-            if next_fd is None:
-                os.close(current_fd)
-                return None
-            os.close(current_fd)
-            current_fd = next_fd
-            current_display = next_display
-    except Exception:
-        os.close(current_fd)
-        raise
-
-    return current_fd
+    return walk_directory_branch(os.open("/", directory_open_flags()), "/", components, create=create)
 
 
 def open_directory_branch(
@@ -320,9 +297,14 @@ def open_directory_branch(
     *,
     create: bool,
 ) -> int | None:
-    current_fd = os.dup(root_fd)
-    current_display = root_display.rstrip("/") or "/"
+    return walk_directory_branch(os.dup(root_fd), root_display.rstrip("/") or "/", components, create=create)
 
+
+def walk_directory_branch(
+    anchor: int, current_display: str, components: list[str] | tuple[str, ...], *, create: bool
+) -> int | None:
+    """Consume the initial anchor and return only the final owned directory."""
+    current_fd = anchor
     try:
         for component in components:
             next_display = child_display_path(current_display, component)
@@ -333,14 +315,14 @@ def open_directory_branch(
                 create=create,
                 missing_ok=not create,
             )
-            if next_fd is None:
-                os.close(current_fd)
+            previous_fd, current_fd = current_fd, next_fd
+            os.close(previous_fd)
+            if current_fd is None:
                 return None
-            os.close(current_fd)
-            current_fd = next_fd
             current_display = next_display
-    except Exception:
-        os.close(current_fd)
+    except BaseException:
+        if current_fd is not None:
+            close_fd_best_effort(current_fd)
         raise
 
     return current_fd
@@ -358,10 +340,23 @@ def close_fd_best_effort(descriptor: int) -> None:
     try:
         os.close(descriptor)
     except OSError as exc:
-        print(
-            f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
-            file=sys.stderr,
-        )
+        with suppress(OSError, ValueError):
+            print(
+                f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
+                file=sys.stderr,
+            )
+
+
+@contextmanager
+def owned_directory_descriptor(descriptor: int) -> Iterator[None]:
+    """Close exactly once, retaining an inspection failure if close also fails."""
+    try:
+        yield
+    except BaseException:
+        close_fd_best_effort(descriptor)
+        raise
+    else:
+        os.close(descriptor)
 
 
 def validate_user_directory(descriptor: int, display_path: str) -> None:
@@ -984,6 +979,9 @@ def descriptor_mount_id(descriptor: int) -> int | None:
 
 
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:
+    # Staging owners clear their name after a successful publication.
+    if not name:
+        return
     try:
         entry_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -1082,20 +1080,19 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 return
             raise
 
-        child_stat = os.fstat(child_fd)
-        parent_stat = os.fstat(parent_fd)
-        parent_mount_id = descriptor_mount_id(parent_fd)
-        child_mount_id = descriptor_mount_id(child_fd)
-        mount_identity_known = (
-            parent_mount_id is not None and child_mount_id is not None
-        )
-        safe_to_inspect = (
-            child_stat.st_dev == parent_stat.st_dev
-            and mount_identity_known
-            and child_mount_id == parent_mount_id
-        )
-
-        try:
+        with owned_directory_descriptor(child_fd):
+            child_stat = os.fstat(child_fd)
+            parent_stat = os.fstat(parent_fd)
+            parent_mount_id = descriptor_mount_id(parent_fd)
+            child_mount_id = descriptor_mount_id(child_fd)
+            mount_identity_known = (
+                parent_mount_id is not None and child_mount_id is not None
+            )
+            safe_to_inspect = (
+                child_stat.st_dev == parent_stat.st_dev
+                and mount_identity_known
+                and child_mount_id == parent_mount_id
+            )
             if safe_to_inspect:
                 child_names = os.listdir(child_fd)
                 if child_names:
@@ -1113,8 +1110,6 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                         os.unlink("launch", dir_fd=child_fd)
                     except FileNotFoundError:
                         continue
-        finally:
-            os.close(child_fd)
 
         try:
             current_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1502,16 +1497,14 @@ def install_launcher(
                         cleanup_failures.append(
                             ("launcher staging descriptor", cleanup_error)
                         )
-                if desktop_temporary:
+                for label, directory_fd, temporary in (
+                    ("desktop staging file", applications_fd, desktop_temporary),
+                    ("icon staging file", icon_fd, icon_temporary),
+                ):
                     try:
-                        remove_nondirectory_at(applications_fd, desktop_temporary)
+                        remove_nondirectory_at(directory_fd, temporary)
                     except Exception as cleanup_error:
-                        cleanup_failures.append(("desktop staging file", cleanup_error))
-                if icon_temporary:
-                    try:
-                        remove_nondirectory_at(icon_fd, icon_temporary)
-                    except Exception as cleanup_error:
-                        cleanup_failures.append(("icon staging file", cleanup_error))
+                        cleanup_failures.append((label, cleanup_error))
                 if launcher_temporary:
                     try:
                         remove_launcher_staging_directory(
@@ -1723,7 +1716,7 @@ def uninstall_launcher(
                     ("application icon", icon_fd, icon_backup),
                     ("launcher link", launcher_fd, launcher_backup),
                 ):
-                    if not backup_name or label in failed_rollback_labels:
+                    if directory_fd is None or not backup_name or label in failed_rollback_labels:
                         continue
                     try:
                         remove_nondirectory_at(directory_fd, backup_name)

@@ -19,6 +19,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -28,8 +29,11 @@ import signal
 import stat
 import sys
 import unicodedata
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+from typing import Literal, TypeGuard, TypedDict
 from urllib.parse import urlsplit
 
 
@@ -142,6 +146,8 @@ def render_diagnostic(identifier: str, message: str, *, severity: str = "Error",
                       errno_number: object = None, io_failure: bool = False,
                       publication: tuple | None = None) -> None:
     """Render controlled stderr data only; never select status or perform recovery."""
+    if sys.stderr is None or getattr(sys.stderr, "closed", False) is True:
+        return
     identifier = identifier if identifier in DIAGNOSTIC_ACTIONS else "PLAN_INVALID"
     fields = []
     source_state, attempted, published = "unverified", False, False
@@ -200,20 +206,24 @@ def report_error(error: PlanError | OSError, command: str) -> None:
     publication = getattr(error, "publication_diagnostic", None)
     uncertain = publication is not None and (publication[2] or publication[3])
     if isinstance(error, OSError):
-        render_diagnostic("PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR",
-                          "media publication failed" if publication is not None else "operating-system failure",
-                          errno_number=error.errno, io_failure=True, publication=publication)
-        return
-    identifier = error.diagnostic_id
-    if uncertain and identifier not in {"PUB_INTERRUPTED", "DESTINATION_EXISTS"}:
-        identifier = "PUB_UNCERTAIN"
-    if identifier == "PLAN_INVALID":
-        identifier = {"private-root": "PRIVATE_STORAGE", "coordination-roots": "PRIVATE_STORAGE",
-                      "cleanup-workspace": "CLEANUP_PRESERVED", "publish-media": "PUB_REFUSED"}.get(command, identifier)
-    render_diagnostic(identifier, str(error),
-                      severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
-                      errno_number=error.errno_number,
-                      publication=publication)
+        identifier = "PUB_UNCERTAIN" if uncertain else "PUB_IO" if publication is not None else "IO_ERROR"
+        message = "media publication failed" if publication is not None else "operating-system failure"
+        number = error.errno
+    else:
+        identifier = error.diagnostic_id
+        if uncertain and identifier not in {"PUB_INTERRUPTED", "DESTINATION_EXISTS"}:
+            identifier = "PUB_UNCERTAIN"
+        if identifier == "PLAN_INVALID":
+            identifier = {"private-root": "PRIVATE_STORAGE", "coordination-roots": "PRIVATE_STORAGE",
+                          "cleanup-workspace": "CLEANUP_PRESERVED", "publish-media": "PUB_REFUSED"}.get(command, identifier)
+        message = str(error)
+        number = error.errno_number
+    try:
+        render_diagnostic(identifier, message, errno_number=number, io_failure=isinstance(error, OSError),
+                          severity="Interrupted" if isinstance(error, PublicationInterrupted) else "Error",
+                          publication=publication)
+    except OSError as secondary:
+        error.add_note(f"Reporting this failure also failed (errno {diagnostic_errno(secondary.errno)}).")
 
 
 def filesystem_type(descriptor: int) -> int:
@@ -260,13 +270,14 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
     descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for component in path.parts[1:]:
-            child = os.open(
+            parent = descriptor
+            descriptor = os.open(
                 component,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=descriptor,
+                dir_fd=parent,
             )
-            os.close(descriptor)
-            descriptor = child
+            # Linux may release the parent descriptor even when close reports an error.
+            os.close(parent)
             if trusted_chain:
                 metadata = os.fstat(descriptor)
                 if metadata.st_uid not in {0, os.geteuid()}:
@@ -274,7 +285,13 @@ def directory_descriptor(path: Path, *, trusted_chain: bool = False):
                 if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
                     raise PlanError("directory chain is writable without sticky protection")
         yield descriptor
-    finally:
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError as cleanup:
+            primary.add_note(f"Directory cleanup also failed (errno {cleanup.errno}).")
+        raise
+    else:
         os.close(descriptor)
 
 
@@ -302,6 +319,21 @@ def private_root_candidates(*, disk: bool, no_runtime: bool) -> list[tuple[Path,
     return candidates
 
 
+@contextmanager
+def release_private_resource(operation: str, release: Callable[[], None]) -> Iterator[None]:
+    """Release the resource once and preserve an earlier failure."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError as secondary:
+            primary.add_note(f"{operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
+        raise
+    else:
+        release()
+
+
 def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
     """Create only our own leaf, then prove its privacy before any secret write."""
     leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
@@ -318,7 +350,7 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
             leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_fd,
         )
-        try:
+        with release_private_resource("Private-root directory close", partial(os.close, root_fd)):
             require_private_directory_descriptor(root_fd)
             require_local_filesystem(root_fd, disk=disk)
             probe_name = f".probe-{secrets.token_hex(16)}"
@@ -327,7 +359,10 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o600, dir_fd=root_fd,
             )
-            try:
+            with (
+                release_private_resource("Private-root probe unlink", partial(os.unlink, probe_name, dir_fd=root_fd)),
+                release_private_resource("Private-root probe close", partial(os.close, probe_fd)),
+            ):
                 probe_stat = os.fstat(probe_fd)
                 if (
                     not stat.S_ISREG(probe_stat.st_mode)
@@ -335,11 +370,13 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
                     or stat.S_IMODE(probe_stat.st_mode) != 0o600
                 ):
                     raise PlanError("filesystem does not enforce private file permissions")
-                os.write(probe_fd, b"private storage probe\n")
+                remaining = memoryview(b"private storage probe\n")
+                while remaining:
+                    written = os.write(probe_fd, remaining)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "private storage probe made no write progress")
+                    remaining = remaining[written:]
                 os.fsync(probe_fd)
-            finally:
-                os.close(probe_fd)
-                os.unlink(probe_name, dir_fd=root_fd)
             root_stat = os.fstat(root_fd)
             visible = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
             if (visible.st_dev, visible.st_ino) != (root_stat.st_dev, root_stat.st_ino):
@@ -347,8 +384,6 @@ def prepare_private_root(parent: Path, *, runtime: bool, disk: bool) -> Path:
             if directory_identity(parent / leaf) != (root_stat.st_dev, root_stat.st_ino):
                 raise PlanError("private directory path changed during validation")
             return parent / leaf
-        finally:
-            os.close(root_fd)
 
 
 def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path:
@@ -512,15 +547,24 @@ def read_json(path: Path, label: str) -> object:
             descriptor = os.open(
                 path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd
             )
-            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-                metadata = os.fstat(handle.fileno())
-                if (
-                    not stat.S_ISREG(metadata.st_mode)
-                    or metadata.st_uid != os.geteuid()
-                    or stat.S_IMODE(metadata.st_mode) & 0o077
-                ):
-                    raise PlanError(f"{label} changed or is not private")
-                return json.load(handle)
+            with release_private_resource("Private JSON descriptor close", partial(os.close, descriptor)):
+                # The descriptor remains owned even if stream construction fails.
+                handle = os.fdopen(descriptor, "r", encoding="utf-8", closefd=False)
+                with release_private_resource("Private JSON stream close", handle.close):
+                    metadata = os.fstat(descriptor)
+                    if (
+                        not stat.S_ISREG(metadata.st_mode)
+                        or metadata.st_uid != os.geteuid()
+                        or stat.S_IMODE(metadata.st_mode) & 0o077
+                    ):
+                        raise PlanError(f"{label} changed or is not private")
+                    try:
+                        return json.load(handle)
+                    except (UnicodeError, json.JSONDecodeError):
+                        # Keep existing decode failures primary throughout resource cleanup.
+                        raise
+                    except (ValueError, RecursionError) as exc:
+                        raise PlanError(f"unable to read valid JSON from {label}") from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PlanError(f"unable to read valid JSON from {label}") from exc
 
@@ -567,10 +611,12 @@ def validate_url(value: object) -> tuple[str, str, bool]:
 
     try:
         parsed = urlsplit(value)
+        # urlsplit defers validation of explicit port numbers until access.
+        _ = parsed.port
     except ValueError as exc:
         raise PlanError("requested format has an invalid URL") from exc
 
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise PlanError("only absolute HTTP(S) format URLs are accepted")
 
     has_userinfo = parsed.username is not None or parsed.password is not None
@@ -612,7 +658,7 @@ def direct_headers_are_replay_safe(headers: dict[str, str]) -> bool:
     )
 
 
-def format_id_is_representable(value: object) -> bool:
+def format_id_is_representable(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str)
         and FORMAT_ID_RE.fullmatch(value) is not None
@@ -650,47 +696,79 @@ def component_destination(
     return component
 
 
-def write_private_new(path: Path, payload: str) -> None:
+@contextmanager
+def private_output(path: Path, payload: str, *, hold_identity: bool):
+    """Undo this exclusive creation if writing it or the dependent action fails."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-
+    descriptor = None
+    pin = None
+    created = None
     try:
-        with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
-            require_private_directory_descriptor(parent_fd)
-            require_local_filesystem(parent_fd)
-            descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
-    except OSError as exc:
-        raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
+        try:
+            with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
+                require_private_directory_descriptor(parent_fd)
+                require_local_filesystem(parent_fd)
+                parent = os.fstat(parent_fd)
+                descriptor = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
+                created = os.fstat(descriptor)
+        except OSError as exc:
+            raise PlanError("unable to create private file", diagnostic_id="PRIVATE_STORAGE", errno_number=exc.errno) from exc
 
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            metadata = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.geteuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-            ):
-                raise PlanError("new private file does not enforce owner-only permissions")
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except UnicodeError as exc:
+        if (not stat.S_ISREG(created.st_mode) or created.st_uid != os.geteuid()
+                or stat.S_IMODE(created.st_mode) != 0o600):
+            raise PlanError("new private file does not enforce owner-only permissions")
         try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
-    except OSError:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n", closefd=False)
+            try:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(descriptor)
+            except BaseException as first:
+                # TextIOWrapper.close may retry a failed buffered write.
+                try:
+                    handle.close()
+                except OSError as secondary:
+                    first.add_note(f"Private stream cleanup also failed (errno {secondary.errno}).")
+                raise
+            else:
+                handle.close()
+        except UnicodeError as exc:
+            raise PlanError("unable to write private file", diagnostic_id="PRIVATE_STORAGE") from exc
+        if hold_identity:
+            # Pin the inode while the dependent output is created. The data
+            # descriptor must report writeback errors before control is yielded.
+            pin = os.open(f"/proc/self/fd/{descriptor}", os.O_PATH | os.O_CLOEXEC)
+        # close consumes the descriptor number, including on a late Linux error.
+        closing, descriptor = descriptor, None
+        os.close(closing)
+        yield
+    except BaseException as primary:
+        if created is not None:
+            try:
+                with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
+                    if os.path.samestat(parent, os.fstat(parent_fd)) and os.path.samestat(
+                        created, os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    ):
+                        os.unlink(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            except (OSError, PlanError):
+                primary.add_note("Could not confirm removal of the private output.")
+        for owned in (descriptor, pin):
+            if owned is not None:
+                try:
+                    os.close(owned)
+                except OSError as cleanup:
+                    primary.add_note(f"Private file cleanup also failed (errno {cleanup.errno}).")
         raise
-    except Exception:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    else:
+        if pin is not None:
+            os.close(pin)
+
+
+def write_private_new(path: Path, payload: str) -> None:
+    with private_output(path, payload, hold_identity=False):
+        pass
 
 
 def build_plan(args: argparse.Namespace) -> int:
@@ -715,7 +793,7 @@ def build_plan(args: argparse.Namespace) -> int:
     final_output_identity = getattr(args, "final_output_identity", None)
     final_extension = getattr(args, "final_extension", None)
     if any(value is not None for value in (final_output_dir, final_output_identity, final_extension)):
-        if not all((final_output_dir, final_output_identity, final_extension)):
+        if not final_output_dir or not final_output_identity or not final_extension:
             raise PlanError("final media preflight requires a directory, identity and extension")
         expected_identity = parse_identity(final_output_identity)
         if not extension_is_representable(final_extension):
@@ -833,12 +911,7 @@ def build_plan(args: argparse.Namespace) -> int:
         "items": manifest_items,
     }
 
-    try:
-        write_private_new(
-            aria2_input_path,
-            "\n".join(input_lines) + "\n",
-        )
-
+    with private_output(aria2_input_path, "\n".join(input_lines) + "\n", hold_identity=True):
         write_private_new(
             manifest_path,
             json.dumps(
@@ -848,10 +921,6 @@ def build_plan(args: argparse.Namespace) -> int:
             )
             + "\n",
         )
-    except Exception:
-        aria2_input_path.unlink(missing_ok=True)
-        manifest_path.unlink(missing_ok=True)
-        raise
 
     print(f"transfer_count={len(manifest_items)}")
     return 0
@@ -863,7 +932,14 @@ def normalized_resource_name(name: str) -> str:
     return unicodedata.normalize('NFKC', name).casefold()
 
 
-def valid_directory_incarnation(value: object) -> bool:
+class DirectoryIncarnation(TypedDict):
+    provider: Literal["linux-file-handle"]
+    schema: Literal[1]
+    type: int
+    handle: str
+
+
+def valid_directory_incarnation(value: object) -> TypeGuard[DirectoryIncarnation]:
     return (isinstance(value, dict) and
             set(value) == {'provider', 'schema', 'type', 'handle'} and
             value['provider'] == 'linux-file-handle' and
@@ -873,7 +949,7 @@ def valid_directory_incarnation(value: object) -> bool:
             re.fullmatch(r'(?:[a-f0-9]{2}){1,128}', value['handle']) is not None)
 
 
-def directory_incarnation(path: Path, expected: tuple[int, int]) -> dict | None:
+def directory_incarnation(path: Path, expected: tuple[int, int]) -> DirectoryIncarnation | None:
     """Observe an optional opaque kernel handle without reopening it by handle."""
     class FileHandle(ctypes.Structure):
         _fields_ = [('handle_bytes', ctypes.c_uint32), ('handle_type', ctypes.c_int32),
@@ -937,7 +1013,8 @@ def resource_record_name(state: dict) -> str:
 
 def require_private_hls_transport(plan: dict, selected: dict) -> None:
     """Refuse live HLS before yt-dlp can delegate its private URLs to FFmpeg."""
-    formats = selected.get('requested_formats') or [selected]
+    requested_formats = selected.get('requested_formats')
+    formats = requested_formats or [selected]
     if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
         raise PlanError('resource planning requires bounded formats')
     if any(not isinstance(item, dict) for item in formats):
@@ -986,12 +1063,16 @@ def require_private_hls_transport(plan: dict, selected: dict) -> None:
                 'Live or uncertain HLS cannot be transferred privately; '
                 'FFmpeg may expose URLs or authentication in process arguments. '
                 'No media transfer was started.', diagnostic_id='HLS_LIVE_UNSAFE')
+    # Check unsafe HLS first, even when a malformed empty selection falls back
+    # to the root for that check. Only omission or null means one transfer.
+    if requested_formats is not None and not requested_formats:
+        raise PlanError('requested_formats must be a non-empty JSON array')
 
 
 def selected_download(plan: object) -> dict:
     """Restore inherited fields omitted from yt-dlp's selected download delta."""
-    downloads = plan.get('requested_downloads') if isinstance(plan, dict) else None
-    if not isinstance(downloads, list) or len(downloads) != 1 or not isinstance(downloads[0], dict):
+    if (not isinstance(plan, dict) or not isinstance(downloads := plan.get('requested_downloads'), list)
+            or len(downloads) != 1 or not isinstance(downloads[0], dict)):
         raise PlanError('resource planning requires exactly one download')
     # yt-dlp removes fields equal to its root result from requested_downloads.
     # Preserve explicit overrides, including null, but not the unselected
@@ -1012,6 +1093,8 @@ def resource_plan(args: argparse.Namespace) -> int:
     incarnation = directory_incarnation(final, expected)
     plan = read_json(Path(args.plan), 'yt-dlp plan')
     root = selected_download(plan)
+    # selected_download validated the original object as well as its selected delta.
+    assert isinstance(plan, dict)
     destination = resolve_destination(root.get('filename') or root.get('_filename'), output, 'planned filename')
     formats = root.get('requested_formats') or [root]
     if not isinstance(formats, list) or not 1 <= len(formats) <= 16:
@@ -1045,7 +1128,7 @@ def resource_plan(args: argparse.Namespace) -> int:
     # Requested downloads may inherit these fields from the plan root; explicit
     # per-download values take precedence, including explicit null values.
     # Signed transfer URLs can refresh without changing this stable identity.
-    media_identity = {key: root.get(key, plan.get(key))
+    media_identity = {key: root.get(key)
                       for key in ('id', 'extractor', 'extractor_key')}
     has_media_identity = (
         isinstance(media_identity['id'], str) and bool(media_identity['id'])
@@ -1141,11 +1224,8 @@ def replace_private_json(path: Path, payload: dict) -> None:
         if path.exists() or path.is_symlink():
             require_private_regular_file(path, 'resource ownership record')
         temporary = path.with_name('.ownership-' + secrets.token_hex(16))
-        write_private_new(temporary, json.dumps(payload, sort_keys=True))
-        try:
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with private_output(temporary, json.dumps(payload, sort_keys=True), hold_identity=True):
+            os.replace(temporary.name, path.name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
 
 
 def resource_registry(registry: Path, state: dict) -> Path:
@@ -1163,6 +1243,38 @@ def resource_registry(registry: Path, state: dict) -> Path:
     return registry
 
 
+def valid_resource_identity(value: object) -> bool:
+    return (isinstance(value, list) and len(value) == 2
+            and all(type(part) is int and part >= 0 for part in value))
+
+
+def checked_resource_location(state: object) -> dict:
+    """Validate the fields shared by reservation and native preflight."""
+    if not isinstance(state, dict) or not valid_resource_identity(state.get('identity')):
+        raise PlanError('invalid resource plan identity')
+    if not isinstance(state.get('owned'), dict):
+        raise PlanError('invalid resource ownership inventory')
+    for name in ('final', 'output'):
+        raw = state.get(name)
+        if not isinstance(raw, str) or not Path(raw).is_absolute() or '..' in Path(raw).parts or '\x00' in raw:
+            raise PlanError('invalid resource plan directory')
+        try:
+            os.fsencode(raw)
+        except UnicodeError as exc:
+            raise PlanError('invalid resource plan directory encoding') from exc
+    family = state.get('family')
+    if not isinstance(family, str) or not family or family.startswith('.') or '/' in family:
+        raise PlanError('invalid resource family')
+    name = state.get('final_name')
+    if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:
+        raise PlanError('invalid resource final basename')
+    reject_controls(name, 'resource final basename', reject_whitespace=False)
+    final_alias = normalized_resource_name(name)
+    if final_alias != family and not final_alias.startswith(family + '.'):
+        raise PlanError('final basename is outside the resource family')
+    return state
+
+
 def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
     """Only a confirmed missing name is an absent checkpoint."""
     try:
@@ -1174,15 +1286,22 @@ def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
     record = read_json(path, 'resource ownership')
     if (not isinstance(record, dict) or type(record.get('active')) is not bool
             or not isinstance(record.get('family'), str) or not record['family']
-            or not isinstance(record.get('identity'), list) or len(record['identity']) != 2
-            or any(type(value) is not int or value < 0 for value in record['identity'])):
+            or not valid_resource_identity(record.get('identity'))):
         raise PlanError('invalid resource ownership checkpoint')
     return record
 
 
 def resource_state(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
-    state = read_json(state_path, 'resource plan')
+    state = checked_resource_location(read_json(state_path, 'resource plan'))
+    transaction = state.get('transaction')
+    if (not isinstance(transaction, str) or not re.fullmatch(r'[a-f0-9]{64}', transaction)
+            or 'binding' not in state or 'key' not in state):
+        raise PlanError('invalid resource plan')
+    for binding in (state['binding'], state.get('legacy_binding')):
+        if binding is not None and (not isinstance(binding, str) or not re.fullmatch(r'[a-f0-9]{64}', binding)):
+            raise PlanError('invalid resource plan binding')
+    record_name = resource_record_name(state)
     roots = [args.registry] if isinstance(args.registry, str) else args.registry
     registries = []
     failure = None
@@ -1194,7 +1313,7 @@ def resource_state(args: argparse.Namespace) -> int:
             if identity in identities:
                 continue
             identities.add(identity)
-            record = registry / resource_record_name(state)
+            record = registry / record_name
             if args.action == 'save':
                 previous = read_resource_record(record)
                 # Partial activation is possible. Only this exact active nonce
@@ -1271,11 +1390,15 @@ def resource_state(args: argparse.Namespace) -> int:
             # record or uses legacy metadata to dismiss an uncertain active owner.
             resumable = False
             for previous in previous_records:
-                legacy_resume = (previous.get('version') in (1, 2) and
-                                 previous.get('incarnation') is None and
+                version = previous.get('version')
+                if type(version) is not int or version not in (1, 2):
+                    continue
+                legacy_resume = (previous.get('incarnation') is None and
                                  previous.get('active') is False and
                                  previous.get('identity') == state['identity'] and
                                  previous.get('family') == state['family'])
+                if version == 1 and not legacy_resume:
+                    continue
                 expected_binding = state.get('legacy_binding', state['binding']) if legacy_resume else state['binding']
                 if (previous.get('active') is False and
                         previous.get('binding') == expected_binding and
@@ -1316,6 +1439,9 @@ def owned_native_input(path: Path, ownership: str | None) -> bool:
     if not ownership:
         return False
     state = read_json(Path(ownership), 'resource admission')
+    if (not isinstance(state, dict) or not isinstance(state.get('owned'), dict)
+            or not isinstance(state.get('output'), str) or not isinstance(state.get('final'), str)):
+        raise PlanError('resource admission contains invalid native ownership evidence')
     info = path.stat(follow_symlinks=False)
     observed = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     return (str(path.parent) == state['output'] == state['final'] and
@@ -1330,6 +1456,8 @@ def check_native_final(args: argparse.Namespace) -> int:
         return 0
     ownership_path = Path(ownership)
     original = read_json(ownership_path, 'resource admission')
+    if not isinstance(original, dict):
+        raise PlanError('resource admission must be a JSON object')
     # A signal can interrupt preflight before it reports a foreign collision.
     # Invalidate first so cleanup cannot checkpoint an unexamined resource; only
     # a fully successful preflight restores this transaction's resume binding.
@@ -1345,24 +1473,18 @@ def native_final_template(args: argparse.Namespace) -> str:
     output_dir = resolve_output_directory(args.output_dir)
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
-    if root.get('arte_selection') is not None and getattr(args, 'ownership', None):
-        ownership_path = Path(args.ownership)
-        state = read_json(ownership_path, 'resource admission')
-        try:
-            if resource_snapshot(state) != state.get('owned'):
-                raise DestinationExistsError('Resource family changed after admission; preserved')
-            if state['output'] != state['final']:
-                local_state = {**state, 'final': state['output'],
-                               'identity': list(directory_identity(Path(state['output'])))}
-                if resource_snapshot(local_state):
-                    raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
-        except DestinationExistsError:
-            # Cleanup must not turn a refused foreign subtitle/conversion file
-            # into an owned resume merely by recording the current directory.
-            state['binding'] = None
-            state['legacy_binding'] = None
-            replace_private_json(ownership_path, state)
-            raise
+    state = None
+    if getattr(args, 'ownership', None):
+        state = checked_resource_location(read_json(Path(args.ownership), 'resource admission'))
+    if root.get('arte_selection') is not None and state is not None:
+        # check_native_final revoked the binding before entering this preflight.
+        if resource_snapshot(state) != state.get('owned'):
+            raise DestinationExistsError('Resource family changed after admission; preserved')
+        if state['output'] != state['final']:
+            local_state = {**state, 'final': state['output'],
+                           'identity': list(directory_identity(Path(state['output'])))}
+            if resource_snapshot(local_state):
+                raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
     destination = resolve_destination(
         root.get("filename") or root.get("_filename"),
         output_dir,
@@ -1386,8 +1508,8 @@ def native_final_template(args: argparse.Namespace) -> str:
         try:
             final_name = (destination.with_suffix(".mkv").name
                           if args.mode == "video" else destination.name)
-            if args.ownership:
-                final_name = read_json(Path(args.ownership), 'resource admission')['final_name']
+            if state is not None:
+                final_name = state['final_name']
             os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
@@ -1476,7 +1598,8 @@ def load_manifest(path: Path) -> dict[str, object]:
     if not isinstance(manifest, dict):
         raise PlanError("transfer manifest root must be a JSON object")
 
-    if manifest.get("version") != 2:
+    version = manifest.get("version")
+    if type(version) is not int or version != 2:
         raise PlanError("unsupported transfer manifest version")
 
     return manifest
@@ -1531,7 +1654,10 @@ def parse_identity(value: str) -> tuple[int, int]:
     if not re.fullmatch(r"[0-9]+:[0-9]+", value):
         raise PlanError("invalid recorded filesystem identity")
     device, inode = value.split(":")
-    return int(device), int(inode)
+    try:
+        return int(device), int(inode)
+    except ValueError as exc:
+        raise PlanError("invalid recorded filesystem identity") from exc
 
 
 def publish_media(args: argparse.Namespace) -> int:
@@ -1561,6 +1687,26 @@ def publish_media(args: argparse.Namespace) -> int:
         if requested_signal:
             raise publication_error(PublicationInterrupted(requested_signal))
 
+    def close_media_descriptor(descriptor: int, operation: str, primary: BaseException | None) -> bool:
+        nonlocal stage
+        try:
+            os.close(descriptor)
+        except OSError as secondary:
+            if primary is None:
+                stage = operation
+                raise
+            primary.add_note(f"Media publication {operation} also failed (errno {diagnostic_errno(secondary.errno)}).")
+            return False
+        return True
+
+    def warn_temporary(primary: BaseException | None) -> None:
+        try:
+            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+        except OSError as report_error:
+            if primary is None:
+                raise
+            primary.add_note(f"Temporary preservation warning also failed (errno {diagnostic_errno(report_error.errno)}).")
+
     previous_handlers = {}
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -1584,6 +1730,7 @@ def publish_media(args: argparse.Namespace) -> int:
                     source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                     dir_fd=source_dir_fd,
                 )
+                source_error = None
                 try:
                     stage = "source-validation"
                     original = os.fstat(source_fd)
@@ -1602,6 +1749,7 @@ def publish_media(args: argparse.Namespace) -> int:
                         0o600, dir_fd=output_fd,
                     )
                     temporary_identity = None
+                    temporary_error = None
                     try:
                         stage = "temporary-validation"
                         temporary_stat = os.fstat(temporary_fd)
@@ -1687,28 +1835,26 @@ def publish_media(args: argparse.Namespace) -> int:
                             or directory_identity(output) != expected_output
                         ):
                             raise PlanError("media publication outcome is uncertain")
+                    except BaseException as error:
+                        temporary_error = error
+                        raise
                     finally:
-                        try:
-                            os.close(temporary_fd)
-                        except OSError:
-                            stage = "close-temporary"
-                            raise
+                        closed = close_media_descriptor(temporary_fd, "close-temporary", temporary_error)
                         # An ambiguous network publication may have completed.
-                        # Preserve its remaining name and always retain source.
-                        if temporary_identity is None:
-                            render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+                        # An uncertain close also precludes removal of the temporary.
+                        if not closed or temporary_identity is None:
+                            warn_temporary(temporary_error)
                         elif not publication_attempted or published:
                             try:
                                 if anchored_file_matches(output_fd, temporary_name, temporary_identity):
                                     os.unlink(temporary_name, dir_fd=output_fd)
                             except OSError:
-                                render_diagnostic("TEMPORARY_PRESERVED", "preserving unconfirmed media publication temporary file", severity="Warning")
+                                warn_temporary(temporary_error)
+                except BaseException as error:
+                    source_error = error
+                    raise
                 finally:
-                    try:
-                        os.close(source_fd)
-                    except OSError:
-                        stage = "close-source"
-                        raise
+                    close_media_descriptor(source_fd, "close-source", source_error)
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
@@ -1756,7 +1902,11 @@ def check_space(args: argparse.Namespace) -> int:
     if available < required:
         raise PlanError("insufficient local disk space for downloaded media and post-processing", diagnostic_id="SPACE")
     if not complete:
-        render_diagnostic("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+        # A warning about an estimate cannot change the measured admission.
+        try:
+            render_diagnostic("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+        except OSError:
+            pass
     return 0
 
 
@@ -1780,7 +1930,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=parent_fd,
         )
-        try:
+        with release_private_resource("workspace directory close", partial(os.close, workspace_fd)):
             root_stat = os.fstat(workspace_fd)
             if (root_stat.st_dev, root_stat.st_ino) != expected:
                 raise PlanError("workspace identity changed; preserving its contents")
@@ -1825,7 +1975,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                             dir_fd=descriptor,
                         )
-                        try:
+                        with release_private_resource("workspace child close", partial(os.close, child_fd)):
                             child_stat = os.fstat(child_fd)
                             if (child_stat.st_dev, child_stat.st_ino) != (metadata.st_dev, metadata.st_ino):
                                 raise PlanError("workspace directory changed; preserving contents")
@@ -1841,8 +1991,6 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                                 if (visible.st_dev, visible.st_ino) != (metadata.st_dev, metadata.st_ino):
                                     raise PlanError("workspace directory changed during cleanup")
                                 os.rmdir(name, dir_fd=descriptor)
-                        finally:
-                            os.close(child_fd)
                     elif stat.S_ISREG(metadata.st_mode):
                         if remove:
                             if not anchored_file_matches(descriptor, name, (metadata.st_dev, metadata.st_ino)):
@@ -1859,8 +2007,6 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                 raise PlanError("workspace changed during cleanup")
             if not kept:
                 os.rmdir(path.name, dir_fd=parent_fd)
-        finally:
-            os.close(workspace_fd)
     return 0
 
 
@@ -1920,10 +2066,13 @@ def publish_without_overwrite(
             if not path_matches_identity(source, source_identity):
                 raise PlanError("staging source changed after publication")
             source.unlink()
-    except OSError:
+    except OSError as primary:
         # Never remove a path that another process replaced after publication.
-        if path_matches_identity(destination, source_identity):
-            destination.unlink(missing_ok=True)
+        try:
+            if path_matches_identity(destination, source_identity):
+                destination.unlink(missing_ok=True)
+        except OSError as cleanup:
+            primary.add_note(f"Component cleanup also failed (errno {diagnostic_errno(cleanup.errno)}).")
         raise
 
     return source_identity
@@ -2211,11 +2360,27 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    stream = sys.stderr
+    if stream is None or getattr(stream, "closed", False) is True:
+        # argparse uses stdout for usage when it receives a missing file.
+        with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stderr(sink):
+            return run_cli()
+    if stream is sys.__stderr__:
+        # A failed buffered write is retried at shutdown and can replace the
+        # application status with 120. Borrow fd 2 without owning its lifetime.
+        with io.FileIO(stream.fileno(), "w", closefd=False) as raw:
+            with io.TextIOWrapper(raw, encoding=stream.encoding, errors=stream.errors,
+                                  write_through=True) as sink, redirect_stderr(sink):
+                return run_cli()
+    return run_cli()
+
+
+def run_cli() -> int:
     if sys.version_info < (3, 15):
-        print(
-            "Error: private aria2 planning requires Python 3.15 or newer",
-            file=sys.stderr,
-        )
+        try:
+            print("Error: private aria2 planning requires Python 3.15 or newer", file=sys.stderr)
+        except OSError:
+            pass
         return EXIT_VALIDATION
 
     parser = create_parser()

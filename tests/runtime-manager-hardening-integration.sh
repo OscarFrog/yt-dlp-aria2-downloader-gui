@@ -48,7 +48,7 @@ validate_hardening_run_count() {
     local environment_name=$2
     local value=${!variable_name}
 
-    [[ ${value} =~ ^[0-9]{1,3}$ ]] || {
+    [[ ${value} =~ ^[0123456789]{1,3}$ ]] || {
         printf 'Error: %s must be an integer between 1 and 100.\n' \
             "${environment_name}" >&2
         exit 64
@@ -701,6 +701,8 @@ test_bounded_runtime_probes() {
     local diagnostic=''
     local diagnostic_size=0
     local oversized_version=''
+    local probe_entry=''
+    local scan_status=0
     local status=0
 
     diagnostic=$(
@@ -714,8 +716,17 @@ test_bounded_runtime_probes() {
     diagnostic_size=${#diagnostic}
     ((diagnostic_size < 20000)) \
         || fail "oversized yt-dlp diagnostic was not bounded: ${diagnostic_size}"
-    ! find "${runtime_root}" -maxdepth 1 -name '.runtime-probe.*' -print -quit \
-        | grep -q . || fail 'yt-dlp probe capture was not removed'
+    # Confirm that find visited the physical runtime directory before accepting an empty scan.
+    probe_entry=$(find "${runtime_root}" -maxdepth 1 \
+        \( -name '.runtime-probe.*' -printf ':present' -quit \) -o \
+        \( -type d -samefile "${runtime_root}" -printf directory \) \
+        2>/dev/null) || scan_status=$?
+    if ((scan_status != 0)); then
+        printf 'TEST ERROR: Cannot inspect runtime probe captures (find status %d).\n' "${scan_status}" >&2
+    fi
+    [[ ${probe_entry} != directory:present ]] || fail 'yt-dlp probe capture was not removed'
+    ((scan_status == 0)) || return 2
+    [[ ${probe_entry} == directory ]] || test_error 'Cannot inspect the runtime probe capture directory.'
 
     # A successful probe can still return invalid data below the capture cap.
     # Its diagnostic must obey the smaller display bound while failing closed.

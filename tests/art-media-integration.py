@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from decimal import Decimal, localcontext
+import errno
 import functools
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -85,7 +86,43 @@ def aac_declared_end_matches_packets(before: dict, after: dict, packet_pts: list
     return any(abs(declared - candidate) <= allowance for candidate in candidates)
 
 
+def close_test_media_residue(descriptor: int, acquired: os.stat_result) -> bool:
+    """Only reclaim this fixture's recorded object when it still occupies the slot."""
+    try:
+        current = os.fstat(descriptor)
+    except OSError as error:
+        if error.errno == errno.EBADF:
+            return False
+        raise
+    if not os.path.samestat(acquired, current):
+        return False
+    os.close(descriptor)
+    return True
+
+
 class DecimalValueTests(unittest.TestCase):
+    def test_duration_tag_decimal_fields_and_fallback(self) -> None:
+        for value in ("00:01:02", "٠٠:٠١:٠٢", "００:０１:０２"):
+            with self.subTest(value=value):
+                self.assertEqual(MEDIA.duration_from_stream({"tags": {"DURATION": value}}), Decimal(62))
+        for value in ("²:01:02", "00:²:02", "00:60:02", "00:01:60", "00::02",
+                      "99999999999:00:00", "", None, 123, []):
+            with self.subTest(value=value):
+                self.assertIsNone(MEDIA.duration_from_stream({"tags": {"DURATION": value}}))
+                self.assertEqual(MEDIA.duration_from_stream({"duration": "3", "tags": {"DURATION": value}}),
+                                 Decimal(3))
+
+    def test_time_base_decimal_fields_and_controlled_errors(self) -> None:
+        ordinary = {"time_base": "1/1000"}
+        for value in ("1/1000", "١/١٠٠٠", "１/１０００"):
+            self.assertEqual(MEDIA.clock_tolerance({"time_base": value}, ordinary), Decimal("0.001"))
+        for value in ("²/1000", "1/²", "", "/1000", "1/", "0/1000", "1/0", "1/999",
+                      "1/1000000000000", "1/1000/private-marker", None, 42, []):
+            for first, second in (({"time_base": value}, ordinary), (ordinary, {"time_base": value})):
+                with self.subTest(value=value, first=first):
+                    with self.assertRaisesRegex(MEDIA.MediaError, r"^Stream time base is (?:unavailable|too coarse for millisecond verification)$"):
+                        MEDIA.clock_tolerance(first, second)
+
     def test_extreme_exponents_are_controlled_refusals(self) -> None:
         for value in ("1e999999999", "-1e999999999", "NaN", "sNaN", "Infinity", "-Infinity"):
             with self.subTest(value=value):
@@ -138,10 +175,39 @@ class SubtitleReferenceTests(unittest.TestCase):
                       "sha256": hashlib.sha256(payload).hexdigest(),
                       "cues": MEDIA.subtitle_parser().parse_srt(payload)}
 
-    def write_reference(self, tracks: list) -> None:
-        self.path.write_text(json.dumps({"version": 1, "selection_digest": "selection",
+    def write_reference(self, tracks: list, *, version: object = 1) -> None:
+        self.path.write_text(json.dumps({"version": version, "selection_digest": "selection",
                                          "plan_digest": "plan", "tracks": tracks}))
         self.path.chmod(0o600)
+
+    def test_only_integer_versions_authorize_media_state(self) -> None:
+        for version in (True, 1.0):
+            with self.subTest(document="expected", version=version), self.assertRaises(MEDIA.MediaError):
+                MEDIA.checked_expected(dict(self.expected, version=version))
+            self.write_reference([self.entry], version=version)
+            with self.subTest(document="reference", version=version), self.assertRaises(MEDIA.MediaError):
+                MEDIA.read_subtitle_reference(self.path, self.expected)
+
+        parent = self.root.stat()
+        for index, (version, allowed) in enumerate(((True, False), (1.0, False), (1, True))):
+            paths = [self.root / f"video-{index}", self.root / f"audio-{index}"]
+            files = []
+            for path, track in zip(paths, [self.expected["video"], self.expected["audio"][0]], strict=True):
+                path.write_bytes(b"retained")
+                track["source_identity"] = path.name
+                files.append({"path": str(path), "source_identity": path.name,
+                              "identity": MEDIA.file_identity(path.stat()), "parent_identity": [parent.st_dev, parent.st_ino]})
+            records = {"version": version, "selection_digest": "selection", "plan_digest": "plan",
+                       "files": files, "streams": probe_fixture()["streams"][:2]}
+            # Supply two disposable component paths; the admission and cleanup are real.
+            with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
+                if allowed:
+                    MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(not path.exists() for path in paths))
+                else:
+                    with self.assertRaises(MEDIA.MediaError):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(path.read_bytes() == b"retained" for path in paths))
 
     def test_valid_reference_and_absent_unselected_reference(self) -> None:
         self.write_reference([self.entry])
@@ -152,15 +218,80 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
 
+    def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
+        self.write_reference([self.entry])
+        source = self.root / "fixture.mkv"
+        source.write_bytes(b"synthetic")
+        valid = Path(self.entry["path"]).read_bytes()
+        real_rmdir = os.rmdir
+        for corrupt, cleanup_error in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(corrupt=corrupt, cleanup_error=cleanup_error):
+                streams = probe_fixture()["streams"]
+                streams[2]["codec_name"] = "subrip"
+                outputs = []
+                refusals = []
+
+                def extract(executable, arguments, *, timeout, output_file_limit, watched_outputs):
+                    self.assertEqual(executable, "ffmpeg")
+                    self.assertEqual(arguments[-6:-1], ["0:s:0", "-c:s", "copy", "-f", "srt"])
+                    self.assertEqual(output_file_limit, MEDIA.MAX_SUBTITLE_BYTES)
+                    self.assertGreaterEqual(timeout, 60)
+                    output = Path(arguments[-1])
+                    self.assertEqual(watched_outputs, [output])
+                    self.assertEqual(output.parent.parent, self.root)
+                    self.assertTrue(output.is_file())
+                    outputs.append(output)
+                    output.write_bytes(b"1\ninvalid timing\nText\n" if corrupt else valid)
+                    return b""
+
+                def rmdir(path, *args, **kwargs):
+                    if cleanup_error and outputs and Path(path) == outputs[0].parent:
+                        refusals.append(path)
+                        raise OSError(errno.EIO, "private fixture marker")
+                    return real_rmdir(path, *args, **kwargs)
+
+                with (mock.patch.object(MEDIA, "run_probe", side_effect=[
+                          {"streams": streams}, {"packets": [{"size": 1}]}]),
+                      mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                      mock.patch.object(MEDIA, "run_media_tool", side_effect=extract),
+                      mock.patch.object(os, "rmdir", side_effect=rmdir)):
+                    if corrupt:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "^SRT cue timing is malformed$") as failure:
+                            MEDIA.probe_media(source, self.expected, reference=self.path)
+                        expected_notes = ["Media subtitle workspace cleanup also failed (errno 5)."] if cleanup_error else []
+                        self.assertEqual(getattr(failure.exception, "__notes__", []), expected_notes)
+                    elif cleanup_error:
+                        with self.assertRaises(OSError) as failure:
+                            MEDIA.probe_media(source, self.expected, reference=self.path)
+                        self.assertEqual(failure.exception.errno, errno.EIO)
+                    else:
+                        observed = MEDIA.probe_media(source, self.expected, reference=self.path)
+                        self.assertEqual(observed["subtitle_cues"], {"fr": self.entry["cues"]})
+                self.assertEqual(len(outputs), 1)
+                self.assertEqual(len(refusals), int(cleanup_error))
+                self.assertEqual(outputs[0].parent.exists(), cleanup_error)
+
+
     def test_non_object_tracks_are_refused_before_reading_subtitles(self) -> None:
+        second_path = self.root / "prepared.en.srt"
+        second_path.write_bytes(Path(self.entry["path"]).read_bytes())
+        second_path.chmod(0o600)
+        second = dict(self.entry, id="en", source_identity="source-en", path=str(second_path))
+        self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="en", language="en",
+                                               source_identity="source-en"))
+        valid_tracks = [self.entry, second]
+        self.write_reference(valid_tracks)
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], valid_tracks)
         for invalid in (None, 7, "track", [], True):
             for position in (0, 1):
                 with self.subTest(invalid=invalid, position=position):
-                    tracks = [self.entry]
-                    tracks.insert(position, invalid)
+                    tracks = valid_tracks.copy()
+                    tracks[position] = invalid
                     self.write_reference(tracks)
-                    with self.assertRaisesRegex(MEDIA.MediaError, "does not match"):
-                        MEDIA.read_subtitle_reference(self.path, self.expected)
+                    with mock.patch.object(MEDIA, "private_media_stream", wraps=MEDIA.private_media_stream) as streams:
+                        with self.assertRaisesRegex(MEDIA.MediaError, "^Subtitle reference does not match the executed selection$"):
+                            MEDIA.read_subtitle_reference(self.path, self.expected)
+                    self.assertEqual([Path(call.args[0]) for call in streams.call_args_list], [self.path])
         self.expected["subtitles"] = []
         self.write_reference([7])
         with self.assertRaisesRegex(MEDIA.MediaError, "does not match"):
@@ -175,6 +306,107 @@ class SubtitleReferenceTests(unittest.TestCase):
 
 
 class MediaValidationTests(unittest.TestCase):
+    def test_media_tool_preserves_primary_and_reaps_owned_resources(self):
+        for stage in ('selector-close', 'kill', 'wait', 'stdout-close', 'cleanup-only', 'unconfirmed-wait', 'unconfirmed-live'):
+            with self.subTest(stage=stage), tempfile.TemporaryFile() as owned:
+                first = OSError(errno.ENOSPC, 'private probe input')
+                cleanup_error = OSError(errno.EIO, 'private cleanup input')
+                process = mock.Mock(stdout=mock.Mock(), returncode=None)
+                selector = mock.MagicMock()
+                selector.__enter__.return_value = selector
+                selector.__exit__.side_effect = lambda *_: selector.close()
+                selector.get_map.return_value = {}
+                calls = []
+                waits = []
+                resource = {'alive': True, 'reaped': False, 'selector_closed': False}
+
+                def register(actual, operation):
+                    self.assertIs(actual, process.stdout)
+                    self.assertEqual(operation, MEDIA.selectors.EVENT_READ)
+                    calls.append('register')
+                    if stage != 'cleanup-only':
+                        raise first
+
+                def close_selector():
+                    resource['selector_closed'] = True
+                    calls.append('selector-close')
+                    if stage == 'selector-close':
+                        raise cleanup_error
+
+                def kill():
+                    calls.append('kill')
+                    if stage == 'unconfirmed-live' or (stage == 'kill' and calls.count('kill') == 1):
+                        raise cleanup_error
+                    resource['alive'] = False
+
+                def wait(timeout=None):
+                    calls.append('wait')
+                    waits.append(timeout)
+                    if stage == 'cleanup-only':
+                        resource['alive'] = False
+                    if stage == 'unconfirmed-wait' or (stage == 'wait' and calls.count('wait') == 1):
+                        raise cleanup_error
+                    if resource['alive']:
+                        raise subprocess.TimeoutExpired('owned fixture', timeout)
+                    process.returncode = 0
+                    resource['reaped'] = True
+                    return 0
+
+                def close_stdout():
+                    calls.append('stdout-close')
+                    owned.close()
+                    if stage in ('stdout-close', 'cleanup-only'):
+                        raise cleanup_error
+
+                selector.register.side_effect = register
+                selector.close.side_effect = close_selector
+                process.poll.side_effect = lambda: process.returncode
+                process.kill.side_effect = kill
+                process.wait.side_effect = wait
+                process.stdout.close.side_effect = close_stdout
+                descriptor = owned.fileno()
+                with mock.patch.object(MEDIA.subprocess, 'Popen', return_value=process) as spawn, \
+                        mock.patch.object(MEDIA.selectors, 'DefaultSelector', return_value=selector):
+                    with self.assertRaises(OSError) as result:
+                        MEDIA.run_media_tool('ffprobe', ['-show_streams'])
+                spawn.assert_called_once_with(['ffprobe', '-v', 'error', '-show_streams'],
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=None)
+                self.assertEqual(calls.count('register'), 1)
+                observed = dict(primary=result.exception is (cleanup_error if stage == 'cleanup-only' else first),
+                                selector_closed=resource['selector_closed'], pipe_closed=owned.closed,
+                                child_alive=resource['alive'], reaped=resource['reaped'])
+                self.assertEqual(observed, dict(primary=True, selector_closed=True, pipe_closed=True,
+                                                child_alive=stage == 'unconfirmed-live',
+                                                reaped=stage not in ('unconfirmed-wait', 'unconfirmed-live')))
+                self.assertEqual(calls.count('selector-close'), 1)
+                self.assertEqual(calls.count('stdout-close'), 1)
+                self.assertTrue(owned.closed)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(descriptor)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                cleanup_waits = waits[1:] if stage == 'cleanup-only' else waits
+                self.assertTrue(cleanup_waits)
+                self.assertTrue(all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                                    for value in cleanup_waits), 'An owned-child collection attempt lacks a finite positive deadline')
+                self.assertLessEqual(sum(cleanup_waits), 6, 'Owned-child collection exceeds the total cleanup budget')
+                if stage == 'cleanup-only':
+                    self.assertEqual(calls.count('kill'), 0)
+                    self.assertEqual(len(waits), 2)
+                    self.assertGreater(waits[0], 0)
+                    self.assertLessEqual(waits[0], 15)
+                else:
+                    notes = result.exception.__notes__
+                    phase = {'unconfirmed-wait': 'wait', 'unconfirmed-live': 'kill'}.get(stage, stage)
+                    self.assertIn(f'Media probe cleanup also failed during {phase} (errno {errno.EIO}).', notes)
+                    self.assertNotIn('private', ' '.join(notes))
+                    if stage == 'unconfirmed-live':
+                        self.assertEqual(notes, [f'Media probe cleanup also failed during {p} (errno {e}).'
+                                                 for p, e in [('kill', errno.EIO), ('wait', 'unknown'),
+                                                              ('rescue-kill', errno.EIO), ('rescue-wait', 'unknown')]])
+                if stage in ('kill', 'wait', 'unconfirmed-wait', 'unconfirmed-live'):
+                    self.assertEqual(calls.count('wait'), 2)
+                    self.assertEqual(calls.count('kill'), 2)
+
     def setUp(self) -> None:
         # Provenance is exercised through the real catalogue in the end-to-end
         # qualification. These controls isolate final media validation decisions.
@@ -311,9 +543,15 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
-        self.probe["streams"].pop()
-        with self.assertRaisesRegex(MEDIA.MediaError, "track count"):
-            MEDIA.validate_media(self.probe, self.expected, {})
+        for change in ("missing", "extra"):
+            with self.subTest(change=change):
+                probe = copy.deepcopy(self.probe)
+                if change == "missing":
+                    probe["streams"].pop()
+                else:
+                    probe["streams"].append(dict(probe["streams"][-1], index=3))
+                with self.assertRaisesRegex(MEDIA.MediaError, "Output track count differs"):
+                    MEDIA.validate_media(probe, self.expected, {})
 
     def test_language_default_forced_and_title_are_checked(self) -> None:
         for field, value in (("language", "deu"), ("title", "wrong")):
@@ -361,10 +599,20 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_remux_copies_every_stream_and_strips_metadata(self) -> None:
+        self.expected["subtitles"].append(dict(self.expected["subtitles"][0], id="es", language="es",
+                                               title="Spanish full", default=False))
         arguments = MEDIA.remux_arguments(self.expected, {})
-        self.assertEqual(arguments[:3], ["-copyts", "-i", "/private/fr.srt"])
-        self.assertEqual(arguments[arguments.index("-c") + 1], "copy")
-        self.assertIn("-map_metadata:s", arguments)
+        self.assertEqual(arguments[:5], ["-copyts", "-i", "/private/fr.srt", "-i", "/private/es.srt"])
+        maps = [arguments[index:index + 2] for index, option in enumerate(arguments) if option == "-map"]
+        self.assertEqual(maps, [["-map", "0"], ["-map", "1:0"], ["-map", "2:0"]])
+        codecs = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                  if option.split(":", 1)[0] in {"-c", "-codec", "-vcodec", "-acodec", "-scodec", "-dcodec"}]
+        self.assertEqual(codecs, [["-c", "copy"]])
+        metadata = [arguments[index:index + 2] for index, option in enumerate(arguments)
+                    if option.split(":", 1)[0] == "-map_metadata"]
+        self.assertCountEqual(metadata, [["-map_metadata", "-1"], ["-map_metadata:s", "-1"]])
+        chapters = [arguments[index:index + 2] for index, option in enumerate(arguments) if option == "-map_chapters"]
+        self.assertEqual(chapters, [["-map_chapters", "-1"]])
         self.assertIn("language=jpn", arguments)
         self.assertIn("language=fra", arguments)
         self.assertNotIn("-vf", arguments)
@@ -374,13 +622,16 @@ class MediaValidationTests(unittest.TestCase):
             with self.subTest(change=change):
                 probe = copy.deepcopy(self.probe)
                 cue = probe["subtitle_cues"]["fr"][0]
-                if change in ("missing", "empty"):
+                if change == "missing":
+                    del probe["subtitle_cues"]["fr"]
+                elif change == "empty":
                     probe["subtitle_cues"]["fr"] = []
                 elif change == "text":
                     cue["text"] = "wrong dialogue"
                 else:
                     cue[change + "_ms"] += 1
-                with self.assertRaisesRegex(MEDIA.MediaError, "subtitle cues"):
+                reason = "subtitle reference inventory" if change == "missing" else "subtitle cues"
+                with self.assertRaisesRegex(MEDIA.MediaError, reason):
                     MEDIA.validate_media(probe, self.expected, {})
 
     def test_nonzero_matroska_duration_tag_is_an_endpoint(self) -> None:
@@ -420,6 +671,84 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "decode timestamps"):
             MEDIA.compare_clocks([current], after, [original], before)
 
+    def test_initial_packet_windows_pair_each_corresponding_occurrence_once(self) -> None:
+        stream = {"index": 0, "codec_type": "video", "codec_name": "h264", "time_base": "1/1000"}
+        common = [(0, 0), (1000, 1000), (1001, 1001), (2000, 2000)]
+        repeated = [(0, 0), (1000, 950), (1000, 975), (2000, 2000)]
+        border = [(0, 0), (2, 2), (10, 10)]
+        extra = [(0, 0), (1, 1), (2, 2), (10, 10)]
+        cases = (
+            ("adjacent ticks", common, common, None),
+            ("ordered equal PTS with distinct DTS", repeated, repeated, None),
+            ("missing source occurrence", repeated, [repeated[0], repeated[1], repeated[-1]], "Source packet timestamps"),
+            ("unmatched output occurrence", [repeated[0], repeated[1], repeated[-1]], repeated, "Presentation timestamps"),
+            ("changed comparable DTS", common, [*common[:2], (1001, 1100), common[3]], "Packet decode timestamps"),
+            ("missing MKV DTS", repeated, [repeated[0], (1000, None), repeated[2], repeated[3]], None),
+            ("optional leading output", border, extra, None),
+            ("optional leading source", extra, border, None),
+            ("optional trailing output", [(0, 0), (8, 8), (10, 10)], [(0, 0), (8, 8), (9, 9), (10, 10)], None),
+            ("optional pair needed for inner coverage", [(0, 0), (2, 2), (3, 3), (10, 10)],
+             [(0, 0), (1, 1), (2, 2), (10, 10)], None),
+            ("changed unique exact edge DTS", [(0, 0), (3, 3), (7, 8), (8, 0)],
+             [(0, 0), (3, 3), (8, 8)], "Packet decode timestamps"),
+            ("unchanged unique exact edge DTS", [(0, 0), (3, 3), (7, 0), (8, 8)],
+             [(0, 0), (3, 3), (8, 8)], None),
+            ("mixed exact PTS and shifted edge DTS", [(0, 0), (2, 2), (3, 3), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (4, 8), (5, 5)], "Packet decode timestamps"),
+            ("mixed exact PTS and matching edge DTS", [(0, 0), (2, 2), (3, 3), (5, 5)],
+             [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5)], None),
+            ("ambiguous edge with conflicting decode clocks", [(0, 0), (1, 1), (5, 5)],
+             [(0, 0), (1, 5), (2, 2), (5, 5)], "cannot be attributed"),
+            ("distant forced DTS independent of the edge", [(0, 0), (1, 1), (5, 5), (10, 5), (11, 9), (20, 20)],
+             [(0, 0), (1, 1), (2, 2), (5, 5), (10, 5), (11, 9), (20, 20)], None),
+            ("no shared packet", [(0, 0)], [(3, 3)], "Source packet timestamps"),
+        )
+
+        def evidence(clocks):
+            rows = [{"pts": str(Decimal(pts) / 1000), "dts": None if dts is None else str(Decimal(dts) / 1000)}
+                    for pts, dts in clocks]
+            return {"0": {"tail_complete": True, "first_pts_time": "0", "end": "3",
+                          "terminal_packet": {"pts": "3", "dts": "3"}, "head_timestamps": rows}}
+
+        for title, original, final, refusal in cases:
+            with self.subTest(case=title):
+                if refusal is None:
+                    MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
+                else:
+                    with self.assertRaisesRegex(MEDIA.MediaError, refusal):
+                        MEDIA.compare_clocks([stream], evidence(final), [stream], evidence(original))
+
+
+    def test_saved_packet_window_rejects_invalid_pts_and_present_dts(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9"}, "head_timestamps": [{"pts": "5", "dts": None}]}}
+        for field in ("pts", "dts"):
+            for value in ("invalid", "NaN", "1e999999", True):
+                for side in (0, 1):
+                    with self.subTest(field=field, value=value, side=side):
+                        samples = [copy.deepcopy(good), copy.deepcopy(good)]
+                        samples[side]["0"]["head_timestamps"][0][field] = value
+                        with self.assertRaisesRegex(MEDIA.MediaError, "initial packet clock"):
+                            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
+    def test_terminal_dts_may_be_absent_but_must_be_valid_when_present(self) -> None:
+        stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}
+        good = {"0": {"first_pts_time": "5", "end": "9", "tail_complete": True,
+                      "terminal_packet": {"pts": "9", "dts": "9"}, "head_timestamps": [{"pts": "5"}]}}
+        for side in (0, 1):
+            samples = [copy.deepcopy(good), copy.deepcopy(good)]
+            terminal = samples[side]["0"]["terminal_packet"]
+            del terminal["dts"]
+            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+            terminal["dts"] = None
+            MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+            for value in ("NaN", True, "1e999999"):
+                with self.subTest(side=side, value=value):
+                    terminal["dts"] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet decode timestamp"):
+                        MEDIA.compare_clocks([stream], samples[0], [stream], samples[1])
+
     def test_incomplete_tail_observation_cannot_prove_eof(self) -> None:
         self.probe["packet_evidence"]["0"]["tail_complete"] = False
         with self.assertRaisesRegex(MEDIA.MediaError, "end-of-stream"):
@@ -430,8 +759,58 @@ class MediaValidationTests(unittest.TestCase):
         before = {"0": {"first_pts_time": "5", "end": "96", "tail_complete": True,
                         "terminal_packet": {"pts": "95.98", "dts": "95.98"}}}
         after = {"0": dict(before["0"], end="84.7")}
-        with self.assertRaisesRegex(MEDIA.MediaError, "Output audio timestamps changed at the end \\(11300.000 ms"):
+        with self.assertRaises(MEDIA.MediaError) as failure:
             MEDIA.compare_clocks([stream], after, [stream], before)
+        self.assertEqual(str(failure.exception),
+                         "Output audio timestamps changed at the end (11300.000 ms difference from the source clock)")
+
+    def test_terminal_presentation_clock_requires_measured_pts(self) -> None:
+        original = dict(index=0, codec_type="audio", codec_name="aac", sample_rate="48000", time_base="1/48000")
+        current = dict(original, time_base="1/1000")
+        tick = MEDIA.clock_tolerance(current, original)
+        digest = "SHA256:" + "a" * 64
+        tail = [dict(pts_time=pts, dts_time=pts, duration_time="0.020", size="40", data_hash=digest)
+                for pts in ("4.96", "4.98", "5")]
+        head = [dict(pts_time="0", dts_time="0", size="40")]
+
+        def observe(stream, packets, duration):
+            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": packets}, {"packets": head})):
+                return MEDIA.stream_evidence(Path("fixture"), dict(stream, duration=duration), {}, Decimal(duration))
+
+        old = copy.deepcopy(tail)
+        old[-1]["duration_time"] = "0.005"
+        reference = observe(original, old, "5.005")
+        remux = observe(current, tail, "5.020")
+        self.assertEqual(reference["terminal_packet"]["pts"], "5")
+        self.assertTrue(MEDIA.aac_partial_terminal_frame(original, current, reference, remux, tick))
+        MEDIA.compare_clocks([current], {"0": remux}, [original], {"0": reference})
+        for position in (0, -1):
+            for missing in (None, "N/A"):
+                with self.subTest(position=position, missing=missing):
+                    packets = copy.deepcopy(old)
+                    if missing is None:
+                        del packets[position]["pts_time"]
+                    else:
+                        packets[position]["pts_time"] = missing
+                    ambiguous = observe(original, packets, "5.005")
+                    self.assertIsNone(ambiguous["terminal_packet"])
+                    self.assertEqual((ambiguous["count"], ambiguous["end"]), (3, "5.005"))
+                    observed = ambiguous["unranked_packet"]
+                    self.assertIsNone(observed["pts"])
+                    self.assertEqual((observed["dts"], observed["size"], observed["data_hash"]),
+                                     (packets[position]["dts_time"], "40", digest))
+                    self.assertFalse(MEDIA.aac_partial_terminal_frame(original, current, ambiguous, remux, tick))
+                    for after in (reference, remux):
+                        with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
+                            MEDIA.compare_clocks([current], {"0": after}, [original], {"0": ambiguous})
+        video = dict(index=0, codec_type="video", codec_name="h264", time_base="1/1000")
+        reordering = copy.deepcopy(tail)
+        del reordering[0]["pts_time"]
+        good_video = observe(video, tail, "5.020")
+        uncertain_video = observe(video, reordering, "5.020")
+        self.assertEqual(uncertain_video["unranked_packet"]["dts"], "4.96")
+        with self.assertRaisesRegex(MEDIA.MediaError, "presentation timestamps"):
+            MEDIA.compare_clocks([video], {"0": good_video}, [video], {"0": uncertain_video})
 
     def test_aac_partial_terminal_frame_requires_identity_and_bounded_duration(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
@@ -462,6 +841,36 @@ class MediaValidationTests(unittest.TestCase):
             MEDIA.compare_clocks([current], candidate, [original], before)
         with self.assertRaises(MEDIA.MediaError):
             MEDIA.compare_clocks([dict(current, sample_rate="48000")], after, [original], before)
+        for value in (True, 1.5, "0", "-1", "N/A", "0.5", "2147483648"):
+            with self.subTest(sample_rate=value), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                MEDIA.compare_clocks([dict(current, sample_rate=value)], after,
+                                     [dict(original, sample_rate=value)], before)
+            for source, result in ((value, value), ("50", value)):
+                left, right = copy.deepcopy(before), copy.deepcopy(after)
+                left["0"]["terminal_packet"]["size"] = source
+                right["0"]["terminal_packet"]["size"] = result
+                with self.subTest(source=source, result=result), self.assertRaisesRegex(MEDIA.MediaError, "at the end"):
+                    MEDIA.compare_clocks([current], right, [original], left)
+
+    def test_packet_clock_evidence_requires_whole_bytes(self) -> None:
+        valid = {"pts_time": "1", "dts_time": "1", "size": "40"}
+        empty = dict(valid, pts_time="0", size="0")
+        stream = {"index": 0, "duration": "1"}
+
+        def observe(tail, head):
+            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": tail}, {"packets": head})):
+                return MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+
+        evidence = observe([empty, valid], [empty, valid])
+        self.assertEqual(evidence["count"], 1)
+        self.assertEqual(evidence["first_pts_time"], "1")
+        self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
+        self.assertEqual(evidence["terminal_packet"]["size"], "40")
+        for invalid in (True, "0.5", None, "2147483648"):
+            malformed = dict(valid, size=invalid)
+            for tail, head in (([valid, malformed], [valid]), ([valid], [valid, malformed])):
+                with self.subTest(value=invalid), self.assertRaisesRegex(MEDIA.MediaError, "byte count"):
+                    observe(tail, head)
 
     def test_aac_partial_terminal_duration_can_remain_unchanged(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
@@ -504,6 +913,124 @@ class MediaValidationTests(unittest.TestCase):
         for declared_end in ("1", "1.021"):
             self.assertTrue(aac_declared_end_matches_packets(before, dict(normalized, declared_end=declared_end), timestamps, allowance))
 
+    def test_directory_refusal_releases_the_media_input_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_open = os.open
+            claimed = []
+
+            def owned_open(path, flags, *args):
+                self.assertEqual(Path(path), root)
+                descriptor = real_open(path, flags, *args)
+                claimed.append((descriptor, os.fstat(descriptor)))
+                return descriptor
+
+            try:
+                with mock.patch.object(MEDIA.os, "open", side_effect=owned_open):
+                    with self.assertRaises(IsADirectoryError) as caught:
+                        MEDIA.read_private_json(root)
+                self.assertEqual(caught.exception.errno, errno.EISDIR)
+                self.assertEqual(len(claimed), 1)
+                with self.assertRaises(OSError) as released:
+                    os.fstat(claimed[0][0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for descriptor, acquired in claimed:
+                    close_test_media_residue(descriptor, acquired)
+
+    def test_media_fixture_preserves_a_reused_descriptor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            other = root / "other"
+            other.write_bytes(b"fixture")
+            with other.open("rb") as replacement:
+                descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                original = os.fstat(descriptor)
+                cleanup_identity = original
+                try:
+                    updated = os.fstat(replacement.fileno())
+                    os.dup2(replacement.fileno(), descriptor)
+                    cleanup_identity = updated
+                    self.assertFalse(close_test_media_residue(descriptor, original))
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), os.fstat(replacement.fileno())))
+                finally:
+                    close_test_media_residue(descriptor, cleanup_identity)
+
+    def test_media_stream_preserves_io_and_close_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for operation, faults in (("read", {"io", "stream", "descriptor"}),
+                                      ("write", {"io", "stream", "descriptor"}),
+                                      ("write", {"stream", "descriptor"}),
+                                      ("read", {"descriptor"}),
+                                      ("write", {"io", "stream"})):
+                with self.subTest(operation=operation, faults=sorted(faults)):
+                    path = Path(directory) / f"{operation}-{'-'.join(sorted(faults))}"
+                    if operation == "read":
+                        path.write_bytes(b"{}")
+                        path.chmod(0o600)
+                    real_fdopen, real_close = os.fdopen, os.close
+                    claimed, observed = [], []
+                    errors = {"io": OSError(errno.ENOSPC, "fixture"),
+                              "stream": OSError(errno.EIO, "fixture"),
+                              "descriptor": OSError(errno.EBUSY, "fixture")}
+
+                    if faults == {"io", "stream"}:
+                        errors["stream"] = OSError("untrusted fixture", "must stay private")
+
+                    def stream(fd, mode, **kwargs):
+                        claimed.append((fd, os.fstat(fd)))
+                        self.assertEqual(mode, "rb" if operation == "read" else "wb")
+                        handle = real_fdopen(fd, mode, **kwargs)
+                        owner = mock.MagicMock(wraps=handle)
+                        owner.__enter__.return_value = owner
+
+                        def close_stream():
+                            observed.append("stream")
+                            handle.close()
+                            if "stream" in faults:
+                                raise errors["stream"]
+
+                        def do_io(*args):
+                            observed.append("io")
+                            if "io" in faults:
+                                raise errors["io"]
+                            return getattr(handle, operation)(*args)
+
+                        owner.close.side_effect = close_stream
+                        owner.__exit__.side_effect = lambda *_exc: close_stream()
+                        getattr(owner, operation).side_effect = do_io
+                        return owner
+
+                    def close_descriptor(fd):
+                        self.assertEqual([entry[0] for entry in claimed], [fd])
+                        observed.append("descriptor")
+                        real_close(fd)
+                        if "descriptor" in faults:
+                            raise errors["descriptor"]
+
+                    try:
+                        with mock.patch.object(MEDIA.os, "fdopen", side_effect=stream), \
+                                mock.patch.object(MEDIA.os, "close", side_effect=close_descriptor):
+                            with self.assertRaises(OSError) as caught:
+                                if operation == "read":
+                                    MEDIA.read_private_json(path)
+                                else:
+                                    MEDIA.write_private_json(path, {})
+                        phases = [phase for phase in ("io", "stream", "descriptor") if phase in faults]
+                        self.assertIs(caught.exception, errors[phases[0]])
+                        self.assertEqual(observed, ["io", "stream", "descriptor"])
+                        notes = {"stream": "unknown" if faults == {"io", "stream"} else errno.EIO,
+                                 "descriptor": errno.EBUSY}
+                        self.assertEqual(getattr(caught.exception, "__notes__", []), [
+                            f"Media {phase} close also failed (errno {notes[phase]})." for phase in phases[1:]
+                        ])
+                        with self.assertRaises(OSError) as released:
+                            os.fstat(claimed[0][0])
+                        self.assertEqual(released.exception.errno, errno.EBADF)
+                    finally:
+                        for descriptor, acquired in claimed:
+                            close_test_media_residue(descriptor, acquired)
+
     def test_private_json_refuses_symlinks_and_public_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -516,8 +1043,9 @@ class MediaValidationTests(unittest.TestCase):
             self.assertEqual(MEDIA.read_private_json(data), {})
             alias = root / "alias.json"
             alias.symlink_to(data)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as caught:
                 MEDIA.read_private_json(alias)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
             fifo = root / "fifo"
             os.mkfifo(fifo, 0o600)
             with self.assertRaises(MEDIA.MediaError):
@@ -556,6 +1084,44 @@ class MediaValidationTests(unittest.TestCase):
             self.assertFalse(selected.exists())
             self.assertEqual(external.read_text(), "preserve")
 
+    def test_component_directory_close_preserves_prior_refusal(self) -> None:
+        real_close = os.close
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root.stat()
+            for fault in ("identity", "unlink", "none"):
+                with self.subTest(fault=fault):
+                    path = root / fault
+                    path.write_bytes(b"component")
+                    records = {"files": [{"identity": MEDIA.file_identity(path.stat()),
+                                          "parent_identity": [parent.st_dev, parent.st_ino]}]}
+                    if fault == "identity":
+                        path.write_bytes(b"changed component")
+                    primary = PermissionError(errno.EACCES, "private-unlink-sentinel")
+                    secondary = OSError(errno.EIO, "private-close-sentinel")
+                    def late_close(fd):
+                        real_close(fd)
+                        raise secondary
+                    with (mock.patch.object(MEDIA, "validate_component_records", return_value=[path]),
+                          mock.patch.object(os, "close", side_effect=late_close) as closed,
+                          mock.patch.object(os, "unlink", side_effect=primary if fault == "unlink" else os.unlink),
+                          self.assertRaises((MEDIA.MediaError, OSError)) as caught):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    closed.assert_called_once()
+                    if fault == "none":
+                        self.assertIs(caught.exception, secondary)
+                        self.assertFalse(path.exists())
+                    else:
+                        if fault == "identity":
+                            self.assertIsInstance(caught.exception, MEDIA.MediaError)
+                            self.assertIn("identity changed", str(caught.exception))
+                        else:
+                            self.assertIs(caught.exception, primary)
+                        self.assertTrue(path.exists())
+                        note, = caught.exception.__notes__
+                        self.assertIn(f"errno {errno.EIO}", note)
+                        self.assertNotIn("private-", note)
+
     def test_no_subtitles_skips_workspace_acquisition_and_reference_builder(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
         program = r'''
@@ -570,7 +1136,9 @@ ARTE_EXPECTATION=expected
 ARTE_TRACKS_HELPER=tracks
 PRIVATE_ARIA2_HELPER=resource
 MACHINE_PROGRESS=true
+qualification_calls=$1/helper-calls
 python3() {
+    printf '%s\0' "$#" "$@" >> "${qualification_calls}"
     case "$1 $2" in
         'tracks check-replay' | 'resource check-native-final' | 'tracks subtitle-languages') return 0 ;;
         *) return 99 ;;
@@ -583,11 +1151,24 @@ prepare_arte_subtitles
 [[ -z ${ARTE_SUBTITLE_REFERENCE} && ! -e ${PRIVATE_ARIA2_METADATA} ]]
 '''
         with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "helper-calls"
+            calls.touch(mode=0o600)
             result = subprocess.run(["bash", "-s", "--", directory], input=source + program,
                                     text=True, capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "")
+            expected_calls = [
+                ["tracks", "check-replay", "--plan", "plan", "--replay", f"{directory}/metadata/transfer-plan.json",
+                 "--expectation", "expected"],
+                ["resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
+                 "--final-output-dir", f"{directory}/output", "--final-output-identity", "identity",
+                 "--mode", "video", "--ownership", "ownership"],
+                ["tracks", "subtitle-languages", "--expected", "expected"],
+            ]
+            expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
+                                for argument in [str(len(call)), *call])
+            self.assertEqual(calls.read_bytes(), expected)
 
     def test_track_cli_modes_are_independent_and_reject_conflicting_intent(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
@@ -725,10 +1306,22 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
                    on_tick=None) -> subprocess.CompletedProcess:
     """Let the engine retire its separately supervised workers before cleanup."""
     preservation = root / "preserve-active-engine"
-    preservation.touch(mode=0o600)
     process = None
     requested = None
     previous = {}
+    primary: BaseException | None = None
+    completed = None
+    collected = False
+
+    def record_cleanup_failure(phase: str, error: BaseException) -> None:
+        nonlocal primary
+        if primary is None:
+            if not requested:
+                primary = error
+                return
+            primary = SystemExit(128 + requested)
+        detail = f" (errno {error.errno})" if isinstance(error, OSError) else ""
+        primary.add_note(f"ARTE engine cleanup failed during {phase}{detail}")
 
     def interrupted(number: int, _frame: object) -> None:
         nonlocal requested
@@ -737,7 +1330,22 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, interrupted)
-        process = subprocess.Popen(arguments, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # One fixture can belong to only one engine until its shutdown is confirmed.
+        marker_fd = os.open(preservation, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        launch_attempted = False
+        try:
+            os.close(marker_fd)
+            launch_attempted = True
+            process = subprocess.Popen(arguments, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as launch_error:
+            # An exec refusal names the requested program. An unattributed
+            # failure may follow child creation, so leave its evidence intact.
+            if not launch_attempted or launch_error.filename == arguments[0]:
+                try:
+                    preservation.unlink()
+                except OSError as cleanup_error:
+                    launch_error.add_note(f"Removing the media fixture preservation marker failed (errno {cleanup_error.errno})")
+            raise
         deadline = time.monotonic() + 90
         while True:
             if requested:
@@ -747,25 +1355,152 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
             try:
                 stdout, stderr = process.communicate(timeout=0.2)
             except subprocess.TimeoutExpired:
+                if requested:
+                    raise SystemExit(128 + requested) from None
                 if time.monotonic() >= deadline:
                     raise AssertionError("ARTE engine qualification exceeded its deadline")
                 continue
-            preservation.unlink()
-            return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
-    finally:
-        for number in previous:
-            signal.signal(number, signal.SIG_IGN)
-        if process is not None and process.poll() is None:
-            for _ in range(2):
-                process.send_signal(requested or signal.SIGTERM)
-                try:
-                    process.communicate(timeout=20)
-                    preservation.unlink(missing_ok=True)
+            collected = True
+            completed = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+            break
+    except BaseException as error:
+        primary = error
+        if process is not None and not collected:
+            try:
+                for _ in range(2):
+                    if process.poll() is None:
+                        try:
+                            process.send_signal(requested or signal.SIGTERM)
+                        except OSError as delivery_error:
+                            record_cleanup_failure("signal delivery", delivery_error)
+                    try:
+                        process.communicate(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    collected = process.returncode is not None
                     break
-                except subprocess.TimeoutExpired:
-                    pass
+            except BaseException as rescue_error:
+                record_cleanup_failure("child collection", rescue_error)
+    finally:
+        if collected:
+            try:
+                preservation.unlink()
+            except OSError as marker_error:
+                record_cleanup_failure("marker release", marker_error)
+        # Our handlers only record intent; keep them active until each previous
+        # disposition is restored, including across the final communicate().
         for number, handler in previous.items():
-            signal.signal(number, handler)
+            try:
+                signal.signal(number, handler)
+            except BaseException as restore_error:
+                record_cleanup_failure(f"{number.name} restoration", restore_error)
+    if primary is not None:
+        raise primary
+    if requested:
+        raise SystemExit(128 + requested)
+    assert completed is not None
+    return completed
+
+
+class EngineCaptureTests(unittest.TestCase):
+    def test_rejected_executable_releases_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            missing = str(root / "missing-engine")
+            with self.assertRaises(FileNotFoundError) as refused:
+                capture_engine([missing], {}, root)
+            self.assertEqual((refused.exception.errno, refused.exception.filename), (errno.ENOENT, missing))
+            self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_failed_marker_close_releases_preservation_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "preserve-active-engine"
+            close = os.close
+            failure = OSError(errno.EIO, "injected marker close failure")
+
+            def fail_close(fd: int) -> None:
+                self.assertTrue(os.path.samestat(os.fstat(fd), marker.stat()))
+                close(fd)
+                raise failure
+
+            with mock.patch.object(os, "close", side_effect=fail_close) as closing, mock.patch.object(subprocess, "Popen") as spawn:
+                with self.assertRaises(OSError) as refused:
+                    capture_engine(["engine"], {}, root)
+            self.assertIs(refused.exception, failure)
+            closing.assert_called_once()
+            spawn.assert_not_called()
+            self.assertFalse(marker.exists())
+
+    def test_unconfirmed_child_keeps_exclusive_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(subprocess, "Popen") as spawn:
+            root = Path(temporary)
+            marker = root / "preserve-active-engine"
+            child = spawn.return_value
+            child.poll.return_value = None
+            child.communicate.side_effect = subprocess.TimeoutExpired("unresponsive engine", 20)
+            primary = AssertionError("injected qualification failure")
+            fail = mock.Mock(side_effect=primary)
+            with self.assertRaises(AssertionError) as first:
+                capture_engine(["first-engine"], {}, root, fail)
+            self.assertIs(first.exception, primary)
+            fail.assert_called_once_with()
+            self.assertEqual(child.send_signal.call_args_list, [mock.call(signal.SIGTERM)] * 2)
+            self.assertEqual(child.communicate.call_args_list, [mock.call(timeout=20)] * 2)
+            held = marker.stat()
+            spawn.side_effect = AssertionError("second engine launched before confirmed shutdown")
+            with self.assertRaises(FileExistsError) as blocked:
+                capture_engine(["second-engine"], {}, root)
+            self.assertEqual((blocked.exception.errno, blocked.exception.filename), (errno.EEXIST, str(marker)))
+            spawn.assert_called_once()
+            kept = marker.stat()
+            self.assertEqual((kept.st_dev, kept.st_ino, kept.st_mtime_ns),
+                             (held.st_dev, held.st_ino, held.st_mtime_ns))
+
+    def test_signal_during_terminal_collection_cancels_after_reaping(self) -> None:
+        communicate = subprocess.Popen.communicate
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                natural = []
+
+                def finish(process, timeout):
+                    streams = communicate(process, timeout=timeout)
+                    natural.append(process.returncode)
+                    signal.raise_signal(number)
+                    return streams
+
+                with mock.patch.object(subprocess.Popen, "communicate", finish), self.assertRaises(SystemExit) as stopped:
+                    capture_engine([sys.executable, "-I", "-c", "raise SystemExit(7)"], {}, root)
+                self.assertEqual(natural, [7])
+                self.assertEqual(stopped.exception.code, 128 + number)
+                self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_failed_rescue_keeps_primary_and_restores_handlers(self) -> None:
+        managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        previous = {number: signal.getsignal(number) for number in managed}
+        primary = OSError(errno.ENOSPC, "injected callback failure")
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(subprocess, "Popen") as spawn:
+            root = Path(temporary)
+            child = spawn.return_value
+            child.poll.return_value = None
+            child.send_signal.side_effect = PermissionError(errno.EACCES, "private rescue failure")
+            child.communicate.side_effect = subprocess.TimeoutExpired("unresponsive engine", 20)
+            callback = mock.Mock(side_effect=primary)
+            try:
+                with self.assertRaises(OSError) as stopped:
+                    capture_engine(["engine"], {}, root, callback)
+                restored = {number: signal.getsignal(number) for number in managed}
+            finally:
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+            self.assertIs(stopped.exception, primary)
+            callback.assert_called_once_with()
+            self.assertEqual(child.send_signal.call_args_list, [mock.call(signal.SIGTERM)] * 2)
+            self.assertEqual(child.communicate.call_args_list, [mock.call(timeout=20)] * 2)
+            self.assertEqual(primary.__notes__, ["ARTE engine cleanup failed during signal delivery (errno 13)"] * 2)
+            self.assertEqual(restored, previous)
+            self.assertTrue((root / "preserve-active-engine").is_file())
 
 
 if REAL_TOOLS:
@@ -870,6 +1605,7 @@ if REAL_TOOLS:
                         self.assertLessEqual(position + length, len(payload))
                         frames.append(payload[position + header_length:position + length])
                         position += length
+                    self.assertTrue(frames, "The AAC probe returned no encoded frames")
                     return hashlib.sha256(b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames)).digest()
                 payload = command(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", mapping,
                                    "-c", "copy", *bitstream, "-f", "h264", "-"]).stdout
@@ -908,8 +1644,10 @@ if REAL_TOOLS:
                     imaginary = sum(value * math.sin(2 * math.pi * frequency * i / 4800)
                                     for i, value in enumerate(samples))
                     powers[frequency] = real * real + imaginary * imaginary
-                self.assertEqual(max(powers, key=powers.get), frequencies[stream["tags"]["language"]],
-                                 "Encoded audio content was associated with the wrong language")
+                expected_frequency = frequencies[stream["tags"]["language"]]
+                self.assertGreater(powers[expected_frequency],
+                                   max(power for frequency, power in powers.items() if frequency != expected_frequency),
+                                   "The expected audio tone was not uniquely strongest")
             observed_texts = []
             for index, stream in enumerate(subtitles):
                 text = command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(final), "-map", f"0:s:{index}",
@@ -1040,9 +1778,13 @@ if REAL_TOOLS:
             truncated = self.root / "truncated-clock.mkv"
             command(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(final), "-t", "50",
                      "-map", "0:v:0", "-c", "copy", "-avoid_negative_ts", "disabled", str(truncated)])
-            self.assertLess(self.full_video_end(truncated), actual_end - 20)
-            with self.assertRaises(MEDIA.MediaError):
-                truncated_stream, truncated_evidence = self.video_observation(truncated, 91)
+            truncated_end = self.full_video_end(truncated)
+            self.assertLess(truncated_end, actual_end - 20)
+            truncated_stream, truncated_evidence = self.video_observation(truncated, 91)
+            self.assertEqual(MEDIA.Decimal(truncated_evidence["end"]), truncated_end)
+            self.assertLess(MEDIA.Decimal(truncated_evidence["terminal_packet"]["pts"]),
+                            MEDIA.Decimal(source_evidence["terminal_packet"]["pts"]) - 20)
+            with self.assertRaisesRegex(MEDIA.MediaError, "terminal packet presentation timestamps changed"):
                 MEDIA.compare_clocks([truncated_stream], {str(truncated_stream["index"]): truncated_evidence},
                                      [source_stream], {str(source_stream["index"]): source_evidence})
 
@@ -1178,31 +1920,72 @@ if REAL_TOOLS:
             manifest = self.web / "ja" / "index.m3u8"
             retained = manifest.with_suffix(".retained")
             start_requests = len(RequestHandler.requests)
+            withdrawn = []
+            playlist_withdrawn = False
+            missing_response = threading.Event()
+            serve_get = RequestHandler.do_GET
+
+            def observe_get(handler: RequestHandler) -> None:
+                if handler.path != "/ja/index.m3u8" or not selection.is_file() or not retained.is_file():
+                    serve_get(handler)
+                    return
+                # Only a new GET for the selected, withdrawn playlist can
+                # attest unavailability. Record the real server's completed reply.
+                with mock.patch.object(handler, "send_error", wraps=handler.send_error) as sent:
+                    serve_get(handler)
+                reply = sent.call_args
+                if sent.call_count == 1 and reply is not None and reply.args[0] == 404:
+                    missing_response.set()
 
             def select_and_withdraw() -> None:
+                nonlocal playlist_withdrawn
                 if not catalogue.exists() or selection.exists():
                     return
                 choices = json.loads(catalogue.read_text())
                 original = next(track["id"] for track in choices["audio"] if track["language"] == "ja")
                 manifest.rename(retained)
+                playlist_withdrawn = True
                 pending = selection.with_suffix(".tmp")
                 write_json(pending, TRACKS.choose(choices, audio_mode="custom", subtitle_mode="none",
                                                  audios=[original]))
                 pending.replace(selection)
+                withdrawn.append(original)
 
+            primary: BaseException | None = None
             try:
-                completed = capture_engine([
-                    "bash", str(PROJECT / "download-video.sh"), "--mode", "video", "--output-dir", str(directory),
-                    "--result-file", str(result), "--arte-catalog", str(catalogue), "--arte-selection", str(selection),
-                    "https://www.arte.tv/fr/videos/133131-synthetic/"], self.environment, self.root, select_and_withdraw)
+                with mock.patch.object(RequestHandler, "do_GET", observe_get):
+                    completed = capture_engine([
+                        "bash", str(PROJECT / "download-video.sh"), "--mode", "video", "--output-dir", str(directory),
+                        "--result-file", str(result), "--arte-catalog", str(catalogue), "--arte-selection", str(selection),
+                        "https://www.arte.tv/fr/videos/133131-synthetic/"], self.environment, self.root, select_and_withdraw)
+                    self.assertEqual(len(withdrawn), 1, "The selected audio was never withdrawn")
+                    chosen = json.loads(selection.read_bytes())
+                    self.assertEqual(chosen["audio"], withdrawn)
+                    self.assertEqual(chosen["subtitles"], [])
+                    self.assertTrue(retained.is_file())
+                    self.assertFalse(manifest.exists())
+                    self.assertTrue(missing_response.wait(2), "The selected playlist did not return HTTP 404 after withdrawal")
+                self.assertEqual(completed.returncode, 1, "Expected yt-dlp's transfer failure for a missing playlist")
+                lines = completed.stderr.splitlines()
+                self.assertTrue(b"[YTDLP_HTTP_ERROR] yt-dlp reported an HTTP error (code 404)." in lines,
+                                "The downloader did not report the expected HTTP 404")
+                self.assertTrue(any(line.startswith(b"[ENGINE_DOWNLOAD] ") for line in lines),
+                                "The engine did not report a media transfer failure")
+                self.assertFalse(result.exists())
+                requests = RequestHandler.requests[start_requests:]
+                self.assertIn("/ja/index.m3u8", requests)
+                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+            except BaseException as error:
+                primary = error
+                raise
             finally:
-                if retained.exists():
-                    retained.rename(manifest)
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertFalse(result.exists())
-            requests = RequestHandler.requests[start_requests:]
-            self.assertIn("/ja/index.m3u8", requests)
-            self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+                if playlist_withdrawn:
+                    try:
+                        retained.rename(manifest)
+                    except OSError as cleanup_error:
+                        if primary is None:
+                            raise
+                        primary.add_note(f"Restoring the HLS audio playlist failed (errno {cleanup_error.errno})")
 
 
 if __name__ == "__main__":

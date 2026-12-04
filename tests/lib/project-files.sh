@@ -138,6 +138,7 @@ PYTHON_FILES=(
     tests/art-subtitle-integration.py
     private-process-supervisor.py
     tests/hls-cancellation-witness.py
+    tests/lib/mock-ytdlp-options.py
     tests/lib/run-all-hup-observer.py
     tests/observer_build.py
     tests/process-observer.py

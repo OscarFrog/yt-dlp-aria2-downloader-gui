@@ -9,20 +9,66 @@
 # Caller-owned globals: declare names without assigning values or changing
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
-    TEST_ROOT GUI_UNDER_TEST OUTPUT_DIR \
+    TEST_ROOT TEST_ROOT_FD GUI_UNDER_TEST OUTPUT_DIR \
     PROJECT_DIR MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARG_LOG MOCK_ARIA2_ARG_LOG MOCK_PLAN_ARG_LOG \
     ASSERT_STDOUT ASSERT_STDERR ASSERT_OUTPUT \
-    TEST_PROCESS_PIDS MOCK_BIN MOCK_GROUP
+    MOCK_BIN MOCK_GROUP
 
 # Sourced by mock-integration.sh in the same Bash process. Helpers and tests
 # share its PROJECT_DIR, private TEST_ROOT paths, command doubles and assertions;
 # invocation remains under the entry point's options, traps and group dispatch.
 
+# The engine publishes exactly its normalized filesystem path and one LF.
+# The audio scenario also supplies the private receipt from its structural probe.
+assert_mock_result_path() {
+    (($# == 3 || $# == 4)) || test_error "assert_mock_result_path requires 3 or 4 arguments; got $#."
+    local record=$1 expected=$2 label=$3
+    local media_identity='' status=0
+    assert_readable_file "${record}" "${label}"
+    [[ -n ${expected} && ${expected} != *$'\n'* ]] \
+        || test_error "${label}: expected a single nonempty result path."
+
+    media_identity=$(
+        python3 -IB - "${record}" "${expected}" "${@:4}" <<'PY_RESULT_PATH'
+import os
+import sys
+
+expected = os.fsencode(sys.argv[2]) + b"\n"
+try:
+    with open(sys.argv[1], "rb") as stream:
+        record = stream.read(len(expected) + 1)
+    if record != expected:
+        raise SystemExit(3)
+    if len(sys.argv) == 4:
+        media = os.stat(record[:-1])
+        print(f"{media.st_dev}:{media.st_ino}")
+except OSError:
+    raise SystemExit(2)
+PY_RESULT_PATH
+    ) || status=$?
+    case ${status} in
+        0) ;;
+        3) fail "${label}: result record must contain exactly the expected path and one LF" ;;
+        *) test_error "${label}: cannot verify the result path record (status ${status})." ;;
+    esac
+    if (($# == 4)); then
+        local -a probe_identity=()
+        read_arguments "$4" probe_identity
+        assert_equals 1 "${#probe_identity[@]}" 'exactly one FFprobe audio file identity'
+        # A malformed receipt cannot identify a file. Keep its private bytes out of diagnostics.
+        local decimal='(0|[123456789][0123456789]*)'
+        [[ ${probe_identity[0]} =~ ^${decimal}:${decimal}$ ]] || test_error 'Invalid FFprobe audio file identity receipt.'
+        builtin test "${probe_identity[0]}" = "${media_identity}" || fail 'FFprobe inspected the reported audio file'
+    fi
+}
+
 test_mock_engine_log_retention() {
     local old_retained_log recent_retained_log rotation_config_home
     local rotation_log_dir rotation_state_home symlink_log symlink_target
-    local unrelated_old_file
+    local unrelated_old_file preserved_file comparison link_text
+    local initial_identities final_identities identity_pattern='^([0123456789]+:[0123456789]+:){4}$'
+    local -a preserved_files
 
     # Retained diagnostic logs older than 15 days are removed at GUI startup.
     # Newer logs, unrelated files, and symbolic links must remain untouched.
@@ -35,16 +81,23 @@ test_mock_engine_log_retention() {
     symlink_target="${rotation_log_dir}/symlink-target.txt"
     symlink_log="${rotation_log_dir}/download-symlink.log"
 
+    preserved_files=("${recent_retained_log}" "${unrelated_old_file}" "${symlink_target}")
     mkdir -p -- "${rotation_log_dir}" "${rotation_config_home}"
     : >"${old_retained_log}"
-    : >"${recent_retained_log}"
-    : >"${unrelated_old_file}"
-    : >"${symlink_target}"
+    for preserved_file in "${preserved_files[@]}"; do
+        printf '%s\n' "${preserved_file##*/}" >"${preserved_file}"
+    done
     chmod 600 -- "${old_retained_log}" "${recent_retained_log}"
     LC_ALL=C touch -d '16 days ago' -- \
         "${old_retained_log}" "${unrelated_old_file}" "${symlink_target}"
     LC_ALL=C touch -d '14 days ago' -- "${recent_retained_log}"
     ln -s -- "${symlink_target}" "${symlink_log}"
+
+    # Sample the three files and the link itself without pinning a pruner input.
+    initial_identities=$(LC_ALL=C stat --printf='%d:%i:' -- "${preserved_files[@]}" "${symlink_log}" 2>/dev/null) \
+        || test_error 'Cannot identify the retention fixtures before the GUI run.'
+    [[ ${initial_identities} =~ ${identity_pattern} ]] \
+        || test_error 'Incomplete retention identities before the GUI run.'
 
     prepare_argument_log 'log-retention'
     env XDG_STATE_HOME="${rotation_state_home}" \
@@ -53,16 +106,34 @@ test_mock_engine_log_retention() {
         "${GUI_UNDER_TEST}"
     assert_no_test_processes 'log-retention GUI run left worker processes'
 
-    [[ ! -e ${old_retained_log} ]] \
+    [[ ! -e ${old_retained_log} && ! -L ${old_retained_log} ]] \
         || fail 'A retained diagnostic log older than 15 days was not removed.'
-    [[ -f ${recent_retained_log} ]] \
-        || fail 'A retained diagnostic log newer than 15 days was removed.'
-    [[ -f ${unrelated_old_file} ]] \
-        || fail 'Log cleanup removed an unrelated old file.'
-    [[ -L ${symlink_log} ]] \
-        || fail 'Log cleanup removed a symbolic link matching the log pattern.'
-    [[ -f ${symlink_target} ]] \
-        || fail 'Log cleanup removed the target of a symbolic link.'
+    for preserved_file in "${preserved_files[@]}"; do
+        [[ -f ${preserved_file} && ! -L ${preserved_file} ]] \
+            || fail "Log cleanup removed or replaced ${preserved_file##*/}."
+        comparison=0
+        {
+            cmp -s -- "${preserved_file}" - || comparison=$?
+        } <<<"${preserved_file##*/}" || test_error 'Cannot supply the expected retention fixture.'
+        case ${comparison} in
+            0) ;;
+            1) fail "Log cleanup changed the contents of ${preserved_file##*/}." ;;
+            *) test_error "Cannot read the retention fixture ${preserved_file##*/} (status ${comparison})." ;;
+        esac
+    done
+    [[ -L ${symlink_log} ]] || fail 'Log cleanup removed or replaced the symbolic link.'
+    # The marker retains any trailing LF in the link text across command substitution.
+    link_text=$(readlink -n -- "${symlink_log}" 2>/dev/null && printf '.') \
+        || test_error 'Cannot read the retained symbolic link.'
+    builtin test "${link_text}" = "${symlink_target}." \
+        || fail 'Log cleanup changed the symbolic link target.'
+
+    final_identities=$(LC_ALL=C stat --printf='%d:%i:' -- "${preserved_files[@]}" "${symlink_log}" 2>/dev/null) \
+        || test_error 'Cannot identify the retention fixtures after the GUI run.'
+    [[ ${final_identities} =~ ${identity_pattern} ]] \
+        || test_error 'Incomplete retention identities after the GUI run.'
+    builtin test "${initial_identities}" = "${final_identities}" \
+        || fail 'Log cleanup replaced a preserved retention entry.'
 
     # The log-retention scenario exercises GUI/log lifecycle only. Remove its
     # successful media artifact before subsequent engine scenarios reuse the
@@ -71,10 +142,35 @@ test_mock_engine_log_retention() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The PLAN double records each batch's first line. Keep the
+# initially empty receipt linked in the private test root across the command.
+assert_audio_input_reaches_ytdlp() {
+    (($# >= 3)) || test_error 'assert_audio_input_reaches_ytdlp requires a label, expected URL and command.'
+    local label=$1 expected=$2 capture='' comparison=0
+    shift 2
+    capture=$(mktemp -d -- "${TEST_ROOT}/audio-url-read.XXXXXXXX") \
+        || test_error 'Cannot prepare the mock audio URL capture directory.'
+    : >"${capture}/seen" || test_error 'Cannot prepare the mock audio URL receipt.'
+    ln -PT -- "${capture}/seen" "${capture}/held" 2>/dev/null \
+        || test_error 'Cannot retain the mock audio URL receipt.'
+    assert_status 0 "${label}" env MOCK_PLAN_URL_SEEN_LOG="${capture}/seen" "$@"
+    [[ -f ${capture}/held && ! -L ${capture}/held && ! -L ${capture}/seen && ${capture}/seen -ef ${capture}/held ]] \
+        || test_error "${label}: the mock audio URL receipt changed."
+    {
+        cmp -s -- "${capture}/held" - || comparison=$?
+    } <<<"${expected}" || test_error 'Cannot supply the expected mock audio URL.'
+    case ${comparison} in
+        0) ;;
+        1) fail "${label}: yt-dlp PLAN did not report the expected URL exactly once." ;;
+        *) test_error "${label}: could not read the mock audio URL receipt." ;;
+    esac
+}
+
 test_mock_engine_audio_downloads() {
-    local aria2_arguments_text arguments_text content_video_result
-    local expected_output_template ffprobe_argument_log forbidden_audio_format
-    local injection_marker malicious_url missing_target_result normalized_result
+    local aria2_arguments_text aria2_option arguments_text content_video_result
+    local expected_directory expected_output_template ffprobe_argument_log
+    local ffprobe_media_identity_log forbidden_audio_format
+    local injection_marker malicious_url missing_target_result
     local normalized_result_file plan_call_count post_call_count result_file
     local runtime_lock_dir runtime_lock_file url_file url_seen_log
     local -a arguments aria2_arguments aria_without_netrc_arguments
@@ -86,12 +182,15 @@ test_mock_engine_audio_downloads() {
     prepare_argument_log 'audio-engine'
     result_file="${TEST_ROOT}/engine-%-result.txt"
     ffprobe_argument_log="${TEST_ROOT}/ffprobe-audio-args.bin"
+    ffprobe_media_identity_log=$(mktemp -- "${TEST_ROOT}/ffprobe-audio-identity.XXXXXXXX") \
+        || test_error 'Cannot allocate the FFprobe audio file identity receipt.'
     url_seen_log="${TEST_ROOT}/private-url-seen.txt"
     injection_marker="${TEST_ROOT}/must-not-exist"
     malicious_url="https://example.com/watch?v=abc123&x=\$(touch\$IFS${injection_marker})"
     assert_status 0 'audio engine succeeds under a hostile inherited locale' \
         env LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 \
         MOCK_FFPROBE_ARG_LOG="${ffprobe_argument_log}" \
+        MOCK_FFPROBE_SUMMARY_IDENTITY_LOG="${ffprobe_media_identity_log}" \
         MOCK_URL_SEEN_LOG="${url_seen_log}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
@@ -99,8 +198,8 @@ test_mock_engine_audio_downloads() {
         --machine-progress \
         --result-file "${result_file}" \
         -- "${malicious_url}"
-    assert_file_has_line "${result_file}" \
-        "${OUTPUT_DIR}/Mock media [abc123].webm" 'engine result path'
+    assert_mock_result_path "${result_file}" \
+        "${OUTPUT_DIR}/Mock media [abc123].webm" 'engine result path' "${ffprobe_media_identity_log}"
     # shellcheck disable=SC2034 # Read indirectly through nameref assertion helpers.
     ffprobe_arguments=()
     read_arguments "${ffprobe_argument_log}" ffprobe_arguments
@@ -127,19 +226,19 @@ test_mock_engine_audio_downloads() {
     assert_array_contains arguments '--no-playlist' 'yt-dlp disables playlists'
     assert_array_contains arguments '--no-overwrites' 'yt-dlp final-file overwrite protection'
     assert_array_contains arguments '--no-post-overwrites' 'yt-dlp post-processing overwrite protection'
-    assert_option_value arguments '--print' 'post_process:YTDLP_POSTPROCESS|started|MediaPostprocessing' \
+    assert_ytdlp_option_value arguments '--print' 'post_process:YTDLP_POSTPROCESS|started|MediaPostprocessing' \
         'real post-processing phase uses constant stdout reporting' 2
-    assert_option_value arguments '--parse-metadata' ':(?P<meta_purl>)' \
+    assert_ytdlp_option_value arguments '--parse-metadata' ':(?P<meta_purl>)' \
         'embedded purl URL metadata is cleared' 1
-    assert_option_value arguments '--parse-metadata' ':(?P<meta_comment>)' \
+    assert_ytdlp_option_value arguments '--parse-metadata' ':(?P<meta_comment>)' \
         'embedded comment URL metadata is cleared' 2
     assert_array_not_contains arguments '--supervised-session' 'internal session option isolation'
     assert_array_not_contains arguments '--remote-components' 'generic extraction avoids remote EJS'
-    assert_option_value arguments '--format' 'ba/b' 'audio format selector'
+    assert_ytdlp_option_value arguments '--format' 'ba/b' 'audio format selector'
     assert_array_contains arguments '--extract-audio' 'audio extraction postprocessor'
-    assert_option_value arguments '--audio-format' 'best' 'audio output format'
-    assert_option_value arguments '--audio-quality' '0' 'fallback conversion quality'
-    assert_option_value arguments '--downloader' 'dash,m3u8:native' \
+    assert_ytdlp_option_value arguments '--audio-format' 'best' 'audio output format'
+    assert_ytdlp_option_value arguments '--audio-quality' '0' 'fallback conversion quality'
+    assert_ytdlp_option_value arguments '--downloader' 'dash,m3u8:native' \
         'fragmented DASH/HLS streams remain on the native yt-dlp downloader'
     assert_array_not_contains arguments 'aria2c' \
         'yt-dlp no longer receives aria2c as an external downloader'
@@ -192,9 +291,14 @@ test_mock_engine_audio_downloads() {
         'yt-dlp POST resumes from the private info JSON'
     assert_file_has_line "${url_seen_log}" "${malicious_url}" \
         'private URL batch file preserves the exact URL'
-    expected_output_template="${OUTPUT_DIR//%/%%}/%(title).160B [%(id).64B].%(ext)s"
-    assert_option_value arguments '--output' "${expected_output_template}" \
-        'absolute escaped output template'
+    local literal_dollar='%(id&$|$)s'
+    expected_directory=${OUTPUT_DIR//%/%%}
+    expected_directory=${expected_directory//\$/"${literal_dollar}"}
+    expected_output_template="${expected_directory}/%(title).160B [%(id).64B].%(ext)s"
+    assert_ytdlp_option_value plan_arguments '--output' "${expected_output_template}" \
+        'absolute escaped planning template'
+    assert_ytdlp_option_value arguments '--output' "${expected_directory}/Mock media [abc123].webm" \
+        'audio replay uses the escaped, admitted filename'
     assert_array_not_contains arguments '--paths' 'legacy path option is absent'
 
     # Audio-mode final validation must reject a real content-video stream even
@@ -264,10 +368,13 @@ test_mock_engine_audio_downloads() {
         "${MOCK_ARIA2_ARG_LOG}" \
         aria_without_netrc_direct_arguments
 
-    assert_array_not_contains \
-        aria_without_netrc_direct_arguments \
-        '--no-netrc=true' \
-        'aria2 arguments omit unsupported optional netrc capability'
+    for aria2_option in "${aria_without_netrc_direct_arguments[@]}"; do
+        # The direct engine uses separate numeric short operands and inline file options.
+        if builtin test "${aria2_option%%=*}" = '--no-netrc' \
+            || builtin test "${aria2_option#-n}" != "${aria2_option}"; then
+            fail 'aria2 arguments use the unsupported optional netrc capability'
+        fi
+    done
 
     runtime_lock_dir="/tmp/yt-dlp-aria2-downloader-${EUID}"
     [[ -d ${runtime_lock_dir} && ! -L ${runtime_lock_dir} ]] \
@@ -300,9 +407,8 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${normalized_result_file}" \
         -- 'https://example.com/watch?v=result-normalization'
-    normalized_result=$(<"${normalized_result_file}")
-    assert_equals "${OUTPUT_DIR}/Mock media [abc123].webm" \
-        "${normalized_result}" 'normalized result path content'
+    assert_mock_result_path "${normalized_result_file}" \
+        "${OUTPUT_DIR}/Mock media [abc123].webm" 'normalized result path content'
 
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
     missing_target_result="${TEST_ROOT}/missing-target-result.txt"
@@ -321,7 +427,8 @@ test_mock_engine_audio_downloads() {
 
     # Scenario: positional separator handling.
     prepare_argument_log 'terminal-separator'
-    assert_status 0 'terminal -- is accepted' \
+    assert_audio_input_reaches_ytdlp 'terminal -- is accepted' \
+        'https://example.com/watch?v=terminal-separator' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         'https://example.com/watch?v=terminal-separator' --
@@ -344,7 +451,8 @@ test_mock_engine_audio_downloads() {
 
     chmod 0600 -- "${url_file}"
     prepare_argument_log 'private-url-file-mode'
-    assert_status 0 'private owner-only URL file is accepted' \
+    assert_audio_input_reaches_ytdlp 'private owner-only URL file is accepted' \
+        'https://example.com/watch?v=private-url-mode' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
@@ -395,7 +503,7 @@ test_mock_engine_audio_downloads() {
 }
 
 test_mock_engine_video_downloads() {
-    local existing_audio_path
+    local enabled_readout existing_audio_path
     local -a arguments video_aria2_arguments
 
     # Scenario: video mode.
@@ -412,18 +520,21 @@ test_mock_engine_video_downloads() {
         -- 'https://example.com/watch?v=video'
     arguments=()
     read_arguments "${MOCK_ARG_LOG}" arguments
-    assert_option_value arguments '--format' 'bv*+ba/b' 'video format selector'
-    assert_option_value arguments '--merge-output-format' 'mkv' 'video merge container'
-    assert_option_value arguments '--remux-video' 'mkv' 'video remux container'
+    assert_ytdlp_option_value arguments '--format' 'bv*+ba/b' 'video format selector'
+    assert_ytdlp_option_value arguments '--merge-output-format' 'mkv' 'video merge container'
+    assert_ytdlp_option_value arguments '--remux-video' 'mkv' 'video remux container'
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     video_aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" video_aria2_arguments
 
     assert_array_contains video_aria2_arguments '--summary-interval=0' \
         'ordinary CLI aria2 summary interval'
-    assert_array_not_contains video_aria2_arguments \
-        '--show-console-readout=true' \
-        'ordinary CLI aria2 console progress remains disabled'
+    # The summary interval controls periodic output. Check both documented spellings
+    # of explicit machine readout separately from aria2's own console default.
+    for enabled_readout in '--show-console-readout' '--show-console-readout=true'; do
+        assert_array_not_contains video_aria2_arguments "${enabled_readout}" \
+            'ordinary CLI explicitly enables aria2 machine readout'
+    done
     assert_text_not_contains "$(printf '%s\n' "${arguments[@]}")" \
         '--show-console-readout=true' 'machine progress disabled in ordinary CLI mode'
 
@@ -487,12 +598,161 @@ test_mock_engine_video_downloads() {
     rm -f -- "${existing_audio_path}"
 }
 
+assert_youtube_hls_remux_input() {
+    local -n remux_argv=$1
+    local expected_input=$2 label=$3
+    local inputs=0 mappings=0 output_codec=''
+    local -A option_kind=(
+        [-i]=operand [-map]=operand [-c]=operand [-progress]=operand
+        [-stats_period]=operand [-loglevel]=operand
+        [-hide_banner]=flag [-nostdin]=flag [-nostats]=flag [-dn]=flag
+        [-ignore_unknown]=flag [-y]=flag
+    )
+
+    # The ordinary YouTube profile remuxes every eligible stream from one
+    # repaired file. Consume option operands so their text cannot impersonate
+    # another input or map. The final output pathname belongs to the mock.
+    set -- "${remux_argv[@]}"
+    while (($# > 1)); do
+        [[ -n $1 ]] || fail "${label}: empty single-input FFmpeg argument"
+        # An associative lookup keeps option spellings literal under nocasematch.
+        case ${option_kind["$1"]:-unknown} in
+            operand)
+                (($# >= 3)) || fail "${label}: missing FFmpeg option operand before output"
+                if builtin test "$1" = '-i'; then
+                    ((inputs += 1))
+                    assert_equals "${expected_input}" "$2" "${label}: FFmpeg input"
+                elif builtin test "$1" = '-map'; then
+                    ((inputs > 0)) || fail "${label}: FFmpeg stream mapping precedes its input"
+                    ((mappings += 1))
+                    assert_equals '0' "$2" "${label}: FFmpeg stream mapping"
+                elif ((inputs > 0)) && builtin test "$1" = '-c'; then
+                    # FFmpeg uses the last matching codec before the output.
+                    output_codec=$2
+                fi
+                shift 2
+                ;;
+            flag)
+                shift
+                ;;
+            *)
+                fail "${label}: unexpected single-input FFmpeg argument"
+                ;;
+        esac
+    done
+    (($# == 1)) && [[ $1 == /* ]] || fail "${label}: missing absolute FFmpeg output"
+    assert_equals 1 "${inputs}" "${label}: FFmpeg input count"
+    assert_equals 1 "${mappings}" "${label}: FFmpeg stream mapping count"
+    builtin test "${output_codec}" = copy || fail "${label}: FFmpeg output must use stream copy"
+}
+
+# Observe a name directly below the admitted parent (the test root by default).
+# A broken link still occupies the name. An inspection error has its own status.
+assert_hls_race_result_absent() {
+    (($# == 2 || $# == 3)) || test_error 'assert_hls_race_result_absent requires a path, label and optional parent descriptor.'
+    local path=$1 label=$2 status=0
+    python3 -IB - "${path}" "${3-${TEST_ROOT_FD}}" <<'PY_RACE_RESULT' || status=$?
+import os
+import sys
+
+parent, name = os.path.split(sys.argv[1])
+try:
+    root = int(sys.argv[2])
+    if not name or not os.path.samestat(os.stat(parent, follow_symlinks=False), os.fstat(root)):
+        raise SystemExit(2)
+    try:
+        os.stat(name, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        raise SystemExit(0)
+except (OSError, ValueError):
+    raise SystemExit(2) from None
+raise SystemExit(3)
+PY_RACE_RESULT
+    case ${status} in
+        0) ;;
+        3) fail "${label}" ;;
+        *) test_error 'Cannot inspect the HLS result name.' ;;
+    esac
+}
+
+# The fixture pins the transaction object. Inspect the reference and the exact
+# mock payload (the remux output by default, or its input in a refusal case).
+# An admitted parent descriptor also binds the observed source name.
+assert_retained_mock_hls_remux() {
+    (($# >= 3 && $# <= 5)) || test_error 'assert_retained_mock_hls_remux requires a path, reference, label and optional payload and parent descriptor.'
+    local path=$1 reference=$2 label=$3 status=0
+    python3 -IB - "${path}" "${reference}" "${4-mock remuxed media payload}" "${@:5}" <<'PY_RETAINED_REMUX' || status=$?
+import os
+import stat
+import sys
+
+path, reference, payload, *parent_fd = sys.argv[1:]
+expected = payload.encode("ascii") + b"\n"
+
+
+def compare_bytes(fd):
+    offset = 0
+    while True:
+        chunk = os.pread(fd, len(expected) + 1 - offset, offset)
+        if not chunk:
+            return 0 if offset == len(expected) else 3
+        if chunk != expected[offset:offset + len(chunk)]:
+            return 3
+        offset += len(chunk)
+
+
+status = 2
+try:
+    directory = None
+    name = path
+    if parent_fd:
+        directory = int(parent_fd[0])
+        parent, name = os.path.split(path)
+        if not name or not os.path.samestat(os.stat(parent, follow_symlinks=False), os.fstat(directory)):
+            raise SystemExit(2)
+    try:
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        parent = os.stat(os.path.dirname(path), follow_symlinks=False)
+        if stat.S_ISDIR(parent.st_mode):
+            status = 3
+    else:
+        if not stat.S_ISREG(named.st_mode):
+            raise SystemExit(3)
+        held = os.stat(reference, follow_symlinks=False)
+        if stat.S_ISREG(held.st_mode):
+            if not os.path.samestat(named, held):
+                status = 3
+            else:
+                descriptor = os.open(reference, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if os.path.samestat(held, os.fstat(descriptor)):
+                        status = compare_bytes(descriptor)
+                finally:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        status = 4 if status == 3 else 2
+except (OSError, ValueError, OverflowError):
+    status = 2
+raise SystemExit(status)
+PY_RETAINED_REMUX
+    case ${status} in
+        0) ;;
+        3) fail "${label}" ;;
+        4) fail "${label}"$'\nTEST ERROR: Cannot close the retained HLS remux.' ;;
+        *) test_error 'Cannot verify the retained HLS remux.' ;;
+    esac
+}
+
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
-    local hls_hardlink_fallback_result
-    local hls_mkv_source_result hls_publish_collision_result
+    local hls_hardlink_fallback_result hardlink_failure_receipt
+    local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
-    local oversized_hls_duration youtube_hls_failed_result
+    local oversized_hls_duration youtube_hls_failed_result activity_logs
+    local duration_capture duration_objects duration_comparison oversized_output_fd
+    local -a duration_replies=()
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
     local -a youtube_hls_arguments youtube_hls_ffmpeg_arguments
@@ -503,7 +763,9 @@ test_mock_engine_youtube_hls() {
     # Live refusal applies before the Firefox profile can start a media child.
     prepare_argument_log 'youtube-hls-live-refusal'
     youtube_hls_result="${TEST_ROOT}/youtube-hls-live-result.txt"
-    youtube_hls_ffmpeg_args="${TEST_ROOT}/youtube-hls-live-ffmpeg.bin"
+    youtube_hls_ffmpeg_args=$(mktemp --tmpdir="${TEST_ROOT}" 'youtube-hls-live-ffmpeg.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the live HLS FFmpeg activity log.'
+    activity_logs=$(capture_empty_mock_logs "${youtube_hls_ffmpeg_args}") || exit "$?"
     assert_status 65 'YouTube HLS live refuses private external downloading' \
         env MOCK_PLAN_IS_LIVE=true MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
         "${PROJECT_DIR}/download-video.sh" \
@@ -513,8 +775,9 @@ test_mock_engine_youtube_hls() {
         -- 'https://www.youtube.com/watch?v=synthetic-live'
     assert_text_contains "${ASSERT_OUTPUT}" '[HLS_LIVE_UNSAFE]' \
         'YouTube HLS live refusal diagnostic'
-    [[ ! -e ${youtube_hls_result} && ! -e ${youtube_hls_ffmpeg_args} ]] \
-        || fail 'Refused live HLS launched FFmpeg or published a result.'
+    [[ ! -e ${youtube_hls_result} ]] || fail 'Refused live HLS launched FFmpeg or published a result.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'Refused live HLS launched FFmpeg or published a result.' "${youtube_hls_ffmpeg_args}"
 
     # Scenario: authenticated YouTube HLS profile.
     prepare_argument_log 'youtube-hls-engine'
@@ -530,23 +793,23 @@ test_mock_engine_youtube_hls() {
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_arguments
-    assert_option_value youtube_hls_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_arguments '--cookies-from-browser' 'firefox' \
         'YouTube HLS Firefox cookies'
-    assert_option_value youtube_hls_arguments '--extractor-args' \
+    assert_ytdlp_option_value youtube_hls_arguments '--extractor-args' \
         'youtube:player_client=web_safari' 'YouTube HLS player client'
     assert_array_not_contains youtube_hls_arguments '--remote-components' \
         'YouTube HLS uses bundled EJS instead of remote components'
-    assert_option_value youtube_hls_arguments '--format' \
+    assert_ytdlp_option_value youtube_hls_arguments '--format' \
         '(bv*+ba/b)[protocol^=m3u8]' 'YouTube HLS format selector'
-    assert_option_value youtube_hls_arguments '--fixup' 'force' \
+    assert_ytdlp_option_value youtube_hls_arguments '--fixup' 'force' \
         'YouTube HLS MPEG-TS fixup policy'
-    assert_option_value youtube_hls_arguments '--downloader' 'dash,m3u8:native' \
+    assert_ytdlp_option_value youtube_hls_arguments '--downloader' 'dash,m3u8:native' \
         'YouTube HLS native downloader'
     assert_array_not_contains youtube_hls_arguments '--remux-video' \
         'yt-dlp remux is deferred until after HLS fixup'
     assert_array_not_contains youtube_hls_arguments '--merge-output-format' \
         'YouTube HLS combined stream does not request an early merge'
-    assert_file_has_line "${youtube_hls_result}" \
+    assert_mock_result_path "${youtube_hls_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'YouTube HLS result publishes the final MKV path'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -559,9 +822,7 @@ test_mock_engine_youtube_hls() {
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
     read_arguments "${youtube_hls_ffmpeg_args}" youtube_hls_ffmpeg_arguments
-    assert_option_value youtube_hls_ffmpeg_arguments '-c' 'copy' \
-        'YouTube HLS final remux uses stream copy'
-    assert_array_contains youtube_hls_ffmpeg_arguments \
+    assert_youtube_hls_remux_input youtube_hls_ffmpeg_arguments \
         "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'YouTube HLS remux reads the fixed MP4 intermediate'
 
@@ -569,15 +830,20 @@ test_mock_engine_youtube_hls() {
         "${youtube_hls_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv"
     hls_hardlink_fallback_result="${TEST_ROOT}/youtube-hls-hardlink-fallback.txt"
+    hardlink_failure_receipt="${TEST_ROOT}/hls-hardlink-refusal"
+    : >"${hardlink_failure_receipt}"
     prepare_argument_log 'youtube-hls-hardlink-fallback'
     assert_status 0 'YouTube HLS supports filesystems without hard links' \
-        env MOCK_HLS_HARDLINK_UNAVAILABLE=1 \
+        env MOCK_HARDLINK_UNAVAILABLE_AT="${OUTPUT_DIR}/Mock media [abc123].mkv" \
+        MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_hardlink_fallback_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-hardlink-fallback'
-    assert_file_has_line "${hls_hardlink_fallback_result}" \
+    assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
+        'HLS hard-link refusal was injected'
+    assert_mock_result_path "${hls_hardlink_fallback_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'HLS hard-link fallback publishes the final path'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
@@ -591,6 +857,7 @@ test_mock_engine_youtube_hls() {
     printf 'preserve existing MKV\n' >"${hls_existing_target}"
     hls_collision_result="${TEST_ROOT}/youtube-hls-collision-result.txt"
     prepare_argument_log 'youtube-hls-existing-target'
+    activity_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}") || exit "$?"
     assert_status 1 'YouTube HLS refuses an existing MKV before transfer' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
@@ -604,8 +871,10 @@ test_mock_engine_youtube_hls() {
         'existing YouTube HLS MKV diagnostic'
     [[ ! -e ${hls_collision_result} ]] \
         || fail 'An HLS target collision published a result file.'
-    [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mp4" && ! -s ${MOCK_POST_CALL_LOG} ]] \
+    [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'An HLS target collision started a transfer before admission.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'An HLS target collision started a transfer before admission.' "${MOCK_POST_CALL_LOG}"
     rm -f -- "${hls_existing_target}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
     # yt-dlp can already expose the repaired HLS artifact with an MKV suffix.
@@ -622,7 +891,7 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_mkv_source_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-mkv-source'
-    assert_file_has_line "${hls_mkv_source_result}" \
+    assert_mock_result_path "${hls_mkv_source_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
         'transaction-owned MKV source result path'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
@@ -634,7 +903,7 @@ test_mock_engine_youtube_hls() {
     youtube_hls_ffmpeg_arguments=()
     read_arguments \
         "${hls_mkv_source_ffmpeg_args}" youtube_hls_ffmpeg_arguments
-    assert_array_contains youtube_hls_ffmpeg_arguments \
+    assert_youtube_hls_remux_input youtube_hls_ffmpeg_arguments \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'YouTube HLS remux reads the transaction-owned MKV source'
     rm -f -- \
@@ -653,6 +922,8 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_publish_collision_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-publication-race'
+    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+        'An HLS publication race published a result file.'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'preserve racing MKV destination' \
         'racing YouTube HLS destination is not overwritten'
@@ -666,7 +937,13 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         "The verified remuxed MKV was retained at: ${hls_publish_collision_temps[0]}" \
         'publication race reports the retained remux path'
-    touch -d '2 days ago' -- "${hls_publish_collision_temps[0]}"
+    retained_reference="${TEST_ROOT}/private-retained-hls-remux"
+    ln -PT -- "${hls_publish_collision_temps[0]}" "${retained_reference}" >/dev/null 2>&1 \
+        || test_error 'Cannot retain the HLS remux for comparison.'
+    assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
+        'The HLS publication race did not retain the verified remux.'
+    LC_ALL=C touch -h -d '2 days ago' -- "${retained_reference}" 2>/dev/null \
+        || test_error 'Cannot age the retained HLS remux for the next session.'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
     prepare_argument_log 'retained-hls-remux-survives-next-session'
     assert_status 0 'explicitly retained HLS remux survives the next session' \
@@ -674,10 +951,11 @@ test_mock_engine_youtube_hls() {
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=retained-hls-remux'
-    [[ -f ${hls_publish_collision_temps[0]} ]] \
-        || fail 'A later session deleted an explicitly retained HLS remux.'
-    [[ ! -e ${hls_publish_collision_result} ]] \
-        || fail 'An HLS publication race published a result file.'
+    assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
+        'The next session did not preserve the retained HLS remux.'
+    rm -- "${retained_reference}" 2>/dev/null || test_error 'Cannot release the retained HLS remux reference.'
+    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+        'An unrelated session created the previous HLS result file.'
     rm -f -- \
         "${hls_publish_collision_result}" \
         "${hls_publish_collision_temps[@]}" \
@@ -731,7 +1009,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'mock remuxed media payload' \
         'descriptor-bound publication keeps the verified HLS remux inode'
-    assert_file_has_line "${hls_publish_replacement_result}" \
+    assert_mock_result_path "${hls_publish_replacement_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'descriptor-bound publication result path'
     shopt -s nullglob
@@ -752,6 +1030,8 @@ test_mock_engine_youtube_hls() {
     # 2^64+1 seconds must be rejected before Bash arithmetic. Converting first
     # wraps this value to 1 on a typical 64-bit shell and can turn an absurd
     # source duration into a plausible one-second value.
+    exec {oversized_output_fd}<"${OUTPUT_DIR}" || test_error 'Cannot pin the HLS output directory.'
+    retained_reference="${TEST_ROOT}/oversized-hls-source.reference"
     for oversized_hls_duration in \
         '18446744073709551617.000000' \
         '0000000000000000000018446744073709551617.000000'; do
@@ -760,8 +1040,13 @@ test_mock_engine_youtube_hls() {
         rm -f -- "${oversized_duration_result}" \
             "${OUTPUT_DIR}/Mock media [abc123].mp4" \
             "${OUTPUT_DIR}/Mock media [abc123].mkv"
+        duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+            || test_error 'Cannot prepare the mock source-duration capture.'
         assert_status 65 'oversized HLS source duration is rejected before arithmetic' \
             env MOCK_FFPROBE_DURATION="${oversized_hls_duration}" \
+            MOCK_YTDLP_RETAINED_SOURCE="${retained_reference}" \
+            MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+            MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" --mode video \
             --youtube-hls-firefox --machine-progress \
@@ -770,14 +1055,30 @@ test_mock_engine_youtube_hls() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'unable to determine the repaired HLS source duration' \
             'oversized HLS duration diagnostic'
-        [[ ! -e ${oversized_duration_result} ]] \
-            || fail 'Oversized HLS duration published a result file.'
-        [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
-            || fail 'Oversized HLS duration did not retain the repaired source.'
-        [[ ! -e "${OUTPUT_DIR}/Mock media [abc123].mkv" ]] \
-            || fail 'Oversized HLS duration published an MKV.'
-        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
+        duration_objects=$(LC_ALL=C find "${duration_capture}" -mindepth 1 -maxdepth 1 \
+            \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
+            || test_error 'Cannot inspect the mock source-duration capture.'
+        [[ ${duration_objects} == '+' ]] \
+            || fail 'The mock source-duration probe did not deliver exactly one complete reply.'
+        duration_replies=("${duration_capture}"/reply.????????.ok)
+        duration_comparison=0
+        {
+            cmp -s -- "${duration_replies[0]}" - || duration_comparison=$?
+        } <<<"${oversized_hls_duration}" || test_error 'Cannot supply the expected mock source duration.'
+        case ${duration_comparison} in
+            0) ;;
+            1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
+            *) test_error 'Cannot read the mock source-duration reply.' ;;
+        esac
+        assert_hls_race_result_absent "${oversized_duration_result}" \
+            'Oversized HLS duration published a result file.'
+        assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
+            'Oversized HLS duration did not retain the repaired source.' 'mock media payload' "${oversized_output_fd}"
+        assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+            'Oversized HLS duration published an MKV.' "${oversized_output_fd}"
+        rm -- "${retained_reference}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
     done
+    exec {oversized_output_fd}<&- || test_error 'Cannot close the HLS output directory.'
 
     prepare_argument_log 'youtube-hls-source-duration-missing'
     youtube_hls_source_duration_result="${TEST_ROOT}/youtube-hls-source-duration-result.txt"
@@ -852,7 +1153,7 @@ test_mock_engine_youtube_hls() {
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file held_lock_fd
     local lock_file lock_key lock_root
-    local result_hardlink_fallback_file
+    local result_hardlink_fallback_file hardlink_failure_receipt
     local replaced_result_file replaced_result_record replaced_result_record_path
     local unsafe_output_dir unsafe_output_parent
     local unsafe_result_parent
@@ -963,14 +1264,19 @@ test_mock_engine_failure_paths() {
         || fail 'A failed engine run published a stale or partial result file.'
 
     result_hardlink_fallback_file="${TEST_ROOT}/result-hardlink-fallback.txt"
+    hardlink_failure_receipt="${TEST_ROOT}/result-hardlink-refusal"
+    : >"${hardlink_failure_receipt}"
     prepare_argument_log 'result-hardlink-fallback'
     assert_status 0 'result publication supports filesystems without hard links' \
-        env MOCK_RESULT_HARDLINK_UNAVAILABLE=1 \
+        env MOCK_HARDLINK_UNAVAILABLE_AT="${result_hardlink_fallback_file}" \
+        MOCK_HARDLINK_FAILURE_RECEIPT="${hardlink_failure_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${result_hardlink_fallback_file}" \
         -- 'https://example.com/watch?v=result-hardlink-fallback'
-    assert_file_has_line "${result_hardlink_fallback_file}" \
+    assert_file_has_line "${hardlink_failure_receipt}" 'refused descriptor link' \
+        'result hard-link refusal was injected'
+    assert_mock_result_path "${result_hardlink_fallback_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" \
         'result hard-link fallback publishes the verified path record'
     rm -f -- \
@@ -1103,19 +1409,21 @@ test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
     local active_file_status active_file_termination_marker
-    local ambiguous_marked attempt candidate candidate_ambiguous candidate_pgid
-    local candidate_pid crash_log crash_pgid crash_pid crash_result crash_metadata crash_output
+    local ambiguous_marked attempt crash_log crash_pid crash_result crash_metadata crash_output
+    local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
+    local prepared_logs=''
     local replacement_log replacement_original replacement_pid
     local replacement_result replacement_staging replacement_started
     local replacement_status replacement_termination_marker
     local successful_mutation_diagnostic successful_mutation_file
-    local successful_mutation_name
+    local successful_mutation_name other_transfer_file
+    local replacement_identities replacement_status_code
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
-    local staging_symlink_target symlink_candidate test_pgid
+    local staging_symlink_target symlink_candidate symlink_text sentinel_status=0
     local successful_mode
 
     # A root- or current-user-owned sticky shared ancestor protects private
@@ -1316,20 +1624,25 @@ test_mock_engine_private_staging() {
             input)
                 successful_mutation_variable=MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT
                 successful_mutation_file=aria2.input
+                other_transfer_file=manifest.json
                 successful_mutation_diagnostic='unable to remove the private aria2 input file'
                 ;;
             manifest)
                 successful_mutation_variable=MOCK_REPLACE_ARIA2_MANIFEST_BEFORE_EXIT
                 successful_mutation_file=manifest.json
+                other_transfer_file=aria2.input
                 successful_mutation_diagnostic='unable to remove the private aria2 transfer manifest'
                 ;;
             *) fail "Unknown successful mutation case: ${successful_mutation_name}" ;;
         esac
+        replacement_identities=$(mktemp --tmpdir="${TEST_ROOT}" 'aria2-replacement.XXXXXXXX') \
+            || test_error 'Cannot create the aria2 replacement identity receipt.'
         prepare_argument_log \
             "private-staging-success-${successful_mutation_name}-replacement"
         assert_status 13 \
             "successful transfer preserves replaced aria2 ${successful_mutation_name}" \
             env "${successful_mutation_variable}=1" \
+            MOCK_ARIA2_REPLACEMENT_IDENTITIES="${replacement_identities}" \
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${OUTPUT_DIR}" \
             --mode audio \
@@ -1338,17 +1651,79 @@ test_mock_engine_private_staging() {
             "${successful_mutation_diagnostic}" \
             "replaced aria2 ${successful_mutation_name} removal diagnostic"
         successful_mutation_staging=$(mock_private_metadata_directory)
-        [[ -n ${successful_mutation_staging} &&
-            -f ${successful_mutation_staging}/${successful_mutation_file} ]] \
-            || fail "Replaced aria2 ${successful_mutation_name} inode was removed."
-        [[ ! -e ${successful_mutation_staging}/plan.json &&
-            ! -e ${successful_mutation_staging}/cookies.txt ]] \
-            || fail "Replaced aria2 ${successful_mutation_name} retained other secrets."
+        [[ -n ${successful_mutation_staging} ]] || test_error 'Cannot locate the private aria2 staging directory.'
+        replacement_status_code=0
+        python3 -IB - "${replacement_identities}" "${successful_mutation_staging}" \
+            "${successful_mutation_file}" "${other_transfer_file}" <<'PY_REPLACEMENT_IDENTITY' || replacement_status_code=$?
+import os
+import re
+import stat
+import sys
+
+
+def check_entries(directory, receipt_name, leaf_name, other_name):
+    try:
+        leaf = os.stat(leaf_name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return 4
+    if not stat.S_ISREG(leaf.st_mode):
+        return 4
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    descriptor = os.open(receipt_name, flags)
+    with os.fdopen(descriptor, "rb") as receipt:
+        if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
+            return 2
+        # A Linux device and inode fit 20 decimal digits each, plus colon and NUL.
+        record = receipt.read(43)
+    match = re.fullmatch(rb"(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})\x00", record)
+    if not match or any(int(part) >= 1 << 64 for part in match.groups()):
+        return 2
+    pinned = os.stat(receipt_name + "." + leaf_name, follow_symlinks=False)
+    if not stat.S_ISREG(pinned.st_mode) or tuple(map(int, match.groups())) != (pinned.st_dev, pinned.st_ino):
+        return 2
+    if not os.path.samestat(leaf, pinned):
+        return 3
+    for sibling in ("plan.json", "cookies.txt", other_name):
+        try:
+            os.stat(sibling, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return 5
+    return 0
+
+
+record_path, stage_path, leaf_name, other_name = sys.argv[1:]
+try:
+    stage = os.open(stage_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    raise SystemExit(4)
+except OSError:
+    raise SystemExit(2)
+status = 2
+try:
+    status = check_entries(stage, record_path, leaf_name, other_name)
+except OSError:
+    pass
+finally:
+    try:
+        os.close(stage)
+    except OSError:
+        status = status or 2
+raise SystemExit(status)
+PY_REPLACEMENT_IDENTITY
+        case ${replacement_status_code} in
+            0) ;;
+            3) fail "Replaced aria2 ${successful_mutation_name} inode changed." ;;
+            4) fail "Replaced aria2 ${successful_mutation_name} inode was removed." ;;
+            5) fail "Replaced aria2 ${successful_mutation_name} retained other secrets." ;;
+            *) test_error "Cannot verify the aria2 replacement identity (status ${replacement_status_code})." ;;
+        esac
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving ambiguous private aria2 authentication metadata' \
             "replaced aria2 ${successful_mutation_name} preservation diagnostic"
         rm -rf -- "${successful_mutation_staging}"
-        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+        rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm" "${replacement_identities}" \
+            "${replacement_identities}.${successful_mutation_file}"
     done
 
     # The conservative replacement protection must not turn ordinary owned
@@ -1401,6 +1776,9 @@ test_mock_engine_private_staging() {
         -- 'https://example.com/watch?v=private-staging-crash' \
         >"${crash_log}" 2>&1 &
     crash_pid=$!
+    # shellcheck disable=SC2310 # An unavailable launch generation must abort the crash fixture.
+    read_mock_process_start_time crash_start_time "${crash_pid}" \
+        || fail 'Unable to capture the private-staging crash launcher identity.'
 
     crash_started_seen=false
     for ((attempt = 0; attempt < 200; attempt++)); do
@@ -1430,55 +1808,56 @@ test_mock_engine_private_staging() {
     wait_for_worker_registration_cleanup 5 \
         'Crash worker readiness cleanup'
 
-    # Do not derive the process group immediately after `setsid ... &`.
-    # Before util-linux setsid(1) has created the new session, the asynchronous
-    # launcher can still temporarily belong to this test shell's process group.
-    # Resolve the unique non-test PGID only after the worker has published its
-    # started/staging markers, and refuse to signal an ambiguous or self PGID.
-    test_pgid=$(ps -o pgid= -p "$$") \
-        || fail 'Unable to determine the mock integration process group.'
-    test_pgid=${test_pgid//[[:space:]]/}
-    [[ ${test_pgid} =~ ^[1-9][0-9]*$ ]] \
-        || fail "Invalid mock integration PGID: ${test_pgid}"
+    # The crash launcher is our direct child and owns its new session. Keep
+    # its generation and pidfd as the authority for the group signal.
+    python3 -I -B - "${PROJECT_DIR}/tests/process-observer.py" \
+        "${crash_pid}" "${crash_start_time}" "${BASHPID}" <<'PY_OWNED_STAGING_CRASH'
+import importlib.util
+import os
+import signal
+import sys
 
-    crash_pgid=''
-    for ((attempt = 0; attempt < 100; attempt++)); do
-        find_test_processes
-        candidate_pgid=''
-        candidate_ambiguous=false
-
-        for candidate_pid in "${TEST_PROCESS_PIDS[@]}"; do
-            candidate=$(
-                ps -o pgid= -p "${candidate_pid}" 2>/dev/null
-            ) || continue
-            candidate=${candidate//[[:space:]]/}
-            [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
-            [[ ${candidate} != "${test_pgid}" ]] || continue
-
-            if [[ -z ${candidate_pgid} ]]; then
-                candidate_pgid=${candidate}
-            elif [[ ${candidate_pgid} != "${candidate}" ]]; then
-                candidate_ambiguous=true
-                break
-            fi
-        done
-
-        if [[ ${candidate_ambiguous} == false && -n ${candidate_pgid} ]]; then
-            crash_pgid=${candidate_pgid}
-            break
-        fi
-        sleep 0.05
-    done
-
-    [[ ${crash_pgid} =~ ^[1-9][0-9]*$ ]] \
-        || fail 'Unable to resolve the private-staging crash process group.'
-    [[ ${crash_pgid} != "${test_pgid}" ]] \
-        || fail 'Refusing to SIGKILL the mock integration process group.'
-
-    kill -KILL -- "-${crash_pgid}" 2>/dev/null \
-        || kill -KILL -- "${crash_pid}" 2>/dev/null \
-        || true
-    wait "${crash_pid}" 2>/dev/null || true
+helper, raw_pid, raw_start, raw_owner = sys.argv[1:]
+pid, start, owner = map(int, (raw_pid, raw_start, raw_owner))
+spec = importlib.util.spec_from_file_location('staging_crash_observer', helper)
+observer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(observer)
+marker = b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN=' + os.environb[b'YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
+descriptor = None
+status = 0
+phase = 'pidfd open'
+try:
+    descriptor = os.pidfd_open(pid)
+    phase = 'owned session verification'
+    row = observer.current_process(pid)
+    if (row is None or row['state'] in ('Z', 'X', 'x') or row['start'] != start
+            or row['parent'] != owner or row['group'] != pid or row['session'] != pid
+            or not observer.token_process_is_live(pid, marker)):
+        raise ValueError('unconfirmed staging session')
+    phase = 'group signal'
+    # Linux UAPI <linux/pidfd.h> binds this operation to the pidfd's group.
+    pidfd_signal_process_group = 1 << 2
+    signal.pidfd_send_signal(descriptor, signal.SIGKILL, None, pidfd_signal_process_group)
+except (OSError, ValueError):
+    print(f'FAIL: staging crash {phase} refused.', file=sys.stderr)
+    status = 70
+finally:
+    if descriptor is not None:
+        try:
+            os.close(descriptor)
+        except OSError:
+            print('FAIL: staging crash pidfd close refused.', file=sys.stderr)
+            status = 70
+    try:
+        observer.close_utilities()
+    except OSError:
+        print('FAIL: staging crash observer close refused.', file=sys.stderr)
+        status = 70
+sys.exit(status)
+PY_OWNED_STAGING_CRASH
+    crash_status=0
+    wait "${crash_pid}" || crash_status=$?
+    assert_equals 137 "${crash_status}" 'owned private-staging crash SIGKILL status'
     sleep 0.2
 
     [[ -d ${crash_staging} ]] \
@@ -1538,13 +1917,16 @@ test_mock_engine_private_staging() {
     chmod 600 -- "${cross_candidate}/.yt-dlp-aria2-owner-v1"
 
     prepare_argument_log 'private-staging-crash-reservation'
+    prepared_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}") \
+        || exit "$?"
     assert_status 75 'uncertain crash keeps conflicting media reserved' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${crash_output}" --mode audio \
         -- 'https://example.com/watch?v=private-staging-crash'
-    [[ ! -s ${MOCK_POST_CALL_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'An unconfirmed crash allowed another transfer into its resources.'
+    assert_mock_logs_stayed_empty "${prepared_logs}" \
+        'An unconfirmed crash allowed another transfer into its resources.' \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}"
 
     prepare_argument_log 'private-staging-preservation'
     assert_status 0 'abandoned private staging preservation' \
@@ -1570,8 +1952,21 @@ test_mock_engine_private_staging() {
         || fail 'Abandoned marked staging inspection removed an unknown artifact.'
     [[ -d ${invalid_mode} ]] \
         || fail 'Invalid-mode staging was deleted.'
-    [[ -L ${symlink_candidate} && -f ${staging_symlink_target}/sentinel ]] \
+    [[ -L ${symlink_candidate} && -d ${staging_symlink_target} &&
+        ! -L ${staging_symlink_target} && -f ${staging_symlink_target}/sentinel &&
+        ! -L ${staging_symlink_target}/sentinel ]] \
         || fail 'Staging symlink or its target was modified.'
+    # Preserve trailing newlines in the link text without copying it to diagnostics.
+    symlink_text=$(readlink -n -- "${symlink_candidate}" 2>/dev/null && printf '.') \
+        || test_error 'Cannot read the preserved staging symlink.'
+    builtin test "${symlink_text}" = "${staging_symlink_target}." \
+        || fail 'Staging symlink target changed.'
+    cmp -s -- "${staging_symlink_target}/sentinel" - 2>/dev/null <<<'target must survive' || sentinel_status=$?
+    case ${sentinel_status} in
+        0) ;;
+        1) fail 'Staging symlink target sentinel contents changed.' ;;
+        *) test_error "Cannot verify staging symlink target sentinel (status ${sentinel_status})." ;;
+    esac
     [[ -d ${cross_candidate} ]] \
         || fail 'A different output directory was cleaned cross-destination.'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1992,7 +2387,7 @@ for name, status in cases.items():
         assert 'not a validated final result' not in result.stderr, name
     else:
         assert not list(destination.iterdir()), (name, 'refused media was published')
-        assert 'Download completed successfully.' not in result.stdout + result.stderr, name
+        assert all('Download completed successfully.' not in stream for stream in (result.stdout, result.stderr)), name
         if name not in ('partial-cancel', 'stale-planning-status'):
             assert 'preserving local media for inspection' in result.stderr, name
             assert 'will not be resumed or published automatically' in result.stderr, name
@@ -2263,6 +2658,40 @@ def snapshot(path):
             metadata.st_mtime_ns, metadata.st_ctime_ns,
             hashlib.sha256(path.read_bytes()).hexdigest())
 
+# Exercise framing without invoking any removal path.
+for ending, expected in (("terminated", "0 1"), ("unterminated", "1 0")):
+    with tempfile.TemporaryDirectory(dir=test_root) as raw:
+        root = Path(raw)
+        staging = root / ".yt-dlp-aria2.ABCDef12"
+        staging.mkdir(mode=0o700)
+        harness = source + r'''
+OUTPUT_DIR=$1
+candidate=$2
+ending=$3
+marker="${candidate}/${PRIVATE_ARIA2_STAGING_MARKER}"
+printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" >"${marker}"
+chmod 600 -- "${marker}"
+find() {
+    [[ $# == 6 && $1 == "${candidate}" && $2 == -mindepth && $3 == 1 &&
+        $4 == -maxdepth && $5 == 1 && $6 == -print0 ]] || return 96
+    printf called >"${OUTPUT_DIR}/framing-call"
+    printf '%s' "${marker}"
+    if [[ ${ending} == terminated ]]; then printf '\0'; fi
+}
+status=0
+declare -a entries=()
+private_aria2_staging_candidate_is_safe "${candidate}" entries || status=$?
+if ((${#entries[@]})); then [[ ${entries[0]} == "${marker}" ]] || exit 97; fi
+printf '%s %s\n' "${status}" "${#entries[@]}"
+'''
+        result = subprocess.run(["bash", "-s", "--", str(root), str(staging), ending],
+                                input=harness, text=True, capture_output=True, timeout=10, check=False)
+        assert result.returncode == 0, (ending, result.stderr)
+        assert (root / "framing-call").read_bytes() == b"called", ending
+        assert result.stdout == expected + "\n" and not result.stderr, (ending, result)
+        marker, = staging.iterdir()
+        assert marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", ending
+
 for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"):
     with tempfile.TemporaryDirectory(dir=test_root) as raw:
         root = Path(raw)
@@ -2270,7 +2699,9 @@ for fault in ("nominal", "unknown", "empty-error", "partial-error", "divergence"
         output.mkdir(mode=0o700)
         staging = output / ".yt-dlp-aria2.ABCDef12"
         staging.mkdir(mode=0o700)
-        witness = staging / "foreign.txt"
+        # A normal inventory accepts every entry in the injected-error cases.
+        # Only the failed read can justify preserving those otherwise eligible files.
+        witness = staging / ("item-001.download" if fault in {"empty-error", "partial-error"} else "foreign.txt")
         if fault in {"unknown", "empty-error", "partial-error"}:
             witness.write_bytes(b"MUST SURVIVE\n")
             witness.chmod(0o600)
@@ -2288,12 +2719,19 @@ chmod 600 "$2/${PRIVATE_ARIA2_STAGING_MARKER}"
 printf '%s\n' 'owned media' >"$2/item-000.download"
 chmod 600 "$2/item-000.download"
 find() {
+    if [[ $# != 6 || $1 != "${PRIVATE_ARIA2_STAGING}" || $2 != -mindepth ||
+        $3 != 1 || $4 != -maxdepth || $5 != 1 || $6 != -print0 ]]; then
+        command find "$@"
+        return
+    fi
     if [[ ! -e ${inventory_once} ]]; then
         : >"${inventory_once}"
         case ${inventory_fault} in
-            empty-error) return 1 ;;
-            partial-error)
-                printf '%s\0' "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
+            empty-error | partial-error)
+                if [[ ${inventory_fault} == partial-error ]]; then
+                    printf '%s\0' "${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
+                fi
+                printf '%s\n' "${inventory_fault}" >"${inventory_once}.fault"
                 return 1
                 ;;
             divergence)
@@ -2314,6 +2752,13 @@ exit 42
             input=harness, text=True, capture_output=True, timeout=15,
         )
         assert completed.returncode == 42, (fault, completed.stderr)
+        if fault in {"empty-error", "partial-error"}:
+            receipt = root / "once.fault"
+            assert receipt.is_file() and receipt.read_bytes() == (fault + "\n").encode("ascii"), (fault, "missing find fault injection")
+            owner_marker = staging / ".yt-dlp-aria2-owner-v1"
+            assert owner_marker.is_file() and owner_marker.read_bytes() == b"yt-dlp-aria2-private-staging-v1\n", (fault, "owner marker changed")
+            owned_media = staging / "item-000.download"
+            assert owned_media.is_file() and owned_media.read_bytes() == b"owned media\n", (fault, "owned media changed")
         if fault == "nominal":
             assert not staging.exists(), completed.stderr
         else:
@@ -2412,6 +2857,27 @@ for value in '12.5' '12,5' '١.5' '１.5'; do
     probe_duration_microseconds actual 'synthetic media'
     if [[ $value == 12.5 ]]; then [[ $actual == 12500000 ]]; else [[ -z $actual ]]; fi
 done
+(
+    # Observe the real decimal comparison. Empty output alone also follows a
+    # missing capture, so it cannot establish consumption of an oversized value.
+    original_compare=$(declare -f compare_decimal_components)
+    eval "duration_compare ${original_compare#* }"
+    compare_decimal_components() {
+        duration_compare "$@"
+        # A safe whole-second bound must leave room for all six fractional digits.
+        if [[ $2 == 18446744073709551617 && ${!1} == 1 && $3 =~ ^[1-9][0-9]{0,12}$ ]] &&
+            ((10#$3 <= (9223372036854775807 - 999999) / 1000000)); then
+            oversized_bound_seen=true
+        fi
+    }
+    for value in '18446744073709551617.000000' '0000000000000000000018446744073709551617.000000'; do
+        oversized_bound_seen=false
+        actual=old
+        printf '%s\n' "$value" >"$PROBE_OUTPUT_FILE"
+        probe_duration_microseconds actual 'synthetic media'
+        [[ -z $actual && $oversized_bound_seen == true ]]
+    done
+)
 OUTPUT_DIR=$1
 OUTPUT_LOCK_ROOT=$1
 for suffix in a1234567 é1234567; do

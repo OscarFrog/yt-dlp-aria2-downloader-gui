@@ -97,7 +97,7 @@ write_fake_gui() {
 }
 
 test_installer_initial_installation() {
-    local actual_exec expected_exec gio_deadline gio_timeout
+    local actual_exec expected_exec gio_start gio_timeout
 
     [[ -x ${PROJECT_DIR}/install-gui.sh ]] \
         || fail 'install-gui.sh is not executable in the source tree.'
@@ -170,14 +170,17 @@ test_installer_initial_installation() {
 
     if command -v gio >/dev/null 2>&1; then
         gio_timeout=${GIO_LAUNCH_TIMEOUT:-20}
-        [[ ${gio_timeout} =~ ^[1-9][0-9]*$ ]] \
+        [[ ${gio_timeout} =~ ^[123456789][0123456789]*$ ]] \
             || fail "GIO_LAUNCH_TIMEOUT must be a positive integer: ${gio_timeout}"
-        gio_timeout=$((10#${gio_timeout}))
+        # Unlike arithmetic expansion, the test builtin refuses an out-of-range integer.
+        if ((${#gio_timeout} > 19)) || ! builtin test "${gio_timeout}" -gt 0 2>/dev/null; then
+            fail 'GIO_LAUNCH_TIMEOUT exceeds the signed 64-bit range.'
+        fi
         rm -f -- "${EXEC_MARKER}"
         assert_status 0 'GLib launches the installed desktop entry' \
             gio launch "${DESKTOP_FILE}"
-        gio_deadline=$((SECONDS + gio_timeout))
-        while ((SECONDS < gio_deadline)); do
+        gio_start=${SECONDS}
+        while ((SECONDS - gio_start < gio_timeout)); do
             [[ -s ${EXEC_MARKER} ]] && break
             sleep 0.1
         done
@@ -653,6 +656,17 @@ print(f"Launcher ancestor policy: {case_count} cases passed.")
 PYTHON_ANCESTOR_POLICY
 }
 
+assert_uninstall_symlink_refused() {
+    local data_home=$1 component=$2 label=$3
+    local expected="Error: refusing a symbolic-link installation directory: ${component}."
+
+    assert_status_split 1 "${label}" \
+        env XDG_DATA_HOME="${data_home}" bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    # Match the complete diagnostic line while allowing independent diagnostics.
+    assert_text_contains $'\n'"${ASSERT_STDERR}"$'\n' $'\n'"${expected}"$'\n' \
+        "${label} diagnostic"
+}
+
 test_installer_uninstall_symlink_boundaries() {
     local applications_data="${TEST_ROOT}/uninstall-applications-link"
     local applications_victim="${TEST_ROOT}/uninstall-applications-victim"
@@ -678,12 +692,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${data_home_victim}/yt-dlp-aria2-downloader/.install.stale/keep" \
         "${data_home_victim}/icons/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg"
     ln -s -- "${data_home_victim}" "${data_home_link}"
-    assert_status 1 'uninstall rejects a symlinked XDG data root' \
-        env XDG_DATA_HOME="${data_home_link}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked XDG data root uninstall diagnostic'
+    assert_uninstall_symlink_refused "${data_home_link}" "${data_home_link}" \
+        'uninstall rejects a symlinked XDG data root'
     [[ -f ${data_home_victim}/applications/yt-dlp-aria2-downloader.desktop &&
         -f ${data_home_victim}/yt-dlp-aria2-downloader/launch &&
         -f ${data_home_victim}/yt-dlp-aria2-downloader/.install.stale/keep &&
@@ -702,12 +712,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${component_victim}/data/yt-dlp-aria2-downloader/.install.stale/keep" \
         "${component_victim}/data/icons/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg"
     ln -s -- "${component_victim}" "${component_parent}/linked"
-    assert_status 1 'uninstall rejects a symlinked XDG parent component' \
-        env XDG_DATA_HOME="${component_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked XDG parent component uninstall diagnostic'
+    assert_uninstall_symlink_refused "${component_data}" "${component_parent}/linked" \
+        'uninstall rejects a symlinked XDG parent component'
     [[ -f ${component_victim}/data/applications/yt-dlp-aria2-downloader.desktop &&
         -f ${component_victim}/data/yt-dlp-aria2-downloader/launch &&
         -f ${component_victim}/data/yt-dlp-aria2-downloader/.install.stale/keep &&
@@ -719,12 +725,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${applications_victim}/yt-dlp-aria2-downloader.desktop" \
         "${applications_victim}/keep"
     ln -s -- "${applications_victim}" "${applications_data}/applications"
-    assert_status 1 'uninstall rejects a symlinked applications directory' \
-        env XDG_DATA_HOME="${applications_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'refusing a symbolic-link installation directory' \
-        'symlinked applications uninstall diagnostic'
+    assert_uninstall_symlink_refused "${applications_data}" "${applications_data}/applications" \
+        'uninstall rejects a symlinked applications directory'
     [[ -f ${applications_victim}/yt-dlp-aria2-downloader.desktop &&
         -f ${applications_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked applications target.'
@@ -733,9 +735,8 @@ test_installer_uninstall_symlink_boundaries() {
     touch -- "${launcher_victim}/launch" "${launcher_victim}/keep"
     ln -s -- "${launcher_victim}" \
         "${launcher_data}/yt-dlp-aria2-downloader"
-    assert_status 1 'uninstall rejects a symlinked launcher directory' \
-        env XDG_DATA_HOME="${launcher_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${launcher_data}" "${launcher_data}/yt-dlp-aria2-downloader" \
+        'uninstall rejects a symlinked launcher directory'
     [[ -f ${launcher_victim}/launch && -d ${launcher_victim}/.install.stale &&
         -f ${launcher_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked launcher target.'
@@ -747,9 +748,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${scalable_victim}/keep"
     ln -s -- "${scalable_victim}" \
         "${scalable_data}/icons/hicolor/scalable/apps"
-    assert_status 1 'uninstall rejects a symlinked icon leaf directory' \
-        env XDG_DATA_HOME="${scalable_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${scalable_data}" "${scalable_data}/icons/hicolor/scalable/apps" \
+        'uninstall rejects a symlinked icon leaf directory'
     [[ -f ${scalable_victim}/yt-dlp-aria2-downloader.svg &&
         -f ${scalable_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked icon leaf target.'
@@ -759,9 +759,8 @@ test_installer_uninstall_symlink_boundaries() {
         "${icons_victim}/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg" \
         "${icons_victim}/keep"
     ln -s -- "${icons_victim}" "${icons_data}/icons"
-    assert_status 1 'uninstall rejects a symlinked intermediate icon directory' \
-        env XDG_DATA_HOME="${icons_data}" \
-        bash "${COPIED_PROJECT}/install-gui.sh" uninstall
+    assert_uninstall_symlink_refused "${icons_data}" "${icons_data}/icons" \
+        'uninstall rejects a symlinked intermediate icon directory'
     [[ -f ${icons_victim}/hicolor/scalable/apps/yt-dlp-aria2-downloader.svg &&
         -f ${icons_victim}/keep ]] \
         || fail 'Uninstall modified a symlinked intermediate icon target.'
@@ -920,6 +919,11 @@ else:
     raise SystemExit(1)
 
 saved_root = pathlib.Path(saved_home)
+if (
+    not saved_root.is_dir() or saved_root.is_symlink()
+    or not pathlib.Path(data_home).is_symlink() or os.readlink(data_home) != victim
+):
+    raise AssertionError("the install root replacement did not create its saved directory and link")
 for managed_leaf in (
     saved_root / "applications/yt-dlp-aria2-downloader.desktop",
     saved_root / "yt-dlp-aria2-downloader/launch",
@@ -1074,11 +1078,14 @@ try:
     if uninstall_finished.wait(0.25):
         raise RuntimeError("uninstall bypassed the active install transaction")
 finally:
-    release_install.set()
-    install_thread.join(10)
-    uninstall_thread.join(10)
-    module.validate_managed_path_identities = original_validate
-    module.fcntl.flock = original_flock
+    try:
+        release_install.set()
+        for thread in (install_thread, uninstall_thread):
+            if thread.ident is not None:
+                thread.join(10)
+    finally:
+        module.validate_managed_path_identities = original_validate
+        module.fcntl.flock = original_flock
 
 if install_thread.is_alive() or uninstall_thread.is_alive() or failures:
     raise SystemExit(1)
@@ -1245,6 +1252,7 @@ def fail_install_publication(
 ) -> None:
     original_replace = module.os.replace
     publication_count = 0
+    injected_error = OSError(errno.EIO, "injected publication failure")
 
     def failing_replace(*args: object, **kwargs: object) -> None:
         nonlocal publication_count
@@ -1252,7 +1260,7 @@ def fail_install_publication(
         if destination in {"launch", module.ICON_NAME, module.DESKTOP_NAME}:
             publication_count += 1
             if publication_count == failure_step:
-                raise OSError(errno.EIO, "injected publication failure")
+                raise injected_error
         original_replace(*args, **kwargs)
 
     module.os.replace = failing_replace
@@ -1261,7 +1269,7 @@ def fail_install_publication(
             str(data_home), str(launcher_target), str(icon_source)
         )
     except OSError as error:
-        if error.errno != errno.EIO:
+        if error is not injected_error:
             raise
     else:
         raise SystemExit(1)
@@ -1292,20 +1300,21 @@ for failure_step in (1, 2, 3):
     state_before = launcher_state(data_home)
     original_unlink = module.os.unlink
     removal_count = [0]
+    injected_error = OSError(errno.EIO, "injected removal failure")
 
     def failing_unlink(*args: object, **kwargs: object) -> None:
         target_name = args[0]
         if target_name in {module.DESKTOP_NAME, "launch", module.ICON_NAME}:
             removal_count[0] += 1
             if removal_count[0] == failure_step:
-                raise OSError(errno.EIO, "injected removal failure")
+                raise injected_error
         original_unlink(*args, **kwargs)
 
     module.os.unlink = failing_unlink
     try:
         module.uninstall_launcher(str(data_home))
     except OSError as error:
-        if error.errno != errno.EIO:
+        if error is not injected_error:
             raise
     else:
         raise SystemExit(1)
@@ -1810,6 +1819,146 @@ finally:
 if not close_failure_injected:
     raise RuntimeError("descriptor-close failure was not injected")
 PYTHON_TRANSACTION_ROLLBACKS
+}
+
+test_installer_directory_descriptor_ownership() {
+    python3 -I -B - "${PROJECT_DIR}/private-launcher-manager.py" "${TEST_ROOT}" <<'PY_DIRECTORY_OWNERSHIP'
+import errno
+import importlib.util
+import io
+import os
+from pathlib import Path
+import sys
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("launcher_ownership", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+root = Path(sys.argv[2])
+(root / "owned-branch").mkdir(mode=0o700)
+real_open, real_dup, real_close = os.open, os.dup, os.close
+def register(fd):
+    owned.append(fd)
+    return fd
+
+
+def closing(fd):
+    attempts.append(fd)
+    real_close(fd)
+    if len(attempts) == 1:
+        raise first
+    raise OSError(errno.EBADF, "secondary close failure")
+
+
+closed_stderr = io.StringIO()
+closed_stderr.close()
+anchor = real_open(root, os.O_DIRECTORY)
+try:
+    for operation in ("root", "branch", "absent"):
+        owned, attempts = [], []
+        first = OSError(errno.EIO, "post-close failure")
+
+        try:
+            with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                  mock.patch.object(os, "dup", side_effect=lambda fd: register(real_dup(fd))),
+                  mock.patch.object(os, "close", side_effect=closing),
+                  mock.patch.object(sys, "stderr", closed_stderr)):
+                if operation == "root":
+                    module.open_data_home(str(root), create=False)
+                else:
+                    component = "owned-branch" if operation == "branch" else "absent"
+                    module.open_directory_branch(anchor, str(root), (component,), create=False)
+        except OSError as error:
+            if error is not first or sorted(attempts) != sorted(owned):
+                raise AssertionError("directory transfer lost ownership or primary failure") from error
+        else:
+            raise AssertionError("close failure was discarded")
+        finally:
+            for fd in set(owned) - set(attempts):
+                real_close(fd)
+        os.fstat(anchor)
+
+    child = root / "owned-branch"
+    original_stat = os.fstat
+    for fault in ("child-stat", "unsafe-child"):
+        child.chmod(0o777 if fault == "unsafe-child" else 0o700)
+        owned, attempts = [], []
+        stat_error = OSError(errno.EACCES, "child stat failure")
+        first = OSError(errno.EIO, "post-close failure")
+
+        def inspect(fd):
+            if fault == "child-stat" and fd in owned:
+                raise stat_error
+            return original_stat(fd)
+
+        try:
+            with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                  mock.patch.object(os, "fstat", side_effect=inspect),
+                  mock.patch.object(os, "close", side_effect=closing),
+                  mock.patch.object(sys, "stderr", closed_stderr)):
+                module.open_child_directory(anchor, child.name, str(child), create=False)
+        except (OSError, module.LauncherError) as error:
+            preserved = error is stat_error if fault == "child-stat" else isinstance(error, module.LauncherError)
+            if not preserved or len(owned) != 1 or attempts != owned:
+                raise AssertionError("failed child inspection lost ownership or primary failure") from error
+        else:
+            raise AssertionError("invalid directory passed inspection")
+        finally:
+            for fd in set(owned) - set(attempts):
+                real_close(fd)
+        os.fstat(anchor)
+    child.chmod(0o700)
+
+    # Staging inspection owns the child as soon as open returns. Measure its
+    # release before rescuing an unclosed descriptor in the test fixture.
+    real_fstat = os.fstat
+    for fault in ("child", "parent", "list"):
+        for fail_close in (False, True):
+            stage = root / f"stage-{fault}-{fail_close}"
+            stage.mkdir(mode=0o700)
+            witness = stage / "keep"
+            witness.write_bytes(b"keep")
+            owned, attempts = [], []
+            primary = OSError(errno.ESTALE, "injected staging inspection error")
+
+            def inspect_staging(fd):
+                if (fault == "child" and fd in owned) or (fault == "parent" and fd == anchor):
+                    raise primary
+                return real_fstat(fd)
+
+            def list_staging(fd):
+                if fault == "list" and fd in owned:
+                    raise primary
+                raise AssertionError("reached enumeration after stat injection")
+
+            def close_staging(fd):
+                attempts.append(fd)
+                real_close(fd)
+                if fail_close:
+                    raise OSError(errno.EIO, "injected late close")
+
+            try:
+                with (mock.patch.object(os, "open", side_effect=lambda *a, **k: register(real_open(*a, **k))),
+                      mock.patch.object(os, "fstat", side_effect=inspect_staging),
+                      mock.patch.object(os, "close", side_effect=close_staging),
+                      mock.patch.object(os, "listdir", side_effect=list_staging),
+                      mock.patch.object(sys, "stderr", closed_stderr)):
+                    try:
+                        module.remove_launcher_staging_directory(anchor, stage.name)
+                    except OSError as error:
+                        if error is not primary:
+                            raise AssertionError("staging cleanup lost the first failure") from error
+                    else:
+                        raise AssertionError("staging inspection fault was not reached")
+                if len(owned) != 1 or attempts != owned or witness.read_bytes() != b"keep":
+                    raise AssertionError(f"staging ownership failed: {fault} / {fail_close}")
+                real_fstat(anchor)
+            finally:
+                for fd in set(owned) - set(attempts):
+                    real_close(fd)
+finally:
+    real_close(anchor)
+PY_DIRECTORY_OWNERSHIP
 }
 
 test_validator_descendant_quiescence() {
@@ -2428,13 +2577,14 @@ def assert_no_staging(data_home: pathlib.Path) -> None:
 data_home = test_root / "second-file"
 original_create = module.create_temporary_file
 create_count = 0
+second_file_error = OSError(errno.ENOSPC, "injected second-file failure")
 
 
 def fail_second_file(*args: object, **kwargs: object) -> str:
     global create_count
     create_count += 1
     if create_count == 2:
-        raise OSError(errno.ENOSPC, "injected second-file failure")
+        raise second_file_error
     return original_create(*args, **kwargs)
 
 
@@ -2444,7 +2594,7 @@ try:
         str(data_home), launcher_target, str(test_root / "missing-icon.svg")
     )
 except OSError as error:
-    if error.errno != errno.ENOSPC:
+    if error is not second_file_error:
         raise
 else:
     raise SystemExit(1)
@@ -2491,10 +2641,11 @@ assert_no_staging(data_home)
 
 data_home = test_root / "first-write"
 original_write = module.os.write
+first_write_error = OSError(errno.ENOSPC, "injected write failure")
 
 
 def fail_first_write(_descriptor: int, _content: object) -> int:
-    raise OSError(errno.ENOSPC, "injected write failure")
+    raise first_write_error
 
 
 module.os.write = fail_first_write
@@ -2503,7 +2654,7 @@ try:
         str(data_home), launcher_target, str(test_root / "missing-icon.svg")
     )
 except OSError as error:
-    if error.errno != errno.ENOSPC:
+    if error is not first_write_error:
         raise
 else:
     raise SystemExit(1)
@@ -2594,12 +2745,16 @@ temporary_name = ".desktop-under-test"
 applications_fd = os.open(applications, module.directory_open_flags())
 original_which = module.shutil.which
 original_validator_timeout = module.VALIDATOR_TIMEOUT_SECONDS
+reaped_events: list[str] = []
 
 
 class ReapedValidator:
     pid = 424242
     stdout = None
     returncode = 0
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        reaped_events.append("spawn")
 
     @staticmethod
     def poll() -> int:
@@ -2610,13 +2765,18 @@ class ReapedValidator:
         return 0
 
 
+def observe_shutdown() -> bool:
+    reaped_events.append("shutdown")
+    return True
+
+
 original_popen = module.subprocess.Popen
 original_shutdown_requested = module.shutdown_requested
 original_killpg = module.os.killpg
 stale_group_signals: list[tuple[int, int]] = []
 module.shutil.which = lambda _name: "/already-reaped-validator"
-module.subprocess.Popen = lambda *_args, **_kwargs: ReapedValidator()
-module.shutdown_requested = lambda: True
+module.subprocess.Popen = ReapedValidator
+module.shutdown_requested = observe_shutdown
 module.os.killpg = lambda pid, sig: stale_group_signals.append((pid, sig))
 try:
     module.validate_desktop_file(applications_fd, temporary_name)
@@ -2627,6 +2787,8 @@ finally:
     module.shutil.which = original_which
 if stale_group_signals:
     raise RuntimeError("validator cleanup signaled an already-reaped process group")
+if reaped_events.count("spawn") != 1 or reaped_events[-1] != "shutdown":
+    raise RuntimeError("reaped validator admission was not exercised before the shutdown observation")
 
 timeout_marker = test_root / "validator-timeout.pid"
 timeout_validator = test_root / "validator-timeout.py"
@@ -2756,39 +2918,60 @@ def make_stage(launcher: pathlib.Path, stage_name: str) -> pathlib.Path:
 
 launcher = test_root / "different-mount"
 stage = make_stage(launcher, ".install.0123456789abcdef01234567")
-launcher_fd = os.open(launcher, module.directory_open_flags())
-parent_identity = os.fstat(launcher_fd)
+parent_identity, stage_identity = launcher.stat(), stage.stat()
+observed_roles: set[str] = set()
 original_mount_id = module.descriptor_mount_id
 
 
-def mismatched_mount_id(descriptor: int) -> int:
+def observe_mount_role(descriptor: int) -> str:
     identity = os.fstat(descriptor)
-    if (
-        identity.st_dev == parent_identity.st_dev
-        and identity.st_ino == parent_identity.st_ino
-    ):
-        return 100
-    return 101
+    if os.path.samestat(identity, parent_identity):
+        role = "parent"
+    elif os.path.samestat(identity, stage_identity):
+        role = "stage"
+    else:
+        raise AssertionError("mount observation used an unrelated descriptor")
+    observed_roles.add(role)
+    return role
 
 
+def mismatched_mount_id(descriptor: int) -> int:
+    return 100 if observe_mount_role(descriptor) == "parent" else 101
+
+
+launcher_fd = os.open(launcher, module.directory_open_flags())
 module.descriptor_mount_id = mismatched_mount_id
 try:
     module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)
+if observed_roles != {"parent", "stage"}:
+    raise AssertionError("different-mount comparison was not exercised on both directories")
 if not (stage / "launch").is_symlink():
     raise SystemExit(1)
 
 launcher = test_root / "unknown-mount"
 stage = make_stage(launcher, ".install.Ab12Cd34")
+parent_identity, stage_identity = launcher.stat(), stage.stat()
+observed_roles.clear()
+
+
+def unknown_mount_id(descriptor: int) -> None:
+    observe_mount_role(descriptor)
+    return None
+
+
 launcher_fd = os.open(launcher, module.directory_open_flags())
-module.descriptor_mount_id = lambda _descriptor: None
+module.descriptor_mount_id = unknown_mount_id
 try:
     module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)
+# Either unknown operand is sufficient to preserve the stage.
+if not observed_roles:
+    raise AssertionError("unknown-mount observation was not exercised on a fixture directory")
 if not (stage / "launch").is_symlink():
     raise SystemExit(1)
 PYTHON_STALE_MOUNTS
@@ -2800,7 +2983,8 @@ test_installer_uninstall_lifecycle() {
         bash "${COPIED_PROJECT}/install-gui.sh" uninstall
     assert_text_contains "${ASSERT_OUTPUT}" 'Launcher removed:' \
         'existing launcher removal message'
-    [[ ! -e ${DESKTOP_FILE} ]] || fail 'The desktop launcher was not removed.'
+    [[ ! -e ${DESKTOP_FILE} && ! -L ${DESKTOP_FILE} ]] \
+        || fail 'The desktop launcher was not removed.'
     [[ ! -e ${LAUNCHER_LINK} && ! -L ${LAUNCHER_LINK} ]] \
         || fail 'The stable launcher link was not removed.'
     [[ ! -e ${ICON_FILE} && ! -L ${ICON_FILE} ]] \
@@ -2838,17 +3022,21 @@ test_installer_uninstall_lifecycle() {
     assert_status 0 'uninstall cleans stale installer artifacts' \
         env XDG_DATA_HOME="${DATA_HOME}" \
         bash "${COPIED_PROJECT}/install-gui.sh" uninstall
-    [[ ! -e ${LAUNCHER_DIR}/.install.Ab12Cd34 &&
-        ! -e ${LAUNCHER_DIR}/.install.0123456789abcdef01234567 &&
-        ! -e ${LAUNCHER_DIR}/.validate.Zy98Xw76.desktop &&
-        ! -e ${LAUNCHER_DIR}/.launch.0123456789abcdef01234567.backup &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.Ab12Cd34.tmp &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.desktop &&
-        ! -e ${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.Ab12Cd34.tmp &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.tmp &&
-        ! -e ${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup ]] \
-        || fail 'An exact stale installer artifact remained.'
+    local stale_path
+    for stale_path in \
+        "${LAUNCHER_DIR}/.install.Ab12Cd34" \
+        "${LAUNCHER_DIR}/.install.0123456789abcdef01234567" \
+        "${LAUNCHER_DIR}/.validate.Zy98Xw76.desktop" \
+        "${LAUNCHER_DIR}/.launch.0123456789abcdef01234567.backup" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.Ab12Cd34.tmp" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.desktop" \
+        "${APPLICATION_DIR}/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.Ab12Cd34.tmp" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.tmp" \
+        "${DATA_HOME}/icons/hicolor/scalable/apps/.yt-dlp-aria2-downloader.0123456789abcdef01234567.backup"; do
+        [[ ! -e ${stale_path} && ! -L ${stale_path} ]] \
+            || fail "An exact stale installer artifact remained: ${stale_path}"
+    done
     local preserved_decoy
     for preserved_decoy in \
         "${LAUNCHER_DIR}/.install.personal/keep" \
@@ -2871,6 +3059,7 @@ test_installer_uninstall_lifecycle() {
 }
 
 main() {
+    test_installer_directory_descriptor_ownership
     test_installer_initial_installation
     test_installer_reinstallation
     test_installer_failure_modes

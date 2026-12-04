@@ -15,6 +15,8 @@ RUNTIME_MANAGER=${RUNTIME_MANAGER_UNDER_TEST:-${PROJECT_DIR}/runtime-manager.sh}
 readonly RUNTIME_MANAGER
 # shellcheck disable=SC1090 # Resolve the shared library from the repository root.
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck disable=SC1090 # Use the same activity-log witnesses as the other mock suites.
+source "${PROJECT_DIR}/tests/lib/mock-common.sh"
 
 TEST_ROOT=''
 HOME_DIR=''
@@ -149,7 +151,7 @@ EOF_DENO
 prepare_runtime_manager_fixture() {
     local command_name machine_arch
 
-    for command_name in bash chmod env flock grep ln mkdir mktemp python3 readlink rm stat timeout uname; do
+    for command_name in bash chmod cmp env flock grep ln mkdir mktemp python3 readlink rm stat timeout uname; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required test command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -484,10 +486,26 @@ finally:
 EOF_RUNTIME_SIGNAL_TEST
 }
 
+# Compare all five records as bytes. The here-string appends the single final LF.
+assert_runtime_attestation() {
+    local expected=$1 capture=$2 label=$3 compare_status=0
+
+    [[ -f ${capture} && ! -L ${capture} ]] || test_error "Cannot inspect ${label}."
+    {
+        cmp -s -- "${capture}" - || compare_status=$?
+    } <<<"${expected}" || test_error "Cannot prepare the expected records for ${label}."
+    case ${compare_status} in
+        0) ;;
+        1) fail "${label} differs from the five expected records" ;;
+        *) test_error "Cannot compare ${label} (status=${compare_status})." ;;
+    esac
+}
+
 test_runtime_paths_and_locking() {
     local attested_version=''
+    local curl_reference=''
     local actual_deno actual_ytdlp expected_attestation expected_ytdlp
-    local fallback_attestation lock_holder_pid lock_holder_ready
+    local fallback_status=0 lock_status=0
     local probe_count=0
     local path_status=0
 
@@ -497,15 +515,16 @@ test_runtime_paths_and_locking() {
     actual_deno=$("${runtime_env[@]}" "${RUNTIME_MANAGER}" path deno)
     [[ ${actual_deno} == "${deno_root}/2.9.5/deno" ]] || fail 'managed Deno path is incorrect'
 
-    expected_attestation=$(printf \
+    printf -v expected_attestation \
         'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
-        "${expected_ytdlp}" "${deno_root}/2.9.5/deno")
+        "${expected_ytdlp}" "${deno_root}/2.9.5/deno"
     : >"${CURL_LOG}"
     : >"${PROBE_LOG}"
-    actual_ytdlp=$("${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare require)
-    assert_equals "${expected_attestation}" "${actual_ytdlp}" \
+    curl_reference=$(capture_empty_mock_logs "${CURL_LOG}")
+    "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare require >"${TEST_ROOT}/prepare-require.stdout"
+    assert_runtime_attestation "${expected_attestation}" "${TEST_ROOT}/prepare-require.stdout" \
         'strict runtime preparation attestation'
-    [[ ! -s ${CURL_LOG} ]] || fail 'prepare require invoked the network'
+    assert_mock_logs_stayed_empty "${curl_reference}" 'prepare require invoked the network' "${CURL_LOG}"
     probe_count=$(grep -Fxc -- 'yt-dlp:--version' "${PROBE_LOG}") \
         || probe_count=0
     assert_equals 1 "${probe_count}" \
@@ -536,45 +555,46 @@ test_runtime_paths_and_locking() {
 
     # Read-only lookups must not wait behind an updater because current is an
     # atomically published symlink.
-    lock_holder_ready="${TEST_ROOT}/lock-holder-ready"
+    [[ -f ${runtime_root}/update.lock && ! -L ${runtime_root}/update.lock ]] \
+        || test_error 'Cannot open the fixture runtime update lock.'
+    # This shell owns the lock until both calls finish. Each managed process closes its copy.
     (
-        exec 9>>"${runtime_root}/update.lock"
-        flock --exclusive 9
-        : >"${lock_holder_ready}"
-        exec sleep 6
-    ) &
-    lock_holder_pid=$!
-    for _ in {1..250}; do
-        [[ -e ${lock_holder_ready} ]] && break
-        kill -0 -- "${lock_holder_pid}" 2>/dev/null \
-            || fail 'lock holder exited before publishing readiness'
-        sleep 0.02
-    done
-    [[ -e ${lock_holder_ready} ]] || fail 'lock holder did not start within 5 seconds'
-    timeout 2s "${runtime_env[@]}" "${RUNTIME_MANAGER}" path yt-dlp >/dev/null \
-        || path_status=$?
-    ((path_status == 0)) \
-        || fail "runtime path lookup failed under the 2s deadline (status=${path_status})"
+        [[ ${runtime_root}/update.lock -ef /proc/self/fd/9 && ! -L ${runtime_root}/update.lock ]] \
+            || test_error 'The fixture runtime update lock changed before acquisition.'
+        flock --exclusive --wait 5 --conflict-exit-code 75 9 || lock_status=$?
+        case ${lock_status} in
+            0) ;;
+            75) fail 'lock holder did not acquire the update lock within 5 seconds' ;;
+            *) test_error "Cannot acquire the fixture runtime update lock (status=${lock_status})." ;;
+        esac
+        actual_ytdlp=$(timeout 2s "${runtime_env[@]}" "${RUNTIME_MANAGER}" path yt-dlp 9>&-) \
+            || path_status=$?
+        ((path_status == 0)) \
+            || fail "runtime path lookup failed under the 2s deadline (status=${path_status})"
+        [[ ${actual_ytdlp} == "${expected_ytdlp}" ]] || fail 'runtime path lookup under lock returned an unexpected path'
 
-    # update has a bounded lock wait. With valid active runtimes it must fall back
-    # to those verified runtimes instead of failing the application launch.
-    fallback_attestation=$(
-        "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare update \
-            2>"${TEST_ROOT}/lock-fallback.err"
-    ) || fail 'prepare update did not fall back to active runtimes during lock contention'
-    assert_equals "${expected_attestation}" "${fallback_attestation}" \
-        'lock-contention runtime preparation attestation'
-    grep -Fq -- 'another runtime update is in progress' "${TEST_ROOT}/lock-fallback.err" \
-        || fail 'lock-contention fallback diagnostic is missing'
-    kill -TERM -- "${lock_holder_pid}" 2>/dev/null || true
-    wait "${lock_holder_pid}" 2>/dev/null || true
+        # A contended update must use the active validated pair without starting an update.
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare update 9>&- \
+            >"${TEST_ROOT}/prepare-update.stdout" 2>"${TEST_ROOT}/lock-fallback.err" || fallback_status=$?
+        ((fallback_status == 0)) || fail "prepare update failed during lock contention (status=${fallback_status})"
+        assert_runtime_attestation "${expected_attestation}" "${TEST_ROOT}/prepare-update.stdout" \
+            'lock-contention runtime preparation attestation' 9>&-
+        assert_mock_logs_stayed_empty "${curl_reference}" \
+            'runtime rollback, path lookup or lock-contention fallback invoked the network' "${CURL_LOG}" 9>&-
+        grep -Fq -- 'another runtime update is in progress' "${TEST_ROOT}/lock-fallback.err" 9>&- \
+            || fail 'lock-contention fallback diagnostic is missing'
+        [[ ${runtime_root}/update.lock -ef /proc/self/fd/9 && ! -L ${runtime_root}/update.lock ]] \
+            || test_error 'The fixture runtime update lock changed during preparation.'
+    ) 9<"${runtime_root}/update.lock"
 
-    if ! (
-        exec 9>>"${runtime_root}/update.lock"
-        flock --exclusive --nonblock 9
-    ); then
-        fail 'runtime update lock remained held after the lock holder stopped'
-    fi
+    (
+        flock --exclusive --nonblock --conflict-exit-code 75 9 || lock_status=$?
+        case ${lock_status} in
+            0) ;;
+            75) fail 'runtime update lock remained held after the lock holder stopped' ;;
+            *) test_error "Cannot verify release of the runtime update lock (status=${lock_status})." ;;
+        esac
+    ) 9<"${runtime_root}/update.lock"
 }
 
 test_runtime_offline_and_rollback() {
