@@ -1635,7 +1635,7 @@ def read_worker(output, label, scenario, campaign, source, leaf, code):
         validate_process_observation(terminal)
         require(terminal['terminal_populated'] is False and terminal['live'] == {} and
                 not terminal['url_in_argv'] and type(terminal['argv_exit_gaps']) is int and
-                terminal['argv_exit_gaps'] >= 0 and all(terminal[key] == row[key]
+                terminal['argv_exit_gaps'] >= 0 and all(terminal[key] is row[key]
                 for key in ('result_published', 'result_discovered')), 'Invalid exported terminal evidence')
         return row
     errors = summary['errors']
@@ -2514,7 +2514,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             require(saved['scope_label'] == label and saved['terminal_populated'] is False and
                     saved['live'] == {} and not saved['url_in_argv'] and
                     type(saved['argv_exit_gaps']) is int and saved['argv_exit_gaps'] >= 0 and
-                    all(saved[key] == row[key] for key in ('result_published', 'result_discovered')),
+                    all(saved[key] is row[key] for key in ('result_published', 'result_discovered')),
                     'Invalid saved terminal evidence')
         require(source_identity() == identity, 'Candidate source changed during qualification')
         passed = True

@@ -522,6 +522,10 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             nonlocal final_write_failed
             if case in ('final-url-write', 'final-live-write') and path.name == 'success.final-before-rescue.json':
                 raise OSError(errno.EIO, 'synthetic terminal evidence failure')
+            if case == 'saved-publication-number' and path.name == 'cancel-ffmpeg.final-before-rescue.json':
+                value = dict(value, result_published=0)
+            if case == 'saved-discovery-number' and path.name == 'success.final-before-rescue.json':
+                value = dict(value, result_discovered=1)
             result = real_write_json(path, value)
             if (case == 'export-final-write' and path == exported / 'summary.json' and
                     isinstance(value, dict) and value.get('passed') is True and not final_write_failed):
@@ -660,6 +664,12 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
         return trace
 
     def returned(frame, what, value):
+        if (case in ('saved-publication-number', 'saved-discovery-number') and what == 'call'
+                and frame.f_code.co_qualname == 'main.<locals>.record_failure'
+                and Path(frame.f_code.co_filename) == target and frame.f_locals['phase'] == 'Scenario qualification failed.'):
+            error = frame.f_locals['error']
+            note('saved-result-refusal', expected=type(error) is ValueError and
+                 error.args == ('Invalid saved terminal evidence',))
         if (remux_fault and what == 'call' and frame.f_code.co_qualname == 'main.<locals>.record_failure'
                 and Path(frame.f_code.co_filename) == target and frame.f_locals['phase'] == 'Scenario qualification failed.'):
             first, cause = current['first_remux_wrapper']

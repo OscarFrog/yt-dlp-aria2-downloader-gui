@@ -806,6 +806,38 @@ class IsolatedCampaignTests(unittest.TestCase):
                     self.assertEqual(launches, labels[:1])
                     self.assertEqual([row['verdict'] for row in summary['trials']], ['failed'] + ['unexecuted'] * 17)
 
+    def test_worker_accepts_only_boolean_terminal_publication_and_discovery(self):
+        leaf = dict(device=3, members=5, events=7)
+        source = {'fixture.py': dict(mode=420, sha256='a' * 64)}
+        campaign = 'b' * 32
+        for scenario in ('success', 'signal-entry'):
+            row = evidence(scenario)
+            with tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary)
+                for item in row['events']:
+                    if 'screenshot' in item:
+                        pixels = b'P6\n1 1\n255\n' + bytes(3)
+                        (output / item['screenshot']).write_bytes(pixels)
+                        item['screenshot_sha256'] = hashlib.sha256(pixels).hexdigest()
+                CHECK.write_json(output / 'summary.json', dict(scope='trial', schema=1, passed=True, errors=[],
+                                                               failure=None, scenarios=[row]))
+                CHECK.write_json(output / 'trial-identity.json', dict(label=scenario, campaign=campaign, leaf=leaf,
+                                 pid_namespace=Path('/proc/self/ns/pid').stat().st_ino + 1))
+                CHECK.write_json(output / 'source-identity.json', source)
+                state = dict(scope_label=scenario, monotonic_ns=row['exit_ns'], live={}, zombies=[], url_in_argv=[],
+                             terminal_populated=False, argv_exit_gaps=0, result_discovered=row['result_discovered'],
+                             result_published=row['result_published'])
+                path = output / (scenario + '.final-before-rescue.json')
+                args = (output, scenario, scenario, campaign, source, leaf, 0)
+                CHECK.write_json(path, state)
+                self.assertEqual(CHECK.read_worker(*args), row)
+                for field in ('result_published', 'result_discovered'):
+                    for number in (int(state[field]), float(state[field])):
+                        with self.subTest(scenario=scenario, field=field, wire_type=type(number).__name__):
+                            CHECK.write_json(path, {**state, field: number})
+                            with self.assertRaisesRegex(ValueError, '^Invalid exported terminal evidence$'):
+                                CHECK.read_worker(*args)
+
     def test_failure_requires_authentic_output_and_pre_rescue_observation(self):
         label = 'error'
         campaign = 'a' * 32
@@ -4928,6 +4960,23 @@ class TerminalVerdictTests(unittest.TestCase):
         with self.assertRaises(module.ObservationError) as repeated:
             observer.sample()
         self.assertIs(repeated.exception, refused)
+
+    def test_saved_result_flags_preserve_their_json_boolean_type(self):
+        for case, label, field, number in (('saved-publication-number', 'cancel-ffmpeg', 'result_published', 0),
+                                           ('saved-discovery-number', 'success', 'result_discovered', 1)):
+            with self.subTest(case=case):
+                outcome = self.run_terminal('zenity', case)
+                saved = outcome['artifacts'][f'private/{label}.final-before-rescue.json']
+                self.assertIs(type(saved[field]), int)
+                self.assertEqual(saved[field], number)
+                summary = outcome['artifacts']['private/summary.json']
+                row = next(item for item in summary['scenarios'] if item['label'] == label)
+                self.assertIs(row[field], bool(number))
+                self.assertEqual(len(summary['scenarios']), 18)
+                self.assertEqual([event for event in outcome['events'] if event['kind'] == 'saved-result-refusal'],
+                                 [dict(kind='saved-result-refusal', expected=True)])
+                self.assert_terminal_verdict(outcome, False)
+                self.assertEqual(summary['errors'][0], dict(phase='Scenario qualification failed.', category='ValueError'))
 
     def test_zenity_complete_program_terminal_matrix(self):
         for case in ('clean', 'final-live', 'final-url', 'earlier-url', 'eacces', 'eio',
