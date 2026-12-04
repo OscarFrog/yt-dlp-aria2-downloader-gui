@@ -7,6 +7,8 @@ production engine. All network media are synthetic and served on loopback.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import copy
 from decimal import Decimal, localcontext
 import errno
@@ -41,6 +43,76 @@ track_spec.loader.exec_module(TRACKS)
 REAL_TOOLS = "--real-tools" in sys.argv
 if REAL_TOOLS:
     sys.argv.remove("--real-tools")
+
+
+def fixture_probe_options(arguments: list[str], path: Path) -> dict[str, list[str]]:
+    """Parse only the FFprobe options used by these packet and stream fixtures."""
+    options: dict[str, list[str]] = {}
+    inputs: list[str] = []
+    words = iter(arguments)
+    for word in words:
+        if word in ("-show_streams", "-show_format", "-show_packets"):
+            options.setdefault(word, [])
+        elif word in ("-i", "-select_streams", "-read_intervals", "-show_entries", "-show_data_hash"):
+            value = next(words, None)
+            if value is None:
+                raise AssertionError("FFprobe fixture received an option without a value")
+            if word == "-i":
+                inputs.append(value)
+            else:
+                options.setdefault(word, []).append(value)
+        elif word.startswith("-"):
+            raise AssertionError("Unsupported option in FFprobe fixture request")
+        else:
+            inputs.append(word)
+    if inputs != [str(path)]:
+        raise AssertionError("FFprobe fixture received a different input")
+    return options
+
+
+def check_fixture_probe_fields(options: dict[str, list[str]], section: str, rows: list[dict]) -> None:
+    """Check that the requested section can supply this fixture's flat fields."""
+    selections = [selection.partition("=") for expression in options.get("-show_entries", [])
+                  for selection in expression.split(":") if selection.partition("=")[0] == section]
+    if not selections and "-show_" + section + "s" not in options:
+        raise AssertionError("FFprobe fixture received a different query")
+    if selections and all(separator for _, separator, _ in selections):
+        keys = {key for _, _, fields in selections for key in fields.split(",")}
+        if any(row.keys() - keys for row in rows):
+            raise AssertionError("FFprobe fixture would supply an unselected field")
+    if any("data_hash" in row for row in rows):
+        if [value.lower() for value in options.get("-show_data_hash", [])] != ["sha256"]:
+            raise AssertionError("FFprobe fixture would supply an unrequested SHA-256")
+
+
+@contextmanager
+def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> Iterator[None]:
+    """Supply each synthetic response for its declared query and require all expected reads."""
+    pending = list(replies)
+
+    def answer(arguments: list[str]) -> dict:
+        if not pending:
+            raise AssertionError("Unexpected additional FFprobe fixture request")
+        index, interval, payload = pending[0]
+        options = fixture_probe_options(arguments, path)
+        if options.get("-select_streams", []) != ([] if index is None else [str(index)]):
+            raise AssertionError("FFprobe fixture received a different stream")
+        windows = options.get("-read_intervals", [])
+        if interval is None:
+            valid_window = not windows
+        else:
+            valid_window = len(windows) == 1 and re.fullmatch(interval, windows[0]) is not None
+        if not valid_window:
+            raise AssertionError("FFprobe fixture received a different time window")
+        section = "stream" if index is None else "packet"
+        check_fixture_probe_fields(options, section, payload[section + "s"])
+        pending.pop(0)
+        return payload
+
+    with mock.patch.object(MEDIA, "run_probe", side_effect=answer):
+        yield
+    if pending:
+        raise AssertionError("Expected FFprobe fixture request was never reached")
 
 
 def expected_fixture() -> dict:
@@ -226,8 +298,11 @@ class SubtitleReferenceTests(unittest.TestCase):
         real_rmdir = os.rmdir
         for corrupt, cleanup_error in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(corrupt=corrupt, cleanup_error=cleanup_error):
-                streams = probe_fixture()["streams"]
-                streams[2]["codec_name"] = "subrip"
+                streams = [
+                    {"index": 0, "codec_type": "video"},
+                    {"index": 1, "codec_type": "audio"},
+                    {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
+                ]
                 outputs = []
                 refusals = []
 
@@ -250,8 +325,9 @@ class SubtitleReferenceTests(unittest.TestCase):
                         raise OSError(errno.EIO, "private fixture marker")
                     return real_rmdir(path, *args, **kwargs)
 
-                with (mock.patch.object(MEDIA, "run_probe", side_effect=[
-                          {"streams": streams}, {"packets": [{"size": 1}]}]),
+                with (fixture_probe(source,
+                          (None, None, {"streams": streams}),
+                          (streams[2]["index"], r"%\+#0*1", {"packets": [{"size": 1}]})),
                       mock.patch.object(MEDIA, "stream_evidence", return_value={}),
                       mock.patch.object(MEDIA, "run_media_tool", side_effect=extract),
                       mock.patch.object(os, "rmdir", side_effect=rmdir)):
@@ -774,7 +850,9 @@ class MediaValidationTests(unittest.TestCase):
         head = [dict(pts_time="0", dts_time="0", size="40")]
 
         def observe(stream, packets, duration):
-            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": packets}, {"packets": head})):
+            with fixture_probe(Path("fixture"),
+                    (stream["index"], r"(?:0+(?:\.0+)?)?%", {"packets": packets}),
+                    (stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head})):
                 return MEDIA.stream_evidence(Path("fixture"), dict(stream, duration=duration), {}, Decimal(duration))
 
         old = copy.deepcopy(tail)
@@ -855,22 +933,26 @@ class MediaValidationTests(unittest.TestCase):
     def test_packet_clock_evidence_requires_whole_bytes(self) -> None:
         valid = {"pts_time": "1", "dts_time": "1", "size": "40"}
         empty = dict(valid, pts_time="0", size="0")
-        stream = {"index": 0, "duration": "1"}
+        stream = {"index": 7, "duration": "1"}
 
-        def observe(tail, head):
-            with mock.patch.object(MEDIA, "run_probe", side_effect=({"packets": tail}, {"packets": head})):
-                return MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
+        def samples(tail, head):
+            replies = [(stream["index"], r"(?:0+(?:\.0+)?)?%", {"packets": tail})]
+            if head is not None:
+                replies.append((stream["index"], r"%\+0*5(?:\.0+)?", {"packets": head}))
+            return fixture_probe(Path("fixture"), *replies)
 
-        evidence = observe([empty, valid], [empty, valid])
+        with samples([empty, valid], [empty, valid]):
+            evidence = MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
         self.assertEqual(evidence["count"], 1)
         self.assertEqual(evidence["first_pts_time"], "1")
         self.assertEqual(evidence["head_timestamps"], [{"pts": "1", "dts": "1"}])
         self.assertEqual(evidence["terminal_packet"]["size"], "40")
         for invalid in (True, "0.5", None, "2147483648"):
             malformed = dict(valid, size=invalid)
-            for tail, head in (([valid, malformed], [valid]), ([valid], [valid, malformed])):
-                with self.subTest(value=invalid), self.assertRaisesRegex(MEDIA.MediaError, "byte count"):
-                    observe(tail, head)
+            for tail, head in (([valid, malformed], None), ([valid], [valid, malformed])):
+                with (self.subTest(value=invalid, bad_tail=head is None), samples(tail, head),
+                      self.assertRaisesRegex(MEDIA.MediaError, "byte count")):
+                    MEDIA.stream_evidence(Path("fixture"), stream, {}, Decimal("1"))
 
     def test_aac_partial_terminal_duration_can_remain_unchanged(self) -> None:
         original = {"index": 0, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "time_base": "1/44100"}
