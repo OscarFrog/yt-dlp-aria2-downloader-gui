@@ -2384,8 +2384,10 @@ loop after the first signal handler returns, so a second INT tests escalation
 instead of signal coalescing while an instrumented handler is still active.
 Uncertain-stop fixtures publish their first escalation
 observation once, so retries cannot truncate a witness while it is being read.
-The runtime contention fixture uses exec for its lock-holding sleep: the waited
-PID owns the descriptor whose lifetime the assertion measures.
+The runtime contention fixture holds the update lock in a foreground subshell.
+The read-only lookup has a two-second deadline. Both the lookup and the
+contended update close the fixture's lock descriptor before execution. The
+test verifies that it can acquire the lock again after the subshell exits.
 Session-leader retirement additionally requires two complete
 quiescent inventories of its other members. A running,
 missing or unreadable thread, or changed task inventory, must also refuse KILL.
