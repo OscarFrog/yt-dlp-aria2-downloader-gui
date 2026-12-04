@@ -103,6 +103,87 @@ sys.exit(72)
         self.assertEqual(existed, 'False')
         self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_aria2_http_request_preserves_transfer_and_cleanup_errors(self):
+        import io
+        from unittest import mock
+
+        source = (SOURCE_ROOT / "tests/aria2-real-behavior-integration.sh").read_text(encoding="utf-8")
+        marker = "<<'PY_SERVER'\n"
+        self.assertEqual(source.count(marker), 1)
+        body, end, _ = source.split(marker)[1].partition("\nPY_SERVER\n")
+        self.assertTrue(end)
+        # Load the request handler and its real helpers without starting the listener.
+        setup, serve, _ = body.partition("\nwith Server(")
+        self.assertTrue(serve)
+        payload = b"fixture-media"
+        (self.base / "media.mp4").write_bytes(payload)
+        argv = ["server.py", str(self.base), str(self.base / "port"), str(self.base / "log"), str(self.base / "active")]
+        server = {}
+        with mock.patch.object(sys, "argv", argv):
+            exec(compile(setup, "aria2-http-fixture", "exec"), server)
+        log, activity = server["write_log"], server["set_activity"]
+
+        for case in ("complete", "disconnect", "end-fails", "transfer-and-both-cleanups-fail"):
+            with self.subTest(case=case), io.BytesIO(payload) as media, io.BytesIO() as wire:
+                first = KeyboardInterrupt("private transfer detail")
+                second = OSError(errno.ENOSPC, "private end-record detail")
+                third = OSError(errno.EACCES, "private activity detail")
+                events = []
+                fails_transfer = case == "transfer-and-both-cleanups-fail"
+
+                def record(*fields):
+                    events.append(fields[0])
+                    log(*fields)
+                    if fields[0] == "END":
+                        self.assertEqual(fields[1:], ("/no-range/media.mp4", "-", 200,
+                            len(payload) if case in ("complete", "end-fails") else 0,
+                            int(case in ("complete", "end-fails"))))
+                        if fails_transfer or case == "end-fails":
+                            raise second
+
+                def active(delta):
+                    events.append(delta)
+                    activity(delta)
+                    if delta == -1 and fails_transfer:
+                        raise third
+
+                def write(data):
+                    if data == payload:
+                        events.append("transfer")
+                        if fails_transfer:
+                            raise first
+                        if case == "disconnect":
+                            raise BrokenPipeError(errno.EPIPE, "controlled disconnect")
+                    return wire.write(data)
+
+                handler = server["Handler"].__new__(server["Handler"])
+                handler.command, handler.path = "GET", "/no-range/media.mp4"
+                handler.request_version, handler.requestline = "HTTP/1.1", "GET /no-range/media.mp4 HTTP/1.1"
+                handler.headers = {}
+                handler.wfile = mock.Mock(wraps=wire)
+                handler.wfile.write.side_effect = write
+                path = mock.Mock()
+                path.open.return_value = media
+                with mock.patch.dict(server, write_log=record, set_activity=active, media_path=path):
+                    if fails_transfer or case == "end-fails":
+                        with self.assertRaises((KeyboardInterrupt, OSError)) as caught:
+                            handler.do_GET()
+                        self.assertIs(caught.exception, first if fails_transfer else second)
+                        self.assertEqual(getattr(caught.exception, "__notes__", []), [
+                            f"request end record also failed (errno={errno.ENOSPC})",
+                            f"request activity update also failed (errno={errno.EACCES})",
+                        ] if fails_transfer else [])
+                    else:
+                        self.assertIsNone(handler.do_GET())
+                self.assertEqual(events, [1, "REQ", "transfer", "END", -1])
+                path.open.assert_called_once_with("rb")
+                self.assertTrue(media.closed)
+                headers, delimiter, response = wire.getvalue().partition(b"\r\n\r\n")
+                self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+                self.assertTrue(delimiter)
+                self.assertEqual(response, payload if case in ("complete", "end-fails") else b"")
+                self.assertEqual((self.base / "active").read_bytes(), b"0\n")
+
     def test_numeric_admissions_reject_non_ascii_digits_before_the_test_action(self):
         binary = self.base / 'numeric-bin'
         binary.mkdir()

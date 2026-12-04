@@ -433,6 +433,7 @@ prepare_aria2_behavior_fixtures() {
     : >"${SERVER_LOG}"
 
     cat >"${TEST_ROOT}/server.py" <<'PY_SERVER'
+from contextlib import contextmanager
 import http.server
 import os
 import pathlib
@@ -453,6 +454,25 @@ log_lock = threading.Lock()
 activity_lock = threading.Lock()
 active_requests = 0
 range_re = re.compile(r"^bytes=(\d+)-(\d*)$")
+
+@contextmanager
+def finish_request(phase, publish):
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            publish()
+        except BaseException as secondary:
+            try:
+                code = secondary.errno if isinstance(secondary, OSError) else None
+                code = code if type(code) is int and 0 < code <= 4095 else None
+                primary.add_note(f"{phase} also failed (errno={code})")
+            except BaseException:
+                # A diagnostic failure cannot replace the request failure.
+                pass
+        raise
+    else:
+        publish()
 
 def write_log(*fields):
     line = "|".join(str(field).replace("\n", " ") for field in fields) + "\n"
@@ -568,36 +588,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sent = 0
         complete = 0
         throttle = parsed.query == "resume=1"
-        try:
-            with media_path.open("rb") as handle:
-                handle.seek(start)
-                remaining = end - start + 1
-                while remaining:
-                    chunk = handle.read(min(32768, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-                    sent += len(chunk)
-                    remaining -= len(chunk)
-                    if throttle:
-                        # Allow the first range to complete ahead of the other
-                        # split connections so cancellation occurs after at
-                        # least one persisted aria2 piece, not at an arbitrary
-                        # wall-clock instant.
-                        time.sleep(0.01 if start == 0 else 0.08)
-            complete = int(sent == end - start + 1)
-        except (BrokenPipeError, ConnectionResetError):
-            complete = 0
-        finally:
+
+        def record_end():
             write_log("END", parsed.path, range_header, status, sent, complete)
+
+        with finish_request("request end record", record_end):
+            try:
+                with media_path.open("rb") as handle:
+                    handle.seek(start)
+                    remaining = end - start + 1
+                    while remaining:
+                        chunk = handle.read(min(32768, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        sent += len(chunk)
+                        remaining -= len(chunk)
+                        if throttle:
+                            # Allow the first range to complete ahead of the other
+                            # split connections so cancellation occurs after at
+                            # least one persisted aria2 piece, not at an arbitrary
+                            # wall-clock instant.
+                            time.sleep(0.01 if start == 0 else 0.08)
+                complete = int(sent == end - start + 1)
+            except (BrokenPipeError, ConnectionResetError):
+                complete = 0
 
     def _dispatch(self):
         set_activity(+1)
-        try:
+        with finish_request("request activity update", lambda: set_activity(-1)):
             self._dispatch_inner()
-        finally:
-            set_activity(-1)
 
     def _dispatch_inner(self):
         parsed = urllib.parse.urlsplit(self.path)
