@@ -3113,10 +3113,25 @@ def run_case(control, wanted, status=7, stat_steps=()):
                     wanted_op = {'group-open-error':'pidfd_open', 'poll-error':'pidfd_poll', 'poll-and-close':'pidfd_poll',
                                  'close-error':'pidfd_close', 'poll-unexpected':'pidfd_poll', 'unbound-fd':'fdinfo_identity'}[control]
                     assert initial['evidence_error']['operation'] == wanted_op
-                if control in ('close-error', 'poll-and-close', 'expiry-and-close'):
+                if control in ('close-error', 'poll-and-close', 'expiry-and-close', 'cleanup-close-error'):
                     assert len(closes) == 1
-                if control in ('poll-and-close', 'expiry-and-close'):
-                    assert 'PRE_ENV_SECONDARY ' in err.getvalue() and '"operation": "pidfd_close"' in err.getvalue()
+                if control in ('poll-and-close', 'expiry-and-close', 'cleanup-close-error'):
+                    # The primary report may describe the same close. Check
+                    # the separate record produced by the one injected EIO.
+                    prefix = 'PRE_ENV_SECONDARY '
+                    secondary = [line.removeprefix(prefix) for line in err.getvalue().splitlines()
+                                 if line.startswith(prefix)]
+                    assert len(secondary) == 1, (control, 'expected one secondary close diagnostic')
+                    def unique_fields(pairs):
+                        fields = dict(pairs)
+                        assert len(fields) == len(pairs), (control, 'duplicate secondary close diagnostic field')
+                        return fields
+
+                    detail = json.loads(secondary[0], object_pairs_hook=unique_fields)
+                    operation = 'cleanup_close' if control == 'cleanup-close-error' else 'pidfd_close'
+                    assert (isinstance(detail, dict) and detail.get('operation') == operation
+                            and type(detail.get('errno')) is int and detail['errno'] == errno.EIO), (
+                                control, 'unexpected secondary close diagnostic')
                 if control in ('anchor-eio', 'anchor-lost', 'absence-eperm'):
                     detail = initial['evidence_error']
                     if control == 'anchor-lost':
@@ -3148,8 +3163,6 @@ def run_case(control, wanted, status=7, stat_steps=()):
                                and x.get('errno') == errno.ENOENT for x in reports[-1]['limits'])
                 if control in ('expired-cleanup-130', 'capture-error', 'cleanup-root-missing'):
                     assert reports[-1]['phase'] == 'known-identities-stopped', (control, reports[-1]['phase'])
-                if control == 'cleanup-close-error':
-                    assert len(closes) == 1 and 'cleanup_close' in err.getvalue()
                 if control == 'read-close-failure':
                     assert (initial['operation'], initial['errno']) == ('stat_read', errno.ESRCH)
                     assert (initial['secondary']['operation'], initial['secondary']['errno']) == ('stat_close', errno.EIO)
