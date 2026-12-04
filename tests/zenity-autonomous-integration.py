@@ -897,15 +897,22 @@ class IsolatedCampaignTests(unittest.TestCase):
 class PlatformAdmissionTests(unittest.TestCase):
     def test_graphical_protocol_platforms(self):
         manual = PROJECT / 'tests/zenity-real-session-qualification.sh'
+        binary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='platform-probe-')))
+        rpm = binary / 'rpm'
+        rpm.write_text("""#!/bin/bash
+[[ $# == 2 && $1 == --eval && $2 == '%{_arch}' ]] || exit 64
+printf 'queried' >"$PROBE_RPM_RECEIPT" || exit 92
+printf '%s\\n' "$PROBE_RPM_ARCH" || exit 93
+exit "$PROBE_RPM_STATUS"
+""", encoding='ascii')
+        rpm.chmod(0o700)
         # Supply OS metadata only at the manual harness's trusted read. Stop at
         # its first fixture allocation so an admitted case cannot open a dialog.
-        probe = '''
+        probe = r'''
 release_id=$2
 release_version=$3
 probe_machine=$4
-probe_rpm_arch=$5
-uname() { [[ $1 == -m ]] && printf '%s\n' "${probe_machine}"; }
-rpm() { [[ $* == '--eval %{_arch}' ]] && printf '%s\n' "${probe_rpm_arch}"; }
+uname() { [[ $# == 1 && $1 == -m ]] && printf '%s\n' "${probe_machine}"; }
 source() {
     [[ $1 == /etc/os-release ]] || return 1
     ID=$release_id
@@ -915,21 +922,36 @@ zenity() { return 1; }
 mktemp() { return 75; }
 builtin source "$1" success
 '''
-        for distro, version, machine, rpm_arch, admitted in (
-                ('fedora', '44', 'x86_64', 'x86_64', False), ('fedora', '45', 'x86_64', 'x86_64', True), ('ubuntu', '24.04', 'x86_64', 'x86_64', False),
-                ('fedora', '43', 'x86_64', 'x86_64', False), ('fedora', '46', 'x86_64', 'x86_64', False), ('ubuntu', '24.10', 'x86_64', 'x86_64', False),
-                ('debian', '45', 'x86_64', 'x86_64', False), ('ubuntu', '45', 'x86_64', 'x86_64', False), ('fedora', '', 'x86_64', 'x86_64', False),
-                ('fedora', '45', 'unsupported', 'x86_64', False), ('fedora', '45', 'x86_64', 'unsupported', False)):
-            with self.subTest(route='autonomous', distro=distro, version=version, machine=machine, rpm_arch=rpm_arch):
+        cases = (
+            ('fedora', '44', 'x86_64', 'x86_64', 0, False),
+            ('fedora', '45', 'x86_64', 'x86_64', 0, True),
+            ('ubuntu', '24.04', 'x86_64', 'x86_64', 0, False),
+            ('fedora', '43', 'x86_64', 'x86_64', 0, False),
+            ('fedora', '46', 'x86_64', 'x86_64', 0, False),
+            ('ubuntu', '24.10', 'x86_64', 'x86_64', 0, False),
+            ('debian', '45', 'x86_64', 'x86_64', 0, False),
+            ('ubuntu', '45', 'x86_64', 'x86_64', 0, False),
+            ('fedora', '', 'x86_64', 'x86_64', 0, False),
+            ('fedora', '45', 'unsupported', 'x86_64', 0, False),
+            ('fedora', '45', 'x86_64', 'unsupported', 0, False),
+            ('fedora', '45', 'x86_64', 'x86_64', 37, False),
+        )
+        for index, (distro, version, machine, rpm_arch, rpm_status, admitted) in enumerate(cases):
+            env = dict(PATH=str(binary) + os.pathsep + os.defpath, PROBE_RPM_ARCH=rpm_arch,
+                       PROBE_RPM_STATUS=str(rpm_status))
+            uses_rpm = (distro, version, machine) == ('fedora', '45', 'x86_64')
+            with self.subTest(route='autonomous', distro=distro, version=version, machine=machine,
+                              rpm_arch=rpm_arch, rpm_status=rpm_status):
+                receipt = binary / f'autonomous-{index}'
                 metadata = f'ID={distro}\nVERSION_ID="{version}"\n'
                 # Stop at source identity, immediately after platform admission.
                 with tempfile.TemporaryDirectory() as root, \
+                        mock.patch.dict(os.environ, dict(env, PROBE_RPM_RECEIPT=str(receipt))), \
                         mock.patch.object(sys, 'argv', [str(DRIVER)]), \
                         mock.patch.object(CHECK.tempfile, 'mkdtemp', return_value=root), \
                         mock.patch.object(CHECK, 'trial_admissions', return_value={}), \
                         mock.patch.object(Path, 'read_text', autospec=True, return_value=metadata) as read, \
                         mock.patch.object(CHECK.os, 'uname', return_value=mock.Mock(machine=machine)), \
-                        mock.patch.object(CHECK.subprocess, 'run', return_value=mock.Mock(stdout=rpm_arch)), \
                         mock.patch.object(CHECK, 'source_identity', side_effect=RuntimeError) as identity, \
                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     umask = os.umask(0o077)
@@ -939,11 +961,17 @@ builtin source "$1" success
                         os.umask(umask)
                     read.assert_called_once_with(Path('/etc/os-release'))
                     self.assertEqual(identity.call_count, int(admitted))
-            with self.subTest(route='manual', distro=distro, version=version, machine=machine, rpm_arch=rpm_arch):
-                result = subprocess.run(['bash', '-c', probe, 'bash', str(manual), distro, version, machine, rpm_arch],
-                                        env={'PATH': os.defpath, 'DISPLAY': ':fixture'}, capture_output=True,
-                                        text=True, timeout=5)
+                if uses_rpm:
+                    self.assertEqual(receipt.read_bytes(), b'queried')
+            with self.subTest(route='manual', distro=distro, version=version, machine=machine,
+                              rpm_arch=rpm_arch, rpm_status=rpm_status):
+                receipt = binary / f'manual-{index}'
+                result = subprocess.run(['bash', '-c', probe, 'bash', str(manual), distro, version, machine],
+                                        env=dict(env, DISPLAY=':fixture', PROBE_RPM_RECEIPT=str(receipt)),
+                                        capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 75 if admitted else 65, result.stderr)
+                if uses_rpm:
+                    self.assertEqual(receipt.read_bytes(), b'queried')
                 if not admitted:
                     self.assertIn('real Zenity qualification requires Fedora', result.stderr)
 
