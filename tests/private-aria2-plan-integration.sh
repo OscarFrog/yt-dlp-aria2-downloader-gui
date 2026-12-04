@@ -49,6 +49,48 @@ new_case() {
     chmod 700 -- "${STAGING_DIR}"
 }
 
+# Check the two names in the caller's private plan directory without following
+# their terminal links. A failed observation cannot establish their absence.
+assert_no_transfer_artifacts() {
+    (($# == 1)) || test_error 'assert_no_transfer_artifacts requires one assertion label.'
+    local label=$1 observation='' status=0
+    observation=$(
+        python3 -IB - "${PRIVATE_DIR}" "${ARIA2_INPUT##*/}" "${MANIFEST##*/}" 2>/dev/null <<'PY_ARTIFACT_NAMES'
+import os
+import sys
+
+present = False
+incomplete = False
+try:
+    directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in sys.argv[2:]:
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                incomplete = True
+            else:
+                present = True
+    finally:
+        os.close(directory)
+except OSError:
+    incomplete = True
+print("present" if present else "absent")
+sys.exit(2 if incomplete else 0)
+PY_ARTIFACT_NAMES
+    ) || status=$?
+    if ((status != 0)); then
+        printf '%s\n' 'TEST ERROR: Cannot inspect the private plan artifact directory.' >&2
+    fi
+    case ${observation} in
+        present) fail "${label}" ;;
+        absent) ((status == 0)) || exit 2 ;;
+        *) test_error 'Invalid private plan artifact observation.' ;;
+    esac
+}
+
 write_single_plan() {
     local url=$1
     local filename=$2
@@ -575,7 +617,7 @@ PY_UNREPRESENTABLE
 
     assert_status 65 'unrepresentable metadata remains rejected by direct build' run_build
     assert_text_contains "${ASSERT_OUTPUT}" 'unsafe extension' 'unrepresentable component metadata direct-build diagnostic'
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] || fail 'Unrepresentable component metadata created aria2 artifacts.'
+    assert_no_transfer_artifacts 'Unrepresentable component metadata created aria2 artifacts.'
 
     # Fragmented transports remain native yt-dlp downloads.
     printf '%s\n' 'Private aria2 plan scenario: native transport classification'
@@ -590,8 +632,7 @@ PY_UNREPRESENTABLE
         "${ASSERT_OUTPUT}" 'transfer_count=1' \
         'native classified transfer count'
 
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Native classification unexpectedly created aria2 artifacts.'
+    assert_no_transfer_artifacts 'Native classification unexpectedly created aria2 artifacts.'
 }
 
 test_private_plan_input_validation() {
@@ -607,8 +648,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL TAB injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'TAB rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'TAB rejection left private plan artifacts.'
 
     # URL LF injection.
     printf '%s\n' 'Private aria2 plan scenario: URL LF rejection'
@@ -619,8 +659,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL LF injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'LF rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'LF rejection left private plan artifacts.'
 
     # URL CR injection.
     printf '%s\n' 'Private aria2 plan scenario: URL CR rejection'
@@ -631,8 +670,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL CR injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'CR rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'CR rejection left private plan artifacts.'
 
     # URL parser failures must be converted into a controlled validation error.
     printf '%s\n' 'Private aria2 plan scenario: malformed URL rejection'
@@ -655,8 +693,7 @@ test_private_plan_input_validation() {
         assert_status 65 'invalid HTTP authority rejected by direct build' run_build
         assert_text_contains "${ASSERT_OUTPUT}" '[PLAN_INVALID]' 'authority build diagnostic'
         assert_text_contains "${ASSERT_OUTPUT}" 'URL' 'direct build identifies the malformed URL'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Invalid HTTP authority produced transfer artifacts.'
+        assert_no_transfer_artifacts 'Invalid HTTP authority produced transfer artifacts.'
     done
 
     new_case 'ipv6-authority'
@@ -692,8 +729,7 @@ test_private_plan_input_validation() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'URL user information requires native yt-dlp transport' \
             'userinfo direct-build diagnostic'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Userinfo URL created private aria2 artifacts.'
+        assert_no_transfer_artifacts 'Userinfo URL created private aria2 artifacts.'
     done
 
     # Python's JSON parser accepts isolated UTF-16 surrogate escapes. The helper
@@ -725,8 +761,7 @@ PY_SURROGATE
     assert_status 65 'isolated Unicode surrogate is rejected cleanly' run_build
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
         'isolated surrogate does not produce a traceback'
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Isolated surrogate rejection left private artifacts.'
+    assert_no_transfer_artifacts 'Isolated surrogate rejection left private artifacts.'
 
     # Header values are a strict JSON string boundary; do not coerce arrays,
     # numbers, booleans, or objects into aria2 input syntax.
@@ -767,8 +802,7 @@ PY_HEADER_TYPE
         $'qualification-agent\n  out=escape'
 
     assert_status 65 'HTTP header line injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Header rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'Header rejection left private plan artifacts.'
 
     # Destination traversal.
     printf '%s\n' 'Private aria2 plan scenario: path traversal rejection'
@@ -830,8 +864,7 @@ test_private_plan_existing_destinations() {
         assert_status 1 "${collision_kind} collision is rejected before transfer" run_build
         assert_text_contains "${ASSERT_OUTPUT}" 'destination already exists' \
             "${collision_kind} early collision diagnostic"
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail "${collision_kind} early collision created transfer artifacts."
+        assert_no_transfer_artifacts "${collision_kind} early collision created transfer artifacts."
         if [[ ${collision_kind} == symlink ]]; then
             [[ -L ${destination} && ! -e ${OUTPUT_DIR}/absent-target.mp4 ]] \
                 || fail 'Early collision followed or replaced the destination symlink.'
@@ -847,8 +880,7 @@ test_private_plan_existing_destinations() {
     write_double_plan
     printf 'existing assembled bytes\n' >"${OUTPUT_DIR}/merged.mkv"
     assert_status 1 'existing assembled output is rejected before its components' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Existing assembled output caused transfer artifacts.'
+    assert_no_transfer_artifacts 'Existing assembled output caused transfer artifacts.'
     assert_file_has_line "${OUTPUT_DIR}/merged.mkv" 'existing assembled bytes' \
         'building component transfers preserves the assembled output'
 }
@@ -888,8 +920,7 @@ test_private_plan_final_destination_preflight() {
             --final-output-dir "${final_dir}" --final-output-identity "${final_identity}" \
             --final-extension mkv
         if ((expected_status != 0)); then
-            [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-                || fail "${scenario} final collision created transfer artifacts."
+            assert_no_transfer_artifacts "${scenario} final collision created transfer artifacts."
         fi
         case ${scenario} in
             regular)
@@ -916,8 +947,7 @@ test_private_plan_final_destination_preflight() {
         --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
         --final-output-dir "${OUTPUT_DIR}" --final-output-identity "${final_identity}" \
         --final-extension mkv
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Existing remux caused transfer artifacts.'
+    assert_no_transfer_artifacts 'Existing remux caused transfer artifacts.'
     assert_file_has_line "${OUTPUT_DIR}/final.mkv" 'existing remux' \
         'single-stream final remux remains unchanged'
 
@@ -930,8 +960,7 @@ test_private_plan_final_destination_preflight() {
             --staging-dir "${STAGING_DIR}" --private-dir "${PRIVATE_DIR}" \
             --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
             --final-output-dir "${final_dir}"
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Incomplete final preflight created transfer artifacts.'
+        assert_no_transfer_artifacts 'Incomplete final preflight created transfer artifacts.'
     done
 }
 
@@ -1123,8 +1152,7 @@ test_private_plan_publication_safety() {
     chmod 0644 -- "${PLAN_FILE}"
 
     assert_status 65 'world-readable plan is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Unsafe-plan rejection left private artifacts.'
+    assert_no_transfer_artifacts 'Unsafe-plan rejection left private artifacts.'
 
     # Symlink staging entries must never be published.
     printf '%s\n' 'Private aria2 plan scenario: symlink rejection'
@@ -3471,8 +3499,7 @@ PY_PROTOCOL_METADATA
             'non-string protocol metadata never produces a traceback'
         ((${#ASSERT_OUTPUT} < 256)) \
             || fail 'Protocol rejection emitted an unbounded diagnostic.'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Invalid protocol metadata left private plan artifacts.'
+        assert_no_transfer_artifacts 'Invalid protocol metadata left private plan artifacts.'
     done
 }
 
@@ -3510,8 +3537,7 @@ PY_DUPLICATE_HEADERS
         assert_status 65 'forced direct replay rejects duplicate header names' run_build
         assert_text_contains "${ASSERT_OUTPUT}" 'HTTP headers require native yt-dlp transport' \
             'duplicate header rejection explains the safe transport'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Duplicate header rejection left private plan artifacts.'
+        assert_no_transfer_artifacts 'Duplicate header rejection left private plan artifacts.'
     done
 
     printf '%s\n' 'Private aria2 plan scenario: unique mixed-case header'
