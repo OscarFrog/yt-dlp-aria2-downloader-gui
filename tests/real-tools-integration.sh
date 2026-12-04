@@ -636,7 +636,7 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
         cancellation_sent = False
         while True:
             if cancellation is not None:
-                cancellation.sample()
+                cancellation.sample(capture_after_term=cancellation_sent)
                 if not cancellation_sent and cancellation.ready():
                     identities = cancellation.before_signal(process)
                     if cancel_observed is not None:

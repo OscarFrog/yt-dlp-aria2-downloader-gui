@@ -196,8 +196,18 @@ class CancellationWitness:
             self.descriptors[key] = descriptor
         self.records[key] = dict(row)
 
-    def sample(self):
-        rows = observer.snapshot()
+    def sample(self, *, capture_after_term=None):
+        try:
+            rows = observer.snapshot()
+        except observer.ObservationError as first:
+            # Only the recurring capture census has a known ordering against the nominal send.
+            if type(capture_after_term) is bool:
+                try:
+                    first.add_note('{"hls_capture_loop":"after-nominal-term-return"}' if capture_after_term else
+                                   '{"hls_capture_loop":"before-nominal-term-return"}')
+                except BaseException:
+                    pass
+            raise
         # A detached worker that outlives its parent is adopted here, even if
         # its marker is unreadable or was removed before our first sample.
         # The controller launches only this engine, never unrelated children.

@@ -2788,6 +2788,12 @@ no-sighand tuple. The last category requires the original record to match
 the enumerated PID and the full stat layout. All five refuse the census. The
 public packet carries no PID, field value or start tick. Other commands retain
 their existing stat diagnostics.
+An HLS capture-loop census refusal can carry a separate `hls_capture_loop`
+note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
+according to whether the nominal SIGTERM call has returned at that iteration.
+This note identifies the controller step only. The original observation error
+and its six-field snapshot diagnostic remain authoritative. Other census sites
+do not have this note.
 During SAMPLE or SAMPLE_RESULT, binding a new member of the trial cgroup uses
 the same original stat bytes and expected leader PID to distinguish a missing,
 malformed, out-of-range or negative pgrp and a strictly validated kernel

@@ -797,6 +797,40 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertTrue(any('subreaper' in note for note in primary.__notes__))
 
 
+    def test_hls_capture_loop_note_preserves_the_original_census_refusal(self):
+        module = ProcessTests.hls_witness_module()
+        witness = object.__new__(module.CancellationWitness)
+        for flag, stage in ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
+                            (None, None)):
+            with self.subTest(flag=flag):
+                first = module.observer.ObservationError(errno.EIO, origin='native')
+                first.add_note('existing observer note')
+                with mock.patch.object(module.observer, 'snapshot', side_effect=first) as snapshot:
+                    with self.assertRaises(module.observer.ObservationError) as caught:
+                        witness.sample(capture_after_term=flag)
+                snapshot.assert_called_once_with()
+                self.assertIs(caught.exception, first)
+                self.assertEqual(first.__notes__[:1], ['existing observer note'])
+                self.assertEqual([json.loads(note) for note in first.__notes__[1:]],
+                                 [] if stage is None else [dict(hls_capture_loop=stage)])
+
+        original = module.observer.ObservationError(errno.EIO, origin='native')
+        with (mock.patch.object(module.observer, 'snapshot', side_effect=original) as snapshot,
+              mock.patch.object(original, 'add_note', side_effect=MemoryError('private note failure')) as note):
+            with self.assertRaises(module.observer.ObservationError) as caught:
+                witness.sample(capture_after_term=False)
+        self.assertIs(caught.exception, original)
+        snapshot.assert_called_once_with()
+        note.assert_called_once()
+
+        unrelated = PermissionError(errno.EACCES, 'private fixture value')
+        with mock.patch.object(module.observer, 'snapshot', side_effect=unrelated) as snapshot:
+            with self.assertRaises(PermissionError) as caught:
+                witness.sample(capture_after_term=True)
+        self.assertIs(caught.exception, unrelated)
+        snapshot.assert_called_once_with()
+        self.assertFalse(getattr(unrelated, '__notes__', []))
+
     def test_hls_final_descendant_verdict_requires_an_observed_identity(self):
         module = ProcessTests.hls_witness_module()
         pid, start, descriptor = 321, 87, 18
