@@ -5097,7 +5097,10 @@ while True: signal.pause()
                         if isinstance(node, ast.FunctionDef) and node.name == 'capture_engine')
         process_holder = []
 
+        placeholder_seen = False
+
         def launch(*arguments, **keywords):
+            nonlocal placeholder_seen
             process = subprocess.Popen(*arguments, **keywords)
             process_holder.append(process)
             self.processes.append(process)
@@ -5110,7 +5113,9 @@ while True: signal.pause()
             self.wait_file('engine-term-ready', process)
             consumer = int(self.wait_file('ready', process))
             row = self.observer.stat(consumer)
-            if row is not None and mode != 'absent':
+            if mode == 'absent':
+                placeholder_seen = row is not None and row['parent'] == process.pid
+            elif row is not None:
                 self.observer.claim(consumer)
             if mode == 'detached':
                 self.observer.claim(int(self.wait_file('orphan', process)))
@@ -5134,16 +5139,36 @@ while True: signal.pause()
             with mock.patch.object(module.observer, 'snapshot', refused_shutdown):
                 return real_quiescent()
 
+        admission = {('absent', None): ('before_signal', 'HLS cancellation requires one active native consumer'),
+                     ('normal', 'identity'): ('before_signal', 'HLS engine identity changed before cancellation'),
+                     ('normal', 'peer'): ('ready', 'HLS retry barrier has an unexpected peer')}.get((mode, corruption))
+        admission_code = getattr(witness, admission[0]).__code__ if admission is not None else None
+        changed_engine = False
+        peer_seen = False
         if corruption == 'peer':
             witness.server_pid += 1
+            original_ready = witness.ready
+
+            def observe_peer():
+                nonlocal peer_seen
+                with mock.patch.object(module, 'identity', wraps=module.identity) as peer_identity:
+                    try:
+                        return original_ready()
+                    finally:
+                        calls = peer_identity.call_args_list
+                        peer_seen = bool(calls) and all(call == mock.call(os.getpid()) for call in calls)
+
+            witness.ready = observe_peer
 
         def corrupt_signal(process):
             if corruption == 'identity':
                 original_identity = module.identity
 
                 def changed(pid):
+                    nonlocal changed_engine
                     row = original_identity(pid)
                     if row is not None and pid == process.pid:
+                        changed_engine = True
                         row = dict(row, start=row['start'] + 1)
                     return row
 
@@ -5177,6 +5202,19 @@ while True: signal.pause()
                         timeout=.5 if mode == 'pipe' else 3, grace=.1,
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
+                    if admission is not None:
+                        # Only the admission method itself may issue the expected refusal.
+                        origin = error.__traceback__
+                        while origin.tb_next is not None:
+                            origin = origin.tb_next
+                        if (type(error) is not AssertionError or error.args != (admission[1],)
+                                or origin.tb_frame.f_code is not admission_code or len(process_holder) != 1
+                                or witness.engine is None or witness.engine[0] != process_holder[0].pid or observed
+                                or (mode == 'absent' and not placeholder_seen)
+                                or (corruption == 'identity' and not changed_engine)
+                                or (corruption == 'peer' and not peer_seen)):
+                            private_refusal = error
+                            raise
                     if mode == 'pipe' and type(error) is not subprocess.TimeoutExpired:
                         private_refusal = error
                         raise
