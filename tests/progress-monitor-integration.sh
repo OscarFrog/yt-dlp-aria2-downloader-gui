@@ -13,7 +13,7 @@ readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 
-for required_command in bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep sort tail timeout tr wc; do
+for required_command in bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep sort stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -392,38 +392,156 @@ start_scenario() {
     ACTIVE_WORKER=$!
     bash "${monitor}" \
         "${LOG_FILE}" "${ACTIVE_WORKER}" "${RESULT_FILE}" "${profile}" \
-        "${SCENARIO_DIR}" >"${CAPTURE_FILE}" &
+        "${SCENARIO_DIR}" >>"${CAPTURE_FILE}" &
     ACTIVE_MONITOR=$!
     wait_for_text "${CAPTURE_FILE}" 'Analyzing the webpage...' \
         "${name} monitor startup"
 }
 
-finish_success() {
-    local requested_path=$1
-    local final_path="${SCENARIO_DIR}/${requested_path##*/}"
-    local monitor_status=0
+# FD 3 reads the original monitor capture after its writer has exited.
+assert_terminal_progress() {
+    python3 -I -B - "$@" <<'PY_TERMINAL_PROGRESS'
+import os
+import stat
+import sys
 
-    : >"${final_path}"
-    printf '%s\n' "${final_path}" >"${RESULT_FILE}"
-    stop_process_bounded "${ACTIVE_WORKER}"
-    wait_for_process_exit "${ACTIVE_MONITOR}" 'successful monitor exit'
-    monitor_status=${WAITED_PROCESS_STATUS}
-    assert_equals '0' "${monitor_status}" 'successful monitor exit status'
-    assert_file_has_line "${CAPTURE_FILE}" '100' 'successful progress reaches 100%'
-    assert_percentages_never_decrease \
-        "${CAPTURE_FILE}" 'successful progress'
+previous = -1
+complete = False
+offset = 0
+
+def refuse(status, message):
+    diagnostic = ('FAIL: ' if status == 1 else 'TEST ERROR: ') + message + '\n'
+    try:
+        os.write(2, diagnostic.encode('ascii'))
+    except OSError:
+        pass
+    raise SystemExit(status)
+
+if (len(sys.argv) != 4 or sys.argv[1] not in ('successful', 'incomplete')
+        or not all(value.isascii() and value.isdecimal() and len(value) <= 20 for value in sys.argv[2:])):
+    refuse(2, 'Invalid terminal progress observation arguments.')
+outcome, lower, upper = sys.argv[1:]
+lower, upper = int(lower), int(upper)
+
+try:
+    with os.fdopen(3, 'rb') as capture:
+        info = os.fstat(capture.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 <= lower <= upper <= info.st_size:
+            refuse(2, 'Invalid progress capture or publication bounds.')
+        for record in capture:
+            start = offset
+            offset += len(record)
+            if not record.endswith(b'\n'):
+                refuse(1, 'Incomplete terminal progress record.')
+            line = record[:-1]
+            if line.startswith(b'#'):
+                positive = line[1:].strip(b' \t') == b'Download complete.'
+            else:
+                digits = line.lstrip(b'0') or b'0'
+                if not line.isdigit() or len(digits) > 3 or int(digits) > 100:
+                    refuse(1, 'Invalid global progress percentage.')
+                value = int(digits)
+                if value < previous:
+                    refuse(1, 'Terminal progress decreased.')
+                previous = value
+                positive = value == 100
+                complete |= line == b'100'
+            if positive:
+                if outcome == 'incomplete':
+                    refuse(1, 'Incomplete download reported completion.')
+                if offset <= lower:
+                    refuse(1, 'Monitor reported completion before result publication.')
+                if start < upper:
+                    refuse(2, 'Cannot order completion relative to result publication.')
+        if offset != info.st_size or os.fstat(capture.fileno()).st_size != offset:
+            refuse(2, 'Terminal progress capture changed during observation.')
+except OSError:
+    refuse(2, 'Unable to inspect terminal progress capture.')
+if previous < 0 or (outcome == 'successful' and not complete):
+    refuse(1, 'Missing expected terminal progress percentage.')
+PY_TERMINAL_PROGRESS
+}
+
+finish_progress() {
+    local outcome=$1 requested_path=${2:-} capture_fd lower=0 upper=0 final_path
+    local field value rest flags='' access_mode
+
+    exec {capture_fd}<"${CAPTURE_FILE}" || test_error 'Cannot open the monitor capture.'
+    [[ -f /dev/fd/${capture_fd} && /proc/${ACTIVE_MONITOR}/fd/1 -ef /dev/fd/${capture_fd} ]] \
+        || test_error 'Cannot bind the live monitor to its regular capture.'
+    while read -r field value rest; do
+        if [[ ${field} == flags: && -z ${rest} ]]; then
+            flags=${value}
+            break
+        fi
+    done <"/proc/${ACTIVE_MONITOR}/fdinfo/1" || test_error 'Cannot inspect monitor output flags.'
+    [[ ${flags} =~ ^[0-7]{1,11}$ ]] || test_error 'Cannot read monitor output flags.'
+    flags=$((8#${flags}))
+    # Linux fdinfo exposes octal O_APPEND and the low two access-mode bits.
+    access_mode=$((flags & 3))
+    if ((! (flags & 02000) || (access_mode != 1 && access_mode != 2))); then
+        test_error 'Monitor output is not a writable append-only capture.'
+    fi
+    if [[ ${outcome} == successful ]]; then
+        final_path="${SCENARIO_DIR}/${requested_path##*/}"
+        [[ ! -e ${RESULT_FILE} && ! -L ${RESULT_FILE} ]] || test_error 'Result exists before fixture publication.'
+        : >"${final_path}" || test_error 'Cannot create the fixture output.'
+        # The worker remains live through both observations. A record that
+        # overlaps this interval cannot establish which side produced it.
+        lower=$(stat -Lc %s -- "/dev/fd/${capture_fd}") || test_error 'Cannot observe capture before publication.'
+        printf '%s\n' "${final_path}" >"${RESULT_FILE}" || test_error 'Cannot publish the fixture result.'
+        upper=$(stat -Lc %s -- "/dev/fd/${capture_fd}") || test_error 'Cannot observe capture after publication.'
+    fi
+    # shellcheck disable=SC2310 # Preserve each explicit observation status before the capture is released.
+    stop_process_bounded "${ACTIVE_WORKER}" || exit "$?"
+    # shellcheck disable=SC2310
+    wait_for_process_exit "${ACTIVE_MONITOR}" "${outcome} monitor exit" || exit "$?"
+    assert_equals '0' "${WAITED_PROCESS_STATUS}" "${outcome} monitor exit status"
+    [[ ${CAPTURE_FILE} -ef /dev/fd/${capture_fd} ]] || test_error 'Monitor capture name changed before observation.'
+    # shellcheck disable=SC2310 # The Python observer returns the terminal verdict.
+    assert_terminal_progress "${outcome}" "${lower}" "${upper}" 3<&"${capture_fd}" || exit "$?"
+    exec {capture_fd}<&- || test_error 'Cannot close the progress capture.'
+}
+
+finish_success() {
+    finish_progress successful "$1"
 }
 
 finish_failure() {
-    local monitor_status=0
+    finish_progress incomplete
+}
 
-    stop_process_bounded "${ACTIVE_WORKER}"
-    wait_for_process_exit "${ACTIVE_MONITOR}" 'incomplete monitor exit'
-    monitor_status=${WAITED_PROCESS_STATUS}
-    assert_equals '0' "${monitor_status}" 'incomplete monitor exit status'
-    assert_file_has_no_line "${CAPTURE_FILE}" '100' 'failed progress never reaches 100%'
-    assert_percentages_never_decrease \
-        "${CAPTURE_FILE}" 'incomplete progress'
+test_terminal_progress_observation() {
+    local capture="${TEST_ROOT}/terminal-progress-observation"
+
+    printf '0\n100\n' >"${capture}"
+    assert_status_split 0 'completion after the upper bound' \
+        assert_terminal_progress successful 2 2 3<"${capture}"
+    assert_status_split 2 'completion spanning publication has unknown order' \
+        assert_terminal_progress successful 2 3 3<"${capture}"
+    assert_equals 'TEST ERROR: Cannot order completion relative to result publication.' "${ASSERT_STDERR}" \
+        'publication overlap is reported as an observation error'
+    printf '100\n' >>"${capture}"
+    assert_status_split 1 'a later 100 does not erase early completion' \
+        assert_terminal_progress successful 6 6 3<"${capture}"
+    assert_equals 'FAIL: Monitor reported completion before result publication.' "${ASSERT_STDERR}" \
+        'complete early line retains its failure'
+    printf '0\n# Download complete.\n99\n' >"${capture}"
+    assert_status_split 1 'failed download emitted a success message' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Incomplete download reported completion.' "${ASSERT_STDERR}" 'positive message was detected'
+    printf '0\n0100\n' >"${capture}"
+    assert_status_split 1 'failed download emitted an alternate spelling of 100' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Incomplete download reported completion.' "${ASSERT_STDERR}" 'decimal completion was detected'
+    printf '0\n101\n' >"${capture}"
+    assert_status_split 1 'global percentage above the permitted range' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Invalid global progress percentage.' "${ASSERT_STDERR}" 'invalid percentage was detected'
+    printf '0\n100' >"${capture}"
+    assert_status_split 1 'partial completion is not a terminal record' \
+        assert_terminal_progress successful 2 2 3<"${capture}"
+    assert_equals 'FAIL: Incomplete terminal progress record.' "${ASSERT_STDERR}" 'missing newline was detected'
 }
 
 max_percentage() {
@@ -1495,6 +1613,7 @@ main() {
     trap 'cleanup_progress_test "$?"' EXIT
 
     test_progress_count_read_failure
+    test_terminal_progress_observation
     test_monitor_reader_lifecycle
     test_monitor_planning_progress
     test_monitor_direct_transfer_progress

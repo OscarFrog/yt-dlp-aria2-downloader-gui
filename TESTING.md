@@ -1149,7 +1149,12 @@ The automated suite checks, among other things:
   component positions; mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting;
 - verification that a local transfer reaching 100% does not complete the global
-  operation and that global 100% appears only after final-result publication;
+  operation and that global 100% appears only after final-result publication.
+  The progress-monitor test pins the monitor's append-only capture and records
+  byte counts on either side of publication before stopping its worker. A
+  completion record between those counts has indeterminate order. The terminal
+  oracle rejects incomplete lines, invalid percentages, regressions and a
+  completion percentage or success message from an incomplete download;
 - deletion of successful-download logs and retention of failure logs, with
   shared View log/Close actions for every interactive failure that has a safely
   sanitized diagnostic and fail-closed refusal to open the raw live log;
