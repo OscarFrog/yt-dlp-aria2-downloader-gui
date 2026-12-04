@@ -2468,6 +2468,7 @@ import json
 import io
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -3105,7 +3106,7 @@ def run_case(control, wanted, status=7, stat_steps=()):
             elif control == 'retiring-harvest-late':
                 assert not out.getvalue(), (control, 'diagnostic harvest emitted a functional duration')
             else:
-                assert out.getvalue().strip().isdigit(), (control, out.getvalue())
+                assert re.fullmatch(r"[0-9]+\n", out.getvalue()), (control, "invalid elapsed duration output")
             if 'owner' in control and control != 'owner-metadata-error':
                 assert namespace['current']['proc_owner'] == os.getuid() + 1
             if control == 'owner-metadata-error':
@@ -3550,7 +3551,7 @@ PY_PRE_ENV_IDENTITY_REFUSAL
                 "pre-env ${control} final observer verdict"
         fi
         if ((expected_observer_status == 0)); then
-            [[ ${first_elapsed} =~ ^[0-9]+$ ]] || fail 'Observer elapsed time is invalid.'
+            [[ ${first_elapsed} =~ ^[0123456789]+$ ]] || fail 'Observer elapsed time is invalid.'
         else
             assert_equals '' "${first_elapsed}" 'failed observer never publishes a success duration'
         fi
@@ -4570,7 +4571,7 @@ test_mock_signal_gui_blocked_progress() {
         if ((observer_status != 0)); then
             fail "Blocked-progress ${signal_name} shutdown observer failed with status ${observer_status}; child=${gui_status}."
         fi
-        [[ ${elapsed_milliseconds} =~ ^[0-9]+$ ]] \
+        [[ ${elapsed_milliseconds} =~ ^[0123456789]+$ ]] \
             || fail "Blocked-progress ${signal_name}: invalid elapsed duration."
         assert_equals "${expected_status}" "${gui_status}" \
             "blocked-progress GUI ${signal_name} status"
