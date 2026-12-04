@@ -2401,14 +2401,16 @@ while True:
     if result.returncode or not (root / "preserve-active-engine").exists():
         raise AssertionError("outer real-tool cleanup removed an unconfirmed engine's state")
 
+    shutdown_fault = OSError(24, "controlled capture failure during shutdown")
+
     class FailedCaptureProcess(UnresponsiveProcess):
         communications = 0
 
         def communicate(self, timeout):
             self.communications += 1
             if self.communications == 1:
-                raise subprocess.TimeoutExpired("initial capture timeout", timeout)
-            raise OSError(24, "controlled capture failure during shutdown")
+                raise subprocess.TimeoutExpired(["inert"], timeout, output=b"fixture out", stderr=b"fixture err")
+            raise shutdown_fault
 
     root = base / "capture-error"
     root.mkdir()
@@ -2417,10 +2419,13 @@ while True:
     exec(implementation, namespace)
     try:
         namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
-    except subprocess.TimeoutExpired:
-        pass
+    except subprocess.TimeoutExpired as first:
+        if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
+            raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
     else:
         raise AssertionError("shutdown capture failure replaced the original timeout")
+    if shutdown_fault.__traceback__ is None:
+        raise AssertionError("shutdown capture did not raise the injected descriptor error")
     if not (root / "preserve-active-engine").exists():
         raise AssertionError("shutdown capture failure discarded the live engine's state")
 
