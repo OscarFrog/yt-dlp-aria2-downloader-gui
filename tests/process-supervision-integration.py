@@ -36,18 +36,20 @@ spec.loader.exec_module(observer)
 
 @contextmanager
 def denied_procfs_enumeration(error):
-    """Inject failures at the public OS operations used to enumerate /proc."""
+    """Expose whether this scope reached the denied /proc enumeration."""
+    attempted = mock.Mock(name='procfs enumeration')
     with ExitStack() as stack:
         for name in ('scandir', 'listdir'):
             original = getattr(os, name)
 
             def denied(path='.', original=original):
                 if not isinstance(path, int) and os.fspath(path) == '/proc':
+                    attempted()
                     raise error
                 return original(path)
 
             stack.enter_context(mock.patch.object(os, name, side_effect=denied))
-        yield
+        yield attempted
 
 
 class DisplayReadinessTests(unittest.TestCase):
@@ -3720,15 +3722,27 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         for filename, code in self.escalation_sources():
             namespace = {}
             exec(compile(code.rsplit('\ntry:\n    retire', 1)[0], filename, 'exec'), namespace)
-            namespaces.append(namespace)
-        for error in (PermissionError('denied'), FileNotFoundError('missing'), OSError('I/O failure')):
-            with self.subTest(error=type(error).__name__), denied_procfs_enumeration(error):
-                # An impossible SID would be absent in a successful inventory;
-                # failed enumeration must still report uncertainty/presence.
-                self.assertTrue(module.session_alive(-1))
-                for namespace in namespaces:
-                    with self.assertRaises(OSError):
+            namespaces.append((filename, namespace))
+        self.assertCountEqual([name for name, _ in namespaces], ('download-video.sh', 'download-video-gui.sh'))
+        failures = ((PermissionError, 'denied'), (FileNotFoundError, 'missing'), (OSError, 'I/O failure'))
+        for error_type, message in failures:
+            with self.subTest(error=error_type.__name__):
+                # The supervisor maps a scan failure to conservative presence.
+                with denied_procfs_enumeration(error_type(message)) as attempted:
+                    self.assertIs(module.session_alive(-1), True)
+                    attempted.assert_called()
+                for filename, namespace in namespaces:
+                    fault = error_type(message)
+                    with denied_procfs_enumeration(fault) as attempted, self.assertRaises(OSError) as refused:
                         namespace['other_session_members_quiescent'](os.getpid(), os.getsid(0))
+                    attempted.assert_called()
+                    # An unrelated cleanup error also receives an implicit context.
+                    cause = refused.exception
+                    seen = set()
+                    while cause is not fault and cause is not None and id(cause) not in seen:
+                        seen.add(id(cause))
+                        cause = cause.__cause__
+                    self.assertIs(cause, fault, filename)
 
     def test_error_after_stop_resumes_the_authenticated_parent(self):
         child = self.child()
