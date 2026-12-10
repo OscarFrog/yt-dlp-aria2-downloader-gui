@@ -1887,6 +1887,88 @@ class AdapterFailureTests(unittest.TestCase):
                                 except OSError:
                                     pass
 
+    def test_autonomous_progress_preserves_the_dialog_status_after_pipe_refusal(self):
+        child_code = ('import os, select, sys\n'
+                      'gate = int(sys.argv[1])\n'
+                      'if not select.select([gate], [], [], 5)[0]: sys.exit(72)\n'
+                      'if os.read(gate, 1) != b"G": sys.exit(71)\n'
+                      'os.close(0)\n'
+                      'os.write(1, b"Rowned-output")\n'
+                      'sys.exit(1)\n')
+        for close_error in (None, OSError(errno.EIO, 'controlled close'),
+                            BrokenPipeError(errno.EPIPE, 'independent raw close')):
+            with self.subTest(close_error=close_error):
+                start = len(self.events()) if self.record.exists() else 0
+                gate_read, gate_write = os.pipe()
+                with (os.fdopen(gate_read, 'rb', buffering=0) as gate,
+                      os.fdopen(gate_write, 'wb', buffering=0) as release, tempfile.TemporaryFile() as frames,
+                      subprocess.Popen([sys.executable, '-IB', '-c', child_code, str(gate.fileno())],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       pass_fds=(gate.fileno(),)) as child):
+                    try:
+                        gate.close()
+                        frames.write(b'42\n')
+                        frames.seek(0)
+                        output = io.BytesIO()
+                        streams = SimpleNamespace(stdin=SimpleNamespace(buffer=frames, fileno=frames.fileno),
+                                                  stdout=SimpleNamespace(buffer=output))
+                        display = mock.Mock()
+                        display.capture.return_value = {}
+                        poll = child.poll
+                        raw = child.stdin.raw
+                        write, close = raw.write, raw.close
+                        refused = []
+
+                        def poll_and_release():
+                            status = poll()
+                            if status is None and not release.closed:
+                                release.write(b'G')
+                                release.close()
+                                self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+                                self.assertEqual(os.read(child.stdout.fileno(), 1), b'R')
+                            return status
+
+                        def write_frame(data):
+                            try:
+                                return write(data)
+                            except BrokenPipeError as error:
+                                refused.append((bytes(data), error.errno))
+                                raise
+
+                        def close_pipe():
+                            if not raw.closed:
+                                close()
+                                if close_error is not None:
+                                    raise close_error
+
+                        with (mock.patch.object(ADAPTER, 'sys', streams),
+                              mock.patch.object(ADAPTER, 'Display', return_value=display),
+                              mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child) as launch,
+                              mock.patch.object(child, 'poll', side_effect=poll_and_release),
+                              mock.patch.object(child, 'wait', wraps=child.wait) as waited,
+                              mock.patch.object(raw, 'write', side_effect=write_frame),
+                              mock.patch.object(raw, 'close', side_effect=close_pipe)):
+                            if close_error is None:
+                                self.assertEqual(ADAPTER.autonomous_dialog(['--progress']), 1)
+                            else:
+                                with self.assertRaises(OSError) as caught:
+                                    ADAPTER.autonomous_dialog(['--progress'])
+                                self.assertIs(caught.exception, close_error)
+                            waited.assert_called_once_with(timeout=10)
+                            launch.assert_called_once_with(['/unused/real-zenity', '--progress',
+                                                           '--title=qualification:new-download:progress'],
+                                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                        self.assertEqual(child.returncode, 1)
+                        self.assertTrue(child.stdout.closed and child.stdin.closed)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=3)
+                self.assertEqual(refused, [(b'42\n', errno.EPIPE)])
+                self.assertEqual(output.getvalue(), b'owned-output')
+                self.assertEqual([(row['event'], row.get('status')) for row in self.events()[start:]],
+                                 [('window-mapped', None), ('dialog-result', 1)])
+
     def test_autonomous_dialog_restores_each_acquired_signal_handler(self):
         signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
         for refusal in ('install-int', 'restore-hup'):

@@ -768,6 +768,7 @@ def drive_autonomous_dialog(args, cleanup):
         for name, stream in (('stdout', process.stdout), ('stdin', process.stdin)):
             if stream is not None:
                 cleanup.enter_context(startup_cleanup(stream.close, 'dialog ' + name))
+        rejected_progress = cleanup.enter_context(ExitStack())
         cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'dialog child'))
         for number in watched_signals:
             old_handlers[number] = signal.signal(number, forward_signal)
@@ -817,6 +818,10 @@ def drive_autonomous_dialog(args, cleanup):
                             process.stdin.flush()
                         except BrokenPipeError:
                             process.wait(timeout=10)
+                            # Buffered close would retry the same rejected frame. Once collected,
+                            # release the raw pipe before closing its buffered owner.
+                            rejected_progress.enter_context(startup_cleanup(
+                                process.stdin.raw.close, 'rejected progress pipe'))
                             break
                     if re.fullmatch(rb'[0-9]{1,3}', line):
                         value = int(line)
