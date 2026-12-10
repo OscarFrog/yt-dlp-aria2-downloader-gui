@@ -168,6 +168,31 @@ class ObservationFailureTests(unittest.TestCase):
                                  'fixture must read errno after the failed prctl')
                 workspace.assert_not_called()
 
+    def test_setup_refusal_cleans_only_its_unstarted_workspace(self):
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails), tempfile.TemporaryDirectory() as parent:
+                primary = OSError(errno.EIO, 'controlled observer admission failure')
+                workspace = tempfile.TemporaryDirectory(dir=parent, delete=False)
+                owned = os.lstat(workspace.name)
+                options = ({'side_effect': OSError(errno.EBUSY, 'private cleanup detail')}
+                           if cleanup_fails else {'wraps': workspace.cleanup})
+                with (mock.patch.object(tempfile, 'TemporaryDirectory', return_value=workspace) as allocate,
+                      mock.patch.object(workspace, 'cleanup', **options) as cleanup,
+                      mock.patch.object(observer, 'Observer', side_effect=primary) as admit):
+                    case = ProcessTests()
+                    with self.assertRaises(OSError) as caught:
+                        case.setUp()
+                    self.assertIs(caught.exception, primary)
+                    allocate.assert_called_once_with(prefix='process-contract-', delete=False)
+                    admit.assert_called_once_with(case.token)
+                    cleanup.assert_called_once_with()
+                if cleanup_fails:
+                    self.assertTrue(os.path.samestat(owned, os.lstat(workspace.name)))
+                else:
+                    self.assertEqual(os.listdir(parent), [])
+                self.assertEqual(getattr(primary, '__notes__', []),
+                                 ['Process fixture workspace cleanup also failed during setup.'] if cleanup_fails else [])
+
     def test_capability_probe_restores_mask_and_preserves_first_failure(self):
         module = ProcessTests.supervisor_module()
         command = ['supervisor', '--check-capabilities']
@@ -2631,12 +2656,20 @@ class ProcessTests(unittest.TestCase):
             raise OSError(ctypes.get_errno(), 'process fixture cannot enable child subreaping')
         # Only a confirmed terminal observation permits explicit cleanup.
         self.temp = tempfile.TemporaryDirectory(prefix='process-contract-', delete=False)
-        self.root = Path(self.temp.name)
-        self.token = os.urandom(24).hex()
-        self.observer = observer.Observer(self.token)
-        self.processes = []
-        self.first_refusal_reported = False
-        self.adoptees = set()
+        try:
+            self.root = Path(self.temp.name)
+            self.token = os.urandom(24).hex()
+            self.observer = observer.Observer(self.token)
+            self.processes = []
+            self.first_refusal_reported = False
+            self.adoptees = set()
+        except BaseException as initial:
+            # unittest skips tearDown when setUp raises. No child has been started.
+            try:
+                self.temp.cleanup()
+            except BaseException:
+                initial.add_note('Process fixture workspace cleanup also failed during setup.')
+            raise
 
     @staticmethod
     def adopted_rows():
