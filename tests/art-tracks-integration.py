@@ -1092,6 +1092,7 @@ class CatalogueTests(unittest.TestCase):
                                 fetch(MASTER, {}, 8)
                             self.assertFalse(fetch.cache)
                     self.assertTrue(response.isclosed())
+                    self.assertTrue(response.closed)
                     self.assertEqual(fetch.total, 4)
 
     def test_cached_payload_respects_each_requests_byte_limit(self):
@@ -1157,10 +1158,14 @@ class CatalogueTests(unittest.TestCase):
 
     def test_unicode_ids_are_preserved_in_exact_selector(self):
         catalogue = self.catalogue()
-        selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
-        self.assertIn("VF-STF-audio_0-français", selected["format_id"])
+        selection = ARTE.choose(catalogue, audios=["fr", "ja", "de"], audio_mode="custom", subtitle_mode="all")
+        expected_ids = ["VF-STF-1080", "VF-STF-audio_0-français", "VF-STF-audio_0-japonais__VO_",
+                        "VF-STF-audio_0-allemand"]
+        selected, expected, options = self.apply(catalogue, selection)
+        self.assertEqual(selected["format_id"].split("+"), expected_ids)
+        self.assertEqual([item["format_id"] for item in selected["requested_formats"]], expected_ids)
         self.assertEqual(options["argv"][1], selected["format_id"])
-        self.assertEqual([item["format_id"] for item in expected["audio"]], [item["format_id"] for item in selected["requested_formats"][1:]])
+        self.assertEqual([item["format_id"] for item in expected["audio"]], expected_ids[1:])
 
     def test_existing_video_quality_and_codec_are_preserved(self):
         catalogue = self.catalogue()
@@ -1188,6 +1193,8 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         self.assertEqual(len(catalogue["audio"]), 4)
         self.assertIn("fr-description", ARTE.choose(catalogue, "all")["audio"])
+        self.assertIn({"kind": "audio", "id": "VF-audio-comfort", "role": "hearing_impaired"},
+                      catalogue["_private"]["excluded"])
         self.assertEqual(len(catalogue["_private"]["excluded"]), 2)
 
     def test_ambiguous_ordinary_audio_mixes_remain_distinct(self):

@@ -3208,14 +3208,14 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory = helper.private_directory(str(diagnostics))
             reader = helper.LogReader(directory)
             try:
-                self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
-                with (logs / helper.LOG_NAMES[0]).open("ab") as producer:
+                self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
+                with (logs / "mock-gui-state.log").open("ab") as producer:
                     for name in helper.LOG_NAMES:
                         (logs / name).unlink()
                     logs.rmdir()
                     producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
                     producer.flush()
-                    sample = reader.sample()[helper.LOG_NAMES[0]]
+                    sample = reader.sample()["mock-gui-state.log"]
                     self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
                                                         "failure-diagnostic-present"])
                     self.assertNotIn("secret-token", json.dumps(sample))
@@ -3436,7 +3436,7 @@ test_runner_exit_cleanup() { printf 'runner EXIT fixture reached\n'; }
 test_runner_now_ms() { printf '1\n'; }
 test_runner_format_duration() { printf -v "$2" '0.000s'; }
 run_static_validation() {
-    python3 -c 'import os; assert "YTDLP_ARIA2_CI_DIAGNOSTICS_DIR" not in os.environ'
+    python3 -c 'import os, sys; sys.exit("private rendezvous leaked to validation child" if "YTDLP_ARIA2_CI_DIAGNOSTICS_DIR" in os.environ else 0)'
     [[ -f ${CHECK_DIAGNOSTICS}/logs.json ]]
     printf 'private rendezvous, child environment clean\n'
 }

@@ -630,17 +630,17 @@ class MediaValidationTests(unittest.TestCase):
                     MEDIA.validate_media(probe, self.expected, {})
 
     def test_language_default_forced_and_title_are_checked(self) -> None:
-        for field, value in (("language", "deu"), ("title", "wrong")):
+        for field, value, reason in (("language", "deu", "language differs from the selected source"), ("title", "wrong", "track title differs")):
             with self.subTest(field=field):
                 candidate = copy.deepcopy(self.probe)
                 candidate["streams"][2]["tags"][field] = value
-                with self.assertRaises(MEDIA.MediaError):
+                with self.assertRaisesRegex(MEDIA.MediaError, reason):
                     MEDIA.validate_media(candidate, self.expected, {})
-        for field in ("default", "forced"):
+        for field, reason in (("default", "default track disposition"), ("forced", "forced subtitle disposition")):
             with self.subTest(field=field):
                 candidate = copy.deepcopy(self.probe)
                 candidate["streams"][2]["disposition"][field] ^= 1
-                with self.assertRaises(MEDIA.MediaError):
+                with self.assertRaisesRegex(MEDIA.MediaError, reason):
                     MEDIA.validate_media(candidate, self.expected, {})
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
@@ -663,7 +663,9 @@ class MediaValidationTests(unittest.TestCase):
         self.probe["streams"][1]["disposition"]["visual_impaired"] = 1
         MEDIA.validate_media(self.probe, self.expected, {})
         arguments = MEDIA.remux_arguments(self.expected, {})
-        self.assertIn("default+visual_impaired", arguments)
+        audio_dispositions = [arguments[index + 1] for index, option in enumerate(arguments)
+                              if option == "-disposition:a:0"]
+        self.assertEqual(audio_dispositions, ["default+visual_impaired"])
 
     def test_empty_subtitle_and_extraction_metadata_are_rejected(self) -> None:
         self.probe["packet_evidence"]["2"]["count"] = 0

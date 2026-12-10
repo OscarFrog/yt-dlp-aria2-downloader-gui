@@ -30,7 +30,7 @@ read_monitor_integer_constant() {
         sed -n \
             "s/^[[:space:]]*readonly ${name}=\\([0-9][0-9]*\\)$/\\1/p" \
             "${MONITOR}"
-    )
+    ) || return "$?"
     [[ ${value} =~ ^[0-9]+$ ]] \
         || fail "unable to read one integer progress-monitor constant: ${name}"
     printf '%d' "$((10#${value}))"
@@ -542,6 +542,18 @@ test_terminal_progress_observation() {
     assert_status_split 1 'partial completion is not a terminal record' \
         assert_terminal_progress successful 2 2 3<"${capture}"
     assert_equals 'FAIL: Incomplete terminal progress record.' "${ASSERT_STDERR}" 'missing newline was detected'
+    printf '7\n010\n00100\n' >"${capture}"
+    assert_percentages_never_decrease "${capture}" 'zero-padded decimal gauge'
+    printf '010\n9\n' >"${capture}"
+    assert_status_split 1 'decimal decrease from padded ten to nine' \
+        assert_percentages_never_decrease "${capture}" 'gauge'
+    assert_equals 'FAIL: gauge: progress decreased from 10 to 9 at capture line 2' \
+        "${ASSERT_STDERR}" 'decrease uses the decimal values'
+    printf '101\n' >"${capture}"
+    assert_status_split 1 'out-of-range percentage' \
+        assert_percentages_never_decrease "${capture}" 'gauge'
+    assert_equals 'FAIL: gauge: invalid percentage at capture line 1' \
+        "${ASSERT_STDERR}" 'invalid percentage is rejected before arithmetic'
 }
 
 max_percentage() {
@@ -559,6 +571,10 @@ assert_percentages_never_decrease() {
     while IFS= read -r current || [[ -n ${current} ]]; do
         line_number=$((line_number + 1))
         [[ ${current} =~ ^[0-9]+$ ]] || continue
+        # The gauge protocol admits zero-padded decimal values in 0..100.
+        [[ ${current} =~ ^0*(100|[1-9][0-9]?|0)$ ]] \
+            || fail "${label}: invalid percentage at capture line ${line_number}"
+        current=${BASH_REMATCH[1]}
         numeric_count=$((numeric_count + 1))
 
         if ((previous >= 0 && current < previous)); then
@@ -576,6 +592,28 @@ test_progress_count_read_failure() {
     local capture="${TEST_ROOT}/numeric-count-probe"
     local receipt="${TEST_ROOT}/numeric-count-reader-receipt"
     local probe="${TEST_ROOT}/numeric-count-probe.sh"
+
+    local constant_receipt="${TEST_ROOT}/constant-reader-receipt"
+    local constant_probe="${TEST_ROOT}/constant-reader.sh"
+    declare -f read_monitor_integer_constant fail >"${constant_probe}"
+    cat >>"${constant_probe}" <<'EOF_CONSTANT_READER'
+set -euo pipefail
+MONITOR=$1
+receipt=$2
+sed() {
+    [[ $# == 3 && $1 == -n && $2 == *'readonly DOWNLOAD_START='* && $3 == "${MONITOR}" ]] || return 99
+    printf '%s\n' reached >"${receipt}" || return "$?"
+    printf '%s\n' 5 || return "$?"
+    return 37
+}
+# Startup captures the reader in a substitution. Exercise its explicit status
+# handling and allow the parent to observe any forwarded partial output.
+read_monitor_integer_constant DOWNLOAD_START || exit "$?"
+EOF_CONSTANT_READER
+    assert_status_split 37 'constant reader preserves the original read error' \
+        bash "${constant_probe}" "${MONITOR}" "${constant_receipt}"
+    assert_file_has_line "${constant_receipt}" reached 'constant reader reached its late read failure'
+    assert_equals '' "${ASSERT_STDOUT}" 'constant reader discards an incomplete observation'
 
     : >"${capture}"
     declare -f count_progress_lines wait_for_numeric_occurrences test_error fail >"${probe}"
