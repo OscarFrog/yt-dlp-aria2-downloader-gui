@@ -3171,10 +3171,11 @@ runpy.run_path(script, run_name='__main__')
         cases = ((False, False, False), (True, False, False),
                  (False, True, False), (True, True, False), (False, True, True))
         for orphan, expire, mutant in cases:
-            with self.subTest(orphan=orphan, expire=expire, premature_return=mutant):
+            with self.subTest(orphan=orphan, expire=expire, premature_return=mutant), \
+                    fixture_pipes() as (open_pipe, close_fd):
                 for name in ('thread-ready', 'thread-last-access'):
                     (self.root / name).unlink(missing_ok=True)
-                read_end, write_end = os.pipe()
+                read_end, write_end = open_pipe()
                 process = subprocess.Popen(
                     [sys.executable, '-I', '-B', str(premature if mutant else supervisor),
                      '--timeout', '.3' if expire else '5', '--grace', '.1', '--',
@@ -3184,8 +3185,9 @@ runpy.run_path(script, run_name='__main__')
                     env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.processes.append(process)
-                os.close(read_end)
+                close_fd(read_end)
                 descriptor = None
+                primary = None
                 try:
                     consumer = int(self.wait_file('thread-ready', process))
                     fields = Path(f'/proc/{consumer}/stat').read_text().rsplit(') ', 1)[1].split()
@@ -3228,10 +3230,17 @@ runpy.run_path(script, run_name='__main__')
                     out, err = process.communicate(timeout=5)
                     self.assertEqual(result, 137 if expire else (23 if orphan else 0), (out, err))
                     self.assertEqual((self.root / 'thread-last-access').exists(), not expire)
+                except BaseException as error:
+                    primary = error
+                    raise
                 finally:
                     if descriptor is not None:
-                        os.close(descriptor)
-                    os.close(write_end)
+                        try:
+                            os.close(descriptor)
+                        except BaseException:
+                            if primary is None:
+                                raise
+                            primary.add_note('Fixture observation descriptor cleanup also failed.')
 
     def test_stale_foreign_proc_stat_remains_unknown_after_exit(self):
         module = self.supervisor_module()
@@ -3351,25 +3360,26 @@ while Path('/proc/' + sys.argv[1]).exists():
 
     def test_observer_detects_orphan_zombie_leader_live_thread(self):
         script = self.thread_fixture()
-        read_end, write_end = os.pipe()
-        unmarked_environment = dict(os.environ)
-        unmarked_environment.pop('YTDLP_QUALIFICATION_TOKEN', None)
-        unmarked_environment.pop('YTDLP_QUALIFICATION_EXTERNAL', None)
-        unrelated = subprocess.Popen(
-            [sys.executable, '-I', '-B', '-c',
-             'import os,select,sys; fd=int(sys.argv[1]); select.select([fd],[],[],3); os.read(fd,1)',
-             str(read_end), 'https://unrelated.invalid/observer-witness'],
-            pass_fds=(read_end,), env=unmarked_environment, start_new_session=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        process = subprocess.Popen(
-            [sys.executable, '-I', '-B', str(script), str(self.root), str(read_end),
-             'orphan', 'https://fixture.invalid/thread-observer'],
-            pass_fds=(read_end,), start_new_session=True,
-            env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.processes.extend((unrelated, process))
-        os.close(read_end)
-        try:
+        with fixture_pipes() as (open_pipe, close_fd):
+            read_end, write_end = open_pipe()
+            unmarked_environment = dict(os.environ)
+            unmarked_environment.pop('YTDLP_QUALIFICATION_TOKEN', None)
+            unmarked_environment.pop('YTDLP_QUALIFICATION_EXTERNAL', None)
+            unrelated = subprocess.Popen(
+                [sys.executable, '-I', '-B', '-c',
+                 'import os,select,sys; fd=int(sys.argv[1]); select.select([fd],[],[],3); os.read(fd,1)',
+                 str(read_end), 'https://unrelated.invalid/observer-witness'],
+                pass_fds=(read_end,), env=unmarked_environment, start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.processes.append(unrelated)
+            process = subprocess.Popen(
+                [sys.executable, '-I', '-B', str(script), str(self.root), str(read_end),
+                 'orphan', 'https://fixture.invalid/thread-observer'],
+                pass_fds=(read_end,), start_new_session=True,
+                env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.processes.append(process)
+            close_fd(read_end)
             self.assertEqual(process.wait(timeout=3), 23)
             self.assertFalse(Path(f'/proc/{process.pid}').exists())
             deadline = time.monotonic() + 2
@@ -3403,8 +3413,7 @@ while Path('/proc/' + sys.argv[1]).exists():
                             'runner oracle lost a live thread behind a zombie leader')
             verdict(self.sample_consumers(fresh))
             # All positive/negative verdicts precede release and test harvesting.
-            os.close(write_end)
-            write_end = None
+            close_fd(write_end)
             deadline = time.monotonic() + 2
             while os.waitid(os.P_PID, consumer, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
                 self.assertLess(time.monotonic(), deadline, 'consumer failed to exit after release')
@@ -3419,9 +3428,6 @@ while Path('/proc/' + sys.argv[1]).exists():
             unrelated.communicate(timeout=3)
             process.communicate(timeout=3)
             self.assertEqual(unrelated.returncode, 0)
-        finally:
-            if write_end is not None:
-                os.close(write_end)
 
     def test_observer_procfs_denial_rejects_stale_success_in_zenity_harness(self):
         (self.root / 'processes-current.json').write_text(json.dumps({'live': {}, 'url_in_argv': []}))
@@ -3665,8 +3671,9 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                             release = os.fstat(write_end)
                             self.assertEqual((held.st_dev, held.st_ino),
                                              (release.st_dev, release.st_ino))
+                            return live[0] / 'stat'
 
-                        live_pipe()
+                        sibling_stat = live_pipe()
                         source = (PROJECT / filename).read_text()
                         start = source.index('process_threads_are_quiescent() {')
                         name = ('download_group_has_live_member' if filename == 'download-video.sh'
@@ -3674,9 +3681,22 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         end = source.index('\n}\n', source.index(name + '() {')) + 3
                         setup = (f'DOWNLOAD_SESSION_ID={consumer}; DOWNLOAD_WORKER_PGID={consumer}\n'
                                  if filename == 'download-video.sh' else f'WORKER_PGID={consumer}\n')
-                        result = subprocess.run(['bash', '-c', source[start:end] + '\n' + setup + name],
+                        # A read refusal also returns zero. Limit the root inventory to this
+                        # no-fork fixture and report the task that actually vetoed quiescence.
+                        probe = source[start:end]
+                        glob, suffix = (('/proc/[1-9]*/stat', '/stat') if filename == 'download-video.sh'
+                                        else ('/proc/[0-9]*', ''))
+                        self.assertEqual(probe.count(glob), 1)
+                        probe = probe.replace(glob, f'/proc/"$BASHPID"{suffix} /proc/{consumer}{suffix}')
+                        live_guard = '[[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1'
+                        self.assertEqual(probe.count(live_guard), 1)
+                        probe = probe.replace(live_guard, live_guard.replace(
+                            'return 1', r'{ printf "%s\n" "$task_path"; return 1; }'))
+                        result = subprocess.run(['bash', '-c', probe + '\n' + setup + name],
                                                 capture_output=True, timeout=3)
                         self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(result.stdout == os.fsencode(sibling_stat) + b'\n',
+                                        'Bash did not observe the live sibling that owns the pipe')
 
                         if label == 'foreign-esrch':
                             foreign_read, foreign_write = open_pipe()
