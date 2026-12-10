@@ -4290,7 +4290,8 @@ os._exit(0)
 '''
 
         def fields(pid):
-            return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+            raw = Path(f'/proc/{pid}/stat').read_bytes()
+            return raw.rsplit(b') ', 1)[1].decode('ascii').split()
 
         def record(fd, label):
             self.assertTrue(select.select([fd], [], [], 3)[0], f'no {label} readiness record')
@@ -4558,7 +4559,8 @@ esac
             return self.remember_adoptee(int(packet))
 
         def fields(pid):
-            return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
+            raw = Path(f'/proc/{pid}/stat').read_bytes()
+            return raw.rsplit(b') ', 1)[1].decode('ascii').split()
 
         def check_completion(mode, code, *, second_inventory):
             root = self.root / f'{mode}-{len(self.processes)}'
@@ -4970,8 +4972,12 @@ else:
                 held = os.fstat(release_write)
                 self.assertEqual((inherited.st_dev, inherited.st_ino), (held.st_dev, held.st_ino))
             if foreign_stat_race:
-                self.assertEqual(foreign_race_observed, not isolate_inventory)
-            self.assertEqual(status, 0, f'escalation inventory failed: {status}')
+                self.assertIs(foreign_race_observed, not isolate_inventory)
+                if not isolate_inventory:
+                    self.assertIsNotNone(late_child, 'ambient inventory did not witness the escaped child')
+                    self.assertTrue(type(status) is int and status == 1, 'unexpected ambient inventory status')
+                    return
+            self.assertTrue(type(status) is int and status == 0, 'escalation inventory failed')
             if threaded:
                 self.assertNotIn(signal.SIGKILL, deliveries, 'escalation killed a worker-thread child owner')
                 self.assertIn(signal.SIGCONT, deliveries)
@@ -5004,9 +5010,7 @@ else:
             with self.subTest(target=filename, freeze=False, ambient_esrch=True):
                 # The old oracle reports a conservative observation failure,
                 # masking the actual escaped child (whose FD was checked first).
-                with self.assertRaisesRegex(self.failureException, 'escalation inventory failed: 1'):
-                    self.escalation_case(mutant, filename, foreign_stat_race=True,
-                                         isolate_inventory=False)
+                self.escalation_case(mutant, filename, foreign_stat_race=True, isolate_inventory=False)
             with self.subTest(target=filename, freeze=False, isolated_esrch=True):
                 with self.assertRaisesRegex(self.failureException, 'startup child escape'):
                     self.escalation_case(mutant, filename, foreign_stat_race=True)
