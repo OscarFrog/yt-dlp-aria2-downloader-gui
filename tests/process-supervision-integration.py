@@ -2867,7 +2867,9 @@ def token_process_is_live(pid, marker):
 '''.replace('REAL_HELPER', repr(os.fsencode(PROJECT / 'tests/process-observer.py'))), encoding='utf-8')
         refused = attempt(fake_project, marker, start)
         self.assertEqual(refused.returncode, 70)
-        self.assertNotIn(b'synthetic private error', refused.stderr)
+        public_refusal = b'FAIL: mock rescue could not authenticate every live identity.\n'
+        self.assertTrue(not refused.stdout and refused.stderr == public_refusal,
+                        'Unexpected output from the refused mock token read')
         reached = fake_project / 'tests/process-observer.py.reached'
         self.assertTrue(reached.is_file(), 'mock rescue did not reach the injected token read')
         self.assertEqual(reached.read_text(encoding='ascii'), f'{process.pid}\n')
