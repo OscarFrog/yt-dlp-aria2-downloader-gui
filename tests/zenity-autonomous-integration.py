@@ -4920,8 +4920,8 @@ class TerminalVerdictTests(unittest.TestCase):
             (minimal, dict(initial, release_errno=errno.EIO), False), (missing, dict(repeated, stage='confirm-bound'), False),
             (dict(missing, start=4, task_start=4), repeated, False), (dict(minimal, pid=83), initial, False),
         )
-        for wire, metadata, complete in cases:
-            with self.subTest(wire=wire, metadata=metadata):
+        for index, (wire, metadata, complete) in enumerate(cases, 1):
+            with self.subTest(case=index):
                 raw = json.dumps({'error': dict(wire, membership_read=metadata)}).encode('ascii') + b'\n'
                 with self.assertRaises(module.ObservationError) as parsed:
                     module._Connection._reply(raw, sample_command='SAMPLE')
@@ -4929,7 +4929,9 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertEqual((first.origin, first.errno, first.detail['operation']),
                                  ('native', wire['errno'], wire['operation']))
                 self.assertIs(first.membership_incomplete, not complete)
-                self.assertEqual(first.membership_read, metadata if complete else None)
+                self.assertTrue(json.dumps(first.membership_read, sort_keys=True) ==
+                                json.dumps(metadata if complete else None, sort_keys=True),
+                                'Unexpected parsed membership detail')
                 observer = module.Observer('fixed', diagnostics=True)
                 channel = observer._connection = mock.Mock()
                 channel.request.side_effect = [first, [[91, 13]], []]
@@ -4946,16 +4948,19 @@ class TerminalVerdictTests(unittest.TestCase):
                     log.capture('open-folder', 'sampling', 'observer-sample', first, observer_source=observer)
                     snapshot = log.snapshot()
                     self.assertIs(snapshot['complete'], complete)
-                    saved = snapshot['events'][0]
-                    persisted = json.loads(log.path.read_text(encoding='ascii'))
-                    self.assertEqual(saved, persisted)
+                    self.assertEqual(len(snapshot['events']), 1, 'Expected one captured observation failure')
+                    saved, = snapshot['events']
+                    persisted = json.loads(log.path.read_text(encoding='ascii'), object_pairs_hook=unique_diagnostic_fields)
+                    self.assertTrue(json.dumps(saved, sort_keys=True) == json.dumps(persisted, sort_keys=True),
+                                    'Persisted event differs from the captured failure')
                     self.assertEqual(saved['observer_detail']['operation'], wire['operation'])
-                    self.assertNotIn('pid', saved['observer_detail'])
-                    self.assertNotIn(private, json.dumps(saved))
+                    self.assertTrue('pid' not in saved['observer_detail'] and private not in json.dumps(saved),
+                                    'Public membership event disclosed private data')
                     if complete:
-                        self.assertEqual(saved['membership_read'], metadata)
+                        self.assertTrue(json.dumps(saved['membership_read'], sort_keys=True) ==
+                                        json.dumps(metadata, sort_keys=True), 'Unexpected public membership detail')
                     else:
-                        self.assertNotIn('membership_read', saved)
+                        self.assertTrue('membership_read' not in saved, 'Incomplete membership detail was published')
         with self.assertRaises(module.ObservationError) as historical:
             module._Connection._reply(json.dumps({'error': minimal}).encode('ascii') + b'\n', sample_command='SAMPLE')
         self.assertEqual((historical.exception.origin, historical.exception.errno), ('native', errno.EIO))
