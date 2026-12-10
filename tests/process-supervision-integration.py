@@ -4558,12 +4558,11 @@ esac
 
         engine = self.source_without_main('download-video.sh')
         gui = self.source_without_main('download-video-gui.sh')
-        sentinel_start = engine.index('            while true; do\n',
-                                      engine.index('# Stay alive as the authenticated session leader'))
-        sentinel_end = engine.index('            exit "${command_status}"\n', sentinel_start)
-        threads_start = engine.index('process_threads_are_quiescent() {')
-        threads_end = engine.index('\n}\n', threads_start) + 3
-        sentinel = engine[threads_start:threads_end] + engine[sentinel_start:sentinel_end] + 'exit "${command_status}"\n'
+        sentinel_marker = engine.index('            # Stay alive as the authenticated session leader')
+        sentinel_start = engine.rindex('            process_threads_are_quiescent() {', 0, sentinel_marker)
+        final_exit = '            exit "${command_status}"\n'
+        sentinel_end = engine.index(final_exit, sentinel_marker) + len(final_exit)
+        sentinel = engine[sentinel_start:sentinel_end]
         for mode, code in (('engine', engine), ('gui', gui), ('sentinel', sentinel)):
             if mode == 'sentinel':
                 start, end = 0, len(code)
@@ -4594,14 +4593,12 @@ esac
                         gui.index('worker_group_is_absent() {')]
         gui_wait = gui[gui.index('worker_group_may_be_alive() {'):
                        gui.index('process_is_running() {', gui.index('worker_group_may_be_alive() {'))]
-        sentinel_start = engine.index('            # Stay alive as the authenticated session leader')
-        sentinel = engine[engine.index('            while true; do', sentinel_start):
-                          engine.index('            exit "${command_status}"', sentinel_start)]
-        threads_start = engine.index('process_threads_are_quiescent() {')
-        threads_end = engine.index('\n}\n', threads_start) + 3
-        sentinel = engine[threads_start:threads_end] + sentinel
+        sentinel_marker = engine.index('            # Stay alive as the authenticated session leader')
+        sentinel_start = engine.rindex('            process_threads_are_quiescent() {', 0, sentinel_marker)
+        sentinel = engine[sentinel_start:engine.index('            exit "${command_status}"', sentinel_marker)]
         prologue = r'''set -euo pipefail
-FIXTURE_ROOT=$1
+cd -- "$1"
+FIXTURE_ROOT=.
 mkdir -p "$FIXTURE_ROOT/900000001"
 fixture_session=515151
 [[ $2 != sentinel ]] || fixture_session=$$
@@ -4657,9 +4654,9 @@ printf '%s\n' "$status"
                         # A live modeled consumer must retain the sentinel.
                         # Stop this deterministic observation at its first wait.
                         setup += "sleep() { printf 'held\\n'; exit 64; }\n"
-                    directory = self.root / (label + str(second_inventory))
+                    directory = self.root / f'proc model {label} {second_inventory}'
                     directory.mkdir()
-                    code = code.replace('/proc/', str(directory) + '/')
+                    code = code.replace('/proc/', './')
                     completed = subprocess.run(
                         ['bash', '-c', setup + code + suffix, 'bash', str(directory), label],
                         capture_output=True, text=True, timeout=5)
