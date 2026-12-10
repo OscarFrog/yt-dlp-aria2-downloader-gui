@@ -4274,7 +4274,7 @@ class TerminalVerdictTests(unittest.TestCase):
             command = [sys.executable, '-I', '-B', str(Path(__file__).resolve()),
                        '--terminal-proof-worker', program, str(target), case, str(fixture)]
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, timeout=20,
+                                    encoding='utf-8', errors='surrogateescape', timeout=20,
                                     env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LC_ALL': 'C.UTF-8'})
             self.assertEqual(retained.read_text(), 'preserve this independent witness')
             root = fixture / 'private' if program == 'zenity' else fixture
@@ -4287,10 +4287,14 @@ class TerminalVerdictTests(unittest.TestCase):
                         path.name.endswith(('.before-rescue.json', '.final-before-rescue.json',
                                             '.fault-before-rescue.json', '.after-rescue.json',
                                             '.observer-error.json'))):
+                    if path.name == 'main-return.json':
+                        self.assertTrue(path == root / path.name, 'Unexpected main return outside its fixture path')
+                    self.assertTrue(not path.is_symlink() and path.is_file(),
+                                    'Expected a regular fixture artifact')
                     artifacts[path.relative_to(fixture).as_posix()] = json.loads(path.read_text())
             notices = fixture / 'harness-events.json'
             events = json.loads(notices.read_text()) if notices.is_file() else []
-            outcome = dict(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
+            outcome = dict(program=program, returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
                            artifacts=artifacts, events=events, retained=root.is_dir())
             if case.startswith('checkpoint-worker-'):
                 journal = fixture / 'exported/worker-progress.jsonl'
@@ -4298,6 +4302,17 @@ class TerminalVerdictTests(unittest.TestCase):
                                               if journal.is_file() else [])
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
+
+    def test_terminal_worker_output_preserves_unicode_and_raw_path_bytes(self):
+        leaf = b'worker-\xc3\xa9-\xff'
+        with tempfile.TemporaryDirectory(prefix='terminal-paths-') as temporary:
+            directory = Path(temporary) / os.fsdecode(leaf)
+            directory.mkdir(mode=0o700)
+            with mock.patch.object(tempfile, 'tempdir', str(directory)):
+                result = self.run_terminal('zenity', 'startup-watch-refusal')
+        self.assert_terminal_verdict(result, False)
+        self.assertTrue('worker-\u00e9-\udcff' in result['stdout'],
+                        'Worker output did not preserve the path bytes')
 
     def test_worker_stop_transfers_the_live_startup_child_and_result_once(self):
         for case in ('startup-transfer-register', 'startup-transfer-pop'):
@@ -4592,13 +4607,34 @@ class TerminalVerdictTests(unittest.TestCase):
             self.assertFalse(pass_lines, 'A provisional PASS escaped a failing qualification')
             self.assertIn('FAIL', result['stdout'] + result['stderr'])
         self.assertTrue(result['retained'], 'Uncertain fixture was removed')
-        self.assertTrue(any(name.endswith('main-return.json') for name in result['artifacts']),
-                        'The real main return was not observed')
-        for name, record in result['artifacts'].items():
+        artifacts = result['artifacts']
+        zenity = result['program'] == 'zenity'
+        main_key = 'private/main-return.json' if zenity else 'main-return.json'
+        self.assertTrue(main_key in artifacts, 'The real main return was not observed at its fixture path')
+        returned = artifacts[main_key]['returned']
+        self.assertIs(type(returned), int, 'The real main return must be an integer')
+        self.assertEqual(returned, result['returncode'], main_key)
+        if passed:
+            if zenity:
+                for name in ('private/summary.json', 'exported/summary.json'):
+                    self.assertTrue(name in artifacts, f'A passing qualification must publish {name}')
+            else:
+                for name in ('qualification-errors.json', 'evidence/qualification-errors.json'):
+                    self.assertTrue(artifacts.get(name) == [], f'A passing qualification needs an empty {name}')
+        for name, record in artifacts.items():
             if name.endswith('summary.json'):
                 self.assertIs(record['passed'], passed, name)
-            if name.endswith('main-return.json'):
-                self.assertEqual(record['returned'], 0 if passed else 1)
+
+    def check_terminal_return_mutations(self, result, passed, main_key):
+        artifacts = result['artifacts'].copy()
+        observed = artifacts.pop(main_key)
+        artifacts['unrelated/main-return.json'] = observed
+        with self.assertRaisesRegex(AssertionError, 'real main return was not observed at its fixture path'):
+            self.assert_terminal_verdict(dict(result, artifacts=artifacts), passed)
+        del artifacts['unrelated/main-return.json']
+        artifacts[main_key] = dict(observed, returned=bool(result['returncode']))
+        with self.assertRaisesRegex(AssertionError, 'real main return must be an integer'):
+            self.assert_terminal_verdict(dict(result, artifacts=artifacts), passed)
 
     def test_last_live_sample_is_only_a_hint_after_terminal_observation_fails(self):
         for case in ('stale-live-gone', 'stale-live-rebound'):
@@ -4986,6 +5022,20 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertEqual(summary['errors'][0], dict(phase='Scenario qualification failed.', category='ValueError'))
 
     def test_zenity_complete_program_terminal_matrix(self):
+        url = {'phase': 'Terminal URL argument exposure.'}
+        live = {'phase': 'Live process residue before rescue.'}
+        scenario = {'phase': 'Scenario qualification failed.', 'category': 'ValueError'}
+        write = {'phase': 'Cleanup evidence write failed.', 'category': 'OSError', 'errno': errno.EIO}
+        compound_failures = {
+            'url-and-cleanup': [url, scenario, {'phase': 'Fixture server cleanup failed.',
+                                                'category': 'OSError', 'errno': errno.EIO}],
+            'url-and-systemexit-cleanup': [url, scenario, {'phase': 'Fixture server cleanup failed.',
+                                                           'category': 'SystemExit'}],
+            'earlier-and-cleanup': [scenario, {'phase': 'Fixture session cleanup failed.',
+                                               'category': 'OSError', 'errno': errno.EIO}],
+            'final-url-write': [url, write, scenario],
+            'final-live-write': [live, write, scenario],
+        }
         for case in ('clean', 'final-live', 'final-url', 'earlier-url', 'eacces', 'eio',
                      'missing', 'empty', 'null-fields', 'invalid-identity', 'identity-error',
                      'export-error', 'export-final-write', 'cleanup-error', 'url-and-cleanup',
@@ -4994,9 +5044,8 @@ class TerminalVerdictTests(unittest.TestCase):
             with self.subTest(case=case):
                 result = self.run_terminal('zenity', case)
                 self.assert_terminal_verdict(result, case == 'clean')
-                if case == 'clean':
-                    self.assertIn('private/summary.json', result['artifacts'])
-                    self.assertIn('exported/summary.json', result['artifacts'])
+                if case in ('clean', 'final-url'):
+                    self.check_terminal_return_mutations(result, case == 'clean', 'private/main-return.json')
                 summary = result['artifacts']['private/summary.json']
                 if case in ('final-live', 'eio', 'clean'):
                     name = 'private/success.fault-before-rescue.json'
@@ -5033,21 +5082,17 @@ class TerminalVerdictTests(unittest.TestCase):
                 if case in ('missing', 'empty', 'null-fields', 'invalid-identity'):
                     final = result['artifacts']['private/success.final-before-rescue.json']
                     self.assertIs(final.get('observation_complete'), False)
-                if case == 'url-and-systemexit-cleanup':
-                    summary = result['artifacts']['private/summary.json']
-                    self.assertEqual(summary['failure'], 'Terminal URL argument exposure.')
-                    self.assertEqual(summary['errors'][0]['phase'], summary['failure'])
-                    self.assertGreaterEqual(len(summary['errors']), 2)
-                if case in ('final-url-write', 'final-live-write'):
-                    summary = result['artifacts']['private/summary.json']
-                    expected = ('Terminal URL argument exposure.' if case == 'final-url-write' else
-                                'Live process residue before rescue.')
-                    self.assertEqual(summary['failure'], expected)
-                    self.assertEqual(summary['errors'][0]['phase'], summary['failure'])
-                if case == 'earlier-and-cleanup':
-                    summary = result['artifacts']['private/summary.json']
-                    self.assertEqual(summary['failure'], summary['errors'][0]['phase'])
-                    self.assertGreaterEqual(len(summary['errors']), 2)
+                if case in compound_failures:
+                    expected_errors = compound_failures[case]
+                    primary = expected_errors[0]['phase']
+                    self.assertTrue(summary['failure'] == primary, 'First failure does not match the injected cause')
+                    self.assertTrue(summary['errors'][0]['phase'] == primary, 'First reported phase was lost')
+                    phases = {row['phase'] for row in expected_errors}
+                    recorded = [row for row in summary['errors'] if row['phase'] in phases]
+                    self.assertTrue(recorded == expected_errors, 'Known failures were lost, reordered or misattributed')
+                    for row in recorded:
+                        if 'errno' in row:
+                            self.assertIs(type(row['errno']), int)
 
     def test_multi_worker_restores_its_callers_arguments_and_environment(self):
         fixtures = load_module('terminal_proof_fixtures', PROJECT / 'tests/terminal-proof-fixtures.py')
@@ -5213,6 +5258,8 @@ class TerminalVerdictTests(unittest.TestCase):
             with self.subTest(case=case):
                 result = self.run_terminal('multi', case)
                 self.assert_terminal_verdict(result, case == 'clean')
+                if case in ('clean', 'final-url'):
+                    self.check_terminal_return_mutations(result, case == 'clean', 'main-return.json')
                 failures = result['artifacts']['qualification-errors.json']
                 if case == 'clean':
                     self.assertEqual(failures, [])

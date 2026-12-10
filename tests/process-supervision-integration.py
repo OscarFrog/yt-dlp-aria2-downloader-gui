@@ -3544,6 +3544,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     os.write(proceed_write, b'P')
                     out, err = verdict.communicate(timeout=3)
                     final = json.loads((case / 'processes-current.json').read_text())
+                    if case_name == 'orphan' or (case_name == 'stopped' and mutant):
+                        # Status 65 can also come from the watcher before the residual check.
+                        self.assertTrue(b'surviving qualification descendants' in err,
+                                        'Residual check diagnostic was not observed')
+                        self.assertTrue(final['url_in_argv'] == [],
+                                        'Expected an empty URL observation for the live-process refusal')
                     if case_name == 'stopped':
                         def assert_fresh():
                             self.assertEqual(verdict.returncode, 0,
