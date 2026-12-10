@@ -1108,10 +1108,15 @@ EOF_ARIA2
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ -n ${MOCK_DENO_CONTROL_LOG:-} ]]; then
-    printf '%s\n' --version >>"${MOCK_DENO_CONTROL_LOG}"
+    # Managed callers must leave this log empty, including for unexpected calls.
+    printf '%s\n' invoked >>"${MOCK_DENO_CONTROL_LOG}"
 fi
 if [[ ${MOCK_DENO_UNAVAILABLE:-0} == 1 ]]; then
     exit 127
+fi
+shopt -u nocasematch
+if (($# != 1)) || [[ $1 != --version ]]; then
+    exit 64
 fi
 [[ ${LC_ALL:-} == C ]] || { printf 'salida Deno localizada\n'; exit 65; }
 printf 'deno %s (stable, release, x86_64-unknown-linux-gnu)\n' \
