@@ -1177,8 +1177,9 @@ EOF_FFMPEG
 #!/usr/bin/env bash
 set -euo pipefail
 
+shopt -u nocasematch
 case ${1:-} in
--version | --version)
+-version)
     printf 'ffprobe mock version 1.0\n'
     exit 0
     ;;
@@ -1191,7 +1192,6 @@ interval=''
 show_packets=false
 media_path=''
 probe_next=''
-shopt -u nocasematch
 for argument in "$@"; do
     if [[ -n ${probe_next} ]]; then
         case ${probe_next} in
@@ -1200,35 +1200,35 @@ for argument in "$@"; do
                     quiet | panic | fatal | error | warning | info | verbose | debug | trace \
                         | -8 | 0 | 8 | 16 | 24 | 32 | 40 | 48 | 56) ;;
                     *)
-                        printf '%s\n' 'Invalid FFprobe log level in mock probe.' >&2
+                        (printf '%s\n' 'Invalid FFprobe log level in mock probe.' >&2) || :
                         exit 1
                         ;;
                 esac
                 ;;
             -show_entries)
                 [[ -z ${entries} && -n ${argument} ]] || {
-                    printf '%s\n' 'Expected one nonempty FFprobe section request.' >&2
+                    (printf '%s\n' 'Expected one nonempty FFprobe section request.' >&2) || :
                     exit 64
                 }
                 entries=${argument}
                 ;;
             -select_streams)
                 if [[ -n ${selector} || ( ${argument} != V:0 && ${argument} != v:0 && ${argument} != a:0 ) ]]; then
-                    printf '%s\n' 'Expected one supported FFprobe stream selector.' >&2
+                    (printf '%s\n' 'Expected one supported FFprobe stream selector.' >&2) || :
                     exit 64
                 fi
                 selector=${argument}
                 ;;
             -of | -print_format)
                 if [[ -n ${probe_format} || -z ${argument} ]]; then
-                    printf '%s\n' 'Expected one nonempty FFprobe output format.' >&2
+                    (printf '%s\n' 'Expected one nonempty FFprobe output format.' >&2) || :
                     exit 64
                 fi
                 probe_format=${argument}
                 ;;
             -read_intervals)
                 if [[ -n ${interval} || ! ${argument} =~ ^[0123456789]+(\.[0123456789]+)?%$ ]]; then
-                    printf '%s\n' 'Expected one decimal FFprobe interval extending to EOF.' >&2
+                    (printf '%s\n' 'Expected one decimal FFprobe interval extending to EOF.' >&2) || :
                     exit 64
                 fi
                 interval=${argument}
@@ -1243,12 +1243,12 @@ for argument in "$@"; do
             ;;
         -show_packets) show_packets=true ;;
         -*)
-            printf '%s\n' 'Unsupported option in mock FFprobe request.' >&2
+            (printf '%s\n' 'Unsupported option in mock FFprobe request.' >&2) || :
             exit 64
             ;;
         *)
             [[ -z ${media_path} && -n ${argument} ]] || {
-                printf '%s\n' 'Expected one mock FFprobe media input.' >&2
+                (printf '%s\n' 'Expected one mock FFprobe media input.' >&2) || :
                 exit 64
             }
             media_path=${argument}
@@ -1256,7 +1256,7 @@ for argument in "$@"; do
     esac
 done
 if [[ -n ${probe_next} || -z ${entries} || -z ${media_path} ]]; then
-    printf '%s\n' 'Incomplete mock FFprobe request.' >&2
+    (printf '%s\n' 'Incomplete mock FFprobe request.' >&2) || :
     exit 64
 fi
 
@@ -1269,7 +1269,7 @@ case ${entries} in
     format=duration)
         duration_probe=true
         if [[ ${probe_format} != default=noprint_wrappers=1:nokey=1 ]]; then
-            printf '%s\n' 'Expected plain duration output for the mock FFprobe request.' >&2
+            (printf '%s\n' 'Expected plain duration output for the mock FFprobe request.' >&2) || :
             exit 64
         fi
         ;;
@@ -1278,30 +1278,30 @@ case ${entries} in
     packet=pts_time,dts_time,duration_time)
         tail_probe=true
         if [[ ${show_packets} != true || -z ${interval} || ( ${selector} != V:0 && ${selector} != a:0 ) ]]; then
-            printf '%s\n' 'Expected packets from one selected media stream to EOF.' >&2
+            (printf '%s\n' 'Expected packets from one selected media stream to EOF.' >&2) || :
             exit 64
         fi
         ;;
     stream=index)
         if [[ ${probe_format} != csv=p=0 || -z ${selector} ]]; then
-            printf '%s\n' 'Expected CSV indices for one selected stream.' >&2
+            (printf '%s\n' 'Expected CSV indices for one selected stream.' >&2) || :
             exit 64
         fi
         ;;
     *)
-        printf '%s\n' 'Unsupported mock FFprobe section request.' >&2
+        (printf '%s\n' 'Unsupported mock FFprobe section request.' >&2) || :
         exit 64
         ;;
 esac
 if [[ ${summary_probe} == true || ${timeline_probe} == true || ${tail_probe} == true ]]; then
     if [[ ${probe_format} != json ]]; then
-        printf '%s\n' 'Expected JSON output for the mock FFprobe section request.' >&2
+        (printf '%s\n' 'Expected JSON output for the mock FFprobe section request.' >&2) || :
         exit 64
     fi
 fi
 if [[ ${tail_probe} == false && ( -n ${interval} || ${show_packets} == true ) ]] ||
     [[ ${entries} != stream=index && ${tail_probe} == false && -n ${selector} ]]; then
-    printf '%s\n' 'Unexpected packet or stream restriction in mock FFprobe request.' >&2
+    (printf '%s\n' 'Unexpected packet or stream restriction in mock FFprobe request.' >&2) || :
     exit 64
 fi
 
@@ -1334,7 +1334,7 @@ if [[ -n ${MOCK_FFPROBE_ARG_LOG:-} &&
     printf '%s\0' "$@" >"${MOCK_FFPROBE_ARG_LOG}"
 fi
 
-if [[ ${MOCK_FFPROBE_COVER_ART_ONLY:-0} == 1 ]]; then
+if [[ ${entries} == stream=index && ${MOCK_FFPROBE_COVER_ART_ONLY:-0} == 1 ]]; then
     case ${selector} in
         v:0 | a:0)
             printf '0\n'
@@ -1346,23 +1346,21 @@ if [[ ${MOCK_FFPROBE_COVER_ART_ONLY:-0} == 1 ]]; then
         *) ;;
     esac
 fi
-if [[ ${MOCK_FFPROBE_MISSING_AUDIO:-0} == 1 && ${selector} == 'a:0' ]]; then
+if [[ ${entries} == stream=index && ${MOCK_FFPROBE_MISSING_AUDIO:-0} == 1 && ${selector} == 'a:0' ]]; then
     exit 0
 fi
 if [[ ${MOCK_FFPROBE_EXIT_STATUS:-0} != 0 ]]; then
-    printf 'Simulated FFprobe validation failure.\n' >&2
+    (printf 'Simulated FFprobe validation failure.\n' >&2) || :
     exit "${MOCK_FFPROBE_EXIT_STATUS}"
 fi
-if [[ ${summary_probe} == true ]]; then
-    ffprobe_audio_mode=false
-    stream_json=''
+if [[ ${summary_probe} == true && -n ${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG:-} ]]; then
+    # The audio scenario compares this probe's file with the published result.
+    LC_ALL=C stat -L --printf='%d:%i\0' -- "${media_path}" \
+        >>"${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG}" || exit 70
+fi
 
-    if [[ -n ${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG:-} ]]; then
-        # The audio scenario compares this probe's file with the published result.
-        LC_ALL=C stat -L --printf='%d:%i\0' -- "${media_path}" \
-            >>"${MOCK_FFPROBE_SUMMARY_IDENTITY_LOG}" || exit 70
-    fi
-
+ffprobe_audio_mode=false
+if [[ ${summary_probe} == true || ( ${selector} == V:0 && ${MOCK_FFPROBE_CONTENT_VIDEO:-0} != 1 ) ]]; then
     if [[ -f ${MOCK_ARG_LOG:-} ]]; then
         while IFS= read -r -d '' ffprobe_mode_argument; do
             if [[ ${ffprobe_mode_argument} == '--extract-audio' ]]; then
@@ -1371,6 +1369,10 @@ if [[ ${summary_probe} == true ]]; then
             fi
         done <"${MOCK_ARG_LOG}"
     fi
+fi
+
+if [[ ${summary_probe} == true ]]; then
+    stream_json=''
 
     if [[ ${MOCK_FFPROBE_EMPTY:-0} != 1 ]]; then
         if [[ ${MOCK_FFPROBE_COVER_ART_ONLY:-0} == 1 ]]; then
@@ -1401,6 +1403,14 @@ if [[ ${timeline_probe} == true ]]; then
     exit 0
 fi
 if [[ ${tail_probe} == true ]]; then
+    # FFprobe JSON retains an empty packet list for an absent selected stream.
+    if [[ ${MOCK_FFPROBE_EMPTY:-0} == 1 ||
+        ( ${selector} == a:0 && ${MOCK_FFPROBE_MISSING_AUDIO:-0} == 1 ) ||
+        ( ${selector} == V:0 && ( ${MOCK_FFPROBE_COVER_ART_ONLY:-0} == 1 ||
+            ( ${ffprobe_audio_mode} == true && ${MOCK_FFPROBE_CONTENT_VIDEO:-0} != 1 ) ) ) ]]; then
+        printf '%s\n' '{"packets":[]}'
+        exit 0
+    fi
     tail_pts=${MOCK_FFPROBE_TAIL_PTS:-119.500000}
     tail_dts=${MOCK_FFPROBE_TAIL_DTS:-${tail_pts}}
     tail_duration=${MOCK_FFPROBE_TAIL_DURATION:-0.500000}
@@ -1439,21 +1449,8 @@ if [[ ${duration_probe} == true ]]; then
     fi
     exit 0
 fi
-if [[ ${selector} == 'V:0' && ${MOCK_FFPROBE_CONTENT_VIDEO:-0} != 1 ]]; then
-    ffprobe_audio_mode=false
-
-    if [[ -f ${MOCK_ARG_LOG:-} ]]; then
-        while IFS= read -r -d '' ffprobe_mode_argument; do
-            if [[ ${ffprobe_mode_argument} == '--extract-audio' ]]; then
-                ffprobe_audio_mode=true
-                break
-            fi
-        done <"${MOCK_ARG_LOG}"
-    fi
-
-    if [[ ${ffprobe_audio_mode} == true ]]; then
-        exit 0
-    fi
+if [[ ${selector} == V:0 && ${MOCK_FFPROBE_CONTENT_VIDEO:-0} != 1 && ${ffprobe_audio_mode} == true ]]; then
+    exit 0
 fi
 
 if [[ ${MOCK_FFPROBE_EMPTY:-0} != 1 ]]; then

@@ -536,6 +536,43 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertFalse(os.path.lexists(backup))
                 self.assertEqual(media.read_bytes(), b'owned media probe fixture')
 
+        command = ['bash', '-c', body, 'mock-ffprobe']
+        for option, status in (('-version', 0), ('--version', 64), ('-VERSION', 64)):
+            with self.subTest(version=option):
+                result = subprocess.run([*command, option], cwd=self.checkout,
+                                        env=dict(clean, BASHOPTS='nocasematch'), capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                if status:
+                    self.assertEqual(result.stdout, b'')
+                    self.assertEqual(result.stderr, b'Unsupported option in mock FFprobe request.\n')
+                else:
+                    self.assertTrue(result.stdout.startswith(b'ffprobe '))
+                    self.assertEqual(result.stderr, b'')
+
+        with open('/dev/full', 'wb') as failed_diagnostic:
+            for options, status in (([], 64), ([*summary_args, str(media)], 124)):
+                with self.subTest(unwritable_stderr=status):
+                    result = subprocess.run([*command, *options], cwd=self.checkout,
+                                            env=dict(clean, MOCK_FFPROBE_EXIT_STATUS='124'),
+                                            stdout=subprocess.PIPE, stderr=failed_diagnostic, timeout=5)
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(result.stdout, b'')
+
+        for setting, selector, expected in (
+            ('MOCK_FFPROBE_COVER_ART_ONLY', 'a:0', audio_data),
+            ('MOCK_FFPROBE_COVER_ART_ONLY', 'V:0', {'packets': []}),
+            ('MOCK_FFPROBE_MISSING_AUDIO', 'a:0', {'packets': []}),
+            ('MOCK_FFPROBE_EMPTY', 'V:0', {'packets': []}),
+        ):
+            with self.subTest(packet_fixture=setting, selector=selector):
+                result = subprocess.run([*command, *intervals, '-select_streams', selector, *packets, str(media)],
+                                        cwd=self.checkout, env={**settings, setting: '1'},
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b'')
+                self.assertTrue(result.stdout, 'FFprobe returned no JSON packet document')
+                self.assertEqual(json.loads(result.stdout), expected)
+
     def test_mock_ytdlp_assertions_use_effective_options(self):
         merge = b'--merge-output-format'
         report = b'post_process:progress'
