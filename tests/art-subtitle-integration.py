@@ -136,7 +136,10 @@ class ParserTests(unittest.TestCase):
     def test_legal_overlapping_cues_are_preserved(self):
         cues = SUBS.parse_webvtt(VTT)["cues"]
         self.assertLess(cues[1]["start_ms"], cues[0]["end_ms"])
-        self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), SUBS.normalized_cues(cues))
+        self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), [
+            {"start_ms": 46080, "end_ms": 47125, "text": "Bonjour & 日本語\nune deuxième ligne"},
+            {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
+        ])
 
     def test_unused_style_and_region_are_understood_not_cues(self):
         parsed = SUBS.parse_webvtt(VTT)
@@ -169,7 +172,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn(b"A & B", serialized)
         self.assertNotIn(b"&amp;", serialized)
         wrong = serialized.replace(b"A & B", b"A &amp; B")
-        self.assertNotEqual(SUBS.parse_srt(wrong), SUBS.normalized_cues(source["cues"]))
+        self.assertEqual(SUBS.parse_srt(wrong), [{"start_ms": 1000, "end_ms": 2000, "text": "A &amp; B"}])
 
     def test_ambiguous_literal_angle_brackets_are_explicitly_refused(self):
         for text in ("A &lt; B", "&lt;b&gt;literal&lt;/b&gt;"):
@@ -186,8 +189,11 @@ class ParserTests(unittest.TestCase):
                 SUBS.parse_webvtt(("WEBVTT\n\n00:01.000 --> 00:02.000\n" + text + "\n").encode())
 
     def test_malformed_timing_or_unbalanced_markup_is_rejected(self):
-        for cue in ("00:01.000 --> 00:00.000\ntext", "00:99.000 --> 01:00.000\ntext", "00:01.000 --> 00:02.000\n<i>open"):
-            with self.subTest(cue=cue), self.assertRaises(SUBS.SubtitleError):
+        cases = (("00:01.000 --> 00:00.000\ntext", "WebVTT cue duration"),
+                 ("00:99.000 --> 01:00.000\ntext", "timestamp is invalid"),
+                 ("00:01.000 --> 00:02.000\n<i>open", "unclosed.*markup"))
+        for cue, cause in cases:
+            with self.subTest(cue=cue), self.assertRaisesRegex(SUBS.SubtitleError, cause):
                 SUBS.parse_webvtt(("WEBVTT\n\n" + cue + "\n").encode())
 
     def test_genuinely_empty_webvtt_has_zero_cues(self):
