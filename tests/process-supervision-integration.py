@@ -983,26 +983,59 @@ class ObservationFailureTests(unittest.TestCase):
                     return None
                 scope = dict(project=root, saved=saved, missing=missing, hls_url='fixture', output=root, result=root,
                              hls_environment={}, observed=[], witness=witness, capture_engine=run, sys=sys)
+                replacement = []
+                remove = module.remove_created
+                rename_refusal = []
+                rename = Path.rename
+
+                def observe_rename(source_path, target_path):
+                    try:
+                        return rename(source_path, target_path)
+                    except FileNotFoundError as error:
+                        if source_path == saved and target_path == missing:
+                            rename_refusal.append(error)
+                        raise
+
+                def observe_removal(path, identity):
+                    try:
+                        return remove(path, identity)
+                    except module.ReplacedFixtureEntry as error:
+                        if path == witness.configuration and identity is witness.configuration_identity:
+                            replacement.append(error)
+                        raise
+
                 with (mock.patch.object(module, 'os', file_ops),
+                      mock.patch.object(module, 'remove_created', observe_removal),
+                      mock.patch.object(Path, 'rename', observe_rename),
                       mock.patch.object(module.observer, 'close_utilities') as utilities):
                     if case == 'clean':
                         exec(block, scope)
                     else:
-                        with self.assertRaises((OSError, AssertionError)) as caught:
+                        with self.assertRaises(Exception) as caught:
                             exec(block, scope)
                         if case == 'capture':
-                            self.assertIs(caught.exception, initial)
-                            self.assertEqual(len(initial.__notes__), 2)
-                            self.assertIn(f'(connection, errno {errno.EIO})', initial.__notes__[0])
-                            self.assertIn(f'(identity handle close, errno {errno.EACCES})', initial.__notes__[1])
-                            self.assertNotIn('private-', str(initial.__notes__))
+                            self.assertTrue(caught.exception is initial, 'Expected the original HLS capture error')
                         elif case == 'restore':
-                            self.assertIsInstance(caught.exception, FileNotFoundError)
-                            self.assertTrue(any('connection' in note for note in caught.exception.__notes__))
+                            error = caught.exception
+                            self.assertTrue(len(rename_refusal) == 1 and error is rename_refusal[0]
+                                            and error.errno == errno.ENOENT and error.filename == os.fspath(saved)
+                                            and error.filename2 == os.fspath(missing),
+                                            'Expected the original HLS fragment rename refusal')
                         elif case == 'close':
-                            self.assertIs(caught.exception, failure)
+                            self.assertTrue(caught.exception is failure, 'Expected the original HLS close error')
                         else:
-                            self.assertRegex(str(caught.exception), 'replaced')
+                            self.assertTrue(len(replacement) == 1 and caught.exception is replacement[0],
+                                            'Expected the HLS configuration replacement refusal')
+                        if case in ('capture', 'restore'):
+                            required = [f'(connection, errno {errno.EIO})']
+                            if case == 'capture':
+                                required.append(f'(identity handle close, errno {errno.EACCES})')
+                            notes = getattr(caught.exception, '__notes__', ())
+                            self.assertEqual(len(notes), len(required))
+                            for note, coordinates in zip(notes, required, strict=True):
+                                self.assertTrue(isinstance(note, str) and 'private-' not in note,
+                                                'Private data in HLS cleanup note')
+                                self.assertTrue(coordinates in note, 'Missing HLS cleanup coordinates')
                     calls = [mock.call(fd) for fd in (7, 8, 9)]
                     self.assertEqual(file_ops.close.call_args_list, calls)
                     waits = [] if case == 'capture' else [

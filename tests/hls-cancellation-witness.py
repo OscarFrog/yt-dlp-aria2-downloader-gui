@@ -74,6 +74,10 @@ def cleanup_steps(primary=None):
         raise first
 
 
+class ReplacedFixtureEntry(AssertionError):
+    """The cleanup path now names a different filesystem entry."""
+
+
 def remove_created(path, identity):
     if identity is None:
         return
@@ -82,7 +86,7 @@ def remove_created(path, identity):
     except FileNotFoundError:
         return
     if not os.path.samestat(identity, current):
-        raise AssertionError('HLS fixture entry was replaced')
+        raise ReplacedFixtureEntry('HLS fixture entry was replaced')
     path.unlink()
 
 
