@@ -1068,12 +1068,13 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual((session.leaks, session.known), ({(50, 60)}, {(70, 80)}))
                 self.assertEqual((first.errno, first.origin), (packet['errno'], 'native'))
                 expected = dict({k: packet[k] for k in primary}, schema=3, complete=True)
-                self.assertEqual(session.identity_failure(first), expected)
+                self.assertTrue(json.dumps(session.identity_failure(first), sort_keys=True) ==
+                                json.dumps(expected, sort_keys=True), 'Unexpected primary identity diagnostic')
                 self.assertIs(type(first.descendant_repoll_errno), type(secondary))
                 self.assertEqual(first.descendant_repoll_errno, secondary)
                 self.assertIs(session.diagnostics_incomplete, incomplete)
-                self.assertEqual(getattr(first, '__notes__', []),
-                                 ['Native descendant pidfd repoll diagnostic unavailable'] if incomplete else [])
+                notes = ['Native descendant pidfd repoll diagnostic unavailable'] if incomplete else []
+                self.assertTrue(getattr(first, '__notes__', []) == notes, 'Unexpected descendant repoll diagnostic note')
         for command, extra in (('STAT 43', {}), ('SAMPLE_RESULT 00', {}), ('SAMPLE', {'membership_read': {}})):
             raw = (json.dumps({'error': {**primary, key: errno.EIO, **extra}}) + '\n').encode()
             with self.subTest(command=command), io.BytesIO() as sent, io.BytesIO(raw) as stream:
@@ -2334,23 +2335,31 @@ if os.read(0, 1) != b'X': os._exit(92)
                     self.assertFalse(case.observer.identity_diagnostics_enabled)
                     if diagnostics:
                         line, = output.getvalue().strip().splitlines()
-                        self.assertNotIn(case.token, line)
-                        self.assertNotIn('/proc/', line)
+                        self.assertTrue(case.token not in line and '/proc/' not in line,
+                                        'First-refusal report contains private data')
                         self.assertLess(len(line), 1024)
-                        packet = json.loads(line)['process_first_failure']
-                        self.assertTrue(packet['complete'])
-                        diagnostic = observer.copy_diagnostic(packet['diagnostic'])
-                        self.assertEqual((diagnostic['errno'], diagnostic['operation'], diagnostic['source']),
-                                         (errno.EACCES, 'environ_open', 'known_identity'))
-                        public = observer.copy_identity_export(packet['identity'])
-                        self.assertEqual(public['group'], 'g1')
+
+                        def unique_fields(pairs):
+                            fields = dict(pairs)
+                            self.assertTrue(len(fields) == len(pairs), 'Duplicate first-refusal field')
+                            return fields
+
+                        report = json.loads(line, object_pairs_hook=unique_fields)
+                        diagnostic = dict(schema=3, complete=True, errno=errno.EACCES, operation='environ_open',
+                                          phase='attribution', source='known_identity')
+                        packet = dict(complete=True, diagnostic=diagnostic,
+                                      identity=dict(diagnostic, group='g1', task='t1'))
+                        # Comparing JSON values preserves the distinction between true and 1.
+                        self.assertTrue(json.dumps(report, sort_keys=True) ==
+                                        json.dumps({'process_first_failure': packet}, sort_keys=True),
+                                        'Unexpected public first-refusal report')
                     else:
-                        self.assertEqual(output.getvalue(), '')
+                        self.assertTrue(output.getvalue() == '', 'Unexpected first-refusal output')
                     self.assertEqual(os.write(child.stdin.fileno(), b'X'), 1)
                     self.assertEqual(child.wait(timeout=3), 0)
                     with redirect_stderr(io.StringIO()) as repeated, self.assertRaises(observer.ObservationError) as last:
                         case.tearDown()
-                    self.assertEqual(repeated.getvalue(), '')
+                    self.assertTrue(repeated.getvalue() == '', 'Repeated first-refusal output')
                     self.assertIs(last.exception, refusal)
                     self.assertTrue(case.root.exists())
                 finally:
@@ -4486,7 +4495,7 @@ read() {
         ORACLE_FIRED=true
         # The caller's glob has expanded. Delay the real stat read until A
         # has forked B and become an unreaped zombie; never fabricate fields.
-        printf 'barrier %s\\n' "$BASHPID" >&"$ORACLE_EVENTS_FD"
+        printf 'barrier %s %s\\n' "$BASHPID" "$oracle_initial_wait_pid" >&"$ORACLE_EVENTS_FD"
         builtin read -r -u "$ORACLE_ACK_FD" oracle_ack
     fi
     builtin read "$@"
@@ -4501,6 +4510,7 @@ else
         "$ORACLE_TRIGGER_FD" "$ORACLE_RELEASE_FD" &
 fi
 command_pid=$!
+readonly oracle_initial_wait_pid=$command_pid
 command_status=0
 wait "$command_pid" || command_status=$?
 builtin read -r -u "$ORACLE_ACK_FD" oracle_begin
@@ -4539,12 +4549,18 @@ esac
 
         def record(fd):
             self.assertTrue(select.select([fd], [], [], 5)[0], 'Bash oracle barrier timed out')
-            return os.read(fd, 256).decode().split()
+            return os.read(fd, 256)
+
+        def reported_child(fd):
+            packet = record(fd)
+            self.assertTrue(re.fullmatch(rb'[1-9][0-9]*\n', packet) is not None,
+                            'Bash fork oracle received an invalid child PID')
+            return self.remember_adoptee(int(packet))
 
         def fields(pid):
             return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()
 
-        def assert_retains_child(mode, code):
+        def check_completion(mode, code, *, second_inventory):
             root = self.root / f'{mode}-{len(self.processes)}'
             root.mkdir()
             (root / 'producer.py').write_text(producer)
@@ -4576,14 +4592,15 @@ esac
                 self.processes.append(process)
                 for fd in (report_write, trigger_read, release_read, events_write, ack_read):
                     close_fd(fd)
-                orphan = self.remember_adoptee(int(record(report_read)[0]))
+                orphan = reported_child(report_read)
                 # The departed leader can precede its child's readiness write.
                 # Begin enumeration only after the witness has published it.
                 os.write(ack_write, b'begin\n')
-                barrier = record(events_read)
-                self.assertEqual(barrier, ['barrier', str(process.pid)])
+                barrier = re.fullmatch(rb'barrier %d ([1-9][0-9]*)\n' % process.pid, record(events_read))
+                if barrier is None:
+                    self.fail('Bash barrier did not identify this shell and its original wait handle')
                 os.write(trigger_write, b'F')
-                late_child = self.remember_adoptee(int(record(report_read)[0]))
+                late_child = reported_child(report_read)
                 deadline = time.monotonic() + 3
                 while fields(orphan)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'A did not become a zombie')
@@ -4601,11 +4618,16 @@ esac
                 inherited = os.stat(f'/proc/{late_child}/fd/{release_read}')
                 held = os.fstat(release_write)
                 self.assertEqual((inherited.st_dev, inherited.st_ino), (held.st_dev, held.st_ino))
-                self.assertEqual(verdict[:2], ['verdict', '1'],
-                                 'Bash completion accepted a live late-fork child')
-                self.assertEqual(verdict[2], witness[3], 'completion discarded the observed SID')
+                retained = b'verdict 1 ' + witness[3].encode('ascii')
                 if mode != 'sentinel':
-                    self.assertTrue(verdict[3].isdigit(), 'completion discarded its wait handle')
+                    retained += b' ' + barrier.group(1)
+                retained += b'\n'
+                # The engine and GUI clear both handles on release. The sentinel
+                # exits with the original command's status through its EXIT trap.
+                released = b'exit 23\n' if mode == 'sentinel' else b'verdict 0  \n'
+                self.assertTrue(verdict in (retained, released), 'Bash emitted an invalid completion record')
+                self.assertEqual(verdict == retained, second_inventory,
+                                 'Bash completion disagreed with the selected inventory count')
                 # The sentinel must subsequently accept zombie-only presence,
                 # retain the original command status, and exclude itself.
                 close_fd(release_write)
@@ -4613,11 +4635,12 @@ esac
                 while fields(late_child)[0] != 'Z':
                     self.assertLess(time.monotonic(), deadline, 'B did not release its descriptor')
                     time.sleep(.005)
-                if mode == 'sentinel':
+                if mode == 'sentinel' and second_inventory:
                     os.write(ack_write, b'continue\n')
-                    self.assertEqual(record(events_read), ['exit', '23'])
+                    self.assertTrue(record(events_read) == b'exit 23\n', 'Bash sentinel lost its exit status')
                 process.communicate(timeout=5)
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
+                self.assertTrue(record(events_read) == b'', 'Bash emitted data after its terminal record')
 
         engine = self.source_without_main('download-video.sh')
         gui = self.source_without_main('download-video-gui.sh')
@@ -4638,10 +4661,9 @@ esac
             self.assertEqual(predicate.count(guard), 1)
             mutant = code[:start] + predicate.replace(guard, 'for observation in 1; do', 1) + code[end:]
             with self.subTest(target=mode, second_inventory=True):
-                assert_retains_child(mode, code)
+                check_completion(mode, code, second_inventory=True)
             with self.subTest(target=mode, second_inventory=False):
-                with self.assertRaisesRegex(self.failureException, 'accepted a live late-fork child'):
-                    assert_retains_child(mode, mutant)
+                check_completion(mode, mutant, second_inventory=False)
 
     def test_shell_quiescence_rechecks_complete_inventory(self):
         # Exercise the actual Bash predicates against a private procfs model.
