@@ -5404,6 +5404,15 @@ class TerminalVerdictTests(unittest.TestCase):
                 target.write_text(mutant, encoding='utf-8')
                 (directory / 'process-observer.py').write_bytes((PROJECT / 'tests/process-observer.py').read_bytes())
                 result = self.run_terminal('multi', case, target)
+                if name == 'force-zero':
+                    receipt = result['artifacts'].get('main-return.json')
+                    self.assertTrue(isinstance(receipt, dict) and type(receipt.get('returned')) is int
+                                    and receipt['returned'] == 1,
+                                    'The fixture lost the failing main return before the forced zero')
+                    failures = result['artifacts'].get('qualification-errors.json')
+                    expected = {'phase': 'terminal-url', 'label': 'cycle0-A'}
+                    self.assertTrue(isinstance(failures, list) and expected in failures,
+                                    'The forced zero missed the terminal URL refusal')
                 if oracle == 'returncode':
                     self.assertEqual(result['returncode'], 0,
                                      'Mutation did not reach its intended false-success path: ' +

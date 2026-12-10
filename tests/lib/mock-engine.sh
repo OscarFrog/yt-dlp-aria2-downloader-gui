@@ -1127,14 +1127,17 @@ test_mock_engine_youtube_hls() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
     prepare_argument_log 'youtube-hls-cli-no-result'
-    local cli_final cli_root cli_root_fd cli_metadata='' cli_option cli_index
+    local cli_final cli_root cli_root_fd cli_metadata cli_receipt
+    local -a cli_transactions=()
     cli_final="${OUTPUT_DIR}/Mock media [abc123].mkv"
     cli_root=$(python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root {hls_output_fd}<&-) \
         || test_error 'Cannot locate the private HLS fixture root.'
     exec {cli_root_fd}<"${cli_root}" || test_error 'Cannot open the private HLS fixture root.'
     assert_hls_race_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
+    cli_receipt=$(mktemp --tmpdir="${TEST_ROOT}" 'hls-cli-transaction.XXXXXXXX') \
+        || test_error 'Cannot prepare the private HLS transaction receipt.'
     assert_status 0 'YouTube HLS CLI invocation without a result file' \
-        "${PROJECT_DIR}/download-video.sh" \
+        env MOCK_YTDLP_TRANSACTION_LOG="${cli_receipt}" "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         -- 'https://www.youtube.com/watch?v=youtube-hls-no-result' {cli_root_fd}<&- {hls_output_fd}<&-
@@ -1142,23 +1145,17 @@ test_mock_engine_youtube_hls() {
     # current regular inode and the exact bytes emitted by the FFmpeg fixture.
     assert_retained_mock_hls_remux "${cli_final}" "${cli_final}" \
         'The HLS CLI did not publish the expected mock MKV.' 'mock remuxed media payload' "${hls_output_fd}"
-    # The frozen transfer plan identifies this run's private transaction under
-    # the allocator's admitted root, even when that root is shared.
+    # The POST double observed the live private transaction before engine cleanup.
+    read_arguments "${cli_receipt}" cli_transactions
+    ((${#cli_transactions[@]} == 1)) || test_error 'Invalid HLS CLI transaction count.'
+    cli_metadata=${cli_transactions[0]}
+    if ! builtin test "${cli_metadata%/*}" = "${cli_root}" \
+        || ! (shopt -u nocasematch && [[ ${cli_metadata##*/} == .yt-dlp-aria2.???????? ]]); then
+        test_error 'Cannot identify the HLS CLI private transaction.'
+    fi
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_arguments
-    for ((cli_index = 0; cli_index < ${#youtube_hls_arguments[@]}; cli_index++)); do
-        cli_option=${youtube_hls_arguments[cli_index]}
-        case ${cli_option} in
-            --) break ;;
-            --load-info-json) cli_option=${youtube_hls_arguments[cli_index + 1]-} ;;
-            --load-info-json=*) cli_option=${cli_option#*=} ;;
-            *) continue ;;
-        esac
-        [[ -z ${cli_metadata} && ${cli_option##*/} == transfer-plan.json ]] \
-            || test_error 'Invalid HLS CLI private plan receipt.'
-        cli_metadata=${cli_option%/*}
-    done
-    [[ ${cli_metadata%/*} == "${cli_root}" && ${cli_metadata##*/} == .yt-dlp-aria2.???????? ]] \
-        || test_error 'Cannot identify the HLS CLI private transaction.'
+    assert_ytdlp_option_value youtube_hls_arguments --load-info-json "${cli_metadata}/transfer-plan.json" \
+        'HLS CLI private transaction'
     assert_hls_race_result_absent "${cli_metadata}" \
         'The HLS CLI run left its private transaction directory.' "${cli_root_fd}"
     shopt -s nullglob

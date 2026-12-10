@@ -509,6 +509,12 @@ else
     if (($#)); then
         printf '%s\0' "$@"
     fi >"${MOCK_ARG_LOG}"
+    if [[ -n ${MOCK_YTDLP_TRANSACTION_LOG:-} ]]; then
+        # The engine exports its admitted, still-live transaction as TMPDIR.
+        [[ -d ${TMPDIR} && ! -L ${TMPDIR} && -f ${TMPDIR}/transfer-plan.json \
+            && ! -L ${TMPDIR}/transfer-plan.json && -s ${TMPDIR}/transfer-plan.json ]] || exit 65
+        printf '%s\0' "${TMPDIR}" >>"${MOCK_YTDLP_TRANSACTION_LOG}" || exit 74
+    fi
 fi
 
 batch_file=''

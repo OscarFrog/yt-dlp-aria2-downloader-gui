@@ -132,6 +132,12 @@ def metadata_stays_empty(expected: bytes, rank: int, argv: list[bytes]) -> bool:
 
 
 def matches(option: bytes, expected: bytes, rank: int, argv: list[bytes]) -> bool:
+    if option == b"--load-info-json":
+        # This receipt must identify exactly one private transaction before cleanup.
+        plans = [values for name, values in option_records(argv) if name == option]
+        if rank != 1 or len(plans) != 1:
+            raise ValueError
+        return plans[0] == [expected]
     if option not in SCALAR | REPEATED | KEYED or rank < 1:
         raise ValueError
     if option == b"--parse-metadata":
