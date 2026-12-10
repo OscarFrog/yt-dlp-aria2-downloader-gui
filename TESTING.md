@@ -302,6 +302,47 @@ new requirement. Do not add a missing-step exception for those runs.
 retain their existing offline contract and do not download Ruff. A successful
 full suite therefore does not imply a Ruff pass. Record the native runtime and pinned static analysis results separately.
 
+### Python quality audit
+
+For everyday changes, select checks for the contracts and callers affected.
+For a full Python quality audit, run the nine tools below on Fedora 45 x86_64
+with native Python 3.15. Start from the tracked `PYTHON_FILES` inventory in
+`tests/lib/project-files.sh` and reconcile it with the tracked paths reported
+by `./scripts/git-inspect.sh inventory`. Identify Python embedded in Bash,
+workflows and generated fixtures separately. Record which fragments the tools
+can analyze or execute.
+
+Use an isolated, reproducible development environment with recorded tool and
+dependency versions. Keep the system interpreter, application dependencies and
+RPM runtime requirements intact. Use the existing hash-pinned Ruff requirement
+and the existing Fedora ty check. Keep these official results separate from
+the broader audit.
+
+| Tool | Evidence to collect |
+| --- | --- |
+| Ruff | Run the [official pinned check](#reproducible-python-static-analysis) over the complete inventory. In a separate pass, select relevant bug, import, modernization, simplification, security and performance rules and record the selection. Use `ruff format --check` to establish the baseline. For formatting changes, run `ruff format` on the intended files, review the diff and repeat the check. Review automated fixes individually. |
+| ty | Run `./test-static.sh --python-types` for the canonical scope. Record any wider selection and its Python 3.15 import environment. Inspect annotations, argument binding, returns and cross-module contracts, especially dynamic imports. |
+| Pylint | Resolve imports in the development environment. Investigate attribute errors, inconsistent interfaces and design diagnostics against actual callers. |
+| Bandit | Review subprocesses, untrusted inputs, filesystem operations and temporary resources at their real trust boundaries. Record the disposition of each relevant alert. |
+| Vulture | Check candidates for dead code against Bash callers, CLI entry points, callbacks, discovery, mocks and generated code before removal. |
+| Radon | Record cyclomatic complexity (`radon cc`) and maintainability (`radon mi`). Explain problematic functions and qualify any behavioral change made to simplify them. |
+| pytest | Supply the compatible test modules explicitly and inspect `--collect-only` before execution. Record collected, run, skipped and uncollected cases. Retain the canonical unittest, Bash and native runner results. |
+| Coverage.py | Measure statements and branches for the selected tests. Identify whether children, Bash-launched Python and generated sources were instrumented. Document unmeasured paths and the effect of instrumentation on process or timing tests. |
+| pip-audit | Audit actual Python dependency sets and their resolved versions. Record the standard-library-only production scope when applicable. Audit development and CI requirements separately, including qualification-only wheels where used. Keep the auditor’s own environment separate from both inventories. |
+
+Record the commit, tool versions, configuration, commands, selections, exit
+codes and findings before and after each correction. Report unavailable tools,
+unresolved imports, missing advisory data and coverage gaps with their impact.
+Triage false positives individually and justify narrow exceptions. Preserve
+assertions, type accuracy and diagnostic thresholds. Keep formatting changes
+separate from functional fixes wherever practical. Qualify changes through
+the [call contract review](#call-contract-review). For a full audit, run
+`python3 -B scripts/check-push-version.py coherence`, `./tests/run-all.sh --doctor`,
+the affected regression tests and `./tests/run-all.sh --full --jobs 4` on
+Fedora 45. Record the pinned Ruff result separately and check the diff with
+`./scripts/git-inspect.sh diff-check`. Changes to required CI checks follow
+their own review and approval process.
+
 ### Human-readable diagnostic regressions
 
 Diagnostics are qualified through the existing private-plan, engine, runtime

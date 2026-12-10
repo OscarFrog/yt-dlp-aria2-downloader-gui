@@ -105,13 +105,34 @@ where those differ. [Rust Reference](https://doc.rust-lang.org/reference/items/e
 
 ## Dependencies, builds and review
 
-Prefer the standard library when it expresses the required contract. Review
-each external crate's purpose, license, transitive dependencies and build-time
-execution, including build scripts and procedural macros. Track Cargo.lock
-for executables and workspaces. Build with the distribution tools, a locked
-resolution and offline inputs. A deterministic build claim requires evidence
-from the toolchain, linker, inputs and resulting bytes. A cache hit establishes
-only reuse for its declared key. [Cargo build options](https://doc.rust-lang.org/cargo/commands/cargo-build.html)
+**Std-first / Zero Dependency by Default — Dependency by Exception.**
+
+- Prefer `std`, `core`, `alloc` and existing project-owned modules. Implement a
+  small, well-bounded operation internally when doing so is demonstrably safer
+  and easier to maintain. For complex or security-sensitive work such as TLS
+  or cryptography, choose a reviewed implementation that preserves security,
+  correctness, reliability, ABI safety and maintainability. Never substitute
+  unchecked FFI or a new external executable merely to hide a dependency.
+- New third-party crates require documented technical justification and explicit
+  maintainer approval. This includes transitive crates introduced by optional
+  features, test and development dependencies, build scripts or procedural macros.
+- For each exception, record the functionality needed, the alternatives considered
+  and why the standard library and existing modules are insufficient. Review
+  the license, maintenance and abandonment risk, security implications, dependency
+  graph, build-time execution and supported toolchain. Document a practical
+  replacement or maintenance plan. Where callers can use a narrower project-owned
+  module or trait, keep third-party types and APIs behind that boundary.
+- Track executable and workspace lockfiles. Review changes to `Cargo.toml` and
+  `Cargo.lock` with `cargo tree --frozen --all-features --target all --edges normal,build,dev`
+  for each affected workspace. Build and test offline with the supported Fedora
+  toolchain and frozen resolution. When continued availability of a critical
+  approved crate requires retaining its source, use license-compliant,
+  integrity-checked vendoring or equivalent durable storage. Periodically review
+  advisories, maintenance status and continued need for retained crates.
+
+A deterministic build claim requires evidence from the toolchain, linker,
+inputs and resulting bytes. A cache hit establishes only reuse for its
+declared key. [Cargo build options](https://doc.rust-lang.org/cargo/commands/cargo-build.html)
 
 Use stable rustfmt defaults for the edition, Clippy across all targets with
 warnings denied, and frozen release-mode Cargo tests. Document a narrow lint

@@ -125,6 +125,20 @@ Permanent comments explain durable intent, constraints, fallbacks, or caller
 contracts. Keep chronological findings in commits, pull requests, issues,
 `CHANGELOG.md`, or qualification reports.
 
+### Dependencies and Python quality
+
+Prefer the standard library and existing project code at new dependency
+boundaries. Python production helpers use the standard library. Keep audit
+tools in isolated development environments. Rust changes follow the
+[Std-first / Zero Dependency by Default policy](RUST_STYLE.md#dependencies-builds-and-review).
+Adding an external crate, including one pulled in by a feature or a build or
+test dependency, requires documented justification and maintainer approval.
+
+For Python changes, use the [Python checks](TESTING.md#python-changes) relevant
+to the affected contracts. For a full Python quality audit, apply the
+[nine-tool procedure](TESTING.md#python-quality-audit) and record what each
+tool actually checked, including exclusions and unresolved findings.
+
 ### Locale independence
 
 - Machine-facing behavior and formats must not depend implicitly on the
