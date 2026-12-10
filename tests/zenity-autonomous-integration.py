@@ -474,6 +474,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                     self.assertEqual(summary['failure'], {'phase': 'worker', 'category': 'PermissionError'})
                     self.assertNotIn('code', row)
                 else:
+                    self.assertIs(type(row.get('code')), int)
                     self.assertEqual(row.get('code'), outcome)
                     self.assertEqual(summary['failure'], close_error)
                 self.assertEqual(summary['first_failed_trial'], {'label': labels[0], 'code': 37} if outcome == 37 else None)
