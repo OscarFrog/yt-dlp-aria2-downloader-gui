@@ -4475,8 +4475,9 @@ class TerminalVerdictTests(unittest.TestCase):
                 events = result['events']
                 self.assertEqual([row for row in events if row['kind'] == 'launch'],
                                  [dict(kind='launch', label='success')])
-                self.assertEqual([row for row in events if row['kind'] == 'finalization-stop'],
-                                 [dict(kind='finalization-stop', point=point, label='success', status=0)])
+                stops = [row for row in events if row['kind'] == 'finalization-stop']
+                self.assertEqual(stops, [dict(kind='finalization-stop', point=point, label='success', status=0)])
+                self.assertIs(type(stops[0]['status']), int)
                 self.assertEqual([row for row in events if row['kind'] == 'result-closed'],
                                  [dict(kind='result-closed', label='success')])
                 self.assertEqual([row for row in events if row['kind'] == 'result-directory-released'],
@@ -4486,11 +4487,16 @@ class TerminalVerdictTests(unittest.TestCase):
                 if result_close in expected or observer_close in expected:
                     owner = 'result' if result_close in expected else 'observer'
                     fault = dict(kind='release-refusal', owner=owner, errno=errno.EIO)
-                    self.assertEqual([row for row in events if row['kind'] == 'release-refusal'], [fault])
+                    refusals = [row for row in events if row['kind'] == 'release-refusal']
+                    self.assertEqual(refusals, [fault])
+                    self.assertIs(type(refusals[0]['errno']), int)
                     stop_at = next(i for i, row in enumerate(events) if row['kind'] == 'finalization-stop')
                     self.assertEqual(events.index(fault) < stop_at, expected[0] != stop)
                 summary = result['artifacts']['exported/summary.json']
                 self.assertEqual(summary['errors'], expected)
+                for error in summary['errors']:
+                    if 'errno' in error:
+                        self.assertIs(type(error['errno']), int)
                 self.assertEqual(summary['failure'], expected[0]['phase'])
                 terminal = result['artifacts']['private/success.final-before-rescue.json']
                 self.assertIs(terminal['terminal_populated'], False)
