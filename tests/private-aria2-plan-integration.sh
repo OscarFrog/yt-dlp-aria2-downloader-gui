@@ -1215,6 +1215,7 @@ test_private_plan_publication_safety() {
 
 test_network_media_permissions() {
     local source_identity=''
+    local retained_source_identity=''
     local output_identity=''
     local file_count=''
 
@@ -1245,8 +1246,24 @@ test_network_media_permissions() {
     file_count=$(find "${CASE_ROOT}/network destination é" -type f | wc -l)
     [[ ${file_count} == 1 ]] \
         || fail 'Private metadata was created in the media destination.'
+    # Restore the published component so only the directory mode prevents the next commit.
+    [[ ! -e ${STAGING_DIR}/item-000.download && ! -L ${STAGING_DIR}/item-000.download ]] \
+        || fail 'The staging name was not released after the first commit.'
+    mv -T -- "${OUTPUT_DIR}/final.mp4" "${STAGING_DIR}/item-000.download"
     chmod 0777 -- "${STAGING_DIR}"
     assert_status 65 'private local media staging remains strict' run_commit
+    assert_text_contains "${ASSERT_OUTPUT}" 'Error: [PLAN_INVALID] staging directory must have mode 0700' \
+        'private staging mode caused the refusal'
+    retained_source_identity=$(stat -c '%d:%i' -- "${STAGING_DIR}/item-000.download") \
+        || test_error "Cannot read the staging source identity after refusal (stat status $?)."
+    assert_equals "${source_identity}" "${retained_source_identity}" \
+        'the staging refusal preserves the source identity'
+    assert_status 0 'the staging refusal preserves the source bytes' \
+        cmp -s -- "${STAGING_DIR}/item-000.download" - <<<'downloaded media'
+    chmod 0700 -- "${STAGING_DIR}"
+    assert_status 0 'the same staged source is accepted with private mode' run_commit
+    assert_status 0 'the accepted component retains its bytes' \
+        cmp -s -- "${OUTPUT_DIR}/final.mp4" - <<<'downloaded media'
 }
 
 test_space_admission_before_transfer() {
@@ -2833,7 +2850,8 @@ PY_CLEANUP_ORACLE
 }
 
 test_private_plan_signal_rollback() {
-    local checkpoint signal_number
+    local checkpoint signal_number index component comparison_status
+    local -a components=(video audio)
 
     for checkpoint in link rename component; do
         for signal_number in 1 2 15; do
@@ -2846,7 +2864,7 @@ test_private_plan_signal_rollback() {
             # Use real catchable signals at both transaction boundaries. In
             # particular, os.link has already created the destination when
             # the first checkpoint runs, before rollback registration.
-            assert_status "$((128 + signal_number))" \
+            assert_status_split "$((128 + signal_number))" \
                 "signal rollback at ${checkpoint}, signal ${signal_number}" \
                 python3 -I -B - \
                 "${HELPER}" "${MANIFEST}" "${checkpoint}" "${signal_number}" <<'PY_SIGNAL_ROLLBACK'
@@ -2895,17 +2913,27 @@ else:
 sys.argv = [str(helper), "commit", "--manifest", manifest]
 status = module.main()
 assert all(signal.getsignal(sig) == old for sig, old in previous_handlers.items())
+assert not armed, "rollback signal injection was not reached"
+print(f"checkpoint={checkpoint} signal={signal_number}", flush=True)
 sys.exit(status)
 PY_SIGNAL_ROLLBACK
-            [[ ! -e ${OUTPUT_DIR}/merged.fv1.mp4 &&
-                ! -e ${OUTPUT_DIR}/merged.fa1.m4a ]] \
+            assert_equals "checkpoint=${checkpoint} signal=${signal_number}" "${ASSERT_STDOUT}" \
+                'signal injection and handler restoration receipt'
+            assert_text_contains "${ASSERT_STDERR}" '[PUB_INTERRUPTED]' 'the commit reported interruption'
+            [[ ! -e ${OUTPUT_DIR}/merged.fv1.mp4 && ! -L ${OUTPUT_DIR}/merged.fv1.mp4 &&
+                ! -e ${OUTPUT_DIR}/merged.fa1.m4a && ! -L ${OUTPUT_DIR}/merged.fa1.m4a ]] \
                 || fail 'Interrupted publication left a final component.'
-            assert_equals 'video component' \
-                "$(<"${STAGING_DIR}/item-000.download")" \
-                'interrupted publication restores the video source'
-            assert_equals 'audio component' \
-                "$(<"${STAGING_DIR}/item-001.download")" \
-                'interrupted publication preserves the audio source'
+            for index in "${!components[@]}"; do
+                component=${components[index]}
+                comparison_status=0
+                cmp -s -- "${STAGING_DIR}/item-00${index}.download" - \
+                    <<<"${component} component" || comparison_status=$?
+                case ${comparison_status} in
+                    0) ;;
+                    1) fail "Interrupted publication changed the ${component} source bytes." ;;
+                    *) test_error "Cannot compare the interrupted publication ${component} source." ;;
+                esac
+            done
         done
     done
 }

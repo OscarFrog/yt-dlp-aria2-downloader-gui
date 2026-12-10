@@ -860,7 +860,7 @@ assert_gui_ytdlp_failure_log() {
 qualify_gui_ytdlp_failure_diagnostics() {
     local action question_status drop_diagnostic state_dir log_dir retained_log
     local question_log viewer_log viewer_capture info_log progress_capture
-    local secret log_owner
+    local secret log_owner argument viewer_filename_count comparison_status
     local -a retained_logs viewer_arguments
     for action in close view silent-filter; do
         question_status=1
@@ -930,15 +930,26 @@ qualify_gui_ytdlp_failure_diagnostics() {
             assert_gui_ytdlp_failure_log "${retained_log}"
         fi
         if [[ ${action} == view ]]; then
-            # shellcheck disable=SC2034 # Read through nameref assertion helpers.
             viewer_arguments=()
             read_arguments "${viewer_log}" viewer_arguments
             assert_array_contains viewer_arguments '--text-info' 'View log opens the viewer'
-            assert_array_contains viewer_arguments "--filename=${retained_log}" \
-                'View log opens exactly the current retained failure log'
+            viewer_filename_count=0
+            for argument in "${viewer_arguments[@]}"; do
+                if builtin test "${argument%%=*}" = '--filename'; then
+                    ((viewer_filename_count += 1))
+                    builtin test "${argument}" = "--filename=${retained_log}" \
+                        || fail 'View log selected a filename other than the current retained failure log.'
+                fi
+            done
+            assert_equals 1 "${viewer_filename_count}" 'View log receives exactly one filename'
             assert_array_contains viewer_arguments '--ok-label=Close' 'viewer Close action'
-            cmp -s -- "${retained_log}" "${viewer_capture}" \
-                || fail 'The viewer did not read the retained failure-log inode contents.'
+            comparison_status=0
+            cmp -s -- "${retained_log}" "${viewer_capture}" || comparison_status=$?
+            case ${comparison_status} in
+                0) ;;
+                1) fail 'Viewed contents differ from the current retained failure log.' ;;
+                *) test_error 'Cannot compare the viewed contents with the retained failure log.' ;;
+            esac
         else
             [[ ! -s ${viewer_log} && ! -e ${viewer_capture} ]] \
                 || fail 'Close unexpectedly opened the failure log.'
