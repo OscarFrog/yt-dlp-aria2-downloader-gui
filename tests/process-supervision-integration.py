@@ -3055,7 +3055,7 @@ while True:
 
     def thread_fixture(self):
         script = self.root / 'thread-consumer.py'
-        script.write_text(r'''import ctypes, os, select, signal, sys, threading, time
+        script.write_text(r'''import ctypes, os, signal, sys, threading, time
 from pathlib import Path
 root = Path(sys.argv[1])
 release = int(sys.argv[2])
@@ -3071,7 +3071,8 @@ def worker():
     ready = root / '.thread-ready.tmp'
     ready.write_text(str(os.getpid()))
     ready.replace(root / 'thread-ready')
-    if select.select([release], [], [], 3)[0]: os.read(release, 1)
+    # The owner sends a byte or closes its only writer, including on failure.
+    os.read(release, 1)
     os.write(fd, b'access after barrier')
     os.close(fd)
     (root / 'thread-last-access').write_text(str(time.monotonic_ns()))
@@ -3621,12 +3622,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
             mutant = code.replace(guard, "        if identity() in ('Z', 'X'):\n", 1)
             for label, source_code in (('correct', code), ('leader-only', mutant),
                                        ('foreign-esrch', code)):
-                with self.subTest(target=filename, case=label):
+                with self.subTest(target=filename, case=label), fixture_pipes() as (open_pipe, close_fd):
                     # A failed predecessor may still finish its last access
                     # after its release pipe closes. Never reuse its paths.
                     case_root = self.root / f'{filename}-{label}'
                     case_root.mkdir()
-                    read_end, write_end = os.pipe()
+                    read_end, write_end = open_pipe()
                     process = subprocess.Popen(
                         [sys.executable, '-I', '-B', str(script), str(case_root), str(read_end), 'direct'],
                         pass_fds=(read_end,), start_new_session=True,
@@ -3634,10 +3635,11 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                                  YTDLP_ARIA2_GUI_WORKER_TOKEN=self.token),
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.processes.append(process)
-                    os.close(read_end)
-                    descriptor = foreign = foreign_write = None
+                    close_fd(read_end)
+                    descriptor = foreign = None
                     deliveries = []
                     foreign_race = False
+                    primary = None
                     try:
                         consumer = int(self.wait_file(
                             f'{case_root.name}/thread-ready', process))
@@ -3677,17 +3679,15 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                         self.assertEqual(result.returncode, 0, result.stderr)
 
                         if label == 'foreign-esrch':
-                            foreign_read, foreign_write = os.pipe()
-                            try:
-                                foreign = subprocess.Popen(
-                                    [sys.executable, '-I', '-B', '-c',
-                                     'import os,sys; os.read(int(sys.argv[1]),1)', str(foreign_read)],
-                                    pass_fds=(foreign_read,), start_new_session=True,
-                                    env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                                self.processes.append(foreign)
-                            finally:
-                                os.close(foreign_read)
+                            foreign_read, foreign_write = open_pipe()
+                            foreign = subprocess.Popen(
+                                [sys.executable, '-I', '-B', '-c',
+                                 'import os,sys; os.read(int(sys.argv[1]),1)', str(foreign_read)],
+                                pass_fds=(foreign_read,), start_new_session=True,
+                                env=dict(os.environ, YTDLP_QUALIFICATION_TOKEN=self.token),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            self.processes.append(foreign)
+                            close_fd(foreign_read)
                             foreign_fields = real_read(Path(f'/proc/{foreign.pid}/stat')).rsplit(') ', 1)[1].split()
                             self.assertNotEqual(foreign_fields[3], fields[3])
 
@@ -3706,13 +3706,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                             return iter(Path(f'/proc/{pid}') for pid in pids)
 
                         def read(path, *args, **kwargs):
-                            nonlocal foreign_write, foreign_race
+                            nonlocal foreign_race
                             if foreign is not None and path == Path(f'/proc/{foreign.pid}/stat'):
                                 # A held stat fails with real ESRCH after reaping;
                                 # production must retain its uncertainty veto.
                                 with path.open() as held:
-                                    os.close(foreign_write)
-                                    foreign_write = None
+                                    close_fd(foreign_write)
                                     self.assertEqual(foreign.wait(timeout=3), 0)
                                     try:
                                         held.read()
@@ -3769,17 +3768,20 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                                 self.assertIn(signal.SIGCONT, deliveries)
                             # Release only after the live-FD and refusal verdicts.
                             # This marker is confined to this subcase's root.
-                            os.close(write_end)
-                            write_end = None
+                            close_fd(write_end)
                             self.assertEqual(process.wait(timeout=3), 0)
                             self.assertTrue((case_root / 'thread-last-access').exists())
+                    except BaseException as error:
+                        primary = error
+                        raise
                     finally:
-                        if write_end is not None:
-                            os.close(write_end)
-                        if foreign_write is not None:
-                            os.close(foreign_write)
                         if descriptor is not None:
-                            os.close(descriptor)
+                            try:
+                                os.close(descriptor)
+                            except BaseException:
+                                if primary is None:
+                                    raise
+                                primary.add_note('Fixture observation descriptor cleanup also failed.')
 
     def test_procfs_enumeration_failure_is_unknown(self):
         module = self.supervisor_module()

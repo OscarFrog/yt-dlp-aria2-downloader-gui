@@ -659,21 +659,26 @@ class IsolatedCampaignTests(unittest.TestCase):
             self.assertEqual((first['origin'], first['category'], first['lines']), ('scenario', 'ValueError', [site]))
             self.assertEqual(accepted['records'][3]['packet'], packet)
             self.assertNotIn(b'private', trace.path.read_bytes())
-            self.assertEqual(CHECK.read_worker_progress(root, campaign, 'success')['records'], [])
-            self.assertEqual(CHECK.read_worker_progress(root, 'b' * 32, label)['records'], [])
+            def assert_incomplete(requested_campaign, requested_label, expected_records):
+                result = CHECK.read_worker_progress(root, requested_campaign, requested_label)
+                expected = {'qualifying': False, 'state': 'incomplete', 'records': expected_records}
+                self.assertTrue(result == expected and result['qualifying'] is False,
+                                'An incomplete worker journal must retain only its validated prefix and remain nonqualifying')
+
+            assert_incomplete(campaign, 'success', [])
+            assert_incomplete('b' * 32, label, [])
             initial = trace.path.read_bytes()
             for tail in (b'{"event":', b'{"event":"cleanup","phase":"private-test-marker","at_ns":9223372036854775807}\n',
                          b'{"event":"cleanup","phase":"export","phase":"export","at_ns":9223372036854775807}\n'):
                 with self.subTest(tail=tail):
                     trace.path.write_bytes(initial + tail)
-                    rejected = CHECK.read_worker_progress(root, campaign, label)
-                    self.assertEqual(rejected, dict(qualifying=False, state='incomplete', records=accepted['records']))
+                    assert_incomplete(campaign, label, accepted['records'])
             trace.path.write_bytes(initial)
             trace.path.chmod(0o644)
-            self.assertEqual(CHECK.read_worker_progress(root, campaign, label)['records'], [])
+            assert_incomplete(campaign, label, [])
             trace.path.unlink()
             trace.path.symlink_to(root / 'unrelated')
-            self.assertEqual(CHECK.read_worker_progress(root, campaign, label)['state'], 'incomplete')
+            assert_incomplete(campaign, label, [])
 
     def test_worker_timeout_and_short_launch_retain_only_diagnostic_recovery(self):
         labels = [label for _, label in CHECK.MATRIX]
