@@ -11,7 +11,7 @@
 declare -g \
     TEST_ROOT OUTPUT_DIR MOCK_RUNTIME_MANAGER_LOG \
     MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT PROJECT_DIR \
-    MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_NO_DENO_BIN \
+    MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_POST_CALL_LOG MOCK_NO_DENO_BIN \
     MOCK_BIN GUI_UNDER_TEST HOME_DIR \
     MOCK_GROUP
 
@@ -632,7 +632,7 @@ test_mock_runtime_media_validation() {
 }
 
 test_mock_runtime_dependencies() {
-    local managed_deno_args managed_deno_output
+    local managed_deno_args managed_deno_output transfer_logs
     local -a managed_deno_arguments tls_transport_arguments
 
     python3 -I -B - "${PROJECT_DIR}/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
@@ -724,6 +724,8 @@ PY_ARIA2_VERSION_TEXT
         'missing consumed yt-dlp capability diagnostic'
 
     prepare_argument_log 'missing-fragment-abort-capability'
+    transfer_logs=$(capture_empty_mock_logs \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 1 'yt-dlp without fragment abort fails before transfer' \
         env MOCK_YTDLP_MISSING_FRAGMENT_ABORT=1 \
         "${PROJECT_DIR}/download-video.sh" \
@@ -732,8 +734,9 @@ PY_ARIA2_VERSION_TEXT
     assert_text_contains "${ASSERT_OUTPUT}" \
         'this yt-dlp build does not support --abort-on-unavailable-fragments.' \
         'missing fragment abort capability diagnostic'
-    [[ ! -s ${MOCK_ARG_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'Missing fragment abort capability reached the transfer.'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Missing fragment abort capability reached the transfer.' \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"
 
     assert_status 1 'old yt-dlp version is rejected' \
         env MOCK_YTDLP_VERSION=2026.06.08 \

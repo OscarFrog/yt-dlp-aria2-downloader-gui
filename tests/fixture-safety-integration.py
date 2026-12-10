@@ -411,17 +411,45 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             if directory.is_dir():
                 directory.chmod(0o700)
 
-    def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
+    def mock_ytdlp_command(self):
         factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
         marker = "<<'EOF_YTDLP'\n"
         self.assertEqual(factory.count(marker), 1)
         body, end, _ = factory.split(marker, 1)[1].partition('\nEOF_YTDLP\n')
         self.assertTrue(end)
+        return ['bash', '-c', body, 'mock-ytdlp']
+
+    def test_mock_ytdlp_preserves_probe_refusal_on_diagnostic_failure(self):
+        command = self.mock_ytdlp_command()
+        flags = ['--ignore-config', '--no-plugin-dirs', '--no-update']
+        cases = (
+            ([], '0', 67, 'stderr', b'yt-dlp plugins were not disabled by the wrapper.\n'),
+            (['--version'], '1', 68, 'stderr', b'yt-dlp probe isolation options are incomplete.\n'),
+            ([*flags, '--version'], '1', 65, 'stdout', b'localized yt-dlp version output\n'),
+            ([*flags, '--help'], '1', 65, 'stdout', b'localized yt-dlp help output\n'),
+        )
+        with open('/dev/full', 'wb', buffering=0) as full:
+            for args, disabled, status, stream, diagnostic in cases:
+                with self.subTest(args=args):
+                    env = dict(PATH=os.defpath, LC_ALL='C.UTF-8', YTDLP_NO_PLUGINS=disabled)
+                    result = subprocess.run([*command, *args], env=env, cwd=self.checkout,
+                                            capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, status)
+                    self.assertEqual(getattr(result, stream), diagnostic)
+                    streams = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, stream: full}
+                    result = subprocess.run([*command, *args], env=env, cwd=self.checkout,
+                                            **streams, timeout=5)
+                    self.assertEqual(result.returncode, status)
+
+    def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
+        command = self.mock_ytdlp_command()
         escaped_dollar = '%(id&$|$)s'
         names = (
             ('plain %', 'plain %%'), ('$VAR', escaped_dollar + 'VAR'),
             ('%$VAR$', '%%' + escaped_dollar + 'VAR' + escaped_dollar),
             ('literal %(id&$|$)s', 'literal %%(id&' + escaped_dollar + '|' + escaped_dollar + ')s'),
+            ('"été"', '"été"'), (r'back\tslash', r'back\tslash'), ('tab\tinside', 'tab\tinside'),
+            (os.fsdecode(b'byte-\xff'), os.fsdecode(b'byte-\xff')),
         )
         for index, (name, escaped_name) in enumerate(names):
             with self.subTest(name=name):
@@ -432,9 +460,10 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 template = str(self.base / escaped_name / '%(title)s.%(ext)s')
                 args = ['--ignore-config', '--output', template, '--dump-single-json']
                 result = subprocess.run(
-                    ['bash', '-c', body, 'mock-ytdlp', *args], cwd=self.checkout,
-                    env=dict(self.environment, YTDLP_NO_PLUGINS='1', VAR='must-not-expand',
-                             MOCK_OUTPUT_DIR=str(output), MOCK_PLAN_ARG_LOG=str(capture),
+                    [*command, *args], cwd=self.checkout,
+                    env=dict(PATH=os.defpath, HOME=str(self.home), LC_ALL='C',
+                             YTDLP_NO_PLUGINS='1', VAR='must-not-expand',
+                             MOCK_OUTPUT_DIR=str(self.output), MOCK_PLAN_ARG_LOG=str(capture),
                              MOCK_PLAN_CALL_LOG=str(receipt), MOCK_ARG_LOG=str(self.base / 'unused.nul'),
                              MOCK_POST_CALL_LOG=str(self.base / 'unused.calls')),
                     capture_output=True, timeout=5, check=False,
@@ -445,6 +474,23 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(capture.read_bytes(), b''.join(os.fsencode(arg) + b'\0' for arg in args))
                 self.assertEqual(json.loads(result.stdout)['requested_downloads'][0]['filename'],
                                  str(output / 'Mock media [abc123].webm'))
+
+    def test_mock_post_records_the_exact_argument_count(self):
+        command = self.mock_ytdlp_command()
+        for index, (args, expected) in enumerate((([], b''), ([''], b'\0'), (['', 'a', ''], b'\0a\0\0'))):
+            with self.subTest(args=args):
+                capture = self.base / f'post-{index}.nul'
+                receipt = self.base / f'post-{index}.calls'
+                capture.write_bytes(b'old\0')
+                env = dict(PATH=os.defpath, LC_ALL='C', YTDLP_NO_PLUGINS='1',
+                           MOCK_OUTPUT_DIR=str(self.output), MOCK_ARG_LOG=str(capture),
+                           MOCK_POST_CALL_LOG=str(receipt), MOCK_PLAN_ARG_LOG=str(self.base / 'unused.nul'),
+                           MOCK_PLAN_CALL_LOG=str(self.base / 'unused.calls'), MOCK_YOUTUBE_HLS_SOURCE_EXT='invalid')
+                result = subprocess.run([*command, *args], env=env, cwd=self.checkout, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertEqual(result.stderr, b'Invalid mock YouTube HLS source extension: invalid\n')
+                self.assertEqual(receipt.read_bytes(), b'call\n')
+                self.assertEqual(capture.read_bytes(), expected)
 
     def test_mock_ffprobe_binds_sections_to_the_probe_option(self):
         factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')

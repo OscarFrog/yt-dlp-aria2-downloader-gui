@@ -372,7 +372,7 @@ EOF_CLI_SIGNAL_REGISTRATION
 set -euo pipefail
 
 if [[ ${YTDLP_NO_PLUGINS:-} != 1 ]]; then
-    printf 'yt-dlp plugins were not disabled by the wrapper.\n' >&2
+    (printf 'yt-dlp plugins were not disabled by the wrapper.\n' >&2) || :
     exit 67
 fi
 
@@ -394,7 +394,7 @@ if [[ -n ${probe_operation} ]]; then
     [[ ${probe_ignore_config} == true &&
         ${probe_no_plugin_dirs} == true &&
         ${probe_no_update} == true ]] || {
-        printf 'yt-dlp probe isolation options are incomplete.\n' >&2
+        (printf 'yt-dlp probe isolation options are incomplete.\n' >&2) || :
         exit 68
     }
 fi
@@ -403,7 +403,10 @@ if [[ ${probe_operation} == '--version' ]]; then
     if [[ -n ${MOCK_YTDLP_CONTROL_LOG:-} ]]; then
         printf '%s\n' --version >>"${MOCK_YTDLP_CONTROL_LOG}"
     fi
-    [[ ${LC_ALL:-} == C ]] || { printf 'localized yt-dlp version output\n'; exit 65; }
+    if [[ ${LC_ALL:-} != C ]]; then
+        (printf 'localized yt-dlp version output\n') || :
+        exit 65
+    fi
     if [[ -n ${MOCK_YTDLP_VERSION_DELAY_SECONDS:-} ]]; then
         sleep "${MOCK_YTDLP_VERSION_DELAY_SECONDS}"
     fi
@@ -414,7 +417,10 @@ if [[ ${probe_operation} == '--help' ]]; then
     if [[ -n ${MOCK_YTDLP_CONTROL_LOG:-} ]]; then
         printf '%s\n' --help >>"${MOCK_YTDLP_CONTROL_LOG}"
     fi
-    [[ ${LC_ALL:-} == C ]] || { printf 'localized yt-dlp help output\n'; exit 65; }
+    if [[ ${LC_ALL:-} != C ]]; then
+        (printf 'localized yt-dlp help output\n') || :
+        exit 65
+    fi
     printf '%s\n' \
         '--js-runtimes' \
         '--remote-components' \
@@ -500,7 +506,9 @@ if [[ ${dump_single_json} == true ]]; then
     printf '%s\0' "$@" >"${MOCK_PLAN_ARG_LOG}"
 else
     printf 'call\n' >>"${MOCK_POST_CALL_LOG}"
-    printf '%s\0' "$@" >"${MOCK_ARG_LOG}"
+    if (($#)); then
+        printf '%s\0' "$@"
+    fi >"${MOCK_ARG_LOG}"
 fi
 
 batch_file=''
@@ -588,13 +596,26 @@ if [[ ${dump_single_json} == true ]]; then
         exit 0
     fi
 
-    printf \
-        '{"is_live":%s,"requested_downloads":[{"filename":"%s","format_id":"mock","ext":"%s","protocol":"%s","url":"%s","http_headers":{"User-Agent":"mock-agent"}}]}\n' \
-        "${MOCK_PLAN_IS_LIVE:-false}" \
-        "${plan_filename}" \
-        "${plan_ext}" \
-        "${plan_protocol}" \
-        "${plan_url}"
+    # Keep the injectable is_live JSON token verbatim. Encode each media string.
+    MOCK_PLAN_FILENAME=${plan_filename} MOCK_PLAN_EXTENSION=${plan_ext} \
+        MOCK_PLAN_PROTOCOL=${plan_protocol} MOCK_PLAN_MEDIA_URL=${plan_url} \
+        MOCK_PLAN_IS_LIVE=${MOCK_PLAN_IS_LIVE:-false} python3 -I -B - <<'PY_MOCK_YTDLP_PLAN'
+import json
+import os
+import sys
+
+download = {
+    "filename": os.environ["MOCK_PLAN_FILENAME"],
+    "format_id": "mock",
+    "ext": os.environ["MOCK_PLAN_EXTENSION"],
+    "protocol": os.environ["MOCK_PLAN_PROTOCOL"],
+    "url": os.environ["MOCK_PLAN_MEDIA_URL"],
+    "http_headers": {"User-Agent": "mock-agent"},
+}
+downloads = json.dumps([download], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+sys.stdout.buffer.write(b'{"is_live":' + os.environb[b"MOCK_PLAN_IS_LIVE"]
+                        + b',"requested_downloads":' + downloads + b'}\n')
+PY_MOCK_YTDLP_PLAN
 
     exit 0
 fi
