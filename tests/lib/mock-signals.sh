@@ -91,7 +91,7 @@ test_mock_signal_cleanup_requires_quiescence() {
     local source_copy="${TEST_ROOT}/download-video-cleanup-quiescence.sh"
     local fixture_script="${TEST_ROOT}/cleanup-quiescence-fixture.sh"
     local case_root diagnostic_log lock_file retained_lock_fd stop_status
-    local fixture_status relative_path
+    local fixture_status relative_path lock_status
     local -a active_paths=(
         worker.pgid worker.pgid.tmp worker.ready worker.ready.tmp
         runtime.attestation url.batch
@@ -183,21 +183,28 @@ EOF_CLEANUP_QUIESCENCE
                 'unconfirmed stop emits a warning'
             assert_file_contains "${diagnostic_log}" 'preserv' \
                 'unconfirmed stop explains state preservation'
-            if flock --exclusive --nonblock "${lock_file}" true; then
-                fail 'Unconfirmed stop explicitly released the inherited destination lock.'
-            fi
         else
             [[ ! -d ${case_root}/output/.yt-dlp-aria2.AbcD1234 ]] \
                 || fail 'Confirmed stop retained the owned private staging directory.'
             [[ ! -s ${diagnostic_log} ]] \
                 || fail 'Confirmed cleanup emitted an unexpected warning.'
-            if flock --exclusive --nonblock "${lock_file}" true; then
-                fail 'Cleanup explicitly unlocked a reservation still inherited by a consumer.'
-            fi
         fi
+        # Only the dedicated conflict status proves that another description holds the lock.
+        lock_status=0
+        flock --exclusive --nonblock --conflict-exit-code 42 "${lock_file}" true || lock_status=$?
+        case ${lock_status} in
+            42) ;;
+            0) fail "Cleanup released the inherited destination lock (stop status ${stop_status})." ;;
+            *) test_error "Unable to inspect the inherited destination lock (flock status ${lock_status})." ;;
+        esac
         exec {retained_lock_fd}>&-
-        flock --exclusive --nonblock "${lock_file}" true \
-            || fail 'The reservation remained locked after the last descriptor closed.'
+        lock_status=0
+        flock --exclusive --nonblock --conflict-exit-code 42 "${lock_file}" true || lock_status=$?
+        case ${lock_status} in
+            0) ;;
+            42) fail 'The reservation remained locked after the last descriptor closed.' ;;
+            *) test_error "Unable to inspect the destination lock after close (flock status ${lock_status})." ;;
+        esac
     done
 }
 

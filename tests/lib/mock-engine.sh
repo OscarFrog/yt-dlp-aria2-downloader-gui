@@ -1156,7 +1156,7 @@ test_mock_engine_failure_paths() {
     local lock_file lock_key lock_root
     local result_hardlink_fallback_file hardlink_failure_receipt
     local replaced_result_file replaced_result_record replaced_result_record_path
-    local unsafe_output_dir unsafe_output_parent
+    local unsafe_output_dir unsafe_output_parent shared_media
     local unsafe_result_parent
     local unsafe_runtime_dir unsafe_runtime_parent
 
@@ -1182,7 +1182,8 @@ test_mock_engine_failure_paths() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'requires local disk staging' \
         'shared output ancestor explicitly reports local media staging'
-    [[ -s ${unsafe_output_dir}/'Mock media [abc123].webm' ]] \
+    shared_media="${unsafe_output_dir}/Mock media [abc123].webm"
+    [[ ! -L ${shared_media} && -f ${shared_media} && -s ${shared_media} ]] \
         || fail 'Shared output ancestor did not receive the completed media.'
     rm -rf -- "${unsafe_output_parent}"
 
@@ -1441,7 +1442,7 @@ test_mock_engine_private_staging() {
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
     local staging_symlink_target symlink_candidate symlink_text sentinel_status=0
-    local successful_mode
+    local successful_mode successful_media
 
     # A root- or current-user-owned sticky shared ancestor protects private
     # children from other UIDs and must remain a supported destination shape.
@@ -1754,7 +1755,8 @@ PY_REPLACEMENT_IDENTITY
             -- 'https://example.com/watch?v=private-staging-normal-cleanup'
         # The mock reports WEBM for both modes; real-tool qualification also
         # checks the actual audio extraction and video remux outputs.
-        [[ -s ${OUTPUT_DIR}/'Mock media [abc123].webm' ]] \
+        successful_media="${OUTPUT_DIR}/Mock media [abc123].webm"
+        [[ ! -L ${successful_media} && -f ${successful_media} && -s ${successful_media} ]] \
             || fail "Successful ${successful_mode} transaction did not publish its final media."
         assert_text_not_contains "${ASSERT_OUTPUT}" 'preserving ambiguous' \
             "normal ${successful_mode} cleanup has no ambiguity"
@@ -2012,6 +2014,7 @@ test_mock_engine_network_destination() {
     for scenario in direct-video direct-audio native-hls native-dash youtube-hls; do
         network_output="${TEST_ROOT}/network espace é % [${scenario}]"
         result_file="${TEST_ROOT}/network-${scenario}.result"
+        final_path="${network_output}/Mock media [abc123].webm"
         phase_log="${TEST_ROOT}/network-${scenario}.phases"
         mkdir -- "${network_output}"
         chmod 0755 -- "${network_output}"
@@ -2038,6 +2041,7 @@ test_mock_engine_network_destination() {
             youtube-hls)
                 protocol=m3u8_native
                 profile_arguments=(--youtube-hls-firefox)
+                final_path="${network_output}/Mock media [abc123].mkv"
                 scenario_url='https://www.youtube.com/watch?v=network-fixture'
                 ;;
             *) ;;
@@ -2046,6 +2050,7 @@ test_mock_engine_network_destination() {
         assert_status 0 "permissive media destination ${scenario}" \
             env MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_FS_MAGIC="${filesystem_magic}" \
+            MOCK_MEDIA_BASENAME='Mock media [abc123]' MOCK_YOUTUBE_HLS_SOURCE_EXT=mp4 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phase_log}" \
             MOCK_OUTPUT_DIR="${network_output}" \
@@ -2055,9 +2060,10 @@ test_mock_engine_network_destination() {
             --output-dir "${network_output}" --mode "${mode}" \
             --result-file "${result_file}" "${profile_arguments[@]}" \
             -- "${scenario_url}"
-        [[ -s ${result_file} ]] || fail "No final result for ${scenario}."
-        IFS= read -r final_path <"${result_file}"
-        [[ ${final_path%/*} == "${network_output}" && -s ${final_path} ]] \
+        [[ ! -L ${result_file} && -f ${result_file} && -s ${result_file} ]] \
+            || fail "No final result for ${scenario}."
+        assert_mock_result_path "${result_file}" "${final_path}" "Network ${scenario} result"
+        [[ ! -L ${final_path} && -f ${final_path} && -s ${final_path} ]] \
             || fail "Final media was not published to the selected destination for ${scenario}."
         assert_file_has_line "${phase_log}" "filesystem:${filesystem_magic}" \
             'non-local classification uses the selected destination descriptor'
@@ -2102,7 +2108,7 @@ test_mock_engine_network_destination() {
 
 test_mock_engine_network_failures() {
     local scenario output result phases variable expected protocol workspace line
-    local private_path failure_value
+    local private_path failure_value repaired_media
     local -a profile=()
     local -a remux_temps=()
 
@@ -2175,7 +2181,8 @@ test_mock_engine_network_failures() {
                 esac
             done <<<"${ASSERT_OUTPUT}"
             if [[ ${scenario} == remux || ${scenario} == remux-swap ]]; then
-                [[ -n ${workspace} && -s ${workspace}/'Mock media [abc123].mp4' ]] \
+                repaired_media="${workspace}/Mock media [abc123].mp4"
+                [[ -n ${workspace} && ! -L ${repaired_media} && -f ${repaired_media} && -s ${repaired_media} ]] \
                     || fail 'A network remux failure lost the valid repaired HLS source.'
                 if [[ ${scenario} == remux-swap ]]; then
                     shopt -s nullglob

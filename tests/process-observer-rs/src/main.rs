@@ -201,7 +201,7 @@ fn serve() -> Result<()> {
 }
 fn main() {
     if serve().is_err() {
-        eprintln!("qualification observer: service stopped");
+        let _ = io::stderr().write_all(b"qualification observer: service stopped\n");
         std::process::exit(1);
     }
 }

@@ -186,7 +186,7 @@ initialize_runtime_hardening_workspace() {
     validate_hardening_run_count \
         CONTENTION_RUNS RUNTIME_HARDENING_CONTENTION_RUNS
 
-    for command_name in bash chmod env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
+    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required test command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -1282,7 +1282,7 @@ test_runtime_link_exact_targets() {
 
 test_rollback_candidate_admission() {
     local component scenario data_home root asset current previous candidate
-    local status marker before after attestation
+    local status marker before after
 
     for component in yt-dlp deno; do
         if [[ ${component} == yt-dlp ]]; then
@@ -1349,10 +1349,17 @@ test_rollback_candidate_admission() {
             # Recovery must not attest the same invalid previous that explicit
             # rollback rejected. It may only activate a verified bootstrap.
             rm -- "${root}/${current}/${asset}"
-            attestation=$("${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
-                "${RUNTIME_MANAGER}" prepare update)
-            [[ ${attestation} == runtime-contract=1$'\n'* ]] \
-                || fail 'recovery did not emit a complete attestation'
+            printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5\n' \
+                "${data_home}/yt-dlp-aria2-downloader/runtime/yt-dlp/2026.07.04/${YTDLP_ASSET}" \
+                "${data_home}/yt-dlp-aria2-downloader/runtime/deno/2.9.5/deno" >"${data_home}/expected-attestation"
+            "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" "${RUNTIME_MANAGER}" prepare update \
+                >"${data_home}/actual-attestation"
+            cmp -s -- "${data_home}/expected-attestation" "${data_home}/actual-attestation" || {
+                case $? in
+                    1) fail 'recovery did not emit the expected runtime attestation' ;;
+                    *) test_error 'Cannot compare the recovery attestation with its expected content.' ;;
+                esac
+            }
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                 "${RUNTIME_MANAGER}" require
             [[ ! -e ${marker} ]] || fail 'automatic recovery executed an indirect previous runtime'
