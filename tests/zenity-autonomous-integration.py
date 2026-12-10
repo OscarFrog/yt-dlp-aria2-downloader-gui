@@ -1613,6 +1613,7 @@ class AdapterFailureTests(unittest.TestCase):
                             with self.assertRaises((ValueError, OSError)) as caught:
                                 CHECK.launch_gui(environment, log, admission)
                             if mode == 'bad-ack-and-close':
+                                self.assertIsInstance(caught.exception, ValueError)
                                 self.assertEqual(str(caught.exception), 'GUI did not acknowledge cgroup admission')
                             else:
                                 self.assertIs(caught.exception, first if mode.startswith('spawn') else close_error)

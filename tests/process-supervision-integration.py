@@ -968,6 +968,8 @@ class ObservationFailureTests(unittest.TestCase):
                         if case == 'capture':
                             self.assertIs(caught.exception, initial)
                             self.assertEqual(len(initial.__notes__), 2)
+                            self.assertIn(f'(connection, errno {errno.EIO})', initial.__notes__[0])
+                            self.assertIn(f'(identity handle close, errno {errno.EACCES})', initial.__notes__[1])
                             self.assertNotIn('private-', str(initial.__notes__))
                         elif case == 'restore':
                             self.assertIsInstance(caught.exception, FileNotFoundError)
@@ -991,6 +993,9 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(witness.address.exists(), case == 'capture')
                     self.assertEqual(saved.exists(), case == 'capture')
                     self.assertEqual(missing.exists(), case not in ('capture', 'restore'))
+                    if case != 'restore':
+                        retained = saved if case == 'capture' else missing
+                        self.assertEqual(retained.read_bytes(), b'fragment')
                     witness.close()
                     self.assertEqual(file_ops.close.call_args_list, calls)
                     witness.listener.close.assert_called_once_with()
