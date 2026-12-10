@@ -775,6 +775,7 @@ def run_multi(source, case, root):
     startup = case in ('launch-observer-error', 'launch-log-error', 'launch-popen-and-log-error',
                        'launch-register-error', 'launch-register-and-log-error')
     launch_trace = dict(faults=[], direct_rescues=0, primary_identity=False, secondary_close_identity=False)
+    launched_processes = []
     saved_fd = None
     observer_fault = OSError(errno.EMFILE, 'fixture observer')
     popen_fault = PermissionError(errno.EACCES, 'fixture spawn')
@@ -882,6 +883,8 @@ def run_multi(source, case, root):
             bucket = coord / ('resources-' + hashlib.sha256(str((info.st_dev, info.st_ino)).encode()).hexdigest())
             bucket.mkdir(exist_ok=True)
             (bucket / 'synthetic.resume.json').write_text('{"active": false}')
+            if startup:
+                launched_processes.append(self)
         def poll(self):
             return self.returncode
         def release(self):
@@ -1111,8 +1114,8 @@ def run_multi(source, case, root):
         if event == 'return' and frame.f_code.co_name == 'main' and frame.f_code.co_filename == str(source):
             outcome = {'returned': value}
             if startup:
-                launch_trace['started'] = len(processes)
-                launch_trace['active'] = sum(p.returncode is None for p in processes.values())
+                launch_trace['started'] = len(launched_processes)
+                launch_trace['active'] = sum(p.returncode is None for p in launched_processes)
                 closed = saved_fd is None
                 if saved_fd is not None:
                     try:
