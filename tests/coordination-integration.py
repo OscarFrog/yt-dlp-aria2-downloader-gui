@@ -158,9 +158,11 @@ class WorkspaceCleanupTests(unittest.TestCase):
                     marker.write_bytes(b'workspace evidence')
                     if invalid:
                         child.chmod(0o500)
-                    root_stat = workspace.stat()
+                    root_stat = workspace.lstat()
+                    child_stat = child.lstat()
+                    marker_stat = marker.lstat()
                     objects = {(root_stat.st_dev, root_stat.st_ino): 'workspace',
-                               (child.stat().st_dev, child.stat().st_ino): 'child'}
+                               (child_stat.st_dev, child_stat.st_ino): 'child'}
                     original_open, original_close = os.open, os.close
                     inspect_directory = helper.require_private_directory_descriptor
                     live, opened, closed, duplicates, released = {}, [], [], [], set()
@@ -236,11 +238,18 @@ class WorkspaceCleanupTests(unittest.TestCase):
                     self.assertCountEqual(closed, opened)
                     self.assertTrue({'child', 'workspace'} <= set(opened))
                     preserved = invalid or (close_error and level == 'child')
-                    self.assertEqual(workspace.exists(), preserved)
-                    self.assertEqual(child.exists(), preserved)
-                    self.assertEqual(marker.exists(), preserved)
                     if preserved:
+                        for path, original in ((workspace, root_stat), (child, child_stat), (marker, marker_stat)):
+                            current = path.lstat()
+                            self.assertEqual(stat.S_IFMT(current.st_mode), stat.S_IFMT(original.st_mode),
+                                             'Workspace cleanup changed the entry type')
+                            self.assertTrue(os.path.samestat(current, original), 'Workspace cleanup replaced the entry')
                         self.assertEqual(marker.read_bytes(), b'workspace evidence')
+                    else:
+                        for path in (workspace, child, marker):
+                            with self.assertRaises(FileNotFoundError) as missing:
+                                path.lstat()
+                            self.assertEqual(missing.exception.errno, errno.ENOENT, 'Unexpected workspace lookup error')
                     self.assertTrue(isinstance(status, int), 'Expected an integer CLI status')
                     headline = stderr.getvalue().partition('\n')[0]
                     if invalid:
@@ -742,12 +751,13 @@ class CoordinationTests(unittest.TestCase):
         self.assertNotIn(os.fsencode(self.root), failed_save.stderr)
         self.assertEqual(snapshot(primary), primary_before)
         attempts_path = self.root / 'save-attempts.jsonl'
-        attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(set(attempts), set(self.checkpoints()))
-        fallback = next(path for path in self.checkpoints() if path.is_relative_to(self.registries[1]))
-        saved_fallback = fallback.read_bytes()
-        self.assertFalse(json.loads(saved_fallback)['active'])
+        direct_attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
+        checkpoints = self.checkpoints()
+        fallback = next(path for path in checkpoints if path.is_relative_to(self.registries[1]))
+        self.assertTrue(direct_attempts == [primary, fallback], 'Expected the fallback save after the primary refusal')
+        self.assertTrue(set(direct_attempts) == set(checkpoints), 'Unexpected checkpoint after the direct save')
+        saved_fallback = snapshot(fallback)
+        self.assertFalse(json.loads(saved_fallback[0])['active'])
         # The helper reports failure even though it saved the other registry.
         # Existing engine cleanup preserves its incoming status and warns.
         self.finish(owner, release=True)
@@ -757,8 +767,11 @@ class CoordinationTests(unittest.TestCase):
             self.assertEqual(row['active'], path.is_relative_to(self.registries[0]))
             self.assertEqual(row['transaction'], owner['state']['transaction'])
         attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
-        self.assertEqual(set(attempts), set(records))
-        self.assertEqual(fallback.read_bytes(), saved_fallback)
+        self.assertTrue(attempts[:len(direct_attempts)] == direct_attempts, 'Direct save receipts changed')
+        cleanup_attempts = attempts[len(direct_attempts):]
+        self.assertTrue(set(cleanup_attempts) == {primary}, 'Cleanup must retry only its still-active checkpoint')
+        self.assertTrue(set(records) == {primary, fallback}, 'Unexpected checkpoint after cleanup')
+        self.assertTrue(snapshot(fallback) == saved_fallback, 'Cleanup modified the passive checkpoint')
         self.assertEqual(snapshot(primary), primary_before)
         self.assertEqual({path: (path.stat().st_dev, path.stat().st_ino)
                           for path in self.registries}, registry_identities)
