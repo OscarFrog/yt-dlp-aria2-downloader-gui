@@ -4926,9 +4926,9 @@ class TerminalVerdictTests(unittest.TestCase):
                 with self.assertRaises(module.ObservationError) as parsed:
                     module._Connection._reply(raw, sample_command='SAMPLE')
                 first = parsed.exception
-                self.assertEqual((first.origin, first.errno, first.detail['operation']),
-                                 ('native', wire['errno'], wire['operation']))
-                self.assertIs(first.membership_incomplete, not complete)
+                self.assertTrue((first.origin, first.errno, first.detail['operation']) ==
+                                ('native', wire['errno'], wire['operation']), 'Unexpected primary membership refusal')
+                self.assertTrue(first.membership_incomplete is (not complete), 'Unexpected membership completeness')
                 self.assertTrue(json.dumps(first.membership_read, sort_keys=True) ==
                                 json.dumps(metadata if complete else None, sort_keys=True),
                                 'Unexpected parsed membership detail')
@@ -4941,7 +4941,8 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertIs(observer.error, first)
                 self.assertEqual(channel.request.call_args_list, [mock.call('SAMPLE'), mock.call('URL_FINDINGS'), mock.call('KNOWN')])
                 self.assertEqual(observer.leaks, {(91, 13)})
-                self.assertIs(observer.diagnostics_incomplete, not complete)
+                self.assertTrue(observer.diagnostics_incomplete is (not complete),
+                                'Unexpected aggregate membership completeness')
                 with tempfile.TemporaryDirectory() as directory:
                     log = CHECK.FailureDiagnostics(Path(directory))
                     log.register_observer(module)
@@ -4953,7 +4954,8 @@ class TerminalVerdictTests(unittest.TestCase):
                     persisted = json.loads(log.path.read_text(encoding='ascii'), object_pairs_hook=unique_diagnostic_fields)
                     self.assertTrue(json.dumps(saved, sort_keys=True) == json.dumps(persisted, sort_keys=True),
                                     'Persisted event differs from the captured failure')
-                    self.assertEqual(saved['observer_detail']['operation'], wire['operation'])
+                    self.assertTrue(saved['observer_detail']['operation'] == wire['operation'],
+                                    'Unexpected public membership operation')
                     self.assertTrue('pid' not in saved['observer_detail'] and private not in json.dumps(saved),
                                     'Public membership event disclosed private data')
                     if complete:
@@ -4963,13 +4965,14 @@ class TerminalVerdictTests(unittest.TestCase):
                         self.assertTrue('membership_read' not in saved, 'Incomplete membership detail was published')
         with self.assertRaises(module.ObservationError) as historical:
             module._Connection._reply(json.dumps({'error': minimal}).encode('ascii') + b'\n', sample_command='SAMPLE')
-        self.assertEqual((historical.exception.origin, historical.exception.errno), ('native', errno.EIO))
-        self.assertIsNone(historical.exception.membership_read)
+        self.assertTrue((historical.exception.origin, historical.exception.errno) == ('native', errno.EIO),
+                        'Unexpected historical membership refusal')
+        self.assertTrue(historical.exception.membership_read is None, 'Unexpected historical membership detail')
         with self.assertRaises(module.ObservationError) as outside:
             raw = json.dumps({'error': dict(minimal, membership_read=initial)}).encode('ascii') + b'\n'
             module._Connection._reply(raw, sample_command='SNAPSHOT')
-        self.assertEqual((outside.exception.origin, outside.exception.errno, outside.exception.detail),
-                         ('protocol', errno.EIO, None))
+        self.assertTrue((outside.exception.origin, outside.exception.errno) == ('protocol', errno.EIO)
+                        and outside.exception.detail is None, 'Unexpected out-of-command membership refusal')
 
     def test_incomplete_native_detail_remains_visible_after_watch_sample_refuses(self):
         module = load_module('incomplete_cmdline_detail', PROJECT / 'tests/process-observer.py')

@@ -241,11 +241,14 @@ class WorkspaceCleanupTests(unittest.TestCase):
                     self.assertEqual(marker.exists(), preserved)
                     if preserved:
                         self.assertEqual(marker.read_bytes(), b'workspace evidence')
+                    self.assertTrue(isinstance(status, int), 'Expected an integer CLI status')
+                    headline = stderr.getvalue().partition('\n')[0]
                     if invalid:
                         self.assertEqual(str(refusals[0]), 'private directory must belong to the current user with mode 0700')
                         self.assertEqual(status, 65, 'the CLI must preserve the inspection refusal')
                         report.assert_called_once_with(refusals[0], 'cleanup-workspace')
-                        self.assertIn('CLEANUP_PRESERVED', stderr.getvalue())
+                        self.assertTrue(headline.startswith('Error: [CLEANUP_PRESERVED] '),
+                                        'Missing cleanup preservation diagnostic')
                         notes = getattr(refusals[0], '__notes__', [])
                         if close_error:
                             phase = 'workspace child close' if level == 'child' else 'workspace directory close'
@@ -255,7 +258,9 @@ class WorkspaceCleanupTests(unittest.TestCase):
                     elif close_error:
                         self.assertEqual(status, 70)
                         report.assert_called_once_with(close_fault, 'cleanup-workspace')
-                        self.assertIn('IO_ERROR', stderr.getvalue())
+                        self.assertTrue(headline.startswith('Error: [IO_ERROR] ') and
+                                        headline.endswith(f' (errno={errno.EIO}, code=EIO)'),
+                                        'Missing close I/O diagnostic or incorrect errno')
                     else:
                         self.assertEqual(status, 0)
                         report.assert_not_called()
