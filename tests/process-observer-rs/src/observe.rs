@@ -1118,7 +1118,12 @@ mod tests {
                         expected.descendant_repoll_errno = Some(EIO);
                         assert_eq!(result, Err(expected));
                         let reply = crate::reply(&Err(result.unwrap_err()));
-                        crate::tests::assert_error_integer(&reply, "descendant_repoll_errno", EIO);
+                        crate::tests::assert_error_detail(
+                            &reply,
+                            "inventory",
+                            "descendant_repoll_errno",
+                            EIO,
+                        );
                     }
                 }
             }

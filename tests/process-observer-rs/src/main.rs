@@ -211,7 +211,7 @@ mod tests {
     use super::*;
 
     // Check the actual JSON tree without putting a serialized response in argv.
-    pub(super) fn assert_error_integer(wire: &str, field: &str, expected: i32) {
+    pub(super) fn assert_error_detail(wire: &str, operation: &str, field: &str, expected: i32) {
         use std::process::{Command, Stdio};
 
         const CHECK: &str = r#"
@@ -233,7 +233,7 @@ try:
     if type(packet) is not dict or set(packet) != {"error"} or type(packet["error"]) is not dict:
         sys.exit(65)
     fields = {"errno", "operation", "phase", "pid", "tid", "start", "task_start", "source", sys.argv[1]}
-    if set(packet["error"]) != fields:
+    if set(packet["error"]) != fields or packet["error"]["operation"] != sys.argv[3]:
         sys.exit(65)
     value = packet["error"][sys.argv[1]]
     if type(value) is not int or value != int(sys.argv[2]):
@@ -244,6 +244,7 @@ except (ValueError, RecursionError):
         let mut child = Command::new("/usr/bin/python3")
             .args(["-IB", "-c", CHECK, field])
             .arg(expected.to_string())
+            .arg(operation)
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -260,8 +261,15 @@ except (ValueError, RecursionError):
         let status = status.expect("wait for the JSON checker");
         assert!(
             status.success(),
-            "invalid error.{field} for {expected}: {status}"
+            "invalid {operation} refusal or error.{field} for {expected}: {status}"
         );
+    }
+
+    fn assert_close_refusal(bytes: &[u8]) {
+        let wire = std::str::from_utf8(bytes).expect("UTF-8 refusal");
+        let (packet, remainder) = wire.split_once('\n').expect("terminated refusal");
+        assert!(remainder.is_empty(), "expected one response line");
+        assert_error_detail(packet, "close", "errno", 4);
     }
 
     #[derive(Default)]
@@ -313,9 +321,7 @@ except (ValueError, RecursionError):
                 if refuse_write {
                     assert!(out.bytes.is_empty());
                 } else if earlier {
-                    let wire = String::from_utf8(out.bytes).unwrap();
-                    assert!(wire.contains("\"errno\":4,\"operation\":\"close\""));
-                    assert!(wire.ends_with("}}\n"));
+                    assert_close_refusal(&out.bytes);
                 } else {
                     assert_eq!(out.bytes, b"{\"ok\":true}\n");
                 }
@@ -323,10 +329,6 @@ except (ValueError, RecursionError):
         }
         let mut delivered = Vec::new();
         write_reply(&mut delivered, Err(Fault::new("close", 4))).unwrap();
-        assert!(
-            String::from_utf8(delivered)
-                .unwrap()
-                .contains("\"operation\":\"close\"")
-        );
+        assert_close_refusal(&delivered);
     }
 }

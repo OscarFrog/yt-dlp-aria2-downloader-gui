@@ -836,7 +836,12 @@ mod tests {
                 let first = failure.expect("invalid registered stat granted a group");
                 assert_eq!((first.op, first.errno), ("registered_group_sentinel", EIO));
                 let serialized = crate::reply(&Err(first));
-                crate::tests::assert_error_integer(&serialized, "registered_group_read", stage);
+                crate::tests::assert_error_detail(
+                    &serialized,
+                    "registered_group_sentinel",
+                    "registered_group_read",
+                    stage,
+                );
             }
             for (expected, census, stat, member) in observed {
                 assert_eq!(
