@@ -788,15 +788,16 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaises(ARTE.ArteError):
             ARTE.validate_plan_provenance(invalid_origin, dict(expectation, plan_digest=ARTE.canonical_digest(invalid_origin)))
         with tempfile.TemporaryDirectory() as temporary:
-            plan = {binding: [1]}
+            plan = copy.deepcopy(initial)
+            plan[binding] = [1]
             plan_path, expected_path = Path(temporary) / "plan", Path(temporary) / "expectation"
             ARTE.write_json(plan_path, plan)
-            ARTE.write_json(expected_path, {"policy": ARTE.POLICY, "plan_digest": ARTE.canonical_digest(plan)})
+            ARTE.write_json(expected_path, dict(expectation, plan_digest=ARTE.canonical_digest(plan)))
             result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "verified-summary",
                                      "--plan", plan_path, "--expectation", expected_path], capture_output=True)
             self.assertEqual(result.returncode, 65)
             self.assertEqual(result.stdout, b"")
-            self.assertIn(b"[TRACK_SELECTION]", result.stderr)
+            self.assertIn(b"[TRACK_SELECTION] Selection provenance is obsolete or invalid", result.stderr)
             self.assertNotIn(b"Traceback", result.stderr)
 
     def test_request_header_scope_and_explicit_empty_table(self):
@@ -1139,7 +1140,8 @@ class CatalogueTests(unittest.TestCase):
                                              "--expectation", str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 65)
                     self.assertEqual(result.stdout, "")
-                    self.assertIn("[TRACK_SELECTION]", result.stderr)
+                    cause = "Expected video provenance" if kind == "video" else "Expected tracks differ"
+                    self.assertIn("[TRACK_SELECTION] " + cause, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
 
     def test_different_modes_and_defaults_bind_resume_even_with_same_tracks(self):
@@ -1281,7 +1283,7 @@ class CatalogueTests(unittest.TestCase):
                                      "--catalogue", source, "--output", output], capture_output=True)
             self.assertEqual(result.returncode, 65)
             self.assertEqual(result.stdout, b"")
-            self.assertIn(b"[TRACK_SELECTION]", result.stderr)
+            self.assertIn(b"[TRACK_SELECTION] Catalogue track language", result.stderr)
             self.assertNotIn(b"Traceback", result.stderr)
             self.assertRaises(FileNotFoundError, output.lstat)
 
