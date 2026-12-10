@@ -1568,7 +1568,8 @@ class AdapterFailureTests(unittest.TestCase):
     def test_gui_admission_owns_both_pipe_ends_and_the_unreturned_child(self):
         for mode in ('spawn', 'spawn-and-close', 'write-close', 'read-close', 'bad-ack-and-close',
                      'write-close-and-kill', 'accepted'):
-            with self.subTest(mode=mode), tempfile.TemporaryFile() as admission:
+            with (self.subTest(mode=mode), tempfile.TemporaryFile() as admission,
+                  tempfile.TemporaryFile() as log):
                 reader, writer = os.pipe()
                 ends = {reader: 'read', writer: 'write'}
                 identities = {fd: os.fstat(fd) for fd in ends}
@@ -1594,7 +1595,7 @@ class AdapterFailureTests(unittest.TestCase):
                     self.assertEqual(pass_fds, (writer, admission.fileno()))
                     self.assertEqual(command[3:7], ['qualification', str(writer), str(admission.fileno()), 'bash'])
                     self.assertIs(env, environment)
-                    self.assertIs(stdout, admission)
+                    self.assertIs(stdout, log)
                     self.assertEqual(stderr, subprocess.STDOUT)
                     if mode.startswith('spawn'):
                         raise first
@@ -1607,10 +1608,10 @@ class AdapterFailureTests(unittest.TestCase):
                     with mock.patch.object(CHECK, 'os', os_double), mock.patch.object(
                             CHECK.subprocess, 'Popen', side_effect=spawn) as launched:
                         if mode == 'accepted':
-                            self.assertIs(CHECK.launch_gui(environment, admission, admission), process)
+                            self.assertIs(CHECK.launch_gui(environment, log, admission), process)
                         else:
                             with self.assertRaises((ValueError, OSError)) as caught:
-                                CHECK.launch_gui(environment, admission, admission)
+                                CHECK.launch_gui(environment, log, admission)
                             if mode == 'bad-ack-and-close':
                                 self.assertEqual(str(caught.exception), 'GUI did not acknowledge cgroup admission')
                             else:

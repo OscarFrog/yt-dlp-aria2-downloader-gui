@@ -3368,31 +3368,48 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertFalse(row["logs_attached"])
 
     def test_failed_fstat_closes_the_opened_descriptor(self):
-        helper = self.helper
+        # A failed close can leak a descriptor; its number may also have a new owner.
+        # Let the probe process reap its own descriptors after the observation.
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "done").touch(mode=0o600)
-            directory = helper.private_directory(str(root))
-            real_open = os.open
-            opened = []
+            (Path(temporary) / "done").touch(mode=0o600)
+            probe = (
+                "import runpy, sys\n"
+                "case = runpy.run_path(sys.argv[1])['PassiveDiagnosticsTests']\n"
+                "case.setUpClass()\n"
+                "case().check_failed_fstat(sys.argv[2])\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-IB", "-c", probe, __file__, temporary],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout, b"fstat refusal checked\n")
 
-            def record_open(*args, **kwargs):
-                descriptor = real_open(*args, **kwargs)
-                opened.append(descriptor)
-                return descriptor
+    def check_failed_fstat(self, temporary):
+        """Check closure before this single-use worker exits and releases its fd table."""
+        helper = self.helper
+        directory = helper.private_directory(temporary)
+        opened = []
+        real_open = os.open
+        first = OSError(errno.EIO, "fixture")
 
-            try:
-                with patch.object(helper.os, "open", side_effect=record_open), \
-                        patch.object(helper.os, "fstat", side_effect=OSError(5, "fixture")):
-                    with self.assertRaises(OSError) as failed_stat:
-                        helper.private_file(directory, "done")
-                    self.assertEqual(failed_stat.exception.errno, errno.EIO)
-                self.assertEqual(len(opened), 1)
-                with self.assertRaises(OSError) as released:
-                    os.fstat(opened[0])
-                self.assertEqual(released.exception.errno, errno.EBADF)
-            finally:
-                os.close(directory)
+        def record_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            opened.append(descriptor)
+            return descriptor
+
+        with (patch.object(helper.os, "open", side_effect=record_open) as acquire,
+              patch.object(helper.os, "fstat", side_effect=first) as stat,
+              self.assertRaises(OSError) as failed_stat):
+            helper.private_file(directory, "done")
+        acquire.assert_called_once()
+        descriptor, = opened
+        stat.assert_called_once_with(descriptor)
+        self.assertIs(failed_stat.exception, first)
+        with self.assertRaises(OSError) as released:
+            os.fstat(descriptor)
+        self.assertEqual(released.exception.errno, errno.EBADF)
+        print("fstat refusal checked")
 
     def test_publish_does_not_replace_existing_rendezvous(self):
         helper = self.helper

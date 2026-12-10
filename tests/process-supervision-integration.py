@@ -149,16 +149,24 @@ class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
     def test_subreaper_refusal_stops_process_fixture_admission(self):
-        with mock.patch.object(ctypes, 'CDLL') as library, \
-                mock.patch.object(ctypes, 'get_errno', return_value=errno.EPERM), \
-                mock.patch.object(tempfile, 'TemporaryDirectory') as workspace:
-            library.return_value.prctl.return_value = -1
-            with self.assertRaises(PermissionError) as caught:
-                ProcessTests().setUp()
-        self.assertEqual(caught.exception.errno, errno.EPERM)
-        library.assert_called_once_with(None, use_errno=True)
-        library.return_value.prctl.assert_called_once_with(36, 1, 0, 0, 0)
-        workspace.assert_not_called()
+        for number in (errno.EPERM, errno.EINVAL):
+            with (self.subTest(number=number),
+                  mock.patch.object(ctypes, 'CDLL') as library,
+                  mock.patch.object(ctypes, 'get_errno', return_value=number) as failed_errno,
+                  mock.patch.object(tempfile, 'TemporaryDirectory') as workspace):
+                order = mock.Mock()
+                order.attach_mock(library.return_value.prctl, 'prctl')
+                order.attach_mock(failed_errno, 'get_errno')
+                library.return_value.prctl.return_value = -1
+                with self.assertRaises(OSError) as caught:
+                    ProcessTests().setUp()
+                self.assertEqual(caught.exception.errno, number)
+                self.assertIs(type(caught.exception), PermissionError if number == errno.EPERM else OSError)
+                library.assert_called_once_with(None, use_errno=True)
+                self.assertEqual(order.mock_calls,
+                                 [mock.call.prctl(36, 1, 0, 0, 0), mock.call.get_errno()],
+                                 'fixture must read errno after the failed prctl')
+                workspace.assert_not_called()
 
     def test_capability_probe_restores_mask_and_preserves_first_failure(self):
         module = ProcessTests.supervisor_module()
@@ -970,10 +978,13 @@ class ObservationFailureTests(unittest.TestCase):
                             self.assertRegex(str(caught.exception), 'replaced')
                     calls = [mock.call(fd) for fd in (7, 8, 9)]
                     self.assertEqual(file_ops.close.call_args_list, calls)
-                    self.assertEqual(file_ops.waitid.call_count, 0 if case == 'capture' else 2)
-                    if case != 'capture':
-                        self.assertEqual([call.args[1] for call in file_ops.waitid.call_args_list], [8, 9])
-                    self.assertEqual(witness.libc.prctl.call_count, int(case != 'capture'))
+                    waits = [] if case == 'capture' else [
+                        mock.call(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG) for fd in (8, 9)
+                    ]
+                    self.assertEqual(file_ops.waitid.call_args_list, waits)
+                    # PR_SET_CHILD_SUBREAPER must restore the originally disabled setting.
+                    restore = [] if case == 'capture' else [mock.call(36, 0, 0, 0, 0)]
+                    self.assertEqual(witness.libc.prctl.call_args_list, restore)
                     self.assertEqual(witness.configuration.exists(), case in ('capture', 'replaced'))
                     if case == 'replaced':
                         self.assertEqual(witness.configuration.read_bytes(), b'foreign')
