@@ -4947,7 +4947,7 @@ class TerminalVerdictTests(unittest.TestCase):
                     log.register_observer(module)
                     log.capture('open-folder', 'sampling', 'observer-sample', first, observer_source=observer)
                     snapshot = log.snapshot()
-                    self.assertIs(snapshot['complete'], complete)
+                    self.assertTrue(snapshot['complete'] is complete, 'Unexpected membership snapshot completeness')
                     self.assertEqual(len(snapshot['events']), 1, 'Expected one captured observation failure')
                     saved, = snapshot['events']
                     persisted = json.loads(log.path.read_text(encoding='ascii'), object_pairs_hook=unique_diagnostic_fields)

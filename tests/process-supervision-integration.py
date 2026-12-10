@@ -4838,6 +4838,7 @@ else:
     fork_child()
 '''
         real_read = Path.read_text
+        real_read_bytes = Path.read_bytes
         real_iterdir = Path.iterdir
         real_signal = signal.pidfd_send_signal
         deliveries = []
@@ -4846,8 +4847,12 @@ else:
         foreign = None
         foreign_race_observed = False
 
+        def stat_fields(path):
+            raw = real_read_bytes(path)
+            return raw.rsplit(b') ', 1)[1].decode('ascii').split()
+
         def fields(pid):
-            return real_read(Path(f'/proc/{pid}/stat')).rsplit(') ', 1)[1].split()
+            return stat_fields(Path(f'/proc/{pid}/stat'))
 
         def record():
             self.assertTrue(select.select([report_read], [], [], 3)[0], 'fixture readiness timed out')
@@ -4918,7 +4923,7 @@ else:
                     # scan; no task states or children lists are fabricated.
                     deadline = time.monotonic() + 3
                     while True:
-                        states = [real_read(task / 'stat').rsplit(') ', 1)[1].split()[0]
+                        states = [stat_fields(task / 'stat')[0]
                                   for task in Path(f'/proc/{process.pid}/task').iterdir()]
                         if states and all(state in ('T', 't') for state in states):
                             break
