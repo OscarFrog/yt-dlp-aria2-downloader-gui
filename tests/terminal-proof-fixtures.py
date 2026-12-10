@@ -559,7 +559,8 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             # Advancing to exit depends on the synthetic child actually stopping.
             process = processes.get(current['label'])
             if process is None:
-                return 0
+                # The isolated worker journals admission before its child exists.
+                return 1 if case.startswith('checkpoint-worker-') else 0
             if remux_fault and process.label == 'cancel-ffmpeg' and process.cancelled:
                 return 7_000_000_000  # The response was recorded at 5.2 s, and the original deadline is 15 s.
             return process.row['closure_ns'] if process.returncode is None else process.row['exit_ns']

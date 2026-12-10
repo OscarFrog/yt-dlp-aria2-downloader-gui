@@ -4297,9 +4297,25 @@ class TerminalVerdictTests(unittest.TestCase):
             outcome = dict(program=program, returncode=result.returncode, stdout=result.stdout, stderr=result.stderr,
                            artifacts=artifacts, events=events, retained=root.is_dir())
             if case.startswith('checkpoint-worker-'):
-                journal = fixture / 'exported/worker-progress.jsonl'
-                outcome['worker_progress'] = ([json.loads(line) for line in journal.read_bytes().splitlines()]
-                                              if journal.is_file() else [])
+                # Observe the coordinator's bounded read on its admitted descriptor.
+                captured = bytearray()
+
+                def read_progress(fd, size):
+                    if not 0 < size <= CHECK.WorkerFailureTrace.LIMIT + 1 - len(captured):
+                        self.fail('Worker progress read exceeds its bound')
+                    part = os.read(fd, size)
+                    captured.extend(part)
+                    return part
+
+                reader_os = SimpleNamespace(**{**vars(os), 'read': read_progress})
+                with mock.patch.object(CHECK, 'os', reader_os):
+                    progress = CHECK.read_worker_progress(fixture / 'exported', 'a' * 32, 'cancel-ffmpeg')
+                outcome['worker_progress'] = progress
+                outcome['private_worker_bytes'] = b'fixture-private-value' in captured
+                if progress['state'] == 'available':
+                    published = [json.loads(line) for line in captured.splitlines()]
+                    outcome['worker_records_match'] = (
+                        json.dumps(published, sort_keys=True) == json.dumps(progress['records'], sort_keys=True))
             self.assertNotIn('Traceback', result.stderr, result.stderr)
             return outcome
 
@@ -4569,7 +4585,11 @@ class TerminalVerdictTests(unittest.TestCase):
                 self.assertEqual(result['returncode'], expected, result['stderr'])
                 self.assertIn('FAIL: Scenario qualification failed.', result['stderr'])
                 self.assertFalse(any(line.startswith('PASS:') for line in result['stdout'].splitlines()))
-                rows = result['worker_progress']
+                progress = result['worker_progress']
+                self.assertFalse(result['private_worker_bytes'], 'Private value published in the worker journal')
+                self.assertEqual(progress['state'], 'available', 'The coordinator refused the worker progress journal')
+                self.assertTrue(result['worker_records_match'], 'The coordinator returned different worker records')
+                rows = progress['records']
                 self.assertTrue(rows, 'The worker did not publish its admitted checkpoint')
                 self.assertEqual((rows[0]['label'], rows[0]['campaign'], rows[0]['qualifying']),
                                  (label, 'a' * 32, False))
