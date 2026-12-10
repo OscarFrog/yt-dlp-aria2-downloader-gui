@@ -134,6 +134,8 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.verifier.commit(SOURCE), original)
         self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 1)
         self.assertNotEqual(self.verifier.commit(TARGET)["parents"], original["parents"])
+        self.assertEqual(self.verifier.commit(SOURCE), original)
+        self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 1)
         self.assertEqual(CHECK.Verifier(self.api, NOW).commit(SOURCE), original)
         self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 2)
 
