@@ -1151,7 +1151,8 @@ test_mock_engine_youtube_hls() {
 }
 
 test_mock_engine_failure_paths() {
-    local atomic_result_file existing_result_file held_lock_fd
+    local atomic_result_file existing_result_file existing_result_fd held_lock_fd
+    local result_comparison=0
     local lock_file lock_key lock_root
     local result_hardlink_fallback_file hardlink_failure_receipt
     local replaced_result_file replaced_result_record replaced_result_record_path
@@ -1238,14 +1239,24 @@ test_mock_engine_failure_paths() {
 
     existing_result_file="${TEST_ROOT}/existing-result.txt"
     printf 'preserve this result\n' >"${existing_result_file}"
+    exec {existing_result_fd}<"${existing_result_file}"
     prepare_argument_log 'existing-result-refusal'
     assert_status 13 'an existing result file is never overwritten' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${existing_result_file}" \
-        -- 'https://example.com/watch?v=existing-result'
-    assert_file_has_line "${existing_result_file}" 'preserve this result' \
-        'existing result content is preserved'
+        -- 'https://example.com/watch?v=existing-result' {existing_result_fd}<&-
+    [[ -f ${existing_result_file} && ! -L ${existing_result_file} && ${existing_result_file} -ef /proc/self/fd/${existing_result_fd} ]] \
+        || fail 'The existing result file was removed or replaced.'
+    {
+        cmp -s -- "${existing_result_file}" - || result_comparison=$?
+    } <<<'preserve this result' || test_error 'Cannot supply the expected result-file bytes.'
+    exec {existing_result_fd}<&-
+    case ${result_comparison} in
+        0) ;;
+        1) fail 'The existing result file contents changed.' ;;
+        *) test_error "Cannot compare the existing result file (status ${result_comparison})." ;;
+    esac
     assert_text_contains "${ASSERT_OUTPUT}" \
         'result-file already exists; refusing to overwrite it' \
         'existing result refusal diagnostic'
@@ -1373,20 +1384,26 @@ test_mock_engine_failure_paths() {
         --output-dir "${OUTPUT_DIR}" \
         --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'another download is already using the destination directory:' \
+    assert_text_contains "${ASSERT_OUTPUT}"$'\n' \
+        "another download is already using the destination directory: ${OUTPUT_DIR}"$'\n' \
         'concurrent output lock diagnostic'
     assert_status 75 'the destination lock also excludes launches without XDG' \
         env -u XDG_RUNTIME_DIR \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock-no-xdg'
+    assert_text_contains "${ASSERT_OUTPUT}"$'\n' \
+        "another download is already using the destination directory: ${OUTPUT_DIR}"$'\n' \
+        'destination lock conflict without XDG'
     mkdir -m 700 -- "${TEST_ROOT}/alternate-runtime"
     assert_status 75 'the destination lock excludes another valid XDG root' \
         env XDG_RUNTIME_DIR="${TEST_ROOT}/alternate-runtime" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=concurrent-output-lock-other-xdg'
+    assert_text_contains "${ASSERT_OUTPUT}"$'\n' \
+        "another download is already using the destination directory: ${OUTPUT_DIR}"$'\n' \
+        'destination lock conflict with another XDG root'
     flock --unlock "${held_lock_fd}"
     exec {held_lock_fd}>&-
 }

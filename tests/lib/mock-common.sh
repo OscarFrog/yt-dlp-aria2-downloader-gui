@@ -768,8 +768,9 @@ assert_no_test_processes() {
         sleep 0.1
     done
 
-    printf 'FAIL: %s\n' "${label}" >&2
-    printf 'Leaked mock process identity: %s\n' "${TEST_PROCESS_IDENTITIES[@]}" >&2
+    # Isolate a failing diagnostic, including SIGPIPE, from the shell that owns cleanup.
+    (printf 'FAIL: %s\n' "${label}" >&2) || :
+    (printf 'Leaked mock process identity: %s\n' "${TEST_PROCESS_IDENTITIES[@]}" >&2) || :
     cleanup_test_processes || true
     exit 1
 }
@@ -805,7 +806,7 @@ create_mock_test_root() {
         || [[ ${visible_identity} != "${held_identity}" ||
             ${current_identity} != "${held_identity}" ||
             ${held_identity} != *":${EUID}:700" || ! -d ${TEST_ROOT} || -L ${TEST_ROOT} ]]; then
-        printf '%s\n' 'TEST ERROR: cannot authenticate the private test root; preserving it.' >&2
+        (printf '%s\n' 'TEST ERROR: cannot authenticate the private test root; preserving it.' >&2) || :
         return 70
     fi
     TEST_ROOT_IDENTITY=${held_identity%:*:*}
@@ -879,7 +880,7 @@ cleanup_test_root() {
     # Before mock initialization no process registry exists yet.
     if [[ ${1:-processes} == processes ]]; then
         if ! cleanup_test_processes; then
-            printf '%s\n' 'TEST ERROR: test-process shutdown unconfirmed; preserving the test root.' >&2
+            (printf '%s\n' 'TEST ERROR: test-process shutdown unconfirmed; preserving the test root.' >&2) || :
             if ((status == 0)); then
                 status=70
             fi

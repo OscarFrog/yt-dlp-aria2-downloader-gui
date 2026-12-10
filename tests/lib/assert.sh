@@ -20,15 +20,18 @@ ASSERT_STDOUT=''
 # shellcheck disable=SC2034 # Read by test suites that source this file.
 ASSERT_STDERR=''
 
+# Diagnostic writers run in subshells so an unavailable stderr, including a
+# closed pipe, cannot prevent cleanup or replace the assertion status.
+
 # Abort the current test with an assertion-failure message.
 fail() {
-    printf 'FAIL: %s\n' "$*" >&2
+    (printf 'FAIL: %s\n' "$*") >&2 || :
     exit 1
 }
 
 # Abort the current test for invalid harness usage or setup.
 test_error() {
-    printf 'TEST ERROR: %s\n' "$*" >&2
+    (printf 'TEST ERROR: %s\n' "$*") >&2 || :
     exit 2
 }
 
@@ -38,8 +41,8 @@ require_test_command() {
     local command_name=$1
 
     if ! command -v -- "${command_name}" >/dev/null 2>&1; then
-        printf 'TEST ERROR: required command was not found: %s\n' \
-            "${command_name}" >&2
+        (printf 'TEST ERROR: required command was not found: %s\n' \
+            "${command_name}") >&2 || :
         exit 127
     fi
 }
@@ -140,12 +143,14 @@ assert_status() {
     output=$("$@" 2>&1) || actual=$?
 
     if ((actual != expected)); then
-        printf 'FAIL: %s\n' "${label}" >&2
-        printf 'Expected status: %d\n' "${expected}" >&2
-        printf 'Actual status:   %d\n' "${actual}" >&2
-        printf 'Command:' >&2
-        printf ' %q' "$@" >&2
-        printf '\nOutput:\n%s\n' "${output}" >&2
+        (
+            printf 'FAIL: %s\n' "${label}"
+            printf 'Expected status: %d\n' "${expected}"
+            printf 'Actual status:   %d\n' "${actual}"
+            printf 'Command:'
+            printf ' %q' "$@"
+            printf '\nOutput:\n%s\n' "${output}"
+        ) >&2 || :
         exit 1
     fi
 
@@ -180,26 +185,28 @@ assert_status_split() {
     ASSERT_STDOUT=$(cat -- "${stdout_file}" 2>/dev/null) || stdout_status=$?
     ASSERT_STDERR=$(cat -- "${stderr_file}" 2>/dev/null) || stderr_status=$?
     if ((actual != expected)); then
-        printf 'FAIL: %s\n' "${label}" >&2
-        printf 'Expected status: %d\n' "${expected}" >&2
-        printf 'Actual status:   %d\n' "${actual}" >&2
-        printf 'Command:' >&2
-        printf ' %q' "$@" >&2
-        printf '\n' >&2
-        if ((stdout_status == 0)); then printf 'Stdout:\n%s\n' "${ASSERT_STDOUT}" >&2; fi
-        if ((stderr_status == 0)); then printf 'Stderr:\n%s\n' "${ASSERT_STDERR}" >&2; fi
+        (
+            printf 'FAIL: %s\n' "${label}"
+            printf 'Expected status: %d\n' "${expected}"
+            printf 'Actual status:   %d\n' "${actual}"
+            printf 'Command:'
+            printf ' %q' "$@"
+            printf '\n'
+            if ((stdout_status == 0)); then printf 'Stdout:\n%s\n' "${ASSERT_STDOUT}"; fi
+            if ((stderr_status == 0)); then printf 'Stderr:\n%s\n' "${ASSERT_STDERR}"; fi
+        ) >&2 || :
     fi
     # A failed read can produce partial data. Keep its status and discard
     # that stream before cleaning up, even if the worker also failed.
     if ((stdout_status != 0)); then
         ASSERT_STDOUT=''
-        printf 'TEST ERROR: %s: unable to read captured stdout (status %d, command status %d)\n' \
-            "${label}" "${stdout_status}" "${actual}" >&2
+        (printf 'TEST ERROR: %s: unable to read captured stdout (status %d, command status %d)\n' \
+            "${label}" "${stdout_status}" "${actual}") >&2 || :
     fi
     if ((stderr_status != 0)); then
         ASSERT_STDERR=''
-        printf 'TEST ERROR: %s: unable to read captured stderr (status %d, command status %d)\n' \
-            "${label}" "${stderr_status}" "${actual}" >&2
+        (printf 'TEST ERROR: %s: unable to read captured stderr (status %d, command status %d)\n' \
+            "${label}" "${stderr_status}" "${actual}") >&2 || :
     fi
     if ! rm -rf -- "${temporary_dir}"; then
         test_error "${label}: unable to remove output-capture directory: ${temporary_dir}"
@@ -217,8 +224,8 @@ assert_equals() {
 
     # The test builtin compares literal strings regardless of nocasematch.
     if builtin test "${actual}" != "${expected}"; then
-        printf 'FAIL: %s\nExpected: %s\nActual:   %s\n' \
-            "${label}" "${expected}" "${actual}" >&2
+        (printf 'FAIL: %s\nExpected: %s\nActual:   %s\n' \
+            "${label}" "${expected}" "${actual}") >&2 || :
         exit 1
     fi
 }
@@ -243,8 +250,8 @@ assert_text_contains() {
         || test_error "${label}: assert_text_contains requires a non-empty needle."
 
     if ! _text_contains_literal "${text}" "${needle}"; then
-        printf 'FAIL: %s\nMissing text: %s\nText:\n%s\n' \
-            "${label}" "${needle}" "${text}" >&2
+        (printf 'FAIL: %s\nMissing text: %s\nText:\n%s\n' \
+            "${label}" "${needle}" "${text}") >&2 || :
         exit 1
     fi
 }
@@ -260,8 +267,8 @@ assert_text_not_contains() {
         || test_error "${label}: assert_text_not_contains requires a non-empty needle."
 
     if _text_contains_literal "${text}" "${needle}"; then
-        printf 'FAIL: %s\nUnexpected text: %s\nText:\n%s\n' \
-            "${label}" "${needle}" "${text}" >&2
+        (printf 'FAIL: %s\nUnexpected text: %s\nText:\n%s\n' \
+            "${label}" "${needle}" "${text}") >&2 || :
         exit 1
     fi
 }
@@ -328,8 +335,8 @@ assert_file_contains() {
     case ${status} in
         0) ;;
         1)
-            printf 'FAIL: %s\nMissing text: %s\nFile: %s\n' \
-                "${label}" "${needle}" "${file}" >&2
+            (printf 'FAIL: %s\nMissing text: %s\nFile: %s\n' \
+                "${label}" "${needle}" "${file}") >&2 || :
             exit 1
             ;;
         *) test_error "${label}: literal search failed with status ${status}: ${file}" ;;
@@ -351,8 +358,8 @@ assert_file_not_contains() {
     _file_contains_literal "${file}" "${needle}" || status=$?
     case ${status} in
         0)
-            printf 'FAIL: %s\nUnexpected text: %s\nFile: %s\n' \
-                "${label}" "${needle}" "${file}" >&2
+            (printf 'FAIL: %s\nUnexpected text: %s\nFile: %s\n' \
+                "${label}" "${needle}" "${file}") >&2 || :
             exit 1
             ;;
         1) ;;
@@ -381,8 +388,8 @@ assert_file_has_line() {
     case ${status} in
         0) ;;
         1)
-            printf 'FAIL: %s\nExpected complete line: %s\nFile: %s\n' \
-                "${label}" "${expected}" "${file}" >&2
+            (printf 'FAIL: %s\nExpected complete line: %s\nFile: %s\n' \
+                "${label}" "${expected}" "${file}") >&2 || :
             exit 1
             ;;
         *) test_error "${label}: grep failed with status ${status}: ${file}" ;;
@@ -402,8 +409,8 @@ assert_file_has_no_line() {
     _file_has_exact_line "${file}" "${unexpected}" || status=$?
     case ${status} in
         0)
-            printf 'FAIL: %s\nUnexpected complete line: %s\nFile: %s\n' \
-                "${label}" "${unexpected}" "${file}" >&2
+            (printf 'FAIL: %s\nUnexpected complete line: %s\nFile: %s\n' \
+                "${label}" "${unexpected}" "${file}") >&2 || :
             exit 1
             ;;
         1) ;;

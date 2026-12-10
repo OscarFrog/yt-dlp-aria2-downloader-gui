@@ -57,31 +57,32 @@ class FixtureSafetyTests(unittest.TestCase):
             READY=str(self.base / "ready"),
         )
 
-    def shell(self, body, *, cwd=None, env=None, text=True):
+    def shell(self, body, *, cwd=None, env=None, text=True, errors=None):
         environment = self.environment.copy()
         environment.update(env or {})
         return subprocess.run(
             ["bash", "-c", "set -euo pipefail\n" + body],
-            cwd=cwd or self.checkout, env=environment, text=text,
+            cwd=cwd or self.checkout, env=environment, text=text, errors=errors,
             capture_output=True, timeout=15, check=False,
         )
 
     def root(self):
-        return Path(self.observed.read_text())
+        return Path(os.fsdecode(self.observed.read_bytes()))
 
     def test_real_progress_creates_media_inside_its_private_fixture(self):
         binary = self.base / 'ffmpeg-bin'
         binary.mkdir()
         encoder = binary / 'ffmpeg'
         encoder.write_text('''#!/usr/bin/python3 -I
+import json
 import os
 from pathlib import Path
 import sys
 
 target = Path(sys.argv[-1])
 parent = target.parent.lstat()
-with Path(os.environ['OBSERVED_ROOT']).open('x') as report:
-    print(target, parent.st_uid, parent.st_mode, target.exists(), sep='\\n', file=report)
+with Path(os.environ['OBSERVED_ROOT']).open('x', encoding='ascii') as report:
+    json.dump([os.fspath(target), parent.st_uid, parent.st_mode, target.exists()], report, ensure_ascii=True)
 print('injected FFmpeg fixture-creation failure', file=sys.stderr)
 sys.exit(72)
 ''')
@@ -94,13 +95,13 @@ sys.exit(72)
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 72, result.stderr)
         self.assertEqual(result.stderr, 'injected FFmpeg fixture-creation failure\n')
-        output, uid, mode, existed = self.observed.read_text().splitlines()
+        output, uid, mode, existed = json.loads(self.observed.read_bytes())
         target = Path(output)
         self.assertEqual(target.name, 'input.mp4')
         self.assertEqual(target.parent.parent, self.tmp)
-        self.assertEqual(int(uid), os.geteuid())
-        self.assertEqual(int(mode), stat.S_IFDIR | 0o700)
-        self.assertEqual(existed, 'False')
+        self.assertEqual(uid, os.geteuid())
+        self.assertEqual(mode, stat.S_IFDIR | 0o700)
+        self.assertIs(existed, False)
         self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_aria2_http_request_preserves_transfer_and_cleanup_errors(self):
@@ -1324,7 +1325,7 @@ printf '<%s>|<%s>\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
 """, env={'TMPDIR': str(captures), 'CASE': str(case), 'ERREXIT': option,
           'MISSING': ' ' + ' '.join(missing) + ' ', 'UNREADABLE': unreadable or '',
           'WORKER': str(worker), 'EXPECTED': str(expected),
-          'CLEANUP_FAILS': 'yes' if cleanup else 'no'})
+          'CLEANUP_FAILS': 'yes' if cleanup else 'no'}, errors='surrogateescape')
                     self.assertEqual((case / 'worker-status').read_text(), str(worker))
                     for channel in ('stdout', 'stderr'):
                         displaced = case / f'{channel}-displaced'
@@ -1347,7 +1348,7 @@ printf '<%s>|<%s>\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
                         self.assertIn(f'Expected status: {expected}\nActual status:   {worker}\n', result.stderr)
                     self.assertEqual('unable to remove output-capture directory' in result.stderr, cleanup)
                     self.assertEqual(result.stdout, '' if failures else '<>|<>\n')
-                    capture = Path((case / 'cleanup-path').read_text())
+                    capture = Path(os.fsdecode((case / 'cleanup-path').read_bytes()))
                     self.assertEqual(capture.parent, captures)
                     self.assertEqual(list(captures.iterdir()), [capture] if cleanup else [])
 
@@ -1379,7 +1380,7 @@ worker() {
 }
 assert_status_split 0 probe worker
 """, env={'BROKEN': broken})
-                read_path = Path(self.observed.read_text())
+                read_path = Path(os.fsdecode(self.observed.read_bytes()))
                 receipt = self.observed.with_suffix(f'.{broken}.streams').read_bytes().split(b'\0')
                 streams = (b'', b'payload of stderr') if broken == 'stdout' else (b'payload of stdout', b'')
                 self.assertEqual(receipt, [os.fsencode(read_path.parent), *streams, b''])
@@ -1417,10 +1418,10 @@ capture_witness() {
 assert_status_split 0 probe capture_witness
 printf '%s\n%s\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
 """, env={"COMMAND_STATUS": str(command_status), "CLEANUP_FAILS": "yes" if cleanup_fails else "no",
-          "CAPTURE_PATH": str(self.observed)})
+          "CAPTURE_PATH": str(self.observed)}, errors="surrogateescape")
                 expected = 2 if cleanup_fails else int(command_status != 0)
                 self.assertEqual(result.returncode, expected, result.stderr)
-                capture = Path(self.observed.read_text())
+                capture = Path(os.fsdecode(self.observed.read_bytes()))
                 self.assertEqual(capture.parent, self.tmp)
                 self.assertEqual(capture.exists(), cleanup_fails)
                 self.assertEqual("unable to remove output-capture directory" in result.stderr, cleanup_fails)
@@ -1437,15 +1438,19 @@ printf '%s\n%s\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
                     self.assertEqual(result.stderr, "")
 
     def test_owned_root_removes_nested_files_fifo_and_internal_symlink(self):
+        scratch = self.tmp / os.fsdecode(b"private-\r-\xff")
+        scratch.mkdir()
         result = self.shell(ADMIT_ROOT + """
 mkdir -p "${TEST_ROOT}/nested/deeper"
 printf fixture >"${TEST_ROOT}/nested/deeper/data"
 mkfifo "${TEST_ROOT}/pipe"
 ln -s "${FOREIGN}" "${TEST_ROOT}/external-link"
 chmod 777 "${TEST_ROOT}/nested"
-""")
+""", env={"TMPDIR": str(scratch)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.root().exists())
+        observed = self.root()
+        self.assertEqual(observed.parent, scratch)
+        self.assertEqual(list(scratch.iterdir()), [])
         self.assert_foreign_preserved()
 
     def test_replaced_root_is_preserved(self):
@@ -1707,7 +1712,7 @@ test_mock_gui_relative_xdg_fallback
                     self.assertTrue(sentinel.is_file(), "preexisting checkout sentinel was removed")
                     self.assertEqual(sentinel.read_bytes(), b"preexisting\x00data")
                     self.assertEqual(sentinel.stat().st_ino, inode)
-                probe_cwd = Path((self.base / "probe-cwd").read_text())
+                probe_cwd = Path(os.fsdecode((self.base / "probe-cwd").read_bytes()))
                 self.assertEqual(probe_cwd.parent, self.root())
                 self.assertFalse(self.root().exists())
                 self.assert_foreign_preserved()
