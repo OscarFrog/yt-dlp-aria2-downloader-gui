@@ -1086,6 +1086,26 @@ assert_readable_file() {
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
 
+    def test_literal_search_rejects_malformed_results_with_nocasematch(self):
+        data = self.base / 'fragment'
+        data.write_bytes(b'actual\nbytes')
+        for helper, needle, token in (('assert_file_contains', 'absent\nvalue', 'PRESENT'),
+                                      ('assert_file_not_contains', 'actual\nbytes', 'ABSENT')):
+            with self.subTest(helper=helper):
+                result = self.shell(r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+shopt -s nocasematch
+python3() {
+    printf 'fixture reader called\n' >&2
+    printf '%s\n' "${TOKEN}"
+}
+"${ASSERTION}" "${DATA}" "${NEEDLE}" probe
+""", env={'ASSERTION': helper, 'DATA': str(data), 'NEEDLE': needle, 'TOKEN': token})
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr, 'fixture reader called\n'
+                                 f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
+                self.assertEqual(result.returncode, 2)
+
     def test_blocked_zenity_receipt_requires_exact_signal_bytes(self):
         load = (
             'source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'

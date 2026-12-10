@@ -306,11 +306,10 @@ print('present' if found else 'absent')
 PY_LITERAL_FRAGMENT
     ) || return 2
 
-    case ${result} in
-        present) return 0 ;;
-        absent) return 1 ;;
-        *) return 2 ;;
-    esac
+    # Reader tokens remain case-sensitive when the caller enables nocasematch.
+    builtin test "${result}" = present && return 0
+    builtin test "${result}" = absent && return 1
+    return 2
 }
 
 # Require a readable file to contain a literal fragment.
