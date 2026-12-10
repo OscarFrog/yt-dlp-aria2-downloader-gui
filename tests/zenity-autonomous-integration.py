@@ -4695,7 +4695,10 @@ class TerminalVerdictTests(unittest.TestCase):
         except ValueError as error:
             rejection = dict(label=truncated[0], status=truncated[1].poll(),
                              expected=str(error) == 'The terminal witness models only SIGTERM here')
-            (root / 'harness-events.json').write_text(json.dumps([rejection]))
+            try:
+                (root / 'harness-events.json').write_text(json.dumps([rejection]))
+            except OSError as receipt_error:
+                raise error from receipt_error
             raise"""
         with tempfile.TemporaryDirectory(prefix='multi-signal-probe-') as temporary:
             directory = Path(temporary) / 'tests'

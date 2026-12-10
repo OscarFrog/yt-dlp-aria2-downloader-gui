@@ -509,11 +509,12 @@ else
     if (($#)); then
         printf '%s\0' "$@"
     fi >"${MOCK_ARG_LOG}"
-    if [[ -n ${MOCK_YTDLP_TRANSACTION_LOG:-} ]]; then
+    # Only the HLS CLI caller passes this private pair of POST logs.
+    if builtin test "${MOCK_ARG_LOG}" = "${MOCK_POST_CALL_LOG}.hls-cli/arguments.nul"; then
         # The engine exports its admitted, still-live transaction as TMPDIR.
         [[ -d ${TMPDIR} && ! -L ${TMPDIR} && -f ${TMPDIR}/transfer-plan.json \
             && ! -L ${TMPDIR}/transfer-plan.json && -s ${TMPDIR}/transfer-plan.json ]] || exit 65
-        printf '%s\0' "${TMPDIR}" >>"${MOCK_YTDLP_TRANSACTION_LOG}" || exit 74
+        printf '%s\0' "${TMPDIR}" >>"${MOCK_POST_CALL_LOG}.hls-cli/transactions.nul" || exit 74
     fi
 fi
 

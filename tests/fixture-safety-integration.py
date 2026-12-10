@@ -492,6 +492,37 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(receipt.read_bytes(), b'call\n')
                 self.assertEqual(capture.read_bytes(), expected)
 
+    def test_mock_post_writes_the_transaction_only_for_the_hls_cli_logs(self):
+        command = self.mock_ytdlp_command()
+        plan = self.tmp / 'transfer-plan.json'
+        plan.write_bytes(b'{}')
+        inherited = self.sentinel.read_bytes()
+        calls = self.base / 'post.calls'
+        private = self.base / 'post.calls.hls-cli'
+        private.mkdir(mode=0o700)
+        transaction = private / 'transactions.nul'
+        args = ['--load-info-json', str(plan)]
+        private_receipt = os.fsencode(self.tmp) + b'\0'
+        for capture, ambient, expected in ((self.base / 'ordinary.nul', True, b''),
+                                           (private / 'arguments.nul', True, private_receipt),
+                                           (private / 'arguments.nul', False, private_receipt)):
+            with self.subTest(dedicated=capture.parent == private, ambient=ambient):
+                self.sentinel.write_bytes(inherited)
+                transaction.write_bytes(b'')
+                calls.write_bytes(b'')
+                env = dict(PATH=os.defpath, LC_ALL='C', YTDLP_NO_PLUGINS='1', TMPDIR=str(self.tmp),
+                           MOCK_OUTPUT_DIR=str(self.output), MOCK_ARG_LOG=str(capture),
+                           MOCK_POST_CALL_LOG=str(calls), MOCK_PLAN_ARG_LOG=str(self.base / 'plan.nul'),
+                           MOCK_PLAN_CALL_LOG=str(self.base / 'plan.calls'))
+                if ambient:
+                    env['MOCK_YTDLP_TRANSACTION_LOG'] = str(self.sentinel)
+                result = subprocess.run([*command, *args], env=env, cwd=self.checkout, capture_output=True, timeout=5)
+                self.assertEqual((result.returncode, result.stderr), (0, b''))
+                self.assertEqual(calls.read_bytes(), b'call\n')
+                self.assertEqual(capture.read_bytes(), b'--load-info-json\0' + os.fsencode(plan) + b'\0')
+                self.assertEqual(self.sentinel.read_bytes(), inherited)
+                self.assertEqual(transaction.read_bytes(), expected)
+
     def test_mock_ffprobe_binds_sections_to_the_probe_option(self):
         factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
         marker = "<<'EOF_FFPROBE'\n"
