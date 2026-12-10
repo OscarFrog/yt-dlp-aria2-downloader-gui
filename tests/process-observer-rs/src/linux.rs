@@ -839,8 +839,8 @@ mod tests {
                 crate::tests::assert_error_detail(
                     &serialized,
                     "registered_group_sentinel",
-                    "registered_group_read",
-                    stage,
+                    EIO,
+                    Some(("registered_group_read", stage)),
                 );
             }
             for (expected, census, stat, member) in observed {

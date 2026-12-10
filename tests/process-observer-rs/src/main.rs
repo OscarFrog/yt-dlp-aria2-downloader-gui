@@ -211,7 +211,12 @@ mod tests {
     use super::*;
 
     // Check the actual JSON tree without putting a serialized response in argv.
-    pub(super) fn assert_error_detail(wire: &str, operation: &str, field: &str, expected: i32) {
+    pub(super) fn assert_error_detail(
+        wire: &str,
+        operation: &str,
+        errno: i32,
+        detail: Option<(&str, i32)>,
+    ) {
         use std::process::{Command, Stdio};
 
         const CHECK: &str = r#"
@@ -235,16 +240,21 @@ try:
     fields = {"errno", "operation", "phase", "pid", "tid", "start", "task_start", "source", sys.argv[1]}
     if set(packet["error"]) != fields or packet["error"]["operation"] != sys.argv[3]:
         sys.exit(65)
+    primary = packet["error"]["errno"]
+    if type(primary) is not int or primary != int(sys.argv[4]):
+        sys.exit(65)
     value = packet["error"][sys.argv[1]]
     if type(value) is not int or value != int(sys.argv[2]):
         sys.exit(65)
 except (ValueError, RecursionError):
     sys.exit(65)
 "#;
+        let (field, expected) = detail.unwrap_or(("errno", errno));
         let mut child = Command::new("/usr/bin/python3")
             .args(["-IB", "-c", CHECK, field])
             .arg(expected.to_string())
             .arg(operation)
+            .arg(errno.to_string())
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -261,7 +271,7 @@ except (ValueError, RecursionError):
         let status = status.expect("wait for the JSON checker");
         assert!(
             status.success(),
-            "invalid {operation} refusal or error.{field} for {expected}: {status}"
+            "invalid {operation} refusal or error.{field} for {expected}: {status} (primary errno {errno})"
         );
     }
 
@@ -269,7 +279,7 @@ except (ValueError, RecursionError):
         let wire = std::str::from_utf8(bytes).expect("UTF-8 refusal");
         let (packet, remainder) = wire.split_once('\n').expect("terminated refusal");
         assert!(remainder.is_empty(), "expected one response line");
-        assert_error_detail(packet, "close", "errno", 4);
+        assert_error_detail(packet, "close", 4, None);
     }
 
     #[derive(Default)]

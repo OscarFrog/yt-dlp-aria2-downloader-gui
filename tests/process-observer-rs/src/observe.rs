@@ -1121,8 +1121,8 @@ mod tests {
                         crate::tests::assert_error_detail(
                             &reply,
                             "inventory",
-                            "descendant_repoll_errno",
-                            EIO,
+                            errno,
+                            Some(("descendant_repoll_errno", EIO)),
                         );
                     }
                 }
