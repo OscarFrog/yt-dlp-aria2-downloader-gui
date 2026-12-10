@@ -573,12 +573,15 @@ fi
 [[ ${status} == 65 && ${result} == unpublished ]]
 """
         result = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=10, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-        self.assertEqual(result.stdout, b"")
+                                env={"PATH": os.defpath, "LC_ALL": "C"}, timeout=10, check=False)
+        self.assertTrue(result.returncode == 0, "the release caller did not preserve the refusal")
+        self.assertTrue(result.stdout == b"", "the release caller published a refused response on stdout")
         self.assertEqual(result.stderr.splitlines().count(b"fixture proof verifier wrote its response"), 1,
                          "proof verifier did not record the expected call")
-        self.assertIn(b"content-bound source qualification was refused", result.stderr)
+        refusal = b"content-bound source qualification was refused"
+        forged = b"forged-success"
+        self.assertTrue(refusal in result.stderr, "missing content qualification refusal")
+        self.assertFalse(forged in result.stderr, "the release caller copied refused content to stderr")
 
     def test_event_is_bounded_and_requires_canonical_pr(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -603,16 +606,41 @@ fi
                     CHECK.event_pull()
 
     def test_token_never_enters_arguments_or_error_output(self):
-        with patch.dict(os.environ, GH_TOKEN="fixture-secret-token"):
-            with patch.object(CHECK.subprocess, "Popen") as popen, patch.object(CHECK, "read_response", return_value=b"{}"):
-                process = popen.return_value
-                process.returncode = 0
-                self.assertEqual(CHECK.GitHub().get("actions/workflows/shell.yml"), {})
-                args, kwargs = popen.call_args
-                self.assertNotIn("fixture-secret-token", repr(args))
-                self.assertIn("GET", args[0])
-                self.assertEqual(kwargs["env"]["GH_TOKEN"], "fixture-secret-token")
-                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        token = "fixture-secret-token"
+        response_marker = "fixture-response-canary"
+        endpoint = "actions/workflows/shell.yml"
+
+        def finish_response(worker):
+            worker.returncode = status
+            return payload
+
+        with patch.dict(os.environ, {"GH_TOKEN": token}, clear=True):
+            for status, payload in ((0, b"{}"), (1, json.dumps({"detail": response_marker}).encode("ascii"))):
+                with self.subTest(status=status), patch.object(CHECK.subprocess, "Popen") as popen:
+                    process = popen.return_value
+                    process.returncode = None
+                    with patch.object(CHECK, "read_response", side_effect=finish_response) as read:
+                        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+                            if status == 0:
+                                self.assertTrue(CHECK.GitHub().get(endpoint) == {}, "unexpected metadata result")
+                            else:
+                                with self.assertRaises(CHECK.Refusal) as failure:
+                                    CHECK.GitHub().get(endpoint)
+                                message = str(failure.exception)
+                                self.assertTrue("metadata read failed" in message, "wrong metadata refusal")
+                                self.assertFalse(token in message or response_marker in message,
+                                                 "the refusal disclosed private data")
+                    errors = diagnostics.getvalue()
+                    self.assertFalse(token in errors or response_marker in errors, "private data reached stderr")
+                    self.assertEqual(popen.call_count, 1)
+                    self.assertEqual(read.call_count, 1)
+                    self.assertTrue(len(read.call_args.args) == 1 and read.call_args.args[0] is process
+                                    and not read.call_args.kwargs, "the reader received the wrong process")
+                    args, kwargs = popen.call_args
+                    self.assertFalse(token in repr(args), "a process argument disclosed the token")
+                    self.assertTrue("GET" in args[0], "the metadata request omitted GET")
+                    self.assertTrue(kwargs["env"]["GH_TOKEN"] == token, "missing child environment token")
+                    self.assertTrue(kwargs["stderr"] == subprocess.DEVNULL, "child stderr was not discarded")
 
     def test_api_timeout_or_cancellation_reaps_the_metadata_process_group(self):
         for error in (subprocess.TimeoutExpired("gh", 45), CHECK.Interrupted(15)):
