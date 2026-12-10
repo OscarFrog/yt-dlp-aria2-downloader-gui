@@ -5376,13 +5376,16 @@ while True: signal.pause()
                         self.assertEqual(stdout.splitlines().count(b'HLS fixture withheld consumer TERM'), 1,
                                          'HLS fixture did not withhold consumer TERM exactly once')
                     elif mode == 'published':
-                        self.assertEqual(str(failure), 'HLS cancellation published a successful result')
+                        self.assertTrue(str(failure) == 'HLS cancellation published a successful result',
+                                        'Unexpected HLS terminal refusal')
                         self.assertTrue(witness.result.is_file(), 'HLS fixture result was not published')
-                        self.assertEqual(witness.result.read_bytes(), b'unexpected successful publication')
+                        self.assertTrue(witness.result.read_bytes() == b'unexpected successful publication',
+                                        'Unexpected HLS publication payload')
                     else:
-                        self.assertEqual(str(failure), 'HLS cancellation reported a successful download')
-                        self.assertIn(b'Download completed successfully.', stdout.splitlines(),
-                                      'HLS fixture success message was not emitted')
+                        self.assertTrue(str(failure) == 'HLS cancellation reported a successful download',
+                                        'Unexpected HLS terminal refusal')
+                        self.assertTrue(b'Download completed successfully.' in stdout.splitlines(),
+                                        'HLS fixture success message was not emitted')
                 if mode == 'pipe':
                     engine_process, = process_holder
                     self.assertIs(type(failure), subprocess.TimeoutExpired)
@@ -5402,8 +5405,10 @@ while True: signal.pause()
                     engine_process, = process_holder
                     self.assertEqual(int((self.root / 'ready').read_text()), engine_process.pid)
                     self.assertEqual(engine_process.returncode, 143)
-                    self.assertIsInstance(failure, AssertionError)
-                    self.assertEqual(str(failure), 'HLS engine ended before an observed retry cancellation')
+                    self.assertTrue(isinstance(failure, AssertionError), 'Unexpected HLS premature failure type')
+                    self.assertTrue(str(failure) == 'HLS engine ended before an observed retry cancellation',
+                                    'Unexpected HLS terminal refusal')
+                    self.assertTrue(not observed, 'Premature HLS exit reported a cancellation')
                 if mode in ('detached', 'survivor', 'unforwarded', 'pipe'):
                     self.assertTrue(alive, 'negative control was rescued before its verdict')
                     self.assertTrue(preservation, 'live consumer lost fixture preservation')
