@@ -234,6 +234,10 @@ impl Dir {
         max: usize,
     ) -> Result<Vec<u8>> {
         let mut f = File::from(self.open(path, 0, open_op)?);
+        #[cfg(test)]
+        if path == c"stat" {
+            tests::STAT_OPENS.set(tests::STAT_OPENS.get() + 1);
+        }
         let mut bytes = Vec::new();
         let result = f
             .by_ref()
@@ -620,6 +624,11 @@ pub fn platform() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        // Count complete file acquisitions separately from partial reads of one open file.
+        pub(super) static STAT_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     #[test]
     fn stat_refusals_identify_the_field_without_disclosing_its_content() {
         let fields = [
@@ -802,10 +811,14 @@ mod tests {
             let mut observed = Vec::new();
             for (bytes, expected) in cases {
                 fs::write(&stat_path, bytes).unwrap();
+                STAT_OPENS.set(0);
                 let census = crate::command(&["SNAPSHOT"], root, &mut None).unwrap_err();
+                assert_eq!(STAT_OPENS.take(), 1, "SNAPSHOT stat opens");
                 let stat =
                     crate::command(&["STAT", &pid.to_string()], root, &mut None).unwrap_err();
+                assert_eq!(STAT_OPENS.take(), 1, "STAT stat opens");
                 let member = crate::observe::check_leaf_member(root, pid, || {}).unwrap_err();
+                assert_eq!(STAT_OPENS.take(), 1, "initial member stat opens");
                 observed.push((expected, census, stat, member));
             }
             fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
@@ -815,12 +828,14 @@ mod tests {
             for stage in 1..=3 {
                 fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
                 let count = std::cell::Cell::new(0);
+                STAT_OPENS.set(0);
                 let observed = crate::observe::check_leaf_member(root, pid, || {
                     count.set(count.get() + 1);
                     if count.get() == stage {
                         fs::write(&stat_path, record("-1", "-1", "0", pid)).unwrap();
                     }
                 });
+                assert_eq!(STAT_OPENS.take(), stage as u64, "staged member stat opens");
                 staged.push((stage, count.get(), observed.err()));
             }
             fs::remove_file(&stat_path).unwrap();

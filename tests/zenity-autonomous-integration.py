@@ -4563,12 +4563,12 @@ class TerminalVerdictTests(unittest.TestCase):
                         self.assertEqual(packet['child'], child)
 
     def test_terminal_fixture_refuses_to_turn_a_probe_into_termination(self):
-        source = DRIVER.read_text()
+        source = DRIVER.read_text(encoding='utf-8')
         call = 'process.send_signal(signal.SIGTERM)'
         self.assertIn(call, source)
         with tempfile.TemporaryDirectory(prefix='terminal-signal-') as temporary:
             target = Path(temporary) / DRIVER.name
-            target.write_text(source.replace(call, 'process.send_signal(0)'))
+            target.write_text(source.replace(call, 'process.send_signal(0)'), encoding='utf-8')
             result = self.run_terminal('zenity', 'clean', target)
         self.assert_terminal_verdict(result, False)
         refusals = [event for event in result['events'] if event['kind'] == 'unsupported-parent-signal']
@@ -4687,7 +4687,7 @@ class TerminalVerdictTests(unittest.TestCase):
 
     def test_multi_fixture_refuses_a_signal_probe_without_stopping_the_child(self):
         driver = PROJECT / 'tests/multi-instance-real.py'
-        original = driver.read_text()
+        original = driver.read_text(encoding='utf-8')
         call = '        truncated[1].send_signal(signal.SIGTERM)'
         self.assertEqual(original.count(call), 1)
         probe = """        try:
@@ -4701,19 +4701,19 @@ class TerminalVerdictTests(unittest.TestCase):
             directory = Path(temporary) / 'tests'
             directory.mkdir()
             target = directory / driver.name
-            target.write_text(original.replace(call, probe))
+            target.write_text(original.replace(call, probe), encoding='utf-8')
             (directory / 'process-observer.py').write_bytes((driver.parent / 'process-observer.py').read_bytes())
             result = self.run_terminal('multi', 'clean', target)
         self.assertEqual(result['events'], [dict(label='truncated-owner', status=None, expected=True)])
         self.assert_terminal_verdict(result, False)
 
     def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
-        source = DRIVER.read_text()
+        source = DRIVER.read_text(encoding='utf-8')
         call = "session.progress_action(label, 'cancel')"
         self.assertIn(call, source)
         with tempfile.TemporaryDirectory(prefix='terminal-action-') as temporary:
             target = Path(temporary) / DRIVER.name
-            target.write_text(source.replace(call, "session.progress_action(label, 'unknown-fixture-action')"))
+            target.write_text(source.replace(call, "session.progress_action(label, 'unknown-fixture-action')"), encoding='utf-8')
             result = self.run_terminal('zenity', 'clean', target)
         self.assert_terminal_verdict(result, False)
         refusals = [event for event in result['events'] if event['kind'] == 'unsupported-progress-action']
@@ -5316,7 +5316,7 @@ class TerminalVerdictTests(unittest.TestCase):
                     self.assertGreaterEqual(len(finals), 20)
 
     def test_terminal_verdict_mutations_are_detected_by_the_relevant_oracle(self):
-        original = DRIVER.read_text()
+        original = DRIVER.read_text(encoding='utf-8')
         changes = (
             ('omit-live', "live_residue = (state is not None and bool(state['live'])) or process.poll() is None",
              'live_residue = process.poll() is None', 'final-live', 'returncode'),
@@ -5345,7 +5345,7 @@ class TerminalVerdictTests(unittest.TestCase):
                 mutant = original.replace(before, after)
                 compile(mutant, '<terminal-mutant>', 'exec')
                 target = Path(temporary) / DRIVER.name
-                target.write_text(mutant)
+                target.write_text(mutant, encoding='utf-8')
                 result = self.run_terminal('zenity', case, target)
                 if name in ('omit-live', 'omit-url', 'error-as-success', 'missing-as-empty'):
                     # The missing local veto is caught by the independently reread saved evidence.
@@ -5367,7 +5367,7 @@ class TerminalVerdictTests(unittest.TestCase):
 
     def test_multi_mutations_preserve_the_real_exit_status_oracle(self):
         driver = PROJECT / 'tests/multi-instance-real.py'
-        original = driver.read_text()
+        original = driver.read_text(encoding='utf-8')
         observed = "            state = terminal_observation(obs.sample())\n        except BaseException as error:"
         changes = (
             ('omit-live', "            if state['live']:\n                qualification_failure(failures, 'terminal-live', label)",
@@ -5401,7 +5401,7 @@ class TerminalVerdictTests(unittest.TestCase):
                 directory = Path(temporary) / 'tests'
                 directory.mkdir()
                 target = directory / driver.name
-                target.write_text(mutant)
+                target.write_text(mutant, encoding='utf-8')
                 (directory / 'process-observer.py').write_bytes((PROJECT / 'tests/process-observer.py').read_bytes())
                 result = self.run_terminal('multi', case, target)
                 if oracle == 'returncode':
