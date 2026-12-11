@@ -42,7 +42,7 @@ impl Index {
     fn location(&mut self, span: Span) -> String {
         let range = span.byte_range();
         if range.start >= range.end || range.end > self.size - self.prefix_bytes {
-            self.error = Some("unavailable source coordinate");
+            self.error.get_or_insert("unavailable source coordinate");
             return String::new();
         }
         format!(
@@ -72,7 +72,7 @@ impl Index {
         if self.body.len() + line.len() > MAX_OUTPUT
             || self.counts.iter().sum::<usize>() >= MAX_RECORDS
         {
-            self.error = Some("syntax report exceeds its limit");
+            self.error.get_or_insert("syntax report exceeds its limit");
             return;
         }
         self.body.push_str(&line);
@@ -123,7 +123,8 @@ impl Index {
             }
             positions.push_str(&self.location(arg.span()));
             if self.error.is_some() || positions.len() > MAX_OUTPUT {
-                self.error = Some("invalid or oversized operand list");
+                self.error
+                    .get_or_insert("invalid or oversized operand list");
                 return;
             }
         }
@@ -222,7 +223,7 @@ impl<'ast> Visit<'ast> for Index {
         match node {
             Expr::Closure(c) => {
                 let Some(params) = c.or1_token.span().join(c.or2_token.span()) else {
-                    self.error = Some("unavailable closure coordinates");
+                    self.error.get_or_insert("unavailable closure coordinates");
                     return;
                 };
                 self.declaration("Closure", c.span(), None, Some(params), |s| {
@@ -380,5 +381,20 @@ mod tests {
         let callee = format!("{}:{}", start, start + "café".len());
         assert!(out.body.contains(&format!("\t{callee}\t-\t\n")));
         assert_eq!(collect("// empty\n").unwrap().counts, [0; 4]);
+    }
+
+    #[test]
+    fn keeps_first_error_when_visiting_later_arguments() {
+        let expression: Expr = syn::parse_str("g(1)").unwrap();
+        let mut index = Index::new(0, 4);
+        // Seed the open counter immediately below the real limit.
+        index.counts[1] = MAX_RECORDS - 1;
+        index.visit_expr(&expression);
+        assert!(index.error.is_none());
+        index.visit_expr(&expression);
+        assert_eq!(index.error, Some("syntax report exceeds its limit"));
+        index.visit_expr(&expression);
+        assert_eq!(index.error, Some("syntax report exceeds its limit"));
+        assert_eq!(index.counts[1], MAX_RECORDS);
     }
 }
