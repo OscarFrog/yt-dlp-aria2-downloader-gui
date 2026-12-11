@@ -159,6 +159,24 @@ class DialogSignal(BaseException):
         self.number = number
 
 
+class XErrorEvent(c.Structure):
+    _fields_ = [('type', c.c_int), ('display', c.c_void_p), ('resourceid', c.c_ulong),
+                ('serial', c.c_ulong), ('error_code', c.c_ubyte),
+                ('request_code', c.c_ubyte), ('minor_code', c.c_ubyte)]
+
+
+class WindowReadError(RuntimeError):
+    """Xlib reported an unsuccessful per-window reply."""
+
+
+class WindowChanged(RuntimeError):
+    """The dedicated client received BadWindow while reading this exact XID."""
+
+    def __init__(self, window, message):
+        super().__init__(message)
+        self.window = window
+
+
 class Display:
     def __init__(self):
         self.x = c.CDLL(ctypes.util.find_library('X11'))
@@ -189,6 +207,7 @@ class Display:
             'XKeysymToKeycode': ([c.c_void_p, c.c_ulong], c.c_ubyte),
             'XFlush': ([c.c_void_p], c.c_int),
             'XSync': ([c.c_void_p, c.c_int], c.c_int),
+            'XNextRequest': ([c.c_void_p], c.c_ulong),
             'XFree': ([c.c_void_p], c.c_int),
             'XCloseDisplay': ([c.c_void_p], c.c_int),
             'XGetImage': ([c.c_void_p, c.c_ulong, c.c_int, c.c_int, c.c_uint,
@@ -201,10 +220,13 @@ class Display:
             function.argtypes, function.restype = arguments, result
         self.xt.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
         self.errors = []
+        self.confirmed_window_errors = 0
         self.error_type = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)
 
-        def record_error(_display, _event):
-            self.errors.append('X11 request failed')
+        def record_error(connection, event):
+            # Xlib owns the event memory only during this callback.
+            details = XErrorEvent.from_buffer_copy(c.cast(event, c.POINTER(XErrorEvent)).contents)
+            self.errors.append((connection, details))
             return 0
 
         self.error_callback = self.error_type(record_error)
@@ -218,8 +240,8 @@ class Display:
 
     def synchronize(self):
         self.x.XSync(self.display, 0)
-        if self.errors:
-            raise RuntimeError(self.errors[0])
+        if len(self.errors) != self.confirmed_window_errors:
+            raise RuntimeError('X11 request failed')
 
     def wait_window(self, title):
         deadline = time.monotonic() + 15
@@ -232,27 +254,90 @@ class Display:
             time.sleep(.02)
         raise AssertionError(f'No mapped real Zenity window: {title}')
 
-    def mapped_windows(self):
+    def root_children(self):
         root = self.x.XDefaultRootWindow(self.display)
         actual_root, parent, count = c.c_ulong(), c.c_ulong(), c.c_uint()
         children = c.POINTER(c.c_ulong)()
-        if not self.x.XQueryTree(self.display, root, c.byref(actual_root), c.byref(parent),
-                                c.byref(children), c.byref(count)):
-            raise RuntimeError('Cannot enumerate the dedicated display')
-        rows = []
+        previous = len(self.errors)
         try:
-            for index in range(count.value):
-                attrs = Attributes()
-                window = children[index]
-                title = self.window_title(window)
-                if title is not None:
-                    if self.x.XGetWindowAttributes(self.display, window, c.byref(attrs)) and attrs.map_state == 2:
-                        rows.append(dict(window=window, title=title))
+            status = self.x.XQueryTree(self.display, root, c.byref(actual_root), c.byref(parent),
+                                       c.byref(children), c.byref(count))
+            self.x.XSync(self.display, 0)
+            if (not status or actual_root.value != root or parent.value or (count.value and not children)
+                    or len(self.errors) != previous):
+                raise RuntimeError('Cannot enumerate the dedicated display')
+            return tuple(children[:count.value]) if count.value else ()
         finally:
             if children:
                 self.x.XFree(children)
-        self.synchronize()
+
+    @contextmanager
+    def window_request(self, window, opcode):
+        previous = len(self.errors)
+        first = self.x.XNextRequest(self.display)
+        failure = None
+        try:
+            yield
+        except WindowReadError as error:
+            failure = error
+        try:
+            following = self.x.XNextRequest(self.display)
+            self.x.XSync(self.display, 0)
+        except Exception as secondary:
+            if failure is None:
+                raise
+            failure.add_note('Could not synchronize the unsuccessful window request')
+            raise failure from secondary
+        except BaseException as interrupted:
+            if failure is not None:
+                raise interrupted from failure
+            raise
+        observed = self.errors[previous:]
+        if observed and all(
+                connection == error.display == self.display and error.resourceid == window
+                and error.error_code == 3 and error.request_code == opcode and error.minor_code == 0
+                and first <= error.serial < following for connection, error in observed):
+            raise WindowChanged(window, str(failure) if failure else 'X11 request failed') from failure
+        if failure is not None:
+            raise failure
+        if observed:
+            raise RuntimeError('X11 request failed')
+
+    def mapped_rows(self, children):
+        rows = []
+        for window in children:
+            with self.window_request(window, 20):  # GetProperty, including the WM_NAME fallback.
+                title = self.window_title(window)
+            if title is not None:
+                attrs = Attributes()
+                with self.window_request(window, 3):  # GetWindowAttributes.
+                    if not self.x.XGetWindowAttributes(self.display, window, c.byref(attrs)):
+                        raise WindowReadError('Cannot inspect the qualification window')
+                if attrs.map_state == 2:
+                    rows.append(dict(window=window, title=title))
         return rows
+
+    def mapped_windows(self):
+        self.synchronize()
+        try:
+            return self.mapped_rows(self.root_children())
+        except WindowChanged as original:
+            # Accept the race only when the server omits that XID and every
+            # read of the new inventory succeeds. Keep the original error on failure.
+            confirmed = len(self.errors)
+            try:
+                children = self.root_children()
+                if original.window in children:
+                    raise RuntimeError('The failed window is still present in the dedicated display')
+                rows = self.mapped_rows(children)
+                self.x.XSync(self.display, 0)
+                if len(self.errors) != confirmed:
+                    raise RuntimeError('X11 request failed')
+            except Exception as secondary:
+                original.add_note('Could not establish a fresh complete window inventory')
+                raise original from secondary
+            self.confirmed_window_errors = confirmed
+            return rows
 
     def window_title(self, window):
         # GTK's legacy WM_NAME can use Latin-1. Read the bounded UTF-8 property
@@ -265,6 +350,8 @@ class Display:
                                           c.byref(actual), c.byref(fmt), c.byref(length),
                                           c.byref(remaining), c.byref(value))
         try:
+            if status == 1:  # Xlib received no successful GetProperty reply.
+                raise WindowReadError('Cannot read qualification window title')
             if status != 0:
                 raise RuntimeError('Cannot read qualification window title')
             if actual.value:

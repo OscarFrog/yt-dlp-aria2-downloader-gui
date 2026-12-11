@@ -2713,6 +2713,64 @@ class WindowTitleTests(unittest.TestCase):
         display.x.XFetchName.side_effect = legacy_read
         return display
 
+    def test_disappearing_window_requires_a_complete_fresh_inventory(self):
+        for case in ('gone', 'still-present', 'foreign', 'sync-failure'):
+            with self.subTest(case=case):
+                display = self.display()
+                display.display = 71
+                display.errors = []
+                display.confirmed_window_errors = 0
+                next_serial = 10
+                selected = []
+                read = display.x.XGetWindowProperty.side_effect
+                sync_failure = OSError(errno.EIO, 'injected sync failure')
+
+                def property_read(*args):
+                    nonlocal next_serial
+                    window = args[1]
+                    selected.append(window)
+                    serial = next_serial
+                    next_serial += 1
+                    if window != 11:
+                        return read(*args)
+                    error = ADAPTER.XErrorEvent()
+                    error.display, error.resourceid, error.serial = 71, 12 if case == 'foreign' else 11, serial
+                    error.error_code, error.request_code = 3, 20
+                    display.errors.append((71, error))
+                    return 1
+
+                def attributes(_display, _window, result):
+                    nonlocal next_serial
+                    next_serial += 1
+                    result._obj.map_state = 2
+                    return 1
+
+                def sync(_display, _discard):
+                    if case == 'sync-failure' and selected and selected[-1] == 11:
+                        raise sync_failure
+
+                display.x.XGetWindowProperty.side_effect = property_read
+                display.x.XGetWindowAttributes.side_effect = attributes
+                display.x.XNextRequest.side_effect = lambda _display: next_serial
+                display.x.XSync.side_effect = sync
+                fresh = (11,) if case == 'still-present' else (13,)
+                display.root_children = mock.Mock(side_effect=[(7, 11), fresh])
+                if case == 'gone':
+                    self.assertEqual(display.mapped_windows(), [dict(window=13, title='output 100% $ é')])
+                    self.assertEqual(selected, [7, 11, 13])
+                    self.assertEqual(display.confirmed_window_errors, 1)
+                else:
+                    expected = ADAPTER.WindowChanged if case == 'still-present' else ADAPTER.WindowReadError
+                    with self.assertRaises(expected) as observed:
+                        display.mapped_windows()
+                    self.assertEqual(str(observed.exception), 'Cannot read qualification window title')
+                    if case == 'sync-failure':
+                        self.assertIs(observed.exception.__cause__, sync_failure)
+                    self.assertEqual(selected, [7, 11])
+                    self.assertEqual(display.confirmed_window_errors, 0)
+                self.assertEqual(display.root_children.call_count, 2 if case in ('gone', 'still-present') else 1)
+                self.assertEqual(len(display.errors), 1)
+
     def test_multi_dialog_correlates_repeated_titles_and_preserves_missing_results(self):
         title = 'qualification:cycle0-C:question'
         with tempfile.TemporaryDirectory() as directory:
