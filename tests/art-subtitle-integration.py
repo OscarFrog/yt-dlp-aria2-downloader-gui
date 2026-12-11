@@ -214,7 +214,15 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(SUBS.parse_srt(b""), [])
 
     def test_byte_and_cue_bounds(self):
-        with self.assertRaisesRegex(SUBS.SubtitleError, "size limit"):
+        text = "WEBVTT\n\nNOTE é"
+        encoded = text.encode("utf-8")
+        with mock.patch.object(SUBS, "MAX_BYTES", len(encoded)):
+            for boundary, over in ((text, text + "x"), (encoded, encoded + b"x")):
+                with self.subTest(payload_type=type(boundary).__name__):
+                    self.assertEqual(SUBS.parse_webvtt(boundary)["cues"], [])
+                    with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle exceeds the size limit$"):
+                        SUBS.parse_webvtt(over)
+        with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle exceeds the size limit$"):
             SUBS.parse_webvtt(b"x" * (SUBS.MAX_BYTES + 1))
         with self.assertRaisesRegex(SUBS.SubtitleError, "zero byte"):
             SUBS.parse_webvtt(b"WEBVTT\n\n\0")
