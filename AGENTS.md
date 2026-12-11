@@ -337,11 +337,11 @@ and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
 `allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. The fixed `attest-push` and
-`attest-test-oracles` actions report local push evidence from the maintenance
-checkout for `fix/function-contracts` and `fix/test-oracle-verdicts`,
-respectively. Each action requires its own explicit review. `TESTING.md`
-describes their effective-environment checks. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. Each fixed push attestation
+reports local evidence from the maintenance checkout for its assigned branch
+and requires its own explicit review. The branch/action pairs and their
+effective-environment checks are documented in [TESTING.md](TESTING.md#version-coherence-and-release-preparation).
+Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

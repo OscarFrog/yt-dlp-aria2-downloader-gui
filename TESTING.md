@@ -687,6 +687,7 @@ use the fixed maintenance action for the exact branch.
 | --- | --- |
 | `fix/function-contracts` | `./scripts/git-inspect.sh attest-push` |
 | `fix/test-oracle-verdicts` | `./scripts/git-inspect.sh attest-test-oracles` |
+| `audit/tests-apres-fusion` | `./scripts/git-inspect.sh attest-test-audit` |
 
 Submit each action for explicit review before its first use on a real checkout.
 After approval, invoke it without additional arguments from the physical root
