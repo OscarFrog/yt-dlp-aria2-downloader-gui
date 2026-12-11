@@ -298,11 +298,12 @@ class ParserTests(unittest.TestCase):
             SUBS.normalize_fragments([first, first], [False, True])
 
     def test_proven_33_bit_wrap(self):
-        first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", SUBS.MPEGTS_WRAP - 90000, "00:00:00.000", "00:00:00.500", "before"))
+        wrap_ticks = 1 << 33
+        first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", wrap_ticks - 90000, "00:00:00.000", "00:00:00.500", "before"))
         second = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 90000, "00:00:00.000", "00:00:00.500", "after"))
         cues, timeline = SUBS.normalize_fragments([first, second])
         self.assertEqual(cues[1]["start_ms"] - cues[0]["start_ms"], 2000)
-        self.assertEqual(timeline["wrap_ticks"], SUBS.MPEGTS_WRAP)
+        self.assertEqual(timeline["wrap_ticks"], wrap_ticks)
 
     def test_extinf_durations_do_not_shift_cues(self):
         manifest = "#EXTM3U\n#EXTINF:1.222,\na.vtt\n#EXTINF:1,\nb.vtt\n#EXT-X-ENDLIST\n"
