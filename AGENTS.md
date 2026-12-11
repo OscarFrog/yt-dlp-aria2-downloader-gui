@@ -41,7 +41,10 @@ work already recorded. Choose the smallest next step that adds the missing
 evidence. For a small edit the diff and its focused check usually suffice.
 
 - Resume audits from the existing register. Use stable IDs and the caller/callee
-  index to find affected sites. Reuse earlier review while its assumptions about
+  index to find affected sites. For a registered candidate, use the
+  [batch register reader](TESTING.md#query-a-local-contract-register) for the
+  affected files. Use its source scan for changed Python declarations and calls.
+  Reuse earlier review while its assumptions about
   callers, dependencies, inputs and error paths still hold. Link shared evidence
   to each site it covers. For repeated calls, review the common contract once
   and record each site's arguments, result handling and exceptions. Keep body

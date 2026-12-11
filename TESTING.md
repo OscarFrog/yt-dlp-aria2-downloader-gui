@@ -190,6 +190,48 @@ cleanup after rescue separately whenever they affect the verdict.
 | Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
 | Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
 
+### Query a local contract register
+
+For changes covered by an existing audit register, query the affected files
+in one process. Obtain the expected SHA-256 from the register producer's
+trusted receipt. Use the full commit and tree from the tracked Git inspection
+helper for the clean candidate. From a separate reviewed checkout you can
+also query a register for another branch using that branch's verified IDs.
+
+```bash
+python3 -IB scripts/review-contracts.py query --register "$register" --sha256 "$digest" \
+    --commit "$commit" --tree "$tree" -- \
+    tests/fixture-safety-integration.py tests/hls-cancellation-witness.py
+```
+
+The default JSON contains counts per file. Add `--details` before `--` to
+export declaration IDs, signatures, recorded parameters, lexical owners,
+call expressions, operands and their recorded uses. The reader accepts the
+audit's standalone SQLite tables `meta`, `declarations` and `sites`. It
+checks the bytes, source identity and requested paths. A missing file index
+or incompatible register exits 65. An identical spelling can name different
+targets, and absent records can reflect a collector limitation. Source records
+provide starting points for the call contract review above.
+
+Use the diff for edits newer than the register, record changed and unresolved
+sites, and refresh the source index before attributing results to the new tree.
+Keep registers and detailed local evidence outside Git.
+
+On any branch, collect fresh Python syntax directly from the changed files:
+
+```bash
+python3 -IB scripts/review-contracts.py scan-python --details -- tests/fixture-safety-integration.py
+```
+
+This mode uses the native Python AST and records the digest of each input.
+Positions use one-based lines and zero-based UTF-8 byte columns with an
+exclusive end. Each call retains the callee and the source order of its
+arguments, including keyword and starred operands. Owners are lexical.
+Decorators, defaults and class bodies have their own execution semantics.
+Explicit returns, raises and yields have positions. Implicit exits, exceptions
+from callees, dynamic dispatch, shell fragments in strings and runtime values
+require separate evidence. Bash and Rust use the register query above.
+
 ## Python changes
 
 The production minimum is Fedora Python 3.15 with standard-library dependencies. Read

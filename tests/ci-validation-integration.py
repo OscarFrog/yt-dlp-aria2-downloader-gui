@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """yt-dlp-aria2-downloader-gui: tests/ci-validation-integration.py.
 
-Exercise source promotion and signing preflight against hostile GitHub metadata.
+Exercise source promotion, signing preflight and local audit-register evidence.
 Fixtures replace authenticated API reads; this suite never contacts GitHub.
 """
 
@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -3958,6 +3959,142 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
             'ffmpeg: 9.0.2-4.fc45',
         ):
             self.assertIn(expected, record)
+
+
+class ContractRegisterTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.database = Path(private.name) / "register.sqlite"
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.executescript("""
+                CREATE TABLE meta(cle TEXT, valeur TEXT);
+                CREATE TABLE declarations(fichier, id, langue, nature, qualifie, ligne,
+                                          colonne, fin, signature, parametres, compte);
+                CREATE TABLE sites(fichier, id, porteur, langue, nature, ligne, colonne,
+                                   cible_textuelle, operandes, usage, flux, auxiliaire, supplement);
+            """)
+            db.executemany("INSERT INTO meta VALUES (?, ?)", [("commit", HEAD), ("arbre", TREE)])
+            for name, lang in (("t.sh", "Bash"), ("t.py", "Python"), ("é.rs", "Rust")):
+                db.execute("INSERT INTO declarations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (name, name + "-d", lang, "function", "same", 1, 1, 3, "()", "[]", 1))
+                db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (name, name + "-s", name + "-d", lang, "call", 2, 1, "same",
+                            '["needle"]', "return", None, 0, 0))
+            db.execute("INSERT INTO sites(fichier, id) VALUES ('t.py', NULL)")
+            db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("t.py", "helper", "t.py-d", "Python", "callback", 3, 5, "same",
+                        '[]', None, None, 1, 0))
+            db.execute("INSERT INTO declarations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       ("é.rs", "embedded", "Python", "lambda", "nested", 3, 5, 3, "()", None, 0))
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+
+    def invoke(self, *files, digest=None, tree=TREE, details=False):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
+                   "--register", str(self.database), "--sha256", digest or self.digest,
+                   "--commit", HEAD, "--tree", tree]
+        if details:
+            command.append("--details")
+        return subprocess.run([*command, "--", *files], capture_output=True, timeout=10)
+
+    def test_batch_keeps_sites_separate_and_excludes_retired_rows(self):
+        names = ("t.py", "é.rs", "t.sh")
+        summary = self.invoke(*names)
+        self.assertEqual((summary.returncode, summary.stderr), (0, b""))
+        self.assertEqual(json.loads(summary.stdout)["files"],
+                         {name: {"indexed_declarations": 1, "additional_declarations": int(name == "é.rs"),
+                                 "ordinary_sites": 1, "auxiliary_sites": int(name == "t.py")} for name in names})
+        full = self.invoke(*names, details=True)
+        self.assertEqual((full.returncode, full.stderr), (0, b""))
+        report = json.loads(full.stdout)
+        self.assertEqual((report["schema"], report["commit"], report["tree"],
+                          report["register_sha256"], report["evidence"]),
+                         (1, HEAD, TREE, self.digest, "recorded-syntax"))
+        for name in names:
+            declaration = report["files"][name]["declarations"][0]
+            site = report["files"][name]["sites"][0]
+            self.assertEqual((declaration["id"], declaration["parametres"]), (name + "-d", []))
+            self.assertEqual((site["id"], site["porteur"], site["cible_textuelle"], site["operandes"],
+                              site["usage"], site["flux"]), (name + "-s", name + "-d", "same",
+                                                            ["needle"], "return", None))
+        self.assertEqual([x["compte"] for x in report["files"]["é.rs"]["declarations"]], [1, 0])
+        self.assertEqual([x["auxiliaire"] for x in report["files"]["t.py"]["sites"]], [0, 1])
+
+    def test_numeric_flags_require_integer_storage(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE sites SET auxiliaire = 1.0 WHERE id = 'helper'")
+            self.assertEqual(db.execute("SELECT typeof(auxiliaire) FROM sites WHERE id = 'helper'").fetchone(),
+                             ("real",))
+            db.commit()
+        digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        result = self.invoke("t.py", digest=digest)
+        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        self.assertIn(b"invalid counting flag", result.stderr)
+
+    def test_rejects_mismatches_and_partial_results(self):
+        cases = [
+            (("t.py",), {"digest": "a" * 64}, b"register digest mismatch"),
+            (("t.py",), {"tree": OTHER}, b"register commit or tree mismatch"),
+            (("t.py", "absent.rs"), {}, b"no inventory rows"),
+            (("t.py", "t.py"), {}, b"distinct repository paths"),
+            (("../t.py",), {}, b"repository-relative paths"),
+        ]
+        for files, options, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.invoke(*files, **options)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
+
+    def test_malformed_operands_are_refused_in_summary_and_detail(self):
+        for operands, flow, reason in (('[42]', None, b"invalid source operands"),
+                                       (42, None, b"invalid structured syntax"),
+                                       ('[]', '{"x":NaN}', b"invalid numeric value"),
+                                       ('[]', '{"x":1e999}', b"invalid numeric value")):
+            with contextlib.closing(sqlite3.connect(self.database)) as db:
+                db.execute("UPDATE sites SET operandes = ?, flux = ? WHERE fichier = ?", (operands, flow, "é.rs"))
+                db.commit()
+            digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+            for details in (False, True):
+                with self.subTest(operands=operands, flow=flow, details=details):
+                    result = self.invoke("t.py", "é.rs", digest=digest, details=details)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+                    self.assertIn(reason, result.stderr)
+
+    def test_source_scan_keeps_operands_and_exits_without_executing_code(self):
+        source = ("raise RuntimeError('must never execute')\n"
+                  "def rôle(f, *args, **kw):\n"
+                  "    return f(label='é', *args, **kw)\n"
+                  "alias = lambda: rôle(None)\n")
+        root = self.database.parent
+        path = root / "probe.py"
+        path.write_text(source, encoding="utf-8")
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+                   "scan-python", "--details", "--"]
+        result = subprocess.run([*command, "probe.py"], cwd=root, capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        row = json.loads(result.stdout)["files"]["probe.py"]
+        self.assertEqual(row["sha256"], hashlib.sha256(source.encode()).hexdigest())
+        self.assertEqual((row["declaration_count"], row["site_count"], row["explicit_exit_count"]), (2, 3, 2))
+        function, closure = row["declarations"]
+        self.assertEqual((function["name"], function["parameters"], closure["kind"]), ("rôle", "f, *args, **kw", "Lambda"))
+        self.assertEqual([(x["owner"], x["kind"]) for x in row["exits"]],
+                         [(None, "Raise"), (function["id"], "Return")])
+        target = next(x for x in row["sites"] if x["owner"] == function["id"])
+        line = source.splitlines()[2].encode()
+        self.assertEqual([line[start:end].decode() for _, start, _, end in
+                          (arg["span"] for arg in target["operands"])], ["label='é'", "*args", "**kw"])
+        self.assertEqual([x["kind"] for x in target["operands"]], ["keyword", "star", "double-star"])
+        self.assertEqual(row["sites"][-1]["owner"], closure["id"])
+
+        (root / "broken.py").write_text("def incomplete(", encoding="utf-8")
+        (root / "linked.py").symlink_to(path)
+        for invalid, reason in (("broken.py", b"cannot read or export"), ("linked.py", b"regular Python source"),
+                                ("absent.rs", b"regular Python source")):
+            with self.subTest(path=invalid):
+                refused = subprocess.run([*command, "probe.py", invalid], cwd=root, capture_output=True, timeout=10)
+                self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                self.assertIn(reason, refused.stderr)
 
 
 if __name__ == "__main__":

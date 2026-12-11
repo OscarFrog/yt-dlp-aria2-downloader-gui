@@ -156,6 +156,7 @@ PYTHON_FILES=(
     scripts/prepare-source-version.py
     scripts/ci-validation.py
     scripts/ci-validation-diagnostics.py
+    scripts/review-contracts.py
     scripts/verify-source-archive.py
     tests/ci-validation-integration.py
     tests/source-archive-integration.py
