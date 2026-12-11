@@ -342,23 +342,24 @@ class PushAttestationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, "Fixture Git command failed")
         return result.stdout
 
-    def attest(self, *extra, cwd=None, environment=None):
+    def attest(self, *extra, action="attest-push", cwd=None, environment=None):
         try:
             return subprocess.run(
-                [str(self.helper), "attest-push", *extra], cwd=cwd or self.repo,
+                [str(self.helper), action, *extra], cwd=cwd or self.repo,
                 env=self.env if environment is None else environment, capture_output=True, timeout=15,
             )
         except subprocess.TimeoutExpired as error:
             raise subprocess.TimeoutExpired("fixture push attestation", error.timeout) from None
 
-    def assert_receipt(self):
-        result = self.attest()
+    def assert_receipt(self, *, action="attest-push", branch=None):
+        result = self.attest(action=action)
         self.assertEqual(result.returncode, 0, "Push attestation did not produce a receipt")
         self.assertTrue(result.stderr == b"", "Successful push attestation wrote to stderr")
         receipt = json.loads(result.stdout)
         self.assertIs(type(receipt["schema_version"]), int)
         expected = {
-            "schema_version": 1, "checkout": str(self.repo), "branch": self.branch, "repository": self.repository,
+            "schema_version": 1, "checkout": str(self.repo), "branch": self.branch if branch is None else branch,
+            "repository": self.repository,
             "remote": "origin", "transport": "https",
             "commit": self.git("rev-parse", "HEAD").decode().strip(),
             "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
@@ -366,9 +367,9 @@ class PushAttestationTests(unittest.TestCase):
         }
         self.assertTrue(receipt == expected, "Unexpected push attestation receipt values")
 
-    def assert_refusal(self, *extra, cwd=None, environment=None, reason=b"Error:"):
-        result = self.attest(*extra, cwd=cwd, environment=environment)
-        self.assertGreater(result.returncode, 0)
+    def assert_refusal(self, *extra, action="attest-push", cwd=None, environment=None, reason=b"Error:", status=65):
+        result = self.attest(*extra, action=action, cwd=cwd, environment=environment)
+        self.assertEqual(result.returncode, status)
         self.assertTrue(result.stdout == b"", "Refused push attestation wrote to stdout")
         self.assertTrue(result.stderr.startswith(reason), "Unexpected push attestation refusal category")
         self.assertTrue(self.sentinel.encode() not in result.stderr, "Private marker in push attestation refusal")
@@ -378,7 +379,7 @@ class PushAttestationTests(unittest.TestCase):
 
     def test_checkout_branch_and_argument_boundary(self):
         self.assert_receipt()
-        self.assert_refusal(self.sentinel, reason=b"Usage:")
+        self.assert_refusal(self.sentinel, reason=b"Usage:", status=2)
         self.assert_refusal(cwd=self.repo / "scripts")
         self.git("switch", "-c", self.sentinel)
         self.assert_refusal()
@@ -389,6 +390,35 @@ class PushAttestationTests(unittest.TestCase):
         self.assert_receipt()
         (self.repo / ".git").rename(self.root / "fixture-metadata")
         self.assert_refusal()
+
+    def test_oracle_action_requires_its_fixed_branch(self):
+        action = "attest-test-oracles"
+        branch = "fix/test-oracle-verdicts"
+        mismatch = b"Error: Candidate checkout or branch does not match the assigned push.\n"
+        self.assert_refusal(action=action, reason=mismatch)
+        self.git("switch", "-c", branch)
+        self.assert_receipt(action=action, branch=branch)
+        self.assert_refusal(reason=mismatch)
+        self.assert_refusal(self.sentinel, action=action, reason=b"Usage:", status=2)
+        self.assert_refusal(action=action, cwd=self.repo / "scripts",
+                            reason=b"Error: push attestation requires the candidate checkout root.\n")
+        for other in ("main", self.sentinel):
+            with self.subTest(branch=other):
+                self.git("switch", "-c", other)
+                self.assert_refusal(action=action, reason=mismatch)
+        self.git("switch", "--detach")
+        self.assert_refusal(action=action, reason=b"Error: Git could not read version-check metadata.")
+
+    def test_oracle_action_checks_the_destination_and_tracked_hook(self):
+        action = "attest-test-oracles"
+        branch = "fix/test-oracle-verdicts"
+        self.git("switch", "-c", branch)
+        self.assert_receipt(action=action, branch=branch)
+        self.git("remote", "set-url", "origin", self.other)
+        self.assert_refusal(action=action, reason=b"Error: A unique canonical GitHub HTTPS destination is required.\n")
+        self.git("remote", "set-url", "origin", self.canonical)
+        self.hook.write_bytes(self.hook.read_bytes() + b"\n# changed in fixture\n")
+        self.assert_refusal(action=action, reason=b"Error: The installed hook does not match its tracked contents.\n")
 
     def test_fetch_and_push_must_identify_one_canonical_destination(self):
         self.assert_receipt()

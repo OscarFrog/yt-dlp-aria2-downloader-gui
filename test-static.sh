@@ -716,6 +716,7 @@ print(len(matched_rules))
 assert_codex_rules_are_conservative() {
     local rules_file="${SCRIPT_DIR}/.codex/rules/default.rules"
     local allow_count=''
+    local attestation_action=''
     local first_line=''
     local required_fragment=''
     local -a required_fragments=(
@@ -768,7 +769,7 @@ assert_codex_rules_are_conservative() {
         'git commit -m update' \
         'Codex direct-git prompt examples contain git commit'
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
-        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
+        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles' \
         'Codex inspection helper exposes only fixed actions'
     # shellcheck disable=SC2016 # The helper variable is matched as literal source.
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
@@ -815,10 +816,12 @@ assert_codex_rules_are_conservative() {
         "${SCRIPT_DIR}/scripts/git-inspect.sh" summary --output=/tmp/unused
     assert_status 2 'Codex history rejects caller-provided Git arguments' \
         "${SCRIPT_DIR}/scripts/git-inspect.sh" log HEAD
-    assert_status 2 'Push attestation rejects a caller-provided remote' \
-        "${SCRIPT_DIR}/scripts/git-inspect.sh" attest-push unexpected
-    assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
-        "${ASSERT_OUTPUT}" 'Push attestation rejects extra arguments at the usage check'
+    for attestation_action in attest-push attest-test-oracles; do
+        assert_status 2 "${attestation_action} rejects a caller-provided remote" \
+            "${SCRIPT_DIR}/scripts/git-inspect.sh" "${attestation_action}" unexpected
+        assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles' \
+            "${ASSERT_OUTPUT}" "${attestation_action} rejects extra arguments at the usage check"
+    done
 
     if command -v codex >/dev/null 2>&1 \
         && codex execpolicy check --help >/dev/null 2>&1; then
