@@ -4403,7 +4403,9 @@ os._exit(0)
                         try:
                             exec(compile(code, filename, 'exec'), {})
                         except SystemExit as result:
-                            verdict = result.code
+                            verdict = 0 if result.code is None else result.code
+                            self.assertTrue(isinstance(verdict, int) and verdict in (0, 1),
+                                            'group predicate returned an unexpected exit status')
                         else:
                             self.fail('production group predicate did not exit')
 
