@@ -1551,15 +1551,30 @@ assert_status_split 0 probe worker
         for command_status, cleanup_fails in ((0, False), (17, False), (0, True), (17, True)):
             with self.subTest(command_status=command_status, cleanup_fails=cleanup_fails):
                 self.observed.unlink(missing_ok=True)
+                evidence = self.base / f"capture-evidence-{command_status}-{cleanup_fails}"
+                evidence.mkdir()
                 result = self.shell(r"""
 source "${SOURCE_ROOT}/tests/lib/assert.sh"
 rm() {
     [[ $# == 3 && $1 == -rf && $2 == -- && $3 == "${TMPDIR}"/tmp.* ]] || exit 89
-    printf '%s' "$3" >"${CAPTURE_PATH}"
+    printf '%s' "$3" >"${CAPTURE_PATH}" || return 89
+    # Compare the live worker's two file descriptions with the operand before removal.
+    printf '%s\0%s\0' "$3/stdout" "$3/stderr" >"${EVIDENCE}/cleanup-paths" || return 90
+    cmp -s -- "${EVIDENCE}/worker-paths" "${EVIDENCE}/cleanup-paths" || return 90
+    [[ -d $3 && ! -L $3 && -f $3/stdout && ! -L $3/stdout && -f $3/stderr && ! -L $3/stderr ]] || return 90
+    LC_ALL=C stat -c '%d:%i' -- "$3/stdout" "$3/stderr" >"${EVIDENCE}/cleanup-ids" 2>/dev/null || return 90
+    cmp -s -- "${EVIDENCE}/worker-ids" "${EVIDENCE}/cleanup-ids" || return 90
+    LC_ALL=C stat --printf='%d:%i' -- "$3" >"${EVIDENCE}/directory-id" 2>/dev/null || return 90
+    printf 'bound\n' >"${EVIDENCE}/bound" || return 90
     if [[ ${CLEANUP_FAILS} == yes ]]; then return 73; fi
     command rm "$@"
 }
 capture_witness() {
+    local worker_pid=${BASHPID}
+    local -a descriptors=("/proc/${worker_pid}/fd/1" "/proc/${worker_pid}/fd/2")
+    [[ -f ${descriptors[0]} && -f ${descriptors[1]} && ! ${descriptors[0]} -ef ${descriptors[1]} ]] || return 90
+    readlink -z -- "${descriptors[@]}" >"${EVIDENCE}/worker-paths" 2>/dev/null || return 90
+    LC_ALL=C stat -Lc '%d:%i' -- "${descriptors[@]}" >"${EVIDENCE}/worker-ids" 2>/dev/null || return 90
     printf 'stdout witness\n'
     printf 'stderr witness\n' >&2
     return "${COMMAND_STATUS}"
@@ -1567,12 +1582,29 @@ capture_witness() {
 assert_status_split 0 probe capture_witness
 printf '%s\n%s\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
 """, env={"COMMAND_STATUS": str(command_status), "CLEANUP_FAILS": "yes" if cleanup_fails else "no",
-          "CAPTURE_PATH": str(self.observed)}, errors="surrogateescape")
+          "CAPTURE_PATH": str(self.observed), "EVIDENCE": str(evidence)}, errors="surrogateescape")
                 expected = 2 if cleanup_fails else int(command_status != 0)
+                try:
+                    bound = (evidence / "bound").read_bytes()
+                except FileNotFoundError:
+                    bound = b""
+                except OSError:
+                    raise self.failureException("Cannot inspect the capture binding") from None
+                self.assertTrue(bound == b"bound\n",
+                                f"Cannot authenticate the cleanup operand against the worker capture (shell status {result.returncode})")
                 self.assertEqual(result.returncode, expected, result.stderr)
                 capture = Path(os.fsdecode(self.observed.read_bytes()))
                 self.assertEqual(capture.parent, self.tmp)
-                self.assertEqual(capture.exists(), cleanup_fails)
+                try:
+                    if cleanup_fails:
+                        current = capture.lstat()
+                        observed_id = f"{current.st_dev}:{current.st_ino}".encode("ascii")
+                        self.assertTrue(stat.S_ISDIR(current.st_mode) and (evidence / "directory-id").read_bytes() == observed_id,
+                                        "Capture directory changed after the cleanup refusal")
+                    else:
+                        self.assertTrue(capture.name not in os.listdir(self.tmp), "Capture entry survived cleanup")
+                except OSError:
+                    raise self.failureException("Cannot inspect the capture cleanup result") from None
                 self.assertEqual("unable to remove output-capture directory" in result.stderr, cleanup_fails)
                 if command_status:
                     self.assertIn("Expected status: 0", result.stderr)
