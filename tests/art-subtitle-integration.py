@@ -99,10 +99,21 @@ class ParserTests(unittest.TestCase):
 
     def test_hls_readers_retain_distinct_segment_limits(self):
         def manifest(count):
-            return "#EXTM3U\n" + "part.vtt\n" * count + "#EXT-X-ENDLIST\n"
+            segments = (f"part-{index}.vtt\n" for index in range(count))
+            return "#EXTM3U\n" + "".join(segments) + "#EXT-X-ENDLIST\n"
+
+        seen = set()
+
+        def fetch_segment(url, _headers, _limit):
+            seen.add(url)
+            return b"WEBVTT\n\n"
 
         source = {"url": "https://example.invalid/list", "hls_media_playlist_data": manifest(128)}
-        self.assertTrue(TRACKS.subtitle_content(source, lambda *_: b"WEBVTT\n\n"))
+        identity = TRACKS.subtitle_content(source, fetch_segment)
+        expected = {f"https://example.invalid/part-{index}.vtt" for index in range(128)}
+        self.assertTrue(seen == expected, "Expected every segment at the 128-segment limit")
+        self.assertTrue(isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{64}", identity),
+                        "Expected a SHA-256 subtitle content identity")
         source["hls_media_playlist_data"] = manifest(129)
         fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
         with self.assertRaises(TRACKS.ArteError):
