@@ -1631,7 +1631,7 @@ if REAL_TOOLS:
             else:
                 shutil.rmtree(cls.root)
 
-        def run_scenario(self, preset: str, audio_count: int, texts: list[str]) -> Path:
+        def run_scenario(self, preset: str, audio_languages: tuple[str, ...], texts: list[str]) -> Path:
             directory = self.root / preset
             directory.mkdir(mode=0o700)
             result = self.root / f"{preset}.result"
@@ -1669,7 +1669,9 @@ if REAL_TOOLS:
             self.assertEqual(list(directory.iterdir()), [final], "Successful assembly left source components in the destination")
             probe = json.loads(command(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(final)]).stdout)
             videos, audios, subtitles = MEDIA.content_streams(probe)
-            self.assertEqual((len(videos), len(audios), len(subtitles)), (1, audio_count, len(texts)))
+            self.assertEqual((len(videos), len(audios), len(subtitles)), (1, len(audio_languages), len(texts)))
+            self.assertTrue(sorted(stream["tags"]["language"] for stream in audios) == sorted(audio_languages),
+                            "Published audio languages differ from the selected tracks")
             self.assertEqual(videos[0]["codec_name"], "h264")
             self.assertEqual(MEDIA.Decimal(videos[0]["start_time"]), MEDIA.Decimal("5.000"))
             self.assertTrue(all(stream["codec_name"] == "aac" for stream in audios))
@@ -1749,6 +1751,8 @@ if REAL_TOOLS:
             for text in texts:
                 self.assertEqual(sum(text in value for value in observed_texts), 1, (text, observed_texts))
             self.assertEqual(sum(stream["disposition"].get("default", 0) for stream in audios), 1)
+            self.assertTrue(any(stream["tags"]["language"] == "jpn" and stream["disposition"].get("default") == 1
+                                for stream in audios), "The original Japanese audio must be the default")
             self.assertNotIn("PRIVATE EXTRACTION", json.dumps(probe))
             requests = RequestHandler.requests[start_requests:]
             self.assertFalse(any(host.startswith("localhost:")
@@ -1830,7 +1834,7 @@ if REAL_TOOLS:
             self.source_prefix = "/long-gop"
             try:
                 write_json(self.seed, metadata)
-                final = self.run_scenario("long-gop", 1, ["FRENCH COMPLETE DIALOGUE"])
+                final = self.run_scenario("long-gop", ("jpn",), ["FRENCH COMPLETE DIALOGUE"])
             finally:
                 self.seed.write_bytes(original_seed)
             source = long_web / "video" / "index.m3u8"
@@ -1961,7 +1965,7 @@ if REAL_TOOLS:
                     MEDIA.compare_clocks([current], {str(current["index"]): invalid}, [original], {str(original["index"]): before})
 
         def test_original_with_complete_french(self) -> None:
-            final = self.run_scenario("original-fr", 1, ["FRENCH COMPLETE DIALOGUE"])
+            final = self.run_scenario("original-fr", ("jpn",), ["FRENCH COMPLETE DIALOGUE"])
             probe = json.loads(command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(final)]).stdout)
             _, audio, subtitles = MEDIA.content_streams(probe)
             self.assertEqual(audio[0]["tags"]["language"], "jpn")
@@ -1970,7 +1974,7 @@ if REAL_TOOLS:
             self.assertEqual(subtitles[0]["disposition"]["forced"], 0)
 
         def test_all_admissible_tracks(self) -> None:
-            final = self.run_scenario("all", 3, ["FRENCH COMPLETE DIALOGUE", "FRENCH FORCED SIGN",
+            final = self.run_scenario("all", ("jpn", "fra", "deu"), ["FRENCH COMPLETE DIALOGUE", "FRENCH FORCED SIGN",
                                                    "GERMAN COMPLETE DIALOGUE", "GERMAN FORCED SIGN"])
             probe = json.loads(command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(final)]).stdout)
             _, audio, subtitles = MEDIA.content_streams(probe)
@@ -1987,13 +1991,13 @@ if REAL_TOOLS:
             self.assertEqual(hashlib.sha256(final.read_bytes()).hexdigest(), digest)
 
         def test_audio_without_subtitles(self) -> None:
-            self.run_scenario("custom-none", 1, [])
+            self.run_scenario("custom-none", ("jpn",), [])
 
         def test_all_audio_without_subtitle_requests(self) -> None:
-            self.run_scenario("all-none", 3, [])
+            self.run_scenario("all-none", ("jpn", "fra", "deu"), [])
 
         def test_automatic_audio_without_subtitle_requests(self) -> None:
-            self.run_scenario("auto-none", 1, [])
+            self.run_scenario("auto-none", ("jpn",), [])
 
         def test_selected_audio_unavailable_never_falls_back_to_excluded(self) -> None:
             directory = self.root / "unavailable"
