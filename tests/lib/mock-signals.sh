@@ -1509,18 +1509,20 @@ close_mock_pre_env_custody() {
     return "${failed}"
 }
 
+# Redirect R and G in the shell that owns the coprocess FD. Only the writer
+# subshell may receive SIGPIPE when the keeper closes its input.
 capture_mock_pre_env_child() {
     local target=$2 launching_parent=${BASHPID} held=''
     if IFS= read -r -t "${pre_env_launch_budget}" -u "${pre_env_reader}" held && [[ ${held} == anchored ]]; then
         pre_env_ticket=''
         pre_env_proc_fd="${pre_env_keeper}:${pre_env_address}"
         if read_mock_pre_env_result pre_env_identity --capture "${target}" 0 "${launching_parent}" 0 0 launch /dev/null \
-            && printf G >&"${pre_env_writer}"; then
+            && { (printf G); } >&"${pre_env_writer}"; then
             printf -v "$1" '%s' "${pre_env_identity%%:*}"
             return 0
         fi
     fi
-    close_mock_pre_env_custody || printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close' >&2
+    close_mock_pre_env_custody || (printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close') >&2 || :
     return 65
 }
 
@@ -1532,7 +1534,7 @@ read_mock_pre_env_result() {
     local destination=$1 answer='' status=0
     local +x pre_env_query=''
     shift
-    printf R >&"${pre_env_writer}" && IFS= read -r -t 1 -u "${pre_env_reader}" pre_env_query || return 65
+    { (printf R); } >&"${pre_env_writer}" && IFS= read -r -t 1 -u "${pre_env_reader}" pre_env_query || return 65
     [[ ${pre_env_query} =~ ^[0-9a-f]{64}$ ]] || return 65
     answer=$(run_mock_pre_env_observer "$@") || status=$?
     if [[ -n ${destination} ]]; then
@@ -3670,6 +3672,7 @@ test_mock_signal_cli_pre_env_registration() {
     local elapsed_milliseconds first_handler_returned_marker mode runtime_signal_log signal_finished_at
     local observer_status _ signal_started_at kernel_version
     local parent_pid=${BASHPID}
+    local registration_path
     local -a registration_leftovers=()
     local -a session_modes=(false true)
 
@@ -3745,8 +3748,10 @@ test_mock_signal_cli_pre_env_registration() {
         )
         shopt -u nullglob
         if ((${#registration_leftovers[@]} != 0)); then
-            printf 'Registration file left after pre-env %s SIGINT: %s\n' \
-                "${mode}" "${registration_leftovers[@]}" >&2
+            for registration_path in "${registration_leftovers[@]}"; do
+                (printf 'Registration file left after pre-env %s SIGINT: %s\n' \
+                    "${mode}" "${registration_path}") >&2 || :
+            done
             fail "Pre-env ${mode} SIGINT left registration files."
         fi
     done
@@ -3827,8 +3832,10 @@ test_mock_signal_cli_pre_env_registration() {
         )
         shopt -u nullglob
         if ((${#registration_leftovers[@]} != 0)); then
-            printf 'Registration file left after pre-env escalation %s: %s\n' \
-                "${mode}" "${registration_leftovers[@]}" >&2
+            for registration_path in "${registration_leftovers[@]}"; do
+                (printf 'Registration file left after pre-env escalation %s: %s\n' \
+                    "${mode}" "${registration_path}") >&2 || :
+            done
             fail "Pre-env escalation ${mode} left registration files."
         fi
         assert_no_test_processes \
