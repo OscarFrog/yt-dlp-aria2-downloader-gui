@@ -1616,19 +1616,22 @@ class AdapterFailureTests(unittest.TestCase):
                         if mode == 'accepted':
                             self.assertIs(CHECK.launch_gui(environment, log, admission), process)
                         else:
-                            with self.assertRaises((ValueError, OSError)) as caught:
+                            with self.assertRaises(Exception) as caught:
                                 CHECK.launch_gui(environment, log, admission)
                             if mode == 'bad-ack-and-close':
-                                self.assertIsInstance(caught.exception, ValueError)
-                                self.assertEqual(str(caught.exception), 'GUI did not acknowledge cgroup admission')
+                                self.assertTrue(isinstance(caught.exception, ValueError), 'Expected a GUI admission refusal')
+                                self.assertTrue(str(caught.exception) == 'GUI did not acknowledge cgroup admission',
+                                                'Unexpected GUI admission refusal')
                             else:
-                                self.assertIs(caught.exception, first if mode.startswith('spawn') else close_error)
+                                expected = first if mode.startswith('spawn') else close_error
+                                self.assertTrue(caught.exception is expected, 'Unexpected primary GUI admission failure')
                             if mode in ('spawn-and-close', 'bad-ack-and-close'):
                                 side = 'write' if mode == 'spawn-and-close' else 'read'
-                                self.assertEqual(caught.exception.__notes__,
-                                                 [f'GUI admission {side} close also failed (errno {errno.EIO}).'])
+                                self.assertTrue(getattr(caught.exception, '__notes__', ()) ==
+                                                [f'GUI admission {side} close also failed (errno {errno.EIO}).'],
+                                                'Unexpected GUI admission cleanup diagnostic')
                             if mode == 'write-close-and-kill':
-                                self.assertIs(caught.exception.__cause__, kill_error)
+                                self.assertTrue(caught.exception.__cause__ is kill_error, 'Unexpected GUI admission kill failure')
                     launched.assert_called_once()
                     self.assertCountEqual(closes, (reader, writer))
                     for fd in ends:
