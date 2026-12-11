@@ -313,13 +313,21 @@ source "$0"
             self.assertEqual(result.stderr, 'injected HLS setup failure\n')
             self.assertEqual(list(Path(scratch).iterdir()), [])
 
+    def assert_sentinel_preserved(self, path, identity, expected):
+        try:
+            current = path.lstat()
+            self.assertTrue(
+                stat.S_ISREG(current.st_mode) and os.path.samestat(current, identity),
+                "Sentinel entry changed",
+            )
+            with path.open("rb") as stream:
+                content = stream.read(len(expected) + 1)
+        except OSError:
+            raise self.failureException("Cannot inspect the sentinel") from None
+        self.assertTrue(content == expected, "Sentinel content changed")
+
     def assert_foreign_preserved(self):
-        self.assertEqual(self.sentinel.read_bytes(), b"unrelated data\x00\xff\n")
-        current = self.sentinel.stat()
-        self.assertEqual(
-            (current.st_dev, current.st_ino),
-            (self.sentinel_identity.st_dev, self.sentinel_identity.st_ino),
-        )
+        self.assert_sentinel_preserved(self.sentinel, self.sentinel_identity, b"unrelated data\x00\xff\n")
 
     def assert_refused(self, result, status=70):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
@@ -1888,17 +1896,15 @@ test_mock_gui_relative_xdg_fallback
             path.mkdir()
             sentinel = path / "sentinel"
             sentinel.write_bytes(b"preexisting\x00data")
-            historical.append((sentinel, sentinel.stat().st_ino))
+            historical.append((sentinel, sentinel.stat()))
         alternate = self.base / "alternate-cwd"
         alternate.mkdir()
         for cwd in (self.checkout, alternate):
             with self.subTest(cwd=cwd.name):
                 result = self.relative_probe(cwd=cwd)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for sentinel, inode in historical:
-                    self.assertTrue(sentinel.is_file(), "preexisting checkout sentinel was removed")
-                    self.assertEqual(sentinel.read_bytes(), b"preexisting\x00data")
-                    self.assertEqual(sentinel.stat().st_ino, inode)
+                for sentinel, identity in historical:
+                    self.assert_sentinel_preserved(sentinel, identity, b"preexisting\x00data")
                 probe_cwd = Path(os.fsdecode((self.base / "probe-cwd").read_bytes()))
                 root = self.root()
                 self.assertTrue(probe_cwd.parent == root, "Unexpected probe working directory")
