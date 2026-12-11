@@ -905,14 +905,14 @@ set -euo pipefail
 
 case ${1:-} in
 --version)
-    [[ ${LC_ALL:-} == C ]] || { printf 'aria2 versión localizada\n'; exit 65; }
+    [[ ${LC_ALL:-} == C ]] || { (printf 'aria2 versión localizada\n') || :; exit 65; }
     printf 'aria2 version %s\n' "${MOCK_ARIA2_VERSION:-1.37.0}"
     if [[ -n ${MOCK_ARIA2_TLS_LIBRARY:-} ]]; then
         printf 'Libraries: %s\n' "${MOCK_ARIA2_TLS_LIBRARY}"
     fi
     ;;
 --help=#all)
-    [[ ${LC_ALL:-} == C ]] || { printf 'ayuda aria2 localizada\n'; exit 65; }
+    [[ ${LC_ALL:-} == C ]] || { (printf 'ayuda aria2 localizada\n') || :; exit 65; }
     printf '%s\n' \
         '--file-allocation=<METHOD>' \
         '--no-conf[=true|false]' \
@@ -949,8 +949,8 @@ case ${1:-} in
     fi
 
     if [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]; then
-        printf '%s\n' \
-            'Simulated aria2 failure for https://secret.example/private.' >&2
+        (printf '%s\n' \
+            'Simulated aria2 failure for https://secret.example/private.' >&2) || :
         exit "${MOCK_ARIA2_EXIT_STATUS}"
     fi
 
@@ -975,7 +975,7 @@ case ${1:-} in
     done
 
     if [[ -z ${input_file} ]]; then
-        printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2
+        (printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2) || :
         exit 64
     fi
     input_directory=${input_file%/*}
@@ -984,17 +984,17 @@ case ${1:-} in
     # including for a plan with no cookies. An empty option cannot exercise it.
     if [[ ! -f ${cookie_file} || -L ${cookie_file} || -L ${input_directory}/cookies.txt ||
         ! ${cookie_file} -ef ${input_directory}/cookies.txt ]]; then
-        printf 'Missing or unsafe private aria2 cookie file.\n' >&2
+        (printf 'Missing or unsafe private aria2 cookie file.\n' >&2) || :
         exit 69
     fi
     cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
     if [[ ${cookie_mode} != 600 ]]; then
-        printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2
+        (printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2) || :
         exit 69
     fi
 
     if [[ -z ${download_dir} ]]; then
-        printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2
+        (printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2) || :
         exit 64
     fi
 
@@ -1087,7 +1087,7 @@ while True:
     pin_aria2_replacement() {
         [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] || return 0
         if ! ln -PT -- "$1" "${MOCK_ARIA2_REPLACEMENT_IDENTITIES}.$2" 2>/dev/null; then
-            printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2
+            (printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2) || :
             return 74
         fi
     }
@@ -1117,7 +1117,7 @@ while True:
         if ! replacement_records=$(LC_ALL=C stat --printf='%d:%i\n' -- "${replaced_files[@]}" 2>/dev/null) \
             || ! mapfile -t replacement_ids <<<"${replacement_records}" \
             || ! printf '%s\0' "${replacement_ids[@]}" 2>/dev/null >>"${MOCK_ARIA2_REPLACEMENT_IDENTITIES}"; then
-            printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2
+            (printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2) || :
             exit 74
         fi
     fi

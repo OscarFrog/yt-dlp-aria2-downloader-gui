@@ -455,6 +455,81 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                     ('post-processing progress', ('--skip-download',), b'YTDLP_POSTPROCESS|', '.postprocess-ready'))
         self.check_mock_marker_timeouts('YTDLP', branches)
 
+    def test_mock_aria2_preserves_explicit_refusals_when_reporting_fails(self):
+        command = self.mock_downloader_command('ARIA2')
+        plan = self.tmp / 'aria2.input'
+        plan.touch()
+        cookie = self.tmp / 'cookies.txt'
+        cookie.touch(mode=0o600)
+        plan_arg, cookie_arg = f'--input-file={plan}', f'--load-cookies={cookie}'
+        # Each control reaches a distinct explicit refusal before the broken-stream variants.
+        cases = (
+            ('version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
+            ('help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
+            ('injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
+            ('input', ['--fixture'], 64, 'stderr', b'Unexpected aria2c mock invocation: missing input file.'),
+            ('cookie', [plan_arg], 69, 'stderr', b'Missing or unsafe private aria2 cookie file.'),
+            ('mode', [plan_arg, cookie_arg], 69, 'stderr', b'Unsafe private aria2 cookie-file mode: 644'),
+            ('dir', [plan_arg, cookie_arg], 64, 'stderr', b'Unexpected aria2c mock invocation: missing download directory.'),
+            ('pin', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot hold the private aria2 replacement.'),
+            ('record', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot record the private aria2 replacement identity.'),
+        )
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.close(reader)
+        with open('/dev/full', 'wb', buffering=0) as full:
+            for case, args, expected, stream, message in cases:
+                cookie.chmod(0o644 if case == 'mode' else 0o600)
+                env = dict(PATH=os.defpath, LC_ALL='C.UTF-8' if stream == 'stdout' else 'C',
+                           MOCK_ARIA2_ARG_LOG=str(self.tmp / 'args'))
+                if case == 'injected':
+                    env['MOCK_ARIA2_EXIT_STATUS'] = str(expected)
+                nominal = None
+                for sink, handle in (('normal', subprocess.PIPE), ('full', full), ('broken', writer)):
+                    with self.subTest(case=case, sink=sink), tempfile.TemporaryFile(dir=self.tmp) as trace:
+                        if case in ('pin', 'record'):
+                            identity = self.tmp / f'{case}-{sink}'
+                            held = identity.with_suffix('.aria2.input')
+                            plan.write_bytes(b'')
+                            if case == 'pin':
+                                held.write_bytes(b'existing')
+                            else:
+                                identity.mkdir()
+                            env.update(MOCK_ARIA2_REPLACEMENT_IDENTITIES=str(identity),
+                                       MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT='1')
+                        out = handle if stream == 'stdout' else subprocess.PIPE
+                        err = handle if stream == 'stderr' else subprocess.PIPE
+                        # The same diagnostic branch must be reached even when its output cannot be observed.
+                        env['BASH_XTRACEFD'] = str(trace.fileno())
+                        result = subprocess.run([command[0], '-x', *command[1:], *args], env=env, cwd=self.tmp,
+                                                timeout=5, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                                pass_fds=(trace.fileno(),))
+                        trace.seek(0)
+                        reached = [line.lstrip(b'+') for line in trace if line.lstrip(b'+').startswith(b' printf ')]
+                        self.assertTrue(reached, 'aria2 mock did not attempt to report its refusal')
+                        # Only the record case includes a runtime inode in the preceding printf.
+                        compared = reached[-1:] if case == 'record' else reached
+                        self.assertEqual(result.returncode, expected)
+                        if case in ('pin', 'record'):
+                            # Replacement is refused after the first progress record and before completion.
+                            self.assertEqual(result.stdout, b'\r[#a1b2c3 4.0MiB/10.0MiB(40%) CN:8 DL:1.00MiB ETA:6s]\r')
+                        if case == 'pin':
+                            self.assertEqual((plan.read_bytes(), held.read_bytes()), (b'', b'existing'))
+                        elif case == 'record':
+                            self.assertTrue(plan.samefile(held))
+                            self.assertEqual(plan.read_bytes(), b'foreign aria2 input replacement\n')
+                        intact = result.stderr if stream == 'stdout' else result.stdout
+                        self.assertFalse(message in intact, 'aria2 mock leaked its refusal to the other stream')
+                        if sink == 'normal':
+                            self.assertTrue(getattr(result, stream) == message + b'\n',
+                                            'aria2 mock did not report the expected refusal')
+                            if case not in ('pin', 'record'):
+                                self.assertTrue(intact == b'', 'aria2 mock reported data on the wrong stream')
+                            nominal = compared
+                        else:
+                            self.assertTrue(nominal is not None and compared == nominal,
+                                            'aria2 mock took a different diagnostic path')
+
     def test_mock_aria2_timeout_preserves_its_status_when_stderr_fails(self):
         plan = self.tmp / 'aria2.input'
         plan.write_bytes(b'')

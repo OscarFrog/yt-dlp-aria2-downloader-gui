@@ -639,8 +639,15 @@ else:
         native = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:03.000", "repeat")
         self.prepare_hls([first, second], native, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
-        self.assertFalse(reference["tracks"][0]["native_cues_exact"])
-        self.assertEqual(len(reference["tracks"][0]["cues"]), 2)
+        track = reference["tracks"][0]
+        self.assertFalse(track["native_cues_exact"])
+        expected = [
+            {"start_ms": 1000, "end_ms": 2000, "text": "repeat"},
+            {"start_ms": 2000, "end_ms": 3000, "text": "repeat"},
+        ]
+        self.assertTrue(track["cues"] == expected, "The raw reference lost a subtitle interval")
+        prepared = SUBS.parse_srt(Path(track["path"]).read_bytes())
+        self.assertTrue(prepared == expected, "The prepared SRT lost a subtitle interval")
 
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")

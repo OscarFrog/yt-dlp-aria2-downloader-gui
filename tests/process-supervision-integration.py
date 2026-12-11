@@ -2679,6 +2679,30 @@ def hls_witness_refusal(error):
     return f'HLS witness refused {kind} errno={number} at ' + (','.join(locations[-6:]) or 'unavailable')
 
 
+def hls_snapshot_diagnostic(header, line):
+    """Read only the native observer's adjacent public snapshot note from the child traceback."""
+    if len(line) > 256 or not line.startswith(b'{"snapshot_failure":'):
+        return None
+    match = re.fullmatch(rb'hls_process_observer\.ObservationError: \[Errno ([1-9][0-9]{0,3})\] '
+                         rb'Incomplete process observation', header)
+    if not match:
+        return None
+    try:
+        packet = json.loads(line)
+        if set(packet) != {'snapshot_failure'}:
+            return None
+        public = observer.copy_diagnostic(packet['snapshot_failure'])
+        # The producer's compact JSON round trip also rejects duplicate or unconsumed fields.
+        if (json.dumps(packet, separators=(',', ':')).encode('ascii') != line
+                or public['complete'] is not True or public['errno'] != int(match[1])
+                or public['operation'] in observer._REGISTERED_GROUP):
+            return None
+    except (ValueError, KeyError, TypeError):
+        return None
+    return (f"observed child snapshot errno={public['errno']} operation={public['operation']} "
+            f"phase={public['phase']} source={public['source']}")
+
+
 def check_isolated_hls_control(result):
     """Admit a completed positive witness and keep child diagnostics private."""
     if result.returncode == 0:
@@ -2688,7 +2712,18 @@ def check_isolated_hls_control(result):
 
     locations = []
     refusal = None
+    snapshot = None
+    conflicting_snapshots = False
+    previous = b''
     for line in result.stderr.splitlines():
+        if not conflicting_snapshots:
+            candidate = hls_snapshot_diagnostic(previous, line)
+            if snapshot is not None and candidate is not None and candidate != snapshot:
+                conflicting_snapshots = True
+                snapshot = None
+            elif candidate is not None:
+                snapshot = candidate
+        previous = line
         safe = re.fullmatch(
             rb'AssertionError: (HLS witness refused (?:assertion|permission|timeout|other) errno=([0-9]{1,4}) at '
             rb'(?:unavailable|(?:test|witness|observer|capture):[1-9][0-9]{0,5}'
@@ -2700,6 +2735,8 @@ def check_isolated_hls_control(result):
             locations.append(f'{HLS_FRAME_SOURCES[frame[1]]}:{int(frame[2])}')
     where = ', '.join(locations[-6:]) or 'unavailable'
     detail = f', {refusal}' if refusal is not None else ''
+    if snapshot is not None:
+        detail += ', ' + snapshot
     raise AssertionError(f'isolated HLS positive control exited {result.returncode}, frames {where}{detail}')
 
 
@@ -5624,6 +5661,31 @@ while True: signal.pause()
                       b'  File "/private/fixture", line 99, in secret\nPRIVATE_FIXTURE\n')
         with self.assertRaisesRegex(AssertionError, '^isolated HLS positive control exited 1, frames capture:34$'):
             check_isolated_hls_control(subprocess.CompletedProcess([], 1, marker, diagnostic))
+
+        header = b'hls_process_observer.ObservationError: [Errno 5] Incomplete process observation'
+        packet = dict(schema=3, complete=True, errno=5, operation='stat_group', phase='query', source='unknown')
+        def note(detail):
+            return json.dumps({'snapshot_failure': detail}, separators=(',', ':')).encode('ascii')
+        public = 'observed child snapshot errno=5 operation=stat_group phase=query source=unknown'
+        for first, line, expected in (
+                (header, note(packet), ', ' + public),
+                (header.replace(b'Errno 5', b'Errno 2'), note(packet), ''),
+                (b'UnrelatedError: PRIVATE_SENTINEL', note(packet), ''),
+                (header, note(dict(packet, pid=12345)), ''),
+                (header, note(dict(packet, operation='PRIVATE_SENTINEL')), ''),
+                (header, note(dict(packet, operation='registered_group_syntax', phase='attribution', source='registered')), ''),
+                (header, note(packet).replace(b'"errno":5', b'"errno":2,"errno":5'), '')):
+            with self.subTest(expected=bool(expected)), self.assertRaises(AssertionError) as rejected:
+                check_isolated_hls_control(subprocess.CompletedProcess([], 1, marker, first + b'\n' + line))
+            self.assertEqual(str(rejected.exception), 'isolated HLS positive control exited 1, frames unavailable' + expected)
+
+        distinct = header + b'\n' + note(dict(packet, operation='stat_start'))
+        failure = header + b'\n' + note(packet) + b'\nDuring handling of the above exception:\n' + distinct
+        with self.assertRaises(AssertionError) as ambiguous:
+            check_isolated_hls_control(subprocess.CompletedProcess([], 1, marker, failure))
+        self.assertEqual(str(ambiguous.exception), 'isolated HLS positive control exited 1, frames unavailable')
+
+
 
     def test_hls_child_failure_retains_both_foreign_observations_before_rescue(self):
         process = mock.Mock()
