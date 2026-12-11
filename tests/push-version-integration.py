@@ -335,36 +335,43 @@ class PushAttestationTests(unittest.TestCase):
         self.git("commit", "--no-gpg-sign", "-m", "Fixture")
 
     def git(self, *args):
-        result = subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        try:
+            result = subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired("fixture Git command", error.timeout) from None
+        self.assertEqual(result.returncode, 0, "Fixture Git command failed")
         return result.stdout
 
     def attest(self, *extra, cwd=None, environment=None):
-        return subprocess.run(
-            [str(self.helper), "attest-push", *extra], cwd=cwd or self.repo,
-            env=self.env if environment is None else environment, capture_output=True, timeout=15,
-        )
+        try:
+            return subprocess.run(
+                [str(self.helper), "attest-push", *extra], cwd=cwd or self.repo,
+                env=self.env if environment is None else environment, capture_output=True, timeout=15,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired("fixture push attestation", error.timeout) from None
 
     def assert_receipt(self):
         result = self.attest()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.returncode, 0, "Push attestation did not produce a receipt")
+        self.assertTrue(result.stderr == b"", "Successful push attestation wrote to stderr")
         receipt = json.loads(result.stdout)
         self.assertIs(type(receipt["schema_version"]), int)
-        self.assertEqual(receipt, {
+        expected = {
             "schema_version": 1, "checkout": str(self.repo), "branch": self.branch, "repository": self.repository,
             "remote": "origin", "transport": "https",
             "commit": self.git("rev-parse", "HEAD").decode().strip(),
             "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
             "hook_sha256": hashlib.sha256((PROJECT / ".githooks/pre-push").read_bytes()).hexdigest(),
-        })
+        }
+        self.assertTrue(receipt == expected, "Unexpected push attestation receipt values")
 
     def assert_refusal(self, *extra, cwd=None, environment=None, reason=b"Error:"):
         result = self.attest(*extra, cwd=cwd, environment=environment)
         self.assertGreater(result.returncode, 0)
-        self.assertEqual(result.stdout, b"")
-        self.assertTrue(result.stderr.startswith(reason), result.stderr)
-        self.assertNotIn(self.sentinel.encode(), result.stderr)
+        self.assertTrue(result.stdout == b"", "Refused push attestation wrote to stdout")
+        self.assertTrue(result.stderr.startswith(reason), "Unexpected push attestation refusal category")
+        self.assertTrue(self.sentinel.encode() not in result.stderr, "Private marker in push attestation refusal")
 
     def test_receipt_binds_current_checkout_branch_commit_tree_and_hook(self):
         self.assert_receipt()
@@ -385,11 +392,14 @@ class PushAttestationTests(unittest.TestCase):
 
     def test_fetch_and_push_must_identify_one_canonical_destination(self):
         self.assert_receipt()
-        for url in (f"https://github.com/{self.sentinel}/yt-dlp-aria2-downloader-gui.git",
-                    f"https://github.com/OscarFrog/{self.sentinel}.git",
-                    f"https://{self.sentinel}.invalid/{self.repository}.git",
-                    f"https://{self.sentinel}@github.com/{self.repository}.git"):
-            with self.subTest(url=url):
+        destinations = (
+            ("owner", f"https://github.com/{self.sentinel}/yt-dlp-aria2-downloader-gui.git"),
+            ("repository", f"https://github.com/OscarFrog/{self.sentinel}.git"),
+            ("host", f"https://{self.sentinel}.invalid/{self.repository}.git"),
+            ("userinfo", f"https://{self.sentinel}@github.com/{self.repository}.git"),
+        )
+        for category, url in destinations:
+            with self.subTest(category=category):
                 self.git("remote", "set-url", "origin", url)
                 self.assert_refusal(reason=b"Error: A unique canonical GitHub HTTPS destination is required.")
         self.git("remote", "set-url", "origin", self.canonical)
@@ -415,8 +425,8 @@ class PushAttestationTests(unittest.TestCase):
                     self.git("config", scope, key, self.canonical)
                     # get-url expands the rule locally and opens no transport.
                     options = ("--push",) if rule == "pushInsteadOf" else ()
-                    self.assertEqual(self.git("remote", "get-url", *options, "origin").decode().strip(),
-                                     self.other)
+                    effective = self.git("remote", "get-url", *options, "origin").decode().strip()
+                    self.assertTrue(effective == self.other, "Unexpected effective Git destination")
                     self.assert_refusal()
                     self.git("config", scope, "--unset", key)
         self.assert_receipt()
