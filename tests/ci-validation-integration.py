@@ -3233,26 +3233,24 @@ class PassiveDiagnosticsTests(unittest.TestCase):
 
     def test_open_log_descriptors_preserve_late_data_after_unlink(self):
         helper = self.helper
-        with tempfile.TemporaryDirectory() as temporary:
-            diagnostics, logs = self.directories(Path(temporary))
-            helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
-                self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
-                with (logs / "mock-gui-state.log").open("ab") as producer:
-                    for name in helper.LOG_NAMES:
-                        (logs / name).unlink()
-                    logs.rmdir()
-                    producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
-                    producer.flush()
-                    sample = reader.sample()["mock-gui-state.log"]
-                    self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
-                                                        "failure-diagnostic-present"])
-                    self.assertNotIn("secret-token", json.dumps(sample))
-            finally:
-                reader.close()
-                os.close(directory)
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        diagnostics, logs = self.directories(Path(temporary))
+        helper.publish(str(diagnostics), str(logs))
+        directory = helper.private_directory(str(diagnostics))
+        self.addCleanup(os.close, directory)
+        reader = helper.LogReader(directory)
+        self.addCleanup(reader.close)
+        self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
+        with (logs / "mock-gui-state.log").open("ab") as producer:
+            for name in helper.LOG_NAMES:
+                (logs / name).unlink()
+            logs.rmdir()
+            producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
+            producer.flush()
+            sample = reader.sample()["mock-gui-state.log"]
+            self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
+                                                "failure-diagnostic-present"])
+            self.assertNotIn("secret-token", json.dumps(sample))
 
     def test_refuses_unsafe_paths_rendezvous_and_log_files_without_blocking(self):
         helper = self.helper
