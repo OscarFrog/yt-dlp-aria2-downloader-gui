@@ -574,8 +574,14 @@ else:
 
     def test_no_subtitle_selection_needs_no_ffmpeg(self):
         self.plan, self.expected = sample_plan(with_subtitles=False)
-        reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg="/nonexistent/ffmpeg")
-        self.assertEqual(reference["tracks"], [])
+        unavailable = FileNotFoundError(errno.ENOENT, "fixture executable is unavailable")
+        with (mock.patch.object(SUBS, "ffmpeg_capability", wraps=SUBS.ffmpeg_capability) as capability,
+              mock.patch.object(subprocess, "Popen", side_effect=unavailable) as launch):
+            reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg="/nonexistent/ffmpeg")
+        self.assertFalse(capability.called, "empty subtitle selection ran a capability probe")
+        self.assertFalse(launch.called, "empty subtitle selection attempted a subprocess")
+        tracks = reference["tracks"]
+        self.assertTrue(isinstance(tracks, list) and not tracks, "empty subtitle selection returned an invalid track list")
 
     def prepare_hls(self, fragment_payloads, native_payload, manifest):
         source = self.plan["requested_subtitles"]["fr"]
