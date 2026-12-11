@@ -1049,22 +1049,26 @@ class EvidenceTests(unittest.TestCase):
                 self.reject(missing, reason)
 
     def test_terminal_observer_refuses_live_process_windows_and_privacy(self):
-        witnesses = {
-            'observer_error': True,
-            'terminal_populated': True,
-            'final_live': {'456': {'start': 12345, 'state': 'S'}},
-            'final_windows': [{'window': 101, 'title': 'qualification:success:progress'}],
-            'url_in_argv': [{'pid': 456, 'url': 'https://secret.invalid/private-token'}],
-            'diagnostics_clean': False,
-            'state_clean': False,
-        }
-        for key, value in witnesses.items():
+        privacy_refusal = 'Potential URL exposure in GUI diagnostics or retained state'
+        witnesses = (
+            ('observer_error', True, 'Process observation failed'),
+            ('terminal_populated', True, 'Missing empty native application scope'),
+            ('final_live', {'456': {'start': 12345, 'state': 'S'}}, 'Live process residue'),
+            ('final_windows', [{'window': 101, 'title': 'qualification:success:progress'}], 'Mapped window residue'),
+            ('url_in_argv', [{'pid': 456, 'url': 'https://secret.invalid/private-token'}], 'URL argument exposure'),
+            ('diagnostics_clean', False, privacy_refusal),
+            ('state_clean', False, privacy_refusal),
+        )
+        for key, value, reason in witnesses:
             with self.subTest(observation=key):
                 row = evidence()
                 row[key] = value
                 with self.assertRaises(ValueError) as failure:
                     CHECK.validate_scenario(row)
-                self.assertNotIn('private-token', str(failure.exception))
+                diagnostic = str(failure.exception)
+                exposed = 'private-token' in diagnostic
+                self.assertFalse(exposed, 'Terminal refusal included the private marker')
+                self.assertTrue(diagnostic == reason, 'Unexpected terminal evidence refusal')
 
     def test_missing_observation_cannot_look_like_an_empty_inventory(self):
         for key, reason in (
