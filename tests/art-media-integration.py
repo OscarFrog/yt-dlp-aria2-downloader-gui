@@ -1986,7 +1986,9 @@ if REAL_TOOLS:
                 "bash", str(PROJECT / "download-video.sh"), "--mode", "video", "--output-dir", str(final.parent),
                 "--result-file", str(result), "--arte-original-fr",
                 "https://www.arte.tv/fr/videos/133131-synthetic/"], self.environment, self.root)
-            self.assertNotEqual(completed.returncode, 0)
+            self.assertEqual(completed.returncode, 1)
+            self.assertTrue(b"Error: media destination already exists or contains an ambiguous input; preserving it."
+                            in completed.stderr.splitlines(), "The engine did not report the destination reservation refusal")
             self.assertFalse(result.exists())
             self.assertEqual(hashlib.sha256(final.read_bytes()).hexdigest(), digest)
 
