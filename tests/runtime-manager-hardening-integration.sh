@@ -703,26 +703,32 @@ test_xdg_data_home_hardening() {
         'symlinked XDG data home was not recorded by its physical path'
 }
 
+# These fixtures emit ASCII. Count the complete stream, including its trailing newlines.
+assert_runtime_diagnostic_size() {
+    local file=$1 label=$2 size
+    size=$(LC_ALL=C stat -c '%s' -- "${file}") \
+        || test_error "Cannot measure ${label}."
+    [[ ${size} =~ ^[0123456789]+$ ]] || test_error "Invalid byte count for ${label}."
+    ((${#size} <= 5 && 10#${size} < 20000)) \
+        || fail "${label} was not bounded: ${size} bytes"
+}
+
 test_bounded_runtime_probes() {
     local current_ytdlp_target=''
     local diagnostic=''
-    local diagnostic_size=0
+    local diagnostic_file="${TEST_ROOT}/probe-diagnostic.log"
     local oversized_version=''
     local probe_entry=''
     local scan_status=0
     local status=0
 
-    diagnostic=$(
-        MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
-            "${runtime_env[@]}" "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
         || fail "oversized yt-dlp help returned ${status}, expected 69"
-    grep -Fq 'exceeded the 262144-byte output limit' <<<"${diagnostic}" \
-        || fail 'oversized yt-dlp help diagnostic is missing'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "oversized yt-dlp diagnostic was not bounded: ${diagnostic_size}"
+    assert_file_contains "${diagnostic_file}" 'exceeded the 262144-byte output limit' \
+        'oversized yt-dlp help diagnostic'
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'oversized yt-dlp diagnostic'
     # Confirm that find visited the physical runtime directory before accepting an empty scan.
     probe_entry=$(find "${runtime_root}" -maxdepth 1 \
         \( -name '.runtime-probe.*' -printf ':present' -quit \) -o \
@@ -744,19 +750,15 @@ test_bounded_runtime_probes() {
     rm -f -- "${ytdlp_root}/current"
     ln -s oversized-version "${ytdlp_root}/current"
     status=0
-    diagnostic=$(
-        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
-            "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
+        "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     assert_equals 69 "${status}" 'oversized invalid yt-dlp version is rejected'
-    assert_text_contains "${diagnostic}" \
+    assert_file_contains "${diagnostic_file}" \
         'yt-dlp runtime validation failed: invalid version.' \
         'invalid yt-dlp version retains its error context'
-    assert_text_contains "${diagnostic}" '[diagnostic truncated]' \
+    assert_file_contains "${diagnostic_file}" '[diagnostic truncated]' \
         'invalid yt-dlp version diagnostic reports truncation'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "invalid yt-dlp version diagnostic was not bounded: ${diagnostic_size}"
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'invalid yt-dlp version diagnostic'
     rm -f -- "${ytdlp_root}/current"
     ln -s -- "${current_ytdlp_target}" "${ytdlp_root}/current"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" require \
@@ -773,17 +775,13 @@ test_bounded_runtime_probes() {
         || fail 'managed yt-dlp capability contract omitted --audio-quality'
 
     status=0
-    diagnostic=$(
-        MOCK_DENO_PROBE_FAILURE=1 MOCK_NETWORK_FORBIDDEN=1 \
-            "${runtime_env[@]}" "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_DENO_PROBE_FAILURE=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
         || fail "failed Deno probe returned ${status}, expected 69"
-    grep -Fq 'Deno runtime validation failed: --version exited with status' \
-        <<<"${diagnostic}" || fail 'bounded Deno failure diagnostic is missing'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "Deno failure diagnostic was not bounded: ${diagnostic_size}"
+    assert_file_contains "${diagnostic_file}" 'Deno runtime validation failed: --version exited with status' \
+        'bounded Deno failure diagnostic'
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 
     make_deno "${deno_root}/suffix-version/deno" '2.9.5+metadata'
     rm -f -- "${deno_root}/current"
