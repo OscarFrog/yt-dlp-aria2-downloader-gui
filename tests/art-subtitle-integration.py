@@ -216,7 +216,7 @@ class ParserTests(unittest.TestCase):
         cue, = parse("00:01.000")
         self.assertEqual((cue["start_ms"], cue["end_ms"], cue["text"]), (1000, 2000, "Épisode ٢"))
         for start in ("００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
-            with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle timestamp is invalid$"):
+            with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
                 parse(start)
 
     def test_genuinely_empty_webvtt_has_zero_cues(self):
@@ -230,9 +230,9 @@ class ParserTests(unittest.TestCase):
             for boundary, over in ((text, text + "x"), (encoded, encoded + b"x")):
                 with self.subTest(payload_type=type(boundary).__name__):
                     self.assertEqual(SUBS.parse_webvtt(boundary)["cues"], [])
-                    with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle exceeds the size limit$"):
+                    with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
                         SUBS.parse_webvtt(over)
-        with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle exceeds the size limit$"):
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
             SUBS.parse_webvtt(b"x" * (SUBS.MAX_BYTES + 1))
         with self.assertRaisesRegex(SUBS.SubtitleError, "zero byte"):
             SUBS.parse_webvtt(b"WEBVTT\n\n\0")
