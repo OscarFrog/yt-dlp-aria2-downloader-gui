@@ -15,7 +15,7 @@ readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
 
 for command_name in awk ffmpeg ffprobe grep mktemp python3 sleep stat tail; do
     command -v "${command_name}" >/dev/null 2>&1 || {
-        printf 'Error: required command is absent: %s\n' "${command_name}" >&2
+        (printf 'Error: required command is absent: %s\n' "${command_name}" >&2) || :
         exit 77
     }
 done
@@ -25,12 +25,12 @@ WORKER_PID=''
 MONITOR_PID=''
 WAIT_SECONDS=${FFMPEG_REAL_PROGRESS_WAIT_SECONDS:-20}
 [[ ${WAIT_SECONDS} =~ ^[0123456789]{1,3}$ ]] || {
-    printf 'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be an integer between 1 and 120.\n' >&2
+    (printf 'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be an integer between 1 and 120.\n' >&2) || :
     exit 64
 }
 WAIT_SECONDS=$((10#${WAIT_SECONDS}))
 ((WAIT_SECONDS >= 1 && WAIT_SECONDS <= 120)) || {
-    printf 'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be between 1 and 120.\n' >&2
+    (printf 'Error: FFMPEG_REAL_PROGRESS_WAIT_SECONDS must be between 1 and 120.\n' >&2) || :
     exit 64
 }
 readonly WAIT_SECONDS
@@ -73,7 +73,7 @@ probe_duration_us() {
             '
     ) || return
     [[ ${duration_us} =~ ^[1-9][0-9]*$ ]] || {
-        printf 'FAIL: unable to determine real FFmpeg input duration.\n' >&2
+        (printf 'FAIL: unable to determine real FFmpeg input duration.\n' >&2) || :
         exit 65
     }
     printf '%s\n' "${duration_us}"
@@ -108,15 +108,15 @@ run_real_ffmpeg_worker() {
     ffprobe -v error -select_streams v:0 \
         -show_entries stream=index -of csv=p=0 "${output}" \
         | grep -Eq '^[0-9]+$' || {
-        printf 'FAIL: real FFmpeg output has no video stream on run %d.\n' \
-            "${run}" >&2
+        (printf 'FAIL: real FFmpeg output has no video stream on run %d.\n' \
+            "${run}" >&2) || :
         exit 65
     }
     ffprobe -v error -select_streams a:0 \
         -show_entries stream=index -of csv=p=0 "${output}" \
         | grep -Eq '^[0-9]+$' || {
-        printf 'FAIL: real FFmpeg output has no audio stream on run %d.\n' \
-            "${run}" >&2
+        (printf 'FAIL: real FFmpeg output has no audio stream on run %d.\n' \
+            "${run}" >&2) || :
         exit 65
     }
 
@@ -126,19 +126,19 @@ run_real_ffmpeg_worker() {
         sleep 0.05
     done
     [[ -e ${allow_file} ]] || {
-        printf 'FAIL: publication handshake timed out on run %d.\n' \
-            "${run}" >&2
+        (printf 'FAIL: publication handshake timed out on run %d.\n' \
+            "${run}" >&2) || :
         exit 65
     }
     # The parent's descriptor pins the monitor's append-only output. Bytes added
     # between these two samples cannot establish the exact publication order.
     before=$(LC_ALL=C stat -Lc '%d %i %s' -- "${capture_ref}") || {
-        printf 'TEST ERROR: cannot sample progress before result publication on run %d.\n' "${run}" >&2
+        (printf 'TEST ERROR: cannot sample progress before result publication on run %d.\n' "${run}" >&2) || :
         return 2
     }
     printf '%s\n' "${output}" >"${result_file}" || return "$?"
     after=$(LC_ALL=C stat -Lc '%d %i %s' -- "${capture_ref}") || {
-        printf 'TEST ERROR: cannot sample progress after result publication on run %d.\n' "${run}" >&2
+        (printf 'TEST ERROR: cannot sample progress after result publication on run %d.\n' "${run}" >&2) || :
         return 2
     }
     printf '%s\n%s\n' "${before}" "${after}" >"${bounds_file}" || return "$?"
@@ -326,8 +326,8 @@ wait_for_worker_barrier() {
     [[ -e ${ready_file} ]] || {
         # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
         collect_progress_children before "${run}" "${error_file}" || return "$?"
-        printf 'FAIL: FFmpeg worker never reached publication barrier on run %d.\n' \
-            "${run}" >&2
+        (printf 'FAIL: FFmpeg worker never reached publication barrier on run %d.\n' \
+            "${run}" >&2) || :
         tail -n 40 -- "${error_file}" >&2 || true
         exit 65
     }
@@ -350,15 +350,15 @@ wait_for_prepublication_progress() {
         # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
         collect_progress_children before "${run}" "${error_file}" || return "$?"
         if ((SECONDS >= capture_deadline)); then
-            printf 'FAIL: monitor did not render FFmpeg progress before publication on run %d.\n' \
-                "${run}" >&2
+            (printf 'FAIL: monitor did not render FFmpeg progress before publication on run %d.\n' \
+                "${run}" >&2) || :
             exit 65
         fi
         sleep 0.05
     done
     [[ ! -e ${result_file} ]] || {
-        printf 'FAIL: worker published result before handshake release on run %d.\n' \
-            "${run}" >&2
+        (printf 'FAIL: worker published result before handshake release on run %d.\n' \
+            "${run}" >&2) || :
         exit 65
     }
 }
