@@ -193,7 +193,7 @@ wait_for_process_exit() {
     # shellcheck disable=SC2310 # Only an exhausted polling budget starts a timeout phase.
     poll_child_exit "${pid}" "${attempts}" || status=$?
     ((status == 1)) || return "${status}"
-    printf 'FAIL: %s: natural exit was unobserved within the polling limit. Requesting SIGTERM.\n' "${label}" >&2
+    (printf 'FAIL: %s: natural exit was unobserved within the polling limit. Requesting SIGTERM.\n' "${label}") >&2 || :
     kill -TERM -- "${pid}" 2>/dev/null || true
     # shellcheck disable=SC2310
     if poll_child_exit "${pid}" 20; then
@@ -201,7 +201,7 @@ wait_for_process_exit() {
     elif (($? == 2)); then
         return 1
     fi
-    printf 'FAIL: %s: exit remained unobserved after SIGTERM. Requesting SIGKILL.\n' "${label}" >&2
+    (printf 'FAIL: %s: exit remained unobserved after SIGTERM. Requesting SIGKILL.\n' "${label}") >&2 || :
     kill -KILL -- "${pid}" 2>/dev/null || true
     # shellcheck disable=SC2310
     if poll_child_exit "${pid}" 20; then
