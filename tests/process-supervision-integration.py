@@ -6592,15 +6592,20 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
                    *[os.fsdecode(option) for option in options.split(b'\0') if option]]
         process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         prefix = bytearray()
-        expected = b'YTDLP_POSTPROCESS|started|MediaPostprocessing\n'
+
+        def phase_records(data):
+            # CR can end preceding progress output. The emitted phase itself ends in LF.
+            marker = b'YTDLP_POSTPROCESS|started|MediaPostprocessing'
+            return sum(line.rsplit(b'\r', 1)[-1] == marker for line in data.split(b'\n')[:-1])
+
         try:
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline and process.poll() is None:
                 if select.select([process.stdout], [], [], .02)[0]:
                     prefix.extend(os.read(process.stdout.fileno(), 65536))
-                if ready.exists() and expected in prefix:
+                if ready.exists() and phase_records(prefix):
                     break
-            reached, observed = ready.exists(), expected in prefix
+            reached, observed = ready.exists(), bool(phase_records(prefix))
         finally:
             # Release only the owned fixture barrier, including on a failing
             # assertion. The actual remux then runs and its status is collected.
@@ -6614,7 +6619,7 @@ os.execv(os.environ['PHASE_TEST_FFMPEG'], [os.environ['PHASE_TEST_FFMPEG'], *arg
         self.assertTrue(reached, 'real yt-dlp never requested its FFmpeg remux')
         self.assertTrue(observed, 'postprocess phase absent from stdout before real remux')
         self.assertEqual(process.returncode, 0, diagnostic)
-        self.assertEqual((prefix + tail).count(expected), 1, 'phase is not emitted once at its real boundary')
+        self.assertEqual(phase_records(prefix + tail), 1, 'phase is not emitted once at its real boundary')
         self.assertNotIn(b'YTDLP_POSTPROCESS|', diagnostic, 'raw stderr progress bypassed the closed filter')
         self.assertIn(b'[YTDLP_DIAGNOSTIC]', diagnostic, 'real postprocessor stderr was not exercised')
         self.assertTrue((self.root / 'fixture [probe].mkv').is_file())
