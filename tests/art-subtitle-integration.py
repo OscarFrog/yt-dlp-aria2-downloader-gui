@@ -104,8 +104,10 @@ class ParserTests(unittest.TestCase):
         source = {"url": "https://example.invalid/list", "hls_media_playlist_data": manifest(128)}
         self.assertTrue(TRACKS.subtitle_content(source, lambda *_: b"WEBVTT\n\n"))
         source["hls_media_playlist_data"] = manifest(129)
+        fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
         with self.assertRaises(TRACKS.ArteError):
-            TRACKS.subtitle_content(source, lambda *_: self.fail("unexpected segment request"))
+            TRACKS.subtitle_content(source, fetch)
+        self.assertFalse(fetch.called, "unexpected segment request")
         self.assertEqual(SUBS.playlist_structure(manifest(4096))["count"], 4096)
         with self.assertRaises(SUBS.SubtitleError):
             SUBS.playlist_structure(manifest(4097))
@@ -119,9 +121,10 @@ class ParserTests(unittest.TestCase):
                 manifest = "\n".join(("#EXTM3U", "part.vtt", line))
                 with self.assertRaises(SUBS.SubtitleError):
                     SUBS.playlist_structure(manifest)
+                fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
                 with self.assertRaises(TRACKS.ArteError):
-                    TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest},
-                                            lambda *_: self.fail("unexpected segment request"))
+                    TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
+                self.assertFalse(fetch.called, "unexpected segment request")
         for tag in ('#EXT-X-KEY:METHOD=NONE', "#EXT-X-KEY", "#EXT-X-KEY :METHOD=NONE",
                     "#EXT-X-MAP:URI=init", "#EXT-X-BYTERANGE:1", "#EXT-X-GAP"):
             with self.subTest(tag=tag):
@@ -130,9 +133,10 @@ class ParserTests(unittest.TestCase):
                     SUBS.playlist_structure(manifest)
                 self.assertNotIn(tag, str(refusal.exception))
                 if tag.startswith("#EXT-X-KEY"):
+                    fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
                     with self.assertRaises(TRACKS.ArteError):
-                        TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest},
-                                                lambda *_: self.fail("unexpected segment request"))
+                        TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
+                    self.assertFalse(fetch.called, "unexpected segment request")
 
     def test_bom_crlf_ids_unicode_entities_markup_lines_and_settings(self):
         parsed = SUBS.parse_webvtt(VTT)
