@@ -11,6 +11,7 @@ import errno
 import fcntl
 import hashlib
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from functools import partial
 import importlib.util
 import io
 import json
@@ -4144,8 +4145,9 @@ class ManualEvidencePrivacyTests(unittest.TestCase):
             evidence_dir.mkdir(mode=0o700)
             paths = {'stdout': root / 'gui.stdout', 'stderr': root / 'gui.stderr',
                      'state': state / 'download.log'}
+            baseline = b'Synthetic clean diagnostic\n'
             for path in paths.values():
-                path.write_bytes(b'Synthetic clean diagnostic\n')
+                path.write_bytes(baseline)
             paths[location].write_bytes(payload)
             program = r'''
 set -euo pipefail
@@ -4163,6 +4165,7 @@ fail_test() { printf '%s\n' "$1" >&2; exit 65; }
 scan_failure_path=$2
 grep() {
     if [[ ${*: -1} == "${scan_failure_path}" ]]; then
+        printf '%s\n' "${SCAN_FAILURE_OUTPUT}" >"${SESSION_ROOT}/scanner-failure-mode" || return 74
         [[ ${SCAN_FAILURE_OUTPUT} != partial ]] || printf 'partial scanner output\n'
         return 2
     fi
@@ -4175,18 +4178,38 @@ grep() {
                                     input=program + self.gate, text=True,
                                     capture_output=True, timeout=10)
             exported = [evidence_dir / 'gui.stdout', evidence_dir / 'gui.stderr']
-            if scanner_failure or b'SYNTHETIC_PRIVATE_URL' in payload:
-                self.assertEqual(result.returncode, 65, result.stderr)
-                self.assertTrue(all(not path.exists() for path in exported))
-                self.assertNotIn('SYNTHETIC_PRIVATE_URL', result.stdout + result.stderr)
+            private_fixture = b'SYNTHETIC_PRIVATE_URL' in payload
+            if scanner_failure or private_fixture:
+                self.assertEqual(result.returncode, 65, 'Unexpected privacy gate refusal status')
+                self.assertTrue({'gui.stdout', 'gui.stderr'}.isdisjoint(os.listdir(evidence_dir)),
+                                'Private diagnostic entry published')
+                private_output = 'SYNTHETIC_PRIVATE_URL' in result.stdout + result.stderr
+                self.assertFalse(private_output, 'Private marker in public gate output')
                 if scanner_failure:
-                    self.assertIn('privacy scan', result.stderr)
+                    marker = root / 'scanner-failure-mode'
+                    self.assertTrue(not marker.is_symlink() and marker.is_file(), 'Scanner failure injection was not observed')
+                    mode = scanner_failure.encode('ascii') + b'\n'
+                    with marker.open('rb') as stream:
+                        self.assertTrue(stream.read(len(mode) + 1) == mode, 'Unexpected scanner failure injection mode')
+                    self.assertTrue('privacy scan' in result.stderr, 'Missing scanner-refusal diagnostic')
             else:
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue(all(path.is_file() for path in exported))
+                self.assertEqual(result.returncode, 0, 'Unexpected clean privacy gate status')
+                self.assertTrue(all(not path.is_symlink() and path.is_file() for path in exported),
+                                'Missing regular public GUI diagnostic')
                 for name in ('stdout', 'stderr'):
-                    self.assertEqual((evidence_dir / ('gui.' + name)).read_bytes(),
-                                     paths[name].read_bytes())
+                    expected = payload if name == location else baseline
+                    with (evidence_dir / ('gui.' + name)).open('rb') as stream:
+                        self.assertTrue(stream.read(len(expected) + 1) == expected,
+                                        'Unexpected public GUI diagnostic content')
+            expected_finding = b''
+            if private_fixture and not scanner_failure:
+                expected_finding = (b'potential-url-in-retained-state\n' if location == 'state' else
+                                    b'potential-url-in-gui-diagnostic file=gui.' + location.encode('ascii') + b'\n')
+            findings = evidence_dir / 'privacy-findings.txt'
+            self.assertTrue(not findings.is_symlink() and findings.is_file(), 'Missing public findings file')
+            with findings.open('rb') as stream:
+                self.assertTrue(stream.read(len(expected_finding) + 1) == expected_finding,
+                                'Unexpected public privacy findings')
 
     def test_clean_diagnostics_are_preserved(self):
         self.exercise_gate(b'Useful diagnostic, without a URL\n')
@@ -4223,12 +4246,19 @@ class PrivacyAndCleanupTests(unittest.TestCase):
                 elif location == 'state':
                     retained.write_bytes(b'https://secret.invalid/private-token\n')
                 expected = (location != 'diagnostics', location != 'state')
-                self.assertEqual(CHECK.privacy_evidence(root, raw), expected)
-                self.assertFalse(raw.exists(), 'private diagnostic escaped qualification cleanup')
+                verdict = CHECK.privacy_evidence(root, raw)
+                self.assertTrue(isinstance(verdict, tuple) and len(verdict) == 2, 'Expected two privacy verdicts')
+                self.assertTrue(verdict[0] is expected[0], 'Unexpected diagnostics privacy verdict')
+                self.assertTrue(verdict[1] is expected[1], 'Unexpected retained-state privacy verdict')
+                self.assertTrue(raw.name not in os.listdir(private), 'Private diagnostic escaped qualification cleanup')
                 exported = root / 'trial.log'
-                self.assertEqual(exported.exists(), location == 'clean')
-                if exported.exists():
-                    self.assertEqual(exported.read_bytes(), b'bounded diagnostic\n')
+                if location == 'clean':
+                    self.assertTrue(not exported.is_symlink() and exported.is_file(), 'Missing regular public diagnostic')
+                    content = b'bounded diagnostic\n'
+                    with exported.open('rb') as stream:
+                        self.assertTrue(stream.read(len(content) + 1) == content, 'Unexpected public diagnostic content')
+                else:
+                    self.assertTrue(exported.name not in os.listdir(root), 'Unexpected public diagnostic entry')
 
     def test_retained_state_symlink_cannot_authorize_clean_evidence(self):
         with tempfile.TemporaryDirectory(prefix='zenity-privacy-') as temporary:
@@ -4251,27 +4281,50 @@ class PrivacyAndCleanupTests(unittest.TestCase):
             (denied / 'download.log').write_bytes(b'https://secret.invalid/private-token\n')
             raw = root / 'trial.raw'
             raw.write_bytes(b'clean diagnostic\n')
-            denied_identity = (denied.stat().st_dev, denied.stat().st_ino)
-            original = os.scandir
+            denied_identity = denied.stat()
+            root_bypasses_modes = os.geteuid() == 0
+            scan = os.scandir
+            denials = []
 
-            def deny_scan(path):
-                info = os.fstat(path) if isinstance(path, int) else os.stat(path, follow_symlinks=False)
-                if (info.st_dev, info.st_ino) == denied_identity:
-                    raise PermissionError('injected unreadable fixture directory')
-                return original(path)
+            def same_directory(path, dir_fd):
+                try:
+                    info = (os.fstat(path) if isinstance(path, int) else
+                            os.stat(path, dir_fd=dir_fd, follow_symlinks=False))
+                except OSError:
+                    return False
+                return os.path.samestat(info, denied_identity)
 
-            # Root bypasses Unix mode bits; inject the same EACCES only at this
-            # directory's enumeration boundary, including fd-based traversal.
-            boundary = mock.patch.object(os, 'scandir', side_effect=deny_scan) if os.geteuid() == 0 else nullcontext()
+            def observe(operation, path, *args, **kwargs):
+                if root_bypasses_modes and operation is scan and same_directory(path, None):
+                    error = PermissionError(errno.EACCES, 'injected unreadable fixture directory')
+                    denials.append(error)
+                    raise error
+                try:
+                    return operation(path, *args, **kwargs)
+                except PermissionError as error:
+                    if error.errno == errno.EACCES and same_directory(path, kwargs.get('dir_fd')):
+                        denials.append(error)
+                    raise
+
+            # A native denial may occur at openat before fd-based enumeration.
+            # Root needs an injected denial on the same directory.
             denied.chmod(0)
             try:
-                with boundary:
-                    with self.assertRaises(PermissionError):
+                with (mock.patch.object(os, 'scandir', new=partial(observe, scan)),
+                      mock.patch.object(os, 'open', new=partial(observe, os.open))):
+                    with self.assertRaises(PermissionError) as preflight:
                         with os.scandir(denied) as entries:
                             list(entries)
-                    with self.assertRaises((OSError, ValueError)):
+                    self.assertTrue(any(error is preflight.exception for error in denials),
+                                    'Could not establish EACCES on the private state directory')
+                    denials.clear()
+                    # The error text can be private. Admit only the EACCES object
+                    # observed on the fixture directory.
+                    with self.assertRaises((OSError, ValueError)) as refused:
                         CHECK.privacy_evidence(root, raw)
-                self.assertFalse((root / 'trial.log').exists())
+                    self.assertTrue(any(error is refused.exception for error in denials),
+                                    'State scan did not propagate the target directory denial')
+                self.assertTrue('trial.log' not in os.listdir(root), 'Public report present after failed state scan')
             finally:
                 denied.chmod(0o700)
 
@@ -5409,15 +5462,18 @@ class TerminalVerdictTests(unittest.TestCase):
                                                    'launch-register-error': ['register'],
                                                    'launch-register-and-log-error': ['register', 'log']}[case],
                                  'The selected admission failure was not reached')
+                for counter in ('started', 'active', 'direct_rescues'):
+                    self.assertTrue(type(proof[counter]) is int, f'Expected an integer launch counter: {counter}')
                 self.assertEqual(proof['started'], launches, 'A child was started before the observer could be created')
                 self.assertEqual(proof['active'], 0, 'The unregistered fixture child survived finalization')
                 self.assertEqual(proof['direct_rescues'], launches, 'The owner failed to rescue its direct child')
-                self.assertTrue(proof['log_fd_released'], 'A log descriptor acquired by this trial remained open')
+                self.assertTrue(proof['log_fd_released'] is True, 'Missing log_fd_released confirmation')
                 self.assert_terminal_verdict(result, False)
                 primary = result['artifacts']['qualification-errors.json'][0]
                 self.assertEqual((primary['phase'], primary['errno']), ('scenario', number))
-                self.assertEqual(proof['primary_identity'], True)
-                self.assertEqual(proof['secondary_close_identity'], case.endswith('-and-log-error'))
+                self.assertTrue(proof['primary_identity'] is True, 'Missing primary_identity confirmation')
+                self.assertTrue(proof['secondary_close_identity'] is case.endswith('-and-log-error'),
+                                'Unexpected secondary_close_identity verdict')
                 errors = result['artifacts']['qualification-errors.json']
                 secondary = [row for row in errors if row['phase'] == 'launch-log-close']
                 if case.endswith('-and-log-error'):
