@@ -13,7 +13,7 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
 
-for command_name in awk ffmpeg ffprobe grep mktemp sleep tail; do
+for command_name in awk ffmpeg ffprobe grep mktemp python3 sleep stat tail; do
     command -v "${command_name}" >/dev/null 2>&1 || {
         printf 'Error: required command is absent: %s\n' "${command_name}" >&2
         exit 77
@@ -89,6 +89,9 @@ run_real_ffmpeg_worker() {
     local allow_file=$7
     local result_file=$8
     local duration_us=$9
+    local capture_ref=${10}
+    local bounds_file=${11}
+    local before after
     local publish_deadline
 
     printf '%s\n' \
@@ -127,7 +130,136 @@ run_real_ffmpeg_worker() {
             "${run}" >&2
         exit 65
     }
-    printf '%s\n' "${output}" >"${result_file}"
+    # The parent's descriptor pins the monitor's append-only output. Bytes added
+    # between these two samples cannot establish the exact publication order.
+    before=$(LC_ALL=C stat -Lc '%d %i %s' -- "${capture_ref}") || {
+        printf 'TEST ERROR: cannot sample progress before result publication on run %d.\n' "${run}" >&2
+        return 2
+    }
+    printf '%s\n' "${output}" >"${result_file}" || return "$?"
+    after=$(LC_ALL=C stat -Lc '%d %i %s' -- "${capture_ref}") || {
+        printf 'TEST ERROR: cannot sample progress after result publication on run %d.\n' "${run}" >&2
+        return 2
+    }
+    printf '%s\n%s\n' "${before}" "${after}" >"${bounds_file}" || return "$?"
+}
+
+# The private producer emits LF-terminated records. Before publication its last
+# record may still be growing, so inspect only the bytes present at this sample.
+# Status 75 requests another live sample, 2 reports an observation error, and 65
+# reports a violated protocol or test expectation.
+observe_real_progress_capture() {
+    python3 -I -B - "$@" <<'PY_FFMPEG_OBSERVATION'
+from contextlib import contextmanager
+import os
+import re
+import stat
+import sys
+from typing import Never
+
+if len(sys.argv) < 4:
+    raise SystemExit(64)
+stage, run, path = sys.argv[1:4]
+if (stage not in ('worker', 'prepublication', 'terminal')
+        or len(sys.argv) != (5 if stage == 'terminal' else 4)
+        or not run.isascii() or not run.isdecimal()):
+    raise SystemExit(64)
+
+
+def refuse(status: int, message: str) -> Never:
+    prefix = 'TEST ERROR' if status == 2 else 'FAIL'
+    try:
+        os.write(2, f'{prefix}: {message} on run {run}.\n'.encode('ascii'))
+    except OSError:
+        pass
+    raise SystemExit(status)
+
+
+@contextmanager
+def regular_file(filename):
+    stream = os.fdopen(os.open(filename, os.O_RDONLY | os.O_NONBLOCK), 'rb')
+    try:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            refuse(2, 'expected a regular observation file')
+        yield stream
+    finally:
+        primary = sys.exception()
+        try:
+            stream.close()
+        except OSError:
+            if primary is None:
+                raise
+
+
+saw_end = saw_time = saw_range = saw_final = False
+previous = -1
+try:
+    with regular_file(path) as capture:
+        info = os.fstat(capture.fileno())
+        if stage == 'terminal':
+            with regular_file(sys.argv[4]) as bounds:
+                # Linux device, inode and byte count fit in 20 decimal digits.
+                triple = rb'([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20})\n'
+                pair = re.fullmatch(triple + triple, bounds.read(127))
+            if pair is None:
+                refuse(2, 'invalid publication bounds')
+            lower_dev, lower_ino, lower, upper_dev, upper_ino, upper = map(int, pair.groups())
+            if ((lower_dev, lower_ino) != (info.st_dev, info.st_ino)
+                    or (upper_dev, upper_ino) != (info.st_dev, info.st_ino)
+                    or not 0 <= lower <= upper <= info.st_size):
+                refuse(2, 'publication bounds do not match the capture')
+        remaining = info.st_size
+        while remaining:
+            start = info.st_size - remaining
+            record = capture.readline(remaining)
+            if not record:
+                refuse(2, 'progress file shortened during observation')
+            remaining -= len(record)
+            if not record.endswith(b'\n'):
+                if remaining:
+                    refuse(2, 'progress file shortened during observation')
+                if stage != 'prepublication':
+                    refuse(65, 'incomplete terminal progress record' if stage == 'terminal' else 'incomplete FFmpeg log record')
+                break
+            line = record[:-1]
+            if stage == 'worker':
+                saw_end |= line == b'progress=end'
+                saw_time |= re.fullmatch(rb'out_time_us=[0-9]+', line) is not None
+                continue
+            if line.startswith(b'#'):
+                positive = line[1:].strip(b' \t') == b'Download complete.'
+            else:
+                digits = line.lstrip(b'0') or b'0'
+                if not line.isdigit() or len(digits) > 3 or int(digits) > 100:
+                    refuse(65, 'invalid global progress percentage')
+                value = int(digits)
+                if value < previous:
+                    refuse(65, f'progress decreased from {previous} to {value}')
+                previous = value
+                saw_range |= 95 <= value <= 98
+                saw_final |= line == b'100'
+                positive = value == 100
+            if positive:
+                if stage == 'prepublication' or start + len(record) <= lower:
+                    refuse(65, 'completion appeared before result-file publication')
+                if start < upper:
+                    refuse(2, 'cannot order completion relative to result-file publication')
+        if stage != 'prepublication' and os.fstat(capture.fileno()).st_size != info.st_size:
+            refuse(2, 'progress file changed during observation')
+except OSError:
+    refuse(2, 'unable to read progress file')
+
+if stage == 'worker':
+    if not saw_end:
+        refuse(65, 'FFmpeg never emitted progress=end')
+    if not saw_time:
+        refuse(65, 'FFmpeg out_time_us was not captured')
+elif stage == 'prepublication':
+    if not saw_range:
+        raise SystemExit(75)
+elif not saw_final:
+    refuse(65, 'final 100 is absent')
+PY_FFMPEG_OBSERVATION
 }
 
 wait_for_worker_barrier() {
@@ -137,28 +269,17 @@ wait_for_worker_barrier() {
     local error_file=$4
     local log_deadline=$((SECONDS + WAIT_SECONDS))
 
-    while ((SECONDS < log_deadline)); do
-        if grep -Fq -- 'progress=end' "${log_file}" && [[ -e ${ready_file} ]]; then
-            break
-        fi
+    while [[ ! -e ${ready_file} ]] && ((SECONDS < log_deadline)); do
         sleep 0.05
     done
-    grep -Fq -- 'progress=end' "${log_file}" || {
-        printf 'FAIL: FFmpeg never emitted progress=end on run %d within %ds.\n' \
-            "${run}" "${WAIT_SECONDS}" >&2
-        tail -n 40 -- "${log_file}" >&2 || true
-        exit 65
-    }
     [[ -e ${ready_file} ]] || {
         printf 'FAIL: FFmpeg worker never reached publication barrier on run %d.\n' \
             "${run}" >&2
         tail -n 40 -- "${error_file}" >&2 || true
         exit 65
     }
-    grep -Eq '^out_time_us=[0-9]+$' "${log_file}" || {
-        printf 'FAIL: FFmpeg out_time_us was not captured on run %d.\n' "${run}" >&2
-        exit 65
-    }
+    # The worker creates ready after FFmpeg exits and ffprobe checks both streams.
+    observe_real_progress_capture worker "${run}" "${log_file}"
 }
 
 wait_for_prepublication_progress() {
@@ -166,57 +287,32 @@ wait_for_prepublication_progress() {
     local capture_file=$2
     local result_file=$3
     local capture_deadline=$((SECONDS + WAIT_SECONDS))
+    local status=0
 
-    while ((SECONDS < capture_deadline)); do
-        if awk '/^[0-9]+$/ && $1 >= 95 && $1 <= 98 {found=1} END {exit !found}' \
-            "${capture_file}"; then
-            break
+    # shellcheck disable=SC2310 # Status 75 means the monitor has not written the expected range yet.
+    until observe_real_progress_capture prepublication "${run}" "${capture_file}"; do
+        status=$?
+        ((status == 75)) || return "${status}"
+        if ((SECONDS >= capture_deadline)); then
+            printf 'FAIL: monitor did not render FFmpeg progress before publication on run %d.\n' \
+                "${run}" >&2
+            exit 65
         fi
         sleep 0.05
     done
-    awk '/^[0-9]+$/ && $1 >= 95 && $1 <= 98 {found=1} END {exit !found}' \
-        "${capture_file}" || {
-        printf 'FAIL: monitor did not render FFmpeg progress before publication on run %d.\n' \
-            "${run}" >&2
-        tail -n 40 -- "${capture_file}" >&2 || true
-        exit 65
-    }
     [[ ! -e ${result_file} ]] || {
         printf 'FAIL: worker published result before handshake release on run %d.\n' \
             "${run}" >&2
         exit 65
     }
-    if grep -Fxq -- '100' "${capture_file}"; then
-        printf 'FAIL: global 100 appeared before result-file publication on run %d.\n' \
-            "${run}" >&2
-        exit 65
-    fi
 }
 
 assert_real_progress_history() {
     local run=$1
-    local capture_file=$2
-    local previous=-1
-    local value
+    local capture_ref=$2
+    local bounds_file=$3
 
-    grep -Fxq -- '100' "${capture_file}" || {
-        printf 'FAIL: final 100 is absent on run %d.\n' "${run}" >&2
-        exit 65
-    }
-    while IFS= read -r value || [[ -n ${value} ]]; do
-        [[ ${value} =~ ^[0-9]+$ ]] || continue
-        ((value >= 0 && value <= 100)) || {
-            printf 'FAIL: progress %d is out of bounds on run %d.\n' \
-                "${value}" "${run}" >&2
-            exit 65
-        }
-        ((value >= previous)) || {
-            printf 'FAIL: progress decreased from %d to %d on run %d.\n' \
-                "${previous}" "${value}" "${run}" >&2
-            exit 65
-        }
-        previous=${value}
-    done <"${capture_file}"
+    observe_real_progress_capture terminal "${run}" "${capture_ref}" "${bounds_file}"
 }
 
 test_real_ffmpeg_progress_run() {
@@ -231,30 +327,46 @@ test_real_ffmpeg_progress_run() {
     local error_file="${run_dir}/ffmpeg.err"
     local ready_file="${run_dir}/ready-to-publish"
     local allow_file="${run_dir}/allow-publish"
+    local bounds_file="${run_dir}/publication-bounds" capture_fd capture_ref history_status=0
 
     mkdir -p -- "${run_dir}"
     : >"${log_file}"
     : >"${capture_file}"
+    exec {capture_fd}>>"${capture_file}"
+    capture_ref="/dev/fd/${capture_fd}"
 
     run_real_ffmpeg_worker \
         "${run}" "${input}" "${output}" "${log_file}" "${error_file}" \
-        "${ready_file}" "${allow_file}" "${result_file}" "${duration_us}" &
+        "${ready_file}" "${allow_file}" "${result_file}" "${duration_us}" "${capture_ref}" "${bounds_file}" &
     WORKER_PID=$!
 
     bash "${MONITOR}" \
         "${log_file}" "${WORKER_PID}" "${result_file}" video \
-        "${run_dir}" >"${capture_file}" &
+        "${run_dir}" >&"${capture_fd}" &
     MONITOR_PID=$!
 
     wait_for_worker_barrier "${run}" "${log_file}" "${ready_file}" "${error_file}"
-    wait_for_prepublication_progress "${run}" "${capture_file}" "${result_file}"
+    wait_for_prepublication_progress "${run}" "${capture_ref}" "${result_file}"
 
     : >"${allow_file}"
     wait "${WORKER_PID}"
     WORKER_PID=''
     wait "${MONITOR_PID}"
     MONITOR_PID=''
-    assert_real_progress_history "${run}" "${capture_file}"
+    if [[ ${capture_file} -ef ${capture_ref} ]]; then
+        # shellcheck disable=SC2310 # Release the capture before returning the explicit terminal verdict.
+        assert_real_progress_history "${run}" "${capture_ref}" "${bounds_file}" || history_status=$?
+    else
+        printf 'TEST ERROR: monitor capture identity changed on run %d.\n' "${run}" >&2 || :
+        history_status=2
+    fi
+    exec {capture_fd}>&- || {
+        printf 'TEST ERROR: cannot close the progress capture on run %d.\n' "${run}" >&2 || :
+        if ((history_status == 0)); then
+            history_status=2
+        fi
+    }
+    return "${history_status}"
 }
 
 main() {
