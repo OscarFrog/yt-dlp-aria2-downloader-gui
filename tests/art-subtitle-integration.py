@@ -13,6 +13,7 @@ import copy
 import errno
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -60,13 +61,14 @@ class ParserTests(unittest.TestCase):
     def test_hls_directives_are_complete_case_sensitive_lines(self):
         base = "https://example.invalid/"
         segments = ["first.vtt?label=#EXT-X-KEY", "second.vtt"]
-        payloads = {base + uri: b"WEBVTT\n\n00:00.000 --> 00:01.000\n" + bytes([65 + index])
-                    for index, uri in enumerate(segments)}
         for newline in ("\n", "\r\n"):
             with self.subTest(newline=newline):
+                payloads = {base + uri: b"WEBVTT\n\n00:00.000 --> 00:01.000\n" + bytes([65 + index])
+                            for index, uri in enumerate(segments)}
                 calls = []
 
                 def fetch(url, _headers, _limit):
+                    self.assertTrue(url in payloads, "Unexpected subtitle segment request")
                     calls.append(url)
                     return payloads[url]
 
@@ -79,10 +81,21 @@ class ParserTests(unittest.TestCase):
                                  {"count": 2, "discontinuities": [False, True]})
                 source = {"url": base + "list.m3u8", "hls_media_playlist_data": manifest}
                 digest = TRACKS.subtitle_content(source, fetch)
-                self.assertEqual(calls, list(payloads))
+                self.assertTrue(calls == list(payloads), "Unexpected annotated subtitle segment order")
                 source["hls_media_playlist_data"] = newline.join(
                     ["#EXTM3U", *segments, "#EXT-X-ENDLIST"])
-                self.assertEqual(TRACKS.subtitle_content(source, fetch), digest)
+                plain = TRACKS.subtitle_content(source, fetch)
+                self.assertTrue(calls == list(payloads) * 2, "Unexpected plain subtitle segment order")
+                # Exchange the bytes under the same ordered URIs to exercise content identity.
+                first, second = payloads
+                payloads[first], payloads[second] = payloads[second], payloads[first]
+                reordered = TRACKS.subtitle_content(source, fetch)
+                self.assertTrue(calls == list(payloads) * 3, "Unexpected subtitle segment order")
+                self.assertTrue(all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+                                    for value in (digest, plain, reordered)),
+                                "Expected a SHA-256 subtitle content identity")
+                self.assertTrue(digest == plain and digest != reordered,
+                                "Subtitle identity must preserve segment order and ignore unrelated directives")
 
     def test_hls_readers_retain_distinct_segment_limits(self):
         def manifest(count):
