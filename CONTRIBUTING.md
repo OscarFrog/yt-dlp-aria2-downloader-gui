@@ -40,6 +40,11 @@ coherent and leave published tags and release assets unchanged; see
 
 ## Validate your change
 
+For function and call reviews, start with the
+[source review commands](TESTING.md#incremental-source-review). They work
+from a checkout with native development tools and an ordinary terminal.
+Agents share the same [repository instructions](AGENTS.md).
+
 Run from the repository root. The doctor checks your environment before the
 complete local suite:
 

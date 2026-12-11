@@ -4097,5 +4097,405 @@ class ContractRegisterTests(unittest.TestCase):
                 self.assertIn(reason, refused.stderr)
 
 
+class BashSyntaxTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        spec = importlib.util.spec_from_file_location("review_bash", PROJECT / "scripts/review-bash.py")
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the Bash source collector")
+        self.backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.backend)
+
+    def cli(self, *files, shfmt=None):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan", "--details"]
+        if shfmt is not None:
+            command.extend(["--shfmt", str(shfmt)])
+        return subprocess.run([*command, "--", *files], cwd=self.root, capture_output=True, timeout=15)
+
+    def cached_parser(self):
+        # The suite works offline. The CLI authenticates the cached executable
+        # on its open descriptor before supplying it to the collector.
+        pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
+        version, = re.findall(r"^SHFMT_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", pin, re.M)
+        root = Path(os.environ.get("SHFMT_TOOL_ROOT") or
+                    Path.home() / ".local/lib/yt-dlp-aria2-downloader-gui/dev-tools/shfmt")
+        parser = root / f"v{version}" / "shfmt"
+        try:
+            parser.lstat()
+        except FileNotFoundError:
+            self.skipTest("Pinned shfmt is absent from the managed cache")
+        return parser
+
+    def test_pinned_cli_preserves_words_scopes_exits_and_boundaries(self):
+        parser = self.cached_parser()
+        source = (
+            "exit 37\n"
+            "outer() {\n"
+            "  inner() { builtin return 7; }\n"
+            "  printf 'é' \"$@\" c* ''\n"
+            "  \"$cmd\" \"$(probe arg)\"\n"
+            "  local x=\"$(assigned)\"\n"
+            "  bash -c 'embedded() { :; }'\n"
+            "  python3 --norc -c 'not a Python invocation'\n"
+            "  cat <<'END' >dest\n"
+            "ignored() { unseen; }\nEND\n"
+            "  cat <<EXP\n$(in_here)\nEXP\n"
+            "  cat <<<\"$x\"\n"
+            "  command -- exit 9\n"
+            "}\nouter\n"
+        )
+        (self.root / "probe.sh").write_bytes(source.encode("utf-8"))
+        (self.root / "empty.sh").write_bytes(b"  # empty source\n\n")
+        result = self.cli("probe.sh", "empty.sh", shfmt=parser)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        files = json.loads(result.stdout)["files"]
+        self.assertEqual(list(files["empty.sh"]["counts"].values()), [0] * 4)
+        records = files["probe.sh"]["records"]
+        outer, inner = records["declarations"]
+        self.assertEqual((outer["name"], outer["parent"], inner["name"], inner["parent"]),
+                         ("outer", None, "inner", outer["id"]))
+        sites = records["sites"]
+        names = [row["command"]["literal"] for row in sites]
+        self.assertCountEqual(names, ["exit", "builtin", "printf", None, "probe", "local", "assigned",
+                                      "bash", "python3", "cat", "cat", "in_here", "cat", "command", "outer"])
+        for row in sites:
+            name = row["command"]["literal"]
+            expected = None if name in ("exit", "outer") else inner["id"] if name == "builtin" else outer["id"]
+            self.assertEqual(row["owner"], expected)
+        printf = sites[names.index("printf")]
+        self.assertEqual([(arg["kind"], arg["literal"]) for arg in printf["operands"]],
+                         [("literal", "é"), ("unresolved", None), ("unresolved", None), ("literal", "")])
+        self.assertEqual(printf["operands"][1]["span"], [4, len("  printf 'é' ".encode("utf-8")),
+                                                        4, len("  printf 'é' \"$@\"".encode("utf-8"))])
+        dynamic = sites[names.index(None)]
+        self.assertEqual((dynamic["command"]["source"], dynamic["operands"][0]["source"]), ('"$cmd"', '"$(probe arg)"'))
+        self.assertEqual([(r["owner"], r["kind"]) for r in records["exits"]],
+                         [(None, "exit"), (inner["id"], "return"), (outer["id"], "exit")])
+        boundaries = records["boundaries"]
+        self.assertCountEqual([row["kind"] for row in boundaries],
+                              ["dispatch", "interpreter", "interpreter", "heredoc", "output-redirection",
+                               "heredoc", "here-string", "dispatch"])
+        interpreter = next(r for r in boundaries if r["kind"] == "interpreter")
+        self.assertEqual(interpreter["inline_source"], sites[names.index("bash")]["operands"][1]["span"])
+        python = next(r for r in boundaries if r["kind"] == "interpreter" and r["span"] == sites[names.index("python3")]["span"])
+        self.assertNotIn("inline_source", python)
+        self.assertTrue(all(r["body"] for r in boundaries if r["kind"] == "heredoc"))
+
+        # This failure follows an accepted file in the sorted selection.
+        # Neither the partial index nor the private synthetic token may escape.
+        (self.root / "z-broken.sh").write_bytes(b"if 'SYNTHETIC_PRIVATE_INPUT\n")
+        refused = self.cli("probe.sh", "z-broken.sh", shfmt=parser)
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                         (65, b"", b"Error: cannot read or export contract inventory.\n"))
+
+    def test_requires_the_pinned_executable_before_parsing(self):
+        (self.root / "sample.sh").write_bytes(b":\n")
+        candidate = self.root / "different-tool"
+        candidate.write_bytes(b"#!/bin/sh\nexit 17\n")
+        candidate.chmod(0o700)
+        for parser, expected in ((None, b"missing parser path or trusted build digest"),
+                                 (candidate, b"parser executable digest mismatch")):
+            with self.subTest(expected=expected):
+                result = self.cli("sample.sh", shfmt=parser)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", b"Error: " + expected + b".\n"))
+
+    def test_refuses_missing_code_bad_schema_and_invalid_byte_columns(self):
+        source = "é".encode("utf-8")
+        start = {"Offset": 0, "Line": 1, "Col": 1}
+        end = {"Offset": 2, "Line": 1, "Col": 3}
+        for tree, expected in (({}, "invalid Bash parser root"), ({"Type": "File"}, "Bash parser returned no statements for source code"),
+                               ({"Type": "File", "Stmts": [{}]}, "invalid Bash statement structure"),
+                               ({"Type": "File", "Stmts": [{"Cmd": {"Type": "unknown"}}]}, "unsupported Bash command structure"),
+                               ({"Type": "File", "Stmts": [{"Cmd": {"Type": []}}]}, "unsupported Bash command structure")):
+            with self.subTest(expected=expected), patch.object(self.backend, "parse_image", return_value=tree):
+                with self.assertRaises(self.backend.BashScanError) as caught:
+                    self.backend.scan_bash(source, 3)
+                self.assertEqual(str(caught.exception), expected)
+        for endpoint, expected in ((dict(end, Offset=3), "invalid Bash source offset"),
+                                   (dict(end, Offset=1), "Bash position splits a UTF-8 character"),
+                                   (dict(end, Col=2), "inconsistent Bash source coordinates")):
+            word = {"Pos": start, "End": endpoint, "Parts": [{"Type": "Lit", "Pos": start, "End": endpoint}]}
+            tree = {"Type": "File", "Stmts": [{"Cmd": {"Type": "CallExpr", "Pos": start, "End": end, "Args": [word]}}]}
+            with self.subTest(expected=expected), patch.object(self.backend, "parse_image", return_value=tree):
+                with self.assertRaises(self.backend.BashScanError) as caught:
+                    self.backend.scan_bash(source, 3)
+                self.assertEqual(str(caught.exception), expected)
+        with patch.object(self.backend, "parse_image") as parser, patch.object(self.backend, "MAX_SOURCE_BYTES", 3):
+            for data, reason in ((b"1234", "Bash source exceeds the size limit"), (b"\x00", "Bash source contains a NUL byte"),
+                                 (b"\xff", "Bash source is not UTF-8")):
+                with self.subTest(reason=reason):
+                    with self.assertRaises(self.backend.BashScanError) as caught:
+                        self.backend.scan_bash(data, 3)
+                    self.assertEqual(str(caught.exception), reason)
+            parser.assert_not_called()
+
+    def test_pinned_parser_bounds_collect_the_child_and_preserve_the_callers_descriptor(self):
+        parser = self.cached_parser()
+        pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
+        digest, = re.findall(r"^SHFMT_LINUX_AMD64_SHA256=([a-f0-9]{64})$", pin, re.M)
+        with os.fdopen(os.open(parser, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+            self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), digest)
+            children = []
+            spawn = subprocess.Popen
+
+            def remember_child(*args, **kwargs):
+                proc = spawn(*args, **kwargs)
+                children.append(proc)
+                return proc
+
+            for setting, reason in (("PARSER_SECONDS", "Bash parser timed out"),
+                                    ("MAX_TREE_BYTES", "Bash parser output exceeds the size limit")):
+                with self.subTest(setting=setting), patch.object(self.backend, setting, 0), \
+                        patch.object(self.backend.subprocess, "Popen", side_effect=remember_child):
+                    count = len(children)
+                    with self.assertRaises(self.backend.BashScanError) as caught:
+                        self.backend.scan_bash(b"true\n", stream.fileno())
+                    self.assertEqual(str(caught.exception), reason)
+                    self.assertEqual(len(children), count + 1)
+                    self.assertIsNotNone(children[-1].returncode)
+                    self.assertTrue(children[-1].stdin.closed and children[-1].stdout.closed)
+                    os.fstat(stream.fileno())
+
+
+class IncrementalSyntaxTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.root = Path(private.name)
+        self.baseline = self.root / "previous.json"
+
+    def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
+        if baseline:
+            command.extend(["--baseline", str(self.baseline), "--baseline-sha256",
+                            hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
+        if details:
+            command.append("--details")
+        result = subprocess.run([*command, "--", *files], cwd=checkout, capture_output=True, timeout=15)
+        if expected_error is not None:
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+            self.assertIn(expected_error, result.stderr)
+            return None
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        return json.loads(result.stdout)
+
+    def test_two_source_trees_incremental_matches_full_and_reopens_dependencies(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        (first / "helper.py").write_text("def helper(x=0): return x\n", encoding="utf-8")
+        (first / "wrapper.py").write_text("from helper import helper\ndef wrap(): return helper()\n",
+                                          encoding="utf-8")
+        (first / "entry.py").write_text("from wrapper import wrap\nwrap()\n", encoding="utf-8")
+        (first / "old.py").write_text("def retired(): pass\n", encoding="utf-8")
+        files = ("entry.py", "helper.py", "wrapper.py", "old.py")
+        first_run = self.scan(first, *files)
+        self.assertEqual((first_run["parsed"], first_run["reused"]), (4, 0))
+        self.baseline.write_text(json.dumps(first_run), encoding="utf-8")
+        warm = self.scan(first, *files, baseline=True)
+        self.assertEqual((warm["parsed"], warm["reused"], warm["files"]), (0, 4, first_run["files"]))
+
+        shutil.copytree(first, second)
+        (second / "helper.py").write_text("def helper(x=42):\n    if x: raise ValueError(x)\n    return x\n",
+                                          encoding="utf-8")
+        (second / "old.py").rename(second / "renamed.py")
+        current = (*files[:3], "renamed.py")
+        delta = self.scan(second, *current, baseline=True)
+        cold = self.scan(second, *current)
+        self.assertEqual(delta["files"], cold["files"])
+        self.assertEqual((delta["parsed"], delta["reused"]), (2, 2))
+        self.assertEqual(delta["review"], {"changed_or_reparsed": ["helper.py", "renamed.py"],
+                                          "removed_from_selection": ["old.py"],
+                                          "possible_static_importers": ["entry.py", "wrapper.py"],
+                                          "other_dependency_effects": "open", "semantic_credit": "none"})
+        self.assertEqual([x["kind"] for x in delta["files"]["helper.py"]["records"]["exits"]],
+                         ["Raise", "Return"])
+        self.assertEqual(delta["files"]["wrapper.py"]["records"]["sites"][0]["operands"], [])
+
+    def test_refuses_summary_old_schema_and_incomplete_snapshots(self):
+        (self.root / "empty.py").write_bytes(b"")
+        full = self.scan(self.root, "empty.py")
+        summary = self.scan(self.root, "empty.py", details=False)
+        missing = copy.deepcopy(full)
+        del missing["files"]["empty.py"]["records"]["sites"]
+        wrong_count = copy.deepcopy(full)
+        wrong_count["files"]["empty.py"]["counts"]["sites"] = False
+        for value, error in ((summary, b"incompatible or incomplete"), ({"schema": 1}, b"incompatible"),
+                             (missing, b"invalid syntax record count"), (wrong_count, b"invalid syntax record count")):
+            with self.subTest(error=error, value=value):
+                self.baseline.write_text(json.dumps(value), encoding="utf-8")
+                self.scan(self.root, "empty.py", baseline=True, expected_error=error)
+        old_collector = copy.deepcopy(full)
+        old_collector["files"]["empty.py"]["collector_sha256"] = "0" * 64
+        self.baseline.write_text(json.dumps(old_collector), encoding="utf-8")
+        fresh = self.scan(self.root, "empty.py", baseline=True)
+        self.assertEqual((fresh["reused"], fresh["parsed"], fresh["files"]), (0, 1, full["files"]))
+        self.baseline.write_bytes(b'{"schema":2,"schema":2}')
+        self.scan(self.root, "empty.py", baseline=True, expected_error=b"duplicate key")
+
+    def test_sibling_import_from_directly_launched_script_is_a_candidate(self):
+        package = self.root / "pkg"
+        package.mkdir()
+        (package / "entry.py").write_text("import helper\nhelper.run()\n", encoding="utf-8")
+        (package / "helper.py").write_text("def run(): return 1\n", encoding="utf-8")
+        paths = ("pkg/entry.py", "pkg/helper.py")
+        self.baseline.write_text(json.dumps(self.scan(self.root, *paths)), encoding="utf-8")
+        (package / "helper.py").write_text("def run(): return 2\n", encoding="utf-8")
+        result = self.scan(self.root, *paths, baseline=True)
+        self.assertEqual(result["review"]["possible_static_importers"], ["pkg/entry.py"])
+        self.assertEqual((result["parsed"], result["reused"]), (1, 1))
+
+    def test_refuses_missing_site_coordinates_despite_matching_counts(self):
+        (self.root / "probe.py").write_text("f()\n", encoding="utf-8")
+        snapshot = self.scan(self.root, "probe.py")
+        row = snapshot["files"]["probe.py"]
+        self.assertEqual(row["counts"]["sites"], 1)
+        site = row["records"]["sites"][0]
+        for damaged, reason in (({}, b"invalid syntax record span"),
+                                ({**site, "operands": [{}]}, b"invalid syntax callee or operand span"),
+                                ({**site, "executed": True}, b"unexpected syntax snapshot fields"),
+                                ({**site, "callee": [1, 0, 1, 3]}, b"syntax records differ from the producer receipt"),
+                                ({**site, "owner": []}, b"unknown syntax call owner")):
+            with self.subTest(damage=reason):
+                row["records"]["sites"][0] = damaged
+                self.baseline.write_text(json.dumps(snapshot), encoding="utf-8")
+                self.scan(self.root, "probe.py", baseline=True, expected_error=reason)
+
+    def test_rust_parser_from_another_build_is_refused_before_scanning(self):
+        crate = PROJECT / "scripts/dev-tools/review-rust"
+        inputs = [(crate / name).read_bytes() for name in ("Cargo.toml", "Cargo.lock", "src/main.rs")]
+        frame = b"".join(len(data).to_bytes(8, "big") + data for data in inputs)
+        path = self.root / "source.rs"
+        path.write_text("fn demo() {}\n", encoding="utf-8")
+        parser = self.root / "parser"
+        receipt = self.root / "frame"
+        worker_code = self.root / "status"
+        invoked = self.root / "visited"
+        parser.write_text("#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n"
+                          "assert sys.argv[1:] == ['--build-inputs']\n"
+                          f"Path({str(invoked)!r}).write_bytes(b'checked')\n"
+                          f"sys.stdout.buffer.write(Path({str(receipt)!r}).read_bytes())\n"
+                          f"sys.exit(int(Path({str(worker_code)!r}).read_text()))\n", encoding="utf-8")
+        parser.chmod(0o700)
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+                   "--rust-parser", str(parser), "--rust-parser-sha256",
+                   hashlib.sha256(parser.read_bytes()).hexdigest(), "--", path.name]
+        for data, status, error in ((frame[:-1], 0, b"incomplete Rust parser build receipt"),
+                                    (frame + b"x", 0, b"Rust parser build inputs differ"),
+                                    (b"old receipt", 0, b"Rust parser build inputs differ"),
+                                    (frame, 23, b"incomplete Rust parser build receipt")):
+            with self.subTest(error=error, size=len(data)):
+                receipt.write_bytes(data)
+                worker_code.write_text(str(status), encoding="ascii")
+                invoked.unlink(missing_ok=True)
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual(invoked.read_bytes(), b"checked")
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(error, result.stderr)
+
+
+class RustSyntaxTests(unittest.TestCase):
+    def test_receipt_requires_fresh_source_complete_counts_and_worker_success(self):
+        spec = importlib.util.spec_from_file_location("review_rust", PROJECT / "scripts/review-rust.py")
+        if spec is None or spec.loader is None:
+            self.fail("Rust syntax collector is unavailable")
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        source = b"fn f(){}"
+        header = "YT-RUST-SYNTAX\t1\t{nonce}\t{dev}\t{ino}\t8\n"
+        row = "D\t-\tFunction\t0:8\t3:4\t4:6\n"
+        end = "END\t{nonce}\t1\t0\t0\t0\n"
+        complete = header + row + end
+        cases = (
+            ("valid", complete, 0, None),
+            ("empty", "", 0, "Rust parser failed or produced an invalid report size"),
+            ("stale", complete.replace("{nonce}", "old"), 0, "Rust syntax report source or request mismatch"),
+            ("wrong-source", complete.replace("{ino}", "0"), 0, "Rust syntax report source or request mismatch"),
+            ("old-format", "D\traw\n" + end, 0, "Rust syntax report source or request mismatch"),
+            ("truncated", complete[:-1], 0, "incomplete or oversized Rust syntax report"),
+            ("missing-trailer", header + row, 0, "incomplete Rust syntax report trailer"),
+            ("missing-row", header + end, 0, "Rust syntax report count mismatch"),
+            ("missing-fields", header + "D\n" + end, 0, "incomplete Rust syntax record"),
+            ("invalid-range", complete.replace("0:8", "0:9"), 0, "invalid Rust source byte boundary"),
+            ("wrong-parent", complete.replace("D\t-", "D\t0"), 0, "invalid Rust syntax owner"),
+            ("status", complete, 65, "Rust parser failed or produced an invalid report size"),
+            ("timeout", "", None, "Rust syntax collection timed out"),
+        )
+        with open(os.devnull, "rb") as parser:
+            fd = parser.fileno()
+            for case, template, status, reason in cases:
+                with self.subTest(case=case):
+                    def publish(argv, *, stdin, stdout, pass_fds, **options):
+                        self.assertEqual((argv[0], pass_fds), (f"/proc/self/fd/{fd}", (fd,)))
+                        self.assertEqual(stdin.read(), source)
+                        info = os.fstat(stdin.fileno())
+                        self.assertEqual(info.st_size, len(source))
+                        if status is None:
+                            raise subprocess.TimeoutExpired(["synthetic-private-diagnostic"], options["timeout"])
+                        data = template.format(nonce=argv[1], dev=info.st_dev, ino=info.st_ino)
+                        stdout.write(data.encode("ascii"))
+                        return subprocess.CompletedProcess(argv, status)
+
+                    with patch.object(backend.subprocess, "run", side_effect=publish) as invoked:
+                        if reason is None:
+                            result = backend.scan_rust(source, fd)
+                            self.assertEqual([entry["name"] for entry in result["declarations"]], ["f"])
+                            self.assertEqual(result["declarations"][0]["parameters"], "()")
+                        else:
+                            with self.assertRaises(ValueError) as caught:
+                                backend.scan_rust(source, fd)
+                            self.assertEqual(str(caught.exception), reason)
+                    invoked.assert_called_once()
+                    os.fstat(fd)
+
+    def test_reviewed_rust_binary_reports_utf8_scopes_operands_and_boundaries(self):
+        binary = os.environ.get("REVIEW_RUST_PARSER")
+        digest = os.environ.get("REVIEW_RUST_PARSER_SHA256")
+        if binary is None and digest is None:
+            self.skipTest("REVIEW_RUST_PARSER and REVIEW_RUST_PARSER_SHA256 select the reviewed build")
+        if not binary or not digest:
+            self.fail("Rust parser path and reviewed digest must be supplied together")
+        source = (
+            "\ufeff#!/usr/bin/env rust-script\r\n"
+            "#[cfg(unix)] mod companion;\r\n"
+            "unsafe extern \"C\" { fn foreign(x: i32); }\r\n"
+            "fn été(x: R) { let cb = |n: u32| -> Result<u32, E> { return café(n)?; };\r\n"
+            "x.tâche(\r\n   1, 2); log!(hidden()); let _ = async { work().await }; }\r\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as private:
+            (Path(private) / "probe.rs").write_bytes(source)
+            (Path(private) / "empty.rs").write_bytes(b"// No declarations.\n")
+            command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+                       "--details", "--rust-parser", binary, "--rust-parser-sha256", digest,
+                       "--", "probe.rs", "empty.rs"]
+            result = subprocess.run(command, cwd=private, capture_output=True, timeout=30)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        files = json.loads(result.stdout)["files"]
+        self.assertEqual(files["empty.rs"]["counts"], {"declarations": 0, "sites": 0, "exits": 0, "boundaries": 0})
+        self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
+        records = files["probe.rs"]["records"]
+        names = {row["name"]: row for row in records["declarations"]}
+        self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
+        self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
+        self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
+
+        def token(span):
+            line, col, end, stop = span
+            self.assertEqual(line, end)
+            return source.splitlines(keepends=True)[line - 1][col:stop].decode("utf-8")
+
+        calls = {token(s["callee"]): s for s in records["sites"]}
+        self.assertCountEqual(calls, ("café", "tâche", "log", "work"))
+        self.assertEqual(calls["café"]["owner"], names["<closure>"]["id"])
+        self.assertEqual(calls["work"]["owner"], names["<async>"]["id"])
+        self.assertEqual(token(calls["tâche"]["receiver"]), "x")
+        self.assertEqual([token(arg["span"]) for arg in calls["tâche"]["operands"]], ["1", "2"])
+        self.assertEqual((calls["log"]["kind"], calls["log"]["operands"]), ("Macro", []))
+        self.assertCountEqual([(e["owner"], e["kind"]) for e in records["exits"]],
+                              [(names["<closure>"]["id"], "Return"), (names["<closure>"]["id"], "Try")])
+        self.assertCountEqual([b["kind"] for b in records["boundaries"]],
+                              ["ExternalModule", "Attribute", "ExternalImplementation", "UnexpandedMacro"])
+
+
 if __name__ == "__main__":
     unittest.main()

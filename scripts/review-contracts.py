@@ -1,22 +1,29 @@
 # SPDX-License-Identifier: MIT
 """yt-dlp-aria2-downloader-gui: scripts/review-contracts.py.
 
-Read a batch of source files from a frozen, independently identified audit
-register. Return recorded declarations and call expressions for further review.
+Query a frozen audit register or index the syntax of a bounded source selection.
+Incremental reuse requires matching source and collector identities.
 """
 
 import argparse
 import ast
-from contextlib import closing
+from contextlib import ExitStack, closing
+import fcntl
+from functools import partial
 import hashlib
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import re
+import resource
+import selectors
 import sqlite3
 import stat
+import subprocess
 import sys
+import time
 
 
 class RegisterError(ValueError):
@@ -26,13 +33,23 @@ class RegisterError(ValueError):
 def read_regular(path, limit):
     """Read one bounded regular file from the opened descriptor."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if fd < 3:
+        # A caller may have closed a standard stream. Keep the executable
+        # separate from the child's stdin, stdout and stderr remapping.
+        original_fd = fd
+        try:
+            fd = fcntl.fcntl(original_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        finally:
+            os.close(original_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise RegisterError("invalid input file type or size")
         data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise RegisterError("input file exceeds size limit")
+        after = os.fstat(stream.fileno())
+        if (len(data) != info.st_size or after.st_mtime_ns != info.st_mtime_ns
+                or after.st_ctime_ns != info.st_ctime_ns):
+            raise RegisterError("input file changed during collection")
         return data
 
 
@@ -82,6 +99,29 @@ class PythonSites(ast.NodeVisitor):
     visit_Return = visit_Raise = visit_Yield = visit_YieldFrom = exit_site
 
 
+def python_records(source):
+    """Keep lexical syntax apart from possible inter-file import dependencies."""
+    module = ast.parse(source)
+    visitor = PythonSites()
+    visitor.visit(module)
+    imports = []
+    boundaries = []
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level + (node.module or "")
+            imports.append(prefix)
+            for alias in node.names:
+                separator = "." if node.module else ""
+                imports.append(prefix + separator + alias.name)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("exec", "eval", "compile", "__import__", "getattr"):
+                boundaries.append({"kind": "possible-dynamic-lookup-or-code", "span": span(node)})
+    return {"declarations": visitor.declarations, "sites": visitor.sites, "exits": visitor.exits,
+            "boundaries": boundaries, "imports": sorted(set(imports))}
+
+
 def scan_python(files, details):
     """Index explicit Python source files in a stable checkout using one parse per file."""
     check_paths(files)
@@ -109,6 +149,302 @@ def check_paths(files):
     for name in files:
         if not name or any(part in ("", ".", "..") for part in name.split("/")):
             raise RegisterError("expected repository-relative paths")
+
+
+LANGUAGES = {".py": "python", ".sh": "bash", ".bash": "bash", ".rs": "rust"}
+SECTIONS = ("declarations", "sites", "exits", "boundaries")
+RECORD_FIELDS = {
+    "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span"},
+    "sites": {"kind", "owner", "span", "callee", "operands", "command", "receiver"},
+    "exits": {"owner", "kind", "span"},
+    "boundaries": {"owner", "kind", "span", "scope", "inline_source", "body", "delimiter", "destination", "input"},
+}
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def source_language(name):
+    """Include the extensionless Bash hook listed in the canonical shell inventory."""
+    if name == ".githooks/pre-push":
+        return "bash"
+    return LANGUAGES.get(Path(name).suffix)
+
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def distinct_keys(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise RegisterError("duplicate key in syntax snapshot")
+        result[name] = value
+    return result
+
+
+def valid_span(location):
+    """Source locations are end-exclusive byte columns in one-based lines."""
+    return (isinstance(location, list) and len(location) == 4
+            and all(type(value) is int for value in location)
+            and location[0] >= 1 and location[1] >= 0 and location[3] >= 0
+            and location[:2] < location[2:])
+
+
+def syntax_digest(name, row):
+    """Bind a producer's complete lexical record set to one path and source image."""
+    payload = (name, row["language"], row["source_sha256"], row["records"])
+    return digest_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=True,
+                                  separators=(",", ":"), allow_nan=False).encode("ascii"))
+
+
+def validate_syntax_row(name, row):
+    language = source_language(name)
+    if language is None or not isinstance(row, dict) or row.get("language") != language:
+        raise RegisterError("invalid snapshot language")
+    if set(row) != {"language", "source_sha256", "collector_sha256", "counts", "records", "records_sha256"}:
+        raise RegisterError("unexpected syntax snapshot fields")
+    for key in ("source_sha256", "collector_sha256", "records_sha256"):
+        if not isinstance(row.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", row[key]):
+            raise RegisterError("invalid snapshot identity")
+    records = row.get("records")
+    if not isinstance(records, dict) or not isinstance(row.get("counts"), dict):
+        raise RegisterError("missing syntax records")
+    if records.keys() - {*SECTIONS, "imports"} or row["counts"].keys() - set(SECTIONS):
+        raise RegisterError("unexpected syntax snapshot fields")
+    for key in SECTIONS:
+        entries = records.get(key)
+        count = row["counts"].get(key)
+        if not isinstance(entries, list) or type(count) is not int or len(entries) != count:
+            raise RegisterError("invalid syntax record count")
+        for record in entries:
+            if not isinstance(record, dict) or not valid_span(record.get("span")):
+                raise RegisterError("invalid syntax record span")
+            if record.keys() - RECORD_FIELDS[key]:
+                raise RegisterError("unexpected syntax snapshot fields")
+    owners = set()
+    for declaration in records["declarations"]:
+        identifier = declaration.get("id")
+        parent = declaration.get("parent")
+        if (not {"parent", "name", "kind"} <= declaration.keys()
+                or not all(isinstance(declaration[key], str) and declaration[key] for key in ("kind", "name"))
+                or not isinstance(identifier, str) or not identifier or identifier in owners
+                or parent is not None and (not isinstance(parent, str) or parent not in owners)):
+            raise RegisterError("invalid syntax declaration owner or identity")
+        owners.add(identifier)
+    for site in records["sites"]:
+        owner = site.get("owner")
+        if "owner" not in site or owner is not None and (not isinstance(owner, str) or owner not in owners):
+            raise RegisterError("unknown syntax call owner")
+        operands = site.get("operands")
+        if not valid_span(site.get("callee")) or not isinstance(operands, list) or not all(
+                isinstance(arg, dict) and isinstance(arg.get("kind"), str) and valid_span(arg.get("span"))
+                for arg in operands):
+            raise RegisterError("invalid syntax callee or operand span")
+        for arg in operands:
+            if arg.keys() - {"kind", "span", "name", "source", "literal"}:
+                raise RegisterError("unexpected syntax snapshot fields")
+        if language == "bash":
+            word = site.get("command")
+            if (not isinstance(word, dict) or set(word) != {"kind", "span", "source", "literal"}
+                    or word["span"] != site["callee"] or not isinstance(word["source"], str)):
+                raise RegisterError("invalid Bash command record")
+    for record in records["exits"] + records["boundaries"]:
+        owner = record.get("owner")
+        if not isinstance(record.get("kind"), str) or (
+                owner is not None and (not isinstance(owner, str) or owner not in owners)):
+            raise RegisterError("invalid syntax exit or boundary")
+    imports = records.get("imports")
+    if not isinstance(imports, list) or not all(isinstance(i, str) for i in imports):
+        raise RegisterError("invalid syntax import list")
+
+
+def baseline_records(path, expected):
+    """Admit only a complete detailed receipt whose digest came from its producer."""
+    if path is None and expected is None:
+        return {}
+    if path is None or not re.fullmatch(r"[a-f0-9]{64}", expected or ""):
+        raise RegisterError("baseline requires its independent SHA-256")
+    image = read_regular(path, 128 * 1024 * 1024)
+    if digest_bytes(image) != expected:
+        raise RegisterError("baseline digest mismatch")
+    data = json.loads(image, object_pairs_hook=distinct_keys, parse_constant=finite_number,
+                      parse_float=finite_number)
+    if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 2 or (
+            data.get("evidence") != "selected-source-syntax" or data.get("detailed") is not True):
+        raise RegisterError("incompatible or incomplete syntax snapshot")
+    files = data.get("files")
+    if not isinstance(files, dict) or not all(isinstance(name, str) for name in files):
+        raise RegisterError("invalid snapshot file inventory")
+    check_paths(list(files))
+    for name, row in files.items():
+        validate_syntax_row(name, row)
+        if syntax_digest(name, row) != row["records_sha256"]:
+            raise RegisterError("syntax records differ from the producer receipt")
+    return files
+
+
+def open_parser(stack, path, expected):
+    """Keep the same admitted executable open across the batch (stable local build)."""
+    if path is None or not re.fullmatch(r"[a-f0-9]{64}", expected or ""):
+        raise RegisterError("missing parser path or trusted build digest")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    stream = stack.enter_context(os.fdopen(fd, "rb"))
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 1024 * 1024 or not info.st_mode & 0o111:
+        raise RegisterError("invalid parser executable")
+    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+        raise RegisterError("parser executable digest mismatch")
+    return fd
+
+
+def verify_rust_build(fd, inputs):
+    """Compare the exact build-input frames embedded by the admitted Rust executable."""
+    expected = b"".join(len(data).to_bytes(8, "big") + data for data in inputs)
+    with subprocess.Popen([f"/proc/self/fd/{fd}", "--build-inputs"], pass_fds=(fd,),
+                          cwd="/", env={}, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        assert child.stdout is not None
+        deadline = time.monotonic() + 5
+        pos = 0
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise RegisterError("Rust build inspection timed out")
+                    chunk = os.read(child.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if chunk != expected[pos:pos + len(chunk)]:
+                        raise RegisterError("Rust parser build inputs differ")
+                    pos += len(chunk)
+            if child.wait(timeout=max(0, deadline - time.monotonic())) != 0 or pos != len(expected):
+                raise RegisterError("incomplete Rust parser build receipt")
+        except subprocess.TimeoutExpired:
+            raise RegisterError("Rust build inspection timed out") from None
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def collectors(args, languages, stack):
+    """Fingerprint the reviewed collectors and the parser used for each language."""
+    driver = digest_bytes(read_regular(__file__, 1024 * 1024))
+    result = {}
+    for language in sorted(languages):
+        identity = [driver, sys.implementation.name, sys.version]
+        if language == "python":
+            collect = python_records
+        else:
+            backend = SCRIPTS / f"review-{language}.py"
+            code = read_regular(backend, 1024 * 1024)
+            build_inputs = []
+            if language == "bash":
+                pin = read_regular(SCRIPTS / "dev-tools/shfmt-pin.env", 4096)
+                pins = re.findall(rb"^SHFMT_LINUX_AMD64_SHA256=([a-f0-9]{64})$", pin, re.M)
+                if len(pins) != 1:
+                    raise RegisterError("invalid repository shfmt pin")
+                digest = pins[0].decode("ascii")
+                executable = args.shfmt
+            else:
+                digest = args.rust_parser_sha256
+                executable = args.rust_parser
+                crate = SCRIPTS / "dev-tools/review-rust"
+                for filename in ("Cargo.toml", "Cargo.lock", "src/main.rs"):
+                    data = read_regular(crate / filename, 1024 * 1024)
+                    build_inputs.append(data)
+                    identity.append(digest_bytes(data))
+            fd = open_parser(stack, executable, digest)
+            if build_inputs:
+                verify_rust_build(fd, build_inputs)
+            identity.extend((digest_bytes(code), digest))
+            spec = importlib.util.spec_from_file_location(f"review_{language}", backend)
+            if spec is None or spec.loader is None:
+                raise RegisterError("cannot load reviewed syntax collector")
+            module = importlib.util.module_from_spec(spec)
+            # Execute only sibling development-tool code from the reviewed checkout.
+            exec(compile(code, str(backend), "exec"), module.__dict__)
+            collect = partial(getattr(module, f"scan_{language}"), parser_fd=fd)
+        result[language] = (digest_bytes(json.dumps(identity).encode("ascii")), collect)
+    return result
+
+
+def import_candidates(path, imports):
+    """Translate static import spellings into possible checkout-relative module paths."""
+    candidates = set()
+    package = Path(path).parts[:-1]
+    for entry in imports:
+        name = entry.lstrip(".")
+        level = len(entry) - len(name)
+        if level > len(package):
+            continue
+        # A reviewed module might also run directly as a script. Both the
+        # project root and its parent directory are possible import roots.
+        roots = (package[:len(package) + 1 - level],) if level else ((), package)
+        for root in roots:
+            parts = (*root, *name.split(".")) if name else root
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                candidates.update((prefix + ".py", prefix + "/__init__.py"))
+    return candidates
+
+
+def impact_summary(files, changed, removed):
+    """Compute reverse static import reachability within this exact selection."""
+    reverse = {}
+    for name, row in files.items():
+        for target in import_candidates(name, row["records"]["imports"]):
+            reverse.setdefault(target, set()).add(name)
+    reached = set(changed) | set(removed)
+    pending = list(reached)
+    while pending:
+        for caller in reverse.get(pending.pop(), ()):
+            if caller not in reached:
+                reached.add(caller)
+                pending.append(caller)
+    return {"changed_or_reparsed": sorted(changed), "removed_from_selection": sorted(removed),
+            "possible_static_importers": sorted(reached - set(changed) - set(removed)),
+            "other_dependency_effects": "open", "semantic_credit": "none"}
+
+
+def scan_selection(args):
+    """Reuse complete lexical indexes only for the same path, source and collector."""
+    check_paths(args.files)
+    languages = {source_language(name) for name in args.files}
+    if None in languages:
+        raise RegisterError("unsupported source suffix")
+    baseline = baseline_records(args.baseline, args.baseline_sha256)
+    files = {}
+    reparsed = []
+    with ExitStack() as stack:
+        backends = collectors(args, languages, stack)
+        for name in sorted(args.files):
+            path = Path(name)
+            if path.resolve() != Path.cwd() / path:
+                raise RegisterError("expected a regular source inside the checkout")
+            source = read_regular(path, 16 * 1024 * 1024)
+            digest = digest_bytes(source)
+            language = source_language(name)
+            fingerprint, collect = backends[language]
+            old = baseline.get(name)
+            if old and (old["source_sha256"], old["collector_sha256"]) == (digest, fingerprint):
+                files[name] = old
+                continue
+            records = collect(source)
+            records.setdefault("imports", [])
+            files[name] = {"language": language, "source_sha256": digest, "collector_sha256": fingerprint,
+                           "counts": {key: len(records[key]) for key in SECTIONS}, "records": records}
+            files[name]["records_sha256"] = syntax_digest(name, files[name])
+            validate_syntax_row(name, files[name])
+            reparsed.append(name)
+    impact = impact_summary(files, reparsed, set(baseline) - files.keys())
+    if not args.details:
+        for row in files.values():
+            del row["records"]
+    return {"schema": 2, "evidence": "selected-source-syntax", "detailed": args.details,
+            "files": files, "parsed": len(reparsed), "reused": len(files) - len(reparsed),
+            "review": impact}
 
 
 def finite_number(token):
@@ -230,12 +566,32 @@ def main(argv=None):
     query.add_argument("--commit", required=True, help="full commit ID of the reviewed checkout")
     query.add_argument("--tree", required=True, help="full tree ID of the reviewed checkout")
     scan = commands.add_parser("scan-python", help="parse selected Python sources in the current checkout")
-    for subcommand in (query, scan):
+    selection = commands.add_parser("scan", help="collect or reuse selected Bash, Python and Rust syntax")
+    selection.add_argument("--baseline", type=Path, help="previous detailed scan for this selection")
+    selection.add_argument("--baseline-sha256", help="trusted digest of the complete previous scan")
+    selection.add_argument("--shfmt", type=Path, help="executable matching the repository shfmt pin")
+    selection.add_argument("--rust-parser", type=Path, help="reviewed frozen build of review-rust")
+    selection.add_argument("--rust-parser-sha256", help="trusted executable digest from that build")
+    selection.add_argument("--metrics", action="store_true", help="measure the scan before JSON serialization")
+    for subcommand in (query, scan, selection):
         subcommand.add_argument("--details", action="store_true", help="include individual source records")
         subcommand.add_argument("files", nargs="+", help="exact repository-relative paths")
     args = parser.parse_args(argv)
     try:
-        if args.action == "scan-python":
+        if args.action == "scan":
+            wall = time.monotonic_ns()
+            cpu = time.process_time_ns()
+            result = scan_selection(args)
+            if args.metrics:
+                children = resource.getrusage(resource.RUSAGE_CHILDREN)
+                result["metrics"] = {
+                    "wall_ns": time.monotonic_ns() - wall,
+                    "driver_cpu_ns": time.process_time_ns() - cpu,
+                    "child_cpu_seconds": children.ru_utime + children.ru_stime,
+                    "driver_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                    "largest_child_peak_rss_kib": children.ru_maxrss,
+                }
+        elif args.action == "scan-python":
             result = scan_python(args.files, args.details)
         else:
             result = read_register(args.register, args.sha256, args.commit, args.tree, args.files, args.details)

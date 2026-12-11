@@ -230,7 +230,128 @@ arguments, including keyword and starred operands. Owners are lexical.
 Decorators, defaults and class bodies have their own execution semantics.
 Explicit returns, raises and yields have positions. Implicit exits, exceptions
 from callees, dynamic dispatch, shell fragments in strings and runtime values
-require separate evidence. Bash and Rust use the register query above.
+require separate evidence.
+
+### Incremental source review
+
+Run the reviewed tool from the checkout containing the sources to inspect.
+Use its absolute path from a separate reviewed checkout when comparing
+branches. Supply the entire bounded selection (up to 256 explicit relative
+paths) each time. Include unchanged callers. Paths omitted on the next run
+are reported as removed from the selection. For a file move, reconcile the
+old path with the new path in the review register.
+
+For example, with a private evidence directory and a stable checkout:
+
+```bash
+set -euo pipefail
+umask 077
+evidence=$(mktemp -d -- "${TMPDIR:-/tmp}/contract-review.XXXXXXXX")
+review_tool="$PWD/scripts/review-contracts.py"
+python3 -IB "$review_tool" scan --details -- \
+    scripts/review-contracts.py tests/ci-validation-integration.py > "$evidence/first.json"
+first_digest=$(sha256sum < "$evidence/first.json")
+first_digest=${first_digest%% *}
+printf 'Evidence directory: %s\nBaseline SHA-256: %s\n' "$evidence" "$first_digest"
+```
+
+Record the digest, candidate commit and tree, checkout cleanliness, selected
+paths and tool version with the run. From the second checkout, pass the
+trusted digest from that receipt. Use a new output file for every attempt.
+Check the exit status before admitting or hashing any output.
+
+```bash
+python3 -IB "$review_tool" scan --baseline "$evidence/first.json" \
+    --baseline-sha256 "$first_digest" --details -- \
+    scripts/review-contracts.py tests/ci-validation-integration.py > "$evidence/second.json"
+```
+
+Omit `--details` for compact counts. Only a complete detailed result can
+serve as a baseline. Each file retains its source SHA-256, parser/collector
+fingerprint and lexical records. Source bytes, relative path and collector
+identity must match for reuse. A changed collector triggers a fresh parse.
+Compare the `files` object against a cold scan of the same selection when
+qualifying a parser change. Preserve the `parsed` and `reused` counts to
+measure the work saved.
+Use `--metrics` on fresh CLI invocations to record elapsed time before JSON
+serialization, driver and child CPU time, and their separate Linux peak
+resident sizes. Keep the comparison's file selection, toolchain and output
+mode identical.
+
+For a `.sh` or `.bash` source or the tracked `.githooks/pre-push`, supply
+the executable obtained from the repository's
+[formatter bootstrap](SHELL_STYLE.md#formatting-and-review-discipline). On a new development
+host, provision the Cargo.lock dependencies once with
+`cargo fetch --locked --manifest-path scripts/dev-tools/review-rust/Cargo.toml`
+when network access is authorized. With the verified formatter and Cargo
+cache available, run all three parsers from the reviewed checkout:
+
+```bash
+shfmt_path=$(./scripts/dev-tools/ensure-shfmt.sh)
+private_build="$evidence/build"
+cargo build --frozen --release --manifest-path scripts/dev-tools/review-rust/Cargo.toml \
+    --target-dir "$private_build"
+rust_parser="$private_build/release/review-rust"
+rust_digest=$(sha256sum < "$rust_parser")
+rust_digest=${rust_digest%% *}
+python3 -IB "$review_tool" scan --shfmt "$shfmt_path" \
+    --rust-parser "$rust_parser" --rust-parser-sha256 "$rust_digest" -- \
+    tests/run-all.sh scripts/review-contracts.py tests/process-observer-rs/src/main.rs
+```
+
+Record the executable digest from that successful build alongside the crate
+sources, Cargo.lock, compiler and tree. Pass its path as `--rust-parser` and
+the recorded digest as `--rust-parser-sha256`. Keep executables and reviewed
+collector sources in a stable trusted directory. No parser builds or downloads
+take place during a scan. The private development tools are separate from
+the application runtime.
+
+The maintainer approved four packages for this source-review crate only.
+`syn` parses the Rust grammar, `proc-macro2` exposes source positions,
+`quote` supports the syntax library's printing feature and `unicode-ident`
+classifies Unicode identifiers. The standard library provides no Rust parser.
+A name search alone misses nested expressions and closures. Cargo.lock pins
+the four checksums. The first three crates are dual MIT/Apache-2.0 licensed;
+`unicode-ident` also carries the Unicode-3.0 license. `proc-macro2` and
+`quote` run build scripts when provisioning the development executable.
+Review them and the frozen graph when updating the pins. Keep the parser
+behind its versioned protocol so it can be replaced if upstream support ends.
+
+After each scan, examine changes to result handling, dependencies and error
+paths. The report lists transitive candidate importers for Python module
+spellings within the selection. File loading via PATH, callbacks, plugins,
+indirect commands, Rust name resolution and generated fragments require
+separate review. Each source record describes syntax. Enter established
+targets, argument bindings, behavior and execution observations separately
+in the contract register. Record the exact selection and open boundaries so
+another agent can resume the same work.
+
+To check the CLI from a clean checkout, run
+`python3 -B tests/ci-validation-integration.py ContractRegisterTests IncrementalSyntaxTests`.
+The tests build local fixtures and compare a two-tree incremental scan with
+a cold result. They also exercise malformed snapshots and stale parser receipts.
+Exit 0 from the scanner means that it exported the requested syntax. An
+inspection refusal exits 65; discard its stdout. Confirm the selected and
+executed native parser tests independently when reviewing backend changes.
+
+Run the reader and both adapters together with `ContractRegisterTests`,
+`IncrementalSyntaxTests`, `BashSyntaxTests` and `RustSyntaxTests` in the
+same unittest entry point. Provision the pinned shfmt cache and frozen Rust
+build first. Set `REVIEW_RUST_PARSER` and `REVIEW_RUST_PARSER_SHA256` to the
+admitted build's path and digest for its real parser cases. Record any skip.
+For changes to the Rust collector, qualify its binary target from the same
+reviewed sources and private build directory:
+
+```bash
+manifest=scripts/dev-tools/review-rust/Cargo.toml
+cargo fmt --manifest-path "$manifest" --check
+cargo tree --manifest-path "$manifest" --frozen --all-features --target all --edges normal,build,dev
+cargo clippy --manifest-path "$manifest" --target-dir "$private_build" --frozen --all-targets -- -D warnings
+cargo test --manifest-path "$manifest" --target-dir "$private_build" --frozen --release --all-targets
+```
+
+The Python quality checks and their
+evidence are described in [Python quality audit](#python-quality-audit).
 
 ## Python changes
 

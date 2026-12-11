@@ -43,7 +43,13 @@ evidence. For a small edit the diff and its focused check usually suffice.
 - Resume audits from the existing register. Use stable IDs and the caller/callee
   index to find affected sites. For a registered candidate, use the
   [batch register reader](TESTING.md#query-a-local-contract-register) for the
-  affected files. Use its source scan for changed Python declarations and calls.
+  affected files. For Bash, Python or Rust contract changes, run the
+  [source scan](TESTING.md#incremental-source-review) on the changed files
+  and relevant callers. Record the selected paths, collector and source
+  identities, open boundaries and evidence that resolves them. Use a previous
+  detailed scan with its independently recorded digest when resuming the same
+  selection on another branch. If a parser or earlier evidence is unavailable,
+  record the affected sites and review them directly.
   Reuse earlier review while its assumptions about
   callers, dependencies, inputs and error paths still hold. Link shared evidence
   to each site it covers. For repeated calls, review the common contract once
