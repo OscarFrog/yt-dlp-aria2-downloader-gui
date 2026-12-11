@@ -1782,10 +1782,21 @@ export PATH="${INJECTION_BIN}:${PATH}"
         self.assertEqual((self.root() / "owned").read_text(), "owned")
 
     def test_signals_preserve_status_and_clean_only_owned_root(self):
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root_parent = os.open(self.tmp, directory_flags)
+        self.addCleanup(os.close, root_parent)
+
+        def parent_entries():
+            try:
+                return set(os.listdir(root_parent))
+            except OSError:
+                raise self.failureException("Cannot inspect the owned root parent") from None
+
         for received, expected in ((signal.SIGHUP, 129), (signal.SIGINT, 130), (signal.SIGTERM, 143)):
             with self.subTest(signal=received):
                 ready = Path(self.environment["READY"])
                 ready.unlink(missing_ok=True)
+                previous_entries = parent_entries()
                 process = subprocess.Popen(
                     ["bash", "-c", "set -euo pipefail\n" + ADMIT_ROOT + """
 ln -s "${FOREIGN}" "${TEST_ROOT}/external-link"
@@ -1800,11 +1811,31 @@ read -r ignored
                     while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertTrue(ready.exists(), "owner shell did not reach signal rendezvous")
+                    try:
+                        root = self.root()
+                        if root.parent != self.tmp:
+                            self.fail("Unexpected owned root location")
+                        if root.name in previous_entries or parent_entries() != previous_entries | {root.name}:
+                            self.fail("Unexpected new owned root")
+                        root_fd = os.open(root.name, directory_flags, dir_fd=root_parent)
+                        self.addCleanup(os.close, root_fd)
+                        link = os.readlink("external-link", dir_fd=root_fd)
+                    except OSError:
+                        raise self.failureException("Cannot authenticate the owned root before signalling") from None
+                    if link != os.fspath(self.foreign):
+                        self.fail("Unexpected link in the owned root")
                     process.send_signal(received)
                     process.wait(timeout=10)
                     stdout, stderr = process.communicate(timeout=2)
                     self.assertEqual(process.returncode, expected, stdout + stderr)
-                    self.assertFalse(self.root().exists())
+                    if parent_entries() != previous_entries:
+                        self.fail("Unexpected entries after owned root cleanup")
+                    try:
+                        links = os.fstat(root_fd).st_nlink
+                    except OSError:
+                        raise self.failureException("Cannot inspect the owned root after signal cleanup") from None
+                    if links:
+                        self.fail("Owned root is still linked after signal cleanup")
                     self.assert_foreign_preserved()
                 finally:
                     if process.poll() is None:
