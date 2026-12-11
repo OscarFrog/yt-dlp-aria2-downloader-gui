@@ -262,6 +262,55 @@ elif not saw_final:
 PY_FFMPEG_OBSERVATION
 }
 
+# Before release both owned children must remain alive. After release the worker
+# finishes first in this wait order. If it failed, leave a still-running monitor
+# to cleanup. Two failures observed together have no proven causal order.
+collect_progress_children() {
+    local phase=$1 run=$2 error_file=$3
+    local role pid status observed=0 failures=0 failure_status=65
+
+    for role in worker monitor; do
+        if [[ ${role} == worker ]]; then
+            pid=${WORKER_PID}
+        else
+            pid=${MONITOR_PID}
+        fi
+        if [[ ${phase} == before ]] || ((failures)); then
+            if kill -0 "${pid}" 2>/dev/null || [[ -d /proc/${pid} ]]; then
+                continue
+            fi
+        fi
+
+        status=0
+        wait "${pid}" || status=$?
+        if [[ ${role} == worker ]]; then
+            WORKER_PID=''
+            if ((status != 0)) && [[ -s ${error_file} ]]; then
+                (tail -n 40 -- "${error_file}" >&2) || :
+            fi
+        else
+            MONITOR_PID=''
+        fi
+        observed=1
+        if [[ ${phase} == before ]] || ((status != 0)); then
+            (printf 'FAIL: %s exited with status %d (observed %s publication release) on run %d.\n' \
+                "${role}" "${status}" "${phase}" "${run}" >&2) || :
+        fi
+        if ((status != 0)); then
+            failures=$((failures + 1))
+            failure_status=${status}
+        fi
+    done
+    if ((failures > 1)); then
+        (printf 'TEST ERROR: unable to order the two child failures on run %d.\n' "${run}" >&2) || :
+        return 2
+    fi
+    if ((failures)) || { [[ ${phase} == before ]] && ((observed)); }; then
+        return "${failure_status}"
+    fi
+    return 0
+}
+
 wait_for_worker_barrier() {
     local run=$1
     local log_file=$2
@@ -270,9 +319,13 @@ wait_for_worker_barrier() {
     local log_deadline=$((SECONDS + WAIT_SECONDS))
 
     while [[ ! -e ${ready_file} ]] && ((SECONDS < log_deadline)); do
+        # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
+        collect_progress_children before "${run}" "${error_file}" || return "$?"
         sleep 0.05
     done
     [[ -e ${ready_file} ]] || {
+        # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
+        collect_progress_children before "${run}" "${error_file}" || return "$?"
         printf 'FAIL: FFmpeg worker never reached publication barrier on run %d.\n' \
             "${run}" >&2
         tail -n 40 -- "${error_file}" >&2 || true
@@ -286,6 +339,7 @@ wait_for_prepublication_progress() {
     local run=$1
     local capture_file=$2
     local result_file=$3
+    local error_file=$4
     local capture_deadline=$((SECONDS + WAIT_SECONDS))
     local status=0
 
@@ -293,6 +347,8 @@ wait_for_prepublication_progress() {
     until observe_real_progress_capture prepublication "${run}" "${capture_file}"; do
         status=$?
         ((status == 75)) || return "${status}"
+        # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
+        collect_progress_children before "${run}" "${error_file}" || return "$?"
         if ((SECONDS >= capture_deadline)); then
             printf 'FAIL: monitor did not render FFmpeg progress before publication on run %d.\n' \
                 "${run}" >&2
@@ -346,22 +402,24 @@ test_real_ffmpeg_progress_run() {
     MONITOR_PID=$!
 
     wait_for_worker_barrier "${run}" "${log_file}" "${ready_file}" "${error_file}"
-    wait_for_prepublication_progress "${run}" "${capture_ref}" "${result_file}"
+    wait_for_prepublication_progress "${run}" "${capture_ref}" "${result_file}" "${error_file}"
 
+    # shellcheck disable=SC2310 # The collector explicitly returns its observation or child status.
+    collect_progress_children before "${run}" "${error_file}" || return "$?"
     : >"${allow_file}"
-    wait "${WORKER_PID}"
-    WORKER_PID=''
-    wait "${MONITOR_PID}"
-    MONITOR_PID=''
-    if [[ ${capture_file} -ef ${capture_ref} ]]; then
-        # shellcheck disable=SC2310 # Release the capture before returning the explicit terminal verdict.
-        assert_real_progress_history "${run}" "${capture_ref}" "${bounds_file}" || history_status=$?
-    else
-        printf 'TEST ERROR: monitor capture identity changed on run %d.\n' "${run}" >&2 || :
-        history_status=2
+    # shellcheck disable=SC2310 # Keep the child status while closing the capture.
+    collect_progress_children after "${run}" "${error_file}" || history_status=$?
+    if ((history_status == 0)); then
+        if [[ ${capture_file} -ef ${capture_ref} ]]; then
+            # shellcheck disable=SC2310 # Close the capture before returning the explicit terminal verdict.
+            assert_real_progress_history "${run}" "${capture_ref}" "${bounds_file}" || history_status=$?
+        else
+            (printf 'TEST ERROR: monitor capture identity changed on run %d.\n' "${run}" >&2) || :
+            history_status=2
+        fi
     fi
     exec {capture_fd}>&- || {
-        printf 'TEST ERROR: cannot close the progress capture on run %d.\n' "${run}" >&2 || :
+        (printf 'TEST ERROR: cannot close the progress capture on run %d.\n' "${run}" >&2) || :
         if ((history_status == 0)); then
             history_status=2
         fi
