@@ -5637,12 +5637,23 @@ while True: signal.pause()
         self.assertIs(observed.exception, child)
         process.poll.assert_called_once_with()
         self.assertEqual(child.__notes__, ['foreign HLS process exited(-15), signal marker present'])
-        process.poll.side_effect = OSError(errno.EIO, 'private process refusal')
-        with mock.patch.object(Path, 'lstat', side_effect=PermissionError('private marker refusal')) as read:
-            with self.assertRaisesRegex(AssertionError, '^foreign HLS process unknown, signal marker unknown$'):
-                with observe_foreign_hls_process(process, marker):
-                    pass
-            read.assert_called_once_with()
+        cases = (
+            (True, True, 'foreign HLS process unknown, signal marker unknown'),
+            (True, False, 'foreign HLS process unknown, signal marker present'),
+            (False, True, 'foreign HLS process running, signal marker unknown'),
+        )
+        for poll_fails, marker_fails, expected in cases:
+            poll_error = OSError(errno.EIO, 'private process refusal') if poll_fails else None
+            read_marker = PermissionError('private marker refusal') if marker_fails else Path.lstat
+            with (self.subTest(poll_fails=poll_fails, marker_fails=marker_fails),
+                  mock.patch.object(process, 'poll', return_value=None, side_effect=poll_error) as poll,
+                  mock.patch.object(Path, 'lstat', autospec=True, side_effect=read_marker) as read):
+                with self.assertRaises(AssertionError) as refusal:
+                    with observe_foreign_hls_process(process, marker):
+                        pass
+                poll.assert_called_once_with()
+                read.assert_called_once_with(marker)
+                self.assertEqual(refusal.exception.args, (expected,))
 
     def test_hls_terminal_refusal_keeps_independent_stream_evidence(self):
         module = self.hls_witness_module()
