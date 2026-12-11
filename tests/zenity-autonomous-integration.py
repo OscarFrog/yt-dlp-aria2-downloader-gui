@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import time
 import re
 from types import SimpleNamespace
@@ -2291,6 +2292,61 @@ class AdapterFailureTests(unittest.TestCase):
                 self.assertFalse(any(event['event'] == 'folder-closed' for event in events))
                 display.close.assert_called_once_with()
                 self.assertEqual(before_cleanup, [] if phase == 'primary-status' else [terminal])
+
+    def test_new_download_entry_marker_routes(self):
+        for route, autonomous in (('multi', '0'), ('autonomous', '1')):
+            directory = self.root / route
+            directory.mkdir(mode=0o700)
+            marker = directory / 'new-download.new-download'
+            env = dict(FIXTURE_AUTONOMOUS=autonomous, FIXTURE_X11_EVENTS=str(directory / 'events'),
+                       FIXTURE_URL='controlled entry')
+            launch_error = RuntimeError('controlled dialog launch')
+            with (self.subTest(route=route), mock.patch.dict(os.environ, env),
+                  mock.patch.object(ADAPTER.subprocess, 'Popen', side_effect=launch_error) as launch):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(ADAPTER.dialog(['--entry']), 0)
+                self.assertTrue(output.getvalue() == 'controlled entry\n', 'Missing initial entry response')
+                launch.assert_not_called()
+
+                pipe_error = BrokenPipeError(errno.EPIPE, 'controlled response failure')
+                with (redirect_stdout(mock.Mock(write=mock.Mock(side_effect=pipe_error))),
+                      self.assertRaises(BrokenPipeError) as stopped):
+                    ADAPTER.dialog(['--entry'])
+                self.assertTrue(stopped.exception is pipe_error, 'The entry response lost its write failure')
+                self.assertTrue(str(marker) not in ''.join(traceback.format_exception(stopped.exception)),
+                                'The entry response disclosed the marker')
+                launch.assert_not_called()
+
+                marker.write_bytes(b'real New download button selected\n')
+                with self.assertRaises(RuntimeError) as stopped:
+                    ADAPTER.dialog(['--entry'])
+                self.assertTrue(stopped.exception is launch_error, 'Unexpected dialog launch refusal')
+                args = ['/unused/real-zenity', '--entry', '--title=qualification:new-download:entry']
+                if autonomous == '1':
+                    launch.assert_called_once_with(args, stdin=None, stdout=subprocess.PIPE)
+                else:
+                    launch.assert_called_once_with(args, stdout=subprocess.PIPE)
+                launch.reset_mock()
+
+                for number in (errno.EACCES, errno.EIO):
+                    with self.subTest(errno=number):
+                        primary = OSError(number, 'private marker diagnosis', os.fspath(marker))
+                        output = io.StringIO()
+                        with (mock.patch.object(ADAPTER.os, 'stat', side_effect=primary) as probe,
+                              redirect_stdout(output), self.assertRaises(OSError) as refused):
+                            ADAPTER.dialog(['--entry'])
+                        self.assertTrue(probe.call_count == 1 and probe.call_args.args == (marker,),
+                                        'The marker probe was not reached as expected')
+                        err = refused.exception
+                        self.assertTrue(err.errno == number and err.__context__ is primary
+                                        and err.__suppress_context__, 'The marker lost its original failure')
+                        public = ''.join(traceback.format_exception(err))
+                        self.assertTrue('Cannot inspect the new-download marker' in public
+                                        and 'private marker diagnosis' not in public and str(marker) not in public,
+                                        'Unexpected public marker refusal')
+                        self.assertTrue(output.getvalue() == '', 'A refused entry supplied a scripted response')
+                        launch.assert_not_called()
 
     def test_success_cannot_display_a_different_final_file(self):
         other = self.root / self.final.name
