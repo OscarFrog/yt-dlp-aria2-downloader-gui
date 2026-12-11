@@ -898,10 +898,12 @@ class CatalogueTests(unittest.TestCase):
 
     def test_fetch_caches_only_a_complete_bounded_response(self):
         class Segments(io.BytesIO):
-            def __init__(self, data):
+            def __init__(self, data, fetcher):
                 super().__init__(data)
                 self.reads = []
                 self.closes = 0
+                self.fetcher = fetcher
+                self.cached_on_close = None
 
             def read(self, limit):
                 if limit <= 0:
@@ -911,6 +913,7 @@ class CatalogueTests(unittest.TestCase):
                 return chunk
 
             def close(self):
+                self.cached_on_close = bool(self.fetcher.cache)
                 self.closes += 1
                 super().close()
 
@@ -918,8 +921,8 @@ class CatalogueTests(unittest.TestCase):
                                       ("over-total", 7, 8)):
             with self.subTest(name=name):
                 body = b"abcdefg"[:size]
-                response = Segments(body)
                 fetch = ARTE.Fetcher()
+                response = Segments(body, fetch)
                 initial = ARTE.MAX_NETWORK - 6 if name == "over-total" else 0
                 fetch.total = initial
                 with mock.patch.object(fetch.opener, "open", return_value=response) as opened:
@@ -928,12 +931,17 @@ class CatalogueTests(unittest.TestCase):
                             fetch(MASTER, {}, available)
                         self.assertFalse(fetch.cache)
                     else:
-                        self.assertEqual(fetch(MASTER, {}, available), body)
-                        self.assertEqual(fetch(MASTER, {}, available), body)
+                        payload = fetch(MASTER, {}, available)
+                        self.assertIsInstance(payload, bytes)
+                        self.assertEqual(payload, body)
+                        cached = fetch(MASTER, {}, available)
+                        self.assertIsInstance(cached, bytes)
+                        self.assertEqual(cached, body)
                         self.assertEqual(response.reads[-1][1], 0)
                 opened.assert_called_once()
                 self.assertTrue(response.closed)
                 self.assertEqual(response.closes, 1)
+                self.assertIs(response.cached_on_close, False, "response was cached before its stream closed")
                 self.assertEqual(fetch.total - initial, size)
                 delivered = 0
                 for requested, count in response.reads:
