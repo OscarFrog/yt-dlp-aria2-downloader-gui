@@ -2888,6 +2888,31 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    @staticmethod
+    @contextlib.contextmanager
+    def close_log_resource(close, *arguments):
+        """Close a test-owned resource once and keep any assertion or setup failure primary."""
+        try:
+            yield
+        except BaseException as primary:
+            try:
+                close(*arguments)
+            except BaseException as secondary:
+                number = secondary.errno if isinstance(secondary, OSError) else None
+                primary.add_note(f"Log fixture cleanup also failed ({type(secondary).__name__}, errno {number}).")
+            raise
+        else:
+            close(*arguments)
+
+    @contextlib.contextmanager
+    def open_log_reader(self, diagnostics):
+        """Give each subtest its own reader and directory, releasing both before the next."""
+        directory = self.helper.private_directory(str(diagnostics))
+        with self.close_log_resource(os.close, directory):
+            reader = self.helper.LogReader(directory)
+            with self.close_log_resource(reader.close):
+                yield reader
+
     def test_directory_close_failure_preserves_primary_and_releases_child(self):
         with tempfile.TemporaryDirectory() as temporary:
             for cleanup_failure in (False, True):
@@ -2931,23 +2956,35 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
             directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            real_close = os.close
-            try:
-                reader.attach()
-                owned = {record["fd"] for record in reader.logs.values()}
-                self.assertEqual(len(owned), 2)
-                attempts = []
-                first = OSError(errno.EIO, "private first close")
-                second = OSError(errno.ENOSPC, "private second close")
+            with self.close_log_resource(os.close, directory):
+                reader = helper.LogReader(directory)
+                real_close = os.close
+                checking_close = False
 
-                def refuse_after_close(handle):
-                    self.assertIn(handle, owned)
-                    attempts.append(handle)
-                    real_close(handle)
-                    raise first if len(attempts) == 1 else second
+                def release_logs():
+                    if not checking_close:
+                        reader.close()
+                        return
+                    # Once the close under test has taken ownership, rescue only unvisited logs.
+                    with contextlib.ExitStack() as remaining:
+                        for handle in owned - set(attempts):
+                            remaining.enter_context(self.close_log_resource(real_close, handle))
 
-                try:
+                with self.close_log_resource(release_logs):
+                    reader.attach()
+                    owned = {record["fd"] for record in reader.logs.values()}
+                    self.assertEqual(len(owned), 2)
+                    attempts = []
+                    first = OSError(errno.EIO, "private first close")
+                    second = OSError(errno.ENOSPC, "private second close")
+
+                    def refuse_after_close(handle):
+                        self.assertIn(handle, owned)
+                        attempts.append(handle)
+                        real_close(handle)
+                        raise first if len(attempts) == 1 else second
+
+                    checking_close = True
                     with patch.object(os, "close", side_effect=refuse_after_close):
                         with self.assertRaises(OSError) as failure:
                             reader.close()
@@ -2962,11 +2999,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         with self.assertRaises(OSError) as released:
                             os.fstat(handle)
                         self.assertEqual(released.exception.errno, errno.EBADF)
-                finally:
-                    for handle in owned - set(attempts):
-                        real_close(handle)
-            finally:
-                real_close(directory)
 
     def test_passive_sample_error_survives_two_log_and_directory_close_errors(self):
         helper = self.helper
@@ -3057,21 +3089,19 @@ class PassiveDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            first, second = helper.LOG_NAMES
-            record = logs / second
-            record.chmod(0o644)
-            admitted = []
-            open_file = helper.private_file
+            with self.open_log_reader(diagnostics) as reader:
+                first, second = helper.LOG_NAMES
+                record = logs / second
+                record.chmod(0o644)
+                admitted = []
+                open_file = helper.private_file
 
-            def record_open(parent, name, **kwargs):
-                handle = open_file(parent, name, **kwargs)
-                if name == first:
-                    admitted.append(handle)
-                return handle
+                def record_open(parent, name, **kwargs):
+                    handle = open_file(parent, name, **kwargs)
+                    if name == first:
+                        admitted.append(handle)
+                    return handle
 
-            try:
                 with patch.object(helper, "private_file", side_effect=record_open):
                     with self.assertRaisesRegex(ValueError, "^file is not private, regular and owned$"):
                         reader.attach()
@@ -3084,27 +3114,22 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 record.chmod(0o600)
                 self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
                 self.assertTrue(reader.attached)
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_failed_private_file_stat_is_never_a_missing_rendezvous(self):
         helper = self.helper
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            first = FileNotFoundError(errno.ENOENT, "private stat failure")
-            real_close = os.close
-            attempts = []
+            with self.open_log_reader(diagnostics) as reader:
+                first = FileNotFoundError(errno.ENOENT, "private stat failure")
+                real_close = os.close
+                attempts = []
 
-            def refuse_after_close(handle):
-                attempts.append(handle)
-                real_close(handle)
-                raise OSError(errno.EIO, "private close failure")
+                def refuse_after_close(handle):
+                    attempts.append(handle)
+                    real_close(handle)
+                    raise OSError(errno.EIO, "private close failure")
 
-            reader = helper.LogReader(directory)
-            try:
                 with (patch.object(os, "fstat", side_effect=first),
                       patch.object(os, "close", side_effect=refuse_after_close)):
                     with self.assertRaises(FileNotFoundError) as failure:
@@ -3117,9 +3142,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(released.exception.errno, errno.EBADF)
                 self.assertFalse(reader.attached)
                 self.assertFalse(reader.logs)
-            finally:
-                reader.close()
-                real_close(directory)
 
     def test_publish_requires_complete_progress_before_linking_rendezvous(self):
         helper = self.helper
@@ -3183,19 +3205,17 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 if trailing:
                     with record.open("ab") as stream:
                         stream.write(b"unexpected")
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                real_read = os.read
-                counts = []
+                with self.open_log_reader(diagnostics) as reader:
+                    real_read = os.read
+                    counts = []
 
-                def short_read(handle, limit):
-                    if os.fstat(handle).st_ino != record.stat().st_ino:
-                        self.fail("unexpected descriptor while reading rendezvous")
-                    chunk = real_read(handle, min(limit, original_size if trailing else 7))
-                    counts.append(len(chunk))
-                    return chunk
+                    def short_read(handle, limit):
+                        if os.fstat(handle).st_ino != record.stat().st_ino:
+                            self.fail("unexpected descriptor while reading rendezvous")
+                        chunk = real_read(handle, min(limit, original_size if trailing else 7))
+                        counts.append(len(chunk))
+                        return chunk
 
-                try:
                     with patch.object(os, "read", side_effect=short_read):
                         if trailing:
                             with self.assertRaisesRegex(json.JSONDecodeError, "Extra data"):
@@ -3209,9 +3229,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertGreater(len(counts), 1)
                     self.assertEqual(sum(counts), record.stat().st_size)
                     self.assertEqual(counts[-1], 0)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
@@ -3297,9 +3314,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         (logs / helper.LOG_NAMES[0]).symlink_to(record)
                     else:
                         os.mkfifo(logs / helper.LOG_NAMES[0], 0o600)
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                try:
+                with self.open_log_reader(diagnostics) as reader:
                     if variant in ("record-link", "log-link"):
                         with self.assertRaises(OSError) as failure:
                             reader.sample()
@@ -3312,9 +3327,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                             reader.sample()
                     self.assertFalse(reader.attached)
                     self.assertFalse(reader.logs)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_unknown_and_oversized_lines_and_total_read_bound(self):
         helper = self.helper
@@ -3324,9 +3336,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             path = logs / helper.LOG_NAMES[0]
             path.write_bytes(b"x" * (helper.MAX_LINE + 1) + b"Mock scenario: config-crlf\n"
                              b"Mock scenario: secret-token\nMock scenario: config-crlf\n")
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
+            with self.open_log_reader(diagnostics) as reader:
                 sample = reader.sample()[helper.LOG_NAMES[0]]
                 self.assertEqual(sample["events"], ["Mock scenario: config-crlf"])
                 with patch.object(helper, "MAX_LOG_BYTES", sample["bytes_read"] + 7):
@@ -3336,9 +3346,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertTrue(bounded["size_bound"])
                     self.assertEqual(bounded["bytes_read"], sample["bytes_read"] + 7)
                     self.assertEqual(reader.sample()[helper.LOG_NAMES[0]]["events"], [])
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_observer_real_counters_stop_and_finite_bound(self):
         import contextlib
