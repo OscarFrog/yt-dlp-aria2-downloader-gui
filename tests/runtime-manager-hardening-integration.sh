@@ -603,20 +603,27 @@ test_runtime_command_and_lock_errors() {
     mkdir -p -- "${failure_bin}"
     cat >"${failure_bin}/flock" <<'EOF_FLOCK_FAILURE'
 #!/usr/bin/env bash
-if [[ " $* " == *' --unlock '* ]]; then
-    exit 0
-fi
+for argument in "$@"; do
+    case ${argument} in
+        --unlock | -u) exit 0 ;;
+    esac
+done
+fd=${!#}
+[[ ${fd} =~ ^[0123456789]+$ &&
+    /proc/self/fd/${fd} -ef ${MOCK_RUNTIME_LOCK_PATH:?} ]] || exit 64
+: >"${0%/*}/failed-acquire" || exit 73
 exit 70
 EOF_FLOCK_FAILURE
     chmod 0755 -- "${failure_bin}/flock"
-    lock_error=$(
-        "${runtime_env[@]}" PATH="${failure_bin}:${MOCK_BIN}:${PATH}" \
-            "${RUNTIME_MANAGER}" ensure 2>&1
-    ) || lock_status=$?
+    "${runtime_env[@]}" PATH="${failure_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_RUNTIME_LOCK_PATH="${runtime_root}/update.lock" \
+        "${RUNTIME_MANAGER}" ensure >"${failure_bin}/ensure.log" 2>&1 || lock_status=$?
     [[ ${lock_status} == 70 ]] \
         || fail "operational flock failure returned ${lock_status}, expected 70"
-    ! grep -Fq 'another runtime update is in progress' <<<"${lock_error}" \
-        || fail 'operational flock failure was misreported as contention'
+    [[ -f ${failure_bin}/failed-acquire ]] \
+        || fail 'operational flock failure injection was not reached'
+    assert_file_not_contains "${failure_bin}/ensure.log" 'another runtime update is in progress' \
+        'operational flock failure diagnostic'
 
     mkdir -p -- "${chmod_race_bin}"
     cat >"${chmod_race_bin}/chmod" <<'EOF_CHMOD_RACE'
@@ -1050,8 +1057,8 @@ test_fresh_runtime_bootstrap() {
 
     grep -Fq -- "${fresh_runtime_root}/.yt-dlp-bootstrap." "${YTDLP_EXEC_PATH_LOG}" \
         || fail 'fresh yt-dlp bootstrap did not execute its candidate below RUNTIME_ROOT'
-    ! grep -Fq -- '/tmp/.yt-dlp-bootstrap.' "${YTDLP_EXEC_PATH_LOG}" \
-        || fail 'fresh yt-dlp bootstrap still executed a candidate from /tmp'
+    assert_file_not_contains "${YTDLP_EXEC_PATH_LOG}" '/tmp/.yt-dlp-bootstrap.' \
+        'fresh yt-dlp bootstrap execution log'
     grep -Fq -- '--kill gpg-agent' "${GPGCONF_LOG}" \
         || fail 'fresh yt-dlp bootstrap did not terminate its ephemeral gpg-agent'
     grep -Fq -- '--homedir /tmp/.yt-dlp-gpg.' "${GPGCONF_LOG}" \
@@ -1515,7 +1522,8 @@ test_runtime_updates() {
     deno_inode_before=$(stat -c '%d:%i' -- "${deno_root}/2.9.5/deno")
     grep -Fq '/releases/download/2026.07.04/' "${URL_LOG}" || fail 'yt-dlp exact tag URL missing'
     grep -Fq '/releases/download/v2.9.5/' "${URL_LOG}" || fail 'Deno exact tag URL missing'
-    ! grep -Fq '/releases/latest/download/' "${URL_LOG}" || fail 'latest/download TOCTOU path remains'
+    assert_file_not_contains "${URL_LOG}" '/releases/latest/download/' \
+        'exact release asset URL log'
     [[ ! -e ${FD_LEAK_MARKER} ]] || fail 'runtime update lock leaked into a child process'
 
     downgrade_error=$(
