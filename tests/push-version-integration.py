@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -287,11 +289,200 @@ class PushVersionTests(unittest.TestCase):
         previous = os.getcwd()
         try:
             os.chdir(self.repo)
-            with patch.object(CHECK, "remote_catalog", return_value=({"refs/heads/feature": "a" * 40}, (2, 3, 12))):
+            advertised = {"refs/heads/main": oid, "refs/heads/feature": "a" * 40}
+            with patch.object(CHECK, "remote_catalog", autospec=True, return_value=(advertised, (2, 3, 12))) as catalog:
                 with self.assertRaisesRegex(CHECK.CheckError, "changed during"):
                     CHECK.check_hook("origin", f"refs/heads/feature {oid} refs/heads/feature {'0' * 40}\n".encode())
+                catalog.assert_called_once_with("origin", {"refs/heads/feature"})
         finally:
             os.chdir(previous)
+
+
+@unittest.skipUnless(shutil.which("git"), "Git is required for push attestation fixtures")
+class PushAttestationTests(unittest.TestCase):
+    branch = "fix/function-contracts"
+    repository = "OscarFrog/yt-dlp-aria2-downloader-gui"
+    canonical = f"https://github.com/{repository}.git"
+    sentinel = "private-fixture-marker"
+    other = f"https://{sentinel}.invalid/repository.git"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="attest-push-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "checkout with spaces"
+        self.repo.mkdir()
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        self.env = {
+            "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+            "TMPDIR": str(self.root), "PATH": os.defpath, "LC_ALL": "C",
+        }
+        self.git("init", "--initial-branch=" + self.branch)
+        self.git("config", "--local", "user.name", "Fixture")
+        self.git("config", "--local", "user.email", "fixture@example.invalid")
+        self.git("config", "--local", "core.hooksPath", ".githooks")
+        self.git("remote", "add", "origin", self.canonical)
+        self.hook = self.repo / ".githooks/pre-push"
+        self.helper = self.repo / "scripts/git-inspect.sh"
+        files = (".githooks/pre-push", "scripts/git-inspect.sh", "scripts/check-push-version.py",
+                 "scripts/update-published-version.py")
+        for name in files:
+            destination = self.repo / name
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copy2(PROJECT / name, destination)
+        self.git("add", "--", *files)
+        self.git("commit", "--no-gpg-sign", "-m", "Fixture")
+
+    def git(self, *args):
+        try:
+            result = subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired("fixture Git command", error.timeout) from None
+        self.assertEqual(result.returncode, 0, "Fixture Git command failed")
+        return result.stdout
+
+    def attest(self, *extra, cwd=None, environment=None):
+        try:
+            return subprocess.run(
+                [str(self.helper), "attest-push", *extra], cwd=cwd or self.repo,
+                env=self.env if environment is None else environment, capture_output=True, timeout=15,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise subprocess.TimeoutExpired("fixture push attestation", error.timeout) from None
+
+    def assert_receipt(self):
+        result = self.attest()
+        self.assertEqual(result.returncode, 0, "Push attestation did not produce a receipt")
+        self.assertTrue(result.stderr == b"", "Successful push attestation wrote to stderr")
+        receipt = json.loads(result.stdout)
+        self.assertIs(type(receipt["schema_version"]), int)
+        expected = {
+            "schema_version": 1, "checkout": str(self.repo), "branch": self.branch, "repository": self.repository,
+            "remote": "origin", "transport": "https",
+            "commit": self.git("rev-parse", "HEAD").decode().strip(),
+            "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
+            "hook_sha256": hashlib.sha256((PROJECT / ".githooks/pre-push").read_bytes()).hexdigest(),
+        }
+        self.assertTrue(receipt == expected, "Unexpected push attestation receipt values")
+
+    def assert_refusal(self, *extra, cwd=None, environment=None, reason=b"Error:"):
+        result = self.attest(*extra, cwd=cwd, environment=environment)
+        self.assertGreater(result.returncode, 0)
+        self.assertTrue(result.stdout == b"", "Refused push attestation wrote to stdout")
+        self.assertTrue(result.stderr.startswith(reason), "Unexpected push attestation refusal category")
+        self.assertTrue(self.sentinel.encode() not in result.stderr, "Private marker in push attestation refusal")
+
+    def test_receipt_binds_current_checkout_branch_commit_tree_and_hook(self):
+        self.assert_receipt()
+
+    def test_checkout_branch_and_argument_boundary(self):
+        self.assert_receipt()
+        self.assert_refusal(self.sentinel, reason=b"Usage:")
+        self.assert_refusal(cwd=self.repo / "scripts")
+        self.git("switch", "-c", self.sentinel)
+        self.assert_refusal()
+        self.git("switch", "--detach")
+        self.assert_refusal()
+
+    def test_missing_metadata_cannot_issue_a_receipt(self):
+        self.assert_receipt()
+        (self.repo / ".git").rename(self.root / "fixture-metadata")
+        self.assert_refusal()
+
+    def test_fetch_and_push_must_identify_one_canonical_destination(self):
+        self.assert_receipt()
+        destinations = (
+            ("owner", f"https://github.com/{self.sentinel}/yt-dlp-aria2-downloader-gui.git"),
+            ("repository", f"https://github.com/OscarFrog/{self.sentinel}.git"),
+            ("host", f"https://{self.sentinel}.invalid/{self.repository}.git"),
+            ("userinfo", f"https://{self.sentinel}@github.com/{self.repository}.git"),
+        )
+        for category, url in destinations:
+            with self.subTest(category=category):
+                self.git("remote", "set-url", "origin", url)
+                self.assert_refusal(reason=b"Error: A unique canonical GitHub HTTPS destination is required.")
+        self.git("remote", "set-url", "origin", self.canonical)
+        self.git("config", "--add", "remote.origin.url", self.canonical)
+        self.assert_refusal()
+        self.git("config", "--replace-all", "remote.origin.url", self.canonical)
+        self.git("config", "remote.origin.pushurl", self.other)
+        self.assert_refusal()
+        self.git("config", "remote.origin.pushurl", self.canonical)
+        self.git("config", "--add", "remote.origin.pushurl", self.other)
+        self.assert_refusal()
+        self.git("config", "--unset-all", "remote.origin.pushurl")
+        self.assert_receipt()
+        self.git("remote", "rename", "origin", self.sentinel)
+        self.assert_refusal()
+
+    def test_effective_destination_includes_private_global_and_local_config(self):
+        self.assert_receipt()
+        for scope in ("--global", "--local"):
+            for rule in ("insteadOf", "pushInsteadOf"):
+                with self.subTest(scope=scope, rule=rule):
+                    key = f"url.{self.other}.{rule}"
+                    self.git("config", scope, key, self.canonical)
+                    # get-url expands the rule locally and opens no transport.
+                    options = ("--push",) if rule == "pushInsteadOf" else ()
+                    effective = self.git("remote", "get-url", *options, "origin").decode().strip()
+                    self.assertTrue(effective == self.other, "Unexpected effective Git destination")
+                    self.assert_refusal()
+                    self.git("config", scope, "--unset", key)
+        self.assert_receipt()
+
+    def test_injected_config_is_not_silently_discarded(self):
+        self.assert_receipt()
+        environment = dict(self.env, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.pushurl",
+                           GIT_CONFIG_VALUE_0=self.other)
+        self.assert_refusal(environment=environment)
+
+    def test_hook_file_identity_presence_kind_and_permissions(self):
+        self.assert_receipt()
+        original = self.root / "original hook"
+        shutil.copy2(self.hook, original)
+        self.hook.write_bytes(original.read_bytes() + b"\n# changed in fixture\n")
+        self.assert_refusal()
+        self.hook.unlink()
+        self.assert_refusal()
+        self.hook.symlink_to(original)
+        self.assert_refusal()
+        self.hook.unlink()
+        shutil.copy2(original, self.hook)
+        directory = self.hook.parent
+        saved = self.root / "original hook directory"
+        directory.rename(saved)
+        directory.symlink_to(saved, target_is_directory=True)
+        self.assert_refusal()
+        directory.unlink()
+        saved.rename(directory)
+        self.hook.chmod(0o644)
+        self.assert_refusal()
+        self.hook.chmod(0o755)
+        self.assert_receipt()
+        # Keep the working copy executable while committing a non-executable blob entry.
+        self.git("update-index", "--chmod=-x", "--", ".githooks/pre-push")
+        self.git("commit", "--no-gpg-sign", "-m", "Fixture tree mode")
+        self.assertTrue(self.git("ls-tree", "HEAD", "--", ".githooks/pre-push").startswith(b"100644 "))
+        self.assertTrue(os.access(self.hook, os.X_OK))
+        self.assert_refusal()
+
+    def test_hook_path_must_select_the_tracked_directory(self):
+        self.assert_receipt()
+        self.git("config", "core.hooksPath", self.sentinel)
+        self.assert_refusal()
+
+    def test_tracked_hook_event_must_be_enabled(self):
+        self.assert_receipt()
+        self.git("config", "--global", "hook.pre-push.enabled", "false")
+        self.assertEqual(self.git("config", "--get", "--type=bool", "hook.pre-push.enabled"), b"false\n")
+        self.assert_refusal(reason=b"Error: The pre-push hook event must be enabled.")
+
+    def test_additional_configured_pre_push_hook_is_refused(self):
+        self.assert_receipt()
+        self.git("config", f"hook.{self.sentinel}.event", "pre-push")
+        self.git("config", f"hook.{self.sentinel}.command", str(self.root / self.sentinel))
+        self.assert_refusal()
 
 
 class GitLifecycleTests(unittest.TestCase):
@@ -299,17 +490,46 @@ class GitLifecycleTests(unittest.TestCase):
         original_popen = subprocess.Popen
         children = []
 
-        def sleeping_git(*_args, **kwargs):
+        def reap_fixture(child):
+            # Run after the verdict. A stale Popen returncode must not prevent collection.
+            try:
+                waited, status = os.waitpid(child.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if not waited:
+                descriptor = os.pidfd_open(child.pid)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    self.assertTrue(select.select([descriptor], [], [], 5)[0], "fixture child did not exit")
+                    _, status = os.waitpid(child.pid, 0)
+                finally:
+                    os.close(descriptor)
+            child.returncode = os.waitstatus_to_exitcode(status)
+
+        def sleeping_git(arguments, **kwargs):
+            self.assertEqual(arguments, ["git", "version"])
+            self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]),
+                             (subprocess.DEVNULL, subprocess.PIPE, subprocess.PIPE))
+            self.assertIs(kwargs["start_new_session"], True)
             child = original_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            self.addCleanup(child.stderr.close)
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(reap_fixture, child)
             children.append(child)
             return child
 
         with patch.object(CHECK.subprocess, "Popen", side_effect=sleeping_git), patch.object(CHECK, "GIT_TIMEOUT", 0.05):
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaises(subprocess.TimeoutExpired) as expired:
                 CHECK.git("version")
-        self.assertIsNotNone(children[0].poll())
-        self.assertTrue(children[0].stdout.closed)
-        self.assertTrue(children[0].stderr.closed)
+        self.assertEqual(expired.exception.timeout, 0.05)
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        # Inspect the parent's wait state without reaping a child on its behalf.
+        with self.assertRaises(ChildProcessError):
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        self.assertTrue(child.stdout.closed)
+        self.assertTrue(child.stderr.closed)
 
 
 class OfflineCoherenceTests(unittest.TestCase):
@@ -318,6 +538,21 @@ class OfflineCoherenceTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         write_version_sources(self.root, "2.3.13")
+
+    def test_published_version_fields_must_be_convertible(self):
+        helper = PROJECT / "scripts/update-published-version.py"
+        command = [sys.executable, "-IB", "-X", "int_max_str_digits=640", str(helper),
+                   "--root", str(self.root), "--check"]
+        ordinary = subprocess.run([*command, "2.3.11"], capture_output=True, timeout=5)
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        for part in range(3):
+            with self.subTest(part=part):
+                fields = ["2", "3", "11"]
+                fields[part] = "8" * 641
+                refused = subprocess.run([*command, ".".join(fields)], capture_output=True, timeout=5)
+                self.assertEqual(refused.returncode, 65, refused.stderr)
+                self.assertEqual(refused.stdout, b"")
+                self.assertEqual(refused.stderr, b"Error: version field exceeds Python's decimal conversion limit.\n")
 
     def test_coherent_source_archive_needs_no_git_or_network(self):
         with patch.object(CHECK, "git", side_effect=AssertionError("Git must not run")):
@@ -478,6 +713,59 @@ class SourceVersionPreparationTests(unittest.TestCase):
         self.assertEqual((self.root / "download-video.sh").stat().st_mode & 0o777, 0o755)
         self.assertFalse(list(self.root.rglob(".*")))
 
+    def test_staging_preserves_sync_error_if_temporary_unlink_fails(self):
+        published = PREPARE.CHECK.PUBLISHED
+        target = self.root / "README.md"
+        original = target.read_bytes()
+        primary = OSError("fixture fsync refused")
+        secondary = OSError("fixture unlink refused")
+        with patch.object(published.os, "fsync", side_effect=primary) as sync:
+            with patch.object(Path, "unlink", autospec=True, side_effect=secondary) as unlink:
+                with self.assertRaisesRegex(published.VersionUpdateError, "unable to stage README.md") as failure:
+                    published.stage_text(target, "fixture replacement")
+        self.assertIs(failure.exception.__cause__, primary)
+        sync.assert_called_once()
+        unlink.assert_called_once()
+        temporary = unlink.call_args.args[0]
+        self.assertEqual(temporary.parent, target.parent)
+        self.assertNotEqual(temporary, target)
+        self.assertEqual(temporary.read_text(), "fixture replacement")
+        self.assertEqual(target.read_bytes(), original)
+        self.assertTrue(any("fixture unlink refused" in note for note in primary.__notes__))
+        temporary.unlink()
+
+    def test_staging_attempts_close_and_unlink_after_write_or_close_error(self):
+        published = PREPARE.CHECK.PUBLISHED
+        target = self.root / "README.md"
+        original = target.read_bytes()
+        for sync_failed in (True, False):
+            with self.subTest(sync_failed=sync_failed):
+                primary = KeyboardInterrupt("fixture interrupted")
+                close_error = OSError("fixture close refused")
+                stream = tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False)
+                path = Path(stream.name)
+                real_close = stream.close
+                def close_owned():
+                    real_close()
+                    raise close_error
+                with (patch.object(published.tempfile, "NamedTemporaryFile", return_value=stream),
+                      patch.object(stream, "close", side_effect=close_owned) as close,
+                      patch.object(published.os, "fsync", side_effect=primary if sync_failed else None) as sync):
+                    if sync_failed:
+                        with self.assertRaises(KeyboardInterrupt) as failure:
+                            published.stage_text(target, "replacement")
+                        self.assertIs(failure.exception, primary)
+                        self.assertTrue(any("fixture close refused" in note for note in primary.__notes__))
+                    else:
+                        with self.assertRaises(published.VersionUpdateError) as error:
+                            published.stage_text(target, "replacement")
+                        self.assertIs(error.exception.__cause__, close_error)
+                close.assert_called_once()
+                sync.assert_called_once()
+                self.assertTrue(stream.closed)
+                self.assertFalse(path.exists())
+                self.assertEqual(target.read_bytes(), original)
+
     def test_unpublished_target_is_retained_and_results_are_deterministic(self):
         originals = PREPARE.read_sources(self.root)
         first = PREPARE.prepare_texts(originals, "2.3.12", "Prepare accumulated corrections.", "2026-09-12")
@@ -524,23 +812,30 @@ class SourceVersionPreparationTests(unittest.TestCase):
 
     def test_release_target_cannot_reuse_a_tag_or_lower_the_prepared_version(self):
         before = self.snapshot()
-        for arguments in ({"target": "2.3.20"}, {"target": "2.3.19"},
-                          {"floor": "2.3.11", "target": "2.3.12"}):
-            with self.subTest(arguments=arguments), self.assertRaises(PREPARE.CHECK.CheckError):
+        for arguments, expected in (
+            ({"target": "2.3.20"}, "must exceed the verified release-tag floor"),
+            ({"target": "2.3.19"}, "must exceed the verified release-tag floor"),
+            ({"floor": "2.3.11", "target": "2.3.12"}, "must not lower the current source version"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(PREPARE.CHECK.CheckError, expected):
                 self.prepare(**arguments)
             self.assertEqual(self.snapshot(), before)
 
     def test_invalid_reason_date_floor_or_source_causes_no_mutation(self):
         before = self.snapshot()
-        for arguments in ({"reason": "bad\nreason"}, {"reason": "%post"},
-                          {"date": "2026-02-30"}, {"date": "2026-9-02"},
-                          {"floor": "2.3.999999999"}):
-            with self.subTest(arguments=arguments), self.assertRaises(PREPARE.CHECK.CheckError):
+        for arguments, expected in (
+            ({"reason": "bad\nreason"}, "source-version reason"),
+            ({"reason": "%post"}, "source-version reason"),
+            ({"date": "2026-02-30"}, "valid calendar date"),
+            ({"date": "2026-9-02"}, "date must use YYYY-MM-DD"),
+            ({"floor": "2.3.999999999"}, "bounded numeric MAJOR[.]MINOR[.]PATCH"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(PREPARE.CHECK.CheckError, expected):
                 self.prepare(**arguments)
             self.assertEqual(self.snapshot(), before)
         (self.root / "README.md").write_text("unexpected source")
         invalid = self.snapshot()
-        with self.assertRaises(PREPARE.CHECK.CheckError):
+        with self.assertRaisesRegex(PREPARE.CHECK.CheckError, r"README[.]md must describe development version"):
             self.prepare()
         self.assertEqual(self.snapshot(), invalid)
 
@@ -563,18 +858,21 @@ class SourceVersionPreparationTests(unittest.TestCase):
     def test_staging_disk_full_preserves_all_originals_and_cleans_temporaries(self):
         before = self.snapshot()
         real_stage = PREPARE.CHECK.PUBLISHED.stage_text
+        failure = OSError(errno.ENOSPC, "synthetic full disk")
         calls = 0
 
         def stage(path, text):
             nonlocal calls
             calls += 1
             if calls == 5:
-                raise OSError(errno.ENOSPC, "synthetic full disk")
+                raise failure
             return real_stage(path, text)
 
         with patch.object(PREPARE.CHECK.PUBLISHED, "stage_text", side_effect=stage):
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as caught:
                 self.prepare()
+        self.assertEqual(calls, 5, "staging did not reach its configured failure")
+        self.assertIs(caught.exception, failure)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(list(self.root.rglob(".*")))
 
@@ -583,18 +881,25 @@ class SourceVersionPreparationTests(unittest.TestCase):
             with self.subTest(failure=type(failure).__name__):
                 before = self.snapshot()
                 real_replace = os.replace
-                calls = 0
+                destinations = []
+                changed_before_failure = set()
 
                 def replace(source, destination):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 3:
+                    destinations.append(destination)
+                    if len(destinations) == 3:
+                        changed_before_failure.update(self.root / path for path, data in self.snapshot().items()
+                                                      if data != before[path])
                         raise failure
                     return real_replace(source, destination)
 
                 with patch.object(PREPARE.os, "replace", side_effect=replace):
-                    with self.assertRaises(type(failure)):
+                    with self.assertRaises(type(failure)) as caught:
                         self.prepare()
+                self.assertGreaterEqual(len(destinations), 3, "publication did not reach its configured failure")
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(len(set(destinations[:3])), 3)
+                self.assertEqual(changed_before_failure, set(destinations[:2]))
+                self.assertCountEqual(destinations[3:], destinations[:2])
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse(list(self.root.rglob(".*")))
 

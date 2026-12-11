@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """yt-dlp-aria2-downloader-gui: tests/ci-validation-integration.py.
 
-Exercise source promotion and signing preflight against hostile GitHub metadata.
+Exercise source promotion, signing preflight and local audit-register evidence.
 Fixtures replace authenticated API reads; this suite never contacts GitHub.
 """
 
@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -134,6 +135,8 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.verifier.commit(SOURCE), original)
         self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 1)
         self.assertNotEqual(self.verifier.commit(TARGET)["parents"], original["parents"])
+        self.assertEqual(self.verifier.commit(SOURCE), original)
+        self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 1)
         self.assertEqual(CHECK.Verifier(self.api, NOW).commit(SOURCE), original)
         self.assertEqual(self.api.calls.count(f"git/commits/{SOURCE}"), 2)
 
@@ -181,6 +184,7 @@ class ProofTests(unittest.TestCase):
     def test_minimum_shell_and_shared_destination_steps_cannot_be_missing_or_skipped(self):
         checks = (
             (1, "Fedora 45 non-root", "Check Python with reviewed Ruff"),
+            (1, "Fedora 45 non-root", "Check Python supervision contracts with ty"),
             (1, "Fedora 45 non-root", "Verify Fedora 45 userspace"),
             (1, "Fedora 45 non-root", "Run validation"),
             (4, "Fedora 45 shared destination (pinned yt-dlp)", "Install verified Deno for shared-destination qualification"),
@@ -357,9 +361,18 @@ class ProofTests(unittest.TestCase):
 
     def test_forged_or_missing_identity_is_rejected(self):
         job = next(job for job in self.jobs() if job["name"].startswith(CHECK.IDENTITY_PREFIX))
-        for identity in ("Source identity refs/pull/23/merge", "Source identity " + OTHER, "Other identity"):
+        # The other commit exists. Its tree, rather than a missing mock response,
+        # must cause the verifier to reject the well-formed object identity.
+        self.api.responses[f"git/commits/{OTHER}"] = {
+            "sha": OTHER, "tree": {"sha": "1" * 40}, "parents": [{"sha": BASE}, {"sha": HEAD}],
+        }
+        for identity, reason in (
+            ("Source identity refs/pull/23/merge", "Invalid Git object identity"),
+            ("Source identity " + OTHER, "Qualified Git tree differs"),
+            ("Other identity", "Exactly one GitHub source identity job is required"),
+        ):
             job["name"] = identity
-            with self.subTest(identity=identity), self.assertRaises((CHECK.Refusal, KeyError)):
+            with self.subTest(identity=identity), self.assertRaisesRegex(CHECK.Refusal, reason):
                 self.verify()
 
     def test_successful_job_cannot_hide_missing_failed_or_skipped_qualification_steps(self):
@@ -453,12 +466,22 @@ class ProofTests(unittest.TestCase):
 
     def test_full_original_pr_rerun_after_merge_can_renew_proof(self):
         self.api.responses["pulls/23"]["merged_at"] = "2026-08-01T11:00:00Z"
-        for index in range(1, 6):
-            self.run_data(index)["run_attempt"] = 2
-            old = f"actions/runs/{index * 100}/attempts/1/jobs?per_page=100&page=1"
-            new = f"actions/runs/{index * 100}/attempts/2/jobs?per_page=100&page=1"
+        expected = []
+        for filename in ("shell.yml", "packages.yml", "qualification.yml", "real-tools.yml", "stress.yml"):
+            workflow = self.api.responses[f"actions/workflows/{filename}"]
+            run = self.run_data(workflow["id"])
+            run_id = run["id"]
+            expected.append((f".github/workflows/{filename}", run_id, 2))
+            run["run_attempt"] = 2
+            old = f"actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1"
+            new = f"actions/runs/{run_id}/attempts/2/jobs?per_page=100&page=1"
             self.api.responses[new] = self.api.responses.pop(old)
-        self.assertTrue(all(item["run_attempt"] == 2 for item in self.verify()["qualifications"]))
+        qualifications = self.verify()["qualifications"]
+        self.assertCountEqual([(item["workflow"], item["run_id"], item["run_attempt"])
+                               for item in qualifications], expected)
+        for item in qualifications:
+            self.assertIs(type(item["run_id"]), int)
+            self.assertIs(type(item["run_attempt"]), int)
 
     def test_rerun_started_during_verification_is_rejected(self):
         self.api.transforms["actions/runs/100"] = lambda run: dict(run, run_attempt=2)
@@ -536,7 +559,13 @@ PROJECT_DIR=/fixture
 GH_TOKEN=fixture-token
 REQUIRE_EXTENDED_QUALIFICATION=0
 result=unpublished
-python3() { printf '{"commit":"forged-success"}'; return 17; }
+python3() {
+    [[ $# == 5 && $1 == -I && $2 == /fixture/scripts/ci-validation.py && $3 == verify &&
+        $4 == --commit && $5 == aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]] || return 91
+    printf '{"commit":"forged-success"}' || return 92
+    printf '%s\\n' 'fixture proof verifier wrote its response' >&2
+    return 17
+}
 if collect_content_qualification OscarFrog/yt-dlp-aria2-downloader-gui aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa result; then
     exit 99
 else
@@ -545,35 +574,74 @@ fi
 [[ ${status} == 65 && ${result} == unpublished ]]
 """
         result = subprocess.run(["bash", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=10, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-        self.assertEqual(result.stdout, b"")
-        self.assertIn(b"content-bound source qualification was refused", result.stderr)
+                                env={"PATH": os.defpath, "LC_ALL": "C"}, timeout=10, check=False)
+        self.assertTrue(result.returncode == 0, "the release caller did not preserve the refusal")
+        self.assertTrue(result.stdout == b"", "the release caller published a refused response on stdout")
+        self.assertEqual(result.stderr.splitlines().count(b"fixture proof verifier wrote its response"), 1,
+                         "proof verifier did not record the expected call")
+        refusal = b"content-bound source qualification was refused"
+        forged = b"forged-success"
+        self.assertTrue(refusal in result.stderr, "missing content qualification refusal")
+        self.assertFalse(forged in result.stderr, "the release caller copied refused content to stderr")
 
     def test_event_is_bounded_and_requires_canonical_pr(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "event.json"
-            path.write_text(json.dumps({"pull_request": self.api.responses["pulls/23"]}), encoding="utf-8")
+            pull = self.api.responses["pulls/23"]
+            path.write_text(json.dumps({"pull_request": pull}), encoding="utf-8")
             with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_EVENT_PATH=str(path)):
                 self.assertEqual(CHECK.event_pull()["number"], 23)
                 with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
-                    with self.assertRaises(CHECK.Refusal):
+                    with self.assertRaisesRegex(CHECK.Refusal, "requires a pull_request event"):
                         CHECK.event_pull()
+                for repository, branch in (("fixture/other", "main"), (CHECK.REPOSITORY, "other-branch")):
+                    with self.subTest(repository=repository, branch=branch):
+                        other = copy.deepcopy(pull)
+                        other["base"]["repo"]["full_name"] = repository
+                        other["base"]["ref"] = branch
+                        path.write_text(json.dumps({"pull_request": other}), encoding="utf-8")
+                        with self.assertRaisesRegex(CHECK.Refusal, "PR targeting the canonical main branch"):
+                            CHECK.event_pull()
                 path.write_bytes(b" " * (CHECK.MAX_BYTES + 1))
-                with self.assertRaises(CHECK.Refusal):
+                with self.assertRaisesRegex(CHECK.Refusal, "event metadata exceeds the supported size"):
                     CHECK.event_pull()
 
     def test_token_never_enters_arguments_or_error_output(self):
-        with patch.dict(os.environ, GH_TOKEN="fixture-secret-token"):
-            with patch.object(CHECK.subprocess, "Popen") as popen, patch.object(CHECK, "read_response", return_value=b"{}"):
-                process = popen.return_value
-                process.returncode = 0
-                self.assertEqual(CHECK.GitHub().get("actions/workflows/shell.yml"), {})
-                args, kwargs = popen.call_args
-                self.assertNotIn("fixture-secret-token", repr(args))
-                self.assertIn("GET", args[0])
-                self.assertEqual(kwargs["env"]["GH_TOKEN"], "fixture-secret-token")
-                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        token = "fixture-secret-token"
+        response_marker = "fixture-response-canary"
+        endpoint = "actions/workflows/shell.yml"
+
+        def finish_response(worker):
+            worker.returncode = status
+            return payload
+
+        with patch.dict(os.environ, {"GH_TOKEN": token}, clear=True):
+            for status, payload in ((0, b"{}"), (1, json.dumps({"detail": response_marker}).encode("ascii"))):
+                with self.subTest(status=status), patch.object(CHECK.subprocess, "Popen") as popen:
+                    process = popen.return_value
+                    process.returncode = None
+                    with patch.object(CHECK, "read_response", side_effect=finish_response) as read:
+                        with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+                            if status == 0:
+                                self.assertTrue(CHECK.GitHub().get(endpoint) == {}, "unexpected metadata result")
+                            else:
+                                with self.assertRaises(CHECK.Refusal) as failure:
+                                    CHECK.GitHub().get(endpoint)
+                                message = str(failure.exception)
+                                self.assertTrue("metadata read failed" in message, "wrong metadata refusal")
+                                self.assertFalse(token in message or response_marker in message,
+                                                 "the refusal disclosed private data")
+                    errors = diagnostics.getvalue()
+                    self.assertFalse(token in errors or response_marker in errors, "private data reached stderr")
+                    self.assertEqual(popen.call_count, 1)
+                    self.assertEqual(read.call_count, 1)
+                    self.assertTrue(len(read.call_args.args) == 1 and read.call_args.args[0] is process
+                                    and not read.call_args.kwargs, "the reader received the wrong process")
+                    args, kwargs = popen.call_args
+                    self.assertFalse(token in repr(args), "a process argument disclosed the token")
+                    self.assertTrue("GET" in args[0], "the metadata request omitted GET")
+                    self.assertTrue(kwargs["env"]["GH_TOKEN"] == token, "missing child environment token")
+                    self.assertTrue(kwargs["stderr"] == subprocess.DEVNULL, "child stderr was not discarded")
 
     def test_api_timeout_or_cancellation_reaps_the_metadata_process_group(self):
         for error in (subprocess.TimeoutExpired("gh", 45), CHECK.Interrupted(15)):
@@ -679,6 +747,8 @@ class ScheduledProofTests(unittest.TestCase):
                 case.run(result)
                 self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
                 self.assertEqual(result.testsRun, 1)
+                self.assertEqual((result.skipped, result.expectedFailures), ([], []))
+                self.assertEqual(case.api.calls.count("actions/runs/600"), 2)
 
     def test_required_weekly_steps_must_each_succeed_exactly_once(self):
         original = copy.deepcopy(self.jobs[1]["steps"])
@@ -808,22 +878,28 @@ retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbb
 select_latest_successful_schedule() { printf '%s' "$1"; }
 assert_schedule_fresh() { return 0; }
 python3() {
-    [[ $* == '-I /fixture/scripts/ci-validation.py verify-schedule --commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --run-id 600' ]] || return 99
+    printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
     printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
     return "${CHECK_STATUS}"
 }
 if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_result shfmt_result; then
-    [[ ${CHECK_STATUS} == 0 ]]
-    [[ $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
+    [[ ${CHECK_STATUS} == 0 && $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
 else
     status=$?
     [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_result} == unpublished && ${shfmt_result} == unpublished ]]
 fi
 '''
         for status in (0, 17):
-            with self.subTest(status=status):
-                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status)),
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                journal = Path(temporary) / "python-argv"
+                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status),
+                                                                         CHECK_ARGV=str(journal)),
                                         capture_output=True, timeout=10, check=False)
+                self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                self.assertEqual(journal.read_bytes().split(b"\0"),
+                                 [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                                  b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
+                                 "Wrong scheduled verifier argv")
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
                 if status:
@@ -2013,28 +2089,34 @@ class WaitBudgetTests(unittest.TestCase):
                 api.assert_not_called()
 
     def test_default_wait_stays_45_minutes_and_explicit_75_accepts_later_proof(self):
+        event = fixture().responses["pulls/23"]
+        completed = ({"id": 1}, {"id": 100})
         for explicit, accepted in ((False, False), (True, True)):
             clock = [0]
             calls = []
 
-            def required(*_args):
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull), (SOURCE, event))
                 calls.append(clock[0])
                 if len(calls) == 1:
+                    self.assertEqual(verified, {})
+                    verified["shell.yml"] = completed
                     clock[0] = 46 * 60
                     raise CHECK.Pending("incomplete fixture")
-                return {"real-tools.yml": 400}
+                self.assertEqual(verified, {"shell.yml": completed})
+                return {"shell.yml": 100, "real-tools.yml": 400}
 
             arguments = ["ci-validation", "wait-required", "--commit", SOURCE]
             if explicit:
                 arguments += ["--timeout-minutes", "75"]
             with self.subTest(explicit=explicit), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, patch.object(sys, "argv", arguments), \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required), \
+                    patch.object(sys, "argv", arguments), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = required
                 self.assertEqual(CHECK.main(), 0 if accepted else 1)
                 self.assertEqual(len(calls), 2 if accepted else 1)
                 self.assertEqual("qualification accepted" in output.getvalue(), accepted)
@@ -2042,20 +2124,27 @@ class WaitBudgetTests(unittest.TestCase):
                     self.assertIn("within 45 minutes", errors.getvalue())
 
     def test_explicit_wait_still_expires_and_preserves_interruption(self):
+        event = fixture().responses["pulls/23"]
         for interrupted in (False, True):
             clock = [0]
+
+            def required(_verifier, sha, pull, verified):
+                self.assertEqual((sha, pull, verified), (SOURCE, event, {}))
+                if interrupted:
+                    raise CHECK.Interrupted(CHECK.signal.SIGTERM)
+                raise CHECK.Pending("incomplete fixture")
+
             with self.subTest(interrupted=interrupted), patch.object(CHECK.signal, "signal"), \
-                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value={}), \
-                    patch.object(CHECK, "Verifier") as verifier, \
+                    patch.object(CHECK, "GitHub"), patch.object(CHECK, "event_pull", return_value=event), \
+                    patch.object(CHECK.Verifier, "required", autospec=True, side_effect=required) as gate, \
                     patch.object(sys, "argv", ["ci-validation", "wait-required", "--commit", SOURCE,
                                                "--timeout-minutes", "75"]), \
                     patch.object(CHECK.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(CHECK.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
                     contextlib.redirect_stdout(io.StringIO()) as output, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
-                verifier.return_value.required.side_effect = (CHECK.Interrupted(CHECK.signal.SIGTERM)
-                                                               if interrupted else CHECK.Pending("incomplete fixture"))
                 self.assertEqual(CHECK.main(), 143 if interrupted else 1)
+                self.assertTrue(gate.called)
                 self.assertNotIn("qualification accepted", output.getvalue())
                 if interrupted:
                     self.assertIn("interrupted; no proof was accepted", errors.getvalue())
@@ -2399,21 +2488,23 @@ verify_media
                 binary = run / "yt-dlp-venv/bin"
                 binary.mkdir(parents=True)
                 pip = binary / "pip"
-                pip.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$CHECK_ARGUMENTS"\nexit "$CHECK_STATUS"\n')
+                pip.write_text('#!/bin/bash\nprintf "%s\\0" "$0" "$@" >>"$CHECK_ARGUMENTS" || exit 92\nexit "$CHECK_STATUS"\n')
                 pip.chmod(0o755)
                 (binary / "yt-dlp").symlink_to("/usr/bin/true")
                 for status in (23, 0):
                     with self.subTest(workflow=workflow, status=status):
                         prefix = "set -Eeuo pipefail\npython3() { return 0; }\ntimeout() { return 0; }\n"
+                        arguments = run / f"args-{status}"
                         env = dict(os.environ, RUNNER_TEMP=str(run), GITHUB_PATH=str(run/"path"),
-                                   CHECK_ARGUMENTS=str(run/"args"), CHECK_STATUS=str(status))
+                                   CHECK_ARGUMENTS=str(arguments), CHECK_STATUS=str(status))
                         result = subprocess.run(["bash", "-c", prefix + script], cwd=PROJECT, env=env,
                                                 capture_output=True, timeout=5)
                         self.assertEqual(result.returncode, status, result.stderr)
-                        self.assertEqual((run/"args").read_text().splitlines(),
-                                         ["--isolated", "install", "--disable-pip-version-check", "--index-url",
-                                          "https://pypi.org/simple", "--only-binary=:all:", "--require-hashes",
-                                          "--requirement", lock])
+                        self.assertTrue(arguments.is_file(), "pinned pip invocation did not record its arguments")
+                        self.assertEqual(arguments.read_bytes().split(b"\0"),
+                                         [os.fsencode(pip), b"--isolated", b"install", b"--disable-pip-version-check",
+                                          b"--index-url", b"https://pypi.org/simple", b"--only-binary=:all:",
+                                          b"--require-hashes", b"--requirement", os.fsencode(lock), b""])
                         self.assertEqual((run/"path").exists(), status == 0)
 
     def test_deno_bootstrap_refuses_bad_digest_before_extracting_or_executing(self):
@@ -2797,6 +2888,331 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    def test_directory_close_failure_preserves_primary_and_releases_child(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for cleanup_failure in (False, True):
+                with self.subTest(cleanup_failure=cleanup_failure):
+                    real_open, real_close = os.open, os.close
+                    opened, closed = [], []
+                    primary = OSError(errno.EIO, "injected after closing the parent")
+
+                    def open_directory(*args, **kwargs):
+                        handle = real_open(*args, **kwargs)
+                        opened.append(handle)
+                        return handle
+
+                    def close_directory(handle):
+                        closed.append(handle)
+                        real_close(handle)
+                        if len(closed) == 1:
+                            raise primary
+                        if cleanup_failure:
+                            raise OSError(errno.EIO, "injected after closing the child")
+
+                    try:
+                        with patch.object(self.helper.os, "open", open_directory), \
+                                patch.object(self.helper.os, "close", close_directory), self.assertRaises(OSError) as failure:
+                            self.helper.private_directory(temporary)
+                        self.assertIs(failure.exception, primary)
+                        self.assertEqual(bool(getattr(primary, "__notes__", ())), cleanup_failure)
+                        self.assertEqual(len(opened), 2)
+                        self.assertEqual(closed, opened)
+                        for handle in opened:
+                            with self.assertRaises(OSError) as invalid:
+                                os.fstat(handle)
+                            self.assertEqual(invalid.exception.errno, errno.EBADF)
+                    finally:
+                        for handle in set(opened) - set(closed):
+                            real_close(handle)
+
+    def test_passive_close_consumes_each_log_even_after_two_errors(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            reader = helper.LogReader(directory)
+            real_close = os.close
+            try:
+                reader.attach()
+                owned = {record["fd"] for record in reader.logs.values()}
+                self.assertEqual(len(owned), 2)
+                attempts = []
+                first = OSError(errno.EIO, "private first close")
+                second = OSError(errno.ENOSPC, "private second close")
+
+                def refuse_after_close(handle):
+                    self.assertIn(handle, owned)
+                    attempts.append(handle)
+                    real_close(handle)
+                    raise first if len(attempts) == 1 else second
+
+                try:
+                    with patch.object(os, "close", side_effect=refuse_after_close):
+                        with self.assertRaises(OSError) as failure:
+                            reader.close()
+                        self.assertIs(failure.exception, first)
+                        self.assertEqual(set(attempts), owned)
+                        self.assertEqual(len(attempts), 2)
+                        self.assertEqual(reader.logs, {})
+                        reader.close()
+                        self.assertEqual(len(attempts), 2)
+                    self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
+                    for handle in owned:
+                        with self.assertRaises(OSError) as released:
+                            os.fstat(handle)
+                        self.assertEqual(released.exception.errno, errno.EBADF)
+                finally:
+                    for handle in owned - set(attempts):
+                        real_close(handle)
+            finally:
+                real_close(directory)
+
+    def test_passive_sample_error_survives_two_log_and_directory_close_errors(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            first = OSError(errno.ESTALE, "private sample failure")
+            real_close, real_directory = os.close, helper.private_directory
+            owned, attempts = {}, []
+
+            def open_directory(path):
+                handle = real_directory(path)
+                if path == str(diagnostics):
+                    owned[handle] = "directory"
+                return handle
+
+            def failed_sample(reader, *, final):
+                self.assertFalse(final)
+                reader.attach()
+                owned.update((record["fd"], name) for name, record in reader.logs.items())
+                self.assertEqual(set(owned.values()), {"directory", *helper.LOG_NAMES})
+                raise first
+
+            def refuse_after_close(handle):
+                real_close(handle)
+                if handle in owned:
+                    attempts.append(handle)
+                    raise OSError(errno.EIO, "private close message")
+
+            try:
+                with (patch.object(helper, "private_directory", side_effect=open_directory),
+                      patch.object(helper.LogReader, "sample", failed_sample),
+                      patch.object(os, "close", side_effect=refuse_after_close)):
+                    with self.assertRaises(OSError) as failure:
+                        helper.observe(str(diagnostics))
+                self.assertIs(failure.exception, first)
+                self.assertEqual(sorted(attempts), sorted(owned))
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
+                for handle in owned:
+                    with self.assertRaises(OSError) as released:
+                        os.fstat(handle)
+                    self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for handle in set(owned) - set(attempts):
+                    real_close(handle)
+
+    def test_passive_publish_link_error_survives_close_of_both_directories(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            real_close, real_directory = os.close, helper.private_directory
+            owned, attempts = {}, []
+            first = OSError(errno.EROFS, "private publication failure")
+
+            def open_directory(path):
+                handle = real_directory(path)
+                owned[handle] = path
+                return handle
+
+            def refuse_after_close(handle):
+                real_close(handle)
+                if handle in owned:
+                    attempts.append(handle)
+                    raise OSError(errno.EBUSY, "private close message")
+
+            try:
+                with (patch.object(helper, "private_directory", side_effect=open_directory),
+                      patch.object(os, "close", side_effect=refuse_after_close),
+                      patch.object(os, "link", side_effect=first) as link):
+                    with self.assertRaises(OSError) as failure:
+                        helper.publish(str(diagnostics), str(logs))
+                self.assertIs(failure.exception, first)
+                self.assertEqual(set(owned.values()), {str(diagnostics), str(logs)})
+                self.assertEqual(sorted(attempts), sorted(owned))
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
+                link.assert_called_once()
+                self.assertFalse((diagnostics / "logs.json").exists())
+                for handle in owned:
+                    with self.assertRaises(OSError) as released:
+                        os.fstat(handle)
+                    self.assertEqual(released.exception.errno, errno.EBADF)
+            finally:
+                for handle in set(owned) - set(attempts):
+                    real_close(handle)
+
+    def test_partial_attach_releases_the_only_log_then_admits_both_on_retry(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            reader = helper.LogReader(directory)
+            first, second = helper.LOG_NAMES
+            record = logs / second
+            record.chmod(0o644)
+            admitted = []
+            open_file = helper.private_file
+
+            def record_open(parent, name, **kwargs):
+                handle = open_file(parent, name, **kwargs)
+                if name == first:
+                    admitted.append(handle)
+                return handle
+
+            try:
+                with patch.object(helper, "private_file", side_effect=record_open):
+                    with self.assertRaisesRegex(ValueError, "^file is not private, regular and owned$"):
+                        reader.attach()
+                self.assertEqual(len(admitted), 1)
+                self.assertFalse(reader.attached)
+                self.assertEqual(reader.logs, {})
+                with self.assertRaises(OSError) as released:
+                    os.fstat(admitted[0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+                record.chmod(0o600)
+                self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
+                self.assertTrue(reader.attached)
+            finally:
+                reader.close()
+                os.close(directory)
+
+    def test_failed_private_file_stat_is_never_a_missing_rendezvous(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            diagnostics, logs = self.directories(Path(temporary))
+            helper.publish(str(diagnostics), str(logs))
+            directory = helper.private_directory(str(diagnostics))
+            first = FileNotFoundError(errno.ENOENT, "private stat failure")
+            real_close = os.close
+            attempts = []
+
+            def refuse_after_close(handle):
+                attempts.append(handle)
+                real_close(handle)
+                raise OSError(errno.EIO, "private close failure")
+
+            reader = helper.LogReader(directory)
+            try:
+                with (patch.object(os, "fstat", side_effect=first),
+                      patch.object(os, "close", side_effect=refuse_after_close)):
+                    with self.assertRaises(FileNotFoundError) as failure:
+                        reader.attach()
+                self.assertIs(failure.exception, first)
+                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."])
+                self.assertEqual(len(attempts), 1)
+                with self.assertRaises(OSError) as released:
+                    os.fstat(attempts[0])
+                self.assertEqual(released.exception.errno, errno.EBADF)
+                self.assertFalse(reader.attached)
+                self.assertFalse(reader.logs)
+            finally:
+                reader.close()
+                real_close(directory)
+
+    def test_publish_requires_complete_progress_before_linking_rendezvous(self):
+        helper = self.helper
+        real_write = os.write
+        for stalled in (False, True):
+            with self.subTest(stalled=stalled), tempfile.TemporaryDirectory() as temporary:
+                diagnostics, logs = self.directories(Path(temporary))
+                calls = []
+
+                def partial(handle, remainder):
+                    calls.append(len(remainder))
+                    if stalled and len(calls) > 1:
+                        return 0
+                    return real_write(handle, remainder[:5])
+
+                with patch.object(os, "write", side_effect=partial):
+                    if stalled:
+                        with self.assertRaises(OSError) as failure:
+                            helper.publish(str(diagnostics), str(logs))
+                        self.assertEqual(failure.exception.errno, errno.EIO)
+                    else:
+                        helper.publish(str(diagnostics), str(logs))
+                self.assertGreater(len(calls), 1)
+                self.assertEqual(calls[0] - calls[1], 5)
+                if stalled:
+                    self.assertFalse((diagnostics / "logs.json").exists())
+                else:
+                    metadata = logs.stat()
+                    self.assertEqual(json.loads((diagnostics / "logs.json").read_bytes()),
+                                     {"directory": str(logs), "device": metadata.st_dev, "inode": metadata.st_ino})
+
+    def test_counter_keeps_the_read_errno_if_close_also_fails(self):
+        helper = self.helper
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "aggregate"
+            path.write_bytes(b"unused")
+            real_close = os.close
+            calls = []
+
+            def refuse_after_close(handle):
+                calls.append(handle)
+                real_close(handle)
+                raise OSError(errno.EIO, "private cleanup message")
+
+            with (patch.object(os, "read", side_effect=OSError(errno.EACCES, "private read message")) as read,
+                  patch.object(os, "close", side_effect=refuse_after_close)):
+                self.assertEqual(helper.counter(path), {"error": "PermissionError", "errno": errno.EACCES})
+            self.assertEqual(calls, [read.call_args.args[0]])
+            with self.assertRaises(OSError) as released:
+                os.fstat(calls[0])
+            self.assertEqual(released.exception.errno, errno.EBADF)
+
+    def test_rendezvous_read_admits_short_reads_and_refuses_a_valid_prefix_followed_by_data(self):
+        helper = self.helper
+        for trailing in (False, True):
+            with self.subTest(trailing=trailing), tempfile.TemporaryDirectory() as temporary:
+                diagnostics, logs = self.directories(Path(temporary))
+                helper.publish(str(diagnostics), str(logs))
+                record = diagnostics / "logs.json"
+                original_size = record.stat().st_size
+                if trailing:
+                    with record.open("ab") as stream:
+                        stream.write(b"unexpected")
+                directory = helper.private_directory(str(diagnostics))
+                reader = helper.LogReader(directory)
+                real_read = os.read
+                counts = []
+
+                def short_read(handle, limit):
+                    if os.fstat(handle).st_ino != record.stat().st_ino:
+                        self.fail("unexpected descriptor while reading rendezvous")
+                    chunk = real_read(handle, min(limit, original_size if trailing else 7))
+                    counts.append(len(chunk))
+                    return chunk
+
+                try:
+                    with patch.object(os, "read", side_effect=short_read):
+                        if trailing:
+                            with self.assertRaisesRegex(json.JSONDecodeError, "Extra data"):
+                                reader.attach()
+                            self.assertFalse(reader.attached)
+                            self.assertEqual(reader.logs, {})
+                        else:
+                            reader.attach()
+                            self.assertTrue(reader.attached)
+                            self.assertEqual(set(reader.logs), set(helper.LOG_NAMES))
+                    self.assertGreater(len(counts), 1)
+                    self.assertEqual(sum(counts), record.stat().st_size)
+                    self.assertEqual(counts[-1], 0)
+                finally:
+                    reader.close()
+                    os.close(directory)
+
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
         accepted = b"Mock scenario: config-crlf"
@@ -2823,14 +3239,14 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory = helper.private_directory(str(diagnostics))
             reader = helper.LogReader(directory)
             try:
-                self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
-                with (logs / helper.LOG_NAMES[0]).open("ab") as producer:
+                self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
+                with (logs / "mock-gui-state.log").open("ab") as producer:
                     for name in helper.LOG_NAMES:
                         (logs / name).unlink()
                     logs.rmdir()
                     producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
                     producer.flush()
-                    sample = reader.sample()[helper.LOG_NAMES[0]]
+                    sample = reader.sample()["mock-gui-state.log"]
                     self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
                                                         "failure-diagnostic-present"])
                     self.assertNotIn("secret-token", json.dumps(sample))
@@ -2859,8 +3275,13 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         diagnostics.chmod(0o755)
                     owner = os.geteuid() + (1 if variant == "wrong-owner" else 0)
                     with patch.object(helper.os, "geteuid", return_value=owner):
-                        with self.assertRaises((OSError, ValueError)):
-                            helper.private_directory(target)
+                        if variant in ("directory-link", "ancestor-link"):
+                            with self.assertRaises(OSError) as failure:
+                                helper.private_directory(target)
+                            self.assertEqual(failure.exception.errno, errno.ENOTDIR)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "^directory is not private and owned$"):
+                                helper.private_directory(target)
                     continue
                 record = diagnostics / "logs.json"
                 if variant == "record-link":
@@ -2881,8 +3302,18 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 directory = helper.private_directory(str(diagnostics))
                 reader = helper.LogReader(directory)
                 try:
-                    with self.assertRaises((OSError, ValueError)):
-                        reader.sample()
+                    if variant in ("record-link", "log-link"):
+                        with self.assertRaises(OSError) as failure:
+                            reader.sample()
+                        self.assertEqual(failure.exception.errno, errno.ELOOP)
+                    else:
+                        reason = {"oversize-record": "rendezvous exceeds bound",
+                                  "wrong-identity": "runner directory identity changed",
+                                  "log-fifo": "file is not private, regular and owned"}[variant]
+                        with self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                            reader.sample()
+                    self.assertFalse(reader.attached)
+                    self.assertFalse(reader.logs)
                 finally:
                     reader.close()
                     os.close(directory)
@@ -2968,29 +3399,48 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertFalse(row["logs_attached"])
 
     def test_failed_fstat_closes_the_opened_descriptor(self):
-        helper = self.helper
+        # A failed close can leak a descriptor; its number may also have a new owner.
+        # Let the probe process reap its own descriptors after the observation.
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "done").touch(mode=0o600)
-            directory = helper.private_directory(str(root))
-            real_open = os.open
-            opened = []
+            (Path(temporary) / "done").touch(mode=0o600)
+            probe = (
+                "import runpy, sys\n"
+                "case = runpy.run_path(sys.argv[1])['PassiveDiagnosticsTests']\n"
+                "case.setUpClass()\n"
+                "case().check_failed_fstat(sys.argv[2])\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-IB", "-c", probe, __file__, temporary],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stdout, b"fstat refusal checked\n")
 
-            def record_open(*args, **kwargs):
-                descriptor = real_open(*args, **kwargs)
-                opened.append(descriptor)
-                return descriptor
+    def check_failed_fstat(self, temporary):
+        """Check closure before this single-use worker exits and releases its fd table."""
+        helper = self.helper
+        directory = helper.private_directory(temporary)
+        opened = []
+        real_open = os.open
+        first = OSError(errno.EIO, "fixture")
 
-            try:
-                with patch.object(helper.os, "open", side_effect=record_open), \
-                        patch.object(helper.os, "fstat", side_effect=OSError(5, "fixture")):
-                    with self.assertRaises(OSError):
-                        helper.private_file(directory, "done")
-                self.assertEqual(len(opened), 1)
-                with self.assertRaises(OSError):
-                    os.fstat(opened[0])
-            finally:
-                os.close(directory)
+        def record_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            opened.append(descriptor)
+            return descriptor
+
+        with (patch.object(helper.os, "open", side_effect=record_open) as acquire,
+              patch.object(helper.os, "fstat", side_effect=first) as stat,
+              self.assertRaises(OSError) as failed_stat):
+            helper.private_file(directory, "done")
+        acquire.assert_called_once()
+        descriptor, = opened
+        stat.assert_called_once_with(descriptor)
+        self.assertIs(failed_stat.exception, first)
+        with self.assertRaises(OSError) as released:
+            os.fstat(descriptor)
+        self.assertEqual(released.exception.errno, errno.EBADF)
+        print("fstat refusal checked")
 
     def test_publish_does_not_replace_existing_rendezvous(self):
         helper = self.helper
@@ -3013,11 +3463,11 @@ parse_arguments() { DOCTOR_ONLY=false; LIST_ONLY=false; PROFILE=full; JOBS=4; }
 validate_shell_file_arrays() { :; }
 validate_suite_manifest() { :; }
 test_runner_initialize() { TEST_RUNNER_LOG_DIR=${CHECK_LOGS}; }
-cleanup() { :; }
+test_runner_exit_cleanup() { printf 'runner EXIT fixture reached\n'; }
 test_runner_now_ms() { printf '1\n'; }
 test_runner_format_duration() { printf -v "$2" '0.000s'; }
 run_static_validation() {
-    python3 -c 'import os; assert "YTDLP_ARIA2_CI_DIAGNOSTICS_DIR" not in os.environ'
+    python3 -c 'import os, sys; sys.exit("private rendezvous leaked to validation child" if "YTDLP_ARIA2_CI_DIAGNOSTICS_DIR" in os.environ else 0)'
     [[ -f ${CHECK_DIAGNOSTICS}/logs.json ]]
     printf 'private rendezvous, child environment clean\n'
 }
@@ -3031,6 +3481,7 @@ run_integration_suites() { run_static_validation; }
                                              YTDLP_ARIA2_CI_DIAGNOSTICS_DIR=str(diagnostics)),
                                     capture_output=True, text=True, timeout=5, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines().count("runner EXIT fixture reached"), 1)
             self.assertEqual(result.stdout.count("child environment clean"), 2)
             self.assertEqual(json.loads((diagnostics / "logs.json").read_text())["directory"], str(logs))
 
@@ -3148,6 +3599,45 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
 
     def write_fixture(self, name, value):
         (self.fixture / name).write_text(json.dumps(value) + '\n')
+
+    def test_scripted_dialog_refuses_an_incomplete_opening_record(self):
+        executable = self.root / 'zenity'
+        self.driver.write_scripted_zenity(executable)
+        program = compile(executable.read_bytes(), str(executable), 'exec')
+        real_write = os.write
+        for label, count in (('zero', 0), ('prefix', 5)):
+            with self.subTest(label=label):
+                record = self.root / (label + '.dialogs.log')
+                observed = []
+
+                def write_prefix(handle, payload):
+                    observed.append((handle, os.fstat(handle), payload))
+                    return real_write(handle, payload[:count])
+
+                old_mask = os.umask(0o077)
+                try:
+                    with (patch.dict(os.environ, FIXTURE_LABEL=label, FIXTURE_DIALOG_LOG_DIR=str(self.root)),
+                          patch.object(sys, 'argv', [str(executable), '--version']),
+                          patch.object(os, 'write', side_effect=write_prefix),
+                          contextlib.redirect_stdout(io.StringIO()) as output,
+                          contextlib.redirect_stderr(io.StringIO()) as errors,
+                          self.assertRaises(SystemExit) as failure):
+                        exec(program, {'__name__': '__main__'})
+                finally:
+                    os.umask(old_mask)
+                self.assertEqual(failure.exception.code, 70)
+                self.assertEqual(errors.getvalue(), 'Scripted Zenity fixture failed\n')
+                self.assertEqual(output.getvalue(), '')
+                self.assertEqual(len(observed), 1)
+                handle, identity, payload = observed[0]
+                self.assertTrue(os.path.samestat(identity, record.stat()))
+                self.assertTrue(payload.endswith(b'\n'))
+                row = json.loads(payload)
+                self.assertEqual((row['label'], row['event'], row['dialog']), (label, 'dialog-opened', 'version'))
+                self.assertEqual(record.read_bytes(), payload[:count])
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(handle)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def fill(self):
         # Construct the simulated transcript from the scenario contract, independently of
@@ -3285,6 +3775,35 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
                 self.require_rejection()
                 p.write_bytes(valid)
 
+    def test_only_complete_scripted_dialog_records_are_exported(self):
+        self.fill()
+        name = 'cycle0-A.dialogs.log'
+        log = self.fixture / name
+        data = log.read_bytes()
+        self.assertTrue(data.endswith(b'\n'))
+        lines = data.splitlines(keepends=True)
+        self.assertGreaterEqual(len(lines), 2)
+        for damaged in (data[:-1], data.replace(b'\n', b'\r')):
+            with self.subTest(damage=damaged[-1:]):
+                log.write_bytes(damaged)
+                self.require_rejection()
+
+        failure = self.log.replace(self.driver.PASS_LINE, '').replace(
+            'Qualification passed.', 'Qualification FAILED; evidence preserved.'
+        ).replace('PASS (60.000s)', 'FAIL (status 1, 60.000s)')
+        (self.private / 'qualification.log').write_text(failure)
+        for index, (damaged, expected) in enumerate(((data[:-1], lines[:-1]), (lines[0][:-1], []))):
+            with self.subTest(complete=len(expected)):
+                out = self.output.with_name(f'partial-dialog-{index}')
+                log.write_bytes(damaged)
+                self.driver.stage_evidence(self.private, out, partial=True)
+                self.assertIn('Qualification FAILED', (out / 'qualification.log').read_text())
+                exported = out / self.fixture.name / name
+                if expected:
+                    self.assertEqual(exported.read_bytes(), b''.join(expected))
+                else:
+                    self.assertFalse(exported.exists())
+
     def test_foreign_link_special_files_and_old_host_paths_are_refused(self):
         self.fill()
         name = self.fixture / 'foreign.json'
@@ -3323,18 +3842,44 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         self.write_fixture('events.json', [*rows, [5, 'truncated-other', 'bytes-served-barrier']])
         self.require_rejection()
 
+    def test_partial_export_binds_launch_close_to_the_original_scenario(self):
+        primary = dict(phase='scenario', label=None, category='operating-system-error', errno=13)
+        close = dict(phase='launch-log-close', label='cycle0-A', category='operating-system-error')
+        later = dict(phase='terminal-observation', label='cycle0-A')
+        cases = {
+            'no-errno': ([primary, close], True),
+            'orphan': ([close], False),
+            'wrong-parent': ([later, close], False),
+            'late': ([primary, later, close], False),
+            'parent-label': ([dict(primary, label='cycle0-A'), close], False),
+            'no-primary-category': ([{'phase': 'scenario', 'label': None}, close], False),
+            'no-label': ([primary, dict(close, label=None)], False),
+            'no-category': ([primary, {'phase': 'launch-log-close', 'label': 'cycle0-A'}], False),
+            'repeated': ([primary, close, close], False),
+        }
+        (self.private / 'qualification.log').write_text(
+            'Evidence: ' + str(self.fixture) + '\nQualification FAILED; evidence preserved.\n'
+            'Shared-destination real tools 1/1: FAIL (status 1, 2.124s)\n')
+        for case, (rows, admitted) in cases.items():
+            with self.subTest(case=case):
+                self.write_fixture('qualification-errors.json', rows)
+                output = self.root / ('public-launch-' + case)
+                self.driver.stage_evidence(self.private, output, partial=True)
+                published = output / self.fixture.name / 'qualification-errors.json'
+                self.assertTrue((output / 'qualification.log').is_file())
+                self.assertEqual(published.exists(), admitted)
+                if admitted:
+                    self.assertEqual(json.loads(published.read_bytes()), rows)
+
+
     def test_partial_export_keeps_actual_failure_and_excludes_invalid_bytes(self):
-        self.write_fixture(
-            'qualification-errors.json',
-            [
-                {
-                    'phase': 'terminal-observation',
-                    'label': 'stopping-owner',
-                    'category': 'operating-system-error',
-                    'errno': 5,
-                }
-            ],
-        )
+        phases = [('scenario', 13), ('launch-log-close', 5), ('terminal-observation', 5),
+                  ('descendant-rescue', 1), ('descendant-rescue-close', 5),
+                  ('observer-close', 5), ('observer-utilities-close', 9)]
+        records = [dict(phase=phase, label=None if phase in ('scenario', 'observer-utilities-close') else 'stopping-owner',
+                        category='operating-system-error', errno=number)
+                   for phase, number in phases]
+        self.write_fixture('qualification-errors.json', records)
         self.write_fixture('cycle0-A.log', self.raw_lines)
         (self.fixture / 'events.json').write_text(self.raw_lines)
         (self.private / 'qualification.log').write_text(
@@ -3343,7 +3888,12 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
         )
         self.driver.stage_evidence(self.private, self.output, partial=True)
         public = self.output / self.fixture.name
-        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes())[0]['errno'], 5)
+        self.assertEqual(json.loads((public / 'qualification-errors.json').read_bytes()), records)
+        self.write_fixture('qualification-errors.json', [*records, dict(phase='unknown', label=None)])
+        other = self.root / 'unknown-phase-export'
+        self.driver.stage_evidence(self.private, other, partial=True)
+        self.assertFalse((other / self.fixture.name / 'qualification-errors.json').exists())
+        self.assertIn('FAIL (status 1', (other / 'qualification.log').read_text())
         self.assertFalse((public / 'events.json').exists())
         self.assertFalse((public / 'cycle0-A.log').exists())
         self.assertIn('FAIL (status 1', (self.output / 'qualification.log').read_text())
@@ -3409,6 +3959,542 @@ class SharedDestinationPublicEvidenceTests(unittest.TestCase):
             'ffmpeg: 9.0.2-4.fc45',
         ):
             self.assertIn(expected, record)
+
+
+class ContractRegisterTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.database = Path(private.name) / "register.sqlite"
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.executescript("""
+                CREATE TABLE meta(cle TEXT, valeur TEXT);
+                CREATE TABLE declarations(fichier, id, langue, nature, qualifie, ligne,
+                                          colonne, fin, signature, parametres, compte);
+                CREATE TABLE sites(fichier, id, porteur, langue, nature, ligne, colonne,
+                                   cible_textuelle, operandes, usage, flux, auxiliaire, supplement);
+            """)
+            db.executemany("INSERT INTO meta VALUES (?, ?)", [("commit", HEAD), ("arbre", TREE)])
+            for name, lang in (("t.sh", "Bash"), ("t.py", "Python"), ("é.rs", "Rust")):
+                db.execute("INSERT INTO declarations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (name, name + "-d", lang, "function", "same", 1, 1, 3, "()", "[]", 1))
+                db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (name, name + "-s", name + "-d", lang, "call", 2, 1, "same",
+                            '["needle"]', "return", None, 0, 0))
+            db.execute("INSERT INTO sites(fichier, id) VALUES ('t.py', NULL)")
+            db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("t.py", "helper", "t.py-d", "Python", "callback", 3, 5, "same",
+                        '[]', None, None, 1, 0))
+            db.execute("INSERT INTO declarations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       ("é.rs", "embedded", "Python", "lambda", "nested", 3, 5, 3, "()", None, 0))
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+
+    def invoke(self, *files, digest=None, tree=TREE, details=False):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
+                   "--register", str(self.database), "--sha256", digest or self.digest,
+                   "--commit", HEAD, "--tree", tree]
+        if details:
+            command.append("--details")
+        return subprocess.run([*command, "--", *files], capture_output=True, timeout=10)
+
+    def test_batch_keeps_sites_separate_and_excludes_retired_rows(self):
+        names = ("t.py", "é.rs", "t.sh")
+        summary = self.invoke(*names)
+        self.assertEqual((summary.returncode, summary.stderr), (0, b""))
+        self.assertEqual(json.loads(summary.stdout)["files"],
+                         {name: {"indexed_declarations": 1, "additional_declarations": int(name == "é.rs"),
+                                 "ordinary_sites": 1, "auxiliary_sites": int(name == "t.py")} for name in names})
+        full = self.invoke(*names, details=True)
+        self.assertEqual((full.returncode, full.stderr), (0, b""))
+        report = json.loads(full.stdout)
+        self.assertEqual((report["schema"], report["commit"], report["tree"],
+                          report["register_sha256"], report["evidence"]),
+                         (1, HEAD, TREE, self.digest, "recorded-syntax"))
+        for name in names:
+            declaration = report["files"][name]["declarations"][0]
+            site = report["files"][name]["sites"][0]
+            self.assertEqual((declaration["id"], declaration["parametres"]), (name + "-d", []))
+            self.assertEqual((site["id"], site["porteur"], site["cible_textuelle"], site["operandes"],
+                              site["usage"], site["flux"]), (name + "-s", name + "-d", "same",
+                                                            ["needle"], "return", None))
+        self.assertEqual([x["compte"] for x in report["files"]["é.rs"]["declarations"]], [1, 0])
+        self.assertEqual([x["auxiliaire"] for x in report["files"]["t.py"]["sites"]], [0, 1])
+
+    def test_numeric_flags_require_integer_storage(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE sites SET auxiliaire = 1.0 WHERE id = 'helper'")
+            self.assertEqual(db.execute("SELECT typeof(auxiliaire) FROM sites WHERE id = 'helper'").fetchone(),
+                             ("real",))
+            db.commit()
+        digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        result = self.invoke("t.py", digest=digest)
+        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        self.assertIn(b"invalid counting flag", result.stderr)
+
+    def test_rejects_mismatches_and_partial_results(self):
+        cases = [
+            (("t.py",), {"digest": "a" * 64}, b"register digest mismatch"),
+            (("t.py",), {"tree": OTHER}, b"register commit or tree mismatch"),
+            (("t.py", "absent.rs"), {}, b"no inventory rows"),
+            (("t.py", "t.py"), {}, b"distinct repository paths"),
+            (("../t.py",), {}, b"repository-relative paths"),
+        ]
+        for files, options, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.invoke(*files, **options)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
+
+    def test_malformed_operands_are_refused_in_summary_and_detail(self):
+        for operands, flow, reason in (('[42]', None, b"invalid source operands"),
+                                       (42, None, b"invalid structured syntax"),
+                                       ('[]', '{"x":NaN}', b"invalid numeric value"),
+                                       ('[]', '{"x":1e999}', b"invalid numeric value")):
+            with contextlib.closing(sqlite3.connect(self.database)) as db:
+                db.execute("UPDATE sites SET operandes = ?, flux = ? WHERE fichier = ?", (operands, flow, "é.rs"))
+                db.commit()
+            digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+            for details in (False, True):
+                with self.subTest(operands=operands, flow=flow, details=details):
+                    result = self.invoke("t.py", "é.rs", digest=digest, details=details)
+                    self.assertEqual((result.returncode, result.stdout), (65, b""))
+                    self.assertIn(reason, result.stderr)
+
+    def test_source_scan_keeps_operands_and_exits_without_executing_code(self):
+        source = ("raise RuntimeError('must never execute')\n"
+                  "def rôle(f, *args, **kw):\n"
+                  "    return f(label='é', *args, **kw)\n"
+                  "alias = lambda: rôle(None)\n")
+        root = self.database.parent
+        path = root / "probe.py"
+        path.write_text(source, encoding="utf-8")
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+                   "scan-python", "--details", "--"]
+        result = subprocess.run([*command, "probe.py"], cwd=root, capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        row = json.loads(result.stdout)["files"]["probe.py"]
+        self.assertEqual(row["sha256"], hashlib.sha256(source.encode()).hexdigest())
+        self.assertEqual((row["declaration_count"], row["site_count"], row["explicit_exit_count"]), (2, 3, 2))
+        function, closure = row["declarations"]
+        self.assertEqual((function["name"], function["parameters"], closure["kind"]), ("rôle", "f, *args, **kw", "Lambda"))
+        self.assertEqual([(x["owner"], x["kind"]) for x in row["exits"]],
+                         [(None, "Raise"), (function["id"], "Return")])
+        target = next(x for x in row["sites"] if x["owner"] == function["id"])
+        line = source.splitlines()[2].encode()
+        self.assertEqual([line[start:end].decode() for _, start, _, end in
+                          (arg["span"] for arg in target["operands"])], ["label='é'", "*args", "**kw"])
+        self.assertEqual([x["kind"] for x in target["operands"]], ["keyword", "star", "double-star"])
+        self.assertEqual(row["sites"][-1]["owner"], closure["id"])
+
+        (root / "broken.py").write_text("def incomplete(", encoding="utf-8")
+        (root / "linked.py").symlink_to(path)
+        for invalid, reason in (("broken.py", b"cannot read or export"), ("linked.py", b"regular Python source"),
+                                ("absent.rs", b"regular Python source")):
+            with self.subTest(path=invalid):
+                refused = subprocess.run([*command, "probe.py", invalid], cwd=root, capture_output=True, timeout=10)
+                self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                self.assertIn(reason, refused.stderr)
+
+
+class BashSyntaxTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        spec = importlib.util.spec_from_file_location("review_bash", PROJECT / "scripts/review-bash.py")
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the Bash source collector")
+        self.backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.backend)
+
+    def cli(self, *files, shfmt=None):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan", "--details"]
+        if shfmt is not None:
+            command.extend(["--shfmt", str(shfmt)])
+        return subprocess.run([*command, "--", *files], cwd=self.root, capture_output=True, timeout=15)
+
+    def cached_parser(self):
+        # The suite works offline. The CLI authenticates the cached executable
+        # on its open descriptor before supplying it to the collector.
+        pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
+        version, = re.findall(r"^SHFMT_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", pin, re.M)
+        root = Path(os.environ.get("SHFMT_TOOL_ROOT") or
+                    Path.home() / ".local/lib/yt-dlp-aria2-downloader-gui/dev-tools/shfmt")
+        parser = root / f"v{version}" / "shfmt"
+        try:
+            parser.lstat()
+        except FileNotFoundError:
+            self.skipTest("Pinned shfmt is absent from the managed cache")
+        return parser
+
+    def test_pinned_cli_preserves_words_scopes_exits_and_boundaries(self):
+        parser = self.cached_parser()
+        source = (
+            "exit 37\n"
+            "outer() {\n"
+            "  inner() { builtin return 7; }\n"
+            "  printf 'é' \"$@\" c* ''\n"
+            "  \"$cmd\" \"$(probe arg)\"\n"
+            "  local x=\"$(assigned)\"\n"
+            "  bash -c 'embedded() { :; }'\n"
+            "  python3 --norc -c 'not a Python invocation'\n"
+            "  cat <<'END' >dest\n"
+            "ignored() { unseen; }\nEND\n"
+            "  cat <<EXP\n$(in_here)\nEXP\n"
+            "  cat <<<\"$x\"\n"
+            "  command -- exit 9\n"
+            "}\nouter\n"
+        )
+        (self.root / "probe.sh").write_bytes(source.encode("utf-8"))
+        (self.root / "empty.sh").write_bytes(b"  # empty source\n\n")
+        result = self.cli("probe.sh", "empty.sh", shfmt=parser)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        files = json.loads(result.stdout)["files"]
+        self.assertEqual(list(files["empty.sh"]["counts"].values()), [0] * 4)
+        records = files["probe.sh"]["records"]
+        outer, inner = records["declarations"]
+        self.assertEqual((outer["name"], outer["parent"], inner["name"], inner["parent"]),
+                         ("outer", None, "inner", outer["id"]))
+        sites = records["sites"]
+        names = [row["command"]["literal"] for row in sites]
+        self.assertCountEqual(names, ["exit", "builtin", "printf", None, "probe", "local", "assigned",
+                                      "bash", "python3", "cat", "cat", "in_here", "cat", "command", "outer"])
+        for row in sites:
+            name = row["command"]["literal"]
+            expected = None if name in ("exit", "outer") else inner["id"] if name == "builtin" else outer["id"]
+            self.assertEqual(row["owner"], expected)
+        printf = sites[names.index("printf")]
+        self.assertEqual([(arg["kind"], arg["literal"]) for arg in printf["operands"]],
+                         [("literal", "é"), ("unresolved", None), ("unresolved", None), ("literal", "")])
+        self.assertEqual(printf["operands"][1]["span"], [4, len("  printf 'é' ".encode("utf-8")),
+                                                        4, len("  printf 'é' \"$@\"".encode("utf-8"))])
+        dynamic = sites[names.index(None)]
+        self.assertEqual((dynamic["command"]["source"], dynamic["operands"][0]["source"]), ('"$cmd"', '"$(probe arg)"'))
+        self.assertEqual([(r["owner"], r["kind"]) for r in records["exits"]],
+                         [(None, "exit"), (inner["id"], "return"), (outer["id"], "exit")])
+        boundaries = records["boundaries"]
+        self.assertCountEqual([row["kind"] for row in boundaries],
+                              ["dispatch", "interpreter", "interpreter", "heredoc", "output-redirection",
+                               "heredoc", "here-string", "dispatch"])
+        interpreter = next(r for r in boundaries if r["kind"] == "interpreter")
+        self.assertEqual(interpreter["inline_source"], sites[names.index("bash")]["operands"][1]["span"])
+        python = next(r for r in boundaries if r["kind"] == "interpreter" and r["span"] == sites[names.index("python3")]["span"])
+        self.assertNotIn("inline_source", python)
+        self.assertTrue(all(r["body"] for r in boundaries if r["kind"] == "heredoc"))
+
+        # This failure follows an accepted file in the sorted selection.
+        # Neither the partial index nor the private synthetic token may escape.
+        (self.root / "z-broken.sh").write_bytes(b"if 'SYNTHETIC_PRIVATE_INPUT\n")
+        refused = self.cli("probe.sh", "z-broken.sh", shfmt=parser)
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                         (65, b"", b"Error: cannot read or export contract inventory.\n"))
+
+    def test_requires_the_pinned_executable_before_parsing(self):
+        (self.root / "sample.sh").write_bytes(b":\n")
+        candidate = self.root / "different-tool"
+        candidate.write_bytes(b"#!/bin/sh\nexit 17\n")
+        candidate.chmod(0o700)
+        for parser, expected in ((None, b"missing parser path or trusted build digest"),
+                                 (candidate, b"parser executable digest mismatch")):
+            with self.subTest(expected=expected):
+                result = self.cli("sample.sh", shfmt=parser)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", b"Error: " + expected + b".\n"))
+
+    def test_refuses_missing_code_bad_schema_and_invalid_byte_columns(self):
+        source = "é".encode("utf-8")
+        start = {"Offset": 0, "Line": 1, "Col": 1}
+        end = {"Offset": 2, "Line": 1, "Col": 3}
+        for tree, expected in (({}, "invalid Bash parser root"), ({"Type": "File"}, "Bash parser returned no statements for source code"),
+                               ({"Type": "File", "Stmts": [{}]}, "invalid Bash statement structure"),
+                               ({"Type": "File", "Stmts": [{"Cmd": {"Type": "unknown"}}]}, "unsupported Bash command structure"),
+                               ({"Type": "File", "Stmts": [{"Cmd": {"Type": []}}]}, "unsupported Bash command structure")):
+            with self.subTest(expected=expected), patch.object(self.backend, "parse_image", return_value=tree):
+                with self.assertRaises(self.backend.BashScanError) as caught:
+                    self.backend.scan_bash(source, 3)
+                self.assertEqual(str(caught.exception), expected)
+        for endpoint, expected in ((dict(end, Offset=3), "invalid Bash source offset"),
+                                   (dict(end, Offset=1), "Bash position splits a UTF-8 character"),
+                                   (dict(end, Col=2), "inconsistent Bash source coordinates")):
+            word = {"Pos": start, "End": endpoint, "Parts": [{"Type": "Lit", "Pos": start, "End": endpoint}]}
+            tree = {"Type": "File", "Stmts": [{"Cmd": {"Type": "CallExpr", "Pos": start, "End": end, "Args": [word]}}]}
+            with self.subTest(expected=expected), patch.object(self.backend, "parse_image", return_value=tree):
+                with self.assertRaises(self.backend.BashScanError) as caught:
+                    self.backend.scan_bash(source, 3)
+                self.assertEqual(str(caught.exception), expected)
+        with patch.object(self.backend, "parse_image") as parser, patch.object(self.backend, "MAX_SOURCE_BYTES", 3):
+            for data, reason in ((b"1234", "Bash source exceeds the size limit"), (b"\x00", "Bash source contains a NUL byte"),
+                                 (b"\xff", "Bash source is not UTF-8")):
+                with self.subTest(reason=reason):
+                    with self.assertRaises(self.backend.BashScanError) as caught:
+                        self.backend.scan_bash(data, 3)
+                    self.assertEqual(str(caught.exception), reason)
+            parser.assert_not_called()
+
+    def test_pinned_parser_bounds_collect_the_child_and_preserve_the_callers_descriptor(self):
+        parser = self.cached_parser()
+        pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
+        digest, = re.findall(r"^SHFMT_LINUX_AMD64_SHA256=([a-f0-9]{64})$", pin, re.M)
+        with os.fdopen(os.open(parser, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+            self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), digest)
+            children = []
+            spawn = subprocess.Popen
+
+            def remember_child(*args, **kwargs):
+                proc = spawn(*args, **kwargs)
+                children.append(proc)
+                return proc
+
+            for setting, reason in (("PARSER_SECONDS", "Bash parser timed out"),
+                                    ("MAX_TREE_BYTES", "Bash parser output exceeds the size limit")):
+                with self.subTest(setting=setting), patch.object(self.backend, setting, 0), \
+                        patch.object(self.backend.subprocess, "Popen", side_effect=remember_child):
+                    count = len(children)
+                    with self.assertRaises(self.backend.BashScanError) as caught:
+                        self.backend.scan_bash(b"true\n", stream.fileno())
+                    self.assertEqual(str(caught.exception), reason)
+                    self.assertEqual(len(children), count + 1)
+                    self.assertIsNotNone(children[-1].returncode)
+                    self.assertTrue(children[-1].stdin.closed and children[-1].stdout.closed)
+                    os.fstat(stream.fileno())
+
+
+class IncrementalSyntaxTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.root = Path(private.name)
+        self.baseline = self.root / "previous.json"
+
+    def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
+        if baseline:
+            command.extend(["--baseline", str(self.baseline), "--baseline-sha256",
+                            hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
+        if details:
+            command.append("--details")
+        result = subprocess.run([*command, "--", *files], cwd=checkout, capture_output=True, timeout=15)
+        if expected_error is not None:
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+            self.assertIn(expected_error, result.stderr)
+            return None
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        return json.loads(result.stdout)
+
+    def test_two_source_trees_incremental_matches_full_and_reopens_dependencies(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        (first / "helper.py").write_text("def helper(x=0): return x\n", encoding="utf-8")
+        (first / "wrapper.py").write_text("from helper import helper\ndef wrap(): return helper()\n",
+                                          encoding="utf-8")
+        (first / "entry.py").write_text("from wrapper import wrap\nwrap()\n", encoding="utf-8")
+        (first / "old.py").write_text("def retired(): pass\n", encoding="utf-8")
+        files = ("entry.py", "helper.py", "wrapper.py", "old.py")
+        first_run = self.scan(first, *files)
+        self.assertEqual((first_run["parsed"], first_run["reused"]), (4, 0))
+        self.baseline.write_text(json.dumps(first_run), encoding="utf-8")
+        warm = self.scan(first, *files, baseline=True)
+        self.assertEqual((warm["parsed"], warm["reused"], warm["files"]), (0, 4, first_run["files"]))
+
+        shutil.copytree(first, second)
+        (second / "helper.py").write_text("def helper(x=42):\n    if x: raise ValueError(x)\n    return x\n",
+                                          encoding="utf-8")
+        (second / "old.py").rename(second / "renamed.py")
+        current = (*files[:3], "renamed.py")
+        delta = self.scan(second, *current, baseline=True)
+        cold = self.scan(second, *current)
+        self.assertEqual(delta["files"], cold["files"])
+        self.assertEqual((delta["parsed"], delta["reused"]), (2, 2))
+        self.assertEqual(delta["review"], {"changed_or_reparsed": ["helper.py", "renamed.py"],
+                                          "removed_from_selection": ["old.py"],
+                                          "possible_static_importers": ["entry.py", "wrapper.py"],
+                                          "other_dependency_effects": "open", "semantic_credit": "none"})
+        self.assertEqual([x["kind"] for x in delta["files"]["helper.py"]["records"]["exits"]],
+                         ["Raise", "Return"])
+        self.assertEqual(delta["files"]["wrapper.py"]["records"]["sites"][0]["operands"], [])
+
+    def test_refuses_summary_old_schema_and_incomplete_snapshots(self):
+        (self.root / "empty.py").write_bytes(b"")
+        full = self.scan(self.root, "empty.py")
+        summary = self.scan(self.root, "empty.py", details=False)
+        missing = copy.deepcopy(full)
+        del missing["files"]["empty.py"]["records"]["sites"]
+        wrong_count = copy.deepcopy(full)
+        wrong_count["files"]["empty.py"]["counts"]["sites"] = False
+        for value, error in ((summary, b"incompatible or incomplete"), ({"schema": 1}, b"incompatible"),
+                             (missing, b"invalid syntax record count"), (wrong_count, b"invalid syntax record count")):
+            with self.subTest(error=error, value=value):
+                self.baseline.write_text(json.dumps(value), encoding="utf-8")
+                self.scan(self.root, "empty.py", baseline=True, expected_error=error)
+        old_collector = copy.deepcopy(full)
+        old_collector["files"]["empty.py"]["collector_sha256"] = "0" * 64
+        self.baseline.write_text(json.dumps(old_collector), encoding="utf-8")
+        fresh = self.scan(self.root, "empty.py", baseline=True)
+        self.assertEqual((fresh["reused"], fresh["parsed"], fresh["files"]), (0, 1, full["files"]))
+        self.baseline.write_bytes(b'{"schema":2,"schema":2}')
+        self.scan(self.root, "empty.py", baseline=True, expected_error=b"duplicate key")
+
+    def test_sibling_import_from_directly_launched_script_is_a_candidate(self):
+        package = self.root / "pkg"
+        package.mkdir()
+        (package / "entry.py").write_text("import helper\nhelper.run()\n", encoding="utf-8")
+        (package / "helper.py").write_text("def run(): return 1\n", encoding="utf-8")
+        paths = ("pkg/entry.py", "pkg/helper.py")
+        self.baseline.write_text(json.dumps(self.scan(self.root, *paths)), encoding="utf-8")
+        (package / "helper.py").write_text("def run(): return 2\n", encoding="utf-8")
+        result = self.scan(self.root, *paths, baseline=True)
+        self.assertEqual(result["review"]["possible_static_importers"], ["pkg/entry.py"])
+        self.assertEqual((result["parsed"], result["reused"]), (1, 1))
+
+    def test_refuses_missing_site_coordinates_despite_matching_counts(self):
+        (self.root / "probe.py").write_text("f()\n", encoding="utf-8")
+        snapshot = self.scan(self.root, "probe.py")
+        row = snapshot["files"]["probe.py"]
+        self.assertEqual(row["counts"]["sites"], 1)
+        site = row["records"]["sites"][0]
+        for damaged, reason in (({}, b"invalid syntax record span"),
+                                ({**site, "operands": [{}]}, b"invalid syntax callee or operand span"),
+                                ({**site, "executed": True}, b"unexpected syntax snapshot fields"),
+                                ({**site, "callee": [1, 0, 1, 3]}, b"syntax records differ from the producer receipt"),
+                                ({**site, "owner": []}, b"unknown syntax call owner")):
+            with self.subTest(damage=reason):
+                row["records"]["sites"][0] = damaged
+                self.baseline.write_text(json.dumps(snapshot), encoding="utf-8")
+                self.scan(self.root, "probe.py", baseline=True, expected_error=reason)
+
+    def test_rust_parser_from_another_build_is_refused_before_scanning(self):
+        crate = PROJECT / "scripts/dev-tools/review-rust"
+        inputs = [(crate / name).read_bytes() for name in ("Cargo.toml", "Cargo.lock", "src/main.rs")]
+        frame = b"".join(len(data).to_bytes(8, "big") + data for data in inputs)
+        path = self.root / "source.rs"
+        path.write_text("fn demo() {}\n", encoding="utf-8")
+        parser = self.root / "parser"
+        receipt = self.root / "frame"
+        worker_code = self.root / "status"
+        invoked = self.root / "visited"
+        parser.write_text("#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n"
+                          "assert sys.argv[1:] == ['--build-inputs']\n"
+                          f"Path({str(invoked)!r}).write_bytes(b'checked')\n"
+                          f"sys.stdout.buffer.write(Path({str(receipt)!r}).read_bytes())\n"
+                          f"sys.exit(int(Path({str(worker_code)!r}).read_text()))\n", encoding="utf-8")
+        parser.chmod(0o700)
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+                   "--rust-parser", str(parser), "--rust-parser-sha256",
+                   hashlib.sha256(parser.read_bytes()).hexdigest(), "--", path.name]
+        for data, status, error in ((frame[:-1], 0, b"incomplete Rust parser build receipt"),
+                                    (frame + b"x", 0, b"Rust parser build inputs differ"),
+                                    (b"old receipt", 0, b"Rust parser build inputs differ"),
+                                    (frame, 23, b"incomplete Rust parser build receipt")):
+            with self.subTest(error=error, size=len(data)):
+                receipt.write_bytes(data)
+                worker_code.write_text(str(status), encoding="ascii")
+                invoked.unlink(missing_ok=True)
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual(invoked.read_bytes(), b"checked")
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(error, result.stderr)
+
+
+class RustSyntaxTests(unittest.TestCase):
+    def test_receipt_requires_fresh_source_complete_counts_and_worker_success(self):
+        spec = importlib.util.spec_from_file_location("review_rust", PROJECT / "scripts/review-rust.py")
+        if spec is None or spec.loader is None:
+            self.fail("Rust syntax collector is unavailable")
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        source = b"fn f(){}"
+        header = "YT-RUST-SYNTAX\t1\t{nonce}\t{dev}\t{ino}\t8\n"
+        row = "D\t-\tFunction\t0:8\t3:4\t4:6\n"
+        end = "END\t{nonce}\t1\t0\t0\t0\n"
+        complete = header + row + end
+        cases = (
+            ("valid", complete, 0, None),
+            ("empty", "", 0, "Rust parser failed or produced an invalid report size"),
+            ("stale", complete.replace("{nonce}", "old"), 0, "Rust syntax report source or request mismatch"),
+            ("wrong-source", complete.replace("{ino}", "0"), 0, "Rust syntax report source or request mismatch"),
+            ("old-format", "D\traw\n" + end, 0, "Rust syntax report source or request mismatch"),
+            ("truncated", complete[:-1], 0, "incomplete or oversized Rust syntax report"),
+            ("missing-trailer", header + row, 0, "incomplete Rust syntax report trailer"),
+            ("missing-row", header + end, 0, "Rust syntax report count mismatch"),
+            ("missing-fields", header + "D\n" + end, 0, "incomplete Rust syntax record"),
+            ("invalid-range", complete.replace("0:8", "0:9"), 0, "invalid Rust source byte boundary"),
+            ("wrong-parent", complete.replace("D\t-", "D\t0"), 0, "invalid Rust syntax owner"),
+            ("status", complete, 65, "Rust parser failed or produced an invalid report size"),
+            ("timeout", "", None, "Rust syntax collection timed out"),
+        )
+        with open(os.devnull, "rb") as parser:
+            fd = parser.fileno()
+            for case, template, status, reason in cases:
+                with self.subTest(case=case):
+                    def publish(argv, *, stdin, stdout, pass_fds, **options):
+                        self.assertEqual((argv[0], pass_fds), (f"/proc/self/fd/{fd}", (fd,)))
+                        self.assertEqual(stdin.read(), source)
+                        info = os.fstat(stdin.fileno())
+                        self.assertEqual(info.st_size, len(source))
+                        if status is None:
+                            raise subprocess.TimeoutExpired(["synthetic-private-diagnostic"], options["timeout"])
+                        data = template.format(nonce=argv[1], dev=info.st_dev, ino=info.st_ino)
+                        stdout.write(data.encode("ascii"))
+                        return subprocess.CompletedProcess(argv, status)
+
+                    with patch.object(backend.subprocess, "run", side_effect=publish) as invoked:
+                        if reason is None:
+                            result = backend.scan_rust(source, fd)
+                            self.assertEqual([entry["name"] for entry in result["declarations"]], ["f"])
+                            self.assertEqual(result["declarations"][0]["parameters"], "()")
+                        else:
+                            with self.assertRaises(ValueError) as caught:
+                                backend.scan_rust(source, fd)
+                            self.assertEqual(str(caught.exception), reason)
+                    invoked.assert_called_once()
+                    os.fstat(fd)
+
+    def test_reviewed_rust_binary_reports_utf8_scopes_operands_and_boundaries(self):
+        binary = os.environ.get("REVIEW_RUST_PARSER")
+        digest = os.environ.get("REVIEW_RUST_PARSER_SHA256")
+        if binary is None and digest is None:
+            self.skipTest("REVIEW_RUST_PARSER and REVIEW_RUST_PARSER_SHA256 select the reviewed build")
+        if not binary or not digest:
+            self.fail("Rust parser path and reviewed digest must be supplied together")
+        source = (
+            "\ufeff#!/usr/bin/env rust-script\r\n"
+            "#[cfg(unix)] mod companion;\r\n"
+            "unsafe extern \"C\" { fn foreign(x: i32); }\r\n"
+            "fn été(x: R) { let cb = |n: u32| -> Result<u32, E> { return café(n)?; };\r\n"
+            "x.tâche(\r\n   1, 2); log!(hidden()); let _ = async { work().await }; }\r\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as private:
+            (Path(private) / "probe.rs").write_bytes(source)
+            (Path(private) / "empty.rs").write_bytes(b"// No declarations.\n")
+            command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
+                       "--details", "--rust-parser", binary, "--rust-parser-sha256", digest,
+                       "--", "probe.rs", "empty.rs"]
+            result = subprocess.run(command, cwd=private, capture_output=True, timeout=30)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        files = json.loads(result.stdout)["files"]
+        self.assertEqual(files["empty.rs"]["counts"], {"declarations": 0, "sites": 0, "exits": 0, "boundaries": 0})
+        self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
+        records = files["probe.rs"]["records"]
+        names = {row["name"]: row for row in records["declarations"]}
+        self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
+        self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
+        self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
+
+        def token(span):
+            line, col, end, stop = span
+            self.assertEqual(line, end)
+            return source.splitlines(keepends=True)[line - 1][col:stop].decode("utf-8")
+
+        calls = {token(s["callee"]): s for s in records["sites"]}
+        self.assertCountEqual(calls, ("café", "tâche", "log", "work"))
+        self.assertEqual(calls["café"]["owner"], names["<closure>"]["id"])
+        self.assertEqual(calls["work"]["owner"], names["<async>"]["id"])
+        self.assertEqual(token(calls["tâche"]["receiver"]), "x")
+        self.assertEqual([token(arg["span"]) for arg in calls["tâche"]["operands"]], ["1", "2"])
+        self.assertEqual((calls["log"]["kind"], calls["log"]["operands"]), ("Macro", []))
+        self.assertCountEqual([(e["owner"], e["kind"]) for e in records["exits"]],
+                              [(names["<closure>"]["id"], "Return"), (names["<closure>"]["id"], "Try")])
+        self.assertCountEqual([b["kind"] for b in records["boundaries"]],
+                              ["ExternalModule", "Attribute", "ExternalImplementation", "UnexpandedMacro"])
 
 
 if __name__ == "__main__":

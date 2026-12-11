@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT PROGRESS_CAPTURE GUI_UNDER_TEST \
-    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG \
+    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_POST_CALL_LOG \
     MOCK_ARIA2_ARG_LOG PROJECT_DIR LIST_ARGS_LOG \
     YTDLP_PROGRESS_CAPTURE XDG_CONFIG_HOME RUNTIME_DIR \
     ASSERT_OUTPUT MOCK_GROUP
@@ -21,7 +21,7 @@ declare -g \
 
 test_mock_gui_aria_progress() {
     local aria_unknown_capture gui_aria2_arguments_text gui_url_seen_log
-    local trimmed_gui_url status=0
+    local trimmed_gui_url post_argument status=0
     local -a gui_arguments gui_aria2_arguments
 
     # Scenario: aria2 GUI progress with an unknown total size.
@@ -111,12 +111,22 @@ PY_GUI_FAILURE
         'GUI aria2 argv contains no HTTP URL'
     assert_text_not_contains "${gui_aria2_arguments_text}" 'https://' \
         'GUI aria2 argv contains no HTTPS URL'
-    assert_array_not_contains gui_arguments "${trimmed_gui_url}" \
-        'trimmed GUI URL is absent from process arguments'
+    # The mock stores the last POST argv. Its receipt must be exactly one complete record.
+    cmp -s -- "${MOCK_POST_CALL_LOG}" - <<<'call' || {
+        status=$?
+        if ((status == 1)); then
+            fail 'GUI records one yt-dlp POST invocation'
+        fi
+        test_error "Cannot inspect the yt-dlp POST call receipt (cmp status ${status})."
+    }
+    assert_array_contains gui_arguments '--load-info-json' 'GUI records the yt-dlp POST arguments'
+    for post_argument in "${gui_arguments[@]}"; do
+        if _text_contains_literal "${post_argument}" "${trimmed_gui_url}"; then
+            fail 'GUI fixture URL appears in the yt-dlp POST arguments'
+        fi
+    done
     assert_file_has_line "${gui_url_seen_log}" "${trimmed_gui_url}" \
         'trimmed GUI URL is transferred through the private batch file'
-    assert_array_not_contains gui_arguments "  ${trimmed_gui_url}  " \
-        'untrimmed GUI URL is absent'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'gui-aria-unknown-size'
@@ -242,7 +252,7 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     video_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" video_gui_arguments
-    assert_option_value video_gui_arguments '--format' 'bv*+ba/b' \
+    assert_ytdlp_option_value video_gui_arguments '--format' 'bv*+ba/b' \
         'GUI video format selection'
     assert_array_not_contains video_gui_arguments 'ba/b' \
         'GUI video run does not use audio-only selector'
@@ -255,11 +265,11 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_gui_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_gui_arguments
-    assert_option_value youtube_hls_gui_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--cookies-from-browser' 'firefox' \
         'GUI YouTube HLS Firefox cookies'
-    assert_option_value youtube_hls_gui_arguments '--extractor-args' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--extractor-args' \
         'youtube:player_client=web_safari' 'GUI YouTube HLS player client'
-    assert_option_value youtube_hls_gui_arguments '--format' \
+    assert_ytdlp_option_value youtube_hls_gui_arguments '--format' \
         '(bv*+ba/b)[protocol^=m3u8]' 'GUI YouTube HLS format selector'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
@@ -273,11 +283,12 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_default_arguments=()
     read_arguments "${MOCK_ARG_LOG}" youtube_hls_default_arguments
-    assert_option_value youtube_hls_default_arguments '--cookies-from-browser' 'firefox' \
+    assert_ytdlp_option_value youtube_hls_default_arguments '--cookies-from-browser' 'firefox' \
         'persisted GUI YouTube HLS profile'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mkv"
 
     prepare_argument_log 'gui-incompatible-youtube-hls-default'
+    : >"${LIST_ARGS_LOG}"
     assert_status 0 'non-YouTube URL replaces an incompatible persisted profile' \
         env MOCK_USE_DEFAULT_PROFILE=1 \
         MOCK_ZENITY_ENTRY_VALUE='https://vimeo.com/123456789' \
@@ -291,7 +302,7 @@ EOF_PROFILE_ENGINE
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     incompatible_default_arguments=()
     read_arguments "${MOCK_ARG_LOG}" incompatible_default_arguments
-    assert_option_value incompatible_default_arguments '--format' 'bv*+ba/b' \
+    assert_ytdlp_option_value incompatible_default_arguments '--format' 'bv*+ba/b' \
         'incompatible persisted profile falls back to complete video'
     assert_array_not_contains incompatible_default_arguments \
         '--cookies-from-browser' \
@@ -308,7 +319,6 @@ test_mock_gui_progress_completion() {
     local new_download_state new_download_tmp progress_check_status
     local renamed_gui
     local -a completion_error_logs=() completion_timeout_logs=()
-    local -a new_download_logs=()
 
     # Regression guard: post-processing progress must never regress.
     prepare_argument_log 'gui-late-progress'
@@ -441,16 +451,14 @@ test_mock_gui_progress_completion() {
         MOCK_NEW_DOWNLOAD_ONCE_MARKER="${new_download_marker}" \
         MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=1 \
         "${GUI_UNDER_TEST}"
-    [[ -f ${new_download_marker} ]] \
-        || fail 'The renamed GUI never entered its second download lifecycle.'
+    cmp -s -- "${new_download_marker}" \
+        <(printf '%s\n' 'requested-new-download' 'cancelled-second-entry') \
+        || fail 'The renamed GUI did not request one new download and cancel its second URL dialog.'
     assert_directory_empty "${new_download_tmp}" \
         'renamed New download cleanup left temporary state'
-    shopt -s nullglob
-    new_download_logs=(
-        "${new_download_state}/yt-dlp-aria2-downloader"/download-*.log
-    )
-    shopt -u nullglob
-    assert_equals '0' "${#new_download_logs[@]}" \
+    current_log_count=$(count_retained_log_entries \
+        "${new_download_state}/yt-dlp-aria2-downloader" published) || return "$?"
+    assert_equals '0' "${current_log_count}" \
         'renamed New download retains no successful-session log'
     assert_no_test_processes 'renamed New download left GUI descendants'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
@@ -594,18 +602,21 @@ EOF_BAD_CONFIG
 }
 
 test_mock_gui_relative_xdg_fallback() {
-    local relative_xdg_root relative_config_dir relative_state_dir
+    local relative_xdg_root relative_config_dir relative_state_dir relative_home
 
     # Relative XDG configuration/state paths are invalid and must fall back to HOME.
     # Keep the probe's working directory and relative paths inside owned fixtures.
     relative_xdg_root=$(mktemp -d "${TEST_ROOT}/relative-xdg.XXXXXXXX")
+    # Only a configuration produced by this invocation can attest the fallback.
+    relative_home="${relative_xdg_root}/home"
+    mkdir -- "${relative_home}"
     relative_config_dir="${relative_xdg_root}/relative-config-home"
     relative_state_dir="${relative_xdg_root}/relative-state-home"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
     prepare_argument_log 'relative-xdg-home-fallback'
     (
         cd -- "${relative_xdg_root}" || exit 1
-        env XDG_CONFIG_HOME='relative-config-home' \
+        env HOME="${relative_home}" XDG_CONFIG_HOME='relative-config-home' \
             XDG_STATE_HOME='relative-state-home' \
             MOCK_USE_DEFAULT_PROFILE=1 \
             "${GUI_UNDER_TEST}"
@@ -614,18 +625,35 @@ test_mock_gui_relative_xdg_fallback() {
         ! -e ${relative_state_dir} && ! -L ${relative_state_dir} ]] \
         || fail 'The GUI used a relative XDG configuration or state path.'
     assert_file_has_line \
-        "${HOME}/.config/yt-dlp-aria2-downloader/gui.conf" \
+        "${relative_home}/.config/yt-dlp-aria2-downloader/gui.conf" \
         "output_dir=${OUTPUT_DIR}" \
         'relative XDG homes fall back to HOME'
 }
 
 test_mock_gui_file_selection() {
     local argument file_selection_args_log file_selection_calls
+    local mock_question_marker="${TEST_ROOT}/mock-question-new-download"
     local filename_attempts oversized_capture oversized_diagnostic
     local missing_home missing_home_args_log missing_home_config
     local oversized_question_log oversized_size oversized_text_info_log
     local -a file_selection_arguments missing_home_arguments
     local -a oversized_text_info_arguments
+
+    # These are complete values of other options, even when they name a dialog
+    # mode, a button option, or text reserved for the completion question.
+    assert_status 0 'file chooser keeps option-like words inside its filename' \
+        zenity --file-selection '--filename=/fixture/a --entry b --ok-label=x'
+    assert_equals "${OUTPUT_DIR}" "${ASSERT_OUTPUT}" 'file chooser response'
+    assert_status 2 'file chooser rejects a genuine custom button option' \
+        zenity --file-selection --cancel-label=Close
+    assert_text_contains "${ASSERT_OUTPUT}" 'custom button labels are unsupported' \
+        'file chooser rejected the button option'
+    assert_status 1 'question keeps its dialog mode and message boundary' \
+        env MOCK_NEW_DOWNLOAD_ONCE_MARKER="${mock_question_marker}" \
+        zenity --question '--title=The download is complete.' \
+        '--text=Use --entry and continue.'
+    assert_equals '' "${ASSERT_OUTPUT}" 'ordinary question Close response'
+    [[ ! -e ${mock_question_marker} ]] || fail 'Ordinary question triggered New download.'
 
     # Scenario: file chooser fallback after a GTK/Zenity initial-directory failure.
     file_selection_args_log="${TEST_ROOT}/file-selection-args.bin"
@@ -746,7 +774,8 @@ case ${prune_case} in
         ;;
 esac
 stat() {
-    if [[ ${!#} != "${prune_leaf}" || -e ${prune_root}/observed ]]; then
+    if [[ $# != 4 || $1 != -c || $2 != '%d:%i:%u:%a:%Y' ||
+        $3 != -- || $4 != "${prune_leaf}" || -e ${prune_root}/observed ]]; then
         command stat "$@"
         return
     fi
@@ -780,12 +809,27 @@ stat() {
     esac
 }
 rm() {
-    if [[ ${prune_case} == rm-failed && ${!#} == "${prune_leaf}" ]]; then
+    if [[ ${prune_case} == rm-failed && $# == 3 && $1 == -f && $2 == -- && $3 == "${prune_leaf}" ]]; then
+        : >"${prune_root}/rm-attempted"
         return 1
     fi
     command rm "$@"
 }
 prune_old_logs
+case ${prune_case} in
+    foreign-owner | stat-failed | invalid-time | inode-replaced | mode-changed | refreshed | state-replaced | ancestor-writable)
+        [[ -f ${prune_root}/observed ]] || {
+            printf 'Prune metadata injection was not reached: %s\n' "${prune_case}" >&2
+            exit 1
+        }
+        ;;
+    rm-failed)
+        [[ -f ${prune_root}/rm-attempted ]] || {
+            printf '%s\n' 'Prune removal failure was not injected.' >&2
+            exit 1
+        }
+        ;;
+esac
 case ${prune_case} in
     old) [[ ! -e ${prune_leaf} ]] ;;
     symlink) [[ -L ${prune_leaf} && $(<"${prune_root}/original") == 'original log' ]] ;;
@@ -816,7 +860,7 @@ assert_gui_ytdlp_failure_log() {
 qualify_gui_ytdlp_failure_diagnostics() {
     local action question_status drop_diagnostic state_dir log_dir retained_log
     local question_log viewer_log viewer_capture info_log progress_capture
-    local secret log_owner
+    local secret log_owner argument viewer_filename_count comparison_status
     local -a retained_logs viewer_arguments
     for action in close view silent-filter; do
         question_status=1
@@ -886,15 +930,26 @@ qualify_gui_ytdlp_failure_diagnostics() {
             assert_gui_ytdlp_failure_log "${retained_log}"
         fi
         if [[ ${action} == view ]]; then
-            # shellcheck disable=SC2034 # Read through nameref assertion helpers.
             viewer_arguments=()
             read_arguments "${viewer_log}" viewer_arguments
             assert_array_contains viewer_arguments '--text-info' 'View log opens the viewer'
-            assert_array_contains viewer_arguments "--filename=${retained_log}" \
-                'View log opens exactly the current retained failure log'
+            viewer_filename_count=0
+            for argument in "${viewer_arguments[@]}"; do
+                if builtin test "${argument%%=*}" = '--filename'; then
+                    ((viewer_filename_count += 1))
+                    builtin test "${argument}" = "--filename=${retained_log}" \
+                        || fail 'View log selected a filename other than the current retained failure log.'
+                fi
+            done
+            assert_equals 1 "${viewer_filename_count}" 'View log receives exactly one filename'
             assert_array_contains viewer_arguments '--ok-label=Close' 'viewer Close action'
-            cmp -s -- "${retained_log}" "${viewer_capture}" \
-                || fail 'The viewer did not read the retained failure-log inode contents.'
+            comparison_status=0
+            cmp -s -- "${retained_log}" "${viewer_capture}" || comparison_status=$?
+            case ${comparison_status} in
+                0) ;;
+                1) fail 'Viewed contents differ from the current retained failure log.' ;;
+                *) test_error 'Cannot compare the viewed contents with the retained failure log.' ;;
+            esac
         else
             [[ ! -s ${viewer_log} && ! -e ${viewer_capture} ]] \
                 || fail 'Close unexpectedly opened the failure log.'
@@ -904,10 +959,13 @@ qualify_gui_ytdlp_failure_diagnostics() {
 
 test_mock_gui_diagnostic_logs() {
     local boundary_log_found boundary_question_log boundary_text_info_log
-    local final_probe_question_log
+    local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
     local inconsistent_question_log inconsistent_text_info_log log_dir log_mode
-    local log_record_found log_size logs_after logs_before outside_question_log
+    local inside_case inside_media inside_resolved option
+    local -a inside_dialog=() inside_texts=()
+    local inconsistent_state log_size logs_after logs_before outside_question_log
+    local postprocess_status=0
     local outside_result_path retained_log runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
@@ -920,13 +978,15 @@ test_mock_gui_diagnostic_logs() {
 
     # Scenario group: diagnostic log retention and cleanup.
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    logs_before=$(count_logs)
+    # Isolate this publication so an earlier failure cannot supply its marker.
+    inconsistent_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inconsistent-result-state.XXXXXXXX') \
+        || test_error 'Cannot prepare private state for the missing-final-path diagnostic.'
     prepare_argument_log 'inconsistent-result'
     inconsistent_question_log="${TEST_ROOT}/inconsistent-result-question.bin"
     inconsistent_text_info_log="${TEST_ROOT}/inconsistent-result-text-info.bin"
     rm -f -- "${inconsistent_question_log}" "${inconsistent_text_info_log}"
     assert_status 1 'missing final path is reported as a failed GUI run' \
-        env MOCK_SKIP_RESULT_FILE=1 \
+        env XDG_STATE_HOME="${inconsistent_state}" MOCK_SKIP_RESULT_FILE=1 \
         MOCK_QUESTION_ARGS_LOG="${inconsistent_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${inconsistent_text_info_log}" \
         "${GUI_UNDER_TEST}"
@@ -935,22 +995,21 @@ test_mock_gui_diagnostic_logs() {
         'engine-missing-final-path diagnostic'
     [[ ! -s ${inconsistent_text_info_log} ]] \
         || fail 'Close unexpectedly opened the missing-final-path diagnostic log.'
-    logs_after=$(count_logs)
-    assert_equals "$((logs_before + 1))" "${logs_after}" \
-        'an inconsistent run retains one new log'
-    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
+    logs_after=$(count_retained_log_entries "${inconsistent_state}/yt-dlp-aria2-downloader" published) \
+        || return "$?"
+    assert_equals '1' "${logs_after}" 'an inconsistent run retains one new log'
     shopt -s nullglob
-    inconsistent_logs=("${log_dir}"/download-*.log)
+    inconsistent_logs=("${inconsistent_state}/yt-dlp-aria2-downloader"/download-*.log)
     shopt -u nullglob
-    log_record_found=false
-    for retained_log in "${inconsistent_logs[@]}"; do
-        if grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${retained_log}"; then
-            log_record_found=true
-            break
-        fi
-    done
-    [[ ${log_record_found} == true ]] \
-        || fail 'No retained inconsistent-run log contains the post-processing record.'
+    ((${#inconsistent_logs[@]} == 1)) \
+        || test_error 'Cannot identify the retained log for the missing-final-path diagnostic.'
+    grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" 2>/dev/null || postprocess_status=$?
+    case ${postprocess_status} in
+        0) ;;
+        1) fail 'The retained missing-final-path diagnostic lacks the post-processing record.' ;;
+        *) test_error 'Cannot inspect the retained missing-final-path diagnostic.' ;;
+    esac
+    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     outside_result_path="${TEST_ROOT}/outside-result.webm"
@@ -1030,9 +1089,13 @@ test_mock_gui_diagnostic_logs() {
     shopt -u nullglob
     boundary_log_found=false
     for retained_log in "${failed_logs[@]}"; do
-        if ! grep -Fq -- 'FINAL_MARKER' "${retained_log}"; then
-            continue
-        fi
+        search_status=0
+        grep -Fq -- 'FINAL_MARKER' "${retained_log}" 2>/dev/null || search_status=$?
+        case ${search_status} in
+            0) ;;
+            1) continue ;;
+            *) test_error 'Cannot inspect a retained log for the boundary-redaction marker.' ;;
+        esac
         boundary_log_found=true
         assert_file_not_contains "${retained_log}" 'BOUNDARY_SECRET' \
             'partial URL at the retained boundary is discarded'
@@ -1207,6 +1270,9 @@ if [[ -n ${MOCK_FAKE_ENGINE_FINAL:-} ]]; then
     while (($#)); do
         if [[ $1 == --result-file ]]; then
             printf '%s\n' "${MOCK_FAKE_ENGINE_FINAL}" >"$2"
+            if [[ -n ${MOCK_FAKE_ENGINE_RESULT_RECEIPT:-} ]]; then
+                cp -- "$2" "${MOCK_FAKE_ENGINE_RESULT_RECEIPT}"
+            fi
             break
         fi
         shift
@@ -1240,6 +1306,7 @@ EOF_MISSING_FINAL_ENGINE
 
     outside_result_path="${TEST_ROOT}/independent-outside.webm"
     printf 'foreign independent media\n' >"${outside_result_path}"
+    final_result_question_log="${TEST_ROOT}/independent-outside-result-question.bin"
     prepare_argument_log 'gui-independent-outside-result'
     assert_status 1 'GUI itself rejects a successful engine outside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \
@@ -1251,13 +1318,33 @@ EOF_MISSING_FINAL_ENGINE
         'final media file could not be confirmed' 'independent GUI containment refusal'
     assert_file_has_line "${outside_result_path}" 'foreign independent media' \
         'GUI preserves the outside media'
-    printf 'independent valid media\n' >"${OUTPUT_DIR}/independent.webm"
+    # Use one fresh media name and private receipt directory per invocation.
+    inside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inside-result.XXXXXXXX') \
+        || test_error 'Cannot prepare the independent GUI success witnesses.'
+    inside_media="${OUTPUT_DIR}/${inside_case##*/}.webm"
+    printf 'independent valid media\n' >"${inside_media}"
+    inside_resolved=$(realpath -e -- "${inside_media}") \
+        || test_error 'Cannot resolve the independent media fixture.'
     prepare_argument_log 'gui-independent-inside-result'
     assert_status 0 'GUI accepts a successful engine inside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \
-        MOCK_FAKE_ENGINE_FINAL="${OUTPUT_DIR}/independent.webm" \
-        MOCK_FAKE_ENGINE_READY="${TEST_ROOT}/inside-engine-ready" "${GUI_UNDER_TEST}"
-    rm -- "${OUTPUT_DIR}/independent.webm" "${outside_result_path}"
+        MOCK_FAKE_ENGINE_FINAL="${inside_media}" \
+        MOCK_FAKE_ENGINE_READY="${inside_case}/progress-ready" \
+        MOCK_FAKE_ENGINE_RESULT_RECEIPT="${inside_case}/engine-result" \
+        MOCK_QUESTION_ARGS_LOG="${inside_case}/question.bin" "${GUI_UNDER_TEST}"
+    assert_mock_result_path "${inside_case}/engine-result" "${inside_media}" \
+        'the independent engine published the expected inside result'
+    read_arguments "${inside_case}/question.bin" inside_dialog
+    assert_array_contains inside_dialog '--question' 'the GUI displayed its completion question'
+    for option in "${inside_dialog[@]}"; do
+        if [[ ${option} == --text=* ]]; then
+            inside_texts+=("${option#--text=}")
+        fi
+    done
+    ((${#inside_texts[@]} == 1)) \
+        && builtin test "${inside_texts[0]}" = $'The download is complete.\n\nFile: '"${inside_resolved}" \
+        || fail 'The completion question did not announce the independently confirmed media.'
+    rm -- "${inside_media}" "${outside_result_path}"
 
     prepare_argument_log 'gui-final-probe-diagnostic'
     final_probe_question_log="${TEST_ROOT}/final-probe-question.bin"
@@ -1314,9 +1401,13 @@ EOF_MISSING_FINAL_ENGINE
         || fail 'Failed sanitization still offered an unsafe View log action.'
     [[ ! -s ${sanitization_text_info_log} ]] \
         || fail 'Failed sanitization opened an unsafe diagnostic viewer.'
-    if grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}"; then
-        fail 'A raw diagnostic URL escaped into the retained state directory.'
-    fi
+    search_status=0
+    grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}" 2>/dev/null || search_status=$?
+    case ${search_status} in
+        0) fail 'A raw diagnostic URL escaped into the retained state directory.' ;;
+        1) ;;
+        *) test_error 'Cannot inspect the retained state directory for a raw diagnostic URL.' ;;
+    esac
 }
 
 test_mock_gui_url_redaction_cases() {
@@ -1415,7 +1506,7 @@ test_mock_gui_state_initialization() {
     local home_text_info_log hostile_error_capture hostile_old_log
     local hostile_question_log hostile_state_home hostile_state_target
     local hostile_text_info_log logs_after logs_before mktemp_probe_bin
-    local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd
+    local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd tmpdir_mtime
     local relative_tmp_dir state_error_capture sticky_tmp_dir
     local unsafe_home_error_capture unsafe_home_parent unsafe_home_path
     local unsafe_tmp_dir unsafe_tmp_parent unsafe_xdg_config
@@ -1495,6 +1586,8 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     original_directory=${PWD}
     # shellcheck disable=SC2164 # The mock entry point runs these scenarios under errexit.
     cd -- "${relative_tmp_cwd}"
+    # A creation followed by cleanup still changes the private fixture directory mtime.
+    touch -m -d @1 -- "${relative_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'relative-tmpdir-fallback'
     assert_status 0 'relative TMPDIR falls back outside the launcher cwd' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1510,6 +1603,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
         'relative TMPDIR absolute fallback'
     assert_array_not_contains mktemp_probe_arguments '--tmpdir=relative-tmp' \
         'relative TMPDIR is never passed to mktemp'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${relative_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'relative TMPDIR receives no transient entry'
     assert_directory_empty "${relative_tmp_dir}" \
         'relative TMPDIR launcher directory'
 
@@ -1521,6 +1618,7 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     chmod 0777 -- "${unsafe_tmp_parent}"
     chmod 0700 -- "${unsafe_tmp_dir}"
     : >"${mktemp_probe_log}"
+    touch -m -d @1 -- "${unsafe_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'unsafe-tmpdir-fallback'
     assert_status 0 'non-sticky shared TMPDIR falls back to safe /tmp' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1535,6 +1633,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     assert_array_not_contains mktemp_probe_arguments \
         "--tmpdir=${unsafe_tmp_dir}" \
         'unsafe TMPDIR is never passed to mktemp'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${unsafe_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'unsafe TMPDIR receives no transient entry'
     assert_directory_empty "${unsafe_tmp_dir}" \
         'unsafe TMPDIR receives no private GUI state'
 
@@ -1542,6 +1644,7 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     mkdir -p -- "${sticky_tmp_dir}"
     chmod 1777 -- "${sticky_tmp_dir}"
     : >"${mktemp_probe_log}"
+    touch -m -d @1 -- "${sticky_tmp_dir}" || test_error 'Unable to initialize the TMPDIR fixture timestamp.'
     prepare_argument_log 'sticky-tmpdir-accepted'
     assert_status 0 'private local root takes precedence over sticky TMPDIR' \
         env PATH="${mktemp_probe_bin}:${PATH}" \
@@ -1554,6 +1657,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     assert_array_not_contains mktemp_probe_arguments \
         "--tmpdir=${sticky_tmp_dir}" \
         'TMPDIR is not used as an unqualified private metadata root'
+    tmpdir_mtime=$(LC_ALL=C stat -c '%Y' -- "${sticky_tmp_dir}") \
+        || test_error 'Unable to inspect the private TMPDIR fixture directory.'
+    assert_equals '1' "${tmpdir_mtime}" \
+        'sticky TMPDIR receives no transient entry'
     assert_directory_empty "${sticky_tmp_dir}" \
         'sticky TMPDIR private state is cleaned'
 
@@ -1958,9 +2065,17 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
 source "$1"
 url_is_arte 'https://www.arte.tv/fr/videos/example/'
 url_is_arte 'https://ARTE.TV.:443/fr/videos/example/'
-! url_is_arte 'https://arte.tv.example.org/fr/videos/example/'
-! url_is_arte 'https://notarte.tv/fr/videos/example/'
-! url_is_arte 'https://user@arte.tv/fr/videos/example/'
+for rejected_url in \
+    'https://arte.tv.example.org/fr/videos/example/' \
+    'https://notarte.tv/fr/videos/example/' \
+    'https://user@arte.tv/fr/videos/example/'; do
+    status=0
+    url_is_arte "${rejected_url}" || status=$?
+    if ((status != 1)); then
+        printf 'Expected ARTE host rejection status 1, got %d.\n' "${status}" >&2
+        exit 1
+    fi
+done
 '''
     subprocess.run(['bash', '-c', hosts, 'bash', str(functions)], check=True, timeout=5)
 
@@ -2090,6 +2205,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 entrypoint = 'main "$@"\n'
@@ -2140,9 +2256,29 @@ with open(sys.argv[1], "a", encoding="utf-8") as live_log:
 
 
 def expect_producer_ack(producer, expected):
-    ready, _, _ = select.select([producer.stdout], [], [], 5)
-    if not ready or producer.stdout.readline().strip() != expected:
-        raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}")
+    # This producer publishes one ASCII token and LF per command. Leave any
+    # following line for the next acknowledgement and bound the whole record.
+    remaining = (expected + "\n").encode("ascii")
+    descriptor = producer.stdout.fileno()
+    deadline = time.monotonic() + 5
+    reason = "deadline expired"
+    while remaining:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            break
+        ready, _, _ = select.select([descriptor], [], [], timeout)
+        if not ready or time.monotonic() >= deadline:
+            break
+        data = os.read(descriptor, len(remaining))
+        if not data:
+            reason = "end of stream"
+            break
+        if not remaining.startswith(data):
+            reason = "unexpected acknowledgement bytes"
+            break
+        remaining = remaining[len(data):]
+    if remaining:
+        raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}: {reason}")
 
 
 with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as directory:

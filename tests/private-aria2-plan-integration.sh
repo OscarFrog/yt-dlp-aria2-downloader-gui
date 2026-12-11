@@ -49,6 +49,48 @@ new_case() {
     chmod 700 -- "${STAGING_DIR}"
 }
 
+# Check the two names in the caller's private plan directory without following
+# their terminal links. A failed observation cannot establish their absence.
+assert_no_transfer_artifacts() {
+    (($# == 1)) || test_error 'assert_no_transfer_artifacts requires one assertion label.'
+    local label=$1 observation='' status=0
+    observation=$(
+        python3 -IB - "${PRIVATE_DIR}" "${ARIA2_INPUT##*/}" "${MANIFEST##*/}" 2>/dev/null <<'PY_ARTIFACT_NAMES'
+import os
+import sys
+
+present = False
+incomplete = False
+try:
+    directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in sys.argv[2:]:
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                incomplete = True
+            else:
+                present = True
+    finally:
+        os.close(directory)
+except OSError:
+    incomplete = True
+print("present" if present else "absent")
+sys.exit(2 if incomplete else 0)
+PY_ARTIFACT_NAMES
+    ) || status=$?
+    if ((status != 0)); then
+        printf '%s\n' 'TEST ERROR: Cannot inspect the private plan artifact directory.' >&2
+    fi
+    case ${observation} in
+        present) fail "${label}" ;;
+        absent) ((status == 0)) || exit 2 ;;
+        *) test_error 'Invalid private plan artifact observation.' ;;
+    esac
+}
+
 write_single_plan() {
     local url=$1
     local filename=$2
@@ -258,6 +300,8 @@ def reject(label, update, diagnostic_id='HLS_LIVE_UNSAFE'):
 
 reject('root-live', lambda p: p.update(is_live=True))
 reject('selected-live', lambda p: delta(p).update(is_live=True))
+reject('live-with-empty-selection', lambda p: delta(p).update(is_live=True, requested_formats=[]))
+reject('vod-with-empty-selection', lambda p: delta(p).update(is_live=False, requested_formats=[]), 'PLAN_INVALID')
 reject('url-only-live', lambda p: delta(p).update(is_live=True, http_headers={}))
 reject('header-only-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8'))
 reject('public-live', lambda p: delta(p).update(is_live=True, url='https://example.invalid/public.m3u8', http_headers={}))
@@ -573,7 +617,7 @@ PY_UNREPRESENTABLE
 
     assert_status 65 'unrepresentable metadata remains rejected by direct build' run_build
     assert_text_contains "${ASSERT_OUTPUT}" 'unsafe extension' 'unrepresentable component metadata direct-build diagnostic'
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] || fail 'Unrepresentable component metadata created aria2 artifacts.'
+    assert_no_transfer_artifacts 'Unrepresentable component metadata created aria2 artifacts.'
 
     # Fragmented transports remain native yt-dlp downloads.
     printf '%s\n' 'Private aria2 plan scenario: native transport classification'
@@ -588,12 +632,12 @@ PY_UNREPRESENTABLE
         "${ASSERT_OUTPUT}" 'transfer_count=1' \
         'native classified transfer count'
 
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Native classification unexpectedly created aria2 artifacts.'
+    assert_no_transfer_artifacts 'Native classification unexpectedly created aria2 artifacts.'
 }
 
 test_private_plan_input_validation() {
     local userinfo_index userinfo_url
+    local authority url emitted_url
 
     # URL TAB injection.
     printf '%s\n' 'Private aria2 plan scenario: URL TAB rejection'
@@ -604,8 +648,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL TAB injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'TAB rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'TAB rejection left private plan artifacts.'
 
     # URL LF injection.
     printf '%s\n' 'Private aria2 plan scenario: URL LF rejection'
@@ -616,8 +659,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL LF injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'LF rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'LF rejection left private plan artifacts.'
 
     # URL CR injection.
     printf '%s\n' 'Private aria2 plan scenario: URL CR rejection'
@@ -628,8 +670,7 @@ test_private_plan_input_validation() {
         'qualification-agent'
 
     assert_status 65 'URL CR injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'CR rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'CR rejection left private plan artifacts.'
 
     # URL parser failures must be converted into a controlled validation error.
     printf '%s\n' 'Private aria2 plan scenario: malformed URL rejection'
@@ -642,6 +683,27 @@ test_private_plan_input_validation() {
     assert_status 65 'malformed URL is rejected without a traceback' run_build
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
         'malformed URL controlled diagnostic'
+
+    new_case 'invalid-authority'
+    for authority in ':80' 'example.invalid:bad' 'example.invalid:65536'; do
+        write_single_plan "https://${authority}/media.mp4" "${OUTPUT_DIR}/final.mp4" 'qualification-agent'
+        assert_status 65 'invalid HTTP authority rejected at classification' run_classify
+        assert_text_contains "${ASSERT_OUTPUT}" '[PLAN_INVALID]' 'authority classification diagnostic'
+        assert_text_contains "${ASSERT_OUTPUT}" 'URL' 'classification identifies the malformed URL'
+        assert_status 65 'invalid HTTP authority rejected by direct build' run_build
+        assert_text_contains "${ASSERT_OUTPUT}" '[PLAN_INVALID]' 'authority build diagnostic'
+        assert_text_contains "${ASSERT_OUTPUT}" 'URL' 'direct build identifies the malformed URL'
+        assert_no_transfer_artifacts 'Invalid HTTP authority produced transfer artifacts.'
+    done
+
+    new_case 'ipv6-authority'
+    url='https://[2001:db8::1]:65535/media.mp4'
+    write_single_plan "${url}" "${OUTPUT_DIR}/final.mp4" 'qualification-agent'
+    assert_status 0 'IPv6 authority with explicit port classified' run_classify
+    assert_text_contains "${ASSERT_OUTPUT}" 'transport=direct' 'IPv6 direct classification'
+    assert_status 0 'IPv6 authority with explicit port built' run_build
+    IFS= read -r emitted_url <"${ARIA2_INPUT}"
+    [[ ${emitted_url} == "${url}" ]] || fail 'IPv6 URL changed in the transfer plan.'
 
     # Credential-bearing userinfo in media URLs must never be replayed by the
     # wrapper-managed aria2 path. Classification falls back to native yt-dlp;
@@ -667,8 +729,7 @@ test_private_plan_input_validation() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'URL user information requires native yt-dlp transport' \
             'userinfo direct-build diagnostic'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Userinfo URL created private aria2 artifacts.'
+        assert_no_transfer_artifacts 'Userinfo URL created private aria2 artifacts.'
     done
 
     # Python's JSON parser accepts isolated UTF-16 surrogate escapes. The helper
@@ -700,8 +761,7 @@ PY_SURROGATE
     assert_status 65 'isolated Unicode surrogate is rejected cleanly' run_build
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
         'isolated surrogate does not produce a traceback'
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Isolated surrogate rejection left private artifacts.'
+    assert_no_transfer_artifacts 'Isolated surrogate rejection left private artifacts.'
 
     # Header values are a strict JSON string boundary; do not coerce arrays,
     # numbers, booleans, or objects into aria2 input syntax.
@@ -742,8 +802,7 @@ PY_HEADER_TYPE
         $'qualification-agent\n  out=escape'
 
     assert_status 65 'HTTP header line injection is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Header rejection left private plan artifacts.'
+    assert_no_transfer_artifacts 'Header rejection left private plan artifacts.'
 
     # Destination traversal.
     printf '%s\n' 'Private aria2 plan scenario: path traversal rejection'
@@ -805,8 +864,7 @@ test_private_plan_existing_destinations() {
         assert_status 1 "${collision_kind} collision is rejected before transfer" run_build
         assert_text_contains "${ASSERT_OUTPUT}" 'destination already exists' \
             "${collision_kind} early collision diagnostic"
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail "${collision_kind} early collision created transfer artifacts."
+        assert_no_transfer_artifacts "${collision_kind} early collision created transfer artifacts."
         if [[ ${collision_kind} == symlink ]]; then
             [[ -L ${destination} && ! -e ${OUTPUT_DIR}/absent-target.mp4 ]] \
                 || fail 'Early collision followed or replaced the destination symlink.'
@@ -822,8 +880,7 @@ test_private_plan_existing_destinations() {
     write_double_plan
     printf 'existing assembled bytes\n' >"${OUTPUT_DIR}/merged.mkv"
     assert_status 1 'existing assembled output is rejected before its components' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Existing assembled output caused transfer artifacts.'
+    assert_no_transfer_artifacts 'Existing assembled output caused transfer artifacts.'
     assert_file_has_line "${OUTPUT_DIR}/merged.mkv" 'existing assembled bytes' \
         'building component transfers preserves the assembled output'
 }
@@ -863,8 +920,7 @@ test_private_plan_final_destination_preflight() {
             --final-output-dir "${final_dir}" --final-output-identity "${final_identity}" \
             --final-extension mkv
         if ((expected_status != 0)); then
-            [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-                || fail "${scenario} final collision created transfer artifacts."
+            assert_no_transfer_artifacts "${scenario} final collision created transfer artifacts."
         fi
         case ${scenario} in
             regular)
@@ -891,8 +947,7 @@ test_private_plan_final_destination_preflight() {
         --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
         --final-output-dir "${OUTPUT_DIR}" --final-output-identity "${final_identity}" \
         --final-extension mkv
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Existing remux caused transfer artifacts.'
+    assert_no_transfer_artifacts 'Existing remux caused transfer artifacts.'
     assert_file_has_line "${OUTPUT_DIR}/final.mkv" 'existing remux' \
         'single-stream final remux remains unchanged'
 
@@ -905,8 +960,7 @@ test_private_plan_final_destination_preflight() {
             --staging-dir "${STAGING_DIR}" --private-dir "${PRIVATE_DIR}" \
             --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
             --final-output-dir "${final_dir}"
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Incomplete final preflight created transfer artifacts.'
+        assert_no_transfer_artifacts 'Incomplete final preflight created transfer artifacts.'
     done
 }
 
@@ -1098,8 +1152,7 @@ test_private_plan_publication_safety() {
     chmod 0644 -- "${PLAN_FILE}"
 
     assert_status 65 'world-readable plan is rejected' run_build
-    [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-        || fail 'Unsafe-plan rejection left private artifacts.'
+    assert_no_transfer_artifacts 'Unsafe-plan rejection left private artifacts.'
 
     # Symlink staging entries must never be published.
     printf '%s\n' 'Private aria2 plan scenario: symlink rejection'
@@ -1162,6 +1215,7 @@ test_private_plan_publication_safety() {
 
 test_network_media_permissions() {
     local source_identity=''
+    local retained_source_identity=''
     local output_identity=''
     local file_count=''
 
@@ -1192,8 +1246,24 @@ test_network_media_permissions() {
     file_count=$(find "${CASE_ROOT}/network destination é" -type f | wc -l)
     [[ ${file_count} == 1 ]] \
         || fail 'Private metadata was created in the media destination.'
+    # Restore the published component so only the directory mode prevents the next commit.
+    [[ ! -e ${STAGING_DIR}/item-000.download && ! -L ${STAGING_DIR}/item-000.download ]] \
+        || fail 'The staging name was not released after the first commit.'
+    mv -T -- "${OUTPUT_DIR}/final.mp4" "${STAGING_DIR}/item-000.download"
     chmod 0777 -- "${STAGING_DIR}"
     assert_status 65 'private local media staging remains strict' run_commit
+    assert_text_contains "${ASSERT_OUTPUT}" 'Error: [PLAN_INVALID] staging directory must have mode 0700' \
+        'private staging mode caused the refusal'
+    retained_source_identity=$(stat -c '%d:%i' -- "${STAGING_DIR}/item-000.download") \
+        || test_error "Cannot read the staging source identity after refusal (stat status $?)."
+    assert_equals "${source_identity}" "${retained_source_identity}" \
+        'the staging refusal preserves the source identity'
+    assert_status 0 'the staging refusal preserves the source bytes' \
+        cmp -s -- "${STAGING_DIR}/item-000.download" - <<<'downloaded media'
+    chmod 0700 -- "${STAGING_DIR}"
+    assert_status 0 'the same staged source is accepted with private mode' run_commit
+    assert_status 0 'the accepted component retains its bytes' \
+        cmp -s -- "${OUTPUT_DIR}/final.mp4" - <<<'downloaded media'
 }
 
 test_space_admission_before_transfer() {
@@ -1311,7 +1381,7 @@ import tempfile
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 spec = importlib.util.spec_from_file_location("network_publication", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -1347,11 +1417,11 @@ def fail_with(error_number):
     return injected
 
 
-def failure(args, expected=Exception):
+def failure(args, expected):
     try:
         module.publish_media(args)
-    except expected:
-        return
+    except expected as error:
+        return error
     raise AssertionError("publication unexpectedly succeeded")
 
 
@@ -1361,6 +1431,282 @@ def failure(args, expected=Exception):
 candidate = mkdir(root / "candidate")
 fallback = mkdir(root / "fallback")
 app = f"yt-dlp-aria2-downloader-{os.geteuid()}"
+
+# A failing Linux close may already have released the descriptor number.
+# Use real directory handles and inject the diagnostic only after their release.
+def check_directory_close_failure(also_fail_cleanup):
+    opened = []
+    closed = []
+    primary = OSError(errno.EIO, "injected parent close failure")
+    real_open, real_close = os.open, os.close
+
+    def open_directory(*args, **kwargs):
+        handle = real_open(*args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    def close_directory(handle):
+        closed.append(handle)
+        real_close(handle)
+        if len(closed) == 1:
+            raise primary
+        if also_fail_cleanup:
+            raise OSError(errno.EIO, "injected cleanup failure")
+
+    try:
+        with patch.object(module.os, "open", open_directory), patch.object(module.os, "close", close_directory):
+            try:
+                with module.directory_descriptor(candidate):
+                    raise AssertionError("directory traversal continued after close failure")
+            except OSError as error:
+                assert error is primary, "directory cleanup replaced the primary error"
+                assert bool(getattr(error, "__notes__", ())) == also_fail_cleanup
+        assert len(opened) == 2 and closed == opened, "each owned descriptor must be closed exactly once"
+        for handle in opened:
+            try:
+                os.fstat(handle)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+            else:
+                raise AssertionError("directory handle remained open")
+    finally:
+        for handle in set(opened) - set(closed):
+            real_close(handle)
+
+
+for also_fail_cleanup in (False, True):
+    check_directory_close_failure(also_fail_cleanup)
+
+
+def check_probe_cleanup(fail_sync, fail_close, fail_unlink):
+    phases = []
+    first = OSError(errno.ENOSPC, "injected primary")
+    close_error = OSError(errno.EIO, "injected close")
+    unlink_error = OSError(errno.EPERM, "injected unlink")
+    parent = mkdir(root / f"probe-errors-{fail_sync}-{fail_close}-{fail_unlink}")
+    real_fsync, real_close, real_unlink = os.fsync, os.close, os.unlink
+
+    def sync(descriptor):
+        assert Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        phases.append("sync")
+        if fail_sync:
+            raise first
+        real_fsync(descriptor)
+
+    def close(descriptor):
+        is_probe = Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        real_close(descriptor)
+        if is_probe:
+            phases.append("close")
+            if fail_close:
+                raise close_error
+
+    def unlink(name, *, dir_fd):
+        assert name.startswith(".probe-")
+        phases.append("unlink")
+        if fail_unlink:
+            raise unlink_error
+        real_unlink(name, dir_fd=dir_fd)
+
+    with (patch.object(module.os, "fsync", sync), patch.object(module.os, "close", close),
+          patch.object(module.os, "unlink", unlink)):
+        try:
+            module.prepare_private_root(parent, runtime=True, disk=False)
+        except OSError as error:
+            assert error is (first if fail_sync else close_error if fail_close else unlink_error)
+            notes = getattr(error, "__notes__", ())
+            assert ("Private-root probe close also failed (errno 5)." in notes) == (fail_sync and fail_close)
+            assert ("Private-root probe unlink also failed (errno 1)." in notes) == (fail_unlink and (fail_sync or fail_close))
+        else:
+            raise AssertionError("private-root admission ignored a probe failure")
+    assert phases == ["sync", "close", "unlink"], phases
+    # Observe the private root before the containing test fixture removes it.
+    assert len(list((parent / app).iterdir())) == int(fail_unlink)
+
+
+for faults in ((False, True, False), (True, True, False), (True, False, True),
+               (True, True, True), (False, True, True), (False, False, True)):
+    check_probe_cleanup(*faults)
+
+
+def check_probe_writes(limits, expected_errno):
+    parent = mkdir(root / ("write-counts-" + "-".join(map(str, limits))))
+    requests, committed, synced = [], [], []
+    real_write, real_fsync = os.write, os.fsync
+
+    def write(descriptor, data):
+        assert Path(os.readlink(f"/proc/self/fd/{descriptor}")).name.startswith(".probe-")
+        position = len(requests)
+        requests.append(bytes(data))
+        limit = limits[position] if position < len(limits) else len(data)
+        count = real_write(descriptor, data[:limit]) if limit else 0
+        committed.append(count)
+        return count
+
+    def sync(descriptor):
+        synced.append(Path(f"/proc/self/fd/{descriptor}").read_bytes())
+        real_fsync(descriptor)
+
+    with patch.object(module.os, "write", write), patch.object(module.os, "fsync", sync):
+        try:
+            selected = module.prepare_private_root(parent, runtime=True, disk=False)
+        except OSError as error:
+            assert expected_errno is not None and expected_errno == error.errno
+            assert error.strerror == "private storage probe made no write progress"
+        else:
+            assert expected_errno is None, "a zero-progress write admitted the private root"
+            assert selected == parent / app
+    assert requests and requests[0]
+    assert synced == ([] if expected_errno else [requests[0]])
+    assert len(requests) == len(limits) + int(expected_errno is None)
+    offset = 0
+    for requested, count in zip(requests, committed, strict=True):
+        assert requested == requests[0][offset:]
+        offset += count
+    assert not list((parent / app).iterdir())
+
+
+for limits, expected_errno in (((), None), ((0,), errno.EIO), ((3,), None),
+                              ((3, 2), None), ((3, 0), errno.EIO)):
+    check_probe_writes(limits, expected_errno)
+
+# A decimal spelling can satisfy the identity grammar and still exceed the
+# interpreter's conversion limit. The CLI must reject either component before
+# changing the source file or creating a destination entry.
+identity_source, identity_output, identity_args = prepare("decimal-identity")
+source_contents = identity_source.read_bytes()
+source_inode = identity(identity_source)
+digit_limit = sys.int_info.str_digits_check_threshold
+long_field = "9" * (digit_limit + 1)
+for option, invalid in (("--output-identity", long_field + ":1"),
+                        ("--source-identity", "1:" + long_field)):
+    argv = [sys.executable, "-I", "-B", "-X", f"int_max_str_digits={digit_limit}",
+            str(Path(sys.argv[1]).resolve()), "publish-media",
+            "--source", str(identity_source), "--source-identity", identity_args.source_identity,
+            "--output-dir", str(identity_output), "--output-identity", identity_args.output_identity]
+    argv[argv.index(option) + 1] = invalid
+    result = subprocess.run(argv, capture_output=True, timeout=10)
+    assert result.returncode == 65 and not result.stdout, option
+    assert b"invalid recorded filesystem identity" in result.stderr and b"Traceback" not in result.stderr, option
+    assert identity(identity_source) == source_inode and identity_source.read_bytes() == source_contents
+    assert not list(identity_output.iterdir())
+assert module.parse_identity("0007:0009") == (7, 9)
+
+# Validate the reader's two owners separately. A failed fdopen of a real
+# directory leaves its input descriptor open on the supported platform.
+json_input = root / "private-read.json"
+json_input.write_text("{}", encoding="utf-8")
+json_input.chmod(0o600)
+# The decoder controls its own nesting limit. Preserve its primary error
+# and close the borrowed stream without assuming a particular decoder depth.
+depth_failure = RecursionError("synthetic decoder refusal")
+with patch.object(module.json, "load", side_effect=depth_failure) as decode:
+    try:
+        module.read_json(json_input, "fixture")
+    except module.PlanError as error:
+        assert str(error) == "unable to read valid JSON from fixture"
+        assert error.__cause__ is depth_failure
+    else:
+        raise AssertionError("private JSON reader admitted a refused decode")
+decode.assert_called_once()
+assert decode.call_args.args[0].closed
+
+# Inject a distinct ValueError at stream acquisition. It must retain its
+# own identity rather than being attributed to the JSON decoder.
+setup_failure = ValueError("synthetic stream setup refusal")
+with patch.object(module.os, "fdopen", side_effect=setup_failure) as setup:
+    try:
+        module.read_json(json_input, "fixture")
+    except ValueError as error:
+        assert error is setup_failure
+    else:
+        raise AssertionError("private JSON reader admitted a failed stream setup")
+setup.assert_called_once()
+try:
+    os.fstat(setup.call_args.args[0])
+except OSError as closed:
+    assert closed.errno == errno.EBADF
+else:
+    raise AssertionError("private JSON reader retained the failed setup descriptor")
+
+real_open = os.open
+opened_directories = []
+
+
+def open_directory_for_stream(path, flags, *args, **options):
+    if path == json_input.name:
+        descriptor = real_open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=options["dir_fd"])
+        opened_directories.append(descriptor)
+        return descriptor
+    return real_open(path, flags, *args, **options)
+
+
+try:
+    with patch.object(os, "open", open_directory_for_stream):
+        try:
+            module.read_json(json_input, "fixture")
+        except module.PlanError as error:
+            assert isinstance(error.__cause__, IsADirectoryError) and error.__cause__.errno == errno.EISDIR
+        else:
+            raise AssertionError("JSON reader admitted a directory")
+    assert len(opened_directories) == 1
+    try:
+        os.fstat(opened_directories[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError("JSON reader retained a descriptor after failed stream construction")
+finally:
+    for descriptor in opened_directories:
+        try:
+            current = os.fstat(descriptor)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            assert os.path.samestat(current, json_input.parent.stat())
+            os.close(descriptor)
+
+
+def check_json_read_close(valid):
+    json_input.write_text("{}" if valid else "{", encoding="utf-8")
+    close_error = OSError(errno.EIO, "injected stream close")
+    closed = []
+
+    class FailingClose(io.TextIOWrapper):
+        def close(self):
+            if self.closed:
+                return
+            closed.append(self.fileno())
+            super().close()
+            raise close_error
+
+    def reader(descriptor, mode, *, encoding, closefd=True):
+        assert mode == "r" and encoding == "utf-8"
+        return FailingClose(io.FileIO(descriptor, mode, closefd=closefd), encoding=encoding)
+
+    with patch.object(os, "fdopen", reader):
+        try:
+            module.read_json(json_input, "fixture")
+        except module.PlanError as error:
+            primary = error.__cause__
+            if valid:
+                assert primary is close_error
+            else:
+                assert isinstance(primary, json.JSONDecodeError) and primary.pos == 1
+                assert primary.__notes__ == ["Private JSON stream close also failed (errno 5)."]
+        else:
+            raise AssertionError("JSON reader ignored a failed stream close")
+    assert len(closed) == 1
+    try:
+        os.fstat(closed[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError("JSON reader retained the underlying descriptor")
+
+
+for valid_document in (True, False):
+    check_json_read_close(valid_document)
 
 # Exercise the production fstatfs buffer decoding and local-storage decision
 # on real directory descriptors. CIFS may report either CIFS_SUPER_MAGIC or
@@ -1395,9 +1741,25 @@ for magic, local in (
             0 if local else 1)
     assert probe.call_count == 4
 
-with patch.object(module.ctypes, "CDLL", return_value=SimpleNamespace(
-        fstatfs=Mock(return_value=-1))), patch.object(module.ctypes, "get_errno", return_value=errno.EIO):
+failed_probe = Mock(return_value=-1)
+with (patch.object(module.ctypes, "CDLL", return_value=SimpleNamespace(fstatfs=failed_probe)) as load_libc,
+      patch.object(module.ctypes, "get_errno", return_value=errno.EIO) as read_errno):
     assert module.media_local_safe(argparse.Namespace(output_dir=str(candidate))) == 1
+    failed_probe.assert_called_once()
+    read_errno.assert_called_once_with()
+    # The public refusal hides errno. Check it at the descriptor boundary.
+    with module.directory_descriptor(candidate) as descriptor:
+        try:
+            module.filesystem_type(descriptor)
+        except OSError as error:
+            assert error.errno == errno.EIO, "failed fstatfs reported a different errno"
+        else:
+            raise AssertionError("failed fstatfs returned a filesystem type")
+        assert failed_probe.call_count == 2 and failed_probe.call_args.args[0] == descriptor, \
+            "descriptor probe missed the second fstatfs"
+assert read_errno.call_args_list == [call(), call()], "fstatfs did not read both saved errno values"
+assert load_libc.call_args_list == [call(None, use_errno=True), call(None, use_errno=True)], \
+    "fstatfs must enable ctypes errno exchange"
 
 for invalid in (Path("relative"), root / "absent"):
     with patch.object(module, "private_root_candidates", return_value=[(invalid, True), (fallback, False)]):
@@ -1444,7 +1806,7 @@ with patch.dict(os.environ, {}, clear=True):
 # available capacity; parse a real private JSON file through the production API.
 space_dir = mkdir(root / "space-estimates")
 space_plan = space_dir / "plan.json"
-space_args = argparse.Namespace(plan=str(space_plan), output_dir=str(space_dir))
+space_args = argparse.Namespace(plan=str(space_plan), output_dir=str(space_dir), allow_https_direct=False)
 floor = 64 * 1024 * 1024
 known = {"requested_downloads": [{"requested_formats": [
     {"filesize": 10}, {"filesize_approx": 20},
@@ -1498,6 +1860,31 @@ for label, payload, expected_bytes, incomplete in estimates:
             else:
                 assert succeeds and status == 0, label
         assert ("media size is unknown" in diagnostics.getvalue()) == (succeeds and incomplete), label
+# Insufficient diagnostic storage cannot reverse measured space admission.
+space_plan.write_text(json.dumps(unknown), encoding="utf-8")
+with (patch.object(module, "filesystem_type", return_value=0xEF53),
+      patch.object(module.os, "fstatvfs", return_value=SimpleNamespace(f_bavail=floor, f_frsize=1)),
+      patch.object(module, "render_diagnostic", side_effect=OSError(errno.ENOSPC, "diagnostic fixture")) as warning):
+    assert module.check_space(space_args) == 0
+warning.assert_called_once_with("SPACE_UNKNOWN", "media size is unknown; local disk space cannot be guaranteed", severity="Warning")
+# These admissions use the same merged component list. A selection falls
+# back to the whole download only when the field is absent or null.
+for invalid_formats in (False, 0, "", {}, []):
+    for location, payload in (
+            ("root", {"requested_formats": invalid_formats, "requested_downloads": [{}]}),
+            ("override", {"requested_formats": [{"filesize": 10}],
+                          "requested_downloads": [{"requested_formats": invalid_formats}]})):
+        payload.update(format_id="root", protocol="http", url="http://example.invalid/media", filesize=1)
+        space_plan.write_text(json.dumps(payload), encoding="utf-8")
+        for command in (module.classify_plan, module.check_space, module.progress_plan):
+            case = (command.__name__, location, invalid_formats)
+            try:
+                command(space_args)
+            except module.PlanError as exc:
+                assert exc.diagnostic_id == "PLAN_INVALID", case
+                assert str(exc) == "requested_formats must be a non-empty JSON array", case
+            else:
+                raise AssertionError(f"accepted a malformed component list: {case!r}")
 for payload in ([], {}, {"requested_downloads": []}, {"requested_downloads": ["invalid"]},
                 {"requested_formats": "invalid", "requested_downloads": [{}]},
                 {"requested_formats": ["invalid"], "requested_downloads": [{}]},
@@ -1634,8 +2021,11 @@ assert source.exists() and not list(output.iterdir())
 
 for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync", errno.EIO)):
     source, output, args = prepare(f"copy-failure-{operation}")
-    with patch.object(module.os, operation, fail_with(number)):
-        failure(args, OSError)
+    injected_error = OSError(number, "injected copy failure")
+    with patch.object(module.os, operation, side_effect=injected_error) as injected:
+        error = failure(args, OSError)
+    injected.assert_called_once()
+    assert error.errno == number and error.__cause__ is injected_error, "copy fault identity or errno changed"
     assert source.exists() and not list(output.iterdir())
 
 source, output, args = prepare("copy-create-permission-denied")
@@ -1686,7 +2076,9 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
 
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     with patch.object(module.os, "write", interrupt_copy):
-        failure(args, module.PublicationInterrupted)
+        interruption = failure(args, module.PublicationInterrupted)
+    assert signaled, "copy write did not send its signal"
+    assert interruption.signal_number == number, "publication reported a different signal"
     assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
     assert source.exists() and not list(output.iterdir())
 
@@ -1723,6 +2115,106 @@ def guarded_case(name):
     unrelated.write_bytes(b"never replace or remove this user file")
     snapshots = [(path, path.read_bytes(), path.stat()) for path in (source, unrelated)]
     return source, output, arguments, snapshots
+
+
+def check_publication_cleanup(fault, temporary_close, source_close):
+    source, output, args, snapshots = guarded_case(f"cleanup-{fault}-{temporary_close}-{source_close}")
+    first = OSError(errno.ENOSPC if fault == "write" else errno.ESTALE, "controlled I/O failure")
+    close_errors = {"temporary": OSError(errno.EIO, "controlled temporary close"),
+                    "source": OSError(errno.EBADF, "controlled source close")}
+    opened, identities, closes, reached = {}, {}, [], []
+    real_open, real_close, real_write = os.open, os.close, os.write
+
+    def record_open(path, flags, *values, **options):
+        descriptor = real_open(path, flags, *values, **options)
+        if path == source.name or str(path).startswith(".yt-dlp-publish."):
+            role = "source" if path == source.name else "temporary"
+            assert role not in opened
+            opened[role] = descriptor
+            identities[role] = os.fstat(descriptor)
+        return descriptor
+
+    def close(descriptor):
+        for role, current in opened.items():
+            if current == descriptor:
+                assert role not in closes, "publication retried an uncertain close"
+                closes.append(role)
+                if role == "temporary" and temporary_close == "still-open":
+                    raise close_errors[role]
+                real_close(descriptor)
+                if (role == "temporary" and temporary_close) or (role == "source" and source_close):
+                    raise close_errors[role]
+                return
+        real_close(descriptor)
+
+    def write(descriptor, value):
+        if fault == "write" and descriptor == opened["temporary"]:
+            reached.append("write")
+            raise first
+        return real_write(descriptor, value)
+
+    def ambiguous(old, new, *, source_fd, destination_fd):
+        reached.append("rename")
+        if fault == "committed":
+            os.rename(old, new, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        raise first
+
+    expected = first if fault else close_errors["temporary" if temporary_close else "source"]
+    expected_stage = "copy-write" if fault == "write" else "rename"
+    if not fault:
+        expected_stage = "close-temporary" if temporary_close else "close-source"
+    expected_notes = []
+    if fault and temporary_close:
+        expected_notes.append(f"Media publication close-temporary also failed (errno {errno.EIO}).")
+    if source_close and expected is not close_errors["source"]:
+        expected_notes.append(f"Media publication close-source also failed (errno {errno.EBADF}).")
+    try:
+        with ExitStack() as mocks:
+            for operation, double in (("open", record_open), ("close", close), ("write", write)):
+                mocks.enter_context(patch.object(os, operation, double))
+            if fault in ("ambiguous", "committed"):
+                mocks.enter_context(patch.object(module, "rename_without_overwrite", ambiguous))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    module.publish_media(args)
+                except OSError as error:
+                    assert error.__cause__ is expected and error.errno == expected.errno
+                    assert error.publication_diagnostic[0] == expected_stage
+                    assert getattr(expected, "__notes__", []) == expected_notes
+                else:
+                    raise AssertionError("publication ignored controlled I/O failure")
+        assert stdout.getvalue() == "" and "controlled" not in stderr.getvalue()
+        assert closes == ["temporary", "source"]
+        assert reached == ([] if not fault else ["write" if fault == "write" else "rename"])
+        for path, original, metadata in snapshots:
+            assert path.read_bytes() == original and os.path.samestat(metadata, path.stat())
+        final = output / source.name
+        assert final.exists() == (fault in ("", "committed"))
+        if final.exists():
+            assert final.read_bytes() == source.read_bytes()
+        temporary = list(output.glob(".yt-dlp-publish.*.partial"))
+        assert len(temporary) == int(fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        if temporary_close == "still-open":
+            assert os.path.samestat(os.fstat(opened["temporary"]), temporary[0].stat())
+    finally:
+        if temporary_close == "still-open" and "temporary" in closes:
+            descriptor = opened["temporary"]
+            try:
+                observed = os.fstat(descriptor)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+            else:
+                if os.path.samestat(observed, identities["temporary"]):
+                    real_close(descriptor)
+
+
+for primary_fault, temporary_fault, source_fault in (
+    ("write", "", True), ("write", "closed", False), ("write", "still-open", True),
+    ("ambiguous", "closed", True), ("committed", "closed", True),
+    ("", "closed", True), ("", "", True),
+):
+    check_publication_cleanup(primary_fault, temporary_fault, source_fault)
 
 
 def unchanged(snapshots):
@@ -1999,6 +2491,87 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
         assert all(signal.getsignal(sig) == handler for sig, handler in initial.items())
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
+
+# Remove or break the diagnostic sink before the real interpreter starts.
+# Syntax, validation and requested help retain their own channels and statuses.
+verify_stderr = """
+import errno, os, sys
+sink, report = sys.argv[1], int(sys.argv[2])
+if sink == "closed":
+    os.close(2)
+try:
+    if sink == "closed":
+        os.fstat(2)
+    else:
+        os.write(2, b"x")
+except OSError as failure:
+    if failure.errno != {"closed": errno.EBADF, "full": errno.ENOSPC, "disconnected": errno.EPIPE}[sink]:
+        raise
+    if os.write(report, bytes([failure.errno])) != 1:
+        raise RuntimeError("diagnostic fixture receipt was incomplete")
+else:
+    raise RuntimeError("diagnostic fixture did not establish the requested sink failure")
+os.close(report)
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+absent_plan = root / "missing-diagnostic-fixture"
+assert not absent_plan.exists()
+# Embedders may redirect stderr to a writable file-like object without fileno or closed.
+captured = io.StringIO()
+with (patch.object(sys, "argv", [sys.argv[1], "classify", "--plan", str(absent_plan)]),
+      redirect_stderr(SimpleNamespace(write=captured.write, flush=captured.flush)),
+      redirect_stdout(io.StringIO()) as captured_stdout):
+    assert module.main() == 65
+assert captured_stdout.getvalue() == "" and "[PLAN_INVALID] yt-dlp plan does not exist" in captured.getvalue()
+
+plan_helper = Path(sys.argv[1])
+cases = [
+    (plan_helper, ["classify", "--plan", str(absent_plan)], 65, b"[PLAN_INVALID] yt-dlp plan does not exist"),
+    (plan_helper, ["classify"], 2, b"--plan"),
+    (plan_helper, ["--help"], 0, b"private-root"),
+    (plan_helper, ["classify", "--help"], 0, b"--plan"),
+]
+missing = str(absent_plan)
+for name, subcommand, inputs, required, diagnostic in (
+    ("private-art-tracks.py", "options", ["--options", missing], b"--options", b"[TRACK_SELECTION]"),
+    ("private-art-media.py", "remux-arguments", ["--expected", missing, "--plan", missing],
+     b"--expected", b"[MEDIA_VALIDATION]"),
+    ("private-art-subtitle.py", "build", ["--expected", missing, "--plan", missing,
+     "--directory", str(root), "--output", str(root / "absent-reference")], b"--expected", b"[SUBTITLE_VALIDATION]"),
+):
+    helper = plan_helper.with_name(name)
+    cases.extend(((helper, [subcommand, *inputs], 65, diagnostic), (helper, [subcommand], 2, required),
+                  (helper, ["--help"], 0, subcommand.encode("ascii")),
+                  (helper, [subcommand, "--help"], 0, required)))
+
+for helper, options, expected, marker in cases:
+    cli = [sys.executable, "-IB", str(helper), *options]
+    normal = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
+    assert normal.returncode == expected
+    if expected:
+        assert not normal.stdout and marker in normal.stderr
+    else:
+        assert marker in normal.stdout and not normal.stderr
+    for sink in ("closed", "full", "disconnected"):
+        with ExitStack() as resources:
+            receipt = resources.enter_context(tempfile.TemporaryFile())
+            if sink == "closed":
+                target = subprocess.PIPE
+            elif sink == "full":
+                target = resources.enter_context(open("/dev/full", "wb", buffering=0))
+            else:
+                reader, target = os.pipe()
+                os.close(reader)
+                resources.callback(os.close, target)
+            command = [sys.executable, "-IB", "-c", verify_stderr, sink, str(receipt.fileno()), *cli]
+            child = subprocess.run(command, stdout=subprocess.PIPE, stderr=target, pass_fds=(receipt.fileno(),),
+                                   timeout=10, check=False)
+            receipt.seek(0)
+            expected_errno = {"closed": errno.EBADF, "full": errno.ENOSPC, "disconnected": errno.EPIPE}[sink]
+            assert receipt.read() == bytes([expected_errno]), (options, sink, "stderr fault was not established")
+            if sink == "closed":
+                assert child.stderr == b"", (options, sink, child.stderr)
+        assert (child.returncode, child.stdout) == (expected, normal.stdout), (options, sink, child.returncode, child.stdout)
 
 # Only a bounded integer errno is diagnostic data. Unknown errno and arbitrary
 # exception class names, strerror, filename and filename2 must never be echoed.
@@ -2277,7 +2850,8 @@ PY_CLEANUP_ORACLE
 }
 
 test_private_plan_signal_rollback() {
-    local checkpoint signal_number
+    local checkpoint signal_number index component comparison_status
+    local -a components=(video audio)
 
     for checkpoint in link rename component; do
         for signal_number in 1 2 15; do
@@ -2290,7 +2864,7 @@ test_private_plan_signal_rollback() {
             # Use real catchable signals at both transaction boundaries. In
             # particular, os.link has already created the destination when
             # the first checkpoint runs, before rollback registration.
-            assert_status "$((128 + signal_number))" \
+            assert_status_split "$((128 + signal_number))" \
                 "signal rollback at ${checkpoint}, signal ${signal_number}" \
                 python3 -I -B - \
                 "${HELPER}" "${MANIFEST}" "${checkpoint}" "${signal_number}" <<'PY_SIGNAL_ROLLBACK'
@@ -2339,17 +2913,27 @@ else:
 sys.argv = [str(helper), "commit", "--manifest", manifest]
 status = module.main()
 assert all(signal.getsignal(sig) == old for sig, old in previous_handlers.items())
+assert not armed, "rollback signal injection was not reached"
+print(f"checkpoint={checkpoint} signal={signal_number}", flush=True)
 sys.exit(status)
 PY_SIGNAL_ROLLBACK
-            [[ ! -e ${OUTPUT_DIR}/merged.fv1.mp4 &&
-                ! -e ${OUTPUT_DIR}/merged.fa1.m4a ]] \
+            assert_equals "checkpoint=${checkpoint} signal=${signal_number}" "${ASSERT_STDOUT}" \
+                'signal injection and handler restoration receipt'
+            assert_text_contains "${ASSERT_STDERR}" '[PUB_INTERRUPTED]' 'the commit reported interruption'
+            [[ ! -e ${OUTPUT_DIR}/merged.fv1.mp4 && ! -L ${OUTPUT_DIR}/merged.fv1.mp4 &&
+                ! -e ${OUTPUT_DIR}/merged.fa1.m4a && ! -L ${OUTPUT_DIR}/merged.fa1.m4a ]] \
                 || fail 'Interrupted publication left a final component.'
-            assert_equals 'video component' \
-                "$(<"${STAGING_DIR}/item-000.download")" \
-                'interrupted publication restores the video source'
-            assert_equals 'audio component' \
-                "$(<"${STAGING_DIR}/item-001.download")" \
-                'interrupted publication preserves the audio source'
+            for index in "${!components[@]}"; do
+                component=${components[index]}
+                comparison_status=0
+                cmp -s -- "${STAGING_DIR}/item-00${index}.download" - \
+                    <<<"${component} component" || comparison_status=$?
+                case ${comparison_status} in
+                    0) ;;
+                    1) fail "Interrupted publication changed the ${component} source bytes." ;;
+                    *) test_error "Cannot compare the interrupted publication ${component} source." ;;
+                esac
+            done
         done
     done
 }
@@ -2410,20 +2994,22 @@ source.write_text("payload\n", encoding="utf-8")
 original_identity = (source.lstat().st_dev, source.lstat().st_ino)
 moved = []
 real_match = module.path_matches_identity
+post_link_error = OSError("injected post-link verification failure")
 raised = False
 
 def injected_match(path, identity):
     global raised
     if path == destination and not raised:
         raised = True
-        raise OSError("injected post-link verification failure")
+        raise post_link_error
     return real_match(path, identity)
 
 module.path_matches_identity = injected_match
 try:
     module.publish_without_overwrite(source, destination, moved)
-except OSError:
-    pass
+except OSError as error:
+    if not raised or error is not post_link_error:
+        raise
 else:
     raise SystemExit("post-link fault injection did not fail")
 finally:
@@ -2435,6 +3021,70 @@ assert failures == [], failures
 assert source.exists()
 assert (source.lstat().st_dev, source.lstat().st_ino) == original_identity
 assert not os.path.lexists(destination)
+
+# An error removing the source remains the primary result if verification or
+# removal of the new hard link also fails. The registered transaction can
+# retry its own rollback; it must preserve a replacement at the destination.
+from unittest.mock import patch
+import errno
+
+real_unlink = Path.unlink
+real_lstat = Path.lstat
+outcomes = {}
+for fault in ('none', 'verification', 'removal', 'replacement', 'absent', 'replacement-verification'):
+    first = OSError(errno.EACCES, 'fixture source removal')
+    second = OSError(errno.EIO, 'fixture destination cleanup')
+    events = []
+    moved = []
+
+    def inspect(path, *args, **kwargs):
+        if path == destination and 'source' in events:
+            events.append('inspect')
+            if fault in ('verification', 'replacement-verification'):
+                raise second
+        return real_lstat(path, *args, **kwargs)
+
+    def unlink(path, missing_ok=False):
+        if path == source:
+            assert not missing_ok
+            events.append('source')
+            if fault in ('replacement', 'replacement-verification', 'absent'):
+                real_unlink(destination)
+            if fault in ('replacement', 'replacement-verification'):
+                destination.write_bytes(b'replacement')
+            raise first
+        assert path == destination and missing_ok
+        events.append('remove')
+        if fault == 'removal':
+            raise second
+        return real_unlink(path, missing_ok=missing_ok)
+
+    with patch.object(Path, 'lstat', inspect), patch.object(Path, 'unlink', unlink):
+        try:
+            module.publish_without_overwrite(source, destination, moved)
+        except OSError as error:
+            notes = getattr(error, '__notes__', [])
+            outcomes[fault] = (error is first, error.errno, notes)
+        else:
+            raise AssertionError('source-removal fault did not stop publication')
+    assert moved == [(source, destination, original_identity)]
+    assert events == (['source', 'inspect'] if fault in ('verification', 'replacement', 'replacement-verification', 'absent')
+                      else ['source', 'inspect', 'remove']), (fault, events)
+    assert real_match(source, original_identity)
+    assert real_match(destination, original_identity) == (fault in ('verification', 'removal'))
+    assert module.rollback_publication(moved) == []
+    assert real_match(source, original_identity)
+    if fault in ('replacement', 'replacement-verification'):
+        assert destination.read_bytes() == b'replacement'
+        destination.unlink()
+    else:
+        assert not os.path.lexists(destination)
+expected_note = [f'Component cleanup also failed (errno {errno.EIO}).']
+assert outcomes == {
+    fault: (True, errno.EACCES, expected_note if fault in ('verification', 'removal', 'replacement-verification') else [])
+    for fault in ('none', 'verification', 'removal', 'replacement', 'absent', 'replacement-verification')
+}, outcomes
+
 PY_POST_LINK
 
     # Rollback failure is no longer silent: callers receive the list of final
@@ -2492,16 +3142,112 @@ spec.loader.exec_module(module)
 target = case_root / "private-output"
 real_fsync = module.os.fsync
 
+# A text stream retries a buffered write when it closes. The first errno
+# remains the reason the output was refused, even if that retry also fails.
+first_write_error = OSError(errno.ENOSPC, "injected write failure")
+close_write_error = OSError(errno.EIO, "injected retry failure")
+attempts = []
 
-def injected_fsync(_fd):
-    raise OSError("injected fsync failure")
+
+class FailingOutput(io.FileIO):
+    def write(self, data):
+        attempts.append(len(data))
+        raise first_write_error if len(attempts) == 1 else close_write_error
+
+
+def text_output(fd, mode, *, encoding, newline, closefd):
+    assert mode == "w" and not closefd
+    return io.TextIOWrapper(io.BufferedWriter(FailingOutput(fd, "wb", closefd=False)),
+                            encoding=encoding, newline=newline)
+
+
+with patch.object(os, "fdopen", text_output):
+    try:
+        module.write_private_new(target, "fixture")
+    except OSError as error:
+        assert error is first_write_error and len(attempts) >= 2
+        assert any(f"errno {errno.EIO}" in note for note in error.__notes__)
+    else:
+        raise AssertionError("private output accepted a failed write")
+assert not target.exists()
+
+# Close the authenticated parent after exclusive creation and optionally replace
+# the new directory entry. Cleanup must release the child and preserve a replacement.
+for replace_entry in (False, True):
+    real_close = os.close
+    real_open = os.open
+    child = []
+    refused = []
+
+    def track_new(name, flags, *args, **kwargs):
+        fd = real_open(name, flags, *args, **kwargs)
+        if name == target.name and flags & os.O_EXCL:
+            child.append((fd, os.fstat(fd)))
+        return fd
+
+    def refuse_parent_close(fd):
+        is_parent = child and not refused and os.path.samestat(os.fstat(fd), case_root.stat())
+        real_close(fd)
+        if is_parent:
+            refused.append(True)
+            if replace_entry:
+                target.unlink()
+                target.write_text("replacement")
+            raise OSError(errno.EIO, "injected parent close")
+
+    try:
+        with patch.object(module.os, "open", track_new), patch.object(module.os, "close", refuse_parent_close):
+            try:
+                module.write_private_new(target, "payload")
+            except module.PlanError as error:
+                assert error.diagnostic_id == "PRIVATE_STORAGE" and error.errno_number == errno.EIO
+            else:
+                raise AssertionError("injected parent close failure was not preserved")
+        assert refused and len(child) == 1
+        try:
+            os.fstat(child[0][0])
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("private writer retained its child after a parent close failure")
+        if replace_entry:
+            assert target.read_text() == "replacement"
+        else:
+            assert not target.exists(), "partial private output survived a failed creation"
+    finally:
+        if child:
+            try:
+                fd, original = child[0]
+                if os.path.samestat(original, os.fstat(fd)):
+                    real_close(fd)
+            except OSError as error:
+                assert error.errno == errno.EBADF
+        target.unlink(missing_ok=True)
+
+
+fsync_error = OSError(errno.EIO, "injected fsync failure")
+
+
+def require_output_descriptor(descriptor):
+    try:
+        identity = os.fstat(descriptor)
+    except OSError as error:
+        raise AssertionError("fsync received an invalid private output descriptor") from error
+    if not os.path.samestat(identity, target.lstat()):
+        raise AssertionError("fsync received a different private output inode")
+
+
+def injected_fsync(descriptor):
+    require_output_descriptor(descriptor)
+    raise fsync_error
 
 
 module.os.fsync = injected_fsync
 try:
     module.write_private_new(target, "payload\n")
-except OSError:
-    pass
+except OSError as error:
+    if error is not fsync_error:
+        raise
 except module.PlanError as exc:
     raise SystemExit("private-file I/O failure was collapsed into PlanError") from exc
 else:
@@ -2529,6 +3275,7 @@ for phase, expected_status in (("create", 65), ("encode", 65), ("sync", 70)):
 
     def sync_fixture(descriptor):
         if phase == "sync":
+            require_output_descriptor(descriptor)
             raise OSError(errno.EIO, marker, marker)
         return real_fsync(descriptor)
 
@@ -2636,6 +3383,79 @@ for target in (plan, staging):
     assert not aria2_input.exists() and not manifest.exists()
     assert not (output / "final.mp4").exists()
 
+# A collision after preflight belongs to the other creator. Refusing either
+# write must preserve that entry and discard only this build's private input.
+real_open = os.open
+for collision in (aria2_input, manifest):
+    def collide(name, flags, *args, **kwargs):
+        if name == collision.name and flags & os.O_EXCL:
+            collision.write_bytes(b"other plan")
+        return real_open(name, flags, *args, **kwargs)
+
+    with patch.object(os, "open", collide):
+        try:
+            module.build_plan(args)
+        except module.PlanError as error:
+            assert isinstance(error.__cause__, FileExistsError)
+        else:
+            raise AssertionError("competing plan creation succeeded")
+    assert collision.read_bytes() == b"other plan", "unowned plan removed on failure"
+    remaining = manifest if collision == aria2_input else aria2_input
+    assert not remaining.exists()
+    collision.unlink()
+
+# A failed second output preserves the primary exception even if cleanup
+# also fails. A changed first output belongs to its replacement's owner.
+for replacement in (False, True):
+    primary = OSError("test write refused")
+
+    def refuse_manifest(path, _payload):
+        assert path == manifest and aria2_input.is_file()
+        if replacement:
+            aria2_input.unlink()
+            aria2_input.write_bytes(b"replacement")
+        raise primary
+
+    real_unlink = os.unlink
+
+    def refuse_rollback(name, *, dir_fd=None):
+        if name == aria2_input.name:
+            raise OSError("test cleanup refused")
+        return real_unlink(name, dir_fd=dir_fd)
+
+    with patch.object(module, "write_private_new", refuse_manifest), \
+            patch.object(os, "unlink", real_unlink if replacement else refuse_rollback):
+        try:
+            module.build_plan(args)
+        except OSError as error:
+            assert error is primary
+            assert bool(getattr(error, "__notes__", ())) == (not replacement)
+        else:
+            raise AssertionError("manifest write failure ignored")
+    assert not manifest.exists()
+    if replacement:
+        assert aria2_input.read_bytes() == b"replacement"
+    aria2_input.unlink()
+
+# The temporary name is consumed by a successful replacement. On refusal,
+# a cleanup error must retain the original I/O error and the old record.
+record = plan.parent / "replacement.json"
+record.write_bytes(b"old record")
+record.chmod(0o600)
+primary = OSError(28, "injected replacement failure")
+with patch.object(os, "replace", side_effect=primary), \
+        patch.object(os, "unlink", side_effect=OSError(13, "injected cleanup failure")):
+    try:
+        module.replace_private_json(record, {"value": "new"})
+    except OSError as error:
+        assert error is primary and error.__notes__
+    else:
+        raise AssertionError("replacement failure ignored")
+assert record.read_bytes() == b"old record"
+with patch.object(os, "unlink", side_effect=AssertionError("published name already consumed")):
+    module.replace_private_json(record, {"value": "new"})
+assert record.read_bytes() == b'{"value": "new"}'
+
 # Current-user state still builds. A foreign manifest cannot publish its source.
 assert module.build_plan(args) == 0
 source = staging / "item-000.download"
@@ -2725,8 +3545,7 @@ PY_PROTOCOL_METADATA
             'non-string protocol metadata never produces a traceback'
         ((${#ASSERT_OUTPUT} < 256)) \
             || fail 'Protocol rejection emitted an unbounded diagnostic.'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Invalid protocol metadata left private plan artifacts.'
+        assert_no_transfer_artifacts 'Invalid protocol metadata left private plan artifacts.'
     done
 }
 
@@ -2764,8 +3583,7 @@ PY_DUPLICATE_HEADERS
         assert_status 65 'forced direct replay rejects duplicate header names' run_build
         assert_text_contains "${ASSERT_OUTPUT}" 'HTTP headers require native yt-dlp transport' \
             'duplicate header rejection explains the safe transport'
-        [[ ! -e ${ARIA2_INPUT} && ! -e ${MANIFEST} ]] \
-            || fail 'Duplicate header rejection left private plan artifacts.'
+        assert_no_transfer_artifacts 'Duplicate header rejection left private plan artifacts.'
     done
 
     printf '%s\n' 'Private aria2 plan scenario: unique mixed-case header'
@@ -3476,28 +4294,50 @@ def plan(name, request='one', directory=output, formats=None, mode='video', *,
 
 def acquire(keys):
     opened = []
+    conflict = None
     try:
         for mode, key in keys:
             fd = os.open(registry / (key + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
             opened.append(fd)
-            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX))
+            except BlockingIOError as error:
+                if error.errno == errno.EWOULDBLOCK:
+                    conflict = error
+                raise
         return opened
-    except BlockingIOError:
-        for fd in opened:
-            os.close(fd)
-        return None
+    except BaseException as error:
+        release(opened, primary=error)
+        if error is conflict:
+            return None
+        raise
 
-def release(opened):
+def release(opened, *, primary=None):
+    # Finish every owned close before raising. Busy is a normal outcome only
+    # when release itself completed successfully.
+    failed = False
     for fd in opened:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError as error:
+            failed = True
+            if primary is None:
+                primary = error
+            else:
+                number = error.errno if type(error.errno) is int else 'unknown'
+                primary.add_note(f'Reservation close failed (errno={number}).')
+    if failed:
+        raise primary
 
 def state(args, action):
     return module.resource_state(argparse.Namespace(state=args.state, registry=str(registry), action=action))
 
-def rejected(error, function, *arguments):
+def rejected(error, function, *arguments, diagnostic_id=None):
     try:
         function(*arguments)
-    except error:
+    except error as failure:
+        if diagnostic_id is not None:
+            assert failure.diagnostic_id == diagnostic_id, f'expected [{diagnostic_id}] from the rejected operation'
         return
     raise AssertionError(f'{error.__name__} was not raised')
 
@@ -3707,7 +4547,23 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
     preflight = argparse.Namespace(plan=owner.plan, output_dir=str(output),
         final_output_dir=str(output), final_output_identity=owner.final_output_identity,
         mode='video', ownership=owner.state)
-    rejected(module.DestinationExistsError, module.check_native_final, preflight)
+    if foreign_name == name:
+        # The native preflight must reject malformed resume authority while
+        # retaining the foreign file and the transaction's revoked binding.
+        original_state = Path(owner.state).read_bytes()
+        Path(owner.state).write_text("[]")
+        rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
+        assert file_snapshot(foreign) == before
+        for key, value in (("owned", None), ("owned", []), ("owned", "invalid"),
+                           ("final_name", "sub/file.mkv"), ("final_name", "unrelated.mkv")):
+            malformed = json.loads(original_state)
+            malformed[key] = value
+            Path(owner.state).write_text(json.dumps(malformed))
+            rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
+            assert json.loads(Path(owner.state).read_text())["binding"] is None
+            assert file_snapshot(foreign) == before
+        Path(owner.state).write_bytes(original_state)
+    rejected(module.DestinationExistsError, module.check_native_final, preflight, diagnostic_id="DESTINATION_EXISTS")
     assert file_snapshot(foreign) == before
     both('save')
     for request in ('one', 'different-request'):
@@ -3830,6 +4686,24 @@ for unsafe_id in ('../escape', 'a/b', 'a\\b', 'a\nheader=value', 'a\r', 'a\t',
     rejected(module.PlanError, plan, 'ordinary.mkv', 'one', output,
              [{'format_id': unsafe_id, 'ext': 'mp4'}])
 
+# A malformed resource plan is a data refusal on both operations. Even a save
+# with no active record must validate its input before creating a bucket.
+subject, _ = plan("shape.mp4")
+untrusted = Path(subject.state)
+valid = json.loads(untrusted.read_bytes())
+isolated_registry = root / "shape-registry"
+isolated_registry.mkdir(mode=0o700)
+for malformed in ([], {}, {**valid, "identity": [True, 1]}, {**valid, "final": 1},
+                  {**valid, "family": None}, {**valid, "family": "."}, {**valid, "binding": []},
+                  {**valid, "final_name": "sub/shape.mkv"}, {**valid, "final_name": "other.mkv"},
+                  {**valid, "transaction": None}, {**valid, "key": "../invalid"}):
+    untrusted.write_text(json.dumps(malformed))
+    for action in ("admit", "save"):
+        status, stdout, stderr = publish([sys.argv[1], "resource-state", "--state", subject.state,
+            "--registry", str(isolated_registry), "--action", action])
+        assert status == 65 and not stdout and "[PLAN_INVALID]" in stderr and "Traceback" not in stderr
+        assert not list(isolated_registry.iterdir()), "invalid plan changed the registry"
+
 # Upstream basenames remain private even on collisions observed by admission,
 # early build or final commit. Observe real CLI statuses and unchanged inodes.
 marker = 'PRIVATE_DESTINATION_TOKEN'
@@ -3912,6 +4786,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 helper, root = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('arte_resource_helper', helper)
@@ -4040,15 +4915,19 @@ state(late, 'admit')
 late_subtitle = output / 'Late été.fr.srt'
 late_subtitle.write_bytes(b'foreign translated text created after admission')
 before = snapshot(late_subtitle)
-try:
-    module.check_native_final(argparse.Namespace(
-        plan=late.plan, output_dir=str(output), final_output_dir=str(output),
-        final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video',
-        ownership=late.state))
-except module.DestinationExistsError:
-    pass
-else:
-    raise AssertionError('late foreign subtitle reached native yt-dlp')
+# The preflight revokes once. A collision must propagate without another
+# write that can replace its primary error or restore resume authority.
+with patch.object(module, "replace_private_json", wraps=module.replace_private_json) as replace:
+    try:
+        module.check_native_final(argparse.Namespace(
+            plan=late.plan, output_dir=str(output), final_output_dir=str(output),
+            final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video',
+            ownership=late.state))
+    except module.DestinationExistsError:
+        pass
+    else:
+        raise AssertionError('late foreign subtitle reached native yt-dlp')
+    assert replace.call_count == 1 and json.loads(Path(late.state).read_bytes())["binding"] is None
 assert snapshot(late_subtitle) == before
 state(late, 'save')
 refused(plan('Late été.mkv'), late_subtitle)
@@ -4060,6 +4939,29 @@ assert result.returncode == 0, result.stderr
 assert result.stdout == 'YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n'
 assert 'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
 assert 'https://' not in result.stdout + result.stderr
+# The plan reader exposes the same controlled CLI refusal for syntactically
+# invalid JSON and for a document the interpreter cannot represent.
+json_command = [sys.executable, '-I', '-B', '-X', 'int_max_str_digits=640',
+                str(helper), 'progress-plan', '--plan']
+for label, value, status in (
+        ('integer-limit', '7' * 640, 0),
+        ('integer-over-limit', '7' * 641, 65),
+        ('syntax', '?', 65),
+):
+    document = root / f'progress-json-{label}.json'
+    payload = '{"requested_downloads":[{"format_id":"23"}],"unused":' + value + '}\n'
+    document.write_text(payload, encoding='ascii')
+    document.chmod(0o600)
+    observed = subprocess.run([*json_command, str(document)], capture_output=True, timeout=5)
+    assert observed.returncode == status, (label, observed.returncode, observed.stderr)
+    assert document.read_text(encoding='ascii') == payload
+    if status == 0:
+        assert observed.stdout == b'YTDLP_PLAN_V2|1|23\n' and not observed.stderr
+    else:
+        assert not observed.stdout
+        assert observed.stderr.splitlines()[:1] == [b'Error: [PLAN_INVALID] unable to read valid JSON from yt-dlp plan']
+        assert b'Traceback' not in observed.stderr
+
 valid = json.loads(source.read_text())
 for index, selected in enumerate((
         [{'format_id': 'same'}, {'format_id': 'same'}],
@@ -4114,6 +5016,18 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         'items': [{'staging_name': source.name, 'destination': str(destination)}],
     }))
     manifest.chmod(0o600)
+    if not number:
+        original_manifest = manifest.read_text()
+        wrong_version = json.loads(original_manifest)
+        wrong_version['version'] = 2.0
+        manifest.write_text(json.dumps(wrong_version))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = module.main()
+        if status != 65 or stdout.getvalue() or destination.exists() or not source.exists():
+            raise AssertionError('invalid transfer manifest version published a component')
+        manifest.write_text(original_manifest)
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     delivered = []

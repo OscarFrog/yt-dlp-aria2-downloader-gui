@@ -10,8 +10,10 @@ local FFmpeg round trips protect the source-to-MKV text and timestamp contract.
 from __future__ import annotations
 
 import copy
+import errno
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -59,13 +61,14 @@ class ParserTests(unittest.TestCase):
     def test_hls_directives_are_complete_case_sensitive_lines(self):
         base = "https://example.invalid/"
         segments = ["first.vtt?label=#EXT-X-KEY", "second.vtt"]
-        payloads = {base + uri: b"WEBVTT\n\n00:00.000 --> 00:01.000\n" + bytes([65 + index])
-                    for index, uri in enumerate(segments)}
         for newline in ("\n", "\r\n"):
             with self.subTest(newline=newline):
+                payloads = {base + uri: b"WEBVTT\n\n00:00.000 --> 00:01.000\n" + bytes([65 + index])
+                            for index, uri in enumerate(segments)}
                 calls = []
 
                 def fetch(url, _headers, _limit):
+                    self.assertTrue(url in payloads, "Unexpected subtitle segment request")
                     calls.append(url)
                     return payloads[url]
 
@@ -78,20 +81,44 @@ class ParserTests(unittest.TestCase):
                                  {"count": 2, "discontinuities": [False, True]})
                 source = {"url": base + "list.m3u8", "hls_media_playlist_data": manifest}
                 digest = TRACKS.subtitle_content(source, fetch)
-                self.assertEqual(calls, list(payloads))
+                self.assertTrue(calls == list(payloads), "Unexpected annotated subtitle segment order")
                 source["hls_media_playlist_data"] = newline.join(
                     ["#EXTM3U", *segments, "#EXT-X-ENDLIST"])
-                self.assertEqual(TRACKS.subtitle_content(source, fetch), digest)
+                plain = TRACKS.subtitle_content(source, fetch)
+                self.assertTrue(calls == list(payloads) * 2, "Unexpected plain subtitle segment order")
+                # Exchange the bytes under the same ordered URIs to exercise content identity.
+                first, second = payloads
+                payloads[first], payloads[second] = payloads[second], payloads[first]
+                reordered = TRACKS.subtitle_content(source, fetch)
+                self.assertTrue(calls == list(payloads) * 3, "Unexpected subtitle segment order")
+                self.assertTrue(all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+                                    for value in (digest, plain, reordered)),
+                                "Expected a SHA-256 subtitle content identity")
+                self.assertTrue(digest == plain and digest != reordered,
+                                "Subtitle identity must preserve segment order and ignore unrelated directives")
 
     def test_hls_readers_retain_distinct_segment_limits(self):
         def manifest(count):
-            return "#EXTM3U\n" + "part.vtt\n" * count + "#EXT-X-ENDLIST\n"
+            segments = (f"part-{index}.vtt\n" for index in range(count))
+            return "#EXTM3U\n" + "".join(segments) + "#EXT-X-ENDLIST\n"
+
+        seen = set()
+
+        def fetch_segment(url, _headers, _limit):
+            seen.add(url)
+            return b"WEBVTT\n\n"
 
         source = {"url": "https://example.invalid/list", "hls_media_playlist_data": manifest(128)}
-        self.assertTrue(TRACKS.subtitle_content(source, lambda *_: b"WEBVTT\n\n"))
+        identity = TRACKS.subtitle_content(source, fetch_segment)
+        expected = {f"https://example.invalid/part-{index}.vtt" for index in range(128)}
+        self.assertTrue(seen == expected, "Expected every segment at the 128-segment limit")
+        self.assertTrue(isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{64}", identity),
+                        "Expected a SHA-256 subtitle content identity")
         source["hls_media_playlist_data"] = manifest(129)
+        fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
         with self.assertRaises(TRACKS.ArteError):
-            TRACKS.subtitle_content(source, lambda *_: self.fail("unexpected segment request"))
+            TRACKS.subtitle_content(source, fetch)
+        self.assertFalse(fetch.called, "unexpected segment request")
         self.assertEqual(SUBS.playlist_structure(manifest(4096))["count"], 4096)
         with self.assertRaises(SUBS.SubtitleError):
             SUBS.playlist_structure(manifest(4097))
@@ -105,9 +132,10 @@ class ParserTests(unittest.TestCase):
                 manifest = "\n".join(("#EXTM3U", "part.vtt", line))
                 with self.assertRaises(SUBS.SubtitleError):
                     SUBS.playlist_structure(manifest)
+                fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
                 with self.assertRaises(TRACKS.ArteError):
-                    TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest},
-                                            lambda *_: self.fail("unexpected segment request"))
+                    TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
+                self.assertFalse(fetch.called, "unexpected segment request")
         for tag in ('#EXT-X-KEY:METHOD=NONE', "#EXT-X-KEY", "#EXT-X-KEY :METHOD=NONE",
                     "#EXT-X-MAP:URI=init", "#EXT-X-BYTERANGE:1", "#EXT-X-GAP"):
             with self.subTest(tag=tag):
@@ -116,9 +144,10 @@ class ParserTests(unittest.TestCase):
                     SUBS.playlist_structure(manifest)
                 self.assertNotIn(tag, str(refusal.exception))
                 if tag.startswith("#EXT-X-KEY"):
+                    fetch = mock.Mock(side_effect=AssertionError("unexpected segment request"))
                     with self.assertRaises(TRACKS.ArteError):
-                        TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest},
-                                                lambda *_: self.fail("unexpected segment request"))
+                        TRACKS.subtitle_content({"url": base, "hls_media_playlist_data": manifest}, fetch)
+                    self.assertFalse(fetch.called, "unexpected segment request")
 
     def test_bom_crlf_ids_unicode_entities_markup_lines_and_settings(self):
         parsed = SUBS.parse_webvtt(VTT)
@@ -135,7 +164,10 @@ class ParserTests(unittest.TestCase):
     def test_legal_overlapping_cues_are_preserved(self):
         cues = SUBS.parse_webvtt(VTT)["cues"]
         self.assertLess(cues[1]["start_ms"], cues[0]["end_ms"])
-        self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), SUBS.normalized_cues(cues))
+        self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), [
+            {"start_ms": 46080, "end_ms": 47125, "text": "Bonjour & 日本語\nune deuxième ligne"},
+            {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
+        ])
 
     def test_unused_style_and_region_are_understood_not_cues(self):
         parsed = SUBS.parse_webvtt(VTT)
@@ -168,7 +200,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn(b"A & B", serialized)
         self.assertNotIn(b"&amp;", serialized)
         wrong = serialized.replace(b"A & B", b"A &amp; B")
-        self.assertNotEqual(SUBS.parse_srt(wrong), SUBS.normalized_cues(source["cues"]))
+        self.assertEqual(SUBS.parse_srt(wrong), [{"start_ms": 1000, "end_ms": 2000, "text": "A &amp; B"}])
 
     def test_ambiguous_literal_angle_brackets_are_explicitly_refused(self):
         for text in ("A &lt; B", "&lt;b&gt;literal&lt;/b&gt;"):
@@ -185,19 +217,59 @@ class ParserTests(unittest.TestCase):
                 SUBS.parse_webvtt(("WEBVTT\n\n00:01.000 --> 00:02.000\n" + text + "\n").encode())
 
     def test_malformed_timing_or_unbalanced_markup_is_rejected(self):
-        for cue in ("00:01.000 --> 00:00.000\ntext", "00:99.000 --> 01:00.000\ntext", "00:01.000 --> 00:02.000\n<i>open"):
-            with self.subTest(cue=cue), self.assertRaises(SUBS.SubtitleError):
+        cases = (("00:01.000 --> 00:00.000\ntext", "WebVTT cue duration"),
+                 ("00:99.000 --> 01:00.000\ntext", "timestamp is invalid"),
+                 ("00:01.000 --> 00:02.000\n<i>open", "unclosed.*markup"))
+        for cue, cause in cases:
+            with self.subTest(cue=cue), self.assertRaisesRegex(SUBS.SubtitleError, cause):
                 SUBS.parse_webvtt(("WEBVTT\n\n" + cue + "\n").encode())
+
+    def test_webvtt_requires_ascii_digits_only_in_timestamps(self):
+        def parse(start):
+            return SUBS.parse_webvtt(f"WEBVTT\n\n{start} --> 00:02.000\nÉpisode ٢\n")["cues"]
+
+        cue, = parse("00:01.000")
+        self.assertEqual((cue["start_ms"], cue["end_ms"], cue["text"]), (1000, 2000, "Épisode ٢"))
+        for start in ("００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
+            with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle timestamp is invalid\Z"):
+                parse(start)
 
     def test_genuinely_empty_webvtt_has_zero_cues(self):
         self.assertEqual(SUBS.parse_webvtt(b"WEBVTT\n\nNOTE no dialogue\n")["cues"], [])
         self.assertEqual(SUBS.parse_srt(b""), [])
 
     def test_byte_and_cue_bounds(self):
-        with self.assertRaisesRegex(SUBS.SubtitleError, "size limit"):
+        text = "WEBVTT\n\nNOTE é"
+        encoded = text.encode("utf-8")
+        with mock.patch.object(SUBS, "MAX_BYTES", len(encoded)):
+            for boundary, over in ((text, text + "x"), (encoded, encoded + b"x")):
+                with self.subTest(payload_type=type(boundary).__name__):
+                    self.assertEqual(SUBS.parse_webvtt(boundary)["cues"], [])
+                    with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
+                        SUBS.parse_webvtt(over)
+        with self.assertRaisesRegex(SUBS.SubtitleError, r"^Subtitle exceeds the size limit\Z"):
             SUBS.parse_webvtt(b"x" * (SUBS.MAX_BYTES + 1))
         with self.assertRaisesRegex(SUBS.SubtitleError, "zero byte"):
             SUBS.parse_webvtt(b"WEBVTT\n\n\0")
+
+        first = b"00:00.000 --> 00:01.000\nfirst"
+        second = b"00:01.000 --> 00:02.000\nsecond"
+        vtt = b"WEBVTT\n\n"
+        srt = b"1\n00:00:00,000 --> 00:00:01,000\nfirst"
+        with mock.patch.object(SUBS, "MAX_CUES", 1):
+            one = SUBS.parse_webvtt(vtt + first)
+            two = SUBS.parse_webvtt(vtt + second)
+            self.assertEqual([cue["text"] for cue in one["cues"]], ["first"])
+            self.assertEqual([cue["text"] for cue in SUBS.parse_srt(srt)], ["first"])
+            assembled, _timeline = SUBS.normalize_fragments([one])
+            self.assertEqual([cue["text"] for cue in assembled], ["first"])
+
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle has too many cues$"):
+                SUBS.parse_webvtt(vtt + first + b"\n\n" + second)
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^SRT exceeds the cue limit$"):
+                SUBS.parse_srt(srt + b"\n\n2\n00:00:01,000 --> 00:00:02,000\nsecond")
+            with self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle assembled cue count exceeds the limit$"):
+                SUBS.normalize_fragments([one, two])
 
     def test_no_map_and_late_first_cue_are_not_shifted(self):
         cues, timeline = SUBS.normalize_fragments([SUBS.parse_webvtt(VTT)])
@@ -272,11 +344,12 @@ class ParserTests(unittest.TestCase):
             SUBS.normalize_fragments([first, first], [False, True])
 
     def test_proven_33_bit_wrap(self):
-        first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", SUBS.MPEGTS_WRAP - 90000, "00:00:00.000", "00:00:00.500", "before"))
+        wrap_ticks = 1 << 33
+        first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", wrap_ticks - 90000, "00:00:00.000", "00:00:00.500", "before"))
         second = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 90000, "00:00:00.000", "00:00:00.500", "after"))
         cues, timeline = SUBS.normalize_fragments([first, second])
         self.assertEqual(cues[1]["start_ms"] - cues[0]["start_ms"], 2000)
-        self.assertEqual(timeline["wrap_ticks"], SUBS.MPEGTS_WRAP)
+        self.assertEqual(timeline["wrap_ticks"], wrap_ticks)
 
     def test_extinf_durations_do_not_shift_cues(self):
         manifest = "#EXTM3U\n#EXTINF:1.222,\na.vtt\n#EXTINF:1,\nb.vtt\n#EXT-X-ENDLIST\n"
@@ -289,13 +362,11 @@ class ParserTests(unittest.TestCase):
 
 class ConversionTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
-        self.directory = Path(self.temp.name)
+        temporary = tempfile.TemporaryDirectory(prefix="arte-subtitles-test.")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
         self.plan, self.expected = sample_plan()
         SUBS.write_private_bytes(self.directory / "source.fr.vtt", VTT)
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def fake_ffmpeg(self, mode):
         path = self.directory / "ffmpeg-fixture"
@@ -317,6 +388,179 @@ else:
         path.write_text(script)
         path.chmod(0o700)
         return str(path)
+
+    def test_private_read_and_conversion_retain_primary_close_fault(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "input"
+            source.write_bytes(b"WEBVTT")
+            source.chmod(0o600)
+            real_open, real_close = os.open, os.close
+            for operation in ("read", "conversion-close", "open-error", "conversion-error", "timeout"):
+                with self.subTest(operation=operation):
+                    destination = source.with_name(operation)
+                    if operation == "open-error":
+                        destination.touch()
+                    owned, attempts = [], []
+                    first = OSError(errno.EIO, "post-close failure")
+
+                    def opening(path, *args, **kwargs):
+                        fd = real_open(path, *args, **kwargs)
+                        if path in (source, source.name, destination, temporary):
+                            owned.append(fd)
+                        return fd
+
+                    def closing(fd):
+                        if fd not in owned:
+                            return real_close(fd)
+                        attempts.append(fd)
+                        real_close(fd)
+                        raise first if len(attempts) == 1 else OSError(errno.EBADF, "secondary close failure")
+
+                    try:
+                        with (mock.patch.object(os, "open", side_effect=opening),
+                              mock.patch.object(os, "close", side_effect=closing),
+                              self.assertRaises((OSError, SUBS.SubtitleError)) as caught):
+                            if operation == "read":
+                                with mock.patch.object(TRACKS, "private_parent",
+                                                       side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
+                                    SUBS.read_private_bytes(source)
+                            elif operation == "timeout":
+                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)) as run:
+                                    SUBS.ffmpeg_convert("/usr/bin/true", source, destination)
+                            else:
+                                binary = str(source.with_name("absent")) if operation == "conversion-error" else "/usr/bin/true"
+                                SUBS.ffmpeg_convert(binary, source, destination)
+                        if operation == "timeout":
+                            self.assertIsInstance(caught.exception, SUBS.SubtitleError)
+                            self.assertEqual(str(caught.exception), "Subtitle conversion exceeded its deadline")
+                            run.assert_called_once()
+                            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                            self.assertEqual(len(owned), 2)
+                            self.assertEqual(run.call_args.kwargs["pass_fds"], tuple(owned))
+                        elif operation in ("open-error", "conversion-error"):
+                            self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
+                        else:
+                            self.assertIs(caught.exception, first)
+                        self.assertCountEqual(attempts, owned)
+                    finally:
+                        for fd in set(owned) - set(attempts):
+                            real_close(fd)
+
+    def test_controlled_preparation_refuses_an_existing_output(self):
+        target = self.directory / "prepared.fr.srt"
+        stale = b"1\n00:00:00,000 --> 00:00:01,000\nold text\n\n"
+        SUBS.write_private_bytes(target, stale)
+        before = target.stat()
+        actual_cues = SUBS.normalized_cues(SUBS.parse_webvtt(VTT)["cues"])
+        self.assertNotEqual(SUBS.parse_srt(stale), actual_cues)
+        with mock.patch.object(SUBS, "ffmpeg_capability", wraps=SUBS.ffmpeg_capability) as capability:
+            with self.assertRaises(FileExistsError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        capability.assert_called_once()
+        self.assertEqual((refused.exception.errno, refused.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(target.read_bytes(), stale)
+        after = target.stat()
+        self.assertEqual((after.st_dev, after.st_ino, after.st_mtime_ns),
+                         (before.st_dev, before.st_ino, before.st_mtime_ns))
+
+
+    @staticmethod
+    def close_test_fds(owned, close):
+        while owned:
+            close(owned.pop())
+
+    def test_private_write_keeps_create_refusal_on_parent_close_error(self):
+        target = self.directory / "existing"
+        target.write_bytes(b"untouched")
+        parent = os.open(self.directory, os.O_DIRECTORY)
+        real_open, real_close = os.open, os.close
+        owned = {parent}
+        self.addCleanup(self.close_test_fds, owned, real_close)
+        refusals = []
+        attempts = []
+
+        def opening(*args, **kwargs):
+            try:
+                return real_open(*args, **kwargs)
+            except FileExistsError as error:
+                refusals.append(error)
+                raise
+
+        def closing(fd):
+            attempts.append(fd)
+            real_close(fd)
+            owned.remove(fd)
+            raise OSError(errno.EIO, "secondary")
+
+        with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+              mock.patch.object(os, "open", side_effect=opening),
+              mock.patch.object(os, "close", side_effect=closing),
+              self.assertRaises(OSError) as caught):
+            SUBS.write_private_bytes(target, b"new")
+        self.assertEqual(len(refusals), 1)
+        self.assertIs(caught.exception, refusals[0])
+        self.assertEqual((caught.exception.errno, caught.exception.filename), (errno.EEXIST, target.name))
+        self.assertEqual(attempts, [parent])
+        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(caught.exception, "__notes__", ())))
+        with self.assertRaises(OSError) as closed:
+            os.fstat(parent)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        self.assertEqual(target.read_bytes(), b"untouched")
+
+    def test_private_write_observes_short_zero_and_failed_progress(self):
+        for mode in ("short", "zero", "error"):
+            with self.subTest(mode=mode):
+                target = self.directory / mode
+                source = b"abcdef"
+                first = OSError(errno.ENOSPC, "write refused")
+                real_write, real_close = os.write, os.close
+                parent = os.open(self.directory, os.O_DIRECTORY)
+                owned = {parent}
+                self.addCleanup(self.close_test_fds, owned, real_close)
+                writes, attempts = [], []
+
+                def write(fd, data):
+                    owned.add(fd)
+                    writes.append((fd, bytes(data)))
+                    if len(writes) == 1:
+                        return real_write(fd, data[:2])
+                    if mode == "zero":
+                        return 0
+                    if mode == "error":
+                        raise first
+                    return real_write(fd, data)
+
+                def close(fd):
+                    real_close(fd)
+                    owned.remove(fd)
+                    attempts.append(fd)
+                    if fd != parent:
+                        if mode == "error":
+                            raise OSError(errno.EIO, "secondary")
+
+                with (mock.patch.object(TRACKS, "private_parent", return_value=parent),
+                      mock.patch.object(os, "write", side_effect=write),
+                      mock.patch.object(os, "close", side_effect=close)):
+                    if mode == "short":
+                        SUBS.write_private_bytes(target, source)
+                    elif mode == "zero":
+                        with self.assertRaisesRegex(SUBS.SubtitleError, "^Prepared subtitle write made no progress$"):
+                            SUBS.write_private_bytes(target, source)
+                    else:
+                        with self.assertRaises(OSError) as caught:
+                            SUBS.write_private_bytes(target, source)
+                        self.assertIs(caught.exception, first)
+                        self.assertTrue(any(f"errno {errno.EIO}" in note for note in getattr(first, "__notes__", ())))
+                self.assertEqual([data for _, data in writes], [source, source[2:]])
+                fd = writes[0][0]
+                self.assertEqual([number for number, _ in writes], [fd, fd])
+                self.assertNotEqual(fd, parent)
+                self.assertEqual(attempts, [fd, parent])
+                for number in (fd, parent):
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(number)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(target.read_bytes(), source if mode == "short" else source[:2])
 
     def test_zero_exit_empty_srt_is_not_success(self):
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
@@ -355,8 +599,14 @@ else:
 
     def test_no_subtitle_selection_needs_no_ffmpeg(self):
         self.plan, self.expected = sample_plan(with_subtitles=False)
-        reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg="/nonexistent/ffmpeg")
-        self.assertEqual(reference["tracks"], [])
+        unavailable = FileNotFoundError(errno.ENOENT, "fixture executable is unavailable")
+        with (mock.patch.object(SUBS, "ffmpeg_capability", wraps=SUBS.ffmpeg_capability) as capability,
+              mock.patch.object(subprocess, "Popen", side_effect=unavailable) as launch):
+            reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg="/nonexistent/ffmpeg")
+        self.assertFalse(capability.called, "empty subtitle selection ran a capability probe")
+        self.assertFalse(launch.called, "empty subtitle selection attempted a subprocess")
+        tracks = reference["tracks"]
+        self.assertTrue(isinstance(tracks, list) and not tracks, "empty subtitle selection returned an invalid track list")
 
     def prepare_hls(self, fragment_payloads, native_payload, manifest):
         source = self.plan["requested_subtitles"]["fr"]
@@ -395,8 +645,41 @@ else:
     def test_missing_raw_fragment_rejects_partial_source(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")
         self.prepare_hls([first], first, "#EXTM3U\n#EXTINF:2,\na.vtt\n#EXTINF:2,\nb.vtt\n#EXT-X-ENDLIST\n")
-        with self.assertRaises(FileNotFoundError):
-            SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("empty"))
+        missing = self.directory / "source.fr.vtt.part-Frag2"
+        ffmpeg = self.fake_ffmpeg("empty")
+        fixture = self.directory.stat()
+        failed_parents = set()
+        parent_errors = []
+        original_open = os.open
+
+        def observe_open(path, flags, *args, dir_fd=None):
+            try:
+                return original_open(path, flags, *args, dir_fd=dir_fd)
+            except FileNotFoundError as error:
+                target = Path(os.fsdecode(path))
+                if target.name == missing.name and error.errno == errno.ENOENT:
+                    try:
+                        parent = os.stat(target.parent, dir_fd=dir_fd)
+                    except OSError as inspection:
+                        parent_errors.append(inspection.errno)
+                    else:
+                        failed_parents.add((parent.st_dev, parent.st_ino))
+                raise
+
+        with (mock.patch.object(SUBS, "read_private_bytes", wraps=SUBS.read_private_bytes) as reader,
+              mock.patch.object(os, "open", observe_open)):
+            with self.assertRaises(FileNotFoundError) as refused:
+                SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=ffmpeg)
+        reader.assert_any_call(missing)
+        self.assertEqual(refused.exception.errno, errno.ENOENT)
+        reported = Path(os.fsdecode(refused.exception.filename))
+        self.assertEqual(reported.name, missing.name)
+        if reported != Path(missing.name):
+            self.assertTrue(reported.is_absolute() and os.path.samestat(fixture, reported.parent.stat()))
+        self.assertEqual(parent_errors, [], "Could not identify the missing fragment's directory")
+        self.assertEqual(failed_parents, {(fixture.st_dev, fixture.st_ino)})
+        self.assertTrue(os.path.samestat(fixture, self.directory.stat(follow_symlinks=False)))
+        self.assertNotIn("prepared.fr.srt", os.listdir(self.directory))
 
     def test_aggregate_byte_limit_is_checked_before_parsing_next_fragment(self):
         first = mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000")

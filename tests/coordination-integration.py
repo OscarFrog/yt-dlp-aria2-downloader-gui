@@ -5,17 +5,25 @@ Exercise cross-registry reservation compatibility, admission and cleanup with
 real Bash actors, flock descriptors and deterministic checkpoint barriers.
 """
 
+import errno
 import fcntl
 import hashlib
+import importlib.util
+import io
 import json
 import os
-from pathlib import Path
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import ExitStack, nullcontext, redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -131,6 +139,214 @@ IFS= read -r action
 '''
 
 
+class WorkspaceCleanupTests(unittest.TestCase):
+    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+        spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
+        assert spec is not None and spec.loader is not None
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+
+        for level in ('child', 'workspace'):
+            for invalid, close_error in ((False, False), (True, False), (False, True), (True, True)):
+                with (self.subTest(level=level, invalid=invalid, close_error=close_error),
+                      tempfile.TemporaryDirectory() as area, ExitStack() as rescue):
+                    workspace = Path(area) / 'work'
+                    child = workspace / 'nested'
+                    workspace.mkdir(mode=0o700)
+                    child.mkdir(mode=0o700)
+                    marker = child / 'owned'
+                    marker.write_bytes(b'workspace evidence')
+                    if invalid:
+                        child.chmod(0o500)
+                    root_stat = workspace.lstat()
+                    child_stat = child.lstat()
+                    marker_stat = marker.lstat()
+                    objects = {(root_stat.st_dev, root_stat.st_ino): 'workspace',
+                               (child_stat.st_dev, child_stat.st_ino): 'child'}
+                    original_open, original_close = os.open, os.close
+                    inspect_directory = helper.require_private_directory_descriptor
+                    live, opened, closed, duplicates, released = {}, [], [], [], set()
+                    refusals, injected = [], []
+                    close_fault = OSError(errno.EIO, 'injected close')
+
+                    def close_fixture_residue():
+                        for fd, stage in live.items():
+                            try:
+                                current = os.fstat(fd)
+                            except OSError as error:
+                                if error.errno == errno.EBADF:
+                                    continue
+                                raise
+                            if objects.get((current.st_dev, current.st_ino)) == stage:
+                                original_close(fd)
+
+                    rescue.callback(close_fixture_residue)
+
+                    def opening(*args, **kwargs):
+                        fd = original_open(*args, **kwargs)
+                        released.discard(fd)
+                        try:
+                            stat_result = os.fstat(fd)
+                        except BaseException as first:
+                            try:
+                                original_close(fd)
+                            except OSError as secondary:
+                                first.add_note(f'Fixture descriptor close failed (errno {secondary.errno}).')
+                            raise
+                        stage = objects.get((stat_result.st_dev, stat_result.st_ino))
+                        if stage is not None:
+                            live[fd] = stage
+                            opened.append(stage)
+                        return fd
+
+                    def closing(fd):
+                        if fd in released:
+                            duplicates.append(fd)
+                        stage = live.pop(fd, None)
+                        original_close(fd)
+                        if stage is None:
+                            return
+                        released.add(fd)
+                        closed.append(stage)
+                        if close_error and stage == level and not injected:
+                            with self.assertRaises(OSError) as gone:
+                                os.fstat(fd)
+                            self.assertEqual(gone.exception.errno, errno.EBADF)
+                            injected.append(stage)
+                            raise close_fault
+
+                    def inspect(fd):
+                        try:
+                            inspect_directory(fd)
+                        except helper.PlanError as error:
+                            refusals.append(error)
+                            raise
+
+                    argv = [str(HELPER), 'cleanup-workspace', '--path', str(workspace),
+                            '--identity', f'{root_stat.st_dev}:{root_stat.st_ino}']
+                    stderr = io.StringIO()
+                    with (mock.patch.object(os, 'open', side_effect=opening),
+                          mock.patch.object(os, 'close', side_effect=closing),
+                          mock.patch.object(helper, 'require_private_directory_descriptor', side_effect=inspect),
+                          mock.patch.object(helper, 'report_error', wraps=helper.report_error) as report,
+                          mock.patch.object(sys, 'argv', argv), redirect_stderr(stderr)):
+                        status = helper.main()
+                    self.assertEqual(injected, [level] if close_error else [])
+                    self.assertEqual(len(refusals), int(invalid))
+                    self.assertEqual(duplicates, [])
+                    self.assertEqual(live, {})
+                    self.assertCountEqual(closed, opened)
+                    self.assertTrue({'child', 'workspace'} <= set(opened))
+                    preserved = invalid or (close_error and level == 'child')
+                    if preserved:
+                        for path, original in ((workspace, root_stat), (child, child_stat), (marker, marker_stat)):
+                            current = path.lstat()
+                            self.assertEqual(stat.S_IFMT(current.st_mode), stat.S_IFMT(original.st_mode),
+                                             'Workspace cleanup changed the entry type')
+                            self.assertTrue(os.path.samestat(current, original), 'Workspace cleanup replaced the entry')
+                        self.assertEqual(marker.read_bytes(), b'workspace evidence')
+                    else:
+                        for path in (workspace, child, marker):
+                            with self.assertRaises(FileNotFoundError) as missing:
+                                path.lstat()
+                            self.assertEqual(missing.exception.errno, errno.ENOENT, 'Unexpected workspace lookup error')
+                    self.assertTrue(isinstance(status, int), 'Expected an integer CLI status')
+                    headline = stderr.getvalue().partition('\n')[0]
+                    if invalid:
+                        self.assertEqual(str(refusals[0]), 'private directory must belong to the current user with mode 0700')
+                        self.assertEqual(status, 65, 'the CLI must preserve the inspection refusal')
+                        report.assert_called_once_with(refusals[0], 'cleanup-workspace')
+                        self.assertTrue(headline.startswith('Error: [CLEANUP_PRESERVED] '),
+                                        'Missing cleanup preservation diagnostic')
+                        notes = getattr(refusals[0], '__notes__', [])
+                        if close_error:
+                            phase = 'workspace child close' if level == 'child' else 'workspace directory close'
+                            self.assertEqual(notes, [f'{phase} also failed (errno {errno.EIO}).'])
+                        else:
+                            self.assertEqual(notes, [])
+                    elif close_error:
+                        self.assertEqual(status, 70)
+                        report.assert_called_once_with(close_fault, 'cleanup-workspace')
+                        self.assertTrue(headline.startswith('Error: [IO_ERROR] ') and
+                                        headline.endswith(f' (errno={errno.EIO}, code=EIO)'),
+                                        'Missing close I/O diagnostic or incorrect errno')
+                    else:
+                        self.assertEqual(status, 0)
+                        report.assert_not_called()
+
+
+class CheckpointVersionTests(unittest.TestCase):
+    def test_positive_resume_authority_requires_a_known_json_integer_version(self):
+        spec = importlib.util.spec_from_file_location('checkpoint_version_plan', HELPER)
+        assert spec is not None and spec.loader is not None
+        plan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan)
+        token = {'provider': 'linux-file-handle', 'schema': 1, 'type': 1, 'handle': '01'}
+        snapshot = {'film.webm.part': [7, 9, 8, 20, 21]}
+        state = dict(final='/fixture/media', output='/fixture/media', final_name='film.webm',
+                     family='film', identity=[7, 8], incarnation=token, key='a' * 64,
+                     transaction='b' * 64, binding='c' * 64, legacy_binding='d' * 64, owned={})
+        roots = [Path('/fixture/first'), Path('/fixture/second')]
+        state_path = Path('/fixture/plan')
+        args = SimpleNamespace(state=str(state_path), registry=list(map(str, roots)), action='admit')
+        name = plan.resource_record_name(state)
+        legacy_name = state['key'] + '.resume.json'
+        common = dict(active=False, family='film', identity=[7, 8], owned=snapshot)
+        current = dict(common, incarnation=token, binding=state['binding'], version=2)
+        legacy = dict(common, binding=state['legacy_binding'], version=1)
+
+        def examine(records, outcome):
+            before = {path: json.dumps(value, sort_keys=True) for path, value in records.items()}
+            with ExitStack() as stack:
+                def patch(obj, attr, **kwargs):
+                    return stack.enter_context(mock.patch.object(obj, attr, **kwargs))
+
+                patch(plan, 'read_json', return_value=dict(state))
+                patch(plan, 'resource_registry', side_effect=lambda root, _state: root)
+                patch(plan, 'directory_identity', side_effect=lambda root: (7, 20 + roots.index(root)))
+                patch(plan, 'directory_descriptor', side_effect=lambda path, **_kwargs: nullcontext(path))
+                patch(plan, 'require_private_directory_descriptor', return_value=None)
+                patch(plan.os, 'fstat', return_value=SimpleNamespace(st_dev=7, st_ino=8, st_mode=stat.S_IFDIR))
+                patch(plan, 'directory_incarnation', return_value=token)
+                patch(plan.os, 'listdir', side_effect=lambda root: [p.name for p in records if p.parent == root])
+                patch(plan, 'read_resource_record', side_effect=lambda path, **_kwargs: records.get(path, {}))
+                patch(plan, 'resource_snapshot', return_value=snapshot)
+                write = patch(plan, 'replace_private_json')
+                if outcome == 'admit':
+                    self.assertEqual(plan.resource_state(args), 0)
+                    self.assertEqual([call.args[0] for call in write.call_args_list],
+                                     [state_path, roots[0] / name, roots[1] / name])
+                    self.assertEqual(write.call_args_list[0].args[1]['owned'], snapshot)
+                else:
+                    exc, message = {
+                        'ambiguous': (plan.DestinationExistsError, 'pre-existing or ambiguous media resources'),
+                        'completed': (plan.DestinationExistsError, 'final media destination already exists'),
+                        'active': (plan.ResourceBusyError, 'media resources remain reserved'),
+                    }[outcome]
+                    with self.assertRaisesRegex(exc, message):
+                        plan.resource_state(args)
+                    write.assert_not_called()
+            self.assertEqual({path: json.dumps(value, sort_keys=True) for path, value in records.items()}, before)
+
+        for key, model, accepted in ((legacy_name, legacy, (1, 2)), (name, current, (2,))):
+            for wire in ('{}', '{"version":null}', '{"version":false}', '{"version":true}',
+                         '{"version":1.0}', '{"version":2.0}', '{"version":"2"}', '{"version":3}'):
+                with self.subTest(key=key, wire=wire):
+                    row = {k: v for k, v in model.items() if k != 'version'}
+                    examine({roots[0] / key: {**row, **json.loads(wire)}}, 'ambiguous')
+            for version in accepted:
+                with self.subTest(key=key, version=version):
+                    examine({roots[0] / key: dict(model, version=version)}, 'admit')
+        for shape, fields in (('current incarnation', {'incarnation': token}),
+                              ('different owner', {'identity': [7, 18]}),
+                              ('different family', {'family': 'other'})):
+            with self.subTest(version=1, shape=shape):
+                examine({roots[0] / name: dict(legacy, binding=state['binding'], **fields)}, 'ambiguous')
+        for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
+            with self.subTest(veto=kind):
+                examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)
+
+
 class CoordinationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='coordination-integration-')
@@ -158,16 +374,11 @@ class CoordinationTests(unittest.TestCase):
                         HOME=str(self.root / 'home'), XDG_RUNTIME_DIR=str(self.root / 'runtime'),
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
-        self.addCleanup(self.stop_actors)
 
-    def stop_actors(self):
-        for actor in self.actors:
-            process = actor['process']
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=5)
-            process.stdin.close()
-            process.stdout.close()
+    @staticmethod
+    def stop_actor_group(process):
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
 
     def launch(self, name='same-media.mp4', *, old=False, probe='', save='', barrier=False, alias=False, stat_failure=''):
         label = len(self.actors)
@@ -180,6 +391,12 @@ class CoordinationTests(unittest.TestCase):
                          COORDINATION_SAVE_FAILURE=save, COORDINATION_ACTIVATION_BARRIER=str(int(barrier)),
                          COORDINATION_STAT_FAILURE=stat_failure),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stream, start_new_session=True)
+            # Own the child before closing the diagnostic file. unittest runs
+            # every registered cleanup even if a different actor or pipe fails.
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.stdin.close)
+            self.addCleanup(process.wait, timeout=5)
+            self.addCleanup(self.stop_actor_group, process)
         actor = {'process': process, 'diagnostic': diagnostic, 'lines': []}
         self.actors.append(actor)
         return actor
@@ -188,8 +405,16 @@ class CoordinationTests(unittest.TestCase):
         process = actor['process']
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            self.assertTrue(selector.select(10), f'fixture barrier absent: {prefix}')
-        line = process.stdout.readline().decode()
+            deadline = time.monotonic() + 10
+            raw = bytearray()
+            while not raw.endswith(b'\n'):
+                remaining = deadline - time.monotonic()
+                self.assertTrue(remaining > 0 and selector.select(remaining), f'fixture barrier absent: {prefix}')
+                chunk = process.stdout.read1(1)
+                self.assertTrue(chunk, f'fixture barrier ended before newline: {prefix}')
+                raw.extend(chunk)
+            self.assertLessEqual(time.monotonic(), deadline, f'fixture barrier absent: {prefix}')
+        line = raw.decode()
         actor['lines'].append(line)
         self.assertTrue(line.startswith(prefix), (line, actor['diagnostic'].read_text()))
         return line.rstrip('\n')
@@ -229,6 +454,92 @@ class CoordinationTests(unittest.TestCase):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr.decode())
         return result
+
+    def test_barrier_requires_its_complete_line_before_the_deadline(self):
+        # A selector can report the first byte while a BufferedReader still
+        # needs another delivery for LF. Model both delivery times explicitly.
+        for case in ('on-time', 'late', 'late-read', 'unterminated', 'unavailable', 'wrong-prefix'):
+            with self.subTest(case=case):
+                now = 0.0
+                due = None
+                prefix = b'WRONG|7' if case == 'wrong-prefix' else b'ACTIVATED|7'
+                remaining = bytearray(prefix)
+                first_budget = None
+                consumed = []
+
+                def pending(timeout):
+                    nonlocal first_budget, now, due
+                    self.assertGreater(timeout, 0)
+                    if first_budget is None:
+                        first_budget = timeout
+                        if case == 'unavailable':
+                            now += timeout
+                            return []
+                        now += timeout / 2
+                        due = timeout * (1.25 if case == 'late' else .75)
+                    if remaining or case == 'unterminated':
+                        return [True]
+                    if now + timeout < due:
+                        now += timeout
+                        return []
+                    now = due
+                    remaining.extend(b'\n')
+                    return [True]
+
+                def read_one(count):
+                    nonlocal now
+                    self.assertEqual(count, 1)
+                    result = bytes(remaining[:1])
+                    del remaining[:1]
+                    consumed.append(result)
+                    if result == b'\n' and case == 'late-read':
+                        now += first_budget / 2
+                    return result
+
+                def buffered_line():
+                    nonlocal now
+                    # One unbounded call waits for the late LF or returns an
+                    # unterminated prefix on EOF, exactly like BufferedReader.
+                    now = first_budget * 1.25 if case == 'late-read' else due
+                    return prefix + (b'' if case == 'unterminated' else b'\n')
+
+                reader = mock.Mock(read1=read_one, readline=buffered_line)
+                actor = {'process': mock.Mock(stdout=reader), 'lines': [],
+                         'diagnostic': self.root / 'diagnostic'}
+                actor['diagnostic'].touch()
+                with mock.patch.object(selectors, 'DefaultSelector') as make_selector, \
+                        mock.patch.object(time, 'monotonic', side_effect=lambda: now):
+                    selector = make_selector.return_value.__enter__.return_value
+                    selector.select.side_effect = pending
+                    if case in ('late', 'late-read', 'unavailable'):
+                        with self.assertRaisesRegex(AssertionError, 'fixture barrier absent: ACTIVATED'):
+                            self.line(actor, 'ACTIVATED|')
+                    elif case == 'unterminated':
+                        with self.assertRaisesRegex(AssertionError, 'fixture barrier ended before newline: ACTIVATED'):
+                            self.line(actor, 'ACTIVATED|')
+                    elif case == 'wrong-prefix':
+                        with self.assertRaisesRegex(AssertionError, 'WRONG'):
+                            self.line(actor, 'ACTIVATED|')
+                    else:
+                        self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
+                selector.register.assert_called_once_with(reader, selectors.EVENT_READ)
+                if case == 'late':
+                    self.assertTrue(consumed, 'late suffix was not preceded by a real prefix')
+                    self.assertLess(now, due, 'the timeout consumed the late LF')
+                if case == 'late-read':
+                    self.assertEqual(consumed[-1:], [b'\n'], 'late LF was not inspected')
+                if case == 'unterminated':
+                    self.assertEqual(consumed[-1:], [b''], 'EOF was not inspected')
+
+        first, second = os.pipe()
+        with os.fdopen(first, 'rb') as source, os.fdopen(second, 'wb') as writer:
+            writer.write(b'ACTIVATED|7\nADMITTED|ok\n')
+            writer.flush()
+            diagnostic = self.root / 'actual-pipe.stderr'
+            diagnostic.touch()
+            actor = {'process': mock.Mock(stdout=source), 'lines': [], 'diagnostic': diagnostic}
+            self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
+            self.assertEqual(self.line(actor, 'ADMITTED|'), 'ADMITTED|ok')
 
     def test_legacy_exclusive_locks_in_both_roots_and_launch_orders(self):
         for index in (0, 1):
@@ -364,7 +675,13 @@ class CoordinationTests(unittest.TestCase):
 
     def test_foreign_transaction_cleanup_cannot_passivate_any_owner(self):
         owner = self.admitted(self.launch())
-        before = {path: path.read_bytes() for path in self.checkpoints()}
+        records = self.checkpoints()
+        for registry in self.registries:
+            rows = [row for path, row in records.items() if path.is_relative_to(registry)]
+            self.assertEqual(len(rows), 1)
+            self.assertIs(rows[0]['active'], True)
+            self.assertEqual(rows[0]['transaction'], owner['state']['transaction'])
+        before = {path: path.read_bytes() for path in records}
         foreign = dict(owner['state'], transaction='f' * 64)
         self.assertNotEqual(foreign['transaction'], owner['state']['transaction'])
         state = self.root / 'foreign-state.json'
@@ -434,12 +751,13 @@ class CoordinationTests(unittest.TestCase):
         self.assertNotIn(os.fsencode(self.root), failed_save.stderr)
         self.assertEqual(snapshot(primary), primary_before)
         attempts_path = self.root / 'save-attempts.jsonl'
-        attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(set(attempts), set(self.checkpoints()))
-        fallback = next(path for path in self.checkpoints() if path.is_relative_to(self.registries[1]))
-        saved_fallback = fallback.read_bytes()
-        self.assertFalse(json.loads(saved_fallback)['active'])
+        direct_attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
+        checkpoints = self.checkpoints()
+        fallback = next(path for path in checkpoints if path.is_relative_to(self.registries[1]))
+        self.assertTrue(direct_attempts == [primary, fallback], 'Expected the fallback save after the primary refusal')
+        self.assertTrue(set(direct_attempts) == set(checkpoints), 'Unexpected checkpoint after the direct save')
+        saved_fallback = snapshot(fallback)
+        self.assertFalse(json.loads(saved_fallback[0])['active'])
         # The helper reports failure even though it saved the other registry.
         # Existing engine cleanup preserves its incoming status and warns.
         self.finish(owner, release=True)
@@ -449,8 +767,11 @@ class CoordinationTests(unittest.TestCase):
             self.assertEqual(row['active'], path.is_relative_to(self.registries[0]))
             self.assertEqual(row['transaction'], owner['state']['transaction'])
         attempts = [Path(json.loads(line)) for line in attempts_path.read_text().splitlines()]
-        self.assertEqual(set(attempts), set(records))
-        self.assertEqual(fallback.read_bytes(), saved_fallback)
+        self.assertTrue(attempts[:len(direct_attempts)] == direct_attempts, 'Direct save receipts changed')
+        cleanup_attempts = attempts[len(direct_attempts):]
+        self.assertTrue(set(cleanup_attempts) == {primary}, 'Cleanup must retry only its still-active checkpoint')
+        self.assertTrue(set(records) == {primary, fallback}, 'Unexpected checkpoint after cleanup')
+        self.assertTrue(snapshot(fallback) == saved_fallback, 'Cleanup modified the passive checkpoint')
         self.assertEqual(snapshot(primary), primary_before)
         self.assertEqual({path: (path.stat().st_dev, path.stat().st_ino)
                           for path in self.registries}, registry_identities)

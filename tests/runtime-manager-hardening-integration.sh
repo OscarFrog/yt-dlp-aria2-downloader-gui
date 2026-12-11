@@ -48,7 +48,7 @@ validate_hardening_run_count() {
     local environment_name=$2
     local value=${!variable_name}
 
-    [[ ${value} =~ ^[0-9]{1,3}$ ]] || {
+    [[ ${value} =~ ^[0123456789]{1,3}$ ]] || {
         printf 'Error: %s must be an integer between 1 and 100.\n' \
             "${environment_name}" >&2
         exit 64
@@ -186,7 +186,7 @@ initialize_runtime_hardening_workspace() {
     validate_hardening_run_count \
         CONTENTION_RUNS RUNTIME_HARDENING_CONTENTION_RUNS
 
-    for command_name in bash chmod env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
+    for command_name in bash chmod cmp env find flock grep ln mkdir mkfifo mktemp readlink rm rmdir sed sha256sum sleep stat uname; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required test command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -603,20 +603,27 @@ test_runtime_command_and_lock_errors() {
     mkdir -p -- "${failure_bin}"
     cat >"${failure_bin}/flock" <<'EOF_FLOCK_FAILURE'
 #!/usr/bin/env bash
-if [[ " $* " == *' --unlock '* ]]; then
-    exit 0
-fi
+for argument in "$@"; do
+    case ${argument} in
+        --unlock | -u) exit 0 ;;
+    esac
+done
+fd=${!#}
+[[ ${fd} =~ ^[0123456789]+$ &&
+    /proc/self/fd/${fd} -ef ${MOCK_RUNTIME_LOCK_PATH:?} ]] || exit 64
+: >"${0%/*}/failed-acquire" || exit 73
 exit 70
 EOF_FLOCK_FAILURE
     chmod 0755 -- "${failure_bin}/flock"
-    lock_error=$(
-        "${runtime_env[@]}" PATH="${failure_bin}:${MOCK_BIN}:${PATH}" \
-            "${RUNTIME_MANAGER}" ensure 2>&1
-    ) || lock_status=$?
+    "${runtime_env[@]}" PATH="${failure_bin}:${MOCK_BIN}:${PATH}" \
+        MOCK_RUNTIME_LOCK_PATH="${runtime_root}/update.lock" \
+        "${RUNTIME_MANAGER}" ensure >"${failure_bin}/ensure.log" 2>&1 || lock_status=$?
     [[ ${lock_status} == 70 ]] \
         || fail "operational flock failure returned ${lock_status}, expected 70"
-    ! grep -Fq 'another runtime update is in progress' <<<"${lock_error}" \
-        || fail 'operational flock failure was misreported as contention'
+    [[ -f ${failure_bin}/failed-acquire ]] \
+        || fail 'operational flock failure injection was not reached'
+    assert_file_not_contains "${failure_bin}/ensure.log" 'another runtime update is in progress' \
+        'operational flock failure diagnostic'
 
     mkdir -p -- "${chmod_race_bin}"
     cat >"${chmod_race_bin}/chmod" <<'EOF_CHMOD_RACE'
@@ -696,26 +703,43 @@ test_xdg_data_home_hardening() {
         'symlinked XDG data home was not recorded by its physical path'
 }
 
+# These fixtures emit ASCII. Count the complete stream, including its trailing newlines.
+assert_runtime_diagnostic_size() {
+    local file=$1 label=$2 size
+    size=$(LC_ALL=C stat -c '%s' -- "${file}") \
+        || test_error "Cannot measure ${label}."
+    [[ ${size} =~ ^[0123456789]+$ ]] || test_error "Invalid byte count for ${label}."
+    ((${#size} <= 5 && 10#${size} < 20000)) \
+        || fail "${label} was not bounded: ${size} bytes"
+}
+
 test_bounded_runtime_probes() {
     local current_ytdlp_target=''
     local diagnostic=''
-    local diagnostic_size=0
+    local diagnostic_file="${TEST_ROOT}/probe-diagnostic.log"
     local oversized_version=''
+    local probe_entry=''
+    local scan_status=0
     local status=0
 
-    diagnostic=$(
-        MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
-            "${runtime_env[@]}" "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
         || fail "oversized yt-dlp help returned ${status}, expected 69"
-    grep -Fq 'exceeded the 262144-byte output limit' <<<"${diagnostic}" \
-        || fail 'oversized yt-dlp help diagnostic is missing'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "oversized yt-dlp diagnostic was not bounded: ${diagnostic_size}"
-    ! find "${runtime_root}" -maxdepth 1 -name '.runtime-probe.*' -print -quit \
-        | grep -q . || fail 'yt-dlp probe capture was not removed'
+    assert_file_contains "${diagnostic_file}" 'exceeded the 262144-byte output limit' \
+        'oversized yt-dlp help diagnostic'
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'oversized yt-dlp diagnostic'
+    # Confirm that find visited the physical runtime directory before accepting an empty scan.
+    probe_entry=$(find "${runtime_root}" -maxdepth 1 \
+        \( -name '.runtime-probe.*' -printf ':present' -quit \) -o \
+        \( -type d -samefile "${runtime_root}" -printf directory \) \
+        2>/dev/null) || scan_status=$?
+    if ((scan_status != 0)); then
+        printf 'TEST ERROR: Cannot inspect runtime probe captures (find status %d).\n' "${scan_status}" >&2
+    fi
+    [[ ${probe_entry} != directory:present ]] || fail 'yt-dlp probe capture was not removed'
+    ((scan_status == 0)) || return 2
+    [[ ${probe_entry} == directory ]] || test_error 'Cannot inspect the runtime probe capture directory.'
 
     # A successful probe can still return invalid data below the capture cap.
     # Its diagnostic must obey the smaller display bound while failing closed.
@@ -726,19 +750,15 @@ test_bounded_runtime_probes() {
     rm -f -- "${ytdlp_root}/current"
     ln -s oversized-version "${ytdlp_root}/current"
     status=0
-    diagnostic=$(
-        MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
-            "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
+        "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     assert_equals 69 "${status}" 'oversized invalid yt-dlp version is rejected'
-    assert_text_contains "${diagnostic}" \
+    assert_file_contains "${diagnostic_file}" \
         'yt-dlp runtime validation failed: invalid version.' \
         'invalid yt-dlp version retains its error context'
-    assert_text_contains "${diagnostic}" '[diagnostic truncated]' \
+    assert_file_contains "${diagnostic_file}" '[diagnostic truncated]' \
         'invalid yt-dlp version diagnostic reports truncation'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "invalid yt-dlp version diagnostic was not bounded: ${diagnostic_size}"
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'invalid yt-dlp version diagnostic'
     rm -f -- "${ytdlp_root}/current"
     ln -s -- "${current_ytdlp_target}" "${ytdlp_root}/current"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" require \
@@ -755,17 +775,13 @@ test_bounded_runtime_probes() {
         || fail 'managed yt-dlp capability contract omitted --audio-quality'
 
     status=0
-    diagnostic=$(
-        MOCK_DENO_PROBE_FAILURE=1 MOCK_NETWORK_FORBIDDEN=1 \
-            "${runtime_env[@]}" "${RUNTIME_MANAGER}" require 2>&1
-    ) || status=$?
+    MOCK_DENO_PROBE_FAILURE=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
         || fail "failed Deno probe returned ${status}, expected 69"
-    grep -Fq 'Deno runtime validation failed: --version exited with status' \
-        <<<"${diagnostic}" || fail 'bounded Deno failure diagnostic is missing'
-    diagnostic_size=${#diagnostic}
-    ((diagnostic_size < 20000)) \
-        || fail "Deno failure diagnostic was not bounded: ${diagnostic_size}"
+    assert_file_contains "${diagnostic_file}" 'Deno runtime validation failed: --version exited with status' \
+        'bounded Deno failure diagnostic'
+    assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 
     make_deno "${deno_root}/suffix-version/deno" '2.9.5+metadata'
     rm -f -- "${deno_root}/current"
@@ -1039,8 +1055,8 @@ test_fresh_runtime_bootstrap() {
 
     grep -Fq -- "${fresh_runtime_root}/.yt-dlp-bootstrap." "${YTDLP_EXEC_PATH_LOG}" \
         || fail 'fresh yt-dlp bootstrap did not execute its candidate below RUNTIME_ROOT'
-    ! grep -Fq -- '/tmp/.yt-dlp-bootstrap.' "${YTDLP_EXEC_PATH_LOG}" \
-        || fail 'fresh yt-dlp bootstrap still executed a candidate from /tmp'
+    assert_file_not_contains "${YTDLP_EXEC_PATH_LOG}" '/tmp/.yt-dlp-bootstrap.' \
+        'fresh yt-dlp bootstrap execution log'
     grep -Fq -- '--kill gpg-agent' "${GPGCONF_LOG}" \
         || fail 'fresh yt-dlp bootstrap did not terminate its ephemeral gpg-agent'
     grep -Fq -- '--homedir /tmp/.yt-dlp-gpg.' "${GPGCONF_LOG}" \
@@ -1271,7 +1287,7 @@ test_runtime_link_exact_targets() {
 
 test_rollback_candidate_admission() {
     local component scenario data_home root asset current previous candidate
-    local status marker before after attestation
+    local status marker before after
 
     for component in yt-dlp deno; do
         if [[ ${component} == yt-dlp ]]; then
@@ -1338,10 +1354,17 @@ test_rollback_candidate_admission() {
             # Recovery must not attest the same invalid previous that explicit
             # rollback rejected. It may only activate a verified bootstrap.
             rm -- "${root}/${current}/${asset}"
-            attestation=$("${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
-                "${RUNTIME_MANAGER}" prepare update)
-            [[ ${attestation} == runtime-contract=1$'\n'* ]] \
-                || fail 'recovery did not emit a complete attestation'
+            printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5\n' \
+                "${data_home}/yt-dlp-aria2-downloader/runtime/yt-dlp/2026.07.04/${YTDLP_ASSET}" \
+                "${data_home}/yt-dlp-aria2-downloader/runtime/deno/2.9.5/deno" >"${data_home}/expected-attestation"
+            "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" "${RUNTIME_MANAGER}" prepare update \
+                >"${data_home}/actual-attestation"
+            cmp -s -- "${data_home}/expected-attestation" "${data_home}/actual-attestation" || {
+                case $? in
+                    1) fail 'recovery did not emit the expected runtime attestation' ;;
+                    *) test_error 'Cannot compare the recovery attestation with its expected content.' ;;
+                esac
+            }
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                 "${RUNTIME_MANAGER}" require
             [[ ! -e ${marker} ]] || fail 'automatic recovery executed an indirect previous runtime'
@@ -1497,7 +1520,8 @@ test_runtime_updates() {
     deno_inode_before=$(stat -c '%d:%i' -- "${deno_root}/2.9.5/deno")
     grep -Fq '/releases/download/2026.07.04/' "${URL_LOG}" || fail 'yt-dlp exact tag URL missing'
     grep -Fq '/releases/download/v2.9.5/' "${URL_LOG}" || fail 'Deno exact tag URL missing'
-    ! grep -Fq '/releases/latest/download/' "${URL_LOG}" || fail 'latest/download TOCTOU path remains'
+    assert_file_not_contains "${URL_LOG}" '/releases/latest/download/' \
+        'exact release asset URL log'
     [[ ! -e ${FD_LEAK_MARKER} ]] || fail 'runtime update lock leaked into a child process'
 
     downgrade_error=$(

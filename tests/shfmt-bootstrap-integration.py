@@ -5,14 +5,17 @@ Qualify the formatter bootstrap with private pinned assets and controlled cold
 cache interleavings. No upstream network or user formatter cache is modified.
 """
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -166,18 +169,46 @@ class ShfmtBootstrapTests(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
-    def finish(self, child, status=0):
+    @staticmethod
+    def observed_entry(path):
+        try:
+            return path.lstat()
+        except OSError as error:
+            if error.errno == errno.ENOENT:
+                return None
+            raise AssertionError("bootstrap entry could not be inspected") from None
+
+    def finish(self, child, status=0, *, refusal=None, binary=None, before_replay_marker=None):
         stdout, stderr = child.communicate(timeout=10)
-        self.assertEqual(child.returncode, status, stdout + stderr)
+        self.assertEqual(child.returncode, status)
+        if refusal is not None:
+            diagnostic = next((line for line in stderr.splitlines() if line.startswith("Error: ")), None)
+            self.assertTrue(not stdout and diagnostic == refusal, "bootstrap reported another refusal")
         if status == 0:
-            self.assertEqual(stdout, str(self.binary) + "\n")
-            result = subprocess.run([stdout.strip(), "--version"], text=True,
-                                    capture_output=True, timeout=10, check=True)
-            self.assertEqual(result.stdout, "v9.8.7\n")
+            expected = self.binary if binary is None else binary
+            self.assertTrue(stdout == str(expected) + "\n", "bootstrap returned another binary")
+            if before_replay_marker is not None:
+                record = self.observed_entry(before_replay_marker)
+                self.assertTrue(record is not None and stat.S_ISREG(record.st_mode),
+                                "verified control binary never executed before replay")
+            result = subprocess.run([expected, "--version"], text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(result.stdout == "v9.8.7\n", "cached binary reported another version")
         return stdout, stderr
 
-    def download_count(self):
-        return len(self.calls.read_text().splitlines()) if self.calls.exists() else 0
+    def download_count(self, receipt=None):
+        if receipt is None:
+            receipt = self.calls
+        metadata = self.observed_entry(receipt)
+        if metadata is None:
+            return 0
+        self.assertTrue(stat.S_ISREG(metadata.st_mode), "download receipt is not a regular file")
+        try:
+            records = receipt.read_bytes().splitlines(keepends=True)
+        except OSError as error:
+            raise AssertionError(f"download receipt inspection failed (errno {error.errno})") from None
+        self.assertTrue(records and all(row == b"download\n" for row in records), "malformed download receipt")
+        return len(records)
 
     def pipe(self):
         pair = os.pipe()
@@ -241,11 +272,23 @@ class ShfmtBootstrapTests(unittest.TestCase):
 
     def test_bad_checksum_is_never_executed_or_published(self):
         marker = self.base / "executed"
-        self.asset.write_text(f"#!/usr/bin/env bash\ntouch '{marker}'\n", encoding="utf-8")
-        self.finish(self.start(), 65)
-        self.assertFalse(marker.exists())
-        self.assertFalse(self.binary.exists())
-        self.assertEqual(list(self.version_dir.glob(".shfmt-download.*")), [])
+        script = f"#!/usr/bin/env bash\n: > {shlex.quote(str(marker))}\nprintf 'v9.8.7\\n'\n"
+        self.asset.write_bytes(os.fsencode(script))
+        self.finish(self.start(), 65, refusal="Error: downloaded shfmt SHA-256 mismatch for shfmt_v9.8.7_linux_amd64")
+        self.assertEqual(self.download_count(), 1)
+        self.assertTrue(self.observed_entry(marker) is None, "unverified binary was executed")
+        self.assertTrue(self.observed_entry(self.binary) is None, "unverified binary was published")
+        try:
+            residue = any(entry.name.startswith(".shfmt-download.") for entry in self.version_dir.iterdir())
+        except OSError:
+            raise AssertionError("bootstrap cache could not be enumerated") from None
+        self.assertFalse(residue, "failed download left temporary data")
+        # Only the pinned digest changes. The same bytes must now execute and publish.
+        digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
+        (self.base / "shfmt-pin.env").write_text(f"SHFMT_VERSION=9.8.7\nSHFMT_LINUX_AMD64_SHA256={digest}\n",
+                                                  encoding="ascii")
+        self.finish(self.start(), before_replay_marker=marker)
+        self.assertEqual(self.download_count(), 2)
 
     def test_interrupted_download_releases_lock_and_cleans_temporary(self):
         ready_read, ready_write = self.pipe()
@@ -334,29 +377,51 @@ class ShfmtBootstrapTests(unittest.TestCase):
                                          "interrupted test leaked a separate fixture session")
 
     def test_wrong_version_is_rejected(self):
-        self.asset.write_text("#!/usr/bin/env bash\nprintf 'v0.0.0\\n'\n", encoding="utf-8")
+        probe = self.base / "version-probe"
+        script = ("#!/usr/bin/env bash\n"
+                  "[[ $# == 1 && $1 == --version ]] || exit 64\n"
+                  f"printf 'version\\n' > {shlex.quote(str(probe))}\n"
+                  "printf 'v0.0.0\\n'\n")
+        self.asset.write_bytes(os.fsencode(script))
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
         (self.base / "shfmt-pin.env").write_text(
             "SHFMT_VERSION=9.8.7\n" +
             f"SHFMT_LINUX_AMD64_SHA256={digest}\n",
             encoding="utf-8",
         )
-        self.finish(self.start(), 65)
-        self.assertFalse(self.binary.exists())
+        self.finish(self.start(), 65, refusal="Error: downloaded shfmt failed post-install verification")
+        self.assertEqual(self.download_count(), 1)
+        self.assertTrue(probe.is_file() and not probe.is_symlink() and probe.read_bytes() == b"version\n",
+                        "wrong-version binary did not receive the version probe")
+        self.assertTrue(self.observed_entry(self.binary) is None, "wrong-version binary remained published")
 
     def test_symbolic_binary_and_lock_are_preserved(self):
-        self.version_dir.mkdir(parents=True)
-        sentinel = self.base / "sentinel"
-        sentinel.write_bytes(b"preserve\n")
         for name in ("shfmt", ".shfmt.lock"):
             with self.subTest(name=name):
-                candidate = self.version_dir / name
+                cache = self.base / ("cache-" + name)
+                version_dir = cache / "v9.8.7"
+                version_dir.mkdir(parents=True)
+                receipt = cache / "downloads"
+                sentinel = cache / "sentinel"
+                sentinel.write_bytes(b"preserve\n")
+                target_before = sentinel.lstat()
+                candidate = version_dir / name
+                reason = ("Error: refusing non-regular or symbolic shfmt cache lock" if name == ".shfmt.lock" else
+                          f"Error: refusing symbolic-link shfmt tool entry: {candidate}")
                 candidate.symlink_to(sentinel)
-                self.finish(self.start(), 65)
-                self.assertTrue(candidate.is_symlink())
-                self.assertEqual(sentinel.read_bytes(), b"preserve\n")
-                self.assertEqual(self.download_count(), 0)
+                link_before = candidate.lstat()
+                environment = {"SHFMT_TOOL_ROOT": str(cache), "BOOTSTRAP_TEST_CALLS": str(receipt)}
+                self.finish(self.start(environment), 65, refusal=reason)
+                self.assertTrue(candidate.is_symlink() and candidate.readlink() == sentinel and
+                                os.path.samestat(candidate.lstat(), link_before), "bootstrap changed the symbolic link")
+                self.assertTrue(sentinel.is_file() and not sentinel.is_symlink() and
+                                os.path.samestat(sentinel.lstat(), target_before) and
+                                sentinel.read_bytes() == b"preserve\n", "bootstrap changed the symlink target")
+                self.assertEqual(self.download_count(receipt), 0)
+                # The same cache and target must work once this link is absent.
                 candidate.unlink()
+                self.finish(self.start(environment), binary=version_dir / "shfmt")
+                self.assertEqual(self.download_count(receipt), 1)
 
 
 if __name__ == "__main__":

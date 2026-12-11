@@ -12,6 +12,8 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck source=tests/lib/test-runner.sh
+source "${PROJECT_DIR}/tests/lib/test-runner.sh"
 
 readonly -a MOCK_GROUPS=(
     engine
@@ -55,30 +57,22 @@ EOF_USAGE
 }
 
 parse_mock_arguments() {
-    while (($# > 0)); do
-        case $1 in
-            --group)
-                (($# >= 2)) || test_error '--group requires one argument.'
-                MOCK_GROUP=$2
-                shift
-                ;;
-            --group=*)
-                MOCK_GROUP=${1#--group=}
-                ;;
-            --list-groups)
-                printf '%s\n' "${MOCK_GROUPS[@]}"
-                exit 0
-                ;;
-            -h | --help)
-                mock_usage
-                exit 0
-                ;;
-            *)
-                test_error "unknown mock-integration option: $1"
-                ;;
-        esac
-        shift
-    done
+    (($# > 0)) || return 0
+    case $#:$1 in
+        2:--group) MOCK_GROUP=$2 ;;
+        1:--group=*) MOCK_GROUP=${1#--group=} ;;
+        1:--list-groups)
+            printf '%s\n' "${MOCK_GROUPS[@]}"
+            exit 0
+            ;;
+        1:-h | 1:--help)
+            mock_usage
+            exit 0
+            ;;
+        1:--group) test_error '--group requires one argument.' ;;
+        1:*) test_error "unknown mock-integration option: $1" ;;
+        *) test_error 'specify one mock group or a single informational option.' ;;
+    esac
 
     if [[ ${MOCK_GROUP} == all ]]; then
         return 0
@@ -161,7 +155,7 @@ readonly MANAGED_ENGINE_DIR="${TEST_ROOT}/managed-engine"
 readonly MANAGED_ENGINE_UNDER_TEST="${MANAGED_ENGINE_DIR}/download-video.sh"
 readonly MOCK_RUNTIME_MANAGER_LOG="${TEST_ROOT}/runtime-manager-args.bin"
 GUI_SCENARIO_TIMEOUT_SECONDS=${MOCK_GUI_SCENARIO_TIMEOUT_SECONDS:-30}
-[[ ${GUI_SCENARIO_TIMEOUT_SECONDS} =~ ^[0-9]{1,3}$ ]] || test_error 'MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be an integer between 1 and 120.'
+[[ ${GUI_SCENARIO_TIMEOUT_SECONDS} =~ ^[0123456789]{1,3}$ ]] || test_error 'MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be an integer between 1 and 120.'
 GUI_SCENARIO_TIMEOUT_SECONDS=$((10#${GUI_SCENARIO_TIMEOUT_SECONDS}))
 ((GUI_SCENARIO_TIMEOUT_SECONDS >= 1 && GUI_SCENARIO_TIMEOUT_SECONDS <= 120)) || test_error 'MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be between 1 and 120.'
 readonly GUI_SCENARIO_TIMEOUT_SECONDS

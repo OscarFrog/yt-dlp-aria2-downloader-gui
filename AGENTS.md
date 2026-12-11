@@ -34,6 +34,45 @@ instructions and enforced permissions, use this order:
 A mismatch between documented policy and mechanical validation is a repository
 defect. Resolve both surfaces together.
 
+## Conserve agent quota and CI minutes on every task
+
+At the start of every task, check the candidate, the requested outcome and the
+work already recorded. Choose the smallest next step that adds the missing
+evidence. For a small edit the diff and its focused check usually suffice.
+
+- Resume audits from the existing register. Use stable IDs and the caller/callee
+  index to find affected sites. For a registered candidate, use the
+  [batch register reader](TESTING.md#query-a-local-contract-register) for the
+  affected files. For Bash, Python or Rust contract changes, run the
+  [source scan](TESTING.md#incremental-source-review) on the changed files
+  and relevant callers. Record the selected paths, collector and source
+  identities, open boundaries and evidence that resolves them. Use a previous
+  detailed scan with its independently recorded digest when resuming the same
+  selection on another branch. If a parser or earlier evidence is unavailable,
+  record the affected sites and review them directly.
+  Reuse earlier review while its assumptions about
+  callers, dependencies, inputs and error paths still hold. Link shared evidence
+  to each site it covers. For repeated calls, review the common contract once
+  and record each site's arguments, result handling and exceptions. Keep body
+  review, argument binding, behavior and observed execution distinct.
+- Work in bounded batches. Within the assigned scope, prioritize shared
+  functions with many open callers and failures that affect test verdicts.
+  At each checkpoint, record the candidate, decisions, remaining IDs and next
+  step so another session can resume directly.
+- Give parallel agents distinct open items and a concrete deliverable. Use
+  independent review for sensitive changes, oracles and conclusions. Batch
+  related searches, read relevant excerpts and keep full logs in the evidence
+  directory. Share conclusions and references in progress updates.
+- Select focused checks using the [task routing table](TESTING.md#codex-session-setup-and-task-routing).
+  Reuse completed FULL groups and overlapping FAST checks under its evidence
+  rules. Before starting an expensive run, check for a matching run already
+  in progress and designate one owner to collect its result. Preserve first
+  failures and state what a retry will establish.
+- Group related, reviewed changes before expensive qualification and an
+  authorized push. Follow CI by run ID using completion notifications or spaced
+  checks. Required stress repetitions, independent review, graphical campaign
+  evidence and protected PR checks remain part of the task. Record any gap.
+
 ## Project map and sources of truth
 
 | Document | Authoritative scope |
@@ -103,8 +142,16 @@ Treat established safety, privacy, trust-boundary, packaging, release,
 installation, runtime-preservation, and cleanup behavior as intentional unless
 the task explicitly changes it.
 
-Across Bash, Python and Rust, document resource ownership and caller contracts,
-preserve primary errors and private data, and test observable behavior.
+For every new or changed function, method, callback, FFI declaration or call
+site, verify its contract and affected uses, including behavior changes with
+the same signature. Identify the actual target, bind arguments to parameters,
+and check value domains, units, results, errors, side effects and resource
+ownership. Follow the [call contract review](TESTING.md#call-contract-review)
+for production, tests, tools, scripts and code embedded in Bash or workflows.
+For a changed test, fixture or oracle, trace its selection by the runner and
+verify which observation establishes its verdict.
+Preserve primary errors and private data. State unresolved questions and limit
+each verification claim to its supporting evidence.
 
 Prefer the smallest coherent change that satisfies the task and preserves
 behavior outside its scope.
@@ -116,6 +163,47 @@ documentation or policy in the same change when applicable.
 Permanent comments explain durable intent, constraints, fallbacks, or caller
 contracts. Keep chronological findings in commits, pull requests, issues,
 `CHANGELOG.md`, or qualification reports.
+
+### Dependencies and Python quality
+
+Prefer the standard library and existing project code at new dependency
+boundaries. Python production helpers use the standard library. Keep audit
+tools in isolated development environments. Rust changes follow the
+[Std-first / Zero Dependency by Default policy](RUST_STYLE.md#dependencies-builds-and-review).
+Adding an external crate, including one pulled in by a feature or a build or
+test dependency, requires documented justification and maintainer approval.
+
+For Python changes, use the [Python checks](TESTING.md#python-changes) relevant
+to the affected contracts. For a full Python quality audit, apply the
+[nine-tool procedure](TESTING.md#python-quality-audit) and record what each
+tool actually checked, including exclusions and unresolved findings.
+
+### Locale independence
+
+- Machine-facing behavior and formats must not depend implicitly on the
+  inherited `LANG` or `LC_*` settings. This requirement applies to Bash, Python
+  and Rust, including production code, tests, fixtures, harnesses, tools and
+  embedded workflow code.
+- Define numeric syntax, decimal separators, text encodings, comparisons, case
+  conversions and ordering explicitly wherever they affect a machine-readable
+  contract. Do not infer these conventions from the user's regional settings.
+- Apply `LC_ALL=C` narrowly to external probes whose textual output must be
+  parsed, as specified in the [shell data-handling contract](SHELL_STYLE.md#security-and-data-handling-contract)
+  and illustrated by the [locale-stabilized probes](TESTING.md#locale-stabilized-probes).
+  Preserve the user's locale and the graphical session's locale. Localized
+  user-facing presentation remains permitted at an explicit presentation boundary.
+- Prefer structured output, exit statuses and documented error identifiers over
+  translated human-readable messages. When textual parsing is necessary,
+  stabilize the relevant command's locale and validate the expected output format.
+- Preserve valid Unicode inputs and the project's byte-preserving filesystem
+  and kernel-data contracts. Locale independence must not introduce blanket
+  ASCII restrictions. Select encoding and decoding behavior explicitly where
+  required. `LC_ALL=C` alone does not establish a UTF-8 contract.
+- For a new or changed function, method or call that crosses a locale-sensitive
+  boundary, verify this invariant as part of the [call contract review](TESTING.md#call-contract-review).
+  Use relevant contrasting locale cases in the existing tests, including
+  numeric-format or message-language differences where applicable. Record the
+  cases actually exercised and any remaining limitation.
 
 ## Code Review Rules
 
@@ -244,12 +332,15 @@ Ask the maintainer when a decision falls outside the task or a genuine blocker
 prevents progress.
 
 For unattended repository inspection, use the tracked
-`scripts/git-inspect.sh` helper. It accepts only fixed summary, log, status,
-inventory, diff and diff-check actions, rejects caller-provided Git arguments, and runs under
+`scripts/git-inspect.sh` helper. Its summary, log, status, inventory, diff
+and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
-`allow` rule. Its closed Git invocation trusts only the canonical physical path
+`allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. The fixed `attest-push` action
+reports local evidence for the assigned `fix/function-contracts` push from the
+maintenance checkout. Its explicit review and effective-environment checks are
+described in `TESTING.md`. Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

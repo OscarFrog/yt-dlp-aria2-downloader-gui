@@ -11,7 +11,7 @@
 declare -g \
     TEST_ROOT OUTPUT_DIR MOCK_RUNTIME_MANAGER_LOG \
     MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT PROJECT_DIR \
-    MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_NO_DENO_BIN \
+    MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_POST_CALL_LOG MOCK_NO_DENO_BIN \
     MOCK_BIN GUI_UNDER_TEST HOME_DIR \
     MOCK_GROUP
 
@@ -218,9 +218,107 @@ def run(program, *arguments):
     return subprocess.run(['bash', '-s', '--', str(root), *map(str, arguments)],
                           input=source + program, text=True, capture_output=True, timeout=5)
 
+capture_probe = r'''
+case_root=$1/$2
+PRIVATE_ARIA2_METADATA=$case_root/private-probe
+PROCESS_SUPERVISOR=fixture-supervisor
+DOWNLOAD_STATUS=$3
+worker_status=$4
+dispatch_status=$5
+REQUESTED_EXIT_STATUS=$6
+operation=$7
+run_supervised_command() {
+    printf '%s\0' "$@" >"$case_root/called"
+    printf 'fixture output\n'
+    DOWNLOAD_STATUS=$worker_status
+    return "$dispatch_status"
+}
+status=0
+case $operation in
+    raw) capture_media_probe -v error 'local media' || status=$? ;;
+    summary) probe_media_summary value 'local media' || status=$? ;;
+    duration)
+        value=old
+        probe_duration_microseconds value 'local media' || status=$?
+        printf '<%s>\n' "$value"
+        ;;
+    tail) validate_stream_tail_reaches_target 'local media' a:0 0 5 || status=$? ;;
+esac
+exit "$status"
+'''
+for label, prepare, previous, worker, dispatch, signal_status, operation, expected in (
+    ('missing-output', False, 0, 0, 0, '', 'raw', 1),
+    ('missing-with-old-failure', False, 124, 0, 0, '', 'raw', 1),
+    ('missing-and-cancelled', False, 0, 0, 0, '143', 'raw', 143),
+    ('success', True, 125, 0, 0, '', 'raw', 0),
+    ('worker', True, 0, 124, 0, '', 'raw', 124),
+    ('dispatch', True, 0, 0, 23, '', 'raw', 23),
+    ('cancelled', True, 0, 124, 0, '130', 'raw', 130),
+    ('summary-missing', False, 0, 0, 0, '', 'summary', 1),
+    ('duration-missing', False, 0, 0, 0, '', 'duration', 0),
+    ('tail-missing', False, 0, 0, 0, '', 'tail', 2),
+):
+    case_root = root / label
+    case_root.mkdir(mode=0o700)
+    output = case_root / 'private-probe' / 'probe.json'
+    if prepare:
+        output.parent.mkdir(mode=0o700)
+    result = run(capture_probe, label, previous, worker, dispatch, signal_status, operation)
+    called = case_root / 'called'
+    assert result.returncode == expected, (label, result.returncode, expected)
+    assert result.stdout == ('<>\n' if operation == 'duration' else ''), label
+    assert str(output) not in result.stderr, (label, 'capture pathname was printed')
+    if prepare:
+        assert called.read_bytes().split(b'\0') == [
+            b'python3', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
+            b'--', b'ffprobe', b'-v', b'error', b'local media', b'',
+        ], label
+        assert output.read_bytes() == b'fixture output\n', label
+    else:
+        assert not called.exists() and not output.exists(), label
+
+tail_probe = r'''
+PROBE_OUTPUT_FILE=$1/packets.json
+capture_media_probe() { return 0; }
+validate_stream_tail_reaches_target unused V:0 0 5
+'''
+for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
+                        ({"packets": {}}, 2), ([], 2),
+                        ({"packets": [{"pts_time": "5"}, None]}, 2),
+                        ({"packets": [{"pts_time": "1e1000000"}]}, 2),
+                        ({"packets": [{"pts_time": "4.99999999999999999999999999999"}]}, 1),
+                        ({"packets": [{"pts_time": "4.75", "duration_time": "0.25"}]}, 0)):
+    (root / 'packets.json').write_text(json.dumps(payload))
+    result = run(tail_probe)
+    assert result.returncode == status and not result.stderr, ('packet parser', status, result)
+
+summary_probe = r'''
+PROBE_OUTPUT_FILE=$1/summary.json
+capture_media_probe() { return 0; }
+summary=unchanged
+if probe_media_summary summary unused; then status=0; else status=$?; fi
+printf '%s' "${summary}"
+exit "${status}"
+'''
+for payload, status, expected in (
+    ({"streams": [{"codec_type": "audio"}], "format": {"duration": "1.25"}},
+     0, "false true - 1250000"),
+    ({"format": {"start_time": "-1e1000000", "duration": "1e1000000"}}, 0, "false false - -"),
+    ({"format": {"duration": "9000000000000.000000000000000001"}}, 0, "false false - -"),
+    ({"format": {"start_time": "-2.99999999999999999999999999999",
+                 "duration": "2.99999999999999999999999999999"}}, 0, "false false -2999999 2999999"),
+    ([], 1, "unchanged"), (None, 1, "unchanged"), ("invalid", 1, "unchanged"),
+    (5, 1, "unchanged"), (True, 1, "unchanged"),
+):
+    (root / 'summary.json').write_text(json.dumps(payload))
+    result = run(summary_probe)
+    assert (result.returncode, result.stdout, result.stderr) == (status, expected, ""), (
+        'summary parser', type(payload).__name__, result.returncode, result.stdout,
+        'AttributeError' in result.stderr, 'Traceback' in result.stderr)
+
 terminal = r'''
 fixture_status=$2
-DOWNLOAD_STATUS=$2
+fixture_call=$5
 SHUTDOWN_REQUESTED=$4
 MACHINE_PROGRESS=true
 URL='https://example.invalid/PRIVATE_ENGINE_DIAGNOSTIC'
@@ -228,9 +326,18 @@ PRIVATE_ARIA2_PLAN=$1/plan.json
 YT_DLP_OPTIONS=()
 YTDLP_BIN=unused
 YTDLP_BATCH_FILE_TMP=$1/url
-run_supervised_ytdlp() { DOWNLOAD_STATUS=${fixture_status}; }
+run_supervised_ytdlp() {
+    printf '%s\0' "$@" >>"${fixture_call}"
+    DOWNLOAD_STATUS=${fixture_status}
+}
 normalize_successful_path_record() { exit 99; }
-if [[ $3 == plan ]]; then plan_selected_transport; else finalize_download; fi
+if [[ $3 == plan ]]; then
+    DOWNLOAD_STATUS=0
+    plan_selected_transport
+else
+    DOWNLOAD_STATUS=${fixture_status}
+    finalize_download
+fi
 '''
 for phase, identifier, legacy in (
     ('plan', '[ENGINE_PLAN]', 'Download failed during format planning with exit code'),
@@ -238,7 +345,17 @@ for phase, identifier, legacy in (
 ):
     for status, requested in ((23, 'false'), (129, 'false'), (130, 'false'),
                               (143, 'false'), (23, 'true')):
-        result = run(terminal, status, phase, requested)
+        call = root / f'terminal-call-{phase}-{status}-{requested}'
+        assert not call.exists(), 'stale terminal fixture receipt'
+        result = run(terminal, status, phase, requested, call)
+        if phase == 'plan':
+            assert call.is_file(), 'planning never invoked the fixture worker'
+            assert call.read_bytes().split(b'\0') == [
+                b'unused', b'--skip-download', b'--no-clean-info-json', b'--dump-single-json',
+                b'--batch-file', bytes(root / 'url'), b'',
+            ], 'unexpected planning worker arguments or call count'
+        else:
+            assert not call.exists(), 'finalizing a prior transfer reran the worker'
         assert result.returncode == status, 'diagnostic changed the failure status'
         assert not result.stdout, 'human diagnostic contaminated machine stdout'
         assert f'{legacy} {status}.' in result.stderr, 'legacy status line changed'
@@ -515,8 +632,58 @@ test_mock_runtime_media_validation() {
 }
 
 test_mock_runtime_dependencies() {
-    local managed_deno_args managed_deno_output
+    local managed_deno_args managed_deno_output transfer_logs
     local -a managed_deno_arguments tls_transport_arguments
+
+    python3 -I -B - "${PROJECT_DIR}/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
+from pathlib import Path
+import subprocess
+import sys
+
+engine = Path(sys.argv[1]).read_text()
+entry = '\nmain "$@"\n'
+assert engine.endswith(entry), "cannot isolate the engine's runtime admission"
+script = engine[:-len(entry)] + r"""
+exec 3>&2
+fixture_version=$1 fixture_backend=$2 fixture_detector=$3 fixture_status=$4
+aria2c() {
+    [[ $# == 1 && $1 == --version ]] || return 97
+    printf '%s\n' version-probe >&3
+    ((fixture_status == 0)) || return "${fixture_status}"
+    printf 'aria2 version %s\nLibraries: %s\n' "${fixture_version}" "${fixture_backend}"
+}
+grep() {
+    if [[ ${fixture_detector} == unavailable ]]; then
+        printf '%s\n' detector-refused >&3
+        return 2
+    fi
+    command grep "$@"
+}
+check_aria2_runtime || exit $?
+printf '%s\n' "${ARIA2_HTTPS_DIRECT_SAFE}"
+"""
+for version, backend, detector, status, expected in (
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.37.0', 'OpenSSL/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0-rc.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
+    ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
+):
+    result = subprocess.run(['bash', '-s', '--', version, backend, detector, str(status)],
+                            input=script, capture_output=True, text=True, timeout=5)
+    case = (version, backend, detector, status)
+    assert result.stderr.count('version-probe\n') == 1, (case, result.stderr)
+    if expected is None:
+        assert result.returncode == 1 and result.stdout == '', (case, result)
+        assert result.stderr == 'version-probe\nError: unable to determine the aria2c version.\n', (case, result.stderr)
+    else:
+        assert (result.returncode, result.stdout) == (0, expected + '\n'), (case, result)
+        permitted = {'version-probe\n'}
+        if detector == 'unavailable':
+            permitted.add('version-probe\ndetector-refused\n')
+        assert result.stderr in permitted, (case, result.stderr)
+PY_ARIA2_VERSION_TEXT
 
     prepare_argument_log 'aria2-gnutls-https-native-fallback'
     assert_status 0 'affected aria2 GnuTLS HTTPS uses native transport' \
@@ -557,6 +724,8 @@ test_mock_runtime_dependencies() {
         'missing consumed yt-dlp capability diagnostic'
 
     prepare_argument_log 'missing-fragment-abort-capability'
+    transfer_logs=$(capture_empty_mock_logs \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 1 'yt-dlp without fragment abort fails before transfer' \
         env MOCK_YTDLP_MISSING_FRAGMENT_ABORT=1 \
         "${PROJECT_DIR}/download-video.sh" \
@@ -565,8 +734,9 @@ test_mock_runtime_dependencies() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'this yt-dlp build does not support --abort-on-unavailable-fragments.' \
         'missing fragment abort capability diagnostic'
-    [[ ! -s ${MOCK_ARG_LOG} && ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'Missing fragment abort capability reached the transfer.'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Missing fragment abort capability reached the transfer.' \
+        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"
 
     assert_status 1 'old yt-dlp version is rejected' \
         env MOCK_YTDLP_VERSION=2026.06.08 \
@@ -587,7 +757,7 @@ test_mock_runtime_dependencies() {
     # shellcheck disable=SC2034 # Accessed indirectly by name through read/assert helper APIs.
     managed_deno_arguments=()
     read_arguments "${managed_deno_args}" managed_deno_arguments
-    assert_option_value managed_deno_arguments '--js-runtimes' \
+    assert_ytdlp_option_value managed_deno_arguments '--js-runtimes' \
         "deno:${MOCK_BIN}/deno" 'managed Deno absolute path outside PATH'
     assert_status 0 'generic extraction remains usable without Deno' \
         env MOCK_DENO_UNAVAILABLE=1 \

@@ -34,10 +34,51 @@ version=${version_output##* }
 [[ ${version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     || fail "Invalid project version: ${version}"
 
-root=$(mktemp -d)
+root=''
+suite_complete=false
+exit_status=0
+stage_signal=0
+checks_active=false
+
+# shellcheck disable=SC2329 # Invoked by the HUP, INT and TERM traps.
+record_staging_signal() {
+    local frame
+    for frame in "${FUNCNAME[@]:1}"; do
+        if builtin test "${frame}" = record_staging_signal; then
+            return 0
+        fi
+    done
+    ((stage_signal == 0)) || return 0
+    stage_signal=$1
+    # wait -p sets this variable when it has acquired the child's result.
+    # An error already acquired takes priority when the next command saves it.
+    if [[ -v completed_pid && ${result_saved:-false} == false ]]; then
+        return 0
+    fi
+    exit_status=$((exit_status != 0 ? exit_status : stage_signal))
+    if [[ ${checks_active} == true && -n ${root} ]]; then
+        mkdir -- "${root}/.stop-staging-checks" 2>/dev/null || {
+            (printf '%s\n' 'Error: unable to notify the package staging checks.' >&2) || :
+        }
+    fi
+}
 
 cleanup() {
-    rm -rf -- "${root}"
+    exit_status=$((exit_status != 0 ? exit_status : stage_signal))
+    if ((exit_status == 0)) && [[ ${suite_complete} != true ]]; then
+        exit_status=$((exit_status != 0 ? exit_status : 1))
+        (printf '%s\n' 'Error: package staging checks ended before completion.' >&2) || :
+    fi
+    [[ -z ${root} ]] || rm -rf -- "${root}" 2>/dev/null || {
+        exit_status=$((exit_status != 0 ? exit_status : $?))
+        (printf '%s\n' 'Error: unable to remove the package staging directory.' >&2) || :
+    }
+    # The stage is settled. Seal the verdict before writing its public record.
+    trap '' HUP INT TERM
+    if ((exit_status == 0)); then
+        printf 'Packaging integration tests passed.\n' || exit_status=$?
+    fi
+    exit "${exit_status}"
 }
 
 test_rpm_transaction_routing() {
@@ -58,27 +99,33 @@ test_rpm_transaction_routing() {
 
 test_rpm_build_target_refusal() {
     local target=''
+    local probe_status
     local probe_dir="${root}/rpm-build-target"
+    local probe_receipt="${probe_dir}/query"
 
     mkdir -p -- "${probe_dir}"
     cat >"${probe_dir}/rpm" <<'RPM_PROBE'
 #!/usr/bin/env bash
 [[ $# == 2 && $1 == --eval && $2 == '%{?fedora} %{?dist} %{_arch} %{_target_cpu}' ]] || exit 99
-printf '%s\n' "${FIXTURE_RPM_TARGET}"
-exit "${FIXTURE_RPM_STATUS:-0}"
+printf '%s\n' "${FIXTURE_RPM_TARGET}" || exit 98
+printf '%s %s\n' "${FIXTURE_RPM_TARGET}" "${FIXTURE_RPM_STATUS}" >>"${FIXTURE_RPM_RECEIPT}" || exit 98
+exit "${FIXTURE_RPM_STATUS}"
 RPM_PROBE
     chmod 700 -- "${probe_dir}/rpm"
     for target in '44 .fc44 x86_64 x86_64' '44 .fc45 x86_64 x86_64' '45 .fc44 x86_64 x86_64' \
-        '45 .fc45 other x86_64' '45 .fc45 x86_64 other'; do
-        assert_status 69 "RPM builder rejects target ${target}" \
+        '45 .fc45 other x86_64' '45 .fc45 x86_64 other' '45 .fc45 x86_64 x86_64'; do
+        probe_status=0
+        [[ ${target} != '45 .fc45 x86_64 x86_64' ]] || probe_status=1
+        : >"${probe_receipt}"
+        assert_status_split 69 "RPM builder rejects target ${target} with probe status ${probe_status}" \
             env PATH="${probe_dir}:${PATH}" FIXTURE_RPM_TARGET="${target}" \
+            FIXTURE_RPM_STATUS="${probe_status}" FIXTURE_RPM_RECEIPT="${probe_receipt}" \
             bash "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" "${version}" "${probe_dir}/dist"
-        [[ ! -e ${probe_dir}/dist ]] || fail 'Rejected buildroot produced an output directory'
+        assert_file_has_line "${probe_receipt}" "${target} ${probe_status}" 'RPM builder used the selected probe'
+        assert_text_contains "${ASSERT_STDERR}" 'the RPM build requires a native Fedora 45 x86_64 buildroot' \
+            'RPM builder reports the native target refusal'
+        [[ ! -e ${probe_dir}/dist && ! -L ${probe_dir}/dist ]] || fail 'Rejected buildroot left an output path'
     done
-    assert_status 69 'failed native RPM probe cannot admit a matching target' \
-        env PATH="${probe_dir}:${PATH}" FIXTURE_RPM_TARGET='45 .fc45 x86_64 x86_64' FIXTURE_RPM_STATUS=1 \
-        bash "${PROJECT_DIR}/packaging/rpm/build-rpm.sh" "${version}" "${probe_dir}/dist"
-    [[ ! -e ${probe_dir}/dist ]] || fail 'Failed buildroot probe produced an output directory'
 }
 
 test_rejected_private_directories() {
@@ -95,13 +142,11 @@ test_rejected_private_directories() {
         '/opt/yt-dlp-aria2-downloader' \
         'usr/lib/yt-dlp-aria2-downloader'; do
         invalid_root="${root}/invalid-${RANDOM}-${RANDOM}"
-        if bash "${PROJECT_DIR}/packaging/install-tree.sh" \
-            "${invalid_root}" "${version}" "${invalid_private_dir}" \
-            >/dev/null 2>&1; then
-            fail "install-tree accepted unsafe PRIVATE_DIR: ${invalid_private_dir}"
-        fi
-        [[ ! -e ${invalid_root} ]] \
-            || fail "Rejected PRIVATE_DIR created a staging tree: ${invalid_private_dir}"
+        assert_status_split 2 "install-tree rejects PRIVATE_DIR ${invalid_private_dir}" \
+            bash "${PROJECT_DIR}/packaging/install-tree.sh" "${invalid_root}" "${version}" "${invalid_private_dir}"
+        assert_text_contains "${ASSERT_STDERR}" 'Error: invalid PRIVATE_DIR.' 'install-tree reports the invalid private directory'
+        [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] \
+            || fail "Rejected PRIVATE_DIR left a staging path: ${invalid_private_dir}"
     done
 }
 
@@ -131,7 +176,7 @@ assert_packaged_executables() {
         progress-monitor.sh \
         runtime-manager.sh \
         package-user-cleanup.sh; do
-        [[ -x ${private_dir}/${executable} && ! -L ${private_dir}/${executable} ]] \
+        [[ -f ${private_dir}/${executable} && -x ${private_dir}/${executable} && ! -L ${private_dir}/${executable} ]] \
             || fail "Missing packaged executable: ${executable}"
         assert_path_mode "${private_dir}/${executable}" 755 \
             "${executable} permissions"
@@ -234,12 +279,10 @@ assert_packaged_assets() {
         'Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git' \
         'French source-tree uninstall command is explicitly qualified'
 
-    [[ ! -e ${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/tests ]] \
-        || fail 'Package tree contains the test suite.'
-    [[ ! -e ${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/docs ]] \
-        || fail 'Package tree contains obsolete screenshots.'
-    [[ ! -e ${private_dir}/install-gui.sh ]] \
-        || fail 'System package contains the source-tree launcher installer.'
+    assert_package_paths_absent RPM 'package staging' \
+        "${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/tests" \
+        "${root}/usr/share/doc/yt-dlp-aria2-downloader-gui/docs" \
+        "${private_dir}/install-gui.sh"
     key_file="${private_dir}/keys/yt-dlp-public.key"
     [[ -f ${key_file} && ! -L ${key_file} ]] \
         || fail 'Package tree is missing the yt-dlp signing key.'
@@ -259,18 +302,55 @@ test_packaged_install_tree() {
     assert_package_helper_behavior "${root}/usr/bin/yt-dlp-aria2-downloader"
 }
 
-main() {
-    trap cleanup EXIT
+run_staging_checks() {
+    local -r stage_stop_record="${root}/.stop-staging-checks"
+    # The owner alone removes the stage. Its stop record binds cancellation to
+    # this worker without signaling a numeric PID after it may have exited.
+    set -eT
+    trap 'if [[ -e ${stage_stop_record} || -L ${stage_stop_record} ]]; then exit 125; fi' DEBUG
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-
     test_rpm_build_target_refusal
     test_rpm_transaction_routing
     test_rejected_private_directories
     test_alternate_private_directory
     test_packaged_install_tree
-    printf 'Packaging integration tests passed.\n'
+    mkdir -- "${root}/.staging-checks-complete"
+}
+
+main() {
+    local worker completed_pid raw_status result_saved=false
+    trap 'record_staging_signal 129' HUP
+    trap 'record_staging_signal 130' INT
+    trap 'record_staging_signal 143' TERM
+    if ((stage_signal == 0)); then
+        root=$(
+            trap '' HUP INT TERM
+            exec mktemp -d
+        ) || exit "$((exit_status != 0 ? exit_status : $?))"
+    fi
+    checks_active=true
+    if ((stage_signal == 0)); then
+        # Explicit stdin preserves both an open stream and an already closed fd.
+        run_staging_checks <&0 &
+        worker=$!
+        while [[ ! -v completed_pid ]]; do
+            raw_status=0
+            wait -p completed_pid "${worker}" || raw_status=$?
+            if [[ ! -v completed_pid ]] && ((raw_status <= 128)); then
+                (printf '%s\n' 'Error: staging child wait failed; retaining its private directory.' >&2) || :
+                exit "$((exit_status != 0 ? exit_status : 70))"
+            fi
+        done
+        exit_status=$((exit_status != 0 ? exit_status : raw_status != 0 ? raw_status : stage_signal))
+        result_saved=true
+        if [[ -d ${root}/.staging-checks-complete && ! -L ${root}/.staging-checks-complete ]]; then
+            suite_complete=true
+        fi
+    fi
+    checks_active=false
+    cleanup
 }
 
 main "$@"

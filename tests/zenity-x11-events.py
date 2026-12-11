@@ -8,12 +8,15 @@ gesture is claimed. The dedicated display never selects personal windows.
 """
 
 import ast
+from contextlib import ExitStack, contextmanager
 import ctypes as c
 import ctypes.util
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import re
 import shutil
@@ -38,10 +41,52 @@ def read_display_number(read_fd):
         if not chunk or len(number) >= 32:
             raise RuntimeError('Invalid dedicated Xwayland display')
         number += chunk
-    number = number.strip()
+    number = number[:-1]
     if not number.isdigit():
         raise RuntimeError('Invalid dedicated Xwayland display')
     return number
+
+
+def read_bus_address(read_fd):
+    """Read one newline-terminated address from the private daemon's startup pipe."""
+    frame = bytearray()
+    deadline = time.monotonic() + 10
+    # The private Unix socket path and its GUID fit within a single 4 KiB frame.
+    while len(frame) < 4096:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+            raise RuntimeError('Private D-Bus readiness timeout')
+        chunk = os.read(read_fd, 4096 - len(frame))
+        if not chunk:
+            break
+        prefix, newline, _ = chunk.partition(b'\n')
+        frame.extend(prefix)
+        if newline:
+            address = frame.decode()
+            if address.startswith('unix:') and ';' not in address and '\x00' not in address:
+                endpoints = [value for key, _, value in (field.partition('=') for field in address[5:].split(','))
+                             if key in ('path', 'abstract')]
+                if len(endpoints) == 1 and endpoints[0]:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('Private D-Bus readiness timeout')
+                    return address
+            break
+    raise RuntimeError('Invalid private D-Bus address')
+
+
+@contextmanager
+def startup_cleanup(release, label):
+    """Release an owned startup resource once, retaining an earlier failure."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except BaseException:
+            primary.add_note(f'Closing the {label} also failed')
+        raise
+    else:
+        release()
 
 
 class Attributes(c.Structure):
@@ -93,13 +138,43 @@ def record_event(record, **fields):
     try:
         if os.write(fd, encoded) != len(encoded):
             raise RuntimeError('Incomplete graphical evidence record')
-    finally:
-        os.close(fd)
+    except BaseException as primary:
+        try:
+            os.close(fd)
+        except OSError:
+            primary.add_note('graphical evidence descriptor close also failed')
+        raise
+    os.close(fd)
+
+
+def record_adapter_failure(record, primary, **fields):
+    try:
+        record_event(record, event='adapter-failed-before-rescue', **fields)
+    except BaseException:
+        primary.add_note('Could not record the private graphical adapter failure')
 
 
 class DialogSignal(BaseException):
     def __init__(self, number):
         self.number = number
+
+
+class XErrorEvent(c.Structure):
+    _fields_ = [('type', c.c_int), ('display', c.c_void_p), ('resourceid', c.c_ulong),
+                ('serial', c.c_ulong), ('error_code', c.c_ubyte),
+                ('request_code', c.c_ubyte), ('minor_code', c.c_ubyte)]
+
+
+class WindowReadError(RuntimeError):
+    """Xlib reported an unsuccessful per-window reply."""
+
+
+class WindowChanged(RuntimeError):
+    """The dedicated client received BadWindow while reading this exact XID."""
+
+    def __init__(self, window, message):
+        super().__init__(message)
+        self.window = window
 
 
 class Display:
@@ -129,9 +204,10 @@ class Display:
             'XInternAtom': ([c.c_void_p, c.c_char_p, c.c_int], c.c_ulong),
             'XSendEvent': ([c.c_void_p, c.c_ulong, c.c_int, c.c_long, c.c_void_p], c.c_int),
             'XSetInputFocus': ([c.c_void_p, c.c_ulong, c.c_int, c.c_ulong], c.c_int),
-            'XKeysymToKeycode': ([c.c_void_p, c.c_ulong], c.c_uint),
+            'XKeysymToKeycode': ([c.c_void_p, c.c_ulong], c.c_ubyte),
             'XFlush': ([c.c_void_p], c.c_int),
             'XSync': ([c.c_void_p, c.c_int], c.c_int),
+            'XNextRequest': ([c.c_void_p], c.c_ulong),
             'XFree': ([c.c_void_p], c.c_int),
             'XCloseDisplay': ([c.c_void_p], c.c_int),
             'XGetImage': ([c.c_void_p, c.c_ulong, c.c_int, c.c_int, c.c_uint,
@@ -144,10 +220,13 @@ class Display:
             function.argtypes, function.restype = arguments, result
         self.xt.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
         self.errors = []
+        self.confirmed_window_errors = 0
         self.error_type = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)
 
-        def record_error(_display, _event):
-            self.errors.append('X11 request failed')
+        def record_error(connection, event):
+            # Xlib owns the event memory only during this callback.
+            details = XErrorEvent.from_buffer_copy(c.cast(event, c.POINTER(XErrorEvent)).contents)
+            self.errors.append((connection, details))
             return 0
 
         self.error_callback = self.error_type(record_error)
@@ -161,8 +240,8 @@ class Display:
 
     def synchronize(self):
         self.x.XSync(self.display, 0)
-        if self.errors:
-            raise RuntimeError(self.errors[0])
+        if len(self.errors) != self.confirmed_window_errors:
+            raise RuntimeError('X11 request failed')
 
     def wait_window(self, title):
         deadline = time.monotonic() + 15
@@ -175,27 +254,90 @@ class Display:
             time.sleep(.02)
         raise AssertionError(f'No mapped real Zenity window: {title}')
 
-    def mapped_windows(self):
+    def root_children(self):
         root = self.x.XDefaultRootWindow(self.display)
         actual_root, parent, count = c.c_ulong(), c.c_ulong(), c.c_uint()
         children = c.POINTER(c.c_ulong)()
-        if not self.x.XQueryTree(self.display, root, c.byref(actual_root), c.byref(parent),
-                                c.byref(children), c.byref(count)):
-            raise RuntimeError('Cannot enumerate the dedicated display')
-        rows = []
+        previous = len(self.errors)
         try:
-            for index in range(count.value):
-                attrs = Attributes()
-                window = children[index]
-                title = self.window_title(window)
-                if title is not None:
-                    if self.x.XGetWindowAttributes(self.display, window, c.byref(attrs)) and attrs.map_state == 2:
-                        rows.append(dict(window=window, title=title))
+            status = self.x.XQueryTree(self.display, root, c.byref(actual_root), c.byref(parent),
+                                       c.byref(children), c.byref(count))
+            self.x.XSync(self.display, 0)
+            if (not status or actual_root.value != root or parent.value or (count.value and not children)
+                    or len(self.errors) != previous):
+                raise RuntimeError('Cannot enumerate the dedicated display')
+            return tuple(children[:count.value]) if count.value else ()
         finally:
             if children:
                 self.x.XFree(children)
-        self.synchronize()
+
+    @contextmanager
+    def window_request(self, window, opcode):
+        previous = len(self.errors)
+        first = self.x.XNextRequest(self.display)
+        failure = None
+        try:
+            yield
+        except WindowReadError as error:
+            failure = error
+        try:
+            following = self.x.XNextRequest(self.display)
+            self.x.XSync(self.display, 0)
+        except Exception as secondary:
+            if failure is None:
+                raise
+            failure.add_note('Could not synchronize the unsuccessful window request')
+            raise failure from secondary
+        except BaseException as interrupted:
+            if failure is not None:
+                raise interrupted from failure
+            raise
+        observed = self.errors[previous:]
+        if observed and all(
+                connection == error.display == self.display and error.resourceid == window
+                and error.error_code == 3 and error.request_code == opcode and error.minor_code == 0
+                and first <= error.serial < following for connection, error in observed):
+            raise WindowChanged(window, str(failure) if failure else 'X11 request failed') from failure
+        if failure is not None:
+            raise failure
+        if observed:
+            raise RuntimeError('X11 request failed')
+
+    def mapped_rows(self, children):
+        rows = []
+        for window in children:
+            with self.window_request(window, 20):  # GetProperty, including the WM_NAME fallback.
+                title = self.window_title(window)
+            if title is not None:
+                attrs = Attributes()
+                with self.window_request(window, 3):  # GetWindowAttributes.
+                    if not self.x.XGetWindowAttributes(self.display, window, c.byref(attrs)):
+                        raise WindowReadError('Cannot inspect the qualification window')
+                if attrs.map_state == 2:
+                    rows.append(dict(window=window, title=title))
         return rows
+
+    def mapped_windows(self):
+        self.synchronize()
+        try:
+            return self.mapped_rows(self.root_children())
+        except WindowChanged as original:
+            # Accept the race only when the server omits that XID and every
+            # read of the new inventory succeeds. Keep the original error on failure.
+            confirmed = len(self.errors)
+            try:
+                children = self.root_children()
+                if original.window in children:
+                    raise RuntimeError('The failed window is still present in the dedicated display')
+                rows = self.mapped_rows(children)
+                self.x.XSync(self.display, 0)
+                if len(self.errors) != confirmed:
+                    raise RuntimeError('X11 request failed')
+            except Exception as secondary:
+                original.add_note('Could not establish a fresh complete window inventory')
+                raise original from secondary
+            self.confirmed_window_errors = confirmed
+            return rows
 
     def window_title(self, window):
         # GTK's legacy WM_NAME can use Latin-1. Read the bounded UTF-8 property
@@ -208,6 +350,8 @@ class Display:
                                           c.byref(actual), c.byref(fmt), c.byref(length),
                                           c.byref(remaining), c.byref(value))
         try:
+            if status == 1:  # Xlib received no successful GetProperty reply.
+                raise WindowReadError('Cannot read qualification window title')
             if status != 0:
                 raise RuntimeError('Cannot read qualification window title')
             if actual.value:
@@ -237,10 +381,10 @@ class Display:
             raise RuntimeError('Qualification window dimensions are out of bounds')
         value = self.x.XGetImage(self.display, window, 0, 0, attrs.width, attrs.height,
                                 c.c_ulong(-1).value, 2)
-        self.synchronize()
-        if not value:
-            raise RuntimeError('Cannot capture the qualification window')
         try:
+            self.synchronize()
+            if not value:
+                raise RuntimeError('Cannot capture the qualification window')
             masks = [value.contents.red_mask, value.contents.green_mask, value.contents.blue_mask]
             if any(mask == 0 for mask in masks):
                 raise RuntimeError('Unsupported qualification image format')
@@ -263,7 +407,8 @@ class Display:
                         screenshot_sha256=hashlib.sha256(data).hexdigest(),
                         width=attrs.width, height=attrs.height)
         finally:
-            self.x.XDestroyImage(value)
+            if value:
+                self.x.XDestroyImage(value)
 
     def prepare_keyboard(self, record):
         # Xwayland can accept the first XTest pair without delivering it while
@@ -324,12 +469,17 @@ class Display:
             self.x.XDestroyWindow(self.display, window)
             self.synchronize()
 
-    def action(self, title, action, record, *, extra_buttons=2):
+    def action(self, title, action, record, *, extra_buttons=2, invocation=None):
+        # Only the multi-instance adapter owns the complete request and response.
+        # Its mutable phase survives an exception even before any window is found.
+        tracking = invocation if invocation is not None else {}
+        tracking['phase'] = 'window-lookup'
         window = self.wait_window(title)
-        event = {'monotonic_ns': time.monotonic_ns(), 'window': window, 'title': title,
-                 'action': action, 'real_window': True, 'human_gesture': False}
-        with Path(record).open('a') as stream:
-            stream.write(json.dumps(event) + '\n')
+        tracking['phase'] = 'action-record'
+        identity = {'invocation': tracking['id']} if invocation is not None else {}
+        record_event(record, event='input-action', window=window, title=title,
+                     action=action, real_window=True, human_gesture=False, **identity)
+        tracking['phase'] = 'action-send'
         if action == 'window-close':
             value = Event()
             value.client.type, value.client.display, value.client.window = 33, self.display, window
@@ -378,7 +528,9 @@ class Display:
             key(symbol, 1)
             key(symbol, 0)
         self.x.XFlush(self.display)
+        tracking['phase'] = 'action-sync'
         self.synchronize()
+        return window
 
     def close(self):
         try:
@@ -404,29 +556,23 @@ class Session:
                               '<auth>EXTERNAL</auth><policy context="default"><allow own="*"/>'
                               '<allow send_destination="*"/><allow receive_sender="*"/>'
                               '</policy></busconfig>')
-            with (root / 'events-bus.log').open('wb') as log:
+            log = (root / 'events-bus.log').open('wb')
+            with startup_cleanup(log.close, 'private D-Bus log'):
                 bus = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file=' + str(config),
                                         '--print-address=1'], stdout=subprocess.PIPE, stderr=log)
-            self.children.append(bus)
-            if not select.select([bus.stdout], [], [], 10)[0]:
-                raise RuntimeError('Private D-Bus readiness timeout')
-            address = bus.stdout.readline().decode().strip()
-            if not address.startswith('unix:'):
-                raise RuntimeError('Invalid private D-Bus address')
+                self.children.append(bus)
+                with startup_cleanup(bus.stdout.close, 'private D-Bus readiness pipe'):
+                    address = read_bus_address(bus.stdout.fileno())
             read_fd, write_fd = os.pipe()
-            try:
-                with (root / 'events-xwayland.log').open('wb') as log:
-                    server = subprocess.Popen(['Xwayland', '-rootless', '-noreset', '-nolisten', 'tcp',
-                                               '-displayfd', str(write_fd)], pass_fds=(write_fd,),
-                                              stdout=log, stderr=log)
-                self.children.append(server)
-                os.close(write_fd)
-                write_fd = None
+            with startup_cleanup(lambda: os.close(read_fd), 'Xwayland readiness reader'):
+                with startup_cleanup(lambda: os.close(write_fd), 'Xwayland readiness writer'):
+                    log = (root / 'events-xwayland.log').open('wb')
+                    with startup_cleanup(log.close, 'private Xwayland log'):
+                        server = subprocess.Popen(['Xwayland', '-rootless', '-noreset', '-nolisten', 'tcp',
+                                                   '-displayfd', str(write_fd)], pass_fds=(write_fd,),
+                                                  stdout=log, stderr=log)
+                        self.children.append(server)
                 number = read_display_number(read_fd)
-            finally:
-                os.close(read_fd)
-                if write_fd is not None:
-                    os.close(write_fd)
             self.env = dict(DISPLAY=':' + number.decode(), DBUS_SESSION_BUS_ADDRESS=address,
                             GDK_BACKEND='x11', GTK_USE_PORTAL='0', NO_AT_BRIDGE='1', GTK_A11Y='none',
                             FIXTURE_REAL_ZENITY=self.real_zenity,
@@ -434,8 +580,11 @@ class Session:
             os.environ['DISPLAY'] = self.env['DISPLAY']
             self.display = Display()
             self.display.prepare_keyboard(self.env['FIXTURE_X11_EVENTS'])
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException:
+                primary.add_note('Dedicated graphical fixture cleanup also failed')
             raise
 
     def progress_action(self, label, action):
@@ -459,7 +608,7 @@ class Session:
                 try:
                     self.display.close()
                 except Exception as error:
-                    failures.append(error)
+                    failures.append(('display close', error))
                 self.display = None
             for process in reversed(self.children):
                 try:
@@ -467,26 +616,77 @@ class Session:
                         process.terminate()
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired as error:
-                    failures.append(error)
+                    failures.append(('child wait', error))
                     # Only our unreaped direct fixture child is eligible for
                     # rescue; its timeout remains a failing qualification.
-                    with (self.root / 'fixture-cleanup.jsonl').open('a') as stream:
-                        stream.write(json.dumps({'monotonic_ns': time.monotonic_ns(),
-                                                 'event': 'timeout-before-fixture-rescue'}) + '\n')
+                    try:
+                        with (self.root / 'fixture-cleanup.jsonl').open('a') as stream:
+                            stream.write(json.dumps({'monotonic_ns': time.monotonic_ns(),
+                                                     'event': 'timeout-before-fixture-rescue'}) + '\n')
+                    except Exception as record_error:
+                        failures.append(('rescue evidence', record_error))
                     try:
                         process.kill()
                         process.wait(timeout=10)
                     except Exception as rescue_error:
-                        failures.append(rescue_error)
+                        failures.append(('child rescue', rescue_error))
                 except Exception as error:
-                    failures.append(error)
+                    failures.append(('child stop', error))
         finally:
             if self.original_display is None:
                 os.environ.pop('DISPLAY', None)
             else:
                 os.environ['DISPLAY'] = self.original_display
         if failures:
-            raise RuntimeError('Dedicated graphical fixture cleanup failed') from failures[0]
+            failure = RuntimeError('Dedicated graphical fixture cleanup failed')
+            for phase, _error in failures[1:]:
+                failure.add_note('Secondary graphical cleanup failure during ' + phase)
+            raise failure from failures[0][1]
+
+
+def close_multi_dialog(display, process):
+    """Release the owned X connection, direct Popen child and response pipe."""
+    failures = []
+    if display is not None:
+        try:
+            display.close()
+        except BaseException as error:
+            failures.append(('display-close', error))
+    if process is None:
+        return failures
+    try:
+        running = process.poll() is None
+    except BaseException as error:
+        failures.append(('child-poll', error))
+        running = None
+    if running:
+        try:
+            process.terminate()
+        except BaseException as error:
+            failures.append(('child-terminate', error))
+    # An uncertain poll authorizes a bounded wait. Only a timeout waiting on
+    # this direct child establishes the need for a kill and a final reap.
+    if running is not False:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired as error:
+            failures.append(('child-wait', error))
+            try:
+                process.kill()
+            except BaseException as kill_error:
+                failures.append(('child-kill', kill_error))
+            try:
+                process.wait(timeout=10)
+            except BaseException as wait_error:
+                failures.append(('child-final-wait', wait_error))
+        except BaseException as error:
+            failures.append(('child-wait', error))
+    try:
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+    except BaseException as error:
+        failures.append(('stdout-close', error))
+    return failures
 
 
 def dialog(args):
@@ -511,50 +711,84 @@ def dialog(args):
     title = f'qualification:{label}:{kind}'
     args = [arg for arg in args if not arg.startswith('--title=')] + ['--title=' + title]
     command = [os.environ['FIXTURE_REAL_ZENITY'], *args]
-    if kind == 'progress':
-        os.execv(command[0], command)
+    invocation = {'id': secrets.token_hex(16), 'phase': 'request-record'}
+    common = dict(title=title, invocation=invocation['id'])
     action = 'new-download' if kind == 'question' and label == 'new-download' else 'window-close'
     if label == 'entry-cancel' and kind == 'entry':
         action = 'cancel'
-    process = subprocess.Popen(command, stdout=subprocess.PIPE)
+    process = None
     display = None
+    primary_error = None
     try:
+        if kind == 'progress':
+            # exec transfers ownership of the dialog. Its later progress gesture
+            # comes from the coordinator and carries no invented response here.
+            record_event(record, event='dialog-exec-request', **common)
+            invocation['phase'] = 'progress-exec'
+            os.execv(command[0], command)
+        record_event(record, event='dialog-request', action=action, **common)
+        invocation['phase'] = 'child-launch'
+        process = subprocess.Popen(command, stdout=subprocess.PIPE)
+        invocation['phase'] = 'display-open'
         display = Display()
-        display.action(title, action, record,
-                       extra_buttons=sum(arg.startswith('--extra-button=') for arg in args))
+        window = display.action(title, action, record, invocation=invocation,
+                                extra_buttons=sum(arg.startswith('--extra-button=') for arg in args))
+        invocation['phase'] = 'action-complete-record'
+        record_event(record, event='dialog-action-complete', action=action, window=window, **common)
+        invocation['phase'] = 'response-wait'
         output, _ = process.communicate(timeout=10)
-        with Path(record).open('a') as stream:
-            stream.write(json.dumps({'monotonic_ns': time.monotonic_ns(), 'title': title,
-                                     'event': 'dialog-result', 'status': process.returncode,
-                                     'selected_new_download': output.strip() == b'New download'}) + '\n')
+        invocation['phase'] = 'response-record'
+        record_event(record, event='dialog-result', status=process.returncode,
+                     selected_new_download=output.strip() == b'New download', **common)
         if action == 'new-download':
+            invocation['phase'] = 'selection-check'
             if output.strip() != b'New download':
-                raise AssertionError(f'Injected completion action did not select New download: {output!r}')
+                raise AssertionError('Injected completion action did not select New download')
+            invocation['phase'] = 'selection-marker'
             new_marker.write_text('real New download button selected\n')
+        invocation['phase'] = 'response-output'
         sys.stdout.buffer.write(output)
         return process.returncode
-    except BaseException:
-        # Record failure before rescue. A broken injector must never become
-        # Zenity's ordinary Cancel status and produce a passing GUI outcome.
-        with Path(record).open('a') as stream:
-            stream.write(json.dumps({'monotonic_ns': time.monotonic_ns(), 'title': title,
-                                     'event': 'adapter-failed-before-rescue'}) + '\n')
+    except BaseException as first:
+        primary_error = first
+        record_adapter_failure(record, first, phase=invocation['phase'], **common)
         raise
     finally:
+        failures = close_multi_dialog(display, process)
+        if failures:
+            error = primary_error if primary_error is not None else failures[0][1]
+            secondary = failures if primary_error is not None else failures[1:]
+            for phase, _cause in secondary:
+                error.add_note('Secondary graphical adapter cleanup failure during ' + phase)
+            try:
+                record_event(record, event='adapter-cleanup-failed',
+                             phases=[phase for phase, _cause in failures], **common)
+            except BaseException:
+                error.add_note('Could not record the private graphical adapter cleanup failure')
+            if primary_error is None:
+                raise error
+        elif primary_error is None and process is not None:
+            # A response alone cannot certify that the X connection, child and
+            # pipe were released. Only the successful owner publishes this.
+            record_event(record, event='adapter-completed', **common)
+
+
+def stop_adapter_child(process):
+    if process.poll() is None:
+        process.terminate()
         try:
-            if display is not None:
-                display.close()
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=10)
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
 
 
 def autonomous_dialog(args):
+    with ExitStack() as cleanup:
+        return drive_autonomous_dialog(args, cleanup)
+
+
+def drive_autonomous_dialog(args, cleanup):
     """Drive real outcome dialogs; fixture request selections are explicit data."""
     label = os.environ['FIXTURE_LABEL']
     if not re.fullmatch(r'[A-Za-z0-9_-]+', label):
@@ -609,9 +843,24 @@ def autonomous_dialog(args):
             common['displayed_path_sha256'] = hashlib.sha256(os.fsencode(expected)).hexdigest()
         process = subprocess.Popen(command, stdin=subprocess.PIPE if kind == 'progress' else None,
                                    stdout=subprocess.PIPE)
-        old_handlers = {number: signal.signal(number, forward_signal)
-                        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+
+        def restore_handler(number):
+            if number in old_handlers:
+                signal.signal(number, old_handlers[number])
+
+        watched_signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+        for number in reversed(watched_signals):
+            cleanup.enter_context(startup_cleanup(partial(restore_handler, number), number.name + ' handler'))
+        # The child is stopped or reaped before releasing its two parent pipe ends.
+        for name, stream in (('stdout', process.stdout), ('stdin', process.stdin)):
+            if stream is not None:
+                cleanup.enter_context(startup_cleanup(stream.close, 'dialog ' + name))
+        rejected_progress = cleanup.enter_context(ExitStack())
+        cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'dialog child'))
+        for number in watched_signals:
+            old_handlers[number] = signal.signal(number, forward_signal)
         display = Display()
+        cleanup.enter_context(startup_cleanup(display.close, 'dedicated adapter display'))
         display.wait_window(title)
         # A mapped window can precede GTK's first paint. This bounded readiness
         # pause does not retry an action or extend its ten-second result budget.
@@ -656,6 +905,10 @@ def autonomous_dialog(args):
                             process.stdin.flush()
                         except BrokenPipeError:
                             process.wait(timeout=10)
+                            # Buffered close would retry the same rejected frame. Once collected,
+                            # release the raw pipe before closing its buffered owner.
+                            rejected_progress.enter_context(startup_cleanup(
+                                process.stdin.raw.close, 'rejected progress pipe'))
                             break
                     if re.fullmatch(rb'[0-9]{1,3}', line):
                         value = int(line)
@@ -695,34 +948,25 @@ def autonomous_dialog(args):
     except DialogSignal as stopped:
         record_event(record, event='dialog-signal', signal=stopped.number, **common)
         return 128 + stopped.number
-    except BaseException:
-        record_event(record, event='adapter-failed-before-rescue', **common)
+    except BaseException as first:
+        record_adapter_failure(record, first, **common)
         raise
-    finally:
-        try:
-            if display is not None:
-                display.close()
-        finally:
-            try:
-                if process is not None and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=10)
-            finally:
-                for number, handler in old_handlers.items():
-                    signal.signal(number, handler)
 
 
 def autonomous_open_folder(args):
+    with ExitStack() as cleanup:
+        return drive_autonomous_open_folder(args, cleanup)
+
+
+def drive_autonomous_open_folder(args, cleanup):
     """Open the exact selected synthetic directory on the private display/bus."""
     record = os.environ['FIXTURE_X11_EVENTS']
     label = os.environ['FIXTURE_LABEL']
     title = f'qualification:{label}:folder'
     display = None
     process = None
+    phase = 'destination'
+    quit_status = None
     manager = shutil.which('nautilus')
     try:
         expected = Path(os.environ['FIXTURE_OUTPUT'])
@@ -730,10 +974,15 @@ def autonomous_open_folder(args):
             raise AssertionError('Open folder did not name the exact selected directory')
         if not manager:
             raise RuntimeError('Autonomous Open folder requires Nautilus')
+        phase = 'viewer-launch'
         process = subprocess.Popen([manager, '--new-window', str(expected)],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'viewer child'))
+        phase = 'window-map'
         display = Display()
+        cleanup.enter_context(startup_cleanup(display.close, 'dedicated adapter display'))
         display.wait_window(expected.name)
+        phase = 'location-property'
         deadline = time.monotonic() + 10
         while True:
             remaining = deadline - time.monotonic()
@@ -760,17 +1009,21 @@ def autonomous_open_folder(args):
         if (location.scheme != 'file' or location.netloc or location.query or location.fragment
                 or unquote(location.path, errors='strict') != str(expected)):
             raise AssertionError('File manager did not navigate to the selected destination')
+        phase = 'location-capture'
         proof = display.capture(expected.name, record)
         record_event(record, event='folder-mapped', title=title, destination_exact=True,
                      location_property_exact=True,
                      destination_sha256=hashlib.sha256(os.fsencode(expected)).hexdigest(), **proof)
+        phase = 'gui-release'
         release = Path(record).parent / f'{label}.viewer-release'
         deadline = time.monotonic() + 10
         while not release.exists():
             if process.poll() is not None or time.monotonic() >= deadline:
                 raise AssertionError('Folder viewer did not survive until the GUI exit observation')
             time.sleep(.02)
+        phase = 'window-close-x11'
         display.action(expected.name, 'window-close', record)
+        phase = 'window-disappearance'
         deadline = time.monotonic() + 10
         while any(row['title'] == expected.name for row in display.mapped_windows()):
             if time.monotonic() >= deadline:
@@ -778,34 +1031,27 @@ def autonomous_open_folder(args):
             time.sleep(.02)
         # Nautilus may keep its private application alive after its last window.
         # This shutdown addresses only the service-free bus owned by this fixture.
-        quit_status = None
+        phase = 'quit-client'
         if process.poll() is None:
             quit_status = subprocess.run([manager, '--quit'], timeout=10,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        phase = 'primary-wait'
         process.wait(timeout=10)
+        phase = 'primary-status'
         if process.returncode != 0:
             raise AssertionError('Isolated file manager failed')
         # The remote --quit client can return 255 after delivering the request.
         # The owned primary's successful exit and absence of its window, rather
         # than that client's convention, are the actual viewer shutdown proof.
+        phase = 'close-receipt'
         record_event(record, event='folder-closed', title=title,
                      viewer_status=process.returncode, quit_client_status=quit_status)
         return 0
-    except BaseException:
-        record_event(record, event='adapter-failed-before-rescue', title=title)
+    except BaseException as first:
+        # Cleanup below can terminate or reap the viewer after this record.
+        record_adapter_failure(record, first, title=title, viewer_phase=phase,
+                               viewer_status=None if process is None else process.returncode, quit_client_status=quit_status)
         raise
-    finally:
-        try:
-            if display is not None:
-                display.close()
-        finally:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=10)
 
 
 if __name__ == '__main__':

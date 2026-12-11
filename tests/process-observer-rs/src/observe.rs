@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Kernel-bound group membership, memory inspections and nonterminal exit observations.
-use crate::linux::{Dir, EIO, Fault, PidEvent, PidFd, Result, Row, checked};
+use crate::linux::{
+    Dir, EIO, Fault, GroupStatRead, MembershipRead, PidEvent, PidFd, Result, Row, checked,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,34 +13,133 @@ const MEMORY_MAX: usize = 8 * 1024 * 1024;
 pub fn snapshot(root: &Dir) -> Result<Census> {
     let mut rows = Census::new();
     for pid in root.ids()? {
-        match stat(root, pid, None) {
-            Ok(row) => {
-                rows.insert(pid, row);
-            }
-            Err(e) if e.vanished() => {
-                // A stale stat read is not an absence proof. Resolve the numeric
-                // entry once, without replacing the missing observation.
-                match root.id(pid, "group_open") {
-                    Err(gone) if gone.vanished() => (),
-                    Ok(dir) => {
-                        let _ = dir.close();
-                        return Err(e.at(pid, pid, 0));
-                    }
-                    Err(_) => return Err(e.at(pid, pid, 0)),
-                }
-            }
-            Err(e) => return Err(e.at(pid, pid, 0)),
+        let row = snapshot_row(
+            pid,
+            read_stat(root, pid, None, |dir| dir.read_row(Some(pid))),
+            || root.id(pid, "group_open").and_then(Dir::close),
+        )?;
+        if let Some(row) = row {
+            rows.insert(pid, row);
         }
     }
     if !rows.contains_key(&std::process::id()) {
-        return Err(Fault::new("inventory", EIO));
+        return Err(Fault::new("inventory_incomplete", EIO));
     }
     Ok(rows)
 }
+// A missing read is confirmed only by a clean second disappearance. A
+// successful reopen still means that the original observation is missing.
+fn confirm_disappearance(mut first: Fault, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+    if first.vanished() {
+        match confirm() {
+            Err(second) if second.vanished() => return Ok(()),
+            Err(second) => first.secondary_close |= second.secondary_close || second.op == "close",
+            Ok(()) => (),
+        }
+    }
+    Err(first)
+}
+
+// Only a positive exit observation on the bound parent's pidfd excuses a
+// missing child inventory. A failed repoll cannot replace that inventory fault.
+fn descendant_inventory(
+    children: Result<BTreeSet<u32>>,
+    exited: impl FnOnce() -> Result<bool>,
+) -> Result<Option<BTreeSet<u32>>> {
+    match children {
+        Ok(candidates) => Ok(Some(candidates)),
+        Err(mut first) if first.vanished() => match exited() {
+            Ok(true) => Ok(None),
+            Ok(false) => Err(first),
+            Err(later) => {
+                first.descendant_repoll_errno = Some(later.errno);
+                Err(first)
+            }
+        },
+        Err(first) => Err(first),
+    }
+}
+
+// Only a successful second census can confirm removal. Once bound, a candidate
+// owns both its procfs directory and pidfd until admission or checked release.
+fn confirm_leaf_member<T>(
+    candidate: Result<T>,
+    present: impl FnOnce() -> Result<bool>,
+    release: impl FnOnce(T) -> Result<()>,
+) -> Result<Option<T>> {
+    match candidate {
+        Ok(group) => match present() {
+            Ok(true) => Ok(Some(group)),
+            Ok(false) => release(group).map(|()| None),
+            Err(mut read) => {
+                let released = release(group);
+                read.membership = Some(MembershipRead::from_fault(
+                    "confirm-bound",
+                    &read,
+                    released.as_ref().err(),
+                ));
+                checked(Err(read), released)
+            }
+        },
+        Err(mut first) if first.vanished() => match present() {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(first),
+            Err(read) => {
+                first.membership = Some(MembershipRead::from_fault("confirm-missing", &read, None));
+                first.secondary_close |= read.secondary_close || read.op == "close";
+                Err(first)
+            }
+        },
+        Err(first) => Err(first),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_leaf_member(root: &Dir, pid: u32, before_read: impl Fn()) -> Result<()> {
+    Group::leaf_member(root, pid, |dir, candidate, read| {
+        before_read();
+        dir.registered_row(candidate, read)
+    })
+    .and_then(Group::close)
+}
+
+// A bound group transfers to the session only on a positive admission.
+fn retain_bound_group<T>(
+    candidate: T,
+    authorized: Result<bool>,
+    release: impl FnOnce(T) -> Result<()>,
+) -> Result<Option<T>> {
+    match authorized {
+        Ok(true) => Ok(Some(candidate)),
+        other => checked(other.map(|_| None), release(candidate)),
+    }
+}
+
+fn snapshot_row(
+    pid: u32,
+    row: Result<Row>,
+    reopen: impl FnOnce() -> Result<()>,
+) -> Result<Option<Row>> {
+    match row {
+        Ok(row) => Ok(Some(row)),
+        Err(first) => confirm_disappearance(first, reopen)
+            .map(|()| None)
+            .map_err(|e| e.at(pid, pid, 0)),
+    }
+}
+
 pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
+    read_stat(root, pid, tid, Dir::row)
+}
+fn read_stat(
+    root: &Dir,
+    pid: u32,
+    tid: Option<u32>,
+    leader: impl FnOnce(&Dir) -> Result<Row>,
+) -> Result<Row> {
     let group = root.id(pid, "group_open")?;
     let r = match tid {
-        None => group.row(),
+        None => leader(&group),
         Some(tid) => (|| {
             let tasks = group.dir(c"task", "inventory")?;
             let result = (|| {
@@ -57,15 +158,21 @@ pub fn stat(root: &Dir, pid: u32, tid: Option<u32>) -> Result<Row> {
     })
 }
 #[derive(Clone, Copy)]
+pub struct EngineQuery<'a> {
+    pub script: &'a [u8],
+    pub admitted: Option<&'a [u8]>,
+}
+#[derive(Clone, Copy)]
 enum Field<'a> {
     Marker(&'a [u8]),
-    Arguments,
+    Arguments(&'a Cell<bool>, Option<EngineQuery<'a>>),
 }
 
 #[derive(Debug)]
 struct Seen {
     found: bool,
     external: bool,
+    result_match: Option<bool>,
 }
 
 impl Field<'_> {
@@ -78,20 +185,74 @@ impl Field<'_> {
                     && bytes
                         .split(|b| *b == 0)
                         .any(|item| item == b"YTDLP_QUALIFICATION_EXTERNAL=1");
-                Ok(Seen { found, external })
-            }
-            Self::Arguments => {
-                let bytes = dir.read(c"cmdline", "cmdline_open", "cmdline_read", MEMORY_MAX)?;
                 Ok(Seen {
-                    found: bytes.windows(7).any(|v| v.eq_ignore_ascii_case(b"http://"))
-                        || bytes
-                            .windows(8)
-                            .any(|v| v.eq_ignore_ascii_case(b"https://")),
-                    external: false,
+                    found,
+                    external,
+                    result_match: None,
                 })
+            }
+            Self::Arguments(positive, engine) => {
+                // The common case fits this first buffer. A short read still
+                // requires a real EOF, even if the bound process has exited.
+                let mut bytes = Vec::with_capacity(4096);
+                let result = dir.cmdline(&mut bytes, MEMORY_MAX);
+                observe_arguments(&bytes, result, positive, engine)
             }
         }
     }
+}
+
+// A prefix can establish exposure. Only a complete read establishes its absence.
+fn observe_arguments(
+    bytes: &[u8],
+    result: Result<()>,
+    positive: &Cell<bool>,
+    engine: Option<EngineQuery<'_>>,
+) -> Result<Seen> {
+    let found = bytes.windows(7).any(|v| v.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .windows(8)
+            .any(|v| v.eq_ignore_ascii_case(b"https://"));
+    positive.set(positive.get() || found);
+    result?;
+    // The GUI starts the script as a Bash session leader. Its setsid wrapper
+    // carries all of the future command's arguments before exec as well.
+    let result_match = match engine {
+        Some(query) => engine_result(bytes, query)?,
+        None => None,
+    };
+    Ok(Seen {
+        found,
+        external: false,
+        result_match,
+    })
+}
+
+// The fixed prefix is assembled by the GUI before any profile-specific options.
+// An incomplete read or a missing operand cannot authenticate a publication.
+fn engine_result(bytes: &[u8], query: EngineQuery<'_>) -> Result<Option<bool>> {
+    let mut argv = bytes.split(|&v| v == 0);
+    if !matches!(argv.next(), Some(b"bash" | b"/usr/bin/bash" | b"/bin/bash"))
+        || argv.next() != Some(query.script)
+        || argv.next() != Some(b"--output-dir")
+        || !argv.next().is_some_and(|v| !v.is_empty())
+        || argv.next() != Some(b"--machine-progress")
+        || argv.next() != Some(b"--result-file")
+    {
+        return Ok(None);
+    }
+    let operand = argv
+        .next()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Fault::new("result_argv", EIO))?;
+    if !bytes.ends_with(&[0])
+        || argv.next() != Some(b"--url-file")
+        || !argv.next().is_some_and(|v| !v.is_empty())
+        || argv.any(|v| v == b"--result-file")
+    {
+        return Err(Fault::new("result_argv", EIO));
+    }
+    Ok(Some(query.admitted == Some(operand)))
 }
 
 // Only a disappearance at the named operation may use an authenticated
@@ -118,7 +279,14 @@ fn recheck<T>(
     }
     match read() {
         Ok(value) => Ok(Some(value)),
-        Err(e) if eligible(&e) && ended() == Ok(true) => Ok(None),
+        Err(e) if eligible(&e) => match ended() {
+            Ok(true) => Ok(None),
+            Ok(false) => Err(first),
+            Err(last) => {
+                first.secondary_close |= last.secondary_close || last.op == "close";
+                Err(first)
+            }
+        },
         Err(e) => {
             first.secondary_close |= e.secondary_close || e.op == "close";
             Err(first)
@@ -132,6 +300,7 @@ struct Group {
     key: Identity,
     source: &'static str,
     external: bool,
+    url_observed: Cell<bool>,
 }
 #[derive(Clone, Copy)]
 enum State {
@@ -144,17 +313,40 @@ enum State {
 impl Group {
     fn bind(root: &Dir, row: Row, source: &'static str) -> Result<Self> {
         let dir = root.id(row.pid, "group_open")?;
-        Self::from_dir(dir, row, source)
+        Self::from_dir(dir, row, source, |dir, _| dir.row(), Self::release_fds)
     }
-    fn from_dir(dir: Dir, row: Row, source: &'static str) -> Result<Self> {
-        let before = dir.row()?;
-        if row.start != before.start || row.pid != before.pid {
-            return Err(Fault::new("identity", EIO));
-        }
-        let fd = PidFd::bind(row.pid, false)?;
-        let after = dir.row()?;
-        if row.start != after.start || row.pid != after.pid {
-            return Err(Fault::new("identity", EIO));
+    fn leaf_member(
+        root: &Dir,
+        pid: u32,
+        row_for_pid: impl Fn(&Dir, u32, GroupStatRead) -> Result<Row>,
+    ) -> Result<Self> {
+        // The original three reads retain their order and the expected numeric PID.
+        let read = |dir: &Dir, stage| row_for_pid(dir, pid, stage);
+        let row = read_stat(root, pid, None, |dir| read(dir, GroupStatRead::Initial))?;
+        let dir = root.id(pid, "group_open")?;
+        Self::from_dir(dir, row, "registered", read, Self::release_fds)
+    }
+    fn from_dir(
+        dir: Dir,
+        row: Row,
+        source: &'static str,
+        read: impl Fn(&Dir, GroupStatRead) -> Result<Row>,
+        release: impl FnOnce(Dir, Option<PidFd>) -> Result<()>,
+    ) -> Result<Self> {
+        let confirm = |stage| {
+            let sampled = read(&dir, stage)?;
+            if (row.pid, row.start) != (sampled.pid, sampled.start) {
+                return Err(Fault::new("identity", EIO));
+            }
+            Ok(())
+        };
+        let fd =
+            match confirm(GroupStatRead::BeforePidfd).and_then(|()| PidFd::bind(row.pid, false)) {
+                Ok(fd) => fd,
+                Err(first) => return checked(Err(first), release(dir, None)),
+            };
+        if let Err(first) = confirm(GroupStatRead::AfterPidfd) {
+            return checked(Err(first), release(dir, Some(fd)));
         }
         Ok(Self {
             dir,
@@ -162,6 +354,7 @@ impl Group {
             key: (row.pid, row.start),
             source,
             external: false,
+            url_observed: Cell::new(false),
         })
     }
     fn row(&self) -> Result<Row> {
@@ -180,8 +373,11 @@ impl Group {
             PidEvent::HungUp => Some(State::Gone),
         })
     }
+    fn release_fds(dir: Dir, fd: Option<PidFd>) -> Result<()> {
+        checked(dir.close(), fd.map_or(Ok(()), PidFd::close))
+    }
     fn close(self) -> Result<()> {
-        checked(self.dir.close(), self.fd.close())
+        Self::release_fds(self.dir, Some(self.fd))
     }
 
     fn children(&self) -> Result<BTreeSet<u32>> {
@@ -219,6 +415,7 @@ impl Group {
         sampled: Row,
         thread: Option<&PidFd>,
         retried: &Cell<bool>,
+        result_engine: Option<EngineQuery<'_>>,
     ) -> Result<Option<Seen>> {
         if first.op != "cmdline_open"
             || (thread.is_none() && self.key != (sampled.pid, sampled.start))
@@ -247,7 +444,7 @@ impl Group {
             if thread.is_some() {
                 task.thread_membership(self.key.0, sampled.pid)?;
             }
-            Field::Arguments.read(task)
+            Field::Arguments(&self.url_observed, result_engine).read(task)
         };
         recheck(
             first,
@@ -260,6 +457,26 @@ impl Group {
 
     fn inspect(
         &self,
+        result_engine: Option<EngineQuery<'_>>,
+        field: impl FnMut(&Dir) -> Result<Seen>,
+    ) -> Result<(State, Option<Seen>, bool)> {
+        self.inspect_with_leader_row(result_engine, || self.row(), true, field)
+    }
+
+    fn inspect_marker(&self, marker: &[u8]) -> Result<(State, Option<Seen>, bool)> {
+        self.inspect_with_leader_row(
+            None,
+            || self.row(),
+            false,
+            |dir| Field::Marker(marker).read(dir),
+        )
+    }
+
+    fn inspect_with_leader_row(
+        &self,
+        result_engine: Option<EngineQuery<'_>>,
+        mut leader_row: impl FnMut() -> Result<Row>,
+        check_leader_before_open: bool,
         mut field: impl FnMut(&Dir) -> Result<Seen>,
     ) -> Result<(State, Option<Seen>, bool)> {
         if let Some(state) = self.exit_state()? {
@@ -269,14 +486,27 @@ impl Group {
         let retried = Cell::new(false);
         let mut observe = |missed: &mut Option<Fault>| {
             self.inspect_live(
+                leader_row()?,
+                check_leader_before_open,
                 |dir: &Dir, row: Row, fd: Option<&PidFd>| -> Result<Option<Seen>> {
                     match field(dir) {
                         Ok(seen) => Ok(Some(seen)),
                         Err(e) => {
                             let mut e = e.at(self.key.0, row.pid, self.key.1);
                             e.task_start = row.start;
-                            let available =
-                                self.after_open_error(e.clone(), dir, row, fd, &retried)?;
+                            if let Some(read) = &mut e.cmdline {
+                                // Diagnostic only: this poll cannot turn failed argv into EOF.
+                                read.record_sample(row);
+                                read.pidfd = fd.unwrap_or(&self.fd).event().ok();
+                            }
+                            let available = self.after_open_error(
+                                e.clone(),
+                                dir,
+                                row,
+                                fd,
+                                &retried,
+                                result_engine,
+                            )?;
                             if available.is_none() {
                                 missed.get_or_insert(e);
                             }
@@ -337,10 +567,16 @@ impl Group {
 
     fn inspect_live(
         &self,
+        mut row: Row,
+        check_leader_before_open: bool,
         mut read: impl FnMut(&Dir, Row, Option<&PidFd>) -> Result<Option<Seen>>,
     ) -> Result<(State, Option<Seen>)> {
-        let mut row = self.row()?;
         if !row.zombie() {
+            // The authenticated leader row can outlive the thread group. The
+            // same bound pidfd decides before starting an argv read.
+            if check_leader_before_open && let Some(state) = self.exit_state()? {
+                return Ok((state, None));
+            }
             if let Some(seen) = read(&self.dir, row, None)? {
                 return Ok((
                     if row.exiting() {
@@ -384,7 +620,7 @@ impl Group {
                         if fd.ready()? {
                             return Ok(None);
                         }
-                        read(&task, thread, Some(&fd))
+                        read(&task, current, Some(&fd))
                     })();
                     checked(result, fd.close())
                 })();
@@ -451,6 +687,41 @@ impl Session {
     pub(super) fn has_scoped_known(&self) -> bool {
         self.known.difference(&self.externals).next().is_some()
     }
+    pub fn cmdline_failure_json(&self) -> String {
+        let Some(fault) = self.failure.as_ref() else {
+            return "null".into();
+        };
+        let Some(read) = fault.cmdline.as_ref() else {
+            return "null".into();
+        };
+        let task = if fault.pid == fault.tid {
+            "leader"
+        } else {
+            "thread"
+        };
+        let state = match read.pidfd {
+            Some(PidEvent::Running) => "running",
+            Some(PidEvent::Exited) => "exited",
+            Some(PidEvent::HungUp) => "hung_up",
+            None => "unavailable",
+        };
+        // A legacy record can lack the authenticated row sampled before the read.
+        let sampled = read
+            .sampled
+            .map_or_else(String::new, |(task_state, exiting)| {
+                format!(
+                    ",\"sampled_state\":\"{}\",\"sampled_exiting\":{exiting}",
+                    char::from(task_state)
+                )
+            });
+        format!(
+            "{{\"attempt\":{},\"prefix_bytes\":{},\"task\":\"{task}\",\"pidfd\":\"{state}\"{sampled}}}",
+            read.attempt, read.prefix_bytes
+        )
+    }
+    pub fn url_findings_json(&self) -> String {
+        format!("[{}]", pairs(&self.leaks))
+    }
     pub fn known_json(&self) -> String {
         let scoped = self.known.difference(&self.externals).copied().collect();
         format!("[{}]", pairs(&scoped))
@@ -470,7 +741,31 @@ impl Session {
         if row.start != start || pid == 1 || pid == std::process::id() {
             return Ok(false);
         }
-        let mut g = Group::bind(root, row, "registered")?;
+        let group = Group::bind(root, row, "registered")?;
+        self.register_bound(root, group, admission, Group::close)
+    }
+    fn register_bound(
+        &mut self,
+        root: &Dir,
+        mut g: Group,
+        admission: &str,
+        release: impl FnOnce(Group) -> Result<()>,
+    ) -> Result<bool> {
+        let authorized = self.registration_allowed(root, &mut g, admission);
+        let Some(g) = retain_bound_group(g, authorized, release)? else {
+            return Ok(false);
+        };
+        if g.external {
+            self.externals.insert(g.key);
+        }
+        self.known.insert(g.key);
+        if let Some(old) = self.groups.insert(g.key.0, g) {
+            old.close()?;
+        }
+        Ok(true)
+    }
+    fn registration_allowed(&self, root: &Dir, g: &mut Group, admission: &str) -> Result<bool> {
+        let (pid, start) = g.key;
         let allowed = if admission == "CHILD" {
             let owner = stat(root, std::process::id(), None)?.parent;
             g.row()?.parent == owner
@@ -498,7 +793,7 @@ impl Session {
             yes && !g.fd.ready()?
         } else {
             let m = g
-                .inspect(|dir| Field::Marker(&self.marker).read(dir))
+                .inspect_marker(&self.marker)
                 .map_err(|e| {
                     let source = if self.known.contains(&g.key) {
                         "known_identity"
@@ -511,14 +806,6 @@ impl Session {
             g.external = self.allow_external && m.as_ref().is_some_and(|m| m.external);
             m.is_some_and(|m| m.found)
         };
-        if allowed {
-            self.known.insert(g.key);
-            if let Some(old) = self.groups.insert(pid, g) {
-                old.close()?;
-            }
-        } else {
-            g.close()?;
-        }
         Ok(allowed)
     }
     fn auth_parent(&self, g: &Group, row: Row) -> Result<bool> {
@@ -532,16 +819,23 @@ impl Session {
         Ok(current.parent == row.parent && !parent.fd.ready()?)
     }
     pub fn sample(&mut self, root: &Dir) -> Result<String> {
+        self.sample_for_engine(root, None)
+    }
+    pub fn sample_for_engine(
+        &mut self,
+        root: &Dir,
+        engine: Option<EngineQuery<'_>>,
+    ) -> Result<String> {
         if let Some(e) = &self.failure {
             return Err(e.clone());
         }
-        let result = self.collect(root);
+        let result = self.collect(root, engine);
         if let Err(e) = &result {
             self.failure = Some(e.clone());
         }
         result
     }
-    fn collect(&mut self, root: &Dir) -> Result<String> {
+    fn collect(&mut self, root: &Dir, engine: Option<EngineQuery<'_>>) -> Result<String> {
         let context = |mut e: Fault, pid, start, source, phase| {
             if e.pid == 0 {
                 e = e.at(pid, pid, start);
@@ -552,23 +846,24 @@ impl Session {
         // a private fixture barrier supplies additional candidate identities.
         let mut pending: Vec<u32> = self.groups.keys().copied().collect();
         if let Some(label) = &self.leaf {
-            for pid in members(label)? {
+            for pid in members(label).map_err(|mut read| {
+                read.membership = Some(MembershipRead::from_fault("enumerate", &read, None));
+                read
+            })? {
                 if self.groups.contains_key(&pid) {
                     continue;
                 }
-                let candidate =
-                    stat(root, pid, None).and_then(|r| Group::bind(root, r, "registered"));
-                match candidate {
-                    Ok(g) if members(label)?.contains(&pid) => {
-                        self.groups.insert(pid, g);
-                        pending.push(pid);
-                    }
-                    Ok(g) => g.close()?,
-                    Err(e)
-                        if e.vanished()
-                            && !e.secondary_close
-                            && !members(label)?.contains(&pid) => {}
-                    Err(e) => return Err(context(e, pid, 0, "registered", "attribution")),
+                let candidate = Group::leaf_member(root, pid, Dir::registered_row);
+                let start = candidate.as_ref().map_or(0, |g| g.key.1);
+                if let Some(group) = confirm_leaf_member(
+                    candidate,
+                    || Ok(members(label)?.contains(&pid)),
+                    Group::close,
+                )
+                .map_err(|e| context(e, pid, start, "registered", "attribution"))?
+                {
+                    self.groups.insert(pid, group);
+                    pending.push(pid);
                 }
             }
         } else {
@@ -581,10 +876,11 @@ impl Session {
                     continue;
                 }
                 let external = parent.external;
-                let candidates = match parent.children() {
-                    Err(e) if e.vanished() && !e.secondary_close && parent.fd.ready()? => continue,
-                    result => result
-                        .map_err(|e| context(e, pid, parent.key.1, parent.source, "attribution"))?,
+                let Some(candidates) =
+                    descendant_inventory(parent.children(), || parent.fd.ready())
+                        .map_err(|e| context(e, pid, parent.key.1, parent.source, "attribution"))?
+                else {
+                    continue;
                 };
                 for child in candidates {
                     if child == std::process::id() || self.groups.contains_key(&child) {
@@ -596,13 +892,9 @@ impl Session {
                             return Ok(None);
                         }
                         let mut group = Group::bind(root, row, "descendant")?;
-                        if self.auth_parent(&group, row)? {
-                            group.external = external;
-                            Ok(Some(group))
-                        } else {
-                            group.close()?;
-                            Ok(None)
-                        }
+                        let authorized = self.auth_parent(&group, row);
+                        group.external = external;
+                        retain_bound_group(group, authorized, Group::close)
                     })();
                     match bind {
                         Ok(Some(group)) => {
@@ -622,12 +914,14 @@ impl Session {
                 continue;
             }
             let report = g
-                .inspect(|dir| Field::Arguments.read(dir))
+                .inspect(engine, |dir| {
+                    Field::Arguments(&g.url_observed, engine).read(dir)
+                })
                 .map_err(|e| context(e, pid, g.key.1, g.source, "sample"));
-            if let Ok((_, seen, gap)) = &report {
-                if seen.as_ref().is_some_and(|seen| seen.found) {
-                    self.leaks.insert(g.key);
-                }
+            if g.url_observed.get() {
+                self.leaks.insert(g.key);
+            }
+            if let Ok((_, _, gap)) = &report {
                 self.argv_exit_gaps += u64::from(*gap);
             }
             reports.insert(pid, report);
@@ -652,6 +946,7 @@ impl Session {
         let mut live = Census::new();
         let mut zombies = Vec::new();
         let mut gone = Vec::new();
+        let mut engines = Vec::new();
         for (&pid, g) in &mut self.groups {
             if g.external {
                 self.externals.insert(g.key);
@@ -663,7 +958,14 @@ impl Session {
             let Some(report) = reports.remove(&pid) else {
                 continue;
             };
-            let (state, _, _) = report?;
+            let (state, seen, _) = report?;
+            if let State::Live(row) | State::Exiting(row) = state
+                && row.session == pid
+                && row.group == pid
+                && let Some(same) = seen.and_then(|s| s.result_match)
+            {
+                engines.push(format!("[{pid},{},{same}]", g.key.1));
+            }
             match state {
                 State::Live(row) | State::Exiting(row) | State::LeaderZombie(row) => {
                     live.insert(pid, row);
@@ -681,9 +983,12 @@ impl Session {
         } else {
             String::new()
         };
+        let candidates = engine.map_or_else(String::new, |_| {
+            format!(",\"result_candidates\":[{}]", engines.join(","))
+        });
         let now = crate::linux::monotonic()?;
         Ok(format!(
-            "{{\"monotonic_ns\":{now},\"live\":{{{}}},\"zombies\":{zombies:?},\"url_in_argv\":[{}],\"known\":[{}],\"external\":[{}]{coverage}}}",
+            "{{\"monotonic_ns\":{now},\"live\":{{{}}},\"zombies\":{zombies:?},\"url_in_argv\":[{}],\"known\":[{}],\"external\":[{}]{coverage}{candidates}}}",
             rows_json(&live),
             pairs(&self.leaks),
             pairs(&self.known),
@@ -695,7 +1000,7 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     let get = || -> Result<bool> {
         let row = stat(root, pid, None)?;
         let g = Group::bind(root, row, "registered")?;
-        let report = g.inspect(|dir| Field::Marker(marker).read(dir));
+        let report = g.inspect_marker(marker);
         let ok = checked(report, g.close())?;
         Ok(matches!(
             ok.0,
@@ -713,34 +1018,61 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     }
 }
 pub fn quiescent(root: &Dir, pid: u32, start: u64) -> Result<bool> {
-    let row = match stat(root, pid, None) {
+    quiescent_after_stat(
+        start,
+        stat(root, pid, None),
+        |row| Group::bind(root, row, "registered"),
+        || stat(root, pid, None),
+    )
+}
+
+fn quiescent_after_stat(
+    start: u64,
+    row: Result<Row>,
+    bind: impl FnOnce(Row) -> Result<Group>,
+    read_again: impl FnOnce() -> Result<Row>,
+) -> Result<bool> {
+    let row = match row {
         Err(e) if e.vanished() => return Ok(true),
         r => r?,
     };
     if row.start != start {
         return Ok(true);
     }
-    let g = match Group::bind(root, row, "registered") {
-        Err(e) if e.vanished() && stat(root, pid, None).is_err_and(|f| f.vanished()) => {
-            return Ok(true);
-        }
-        r => r?,
-    };
-    checked(g.fd.ready(), g.close())
+    match bind(row) {
+        Ok(g) => checked(g.fd.ready(), g.close()),
+        Err(first) => confirm_disappearance(first, || read_again().map(|_| ())).map(|()| true),
+    }
 }
 
 // Mounted by the native launcher from one delegated application leaf. The
 // qualification namespace exposes no other cgroup membership control.
 fn members(label: &str) -> Result<BTreeSet<u32>> {
-    let content = std::fs::read_to_string(format!("/qualification/trials/{label}/members"))
-        .map_err(|e| Fault::io("inventory", e))?;
-    content
-        .split_whitespace()
+    let mut file = std::fs::File::open(format!("/qualification/trials/{label}/members"))
+        .map_err(|e| Fault::io("members_open", e))?;
+    let mut bytes = Vec::new();
+    let read =
+        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| Fault::io("members_read", e));
+    let result = read.and_then(|_| parse_members(&bytes));
+    checked(result, crate::linux::finish(file.into()))
+}
+
+fn parse_members(bytes: &[u8]) -> Result<BTreeSet<u32>> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| Fault::new("members_utf8", EIO))?
+        .split_terminator('\n')
         .map(|word| {
-            word.parse::<u32>()
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| Fault::new("inventory", EIO))
+            if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Fault::new("members_integer", EIO));
+            }
+            let pid = word
+                .parse::<u32>()
+                .map_err(|_| Fault::new("members_integer", EIO))?;
+            if pid == 0 {
+                Err(Fault::new("members_zero", EIO))
+            } else {
+                Ok(pid)
+            }
         })
         .collect()
 }
@@ -749,18 +1081,581 @@ fn members(label: &str) -> Result<BTreeSet<u32>> {
 mod tests {
     use super::*;
     use crate::linux::{ENOENT, ESRCH};
-    use std::io::Read;
+    use std::io::{self, Read, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
-    fn fixture() -> (Dir, Group, Child) {
+    #[test]
+    fn descendant_inventory_repolls_only_clean_disappearances_and_keeps_the_first_fault() {
+        for children in [BTreeSet::new(), BTreeSet::from([17, 29])] {
+            let result = descendant_inventory(Ok(children.clone()), || panic!("unexpected repoll"));
+            assert_eq!(result, Ok(Some(children)));
+        }
+        let hard = Fault::new("inventory", EIO);
+        let close = Fault::new("close", ENOENT);
+        let missing = Fault::new("inventory", ENOENT);
+        let failed_release = checked::<()>(Err(missing), Err(close.clone())).unwrap_err();
+        for first in [hard, close, failed_release] {
+            let result = descendant_inventory(Err(first.clone()), || panic!("unexpected repoll"));
+            assert_eq!(result, Err(first));
+        }
+        for errno in [ENOENT, ESRCH] {
+            for poll in [Some(true), Some(false), None] {
+                let first = Fault::new("inventory", errno);
+                let mut expected = first.clone();
+                let calls = Cell::new(0);
+                let result = descendant_inventory(Err(first), || {
+                    calls.set(calls.get() + 1);
+                    poll.ok_or_else(|| Fault::new("poll", EIO))
+                });
+                assert_eq!(calls.get(), 1);
+                match poll {
+                    Some(true) => assert_eq!(result, Ok(None)),
+                    Some(false) => assert_eq!(result, Err(expected)),
+                    None => {
+                        expected.descendant_repoll_errno = Some(EIO);
+                        assert_eq!(result, Err(expected));
+                        let reply = crate::reply(&Err(result.unwrap_err()));
+                        crate::tests::assert_error_detail(
+                            &reply,
+                            "inventory",
+                            errno,
+                            Some(("descendant_repoll_errno", EIO)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn last_exit_check_keeps_the_first_fault_and_failed_cleanup() {
+        let first = Fault::new("cmdline_open", ENOENT);
+        let operations = ["cmdline_open", "stat"];
+        for second in [
+            Err(Fault::new("close", EIO)),
+            checked::<bool>(
+                Err(Fault::new("stat", ESRCH)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let calls = Cell::new(0);
+            let retried = Cell::new(false);
+            let error = recheck(
+                first.clone(),
+                &operations,
+                &retried,
+                || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        Ok(false)
+                    } else {
+                        second.clone()
+                    }
+                },
+                || Err::<(), _>(Fault::new("stat", ESRCH)),
+            )
+            .unwrap_err();
+            assert_eq!(calls.get(), 2);
+            assert!(retried.get());
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno), ("cmdline_open", ENOENT));
+            assert!(error.secondary_close);
+            assert!(!error.vanished());
+        }
+    }
+
+    #[test]
+    fn refused_group_binding_releases_only_acquired_owners_and_keeps_the_first_fault() {
+        let root = Dir::root().unwrap();
+        let pid = std::process::id();
+        let row = stat(&root, pid, None).unwrap();
+        for case in [
+            "first-read",
+            "first-identity",
+            "bind",
+            "last-read",
+            "last-identity",
+            "ok",
+        ] {
+            for close_fails in [false, true] {
+                let dir = root.id(pid, "group_open").unwrap();
+                let mut expected = row;
+                let late = matches!(case, "last-read" | "last-identity" | "ok");
+                if case == "bind" {
+                    // pidfd_open(0) cannot select a process.
+                    expected.pid = 0;
+                }
+                let reads = Cell::new(0);
+                let released = Cell::new(None);
+                let first_read = Fault::new("stat", ESRCH);
+                let result = Group::from_dir(
+                    dir,
+                    expected,
+                    "registered",
+                    |dir, _| {
+                        let step = reads.get() + 1;
+                        reads.set(step);
+                        let mut observed = dir.row()?;
+                        match (case, step) {
+                            ("first-read", 1) | ("last-read", 2) => return Err(first_read.clone()),
+                            ("first-identity", 1) => {
+                                observed.start = observed.start.wrapping_add(1)
+                            }
+                            ("last-identity", 2) => observed.pid ^= 1,
+                            ("bind", 1) => observed.pid = 0,
+                            _ => (),
+                        }
+                        Ok(observed)
+                    },
+                    |dir, fd| {
+                        assert_eq!(released.replace(Some(fd.is_some())), None);
+                        Group::release_fds(dir, fd).expect("close the owned fixture descriptors");
+                        if close_fails {
+                            Err(Fault::new("close", EIO))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(reads.get(), if late { 2 } else { 1 });
+                if case == "ok" {
+                    assert_eq!(released.get(), None);
+                    result.unwrap().close().unwrap();
+                    continue;
+                }
+                let first = result.err().expect("group admission should fail");
+                assert_eq!(released.get(), Some(late));
+                assert_eq!(first.secondary_close, close_fails);
+                match case {
+                    "first-read" | "last-read" => {
+                        assert_eq!(
+                            (first.op, first.errno, first.sequence),
+                            ("stat", ESRCH, first_read.sequence)
+                        );
+                        assert_eq!(first.vanished(), !close_fails);
+                    }
+                    "bind" => assert_eq!(
+                        (first.op, first.errno),
+                        ("pidfd_open", crate::linux::EINVAL)
+                    ),
+                    _ => assert_eq!((first.op, first.errno), ("identity", EIO)),
+                }
+            }
+        }
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn snapshot_refuses_a_close_error_while_confirming_absence() {
+        let pid = 17;
+        let first = Fault::new("stat", ESRCH);
+        let flagged = checked::<Row>(Err(first.clone()), Err(Fault::new("close", EIO)));
+        let error =
+            snapshot_row(pid, flagged, || panic!("failed cleanup cannot be retried")).unwrap_err();
+        assert_eq!(error.sequence, first.sequence);
+        assert_eq!((error.op, error.errno, error.pid), ("stat", ESRCH, pid));
+        assert!(error.secondary_close);
+
+        for confirmation in [
+            Err(Fault::new("close", EIO)),
+            Err(Fault::new("close", ENOENT)),
+            checked::<()>(
+                Err(Fault::new("group_open", ENOENT)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let first = Fault::new("stat", ESRCH);
+            let error = snapshot_row(pid, Err(first.clone()), || confirmation).unwrap_err();
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno, error.pid), ("stat", ESRCH, pid));
+            assert!(error.secondary_close);
+        }
+        assert_eq!(
+            snapshot_row(pid, Err(first), || Err(Fault::new("group_open", ENOENT))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn quiescence_refuses_a_close_error_while_confirming_absence() {
+        let row = Row {
+            pid: 17,
+            state: b'S',
+            parent: 1,
+            group: 17,
+            session: 17,
+            start: 42,
+            flags: 0,
+        };
+        let first = Fault::new("stat", ENOENT);
+        let flagged = checked::<Row>(Err(first.clone()), Err(Fault::new("close", EIO)));
+        let error = quiescent_after_stat(
+            row.start,
+            flagged,
+            |_| panic!("failed cleanup cannot bind"),
+            || panic!("failed cleanup cannot be retried"),
+        )
+        .unwrap_err();
+        assert_eq!(error.sequence, first.sequence);
+        assert!(error.secondary_close);
+
+        for second in [
+            Err(Fault::new("close", EIO)),
+            Err(Fault::new("close", ESRCH)),
+            checked::<Row>(
+                Err(Fault::new("stat", ESRCH)),
+                Err(Fault::new("close", EIO)),
+            ),
+        ] {
+            let first = Fault::new("pidfd_open", ENOENT);
+            let error = quiescent_after_stat(row.start, Ok(row), |_| Err(first.clone()), || second)
+                .unwrap_err();
+            assert_eq!(error.sequence, first.sequence);
+            assert_eq!((error.op, error.errno), ("pidfd_open", ENOENT));
+            assert!(error.secondary_close);
+        }
+        assert_eq!(
+            quiescent_after_stat(
+                row.start,
+                Ok(row),
+                |_| Err(first),
+                || Err(Fault::new("stat", ESRCH))
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn incomplete_argument_reads_keep_the_refusal_and_only_confirmed_exposure() {
+        use std::io::Cursor;
+        struct End {
+            calls: usize,
+            fault: bool,
+        }
+        impl Read for End {
+            fn read(&mut self, _block: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.fault {
+                    Err(io::Error::from_raw_os_error(ESRCH))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        for (prefix, fault, exposed, expected_attempt) in [
+            (b"fixture\0--flag\0".as_slice(), false, false, 0),
+            (b"".as_slice(), true, false, 1),
+            (b"fixture\0--f".as_slice(), true, false, 2),
+            (b"fixture\0httPs://".as_slice(), true, true, 2),
+        ] {
+            let positive = Cell::new(false);
+            let mut tail = End { calls: 0, fault };
+            let mut bytes = Vec::new();
+            let result = crate::linux::read_arguments(
+                &mut Cursor::new(prefix).chain(&mut tail),
+                &mut bytes,
+                MEMORY_MAX,
+            );
+            assert_eq!(tail.calls, 1, "required EOF or failure was never read");
+            assert_eq!(bytes, prefix);
+            let seen = observe_arguments(&bytes, result, &positive, None);
+            assert_eq!(positive.get(), exposed);
+            if fault {
+                let first = seen.unwrap_err();
+                assert_eq!((first.op, first.errno), ("cmdline_read", ESRCH));
+                let detail = first.cmdline.unwrap();
+                assert_eq!(
+                    (detail.attempt, detail.prefix_bytes),
+                    (expected_attempt, prefix.len())
+                );
+            } else {
+                assert!(!seen.unwrap().found);
+            }
+        }
+    }
+
+    #[test]
+    fn engine_projection_requires_complete_post_exec_arguments_and_preserves_positive_prefixes() {
+        let query = EngineQuery {
+            script: b"/scope/download-video.sh",
+            admitted: Some(b"/private/result.txt"),
+        };
+        let cmd = b"bash\0/scope/download-video.sh\0--output-dir\0/out\0--machine-progress\0--result-file\0/private/result.txt\0--url-file\0/in\0--mode\0video\0";
+        assert_eq!(engine_result(cmd, query).unwrap(), Some(true));
+        assert_eq!(
+            engine_result(
+                cmd,
+                EngineQuery {
+                    admitted: None,
+                    ..query
+                }
+            )
+            .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            engine_result(&[b"bash\0-c\0script\0".as_slice(), cmd].concat(), query).unwrap(),
+            None
+        );
+        assert_eq!(
+            engine_result(&cmd[..cmd.len() - 1], query).unwrap_err().op,
+            "result_argv"
+        );
+        assert_eq!(
+            engine_result(&[cmd.as_slice(), b"--result-file\0other\0"].concat(), query)
+                .unwrap_err()
+                .op,
+            "result_argv"
+        );
+        let partial = [cmd.as_slice(), b"https://fixture.invalid"].concat();
+        let positive = Cell::new(false);
+        let first = Fault::new("cmdline_read", ESRCH);
+        let refusal =
+            observe_arguments(&partial, Err(first.clone()), &positive, Some(query)).unwrap_err();
+        assert_eq!(refusal, first);
+        assert!(positive.get());
+    }
+
+    #[test]
+    fn cgroup_members_preserve_incomplete_observations() {
+        assert!(parse_members(b"").unwrap().is_empty());
+        assert_eq!(
+            parse_members(b"7\n81\n7\n").unwrap(),
+            BTreeSet::from([7, 81])
+        );
+        for (bytes, operation) in [
+            (b"9\n0\n".as_slice(), "members_zero"),
+            (b"9\n\xff", "members_utf8"),
+            (b"9\nx\n", "members_integer"),
+            (b" \n", "members_integer"),
+            (b"\n", "members_integer"),
+            (b"+9\n", "members_integer"),
+            (b"9\n4294967296", "members_integer"),
+        ] {
+            let fault = parse_members(bytes).unwrap_err();
+            assert_eq!((fault.op, fault.errno), (operation, EIO));
+        }
+    }
+
+    #[test]
+    fn leaf_binding_refusal_keeps_the_first_fault_and_recheck_cause() {
+        let first = Fault::new("group_open", ENOENT);
+        let samples = Cell::new(0);
+        let refusal = confirm_leaf_member::<()>(
+            Err(first.clone()),
+            || {
+                samples.set(samples.get() + 1);
+                checked(
+                    Err(Fault::new("members_zero", EIO)),
+                    Err(Fault::new("close", EIO)),
+                )
+            },
+            |_| panic!("failed binding acquired no group"),
+        )
+        .unwrap_err();
+        assert_eq!(samples.get(), 1);
+        assert_eq!(
+            (refusal.sequence, refusal.op, refusal.errno),
+            (first.sequence, "group_open", ENOENT)
+        );
+        assert!(refusal.secondary_close);
+        let detail = refusal.membership.as_ref().unwrap();
+        assert_eq!(
+            (detail.stage, detail.operation, detail.errno),
+            ("confirm-missing", "members_zero", EIO)
+        );
+        assert!(detail.read_close_failed);
+        assert_eq!(detail.release_errno, None);
+        assert!(!detail.both_releases_failed);
+
+        for present in [false, true] {
+            let samples = Cell::new(0);
+            let outcome = confirm_leaf_member::<()>(
+                Err(first.clone()),
+                || {
+                    samples.set(samples.get() + 1);
+                    Ok(present)
+                },
+                |_| panic!("failed binding acquired no group"),
+            );
+            assert_eq!(samples.get(), 1);
+            assert_eq!(
+                outcome,
+                if present {
+                    Err(first.clone())
+                } else {
+                    Ok(None)
+                }
+            );
+        }
+        let nontransient = Fault::new("identity", EIO);
+        let outcome = confirm_leaf_member::<()>(
+            Err(nontransient.clone()),
+            || panic!("a hard binding refusal must end the sample"),
+            |_| panic!("failed binding acquired no group"),
+        );
+        assert_eq!(outcome, Err(nontransient));
+    }
+
+    #[test]
+    fn leaf_binding_release_and_transfer_follow_the_second_census() {
+        for present in [false, true] {
+            let released = Cell::new(None);
+            let outcome = confirm_leaf_member(
+                Ok(71),
+                || Ok(present),
+                |group| {
+                    released.set(Some(group));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, present.then_some(71));
+            assert_eq!(released.get(), (!present).then_some(71));
+        }
+        let read = Fault::new("members_zero", EIO);
+        for failures in 0..=2 {
+            let released = Cell::new(0);
+            let result = confirm_leaf_member(
+                Ok(71),
+                || Err(read.clone()),
+                |group| {
+                    assert_eq!(group, 71);
+                    released.set(released.get() + 1);
+                    match failures {
+                        0 => Ok(()),
+                        1 => Err(Fault::new("close", crate::linux::EINVAL)),
+                        _ => checked(
+                            Err(Fault::new("close", crate::linux::EINVAL)),
+                            Err(Fault::new("close", EIO)),
+                        ),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(released.get(), 1);
+            assert_eq!(
+                (result.sequence, result.op, result.errno),
+                (read.sequence, "members_zero", EIO)
+            );
+            assert_eq!(result.secondary_close, failures > 0);
+            let detail = result.membership.as_ref().unwrap();
+            assert_eq!(
+                (detail.stage, detail.operation, detail.errno),
+                ("confirm-bound", "members_zero", EIO)
+            );
+            assert!(!detail.read_close_failed);
+            assert_eq!(
+                detail.release_errno,
+                (failures > 0).then_some(crate::linux::EINVAL)
+            );
+            assert_eq!(detail.both_releases_failed, failures == 2);
+        }
+    }
+
+    #[test]
+    fn descendant_authentication_collects_release_status() {
+        for authorized in [Ok(true), Ok(false), Err(Fault::new("stat", ENOENT))] {
+            for fail_close in [false, true] {
+                let releases = Cell::new(0);
+                let close_fault = Fault::new("close", EIO);
+                let result = retain_bound_group(17, authorized.clone(), |candidate| {
+                    assert_eq!(candidate, 17);
+                    releases.set(releases.get() + 1);
+                    if fail_close {
+                        Err(close_fault.clone())
+                    } else {
+                        Ok(())
+                    }
+                });
+                match authorized.as_ref() {
+                    Ok(true) => {
+                        assert_eq!(result.unwrap(), Some(17));
+                        assert_eq!(releases.get(), 0);
+                    }
+                    Ok(false) if !fail_close => assert_eq!(result.unwrap(), None),
+                    Ok(false) => assert_eq!(result.unwrap_err(), close_fault),
+                    Err(first) => {
+                        let found = result.unwrap_err();
+                        assert_eq!(found.sequence, first.sequence);
+                        assert_eq!((found.op, found.errno), (first.op, first.errno));
+                        assert_eq!(found.secondary_close, fail_close);
+                        assert_eq!(found.vanished(), !fail_close);
+                    }
+                }
+                if !matches!(authorized, Ok(true)) {
+                    assert_eq!(releases.get(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registration_releases_a_group_after_child_recheck_fails() {
+        for fail_close in [false, true] {
+            let (root, group, child) = fixture();
+            let key = group.key;
+            drop(child);
+            assert_eq!(group.fd.event().unwrap(), PidEvent::HungUp);
+
+            let mut session = Session::new(b"PRIVATE_REG_TEST=owned".to_vec(), false);
+            let mut releases = 0;
+            let error = session
+                .register_bound(&root, group, "CHILD", |candidate| {
+                    releases += 1;
+                    assert_eq!(candidate.key, key);
+                    candidate.close().unwrap();
+                    if fail_close {
+                        Err(Fault::new("close", EIO))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(releases, 1);
+            assert_eq!(error.op, "stat");
+            assert!(matches!(error.errno, ENOENT | ESRCH));
+            assert_eq!(error.secondary_close, fail_close);
+            assert!(session.groups.is_empty() && session.known.is_empty());
+            session.close().unwrap();
+            root.close().unwrap();
+        }
+    }
+
+    struct FixtureChild {
+        process: Child,
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            // Only a waitable child that is still running may receive a signal.
+            // On a wait error, release the private input gate and preserve the error.
+            let first = match self.process.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => self.process.kill(),
+                Err(error) => Err(error),
+            };
+            drop(self.process.stdin.take());
+            let reaped = self.process.wait();
+            if let Err(error) = first.and(reaped.map(|_| ())) {
+                if std::thread::panicking() {
+                    let _ = writeln!(io::stderr().lock(), "fixture child cleanup failed: {error}");
+                } else {
+                    panic!("fixture child cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn fixture() -> (Dir, Group, FixtureChild) {
         let (mut ready, announce) = UnixStream::pair().unwrap();
         ready
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut child = Command::new("/usr/bin/sh")
+        let process = Command::new("/usr/bin/sh")
             .env_clear()
             .args([
                 "-c",
@@ -771,19 +1666,105 @@ mod tests {
             .stdout(OwnedFd::from(announce))
             .spawn()
             .unwrap();
+        let child = FixtureChild { process };
         // Sample argv only after the shell has entered its script. Stdin keeps
         // that generation alive until the test explicitly releases it.
         let mut ack = [0];
         let received = ready.read_exact(&mut ack);
         if received.is_err() || ack != *b"R" {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("fixture startup acknowledgement failed: {received:?}, {ack:?}");
         }
         let root = Dir::root().unwrap();
-        let row = stat(&root, child.id(), None).unwrap();
+        let row = stat(&root, child.process.id(), None).unwrap();
         let group = Group::bind(&root, row, "registered").unwrap();
         (root, group, child)
+    }
+
+    #[test]
+    fn fixture_reaps_its_owned_child_when_an_assertion_unwinds() {
+        let mut pinned = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_root, _group, child) = fixture();
+            pinned = Some(PidFd::bind(child.process.id(), false).unwrap());
+            std::panic::panic_any(19_u32);
+        }));
+        assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&19));
+        let pinned = pinned.unwrap();
+        assert_eq!(pinned.event().unwrap(), PidEvent::HungUp);
+        pinned.close().unwrap();
+    }
+
+    #[test]
+    fn terminal_after_leader_stat_is_an_unread_gap_before_attribute_open() {
+        for (end_before_open, reap_before_open, exiting_bit) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let (root, group, mut child) = fixture();
+            let mut sampled = 0;
+            let mut opens = 0;
+            let (state, seen, gap) = group
+                .inspect_with_leader_row(
+                    None,
+                    || {
+                        let mut row = group.row()?;
+                        assert_eq!((row.pid, row.start), group.key);
+                        assert!(!row.zombie());
+                        sampled += 1;
+                        if end_before_open {
+                            drop(child.process.stdin.take());
+                            if reap_before_open {
+                                assert_eq!(child.process.wait().unwrap().code(), Some(37));
+                            } else {
+                                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                while !group.fd.ready()? {
+                                    assert!(
+                                        std::time::Instant::now() < deadline,
+                                        "owned child did not exit"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                                assert!(matches!(group.exit_state()?, Some(State::Terminated)));
+                            }
+                        }
+                        if exiting_bit {
+                            row.flags |= 4;
+                        }
+                        Ok(row)
+                    },
+                    true,
+                    |dir| {
+                        opens += 1;
+                        Field::Arguments(&group.url_observed, None).read(dir)
+                    },
+                )
+                .unwrap();
+            assert_eq!(sampled, 1);
+            assert_eq!(opens, usize::from(!end_before_open));
+            assert_eq!(gap, end_before_open);
+            if end_before_open {
+                if reap_before_open {
+                    assert!(matches!(state, State::Gone));
+                } else {
+                    assert!(matches!(state, State::Terminated));
+                    assert_eq!(child.process.wait().unwrap().code(), Some(37));
+                }
+                assert!(seen.is_none() && !group.url_observed.get());
+            } else {
+                assert!(if exiting_bit {
+                    matches!(state, State::Exiting(_))
+                } else {
+                    matches!(state, State::Live(_))
+                });
+                assert!(seen.unwrap().found && group.url_observed.get());
+                drop(child.process.stdin.take());
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
+            }
+            group.close().unwrap();
+            root.close().unwrap();
+        }
     }
 
     #[test]
@@ -823,6 +1804,77 @@ mod tests {
     }
 
     #[test]
+    fn registration_classifies_the_owned_consumer_before_sample() {
+        let root = Dir::root().unwrap();
+        for marked_external in [true, false] {
+            let mut command = Command::new("/usr/bin/cat");
+            command.env_clear().env("QUALIFICATION_TEST", "registered");
+            if marked_external {
+                command.env("YTDLP_QUALIFICATION_EXTERNAL", "1");
+            }
+            let (mut output, writer) = UnixStream::pair().unwrap();
+            output
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut child = FixtureChild {
+                process: command
+                    .stdin(Stdio::piped())
+                    .stdout(OwnedFd::from(writer))
+                    .spawn()
+                    .unwrap(),
+            };
+            drop(command);
+            // An echo proves this generation is serving input before REGISTER.
+            // Keep its stdin open through both admission policies.
+            child
+                .process
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"R")
+                .unwrap();
+            let mut echo = [0];
+            output
+                .read_exact(&mut echo)
+                .expect("consumer readiness echo");
+            assert_eq!(echo, *b"R", "unexpected consumer readiness echo");
+            let pid = child.process.id();
+            let start = stat(&root, pid, None).unwrap().start;
+            for allow_external in [true, false] {
+                let mut session = Some(Session::new(
+                    b"QUALIFICATION_TEST=registered".to_vec(),
+                    allow_external,
+                ));
+                let registered = session
+                    .as_mut()
+                    .unwrap()
+                    .register(&root, pid, start, "REGISTER")
+                    .unwrap();
+                assert!(
+                    registered,
+                    "ready consumer registration refused (external={marked_external}, allow_external={allow_external}, child={:?})",
+                    child.process.try_wait()
+                );
+                let omitted = allow_external && marked_external;
+                let known = crate::command(&["KNOWN"], &root, &mut session).unwrap();
+                let leaf = crate::command(&["LEAF", "test"], &root, &mut session);
+                if omitted {
+                    assert_eq!(known, "[]");
+                    assert_eq!(leaf.unwrap(), "true");
+                } else {
+                    assert_eq!(known, format!("[[{pid},{start}]]"));
+                    let fault = leaf.unwrap_err();
+                    assert_eq!((fault.op, fault.errno), ("protocol", crate::EINVAL));
+                }
+                session.unwrap().close().unwrap();
+            }
+            drop(child.process.stdin.take());
+            assert_eq!(child.process.wait().unwrap().code(), Some(0));
+        }
+        root.close().unwrap();
+    }
+
+    #[test]
     fn cmdline_open_esrch_requires_a_bound_exit_or_an_actual_read() {
         let (root, group, mut child) = fixture();
         let first = Fault::new("cmdline_open", ESRCH);
@@ -830,7 +1882,14 @@ mod tests {
         wrong.start += 1;
         assert_eq!(
             group
-                .after_open_error(first.clone(), &group.dir, wrong, None, &Cell::new(false))
+                .after_open_error(
+                    first.clone(),
+                    &group.dir,
+                    wrong,
+                    None,
+                    &Cell::new(false),
+                    None
+                )
                 .unwrap_err(),
             first
         );
@@ -842,13 +1901,13 @@ mod tests {
             ("environ_open", ESRCH),
         ] {
             let refusal = Fault::new(operation, errno);
-            let error = group.inspect(|_| Err(refusal.clone())).err().unwrap();
+            let error = group.inspect(None, |_| Err(refusal.clone())).err().unwrap();
             assert_eq!(
                 (error.sequence, error.op, error.errno),
                 (refusal.sequence, operation, errno)
             );
         }
-        let (state, seen, gap) = group.inspect(|_| Err(first.clone())).unwrap();
+        let (state, seen, gap) = group.inspect(None, |_| Err(first.clone())).unwrap();
         assert!(matches!(state, State::Live(_)));
         assert!(seen.unwrap().found);
         assert!(!gap);
@@ -856,9 +1915,9 @@ mod tests {
         // Only the fixture owner releases and reaps. The known pidfd was
         // acquired before this injected first-open error.
         let (state, seen, gap) = group
-            .inspect(|_| {
-                drop(child.stdin.take());
-                assert_eq!(child.wait().unwrap().code(), Some(37));
+            .inspect(None, |_| {
+                drop(child.process.stdin.take());
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 Err(first.clone())
             })
             .unwrap();
@@ -866,6 +1925,97 @@ mod tests {
         assert!(seen.is_none() && gap);
         group.close().unwrap();
         root.close().unwrap();
+    }
+
+    #[test]
+    fn held_cmdline_read_after_reap_preserves_both_the_failure_and_received_url() {
+        // The test owns the child and collects its status. The observer owns
+        // only the bound generation and must never credit an unread tail.
+        for prefix in [false, true] {
+            let (root, group, mut child) = fixture();
+            let mut file =
+                std::fs::File::open(format!("/proc/{}/cmdline", child.process.id())).unwrap();
+            let mut bytes = Vec::new();
+            let key = group.key;
+            let mut sampled_row = group.row().unwrap();
+            let mut session = Session::default();
+            session.groups.insert(key.0, group);
+            let group = &session.groups[&key.0];
+            // Limit the first native read to one fixed, nonprivate command line.
+            // Release the owner on the following read and use the same open file.
+            struct GatedRead<F>(F);
+            impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for GatedRead<F> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    self.0(buf)
+                }
+            }
+            let mut first = true;
+            let mut reader = GatedRead(|buf: &mut [u8]| {
+                if first && prefix {
+                    first = false;
+                } else {
+                    drop(child.process.stdin.take());
+                    assert_eq!(child.process.wait().unwrap().code(), Some(37));
+                }
+                file.read(buf)
+            });
+            let failure = group
+                .inspect(None, |_| {
+                    let result = crate::linux::read_arguments(&mut reader, &mut bytes, MEMORY_MAX);
+                    observe_arguments(&bytes, result, &group.url_observed, None)
+                })
+                .err()
+                .unwrap();
+            assert_eq!((failure.op, failure.errno), ("cmdline_read", ESRCH));
+            let detail = failure.cmdline.as_ref().unwrap();
+            assert_eq!(detail.attempt, if prefix { 2 } else { 1 });
+            assert_eq!(detail.prefix_bytes, bytes.len());
+            assert_eq!(detail.pidfd, Some(PidEvent::HungUp));
+            assert_eq!(group.url_observed.get(), prefix);
+            session.sample(&root).unwrap();
+            assert_eq!(session.leaks.contains(&key), prefix);
+            session.failure = Some(failure.clone());
+            assert_eq!(session.sample(&root).unwrap_err(), failure);
+            assert_eq!(
+                session.url_findings_json(),
+                if prefix {
+                    format!("[[{},{}]]", key.0, key.1)
+                } else {
+                    "[]".into()
+                }
+            );
+            assert!(
+                session
+                    .cmdline_failure_json()
+                    .contains("\"pidfd\":\"hung_up\"")
+            );
+            let packet = session.cmdline_failure_json();
+            assert!(packet.contains("\"sampled_exiting\":false"));
+            assert!(b"RSD".iter().any(|state| {
+                packet.contains(&format!("\"sampled_state\":\"{}\"", char::from(*state)))
+            }));
+            for (task_state, flags, expected) in [
+                (
+                    b'D',
+                    4 | 0x400,
+                    "\"sampled_state\":\"D\",\"sampled_exiting\":true",
+                ),
+                (
+                    b'T',
+                    0x400,
+                    "\"sampled_state\":\"T\",\"sampled_exiting\":false",
+                ),
+            ] {
+                sampled_row.state = task_state;
+                sampled_row.flags = flags;
+                let mut changed = failure.clone();
+                changed.cmdline.as_mut().unwrap().record_sample(sampled_row);
+                session.failure = Some(changed);
+                assert!(session.cmdline_failure_json().contains(expected));
+            }
+            session.close().unwrap();
+            root.close().unwrap();
+        }
     }
 
     #[test]
@@ -895,18 +2045,18 @@ mod tests {
         // Put the owner-controlled exit between this sample's first poll and a
         // stat access on the pinned directory. The errno comes from procfs.
         let sampled = group
-            .inspect(|dir| {
-                drop(child.stdin.take());
+            .inspect(None, |dir| {
+                drop(child.process.stdin.take());
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 while !ready().unwrap() {
                     assert!(std::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
                 assert!(matches!(
-                    group.inspect(|_| unreachable!()).unwrap(),
+                    group.inspect(None, |_| unreachable!()).unwrap(),
                     (State::Terminated, None, false)
                 ));
-                assert_eq!(child.wait().unwrap().code(), Some(37));
+                assert_eq!(child.process.wait().unwrap().code(), Some(37));
                 let failure = dir.row().err().unwrap();
                 assert_eq!(failure.op, "stat");
                 assert!(failure.vanished());
@@ -915,7 +2065,7 @@ mod tests {
             .unwrap();
         assert!(matches!(sampled, (State::Gone, None, true)));
         assert!(matches!(
-            group.inspect(|_| unreachable!()).unwrap(),
+            group.inspect(None, |_| unreachable!()).unwrap(),
             (State::Gone, None, false)
         ));
         group.close().unwrap();
@@ -934,8 +2084,8 @@ mod tests {
         session.groups.get_mut(&identity.0).unwrap().key.1 += 1;
         let first = session.sample(&root).unwrap_err();
         assert_eq!((first.op, first.errno), ("identity", EIO));
-        drop(child.stdin.take());
-        assert_eq!(child.wait().unwrap().code(), Some(37));
+        drop(child.process.stdin.take());
+        assert_eq!(child.process.wait().unwrap().code(), Some(37));
         assert_eq!(session.sample(&root).unwrap_err(), first);
         assert!(session.leaks.contains(&identity));
         session.close().unwrap();

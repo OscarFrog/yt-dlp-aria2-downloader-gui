@@ -45,14 +45,14 @@ class ArchiveTests(unittest.TestCase):
         (self.repo / "link").symlink_to("nested/data é.txt")
         self.git("add", ".")
         self.git("commit", "--no-gpg-sign", "-m", "source")
-        self.commit = self.git("rev-parse", "HEAD").strip()
+        self.commit = self.git("rev-parse", "HEAD").decode("ascii").strip()
         self.git("archive", "--format=zip", f"--prefix={PREFIX}",
                  f"--output={self.archive}", self.commit)
 
     def git(self, *args):
         result = subprocess.run(["git", *args], cwd=self.repo, env=self.env,
                                 capture_output=True, timeout=15, check=True)
-        return result.stdout.decode()
+        return result.stdout
 
     def check(self, expected=0, reason=None):
         result = subprocess.run(
@@ -103,7 +103,7 @@ class ArchiveTests(unittest.TestCase):
         with zipfile.ZipFile(self.archive, "a") as source:
             source.writestr(PREFIX + "../escape", b"unexpected")
         self.check(65, "archive inventory differs from Git tree")
-        self.assertFalse((self.root / "escape").exists())
+        self.assertRaises(FileNotFoundError, (self.root / "escape").lstat)
 
     def test_duplicate_path(self):
         with warnings.catch_warnings():
@@ -186,6 +186,9 @@ class ArchiveTests(unittest.TestCase):
             return rows, comment
         self.rewrite(mutate)
         self.check(65, "ambiguous archive member name")
+
+    def test_git_preserves_non_utf8_output(self):
+        self.assertEqual(self.git("log", "-1", "--format=%xE9"), b"\xe9\n")
 
 
 if __name__ == "__main__":

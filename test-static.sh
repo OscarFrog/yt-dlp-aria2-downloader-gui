@@ -40,27 +40,57 @@ CODEX_RULE_MUTATION_FILE=''
 
 assert_forbidden_source_name_absent() {
     local forbidden_name=''
-    local matched_path=''
     local project_path=''
+    local grep_status=0
+    local scan_status=0
+    local saw_validator=false
+    local -a pipeline_status=()
 
     forbidden_name=$(printf '\170\150\141\155\163\164\145\162')
-    while IFS= read -r -d '' project_path; do
-        if LC_ALL=C grep -I -i -q -- "${forbidden_name}" "${project_path}"; then
-            matched_path=${project_path#"${SCRIPT_DIR}/"}
-            break
+    if find "${SCRIPT_DIR}" \
+        -path "${SCRIPT_DIR}/.git" -prune -o \
+        -type f -print0 | (
+        while true; do
+            project_path=''
+            if ! IFS= read -r -d '' project_path; then
+                if [[ -n ${project_path} ]]; then
+                    printf 'FAIL: source inventory ends with an incomplete path.\n' >&2
+                    scan_status=65
+                fi
+                break
+            fi
+            if [[ ${project_path} == "${SCRIPT_DIR}/test-static.sh" ]]; then
+                saw_validator=true
+            fi
+            # Drain the inventory after a refusal so find can report its own status.
+            ((scan_status == 0)) || continue
+            if LC_ALL=C grep -I -i -q -- "${forbidden_name}" "${project_path}"; then
+                printf 'FAIL: forbidden source name is present in %s.\n' \
+                    "${project_path#"${SCRIPT_DIR}/"}" >&2
+                scan_status=65
+            else
+                grep_status=$?
+                if ((grep_status != 1)); then
+                    printf 'FAIL: unable to scan a source file (grep status %d).\n' "${grep_status}" >&2
+                    scan_status=65
+                fi
+            fi
+        done
+        if [[ ${saw_validator} != true && ${scan_status} == 0 ]]; then
+            printf 'FAIL: source inventory is missing the validator itself.\n' >&2
+            scan_status=65
         fi
-    done < <(
-        # The process substitution is consumed completely by the loop.
-        # shellcheck disable=SC2312
-        find "${SCRIPT_DIR}" \
-            -path "${SCRIPT_DIR}/.git" -prune -o \
-            -type f -print0
-    )
-    [[ -z ${matched_path} ]] || {
-        printf 'FAIL: forbidden source name is present in %s.\n' \
-            "${matched_path}" >&2
-        return 65
-    }
+        exit "${scan_status}"
+    ); then
+        return 0
+    else
+        pipeline_status=("${PIPESTATUS[@]}")
+    fi
+    if ((pipeline_status[0] != 0)); then
+        printf 'FAIL: unable to enumerate source files (find status %d).\n' \
+            "${pipeline_status[0]}" >&2
+    fi
+    return 65
 }
 
 assert_standard_shell_header() {
@@ -738,7 +768,7 @@ assert_codex_rules_are_conservative() {
         'git commit -m update' \
         'Codex direct-git prompt examples contain git commit'
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
-        'status|summary|log|diff|diff-staged|diff-check|inventory' \
+        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
         'Codex inspection helper exposes only fixed actions'
     # shellcheck disable=SC2016 # The helper variable is matched as literal source.
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
@@ -785,6 +815,10 @@ assert_codex_rules_are_conservative() {
         "${SCRIPT_DIR}/scripts/git-inspect.sh" summary --output=/tmp/unused
     assert_status 2 'Codex history rejects caller-provided Git arguments' \
         "${SCRIPT_DIR}/scripts/git-inspect.sh" log HEAD
+    assert_status 2 'Push attestation rejects a caller-provided remote' \
+        "${SCRIPT_DIR}/scripts/git-inspect.sh" attest-push unexpected
+    assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push' \
+        "${ASSERT_OUTPUT}" 'Push attestation rejects extra arguments at the usage check'
 
     if command -v codex >/dev/null 2>&1 \
         && codex execpolicy check --help >/dev/null 2>&1; then
@@ -1177,6 +1211,7 @@ project = Path(sys.argv[1])
 source = (project / "test-static.sh").read_text(encoding="utf-8")
 functions = {}
 for name in (
+    "assert_forbidden_source_name_absent",
     "cleanup_static_test",
     "assert_repository_file_inventory_is_canonical",
     "assert_standard_python_header",
@@ -1385,6 +1420,37 @@ with tempfile.TemporaryDirectory(prefix="static-harness-") as temporary:
     scratch = root / "scratch"
     scratch.mkdir()
     environment["TMPDIR"] = str(scratch)
+
+    # Use the actual validator at its entry. A partial or empty inventory and
+    # a file read error must not turn unknown source contents into a pass.
+    scan_root = root / "source-scan"
+    scan_root.mkdir()
+    (scan_root / "test-static.sh").write_text("static fixture\n")
+    clean = scan_root / "clean file"
+    clean.write_text("ordinary fixture\n")
+    validate(scan_root, "assert_forbidden_source_name_absent", 0)
+    flagged = scan_root / "mixed-case file"
+    flagged.write_bytes(bytes.fromhex("58 48 61 6d 53 74 45 72"))
+    expected_match = f"forbidden source name is present in {flagged.name}."
+    result = validate(scan_root, "assert_forbidden_source_name_absent", 65)
+    if expected_match not in result.stderr:
+        raise AssertionError("source scan missed the mixed-case match")
+    flagged.unlink()
+    for fault, overrides, message in (
+        ("empty enumeration", {"find": "find() { return 7; }\n"}, "find status 7"),
+        ("partial enumeration", {"find": 'find() { printf "%s\\0" "$1/clean file"; return 8; }\n'},
+         "find status 8"),
+        ("empty successful enumeration", {"find": "find() { return 0; }\n"}, "missing the validator"),
+        ("incomplete successful enumeration", {"find": 'find() { printf "%s\\0" "$1/clean file"; }\n'},
+         "missing the validator"),
+        ("unterminated final path", {"find": 'find() { printf "%s\\0%s" "$1/test-static.sh" partial; }\n'},
+         "incomplete path"),
+        ("failed read", {"grep": "grep() { return 2; }\n"}, "grep status 2"),
+    ):
+        result = validate(scan_root, "assert_forbidden_source_name_absent", 65, overrides=overrides)
+        if message not in result.stderr:
+            raise AssertionError(f"source scan accepted or misattributed {fault}")
+    print("Source scan: clean and matched files, failed reads and incomplete inventories distinguished.")
 
     validate_static_dispatch(root)
     validate_application_dispatch(root)
@@ -3322,22 +3388,29 @@ for scenario in ("rename-2", "rename-3", "staging", "interrupt", "rollback"):
         replacement = module.os.replace
         staging = module.stage_text
         calls = 0
+        injected = (KeyboardInterrupt() if scenario == "interrupt" else
+                    OSError(errno.ENOSPC, f"injected {scenario} failure"))
+        rollback_error = OSError(errno.ENOSPC, "injected rollback failure")
+        reached = []
 
         def failing_replace(old, new):
             global calls
             calls += 1
             failure = 3 if scenario == "rename-3" else 2
-            if calls == failure or (scenario == "rollback" and calls == 4):
-                if scenario == "interrupt":
-                    raise KeyboardInterrupt()
-                raise OSError(errno.ENOSPC, "injected publication failure")
+            if calls == failure:
+                reached.append(("replace", new.name))
+                raise injected
+            if scenario == "rollback" and calls == 4:
+                reached.append(("restore", new.name))
+                raise rollback_error
             return replacement(old, new)
 
         def failing_stage(path, text):
             global calls
             calls += 1
             if calls == 3:
-                raise OSError(errno.ENOSPC, "injected staging failure")
+                reached.append(("stage", path.name))
+                raise injected
             return staging(path, text)
 
         errors = io.StringIO()
@@ -3345,15 +3418,32 @@ for scenario in ("rename-2", "rename-3", "staging", "interrupt", "rollback"):
             with patch.object(module, "stage_text", failing_stage) if scenario == "staging" else patch.object(module.os, "replace", failing_replace):
                 try:
                     module.update_published_version(root, version)
-                except (module.VersionUpdateError, KeyboardInterrupt):
-                    pass
+                except (module.VersionUpdateError, KeyboardInterrupt) as caught:
+                    if scenario == "interrupt":
+                        assert caught is injected, "the original interrupt must propagate"
+                    else:
+                        assert isinstance(caught, module.VersionUpdateError) and caught.__cause__ is injected, (
+                            f"{scenario}: the original filesystem error must be preserved"
+                        )
                 else:
                     raise AssertionError(f"{scenario}: failure was ignored")
+        expected = [("stage" if scenario == "staging" else "replace",
+                     "test-static.sh" if scenario == "rename-3" else "README.fr.md")]
+        if scenario == "rollback":
+            expected.append(("restore", "README.md"))
+        assert reached == expected, (scenario, reached, expected)
         leftovers = list(root.glob(".*"))
         if scenario == "rollback":
-            assert "original content preserved" in errors.getvalue()
             assert len(leftovers) == 1
-            assert leftovers[0].read_bytes() == before["README.md"]
+            backup = leftovers[0]
+            warning, = errors.getvalue().splitlines()
+            diagnosis, separator, reported_path = warning.partition("original content preserved in ")
+            assert separator and Path(reported_path) == backup, "the warning must identify the retained backup"
+            assert "restore README.md:" in diagnosis and str(rollback_error) in diagnosis
+            assert backup.is_file() and not backup.is_symlink()
+            assert backup.read_bytes() == before["README.md"] and backup.stat().st_mode == modes["README.md"]
+            for name in ("README.fr.md", "test-static.sh"):
+                assert (root / name).read_bytes() == before[name] and (root / name).stat().st_mode == modes[name]
         else:
             assert {name: (root / name).read_bytes() for name in paths} == before
             assert {name: (root / name).stat().st_mode for name in paths} == modes
@@ -5336,12 +5426,22 @@ test_static_upgrade_and_supply_chain_contracts() {
 
 main() {
     local source_only=false
+    local ty_version=''
 
     case $#:${1:-} in
         0:) ;;
         1:--source-only) source_only=true ;;
+        1:--python-types)
+            ty_version=$(ty --version)
+            [[ ${ty_version} == 'ty 0.0.84' ]] || fail 'Python type checks require ty 0.0.84.'
+            exec ty check --config-file /dev/null --python /usr/bin/python3 --python-version 3.15 \
+                --error-on-warning "${SCRIPT_DIR}/private-aria2-plan.py" "${SCRIPT_DIR}/private-art-media.py" \
+                "${SCRIPT_DIR}/private-art-subtitle.py" "${SCRIPT_DIR}/private-art-tracks.py" \
+                "${SCRIPT_DIR}/private-launcher-manager.py" "${SCRIPT_DIR}/private-process-supervisor.py" \
+                "${SCRIPT_DIR}/scripts/ci-validation-diagnostics.py" "${SCRIPT_DIR}/tests/observer_build.py"
+            ;;
         *)
-            printf 'Usage: test-static.sh [--source-only]\n' >&2
+            printf 'Usage: test-static.sh [--source-only | --python-types]\n' >&2
             printf 'The partial --source-only mode excludes separately scheduled Python replays.\n' >&2
             return 2
             ;;

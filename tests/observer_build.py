@@ -64,8 +64,13 @@ def observer_binary():
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
                 or not os.access(binary, os.X_OK)):
             raise PermissionError('Unsafe qualification executable')
-    finally:
-        os.close(descriptor)
+    except BaseException as primary:
+        try:
+            os.close(descriptor)
+        except OSError:
+            primary.add_note('qualification build directory close also failed')
+        raise
+    os.close(descriptor)
     return binary
 
 

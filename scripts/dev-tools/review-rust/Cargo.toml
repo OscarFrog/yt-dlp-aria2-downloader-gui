@@ -1,0 +1,18 @@
+[package]
+name = "review-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "=1.0.106", default-features = false, features = ["span-locations"] }
+syn = { version = "=2.0.118", default-features = false, features = ["full", "parsing", "printing", "visit"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

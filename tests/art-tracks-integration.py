@@ -10,12 +10,17 @@ alias on a second origin. No external network or media tools are needed.
 
 from __future__ import annotations
 
+import ast
 import copy
+import hashlib
+import http.client
+import errno
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -99,6 +104,50 @@ class CatalogueTests(unittest.TestCase):
     def apply(self, catalogue, selection):
         return ARTE.apply_selection(self.plan, catalogue, selection, fetch=self.fetch)
 
+    def test_master_header_must_be_a_complete_first_line(self):
+        master = self.resources[MASTER]
+        for header, first_separator in ((b"#EXTM3U-suffix", b"\n"), (b"#EXTM3U:x", b"\n"),
+                                        (b"#EXTM3U ", b"\n"), (b"#EXTM3U", b"\r")):
+            with self.subTest(header=header, first_separator=first_separator):
+                self.resources[MASTER] = header + first_separator + master.split(b"\n", 1)[1]
+                fetch = FakeFetch(self.resources)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+                    ARTE.build_catalogue(self.plan, fetch)
+                self.assertEqual(fetch.calls, [MASTER])
+
+    def test_master_comments_remain_on_their_hls_line(self):
+        master = self.resources[MASTER]
+        for terminator in (b"\n", b"\r\n"):
+            for separator in ("\u2028", "\u2029"):
+                with self.subTest(terminator=terminator, separator=separator):
+                    comment = f"# commentaire{separator}#EXT-X-MEDIA:ordinary prose".encode("utf-8")
+                    self.resources[MASTER] = master.replace(b"\n", terminator) + comment + terminator
+                    fetch = FakeFetch(self.resources)
+                    catalogue = ARTE.build_catalogue(self.plan, fetch)
+                    selection = ARTE.choose(catalogue, "original-fr")
+                    self.assertEqual((selection["audio"], selection["subtitles"]), (["ja"], ["fr"]))
+                    self.assertEqual(fetch.calls, [MASTER])
+
+    def test_hls_text_counts_only_physical_hls_lines(self):
+        with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+            ARTE.hls_text(b"#EXTM3U\n# one\r# two")
+        for end in ("", "\n"):
+            with self.subTest(end=end):
+                last = "# commentaire\u2028suite"
+                limit = "#EXTM3U\n" + "#\r\n" * 32766 + last
+                self.assertEqual(ARTE.hls_text((limit + end).encode("utf-8")), limit + end)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Source is not a bounded HLS manifest$"):
+                    ARTE.hls_text((limit + "\n#" + end).encode("utf-8"))
+
+    def test_nontext_video_format_id_is_refused_before_assembly(self):
+        video = self.plan["requested_downloads"][0]["requested_formats"][0]
+        for value in (17, True, None):
+            with self.subTest(value=value):
+                video["format_id"] = value
+                catalogue = self.catalogue()
+                with self.assertRaisesRegex(ARTE.ArteError, "Video format identifier"):
+                    self.apply(catalogue, ARTE.choose(catalogue))
+
     def coherent_alias_catalogue(self):
         # This separate synthetic case has reliable Japanese metadata. A
         # shared path on another host must still be proved by content.
@@ -144,6 +193,66 @@ class CatalogueTests(unittest.TestCase):
                 item["language"] = "fr-ca"
         choice = ARTE.choose(catalogue)
         self.assertEqual((choice["audio"], choice["subtitles"]), (["fr"], []))
+
+    def choose_audio_with_language_evidence(self, extracted, declared):
+        plan, resources = raw_fixture()
+        source = next(item for item in plan["formats"] if item.get("language") == "fr")
+        source["language"] = extracted
+        marker = ('TYPE=AUDIO,GROUP-ID="audio_0",LANGUAGE="fr",NAME="français",'
+                  'CHARACTERISTICS="tv.arte.audio.version.vf-fra"').encode()
+        self.assertEqual(resources[MASTER].count(marker), 1)
+        resources[MASTER] = resources[MASTER].replace(
+            marker, b'TYPE=AUDIO,GROUP-ID="audio_0",LANGUAGE="' + declared.encode() + b'",NAME="Fixture language"')
+        fetch = FakeFetch(resources)
+        catalogue = ARTE.build_catalogue(plan, fetch)
+        selected = next(item for item in catalogue["_private"]["audio"].values()
+                        if item["source"]["format_id"] == source["format_id"])
+        choice = ARTE.choose(ARTE.public_catalogue(catalogue), audio_mode="custom",
+                             audios=[selected["id"]], subtitle_mode="auto")
+        self.assertEqual(choice["default_audio"], selected["id"])
+        self.assertEqual(fetch.calls, [MASTER])
+        return selected, choice
+
+    def test_regional_aliases_agree_on_the_primary_language(self):
+        for raw, canonical in (("FRA_ca", "fr-ca"), ("fre-CA", "fr-ca"), ("fra", "fr"),
+                               ("deu-AT", "de-at"), ("spa-419", "es-419"), ("ast-ES", "ast-es")):
+            with self.subTest(raw=raw):
+                self.assertEqual(ARTE.language(raw), canonical)
+                self.assertEqual(ARTE.language(canonical), canonical)
+        for raw in ("fra-", "fra--CA", "fra-C", "fra-CA-part"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ARTE.ArteError, "^Track language is invalid$"):
+                ARTE.language(raw)
+
+        for extracted, declared, language, subtitles in (
+                ("FRA_ca", "fre-CA", "fr-ca", []), ("fra-CA", "fr-CA", "fr-ca", []),
+                ("deu-AT", "de-AT", "de-at", ["fr"])):
+            with self.subTest(extracted=extracted, declared=declared):
+                selected, choice = self.choose_audio_with_language_evidence(extracted, declared)
+                self.assertEqual(selected["language"], language)
+                self.assertIs(selected["language_reliable"], True)
+                self.assertEqual(choice["subtitles"], subtitles)
+                self.assertEqual(choice["messages"], [])
+
+    def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
+        families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),
+                    ("tr", ("tur",)), ("uk", ("ukr",)), ("sv", ("swe",)),
+                    ("da", ("dan",)), ("no", ("nor",)), ("fi", ("fin",)),
+                    ("el", ("ell", "gre")), ("cs", ("ces", "cze")), ("hu", ("hun",)),
+                    ("ro", ("ron", "rum")), ("he", ("heb",)), ("hi", ("hin",)),
+                    ("fa", ("fas", "per")))
+        for primary, aliases in families:
+            for alias in aliases:
+                with self.subTest(primary=primary, alias=alias):
+                    self.assertEqual(ARTE.language(alias), primary)
+                    for source, declared in ((primary, alias), (alias, primary)):
+                        self.assertTrue(ARTE.audio_language_reliable(source, {"hls": {"LANGUAGE": declared}}))
+                    self.assertIsNone(ARTE.subtitle_language_issue({"language": primary, "evidence": {"language": alias}}))
+        for source_language, declared, reliable in (("nl", "nld", True), ("dut", "nl", True), ("nl", "de", False)):
+            with self.subTest(source=source_language, declared=declared):
+                selected, choice = self.choose_audio_with_language_evidence(source_language, declared)
+                self.assertIs(selected["language_reliable"], reliable)
+                self.assertEqual(choice["subtitles"], ["fr"] if reliable else [])
+                self.assertEqual(choice["messages"], [] if reliable else ["audio_language_unknown"])
 
     def test_unknown_original_prefers_french_without_claiming_original(self):
         catalogue = self.catalogue()
@@ -527,6 +636,36 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
             ARTE.validate_plan_provenance(selected, expected)
 
+    def test_subtitle_alias_requires_a_webvtt_signature(self):
+        catalogue = self.coherent_alias_catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        for payload, valid in ((b"WEBVTT\n\n", True), (b"\xef\xbb\xbfWEBVTT\tcomment\r\n", True),
+                               (b"\xefWEBVTT\n", False), (b"WEBVTTBAD\n", False),
+                               (b"WEBVTT\n\n\xff", False), (b"WEBVTT\n\0", False)):
+            with self.subTest(payload=payload):
+                self.resources[BASE + "text.vtt"] = self.resources[OTHER + "text.vtt"] = payload
+                direct = {"url": BASE + "text.vtt"}
+                if valid:
+                    self.assertEqual(ARTE.subtitle_content(direct, self.fetch), hashlib.sha256(payload).hexdigest())
+                    selected, expected, _options = self.apply(catalogue, selection)
+                    self.assertEqual(selected["arte_selection"]["subtitle_aliases"], {"ja-forced": "fr"})
+                    ARTE.validate_plan_provenance(selected, expected)
+                else:
+                    with self.assertRaisesRegex(ARTE.ArteError, "WebVTT"):
+                        ARTE.subtitle_content(direct, self.fetch)
+                    with self.assertRaisesRegex(ARTE.ArteError, "identity cannot be established"):
+                        self.apply(catalogue, selection)
+
+    def test_resume_refuses_aliases_proved_with_an_obsolete_header_check(self):
+        catalogue = self.coherent_alias_catalogue()
+        selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        for row in [*selected["_arte_sources"]["subtitles"], *selected["_arte_sources"]["subtitle_aliases"]]:
+            if "content_identity" in row:
+                row["content_identity"] = row["content_identity"].rsplit(":", 1)[-1]
+        expected["plan_digest"] = ARTE.canonical_digest(selected)
+        with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
+            ARTE.validate_plan_provenance(selected, expected)
+
     def test_requested_subtitle_cannot_be_removed_without_alias_proof(self):
         catalogue = self.coherent_alias_catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -608,6 +747,373 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "schema is invalid or obsolete"):
             ARTE.validate_plan_provenance(selected, expected)
 
+    def test_private_checkpoint_receivers_require_their_produced_shapes(self):
+        catalogue = self.coherent_alias_catalogue()
+        initial, expectation, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        ARTE.validate_plan_provenance(initial, expectation)
+        binding = "arte_selection"
+        src = "_arte_sources"
+        download = ("requested_downloads", 0)
+        alias = next(iter(initial[binding]["subtitle_aliases"]))
+        subtitle = next(iter(initial["requested_subtitles"]))
+        paths = (
+            (binding,), (src,), (binding, "selection"), (binding, "requested_selection"),
+            (binding, "requested_selection", "default_subtitle"), (binding, "requested_selection", "subtitles", 0),
+            (binding, "subtitle_aliases"), (binding, "subtitle_aliases", alias),
+            (src, "subtitle_aliases"), (src, "subtitle_aliases", 0), (src, "subtitle_aliases", 0, "id"),
+            (src, "subtitle_aliases", 0, "source"), (src, "subtitle_aliases", 0, "evidence"),
+            (src, "subtitle_aliases", 0, "evidence", "hls"), (src, "audio"), (src, "audio", 0),
+            (src, "audio", 0, "evidence"), (src, "subtitles"), (src, "subtitles", 0),
+            (src, "subtitles", 0, "id"), (src, "subtitles", 0, "evidence"),
+            (src, "subtitles", 0, "evidence", "hls"), (src, "video"), (src, "video", "evidence"),
+            (*download, "requested_formats"), (*download, "requested_formats", 0),
+            (*download, "requested_formats", 1), (*download, "requested_subtitles"),
+            (*download, "requested_subtitles", subtitle),
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                plan, expected = copy.deepcopy(initial), copy.deepcopy(expectation)
+                parent = plan
+                for key in path[:-1]:
+                    parent = parent[key]
+                parent[path[-1]] = [1]
+                if isinstance(plan[binding], dict):
+                    for field in ("selection", "requested_selection"):
+                        expected[field + "_digest"] = ARTE.canonical_digest(plan[binding].get(field))
+                expected["plan_digest"] = ARTE.canonical_digest(plan)
+                with self.assertRaises(ARTE.ArteError):
+                    ARTE.validate_plan_provenance(plan, expected)
+        invalid_origin = copy.deepcopy(initial)
+        invalid_origin["requested_downloads"][0]["requested_formats"][0]["url"] = "https://[invalid"
+        with self.assertRaises(ARTE.ArteError):
+            ARTE.validate_plan_provenance(invalid_origin, dict(expectation, plan_digest=ARTE.canonical_digest(invalid_origin)))
+        with tempfile.TemporaryDirectory() as temporary:
+            plan = copy.deepcopy(initial)
+            plan[binding] = [1]
+            plan_path, expected_path = Path(temporary) / "plan", Path(temporary) / "expectation"
+            ARTE.write_json(plan_path, plan)
+            ARTE.write_json(expected_path, dict(expectation, plan_digest=ARTE.canonical_digest(plan)))
+            result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "verified-summary",
+                                     "--plan", plan_path, "--expectation", expected_path], capture_output=True)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"[TRACK_SELECTION] Selection provenance is obsolete or invalid", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_request_header_scope_and_explicit_empty_table(self):
+        scoped = {"X-Test-Scope": "fixture"}
+        safe = {"Accept": "text/vtt"}
+        for inherited, target, own_headers, expected in (
+            (scoped, BASE + "track.vtt", None, scoped),
+            (scoped, OTHER + "track.vtt", {}, {}),
+            (scoped, OTHER + "track.vtt", safe, safe),
+            (safe, OTHER + "track.vtt", None, safe),
+        ):
+            with self.subTest(target=target, own=own_headers):
+                item = {"url": target}
+                if own_headers is not None:
+                    item["http_headers"] = own_headers
+                self.assertEqual(ARTE.resource_headers(item, MASTER, inherited), expected)
+        for parent in (None, MASTER):
+            with self.subTest(parent=parent), self.assertRaisesRegex(ARTE.ArteError, "change of origin"):
+                ARTE.resource_headers({"url": OTHER + "track.vtt"}, parent, scoped)
+
+    def test_private_subtitle_headers_are_refused_before_native_handoff(self):
+        catalogue = self.catalogue()
+        fr = catalogue["_private"]["subtitles"]["fr"]
+        for table, reason in ((None, "origin is unavailable"),
+                              ({"X-Test-Scope": "fixture"}, "cannot confine private request headers")):
+            for protocol in ("https", "m3u8_native"):
+                with self.subTest(table=table, protocol=protocol):
+                    fr["source"]["protocol"] = protocol
+                    if table is None:
+                        fr["source"].pop("http_headers", None)
+                    else:
+                        fr["source"]["http_headers"] = table
+                    fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+                    selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+                    with self.assertRaisesRegex(ARTE.ArteError, reason):
+                        self.apply(catalogue, selection)
+                    self.assertEqual(self.fetch.calls, [MASTER])
+        fr["source"]["http_headers"] = {"Accept": "text/vtt"}
+        fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+        selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+        plan, expected, _ = self.apply(catalogue, selection)
+        self.assertEqual(plan["requested_subtitles"]["fr"]["http_headers"], {"Accept": "text/vtt"})
+        ARTE.validate_plan_provenance(plan, expected)
+        for field, changed, error in (
+                ("requested_subtitles", {}, "Requested subtitle provenance is invalid"),
+                ("both", None, "origin is unavailable"),
+                ("both", {"X-Test-Scope": "fixture"}, "cannot confine private request headers")):
+            with self.subTest(field=field, changed=changed):
+                checkpoint = json.loads(json.dumps(plan))
+                request = copy.deepcopy(checkpoint["requested_subtitles"]["fr"])
+                if changed is None:
+                    del request["http_headers"]
+                else:
+                    request["http_headers"] = changed
+                checkpoint["requested_subtitles"]["fr"] = request
+                checkpoint["requested_downloads"][0]["requested_subtitles"]["fr"] = copy.deepcopy(request)
+                if field == "both":
+                    checkpoint["subtitles"]["fr"] = [copy.deepcopy(request)]
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(checkpoint))
+                with self.assertRaisesRegex(ARTE.ArteError, error):
+                    ARTE.validate_plan_provenance(checkpoint, updated)
+        for level in ("root", "download"):
+            for field in ("subtitles", "requested_subtitles"):
+                with self.subTest(level=level, field=field):
+                    checkpoint = json.loads(json.dumps(plan))
+                    owner = checkpoint if level == "root" else checkpoint["requested_downloads"][0]
+                    if field == "subtitles" and level == "root":
+                        checkpoint["requested_downloads"][0][field] = copy.deepcopy(checkpoint[field])
+                    owner[field] = {}
+                    updated = dict(expected, plan_digest=ARTE.canonical_digest(checkpoint))
+                    with self.assertRaisesRegex(ARTE.ArteError, "Root and selected subtitle tables disagree"):
+                        ARTE.validate_plan_provenance(checkpoint, updated)
+        # A checkpoint is a separate admission even if its plan digest agrees.
+        plan["_arte_sources"]["subtitles"][0]["source"]["http_headers"] = {"X-Test-Scope": "fixture"}
+        expected["plan_digest"] = ARTE.canonical_digest(plan)
+        with self.assertRaisesRegex(ARTE.ArteError, "cannot confine private request headers"):
+            ARTE.validate_plan_provenance(plan, expected)
+
+    def test_master_request_uses_agreed_resource_scopes(self):
+        fetch = mock.Mock(side_effect=AssertionError("admission must precede network access"))
+        self.plan["formats"][0]["http_headers"] = {"X-Test-Scope": "fixture"}
+        with self.assertRaisesRegex(ARTE.ArteError, "conflicting request header scopes"):
+            ARTE.build_catalogue(self.plan, fetch)
+        fetch.assert_not_called()
+        for fmt in self.plan["formats"]:
+            fmt["http_headers"] = {}
+        self.plan["http_headers"] = {"X-Test-Scope": "fixture"}
+        self.plan["webpage_url"] = BASE + "page"
+        # The empty format tables override the global table at the master.
+        calls = mock.Mock(wraps=self.fetch)
+        catalogue = ARTE.build_catalogue(self.plan, calls)
+        calls.assert_called_once_with(MASTER, {}, ARTE.MAX_MANIFEST)
+        self.assertEqual(
+            {key: entry["source"]["http_headers"]
+             for key, entry in catalogue["_private"]["subtitles"].items()},
+            {"fr": {}, "fr-forced": {}, "de": {}, "de-forced": {}},
+        )
+
+    def test_fetch_caches_only_a_complete_bounded_response(self):
+        class Segments(io.BytesIO):
+            def __init__(self, data, fetcher):
+                super().__init__(data)
+                self.reads = []
+                self.closes = 0
+                self.fetcher = fetcher
+                self.cached_on_close = None
+
+            def read(self, limit):
+                if limit <= 0:
+                    raise AssertionError("The response read must be bounded")
+                chunk = super().read(min(2, limit))
+                self.reads.append((limit, len(chunk)))
+                return chunk
+
+            def close(self):
+                self.cached_on_close = bool(self.fetcher.cache)
+                self.closes += 1
+                super().close()
+
+        for name, size, available in (("below", 5, 6), ("exact", 6, 6), ("over-request", 7, 6),
+                                      ("over-total", 7, 8)):
+            with self.subTest(name=name):
+                body = b"abcdefg"[:size]
+                fetch = ARTE.Fetcher()
+                response = Segments(body, fetch)
+                initial = ARTE.MAX_NETWORK - 6 if name == "over-total" else 0
+                fetch.total = initial
+                with mock.patch.object(fetch.opener, "open", return_value=response) as opened:
+                    if name.startswith("over"):
+                        with self.assertRaisesRegex(ARTE.ArteError, "^Manifest or subtitle identity proof exceeds the size limit$"):
+                            fetch(MASTER, {}, available)
+                        self.assertFalse(fetch.cache)
+                    else:
+                        payload = fetch(MASTER, {}, available)
+                        self.assertIsInstance(payload, bytes)
+                        self.assertEqual(payload, body)
+                        cached = fetch(MASTER, {}, available)
+                        self.assertIsInstance(cached, bytes)
+                        self.assertEqual(cached, body)
+                        self.assertEqual(response.reads[-1][1], 0)
+                opened.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertEqual(response.closes, 1)
+                self.assertIs(response.cached_on_close, False, "response was cached before its stream closed")
+                self.assertEqual(fetch.total - initial, size)
+                delivered = 0
+                for requested, count in response.reads:
+                    self.assertGreater(requested, 0)
+                    self.assertLessEqual(requested, min(available, ARTE.MAX_NETWORK - initial) - delivered + 1)
+                    delivered += count
+                self.assertEqual(delivered, size)
+
+    def test_fetch_refusals_preserve_first_error_and_close_each_response(self):
+        for name in ("would-block", "no-data", "read-close", "first-read-close", "close", "incomplete"):
+            with self.subTest(name=name):
+                fetch = ARTE.Fetcher()
+                response = io.BytesIO()
+                self.addCleanup(io.BytesIO.close, response)
+                first = BlockingIOError(errno.EAGAIN, "read fixture")
+                close_error = OSError(errno.EIO, "close fixture")
+                incomplete = http.client.IncompleteRead(b"b", 1)
+                reads = {"would-block": [b"a", first], "no-data": [b"a", None], "read-close": [b"a", first],
+                         "first-read-close": [first],
+                         "close": [b"a", b""], "incomplete": [b"a", incomplete]}[name]
+                def close():
+                    io.BytesIO.close(response)
+                    if name in ("close", "read-close", "first-read-close"):
+                        raise close_error
+                with (mock.patch.object(fetch.opener, "open", return_value=response),
+                      mock.patch.object(response, "read", side_effect=reads) as read,
+                      mock.patch.object(response, "close", side_effect=close) as closed):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$") as raised:
+                        fetch(MASTER, {}, 6)
+                    self.assertTrue(response.closed)
+                    closed.assert_called_once_with()
+                self.assertEqual(read.call_count, len(reads))
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, {"incomplete": 2, "first-read-close": 0}.get(name, 1))
+                cause = {"would-block": first, "read-close": first, "first-read-close": first, "no-data": None, "close": close_error,
+                         "incomplete": incomplete}[name]
+                self.assertIs(raised.exception.__cause__, cause)
+                if name in ("read-close", "first-read-close"):
+                    self.assertEqual(first.__notes__, ["Could not close the private track response"])
+
+    def test_fetch_closes_http_error_responses_without_losing_the_http_failure(self):
+        for close_fails in (False, True):
+            with self.subTest(close_fails=close_fails):
+                fetch = ARTE.Fetcher()
+                body = io.BytesIO(b"fixture")
+                self.addCleanup(io.BytesIO.close, body)
+                first = urllib.error.HTTPError(MASTER, 404, "fixture", {}, body)
+                secondary = OSError(errno.EIO, "fixture")
+                def close():
+                    io.BytesIO.close(body)
+                    if close_fails:
+                        raise secondary
+                with (mock.patch.object(fetch.opener, "open", side_effect=first) as opened,
+                      mock.patch.object(body, "close", side_effect=close) as closed,
+                      mock.patch.object(body, "read", side_effect=AssertionError("HTTP error body must not be consumed")) as reader):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$") as raised:
+                        fetch(MASTER, {}, 8)
+                    opened.assert_called_once()
+                    closed.assert_called_once_with()
+                    reader.assert_not_called()
+                    self.assertTrue(body.closed)
+                self.assertIs(raised.exception.__cause__, first)
+                self.assertEqual(getattr(first, "__notes__", []),
+                                 ["Could not close the private track response"] if close_fails else [])
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, 0)
+
+    def test_redirect_admission_releases_only_the_response_it_refuses(self):
+        for mode in ("reject", "reject-close", "accept", "stdlib-http-error"):
+            with self.subTest(mode=mode), io.BytesIO(b"fixture") as body:
+                handler = ARTE.SafeRedirect()
+                request = urllib.request.Request(MASTER, method="PUT" if mode == "stdlib-http-error" else "GET")
+                request.timeout = 3
+                handler.parent = mock.Mock()
+                first = ARTE.ArteError("fixture refusal")
+                secondary = OSError(errno.EIO, "fixture")
+                def close():
+                    io.BytesIO.close(body)
+                    if mode == "reject-close":
+                        raise secondary
+                with (mock.patch.object(ARTE, "check_header_origin",
+                                        side_effect=first if mode.startswith("reject") else None) as admission,
+                      mock.patch.object(body, "read", wraps=body.read) as read,
+                      mock.patch.object(body, "close", side_effect=close) as closed):
+                    if mode.startswith("reject"):
+                        with self.assertRaises(ARTE.ArteError) as refused:
+                            handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        admission.assert_called_once()
+                        read.assert_not_called()
+                        handler.parent.open.assert_not_called()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+                        self.assertIs(refused.exception, first)
+                        self.assertEqual(getattr(first, "__notes__", []),
+                                         ["Could not close the private track response"] if mode == "reject-close" else [])
+                    elif mode == "accept":
+                        result = handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        admission.assert_called_once()
+                        self.assertIs(result, handler.parent.open.return_value)
+                        handler.parent.open.assert_called_once()
+                        read.assert_called_once_with()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError) as http_refused:
+                            handler.http_error_302(request, body, 302, "Found", {"location": "/next"})
+                        with http_refused.exception:
+                            admission.assert_called_once()
+                            self.assertIs(http_refused.exception.fp, body)
+                            self.assertEqual(http_refused.exception.code, 302)
+                            read.assert_not_called()
+                            closed.assert_not_called()
+                            handler.parent.open.assert_not_called()
+                        closed.assert_called_once_with()
+                        self.assertTrue(body.closed)
+
+    def test_fetch_deadline_rejects_late_data_or_eof_before_caching(self):
+        for chunk in (b"x", b""):
+            with self.subTest(chunk=chunk):
+                fetch = ARTE.Fetcher()
+                fetch.deadline = 12
+                now = 10
+                response = io.BytesIO()
+                self.addCleanup(io.BytesIO.close, response)
+                def read(limit):
+                    nonlocal now
+                    self.assertGreater(limit, 0)
+                    now = 13
+                    return chunk
+                with (mock.patch.object(ARTE.time, "monotonic", side_effect=lambda: now),
+                      mock.patch.object(fetch.opener, "open", return_value=response) as opened,
+                      mock.patch.object(response, "read", side_effect=read) as reader):
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Manifest analysis exceeded its deadline; retry the analysis$"):
+                        fetch(MASTER, {}, 6)
+                opened.assert_called_once()
+                reader.assert_called_once()
+                self.assertTrue(response.closed)
+                self.assertFalse(fetch.cache)
+                self.assertEqual(fetch.total, len(chunk))
+
+    def test_fetch_refuses_http_eof_before_the_declared_length(self):
+        for size in (4, 6):
+            with self.subTest(declared=size):
+                stream = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode() + b"abcd")
+                with stream:
+                    sock = mock.Mock()
+                    sock.makefile.return_value = stream
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    fetch = ARTE.Fetcher()
+                    with mock.patch.object(fetch.opener, "open", return_value=response):
+                        if size == 4:
+                            self.assertEqual(fetch(MASTER, {}, 8), b"abcd")
+                            self.assertEqual(len(fetch.cache), 1)
+                        else:
+                            with self.assertRaisesRegex(ARTE.ArteError, "^Rendition is unavailable during analysis; retry or select again$"):
+                                fetch(MASTER, {}, 8)
+                            self.assertFalse(fetch.cache)
+                    self.assertTrue(response.isclosed())
+                    self.assertTrue(response.closed)
+                    self.assertEqual(fetch.total, 4)
+
+    def test_cached_payload_respects_each_requests_byte_limit(self):
+        fetch = ARTE.Fetcher()
+        with mock.patch.object(fetch.opener, "open", return_value=io.BytesIO(b"abc")) as opened:
+            self.assertEqual(fetch(MASTER, {}, 4), b"abc")
+            with self.assertRaisesRegex(ARTE.ArteError, "size limit"):
+                fetch(MASTER, {}, 2)
+            self.assertEqual(fetch(MASTER, {}, 3), b"abc")
+        self.assertEqual(fetch.total, 3)
+        opened.assert_called_once()
+
     def test_verified_summary_reports_resolved_counts_without_private_sources(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -621,6 +1127,30 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("3 audio(s); 4 subtitle(s)", result.stdout)
         self.assertNotIn("https:", result.stdout + result.stderr)
         self.assertNotIn("verification pending", result.stdout)
+
+    def test_invalid_expected_track_records_return_a_controlled_refusal(self):
+        catalogue = self.catalogue()
+        plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        with tempfile.TemporaryDirectory(prefix="arte-expectation-test.") as directory:
+            plan_path = Path(directory) / "plan.json"
+            ARTE.write_json(plan_path, plan)
+            for kind in ("video", "audio", "subtitles"):
+                with self.subTest(kind=kind):
+                    changed = copy.deepcopy(expected)
+                    if kind == "video":
+                        changed[kind] = None
+                    else:
+                        changed[kind][0] = None
+                    path = Path(directory) / kind
+                    ARTE.write_json(path, changed)
+                    result = subprocess.run([sys.executable, "-B", str(ROOT / "private-art-tracks.py"),
+                                             "verified-summary", "--plan", str(plan_path),
+                                             "--expectation", str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65)
+                    self.assertEqual(result.stdout, "")
+                    cause = "Expected video provenance" if kind == "video" else "Expected tracks differ"
+                    self.assertIn("[TRACK_SELECTION] " + cause, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_different_modes_and_defaults_bind_resume_even_with_same_tracks(self):
         catalogue = self.catalogue()
@@ -638,10 +1168,14 @@ class CatalogueTests(unittest.TestCase):
 
     def test_unicode_ids_are_preserved_in_exact_selector(self):
         catalogue = self.catalogue()
-        selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
-        self.assertIn("VF-STF-audio_0-français", selected["format_id"])
+        selection = ARTE.choose(catalogue, audios=["fr", "ja", "de"], audio_mode="custom", subtitle_mode="all")
+        expected_ids = ["VF-STF-1080", "VF-STF-audio_0-français", "VF-STF-audio_0-japonais__VO_",
+                        "VF-STF-audio_0-allemand"]
+        selected, expected, options = self.apply(catalogue, selection)
+        self.assertEqual(selected["format_id"].split("+"), expected_ids)
+        self.assertEqual([item["format_id"] for item in selected["requested_formats"]], expected_ids)
         self.assertEqual(options["argv"][1], selected["format_id"])
-        self.assertEqual([item["format_id"] for item in expected["audio"]], [item["format_id"] for item in selected["requested_formats"][1:]])
+        self.assertEqual([item["format_id"] for item in expected["audio"]], expected_ids[1:])
 
     def test_existing_video_quality_and_codec_are_preserved(self):
         catalogue = self.catalogue()
@@ -669,6 +1203,8 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         self.assertEqual(len(catalogue["audio"]), 4)
         self.assertIn("fr-description", ARTE.choose(catalogue, "all")["audio"])
+        self.assertIn({"kind": "audio", "id": "VF-audio-comfort", "role": "hearing_impaired"},
+                      catalogue["_private"]["excluded"])
         self.assertEqual(len(catalogue["_private"]["excluded"]), 2)
 
     def test_ambiguous_ordinary_audio_mixes_remain_distinct(self):
@@ -692,11 +1228,107 @@ class CatalogueTests(unittest.TestCase):
         self.assertNotIn("en", [item["id"] for item in catalogue["subtitles"]])
         self.assertEqual({item["id"] for item in catalogue["_private"]["excluded"]}, {"de-acc", "en-acc"})
 
+    def test_raw_subtitle_key_keeps_its_region_separate_from_its_role(self):
+        for item in self.plan["formats"]:
+            item.pop("manifest_url", None)
+        for key, declared, expected, excluded in (
+                ("pt-BR", None, ("pt-br", "full", "pt-br"), []),
+                ("fr-CA-forced", None, ("fr-ca", "forced", "fr-ca-forced"), []),
+                ("spa-419", None, ("es-419", "full", "es-419"), []),
+                ("pt_BR-forced", None, ("pt-br", "forced", "pt-br-forced"), []),
+                ("de-forced", None, ("de", "forced", "de-forced"), []),
+                ("fr-CA-acc", None, None, ["fr-ca-acc"]),
+                ("fr-CA-SDH", None, None, ["fr-ca-acc"]),
+                ("fr-commentary", None, ("fr", "full", "fr"), []),
+                ("pt-BR", "pt-PT", ("pt-pt", "full", "pt-pt"), [])):
+            with self.subTest(key=key, declared=declared):
+                source = {"url": BASE + "caption.vtt", "ext": "vtt"}
+                if declared is not None:
+                    source["language"] = declared
+                self.plan["subtitles"] = {key: [source]}
+                catalogue = self.catalogue()
+                visible = ARTE.public_catalogue(catalogue)["subtitles"]
+                self.assertEqual([(item["language"], item["role"], item["id"]) for item in visible],
+                                 [] if expected is None else [expected])
+                self.assertEqual([item["id"] for item in catalogue["_private"]["excluded"]
+                                  if item["kind"] == "subtitle"], excluded)
+                self.assertEqual(self.fetch.calls, [])
+
     def test_public_catalogue_contains_no_sources(self):
-        public = ARTE.public_catalogue(self.catalogue())
+        catalogue = self.catalogue()
+        for kind in ("audio", "subtitles"):
+            catalogue[kind][0]["source"] = {"private_fixture": "sentinel-private-catalogue"}
+        public = ARTE.public_catalogue(catalogue)
         self.assertNotIn("https:", json.dumps(public))
+        self.assertNotIn("sentinel-private-catalogue", json.dumps(public))
         self.assertNotIn("_private", public)
         self.assertEqual(ARTE.choose(public, "original-fr")["audio"], ["ja"])
+
+    def test_serialized_catalogue_requires_canonical_fields(self):
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        for field, value in (("version", True), ("version", 1.0), ("id", int("7" * 64))):
+            with self.subTest(field=field, value=value), self.assertRaises(ARTE.ArteError):
+                ARTE.validate_catalogue(dict(catalogue, **{field: value}))
+        for kind in ("audio", "subtitles"):
+            for value in (None, False, "", "FRA", "fr_CA"):
+                with self.subTest(kind=kind, value=value):
+                    changed = copy.deepcopy(catalogue)
+                    changed[kind][0]["language"] = value
+                    with self.assertRaises(ARTE.ArteError):
+                        ARTE.validate_catalogue(changed)
+            changed = copy.deepcopy(catalogue)
+            del changed[kind][0]["language"]
+            with self.subTest(kind=kind, missing=True), self.assertRaises(ARTE.ArteError):
+                ARTE.validate_catalogue(changed)
+
+    def test_cli_refuses_null_audio_language_before_publication(self):
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        catalogue["audio"][0]["language"] = None
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / "catalogue.json", Path(directory) / "selection.json"
+            ARTE.write_json(source, catalogue)
+            result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "select",
+                                     "--catalogue", source, "--output", output], capture_output=True)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"[TRACK_SELECTION] Catalogue track language", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertRaises(FileNotFoundError, output.lstat)
+
+    def test_serialized_versions_require_json_integers(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue)
+        plan, expected, options = self.apply(catalogue, selection)
+        with self.assertRaises(ARTE.ArteError) as refused:
+            ARTE.validate_selection(catalogue, dict(selection, version=2.0))
+        self.assertTrue(str(refused.exception) == "Selection schema is invalid or obsolete; select the tracks again",
+                        "Unexpected rejection of the selection version")
+        with self.assertRaises(ARTE.ArteError) as refused:
+            ARTE.validate_plan_provenance(plan, dict(expected, version=True))
+        self.assertTrue(str(refused.exception) == "Executed plan does not match the validation expectation",
+                        "Unexpected rejection of the expectation version")
+        plan["arte_selection"]["version"] = 2.0
+        with self.assertRaises(ARTE.ArteError) as refused:
+            ARTE.validate_plan_provenance(plan, dict(expected, plan_digest=ARTE.canonical_digest(plan)))
+        self.assertTrue(str(refused.exception) == "Selection provenance is obsolete or invalid",
+                        "Unexpected rejection of the plan binding version")
+        options_output = "\0".join([*options["argv"], ""]).encode("utf-8")
+        commands = (
+            ("options", "--options", options, options_output, b"[TRACK_SELECTION] Native transfer options are invalid\n"),
+            ("subtitle-languages", "--expected", expected, b"fr\n", b"[TRACK_SELECTION] Subtitle expectation is invalid\n"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for name, flag, document, valid_output, refusal in commands:
+                cases = ((1, 0, valid_output, b""), (True, 65, b"", refusal), (1.0, 65, b"", refusal))
+                for index, (version, status, stdout, stderr) in enumerate(cases):
+                    with self.subTest(command=name, version_type=type(version).__name__):
+                        path = Path(directory) / f"{name}-{index}.json"
+                        ARTE.write_json(path, dict(document, version=version))
+                        result = subprocess.run([sys.executable, "-IB", str(ROOT / "private-art-tracks.py"),
+                                                 name, flag, path], capture_output=True)
+                        self.assertEqual(result.returncode, status)
+                        self.assertTrue(result.stdout == stdout, "Unexpected ARTE version command output")
+                        self.assertTrue(result.stderr == stderr, "Unexpected ARTE version command diagnostic")
 
     def test_unmatched_extra_subtitle_is_not_silently_dropped(self):
         self.plan["subtitles"]["en"] = [{"url": BASE + "english.vtt", "ext": "vtt"}]
@@ -779,6 +1411,18 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)
 
+    def test_replay_rejects_malformed_selected_components(self):
+        catalogue = self.catalogue()
+        plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        replay = copy.deepcopy(plan)
+        replay.pop("webpage_url", None)
+        replay.pop("original_url", None)
+        for malformed in (None, {}, [None]):
+            with self.subTest(components=malformed):
+                replay["requested_downloads"][0]["requested_formats"] = malformed
+                with self.assertRaisesRegex(ARTE.ArteError, "components"):
+                    ARTE.check_replay(plan, replay, expected)
+
     def test_replay_cannot_restore_subtitle_or_extraction_fallback(self):
         catalogue = self.catalogue()
         plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -787,26 +1431,310 @@ class CatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "must not re-extract"):
             ARTE.check_replay(plan, replay, expected)
         replay.pop("webpage_url")
+        for field in ("requested_subtitles", "subtitles"):
+            with self.subTest(root_field=field):
+                changed = json.loads(json.dumps(replay))
+                changed["requested_downloads"][0][field] = copy.deepcopy(changed[field])
+                changed[field] = {}
+                with self.assertRaisesRegex(ARTE.ArteError, "subtitle or selection provenance changed"):
+                    ARTE.check_replay(plan, changed, expected)
         replay["requested_downloads"][0]["requested_subtitles"]["de-acc"] = {"url": BASE + "film_st_VA-MAL_id.m3u8"}
         with self.assertRaisesRegex(ARTE.ArteError, "provenance changed"):
             ARTE.check_replay(plan, replay, expected)
 
 
 class PrivateHandoffTests(unittest.TestCase):
+
+    def test_gui_private_track_state_reads_to_eof_and_preserves_read_error(self):
+        source = (ROOT / "download-video-gui.sh").read_text()
+        start = "<<'PY_ARTE_GUI'\n"
+        self.assertEqual(source.count(start), 1)
+        fragment = source.split(start, 1)[1].split("\nPY_ARTE_GUI\n", 1)[0]
+        declaration, = [node for node in ast.parse(fragment).body
+                        if isinstance(node, ast.FunctionDef) and node.name == "read_private"]
+        namespace = {"os": os, "stat": stat}
+        exec(compile(ast.Module(body=[declaration], type_ignores=[]), "PY_ARTE_GUI", "exec"), namespace)
+        read_private = namespace["read_private"]
+        real_read, real_close = os.read, os.close
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection"
+            text = '{"langue":"français","choix":["fr"]}'
+            path.write_text(text, encoding="utf-8")
+            path.chmod(0o600)
+            for failure in ("none", "read", "close", "both"):
+                with self.subTest(failure=failure):
+                    calls, closes = [], []
+                    first = OSError(errno.EIO, "controlled read error")
+                    last = OSError(errno.EBADF, "controlled close error")
+                    def reading(fd, count):
+                        calls.append(fd)
+                        if failure in ("read", "both"):
+                            raise first
+                        return real_read(fd, min(count, 5))
+                    def closing(fd):
+                        closes.append(fd)
+                        real_close(fd)
+                        if failure in ("close", "both"):
+                            raise last
+                    with (mock.patch.object(os, "read", side_effect=reading),
+                          mock.patch.object(os, "close", side_effect=closing)):
+                        if failure == "none":
+                            self.assertEqual(read_private(path), text)
+                        else:
+                            with self.assertRaises(OSError) as caught:
+                                read_private(path)
+                            self.assertIs(caught.exception, last if failure == "close" else first)
+                            self.assertEqual(getattr(caught.exception, "__notes__", []),
+                                             [f"Private track close also failed (errno {errno.EBADF})."]
+                                             if failure == "both" else [])
+                    self.assertTrue(calls)
+                    self.assertEqual(set(calls), set(closes))
+                    self.assertEqual(len(closes), 1)
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(closes[0])
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+            pending = ValueError("already handled by the caller")
+            close_error = OSError(errno.EIO, "controlled close in existing handler")
+            def close_after_success(fd):
+                real_close(fd)
+                raise close_error
+            try:
+                raise pending
+            except ValueError:
+                with (mock.patch.object(os, "close", side_effect=close_after_success),
+                      self.assertRaises(OSError) as caught):
+                    read_private(path)
+                self.assertIs(caught.exception, close_error)
+                self.assertFalse(hasattr(pending, "__notes__"))
+
+            for size in (65536, 65537):
+                with self.subTest(growing_to=size):
+                    path.write_bytes(b"")
+                    reads = []
+                    def growing(fd, requested):
+                        if not reads:
+                            path.write_bytes(b"x" * size)
+                        chunk = real_read(fd, min(4096, requested))
+                        reads.append((requested, len(chunk)))
+                        return chunk
+                    with mock.patch.object(os, "read", side_effect=growing):
+                        if size == 65536:
+                            self.assertEqual(read_private(path), "x" * size)
+                            self.assertEqual(reads[-1], (1, 0))
+                        else:
+                            with self.assertRaisesRegex(ValueError, "^oversized private track state$"):
+                                read_private(path)
+                            self.assertEqual(reads[-1], (1, 1))
+
+    def test_json_nonce_and_collision_cleanup_keep_the_primary_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "existing"
+            path.write_bytes(b"initial")
+            primary = OSError(errno.EIO, "controlled nonce failure")
+            with (mock.patch.object(ARTE.secrets, "token_hex", side_effect=primary),
+                  mock.patch.object(ARTE, "private_parent") as parent,
+                  self.assertRaises(OSError) as caught):
+                ARTE.write_json(path, {})
+            self.assertIs(caught.exception, primary)
+            parent.assert_not_called()
+
+            parent_fd = os.open(directory, os.O_DIRECTORY)
+            actual_open, actual_close = os.open, os.close
+            opened, closed = [parent_fd], []
+            def opening(*args, **kwargs):
+                fd = actual_open(*args, **kwargs)
+                opened.append(fd)
+                return fd
+            def closing(fd):
+                actual_close(fd)
+                closed.append(fd)
+                if fd == parent_fd:
+                    raise OSError(errno.EIO, "controlled late close")
+            try:
+                with (mock.patch.object(ARTE, "private_parent", return_value=parent_fd),
+                      mock.patch.object(os, "open", side_effect=opening),
+                      mock.patch.object(os, "close", side_effect=closing),
+                      mock.patch.object(os, "unlink", side_effect=OSError(errno.EACCES, "controlled unlink")) as unlink_stage,
+                      self.assertRaises(OSError) as caught):
+                    ARTE.write_json(path, {})
+                self.assertEqual(caught.exception.errno, errno.EEXIST)
+                self.assertCountEqual(opened, closed)
+                self.assertEqual(caught.exception.__notes__, [
+                    f"Private staging cleanup also failed (errno {errno.EACCES}).",
+                    f"Private state descriptor cleanup also failed (errno {errno.EIO}).",
+                ])
+                self.assertEqual(path.read_bytes(), b"initial")
+                remaining = list(path.parent.glob(".arte-state-*"))
+                self.assertEqual(len(remaining), 1)
+                unlink_stage.assert_called_once_with(remaining[0].name, dir_fd=parent_fd)
+            finally:
+                for fd in set(opened) - set(closed):
+                    actual_close(fd)
+
+    def test_json_short_writes_and_a_replaced_staging_leaf(self):
+        real_write = os.write
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "complete"
+            with mock.patch.object(os, "write", side_effect=lambda fd, data: real_write(fd, data[:2])) as write:
+                ARTE.write_json(path, {"x": "value"})
+            self.assertGreater(write.call_count, 1)
+            self.assertEqual(json.loads(path.read_bytes()), {"x": "value"})
+            path.unlink()
+            with (mock.patch.object(os, "write", return_value=0) as write,
+                  self.assertRaises(ARTE.ArteError) as caught):
+                ARTE.write_json(path, {})
+            write.assert_called_once()
+            self.assertEqual(str(caught.exception), "Private state write made no progress")
+            self.assertRaises(FileNotFoundError, path.lstat)
+            self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
+
+            primary = OSError(errno.ENOSPC, "controlled writeback failure")
+            def replace_stage(_fd):
+                stage, = path.parent.glob(".arte-state-*")
+                stage.rename(path.parent / "moved")
+                stage.write_bytes(b"replacement")
+                raise primary
+            with mock.patch.object(os, "fsync", side_effect=replace_stage), self.assertRaises(OSError) as caught:
+                ARTE.write_json(path, {})
+            self.assertIs(caught.exception, primary)
+            self.assertRaises(FileNotFoundError, path.lstat)
+            stage, = path.parent.glob(".arte-state-*")
+            self.assertEqual(stage.read_bytes(), b"replacement")
+
+    def test_json_late_data_close_does_not_consume_a_reused_fd(self):
+        actual_open, actual_close = os.open, os.close
+        staging_fd = reused_fd = None
+        def opening(name, *args, **kwargs):
+            nonlocal staging_fd
+            fd = actual_open(name, *args, **kwargs)
+            if isinstance(name, str) and name.startswith(".arte-state-"):
+                staging_fd = fd
+            return fd
+        primary = OSError(errno.EIO, "controlled late close")
+        def closing(fd):
+            nonlocal reused_fd
+            actual_close(fd)
+            if fd == staging_fd and reused_fd is None:
+                reused_fd = actual_open(os.devnull, os.O_RDONLY)
+                raise primary
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state"
+            try:
+                with (mock.patch.object(os, "open", side_effect=opening),
+                      mock.patch.object(os, "close", side_effect=closing), self.assertRaises(OSError) as caught):
+                    ARTE.write_json(path, {})
+                self.assertIs(caught.exception, primary)
+                self.assertIsNotNone(reused_fd)
+                self.assertEqual(reused_fd, staging_fd)
+                os.fstat(reused_fd)
+                self.assertRaises(FileNotFoundError, path.lstat)
+                self.assertEqual(list(path.parent.glob(".arte-state-*")), [])
+            finally:
+                if reused_fd is not None:
+                    actual_close(reused_fd)
+
+    def test_close_faults_release_owned_directory_and_json_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "input"
+            path.write_bytes(b"{}")
+            path.chmod(0o600)
+            real_open, real_close = os.open, os.close
+            for operation in ("directory", "file", "missing"):
+                with self.subTest(operation=operation), contextlib.ExitStack() as cleanup:
+                    owned, attempts = [], []
+                    primary = OSError(errno.EIO, "post-close failure")
+
+                    def opening(*args, **kwargs):
+                        fd = real_open(*args, **kwargs)
+                        owned.append(fd)
+                        return fd
+
+                    def closing(fd):
+                        attempts.append(fd)
+                        real_close(fd)
+                        if len(attempts) == 1:
+                            raise primary
+
+                    def release():
+                        for fd in set(owned) - set(attempts):
+                            real_close(fd)
+
+                    cleanup.callback(release)
+                    with (mock.patch.object(os, "open", side_effect=opening),
+                          mock.patch.object(os, "close", side_effect=closing), self.assertRaises(OSError) as caught):
+                        if operation == "directory":
+                            ARTE.private_parent(path)
+                        else:
+                            with mock.patch.object(ARTE, "private_parent",
+                                                   side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
+                                ARTE.read_json(path if operation == "file" else path.with_name("absent"))
+                    if operation == "missing":
+                        self.assertEqual(caught.exception.errno, errno.ENOENT)
+                    else:
+                        self.assertIs(caught.exception, primary)
+                    self.assertCountEqual(owned, attempts)
+
     def test_private_json_atomic_no_overwrite_and_symlink_refusal(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
             path = Path(directory) / "state.json"
             ARTE.write_json(path, {"version": 1})
             self.assertEqual(ARTE.read_json(path), {"version": 1})
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            with self.assertRaises(OSError):
+            with self.assertRaises(FileExistsError) as collision:
                 ARTE.write_json(path, {"version": 2})
+            self.assertEqual(collision.exception.errno, errno.EEXIST)
             self.assertEqual(ARTE.read_json(path), {"version": 1})
             alias = Path(directory) / "alias.json"
             alias.symlink_to(path)
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError) as nofollow:
                 ARTE.read_json(alias)
+            self.assertEqual(nofollow.exception.errno, errno.ELOOP)
             self.assertFalse(list(Path(directory).glob(".arte-state-*")))
+
+    def test_apply_validates_selected_format_objects_before_video_filter(self):
+        plan, _ = raw_fixture()
+        video, audio = plan["requested_downloads"][0]["requested_formats"]
+        for source in (video, audio):
+            source.pop("manifest_url")
+        plan["formats"] = [video, audio]
+        plan["subtitles"] = {}
+        cases = [
+            ("objects", {"requested_formats": [video, audio]}, True),
+            ("omitted", {}, True),
+            ("null", {"requested_formats": None}, True),
+            ("empty-list", {"requested_formats": []}, True),
+            ("first-integer", {"requested_formats": [1]}, False),
+            ("last-integer", {"requested_formats": [video, 1]}, False),
+            ("object", {"requested_formats": {"bad": 1}}, False),
+            ("empty-text", {"requested_formats": ""}, False),
+        ]
+        for label, selected, valid in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix="arte-delta.") as directory:
+                root = Path(directory)
+                plan["requested_downloads"] = [{**video, **selected}]
+                ARTE.write_json(root / "plan", plan)
+                command = [sys.executable, "-IB", str(ROOT / "private-art-tracks.py")]
+                for step in (["catalogue", "--plan", "plan", "--output", "catalogue"],
+                             ["select", "--catalogue", "catalogue", "--audio-mode", "auto",
+                              "--subtitle-mode", "none", "--output", "selection"]):
+                    prepared = subprocess.run(command + step, cwd=root, capture_output=True)
+                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                result = subprocess.run(command + [
+                    "apply", "--plan", "plan", "--catalogue", "catalogue", "--selection", "selection",
+                    "--output", "applied", "--expectation", "expected", "--options", "options",
+                ], cwd=root, capture_output=True)
+                outputs = [root / name for name in ("applied", "expected", "options")]
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(all(path.is_file() for path in outputs))
+                    self.assertEqual(ARTE.read_json(outputs[1])["video"]["format_id"], video["format_id"])
+                else:
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertEqual(result.stderr, b"[TRACK_SELECTION] Selected formats must be an array of objects.\n")
+                    for path in outputs:
+                        self.assertRaises(FileNotFoundError, path.lstat)
 
     def test_duplicate_json_fields_rejected(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
@@ -816,13 +1744,41 @@ class PrivateHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(ARTE.ArteError, "duplicate"):
                 ARTE.read_json(path)
 
+    def test_private_json_requires_finite_decimals_at_every_depth(self):
+        with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
+            path = Path(directory) / "state.json"
+            ARTE.write_json(path, {"values": [sys.float_info.max, -1.25, 2**60 + 1]})
+            expected = [sys.float_info.max, -1.25, 2**60 + 1]
+            values = ARTE.read_json(path)["values"]
+            self.assertEqual(values, expected)
+            self.assertIs(type(values[2]), int)
+            for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN"):
+                with self.subTest(literal=literal):
+                    path.write_text('{"values":[{"value":' + literal + '}]}')
+                    with self.assertRaises(ARTE.ArteError) as caught:
+                        ARTE.read_json(path)
+                    self.assertEqual(str(caught.exception), "Input contains a nonfinite number")
+
     def test_options_reject_free_shell_or_yt_dlp_commands(self):
         with tempfile.TemporaryDirectory(prefix="arte-tracks-test.") as directory:
-            path = Path(directory) / "options.json"
-            ARTE.write_json(path, {"version": 1, "argv": ["--exec", "touch /tmp/forbidden", "--audio-multistreams", "--no-write-auto-subs"]})
-            result = subprocess.run([sys.executable, "-B", str(ROOT / "private-art-tracks.py"), "options", "--options", str(path)], capture_output=True)
-            self.assertEqual(result.returncode, 65)
-            self.assertEqual(result.stdout, b"")
+            root = Path(directory)
+            allowed = ["--format", "video+audio", "--audio-multistreams", "--no-write-auto-subs",
+                       "--no-write-subs", "--no-embed-subs"]
+            command = [sys.executable, "-B", str(ROOT / "private-art-tracks.py"), "options", "--options"]
+            for name, first, selector in (("option", "--exec", "video+audio"), ("selector", "--format", "video+bad value")):
+                with self.subTest(name=name):
+                    path = root / name
+                    ARTE.write_json(path, {"version": 1, "argv": [first, selector, *allowed[2:]]})
+                    refused = subprocess.run([*command, str(path)], capture_output=True)
+                    self.assertEqual(refused.returncode, 65)
+                    self.assertEqual(refused.stdout, b"")
+                    self.assertEqual(refused.stderr, b"[TRACK_SELECTION] Native format options are invalid\n")
+            path = root / "valid"
+            ARTE.write_json(path, {"version": 1, "argv": allowed})
+            accepted = subprocess.run([*command, str(path)], capture_output=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(accepted.stdout, b"--format\0video+audio\0--audio-multistreams\0--no-write-auto-subs\0"
+                                             b"--no-write-subs\0--no-embed-subs\0")
 
     def test_cross_origin_redirect_does_not_forward_private_headers(self):
         handler = ARTE.SafeRedirect()
@@ -830,7 +1786,8 @@ class PrivateHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ARTE.ArteError, "private headers"):
             handler.redirect_request(request, None, 302, "Found", {}, OTHER + "master.m3u8")
         public = urllib.request.Request(BASE + "master.m3u8", headers={"User-Agent": "test"})
-        redirected = handler.redirect_request(public, None, 302, "Found", {}, OTHER + "master.m3u8")
+        redirected = handler.redirect_request(req=public, fp=None, code=302, msg="Found",
+                                              headers={}, newurl=OTHER + "master.m3u8")
         self.assertEqual(redirected.full_url, OTHER + "master.m3u8")
 
 

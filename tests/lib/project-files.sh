@@ -138,6 +138,7 @@ PYTHON_FILES=(
     tests/art-subtitle-integration.py
     private-process-supervisor.py
     tests/hls-cancellation-witness.py
+    tests/lib/mock-ytdlp-options.py
     tests/lib/run-all-hup-observer.py
     tests/observer_build.py
     tests/process-observer.py
@@ -155,6 +156,9 @@ PYTHON_FILES=(
     scripts/prepare-source-version.py
     scripts/ci-validation.py
     scripts/ci-validation-diagnostics.py
+    scripts/review-contracts.py
+    scripts/review-bash.py
+    scripts/review-rust.py
     scripts/verify-source-archive.py
     tests/ci-validation-integration.py
     tests/source-archive-integration.py

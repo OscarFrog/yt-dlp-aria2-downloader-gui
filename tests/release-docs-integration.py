@@ -11,6 +11,7 @@ non-executable; invoke it with python3.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -34,23 +36,41 @@ RELEASE_VERSION = "100.0.0"
 BRANCH = "automation/release-docs-v" + RELEASE_VERSION
 DATE = "2026-09-12"
 REASON = "Synchronize published release documentation."
+UPLOAD_CHECK = "Validate data-only documentation candidate for upload"
+VERIFY_PATCH = "Revalidate and reproduce candidate patch"
 
 
 def workflow_step(name):
     """Read the actual literal run block without a YAML parsing dependency."""
-    lines = (PROJECT / ".github/workflows/release-docs.yml").read_text().splitlines()
+    lines = (PROJECT / ".github/workflows/release-docs.yml").read_text(encoding="utf-8").splitlines()
     marker = "      - name: " + name
-    start = lines.index(marker) + 1
-    while lines[start] != "        run: |":
-        start += 1
-    result = []
-    for line in lines[start + 1:]:
-        if line and not line.startswith("          "):
+    matches = [index for index, line in enumerate(lines) if line == marker]
+    if len(matches) != 1:
+        raise AssertionError("expected exactly one workflow step: " + name)
+    block = iter(lines[matches[0] + 1:])
+    for line in block:
+        if line == "        run: |":
             break
-        result.append(line[10:] if line else "")
-    if not result:
-        raise AssertionError("workflow shell block is empty")
+        if line.strip() and not line.lstrip().startswith("#") and not line.startswith("        "):
+            raise AssertionError("step has no literal shell block: " + name)
+    else:
+        raise AssertionError("step has no literal shell block: " + name)
+    result = []
+    for line in block:
+        if not line.strip() and not line.startswith("          "):
+            result.append("")
+            continue
+        if not line.startswith("          "):
+            break
+        result.append(line[10:])
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in result):
+        raise AssertionError("empty workflow shell block: " + name)
     return "\n".join(result) + "\n"
+
+
+def observed_step(name):
+    """Report a failing shell line and status without expanding its command or arguments."""
+    return r"""trap 'printf "workflow-refusal %d %d\n" "$LINENO" "$?" >&2' ERR""" + "\n" + workflow_step(name)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -116,7 +136,9 @@ if method != "GET":
     else:
         require(route in ("git/refs", "git/refs/heads/" + state["branch"]))
         if method == "PATCH":
-            require(payload == {"sha": "2" * 40, "force": False})
+            require(isinstance(payload, dict) and payload.keys() == {"sha", "force"} and payload["sha"] == "2" * 40)
+            if payload["force"] is not False:
+                raise AssertionError("invalid simulated API request: force must be JSON false")
         else:
             require(payload == {"ref": "refs/heads/" + state["branch"], "sha": "2" * 40})
         if state["scenario"] == "ref-race":
@@ -153,6 +175,33 @@ elif route == "git/trees/" + "d" * 40 + "?recursive=true":
 else:
     raise AssertionError("unexpected simulated GitHub API route")
 '''
+
+
+class WorkflowSelectionTests(unittest.TestCase):
+    def test_only_the_named_step_supplies_the_replayed_block(self):
+        target = "      - name: Target\n"
+        other = "      - name: Next\n        run: |\n          echo other\n"
+        wanted = target + "        if: always()\n        run: |\n          echo first\n  \n          echo second\n"
+        action = target + "        uses: local/fixture\n"
+        with tempfile.TemporaryDirectory() as directory:
+            workflow = Path(directory) / ".github/workflows/release-docs.yml"
+            workflow.parent.mkdir(parents=True)
+            with mock.patch(f"{__name__}.PROJECT", Path(directory)):
+                workflow.write_text(wanted + other)
+                self.assertEqual(workflow_step("Target"), "echo first\n\necho second\n")
+                for label, source, reason in (
+                    ("absent", other, "exactly one"),
+                    ("duplicate", wanted + wanted, "exactly one"),
+                    ("next step", action + other, "no literal shell block"),
+                    ("next job", action + "  next-job:\n    steps:\n" + other, "no literal shell block"),
+                    ("final step", action, "no literal shell block"),
+                    ("blank", target + "        run: |\n          \n" + other, "empty workflow shell block"),
+                    ("comments", target + "        run: |\n          # no command\n" + other, "empty workflow shell block"),
+                ):
+                    with self.subTest(case=label):
+                        workflow.write_text(source)
+                        with self.assertRaisesRegex(AssertionError, reason):
+                            workflow_step("Target")
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("jq"), "Git and jq are required for workflow replay")
@@ -196,6 +245,8 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.base = self.root / "base"
         self.handoff = self.root / "runtime/release-docs-verified"
         self.script = self.root / "publisher.sh"
+        self.git_environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.git_environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
     @staticmethod
     def command(script, *arguments):
@@ -206,8 +257,7 @@ class ReleaseDocsReplay(unittest.TestCase):
 
     def git(self, *arguments, cwd=None):
         return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *map(str, arguments)],
-                              cwd=cwd or self.base,
-                              env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+                              cwd=cwd or self.base, env=self.git_environment,
                               capture_output=True, text=True, timeout=15, check=True)
 
     def initialize_git_source(self):
@@ -230,18 +280,17 @@ class ReleaseDocsReplay(unittest.TestCase):
         script = self.root / "prepare.sh"
         script.write_text(workflow_step("Prepare allowlisted documentation patch"))
         (self.root / "prepare-runtime").mkdir(mode=0o700, exist_ok=True)
-        environment = dict(os.environ, RELEASE_TAG="v" + RELEASE_VERSION, RELEASE_SHA=sha,
+        environment = dict(self.git_environment, RELEASE_TAG="v" + RELEASE_VERSION, RELEASE_SHA=sha,
                            RUNNER_TEMP=str(self.root / "prepare-runtime"),
-                           GITHUB_OUTPUT=str(self.root / "prepare-output"),
-                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                           GITHUB_OUTPUT=str(self.root / "prepare-output"))
         return subprocess.run(["bash", str(script)], cwd=self.base, env=environment,
                               capture_output=True, text=True, timeout=20)
 
     def run_upload_check(self, runtime, context, handoff_id):
         return subprocess.run(
-            ["bash", "-c", workflow_step("Validate data-only documentation candidate for upload")],
-            cwd=self.base, env=dict(os.environ, RUNNER_TEMP=str(runtime), VERSION_CONTEXT=context,
-                                    HANDOFF_ID=handoff_id, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+            ["bash", "-c", observed_step(UPLOAD_CHECK)],
+            cwd=self.base, env=dict(self.git_environment, RUNNER_TEMP=str(runtime),
+                                    VERSION_CONTEXT=context, HANDOFF_ID=handoff_id),
             capture_output=True, text=True, timeout=10,
         )
 
@@ -257,16 +306,36 @@ class ReleaseDocsReplay(unittest.TestCase):
                       "'release verify') exit 0 ;;\n*) exit 99 ;;\nesac\n")
         gh.chmod(0o700)
         script = self.root / "verify.sh"
-        script.write_text(workflow_step("Revalidate and reproduce candidate patch"))
-        environment = dict(os.environ, RELEASE_TAG="v" + RELEASE_VERSION,
+        script.write_text(observed_step(VERIFY_PATCH), encoding="utf-8")
+        environment = dict(self.git_environment, RELEASE_TAG="v" + RELEASE_VERSION,
                            RELEASE_SHA=context["release_sha"], RELEASE_VERSION=RELEASE_VERSION,
                            VERSION_CONTEXT=(self.root / "prepare-runtime/release-docs-candidate/release-docs-metadata.json").read_text().strip(),
                            GITHUB_REPOSITORY="fixture/repository",
                            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-                           RUNNER_TEMP=str(self.root / "prepare-runtime"),
-                           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                           RUNNER_TEMP=str(self.root / "prepare-runtime"))
         return subprocess.run(["bash", str(script)], cwd=checkout, env=environment,
                               capture_output=True, text=True, timeout=20)
+
+    def assert_step_succeeded(self, result):
+        self.assertEqual(result.returncode, 0, "valid workflow fixture refused")
+        self.assertFalse("workflow-refusal " in result.stderr, "workflow reported a refusal on success")
+
+    def assert_refused_at(self, result, step, guard):
+        source = observed_step(step).splitlines()
+        matches = [number for number, line in enumerate(source, 1) if guard in line]
+        self.assertEqual(len(matches), 1, (step, guard))
+        self.assertEqual(result.returncode, 1, "workflow refusal status")
+        diagnostics = result.stderr.splitlines()
+        # A foreign diagnostic can contain private operands. Keep its text out of unittest failures.
+        self.assertTrue(diagnostics[:1] == [f"workflow-refusal {matches[0]} 1"], "first workflow refusal")
+        # A refusal inside the upload subshell propagates once to its parent.
+        propagation = []
+        if step == UPLOAD_CHECK:
+            opening = source.index("(") + 1
+            closing = source.index(")") + 1
+            if opening < matches[0] < closing:
+                propagation.append(f"workflow-refusal {closing} 1")
+        self.assertTrue(diagnostics[1:] == propagation, "workflow refusal propagation")
 
     def manifest(self, root, output, paths):
         (root / output).write_text("".join(
@@ -310,7 +379,7 @@ class ReleaseDocsReplay(unittest.TestCase):
             "release-docs-base-tree.sha256", "release-docs-tested-tree.sha256", "release-docs-metadata.json"))
 
     def run_publisher(self):
-        environment = dict(os.environ, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"],
+        environment = dict(self.git_environment, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"],
                            REPLAY_ROOT=str(self.root), RUNNER_TEMP=str(self.root / "runtime"),
                            GITHUB_REPOSITORY="fixture/repository", GITHUB_STEP_SUMMARY=str(self.root / "summary"),
                            RELEASE_VERSION=RELEASE_VERSION, RELEASE_TAG="v" + RELEASE_VERSION,
@@ -322,15 +391,29 @@ class ReleaseDocsReplay(unittest.TestCase):
 
     def test_creation_preserves_verified_large_bytes_and_modes(self):
         self.prepare()
+        expected = {name: hashlib.sha256((self.handoff / name).read_bytes()).hexdigest() for name in PATHS}
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(state["writes"][-1][0:2], ["POST", "git/refs"])
         blobs = [entry for entry in state["writes"] if entry[1] == "git/blobs"]
         self.assertEqual(len(blobs), 3)
         self.assertGreater(max(len(entry[2]["content"]) for entry in blobs), 262144)
+        transferred = {}
+        for _, _, payload in blobs:
+            self.assertEqual(payload["encoding"], "base64")
+            data = base64.b64decode(payload["content"], validate=True)
+            # The simulated API returns SHA-1 of the raw fixture bytes as its blob ID.
+            transferred[hashlib.sha1(data).hexdigest()] = hashlib.sha256(data).hexdigest()
         entries = next(entry[2]["tree"] for entry in state["writes"] if entry[1] == "git/trees")
-        self.assertEqual({entry["path"] for entry in entries if entry["mode"] == "100755"},
-                         {"test-static.sh"})
+        self.assertCountEqual([entry["path"] for entry in entries], PATHS)
+        for entry in entries:
+            name = entry["path"]
+            with self.subTest(path=name):
+                self.assertEqual(entry["type"], "blob")
+                self.assertEqual(entry["mode"], "100755" if name == "test-static.sh" else "100644")
+                self.assertIn(entry["sha"], transferred, "Tree references a blob that was not transferred")
+                self.assertEqual(transferred[entry["sha"]], expected[name],
+                                 "Transferred blob differs from the verified file")
 
     def test_fixture_copies_do_not_share_mutable_inodes_or_state(self):
         expected = {"publisher.sh", "bin/gh",
@@ -360,11 +443,11 @@ class ReleaseDocsReplay(unittest.TestCase):
             self.assertEqual((sibling / relative).read_bytes(), contents)
 
     def test_api_oracle_rejects_forced_ref_updates_under_optimization(self):
-        for level in ("1", "2"):
-            with self.subTest(optimization=level):
+        for level, force in (("1", True), ("1", 0), ("2", True), ("2", 0)):
+            with self.subTest(optimization=level, force=force):
                 self.prepare()
                 payload = self.root / "unsafe-ref-update.json"
-                payload.write_text(json.dumps({"sha": "2" * 40, "force": True}))
+                payload.write_text(json.dumps({"sha": "2" * 40, "force": force}))
                 result = subprocess.run(
                     [str(self.root / "bin/gh"), "api", "repos/fixture/repository/git/refs/heads/" + BRANCH,
                      "--method", "PATCH", "--input", str(payload)],
@@ -372,7 +455,8 @@ class ReleaseDocsReplay(unittest.TestCase):
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertNotEqual(result.returncode, 0, "optimized API oracle accepted a forced update")
-                self.assertIn("invalid simulated API request", result.stderr)
+                self.assertTrue(result.stderr.rstrip().endswith(
+                    "AssertionError: invalid simulated API request: force must be JSON false"), "wrong fixture refusal")
                 state = json.loads((self.root / "api-state.json").read_text())
                 self.assertEqual(state["target_sha"], ZERO)
 
@@ -399,6 +483,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(state["writes"][-1], ["PATCH", "git/refs/heads/" + BRANCH,
                                                {"sha": "2" * 40, "force": False}])
+        self.assertIs(state["writes"][-1][2]["force"], False)
 
     def test_changed_main_refuses_source_publication(self):
         self.prepare(scenario="main-race")
@@ -410,8 +495,13 @@ class ReleaseDocsReplay(unittest.TestCase):
         for scenario in ("ref-race", "ambiguous"):
             with self.subTest(scenario=scenario):
                 self.prepare(followup=True, scenario=scenario)
-                result, _state = self.run_publisher()
-                self.assertNotEqual(result.returncode, 0)
+                result, state = self.run_publisher()
+                ref_writes = [entry for entry in state["writes"] if entry[1].startswith("git/refs")]
+                self.assertEqual(ref_writes, [["PATCH", "git/refs/heads/" + BRANCH,
+                                               {"sha": "2" * 40, "force": False}]])
+                self.assertIs(ref_writes[0][2]["force"], False)
+                self.assertEqual(state["target_sha"], TARGET if scenario == "ref-race" else "2" * 40)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn("Prepared exact", result.stdout)
 
     def test_release_platform_links_match_the_immutable_rpm_before_any_write(self):
@@ -454,6 +544,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.rehash()
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertIn("candidate changed bytes beyond the exact transformation", result.stderr)
         self.assertEqual(state["writes"], [])
 
     def test_extra_nested_directory_is_rejected(self):
@@ -465,6 +556,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         original.symlink_to(saved, target_is_directory=True)
         result, state = self.run_publisher()
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertIn("handoff contains a substituted directory", result.stderr)
         self.assertEqual(state["writes"], [])
         self.assertEqual((saved / "untouched").read_text(), "foreign fixture")
 
@@ -518,9 +610,19 @@ class ReleaseDocsReplay(unittest.TestCase):
             readme.write("\nUpdated fixture documentation.\n")
         patch = self.git("diff", "--binary", "--", *PATHS).stdout.encode()
         context = '{"release_version":"100.0.0"}'
-        for case in ("complete", "patch-only", "missing-patch", "missing-metadata", "missing-manifest", "short-manifest",
-                     "corrupt-manifest", "extra-hidden", "extra-newline", "symlink", "hardlink", "fifo", "wrong-context",
-                     "rehashed-patch", "different-directory", "symlink-directory"):
+        entries = "${#entries[@]}"
+        regular_file = "-f ${file}"
+        manifest_bytes = "cmp -s -- - release-docs-handoff.sha256"
+        for case, guard in (
+            ("complete", None), ("patch-only", entries), ("missing-patch", entries),
+            ("missing-metadata", entries), ("missing-manifest", entries),
+            ("short-manifest", manifest_bytes), ("corrupt-manifest", manifest_bytes),
+            ("extra-hidden", entries), ("extra-newline", entries), ("symlink", regular_file),
+            ("hardlink", regular_file), ("fifo", regular_file),
+            ("wrong-context", "cmp -s -- - release-docs-metadata.json"),
+            ("rehashed-patch", "git diff --binary"), ("different-directory", "${HANDOFF_ID:?}"),
+            ("symlink-directory", "-d ${handoff_dir}"),
+        ):
             with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 runtime = Path(tmp)
                 directory = runtime / "release-docs-candidate"
@@ -565,10 +667,10 @@ class ReleaseDocsReplay(unittest.TestCase):
                     else:
                         directory.symlink_to(old, target_is_directory=True)
                 result = self.run_upload_check(runtime, context, f"{identity.st_dev}:{identity.st_ino}")
-                if case == "complete":
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                if guard is None:
+                    self.assert_step_succeeded(result)
                 else:
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assert_refused_at(result, UPLOAD_CHECK, guard)
 
     def test_preparation_uses_target_descendant_without_source_bump(self):
         # This fixture qualifies preparation and object binding. Its static
@@ -602,9 +704,9 @@ class ReleaseDocsReplay(unittest.TestCase):
                              self.git("show", target_sha + ":" + path).stdout.encode())
         outputs = dict(line.split("=", 1) for line in (self.root / "prepare-output").read_text().splitlines())
         admitted = self.run_upload_check(candidate.parent, outputs["context"], outputs["handoff_id"])
-        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assert_step_succeeded(admitted)
         verified = self.run_verifier(context, "valid")
-        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assert_step_succeeded(verified)
         # Digests alone do not authenticate an allowed path's contents: the
         # fresh verifier must reject even a rehashed, allowlisted code edit.
         patch = candidate / "release-docs.patch"
@@ -617,7 +719,7 @@ class ReleaseDocsReplay(unittest.TestCase):
         self.manifest(candidate, "release-docs-handoff.sha256",
                       ("release-docs.patch", "release-docs-metadata.json"))
         rejected = self.run_verifier(context, "tampered")
-        self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+        self.assert_refused_at(rejected, VERIFY_PATCH, 'cmp -s -- "${expected_patch}"')
 
     def test_successive_publications_keep_frozen_download_links_resolvable(self):
         prefix = "https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/releases/"
@@ -644,13 +746,17 @@ class ReleaseDocsReplay(unittest.TestCase):
     def test_published_update_accepts_older_release_but_refuses_future_or_downgrade(self):
         self.command("update-published-version.py", RELEASE_VERSION, "--root", self.base)
         before = {path: (self.base / path).read_bytes() for path in PATHS}
-        for rejected in ("100.0.2", "99.9.9"):
+        for rejected, expected in (
+            ("100.0.2", "Error: release version exceeds the checked-out development contract: requested 100.0.2, found 100.0.1"),
+            ("99.9.9", "Error: published release updates must increase monotonically: 100.0.0 -> 99.9.9"),
+        ):
             with self.subTest(version=rejected):
                 result = subprocess.run([
                     "python3", "-B", str(PROJECT / "scripts/update-published-version.py"),
                     rejected, "--root", str(self.base),
                 ], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertTrue(result.stderr.splitlines()[-1:] == [expected], "unexpected published-version refusal")
                 self.assertEqual({path: (self.base / path).read_bytes() for path in PATHS}, before)
 
 

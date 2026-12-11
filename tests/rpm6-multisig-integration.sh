@@ -562,6 +562,48 @@ test_package_transaction_policy() (
     set -e
     [[ ${status} == 65 && ! -s ${events} ]] \
         || fail 'development permission admitted a foreign-signed lifecycle RPM'
+
+    local stage_fixture cleanup_receipt="${root}/transaction-cleanup-receipt" allow
+    local cleanup_bin="${root}/transaction-cleanup-bin"
+    mktemp() {
+        [[ $# == 1 && $1 == -d ]] || return 91
+        mkdir -m 700 -- "${stage_fixture}" || return
+        printf '%s\n' "${stage_fixture}"
+    }
+    mkdir -m 700 -- "${cleanup_bin}"
+    cat >"${cleanup_bin}/rm" <<'EOF_STAGE_RM'
+#!/usr/bin/env bash
+set -u
+[[ $# == 3 && $1 == -rf && $2 == -- && $3 == "${RPM_STAGE_FIXTURE}" &&
+    -f ${RPM_STAGE_FIXTURE}/package.rpm ]] || exit 92
+printf '%s\n' "${RPM_STAGE_FIXTURE}" >>"${RPM_CLEANUP_RECEIPT}" || exit 93
+exit 43
+EOF_STAGE_RM
+    chmod 700 -- "${cleanup_bin}/rm"
+    for allow in false true; do
+        stage_fixture="${root}/transaction-cleanup-${allow}"
+        : >"${cleanup_receipt}"
+        : >"${events}"
+        set +e
+        (
+            set -e
+            export PATH="${cleanup_bin}:${PATH}" RPM_STAGE_FIXTURE="${stage_fixture}" RPM_CLEANUP_RECEIPT="${cleanup_receipt}"
+            package_test_install_rpm "${unsigned}" "${allow}"
+        ) 2>"${stage_fixture}.stderr"
+        status=$?
+        set -e
+        cmp -s -- "${cleanup_receipt}" <(printf '%s\n' "${stage_fixture}") \
+            || fail 'RPM stage cleanup did not reach the expected directory exactly once'
+        grep -Fxq -- 'Error: unable to remove the private RPM stage (status 43).' "${stage_fixture}.stderr" \
+            || fail 'RPM stage cleanup lost its secondary diagnostic'
+        if [[ ${allow} == false ]]; then
+            [[ ${status} == 65 && ! -s ${events} ]] \
+                || fail 'RPM stage cleanup hid the refused transaction'
+        else
+            [[ ${status} == 43 && $(<"${events}") == '--setopt=localpkg_gpgcheck=False' ]] \
+                || fail 'RPM stage cleanup failure was lost after a successful transaction'
+        fi
+    done
 )
 
 test_rpm_fusion_bootstrap_authentication() {

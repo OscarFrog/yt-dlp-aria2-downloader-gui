@@ -631,7 +631,7 @@ enable_rpm_fusion() {
         local release_rpm=''
         local root_stage=''
         local staged_key=''
-        local staged_rpm=''
+        local staged_rpm='' signature_state=''
         local gpg_home=''
         local rpm_verify_keyring=''
 
@@ -680,6 +680,12 @@ enable_rpm_fusion() {
         inspect_rpm_signing_certificate \
             "${staged_key}" "${gpg_home}" gpg_output
         validate_rpm_fusion_certificate "${gpg_output}"
+        # Inspect the staged RPM independently of the application developer policy.
+        inspect_rpm_signature "${staged_rpm}" true signature_state root false
+        if [[ ${signature_state} != signed ]]; then
+            error 'RPM Fusion bootstrap package has no OpenPGP signature.'
+            exit 65
+        fi
         verify_rpm_with_pinned_keyring \
             "${staged_rpm}" "${staged_key}" "${rpm_verify_keyring}"
         validate_rpm_fusion_release_identity "${staged_rpm}"

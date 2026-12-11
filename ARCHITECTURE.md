@@ -320,6 +320,9 @@ an inode reused for a newly created directory is not the older destination.
 Neither directory timestamps nor disappearance of the old path supplies that
 proof. Missing or denied handle support and older active records without this
 identity remain uncertain; they cannot authorize clearing a reservation.
+Only the integer checkpoint versions 1 and 2 can authorize a resume. Version 1
+uses the original binding and carries no directory incarnation. Records of other
+or missing versions still supply active-owner and completed-file vetoes.
 A passive legacy checkpoint still needs the complete media binding and unchanged
 file snapshots to authorize resumption. No file handle is used to open a file
 or bypass path, permission, publication or ownership checks.
@@ -685,7 +688,8 @@ file-mode inspection, and transactional manifest handling are clearer there
 than in Bash. JSON shape and transfer-count checks follow `json.load`; there
 is no explicit pre-parse byte or nesting-depth bound. Large metadata can
 therefore consume substantial memory, and transfer-count limits must not be
-described as a parsing-memory limit.
+described as a parsing-memory limit. When the JSON decoder refuses a numeric
+field or nesting depth, the helper reports a controlled data-validation error.
 Its SPDX-plus-module-docstring header is the project-wide Python identity
 contract; `SHELL_STYLE.md`'s Bash banner does not apply.
 
@@ -804,6 +808,12 @@ forced subtitles remain separate; `transcribes-spoken-dialog` alone is not
 an exclusion. Explicit provider-specific rendition roles take precedence over
 a narrowly scoped resource-name fallback, including `_st_VA-MAL_` in a raw
 `de-forced` key.
+For each metadata body returned by the HTTP opener, the fetcher reads to EOF
+within the request and aggregate byte limits. It refuses incomplete bodies and
+charges bytes delivered to its reader, including partial data reported on error.
+It caches a complete body only after its stream closes successfully. The opener
+handles intermediate redirect bodies separately. A refusal by the track header
+or URL policy closes its intermediate response without consuming its body.
 Equal URLs with equal request headers can establish resource identity before
 display. Cross-host subtitle aliases require content identity, not equal paths
 alone. Entries whose language remains unknown or contradictory are retained
@@ -812,6 +822,8 @@ inventory. They are never automatic fallbacks or payload requests. Distinct
 resources with reliable language metadata remain selectable; any subsequent
 content comparison is deferred until a nonempty selection is confirmed.
 Excluded subtitle content is never fetched to establish alias identity.
+
+The catalogue binds inherited HTTP headers to the originating resource and preserves an explicit empty header table. A native subtitle request can follow redirects through several backends. Initial selection and resumed plans require an explicit subtitle header table containing only the replayable header names allowed for cross-origin catalogue requests. These names are User-Agent, Accept, Accept-Language and Sec-Fetch-Mode. This policy assumes their values are ordinary request metadata. The catalogue rejects conflicting master scopes and cannot infer a private header’s origin when its parent has no identified URL. Cached selections made before origin binding require fresh analysis.
 
 The private catalogue retains source/provenance data. A separate public-field
 catalogue contains only bounded labels, track IDs and roles, published
@@ -934,7 +946,13 @@ cue count and start/end milliseconds are compared with the independent
 reference after all postprocessing. One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent
 60–1800-second deadline. FFprobe output and time are bounded, with per-stream
-15-second probes under an overall supervised deadline. A/V comparisons use
+15-second probes under an overall supervised deadline. Once probing ends,
+the helper closes its selector and output pipe and attempts to collect its
+direct child. If the first bounded wait fails, it can signal the still-owned
+child again and wait once more. Together these waits may request up to six
+seconds, so a persistent collection failure leaves time for the supervising
+engine to act. Such a failure remains explicit, with any earlier probe error
+preserved. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
 by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
 Tail probes read to EOF from a position near the expected end. Their endpoint
@@ -1215,7 +1233,7 @@ architecture document. The source ZIP contains the tracked source tree.
 
 | Workflow | Responsibility |
 | --- | --- |
-| `shell.yml` | Fedora 45 checkout identity, x86_64 root and non-root FULL, pinned actionlint and Ruff |
+| `shell.yml` | Fedora 45 checkout identity, x86_64 root and non-root FULL, pinned actionlint, Ruff and ty |
 | `packages.yml` | Git-free source archive, RPM construction, lifecycle, authentication, and previous-release upgrade |
 | `real-tools.yml` | Pinned real-tool behavior and shared-destination qualification on both the latest pin and scheduled current-stable yt-dlp |
 | `qualification.yml` | Fedora RPM Fusion FFmpeg/FFprobe media compatibility with the pinned wheel |
@@ -1237,11 +1255,11 @@ qualification. Historical content proof has no arbitrary calendar expiry; change
 new failure or missing evidence invalidates reuse. Current external inputs and
 explicit requalification/recovery are described in `TESTING.md`.
 
-The Fedora non-root shell job also checks every canonical Python source with hash-pinned
-Ruff in a disposable environment. The source-proof verifier requires that
-step explicitly; local/package archive suites remain offline, and Ruff is not
-installed with the application. Python 3.15 syntax and runtime qualification
-and CodeQL retain their separate roles.
+The Fedora non-root shell job checks every canonical Python source with hash-pinned
+Ruff in a disposable environment. A separate step checks the Python modules
+listed in `test-static.sh --python-types` with the pinned Fedora ty package.
+The source-proof verifier requires both steps. The application and ordinary
+offline test suites require neither tool.
 
 The Fedora non-root shell job can collect passive validation diagnostics through
 `scripts/ci-validation-diagnostics.py`. Its optional private rendezvous identifies
@@ -1463,6 +1481,10 @@ announce its PID at a private barrier. The native helper authenticates its
 marker and generation there. It pins accepted groups across reparenting and
 can follow current kernel child links. CI terminal inventories cover these
 authenticated consumers. An unobserved historical fork is outside that scope.
+Outside a cgroup, a missing child inventory can be skipped only after a new
+readiness check confirms exit on the bound parent's pidfd. If that check
+fails, the sample retains the inventory errno and the parent's identity. The
+private Python exception also records the repoll errno when available.
 The HLS retry barrier, owner wait statuses, lock contention, private command
 plans, decoded output and cancellation tests supply independent functional evidence.
 

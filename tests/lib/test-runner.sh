@@ -11,6 +11,8 @@
 # interruption, or timeout can terminate the supervised process group.
 
 TEST_RUNNER_LOG_DIR=''
+TEST_RUNNER_LOG_IDENTITY=''
+TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED=false
 TEST_RUNNER_CHILD_PIDS=()
 TEST_RUNNER_CHILD_PGIDS=()
 TEST_RUNNER_CHILD_COMPLETIONS=()
@@ -26,7 +28,7 @@ TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=${YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL
 # Validate the bounded grace-period override used by the runner's own signal
 # integration test. Ordinary callers retain fifty 100 ms polls (five seconds).
 test_runner_validate_termination_poll_attempts() {
-    if [[ ! ${TEST_RUNNER_TERMINATION_POLL_ATTEMPTS} =~ ^[0-9]{1,3}$ ]]; then
+    if [[ ! ${TEST_RUNNER_TERMINATION_POLL_ATTEMPTS} =~ ^[0123456789]{1,3}$ ]]; then
         printf '%s\n' \
             'Error: test-runner termination poll attempts must be an integer from 1 through 600.' >&2
         return 64
@@ -52,16 +54,104 @@ PY_NOW
 # Format a non-negative millisecond duration into the named caller variable.
 test_runner_format_duration() {
     (($# == 2)) || return 2
-    local runner_duration_ms=$1
-    local runner_output_name=$2
+    # Match the decimal seconds and three millisecond digits without shell
+    # arithmetic. Padding lets the same expression cover values below 1000.
+    [[ -n $1 && 000$1 =~ ^0*([123456789][0123456789]*)?([0123456789]{3})$ ]] || return 2
+    printf -v "$2" '%s.%ss' "${BASH_REMATCH[1]:-0}" "${BASH_REMATCH[2]}"
+}
 
-    [[ ${runner_duration_ms} =~ ^[0-9]+$ ]] || return 2
-    printf -v "${runner_output_name}" '%d.%03ds' \
-        "$((runner_duration_ms / 1000))" "$((runner_duration_ms % 1000))"
+# Replay a reaped child's result and keep its failure separate from reporting errors.
+# An unavailable end time carries its observation status separately from the child.
+test_runner_report_result() {
+    (($# == 7 || $# == 8)) || return 2
+    local label=$1 child_status=$2 elapsed_ms=$3 log_file=$4 completed_file=$5
+    local -n first_child_status=$6 first_report_status=$7
+    local duration='unavailable'
+    local duration_status=${8:-0} heading_status=0 replay_status=0 summary_status=0 remove_status=0
+    local error_status
+
+    if ((child_status != 0 && first_child_status == 0)); then
+        first_child_status=${child_status}
+    fi
+    if ((duration_status == 0)); then
+        test_runner_format_duration "${elapsed_ms}" duration || duration_status=$?
+    fi
+    printf '\n=== %s ===\n' "${label}" || heading_status=$?
+    cat -- "${log_file}" || replay_status=$?
+    if ((child_status == 0)); then
+        printf '%s: PASS (%s)\n' "${label}" "${duration}" || summary_status=$?
+    else
+        printf '%s: FAIL (status %d, %s)\n' \
+            "${label}" "${child_status}" "${duration}" >&2 || summary_status=$?
+    fi
+    rm -f -- "${log_file}" "${completed_file}" || remove_status=$?
+    for error_status in "${duration_status}" "${heading_status}" "${replay_status}" "${summary_status}" "${remove_status}"; do
+        if ((error_status != 0)); then
+            ((first_report_status != 0)) || first_report_status=${error_status}
+            printf 'Error: incomplete report for %s (duration %d, heading %d, replay %d, summary %d, removal %d).\n' \
+                "${label}" "${duration_status}" "${heading_status}" "${replay_status}" "${summary_status}" "${remove_status}" >&2 || :
+            break
+        fi
+    done
+}
+
+# Resolve a leaf under its current parent and distinguish an absent name from
+# an observation error. The private parent is controlled by the caller.
+_test_runner_log_state() {
+    python3 -I -B - "$1" "$2" <<'PY_LOG_STATE'
+import os
+import stat
+import sys
+
+path, expected = sys.argv[1:]
+parent, name = os.path.split(path)
+
+def inspect():
+    descriptor = os.open(parent or ".", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        directory = os.fstat(descriptor)
+        parent_identity = f"{directory.st_dev}:{directory.st_ino}"
+        if expected and parent_identity != expected.rsplit("/", 1)[0]:
+            raise ValueError
+        try:
+            leaf = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            if not expected:
+                raise
+            return "absent"
+        identity = f"{parent_identity}/{leaf.st_dev}:{leaf.st_ino}"
+        if (not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != os.geteuid()
+                or (expected and expected != identity)):
+            raise ValueError
+        return identity
+    finally:
+        primary = sys.exception()
+        try:
+            os.close(descriptor)
+        except OSError as cause:
+            if primary is None:
+                raise
+            print(f"Error: runner log parent close failed (errno {cause.errno}).", file=sys.stderr)
+
+try:
+    print(inspect())
+except ValueError:
+    print("Error: refusing a changed runner log directory or parent.", file=sys.stderr)
+    sys.exit(70)
+except OSError as cause:
+    print(f"Error: runner log directory observation failed (errno {cause.errno}).", file=sys.stderr)
+    sys.exit(70)
+PY_LOG_STATE
 }
 
 # Create the private directory used for deterministic parallel-suite logs.
 test_runner_initialize() {
+    local log_leaf
+
+    if ! command -v cmp >/dev/null 2>&1; then
+        printf '%s\n' 'Error: required test-runner command is absent: cmp' >&2
+        return 127
+    fi
     ((${#TEST_RUNNER_CHILD_PIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_PGIDS[@]} == 0)) || return 70
     ((${#TEST_RUNNER_CHILD_COMPLETIONS[@]} == 0)) || return 70
@@ -76,6 +166,18 @@ test_runner_initialize() {
 
     test_runner_validate_termination_poll_attempts || return
     TEST_RUNNER_LOG_DIR=$(mktemp -d) || return 70
+    if ! TEST_RUNNER_LOG_IDENTITY=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" ''); then
+        log_leaf=${TEST_RUNNER_LOG_DIR##*/}
+        # GNU mktemp supplies this opaque basename. Do not print unchecked
+        # environment paths or remove a directory whose identity is unknown.
+        if [[ ${log_leaf} =~ ^tmp\.[a-zA-Z0-9]{10}$ ]]; then
+            printf 'Error: runner log admission failed; inspect %s under the selected temporary directory.\n' \
+                "${log_leaf}" >&2
+        else
+            printf '%s\n' 'Error: runner log admission failed; its unverified path is retained.' >&2
+        fi
+        return 70
+    fi
 }
 
 # Replace the background Bash subshell with a Python session supervisor. The
@@ -233,8 +335,20 @@ if completion_path:
     try:
         with open(completion_path, "x", encoding="ascii") as completion_file:
             completion_file.write(f"{time.monotonic_ns() // 1_000_000}\n")
-    except OSError:
-        os._exit(70)
+    except OSError as error:
+        # An unusable receipt is a harness failure. Keep the separately
+        # observed command outcome in the worker log before returning 70.
+        if os.WIFEXITED(wait_status):
+            outcome = f"exited with status {os.WEXITSTATUS(wait_status)}"
+        elif os.WIFSIGNALED(wait_status):
+            outcome = f"terminated by signal {os.WTERMSIG(wait_status)}"
+        else:
+            outcome = "has an unknown wait status"
+        try:
+            print(f"Error: validation completion record could not be published "
+                  f"(errno {error.errno}); command {outcome}.", file=sys.stderr, flush=True)
+        finally:
+            os._exit(70)
 
 if os.WIFEXITED(wait_status):
     command_status = os.WEXITSTATUS(wait_status)
@@ -269,7 +383,9 @@ _test_runner_launch_child() {
 }
 
 # Read one complete launcher identity from the private handoff file. The file
-# can be visible briefly before printf has published its full record.
+# can be visible briefly before printf has published its full record. Return
+# 1 while incomplete, 70 for a malformed complete line, or the comparison
+# error. The caller retains cleanup ownership and replays its first signal.
 test_runner_read_child_identity() {
     (($# == 3)) || return 2
     local output_name=$1
@@ -279,13 +395,25 @@ test_runner_read_child_identity() {
     local identity_start_time=''
     local identity_trailing=''
 
-    [[ ${expected_pid} =~ ^[1-9][0-9]*$ ]] || return 2
+    [[ ${expected_pid} =~ ^[123456789][0123456789]*$ ]] || return 2
     [[ -f ${identity_file} && ! -L ${identity_file} ]] || return 1
-    IFS=' ' read -r identity_pid identity_start_time identity_trailing \
-        <"${identity_file}" || return 1
+    # An open failure is a harness fault. An opened handoff may still be
+    # awaiting its first complete line. Bash restores fd 3 on either return.
+    {
+        IFS=' ' read -r identity_pid identity_start_time identity_trailing <&3 || return 1
+    } 3<"${identity_file}" || return 70
     [[ ${identity_pid} == "${expected_pid}" &&
-        ${identity_start_time} =~ ^[1-9][0-9]*$ &&
-        -z ${identity_trailing} ]] || return 1
+        ${identity_start_time} =~ ^[123456789][0123456789]*$ &&
+        -z ${identity_trailing} ]] || return 70
+    # read ignores NUL and stops at the first newline. Authenticate the
+    # publisher's single, complete record before returning its start time.
+    cmp -s -- "${identity_file}" - <<<"${expected_pid} ${identity_start_time}" || {
+        local comparison_status=$?
+        # A complete line that differs from the publication cannot become a
+        # valid partial handoff. Preserve a comparator fault separately.
+        ((comparison_status != 1)) || return 70
+        return "${comparison_status}"
+    }
     printf -v "${output_name}" '%s' "${identity_start_time}"
 }
 
@@ -331,6 +459,7 @@ _test_runner_start_child() {
     local child_start_time=''
     local identity_file=''
     local parent_observed_start_time=''
+    local last_identity_read=false
     local command_status=0
     local runner_pid=${BASHPID}
     shift 3
@@ -381,15 +510,21 @@ _test_runner_start_child() {
         if test_runner_read_child_identity \
             child_start_time "${identity_file}" "${child_pid}"; then
             break
+        else
+            command_status=$?
         fi
+        if ((command_status != 1)); then
+            test_runner_finish_start_transition
+            return "${command_status}"
+        fi
+        [[ ${last_identity_read} == false ]] || break
         if ! test_runner_read_active_child_start_time \
             parent_observed_start_time "${child_pid}" "${runner_pid}"; then
             # Once the launcher is no longer active, its writes are closed.
             # Re-read once so a record observed while still empty or partial
             # cannot turn a successfully launched command into status 70.
-            test_runner_read_child_identity \
-                child_start_time "${identity_file}" "${child_pid}" || true
-            break
+            last_identity_read=true
+            continue
         fi
         # A fatal request cannot wait for a delayed child-side publication.
         # The same-snapshot PPID/start-time proof safely authenticates the
@@ -469,16 +604,19 @@ test_runner_read_completion() {
     (($# == 2)) || return 2
     local completion_file=$1
     local output_name=$2
-    local -a records=()
+    local records=''
 
     if [[ ! -f ${completion_file} || -L ${completion_file} ||
         ! -r ${completion_file} ]]; then
         return 70
     fi
-    mapfile -t records <"${completion_file}"
-    ((${#records[@]} == 1)) || return 70
-    [[ ${records[0]} =~ ^[0-9]+$ ]] || return 70
-    printf -v "${output_name}" '%s' "${records[0]}"
+    IFS= read -r -n 20 records <"${completion_file}" || return 70
+    [[ ${records} =~ ^(0|[123456789][0123456789]{0,18})$ ]] || return 70
+    # Consumers subtract this timestamp in signed shell arithmetic.
+    printf -v records '%d' "${records}" 2>/dev/null || return 70
+    # The publisher writes exactly one ASCII integer followed by LF.
+    cmp -s -- "${completion_file}" - <<<"${records}" || return 70
+    printf -v "${output_name}" '%s' "${records}"
 }
 
 # Signal zero only observes a group. After authenticated collective KILL no
@@ -814,6 +952,8 @@ test_runner_terminate_children() {
 # shellcheck disable=SC2120
 test_runner_cleanup() {
     local signal_name=${1:-TERM}
+    local removal_status=0
+    local state
 
     if ((${#TEST_RUNNER_CHILD_PIDS[@]} > 0)); then
         test_runner_terminate_children "${signal_name}" || true
@@ -823,11 +963,27 @@ test_runner_cleanup() {
         return 0
     fi
 
-    if [[ -n ${TEST_RUNNER_LOG_DIR} && -d ${TEST_RUNNER_LOG_DIR} &&
-        ! -L ${TEST_RUNNER_LOG_DIR} ]]; then
-        rm -rf -- "${TEST_RUNNER_LOG_DIR}" || true
+    if [[ -n ${TEST_RUNNER_LOG_DIR} ]]; then
+        if [[ -z ${TEST_RUNNER_LOG_IDENTITY} ]]; then
+            printf '%s\n' 'Error: runner log directory identity is unavailable.' >&2
+            return 70
+        fi
+        state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
+        if [[ ${state} != absent ]]; then
+            rm -rf -- "${TEST_RUNNER_LOG_DIR}" || removal_status=$?
+            if ((removal_status != 0)); then
+                printf 'Error: unable to remove runner log directory (rm status %d).\n' "${removal_status}" >&2
+                return 70
+            fi
+            state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
+            if [[ ${state} != absent ]]; then
+                printf '%s\n' 'Error: runner log directory remains after cleanup.' >&2
+                return 70
+            fi
+        fi
     fi
     TEST_RUNNER_LOG_DIR=''
+    TEST_RUNNER_LOG_IDENTITY=''
     TEST_RUNNER_CHILD_TOKENS=()
     TEST_RUNNER_CHILD_START_TIMES=()
     TEST_RUNNER_KILLED_GROUPS=()
@@ -837,12 +993,38 @@ test_runner_cleanup() {
     TEST_RUNNER_DEFERRED_STATUS=''
 }
 
+# EXIT retains an earlier application or signal status. A cleanup failure
+# becomes the verdict only when the rest of the run succeeded.
+test_runner_exit_cleanup() {
+    local status=$?
+    local signal_name=TERM
+
+    trap '' HUP INT TERM
+    trap - EXIT
+    ((status != 130)) || signal_name=INT
+    # Cleanup reports its own error and explicitly handles child and rm status.
+    # shellcheck disable=SC2310
+    if [[ ${TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED} == false ]] && ! test_runner_cleanup "${signal_name}"; then
+        ((status != 0)) || status=70
+    fi
+    exit "${status}"
+}
+
 # Complete non-reentrant child cleanup and preserve the conventional signal
 # exit status selected by the caller.
 test_runner_handle_signal() {
     (($# == 2)) || return 2
     local signal_name=$1
     local exit_status=$2
+    local frame
+
+    # Bash can dispatch another signal after entering this handler and before
+    # it records the first request or ignores the remaining signals.
+    for frame in "${FUNCNAME[@]:1}"; do
+        if builtin test "${frame}" = test_runner_handle_signal; then
+            return 0
+        fi
+    done
 
     # Once a signal has been deferred, it remains authoritative even if child
     # registration has just transitioned to its completed state. This also
@@ -859,6 +1041,9 @@ test_runner_handle_signal() {
 
     trap '' HUP INT TERM
     test_runner_terminate_children "${signal_name}" || true
-    test_runner_cleanup
+    # The selected signal status remains primary if cleanup also reports an error.
+    # shellcheck disable=SC2310
+    test_runner_cleanup || true
+    TEST_RUNNER_SIGNAL_CLEANUP_ATTEMPTED=true
     exit "${exit_status}"
 }

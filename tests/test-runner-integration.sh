@@ -22,9 +22,58 @@ source "${SCRIPT_DIR}/lib/project-files.sh"
 # shellcheck source=lib/test-runner.sh
 source "${SCRIPT_DIR}/lib/test-runner.sh"
 
-cleanup() {
-    trap - EXIT HUP INT TERM
-    test_runner_cleanup
+test_first_dispatched_signal() {
+    local starting expected
+
+    for starting in true false; do
+        assert_status 129 "first dispatched HUP survives nested TERM (startup=${starting})" \
+            timeout --signal=KILL 5s bash -s -- "${SCRIPT_DIR}/lib/test-runner.sh" "${starting}" <<'BASH_FIRST_SIGNAL'
+set -euT
+source "$1"
+TEST_RUNNER_STARTING_CHILD=$2
+nested_sent=false
+at_handler_entry() {
+    if [[ ${FUNCNAME[1]:-} == test_runner_handle_signal && ${nested_sent} == false ]]; then
+        nested_sent=true
+        printf 'first HUP callback entered\n'
+        kill -TERM "${BASHPID}"
+    fi
+}
+trap at_handler_entry DEBUG
+trap 'test_runner_handle_signal HUP 129' HUP
+trap 'printf "nested TERM dispatched\n"; test_runner_handle_signal TERM 143' TERM
+kill -HUP "${BASHPID}"
+printf 'deferred=%s/%s\n' "${TEST_RUNNER_DEFERRED_SIGNAL}" "${TEST_RUNNER_DEFERRED_STATUS}"
+test_runner_finish_start_transition
+exit 92
+BASH_FIRST_SIGNAL
+        expected=$'first HUP callback entered\nnested TERM dispatched'
+        if [[ ${starting} == true ]]; then
+            expected+=$'\ndeferred=HUP/129'
+        fi
+        assert_equals "${expected}" "${ASSERT_OUTPUT}" "first callback and nested dispatch (startup=${starting})"
+    done
+}
+
+test_completion_record_bytes() {
+    local receipt="${TEST_RUNNER_LOG_DIR}/completion-record" stamp='unchanged' wire status
+
+    for wire in 0 123 9223372036854775807; do
+        printf '%s\n' "${wire}" >"${receipt}"
+        test_runner_read_completion "${receipt}" stamp
+        assert_equals "${wire}" "${stamp}" 'read the complete decimal timestamp'
+    done
+    for wire in '123' '123\x00bogus\n' '1\x0023\n' '123\n4\n' '123\r\n' \
+        '00008\n' '١٢٣\n' '１２３\n' '9223372036854775808\n' '10000000000000000000\n'; do
+        printf '%b' "${wire}" >"${receipt}"
+        stamp='unchanged'
+        status=0
+        # The scheduler will fall back to its independently observed reap time.
+        # shellcheck disable=SC2310
+        test_runner_read_completion "${receipt}" stamp || status=$?
+        assert_equals '70' "${status}" "reject invalid completion record ${wire}"
+        assert_equals 'unchanged' "${stamp}" 'invalid completion time is never returned'
+    done
 }
 
 test_startup_signal_registration_stress() {
@@ -128,11 +177,11 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, token) -> bool:
-    expected = f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-startup-stress-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-startup-stress-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     for iteration in range(30):
         marker = root / f"child-{iteration}.pid"
@@ -232,11 +281,12 @@ with tempfile.TemporaryDirectory(prefix="runner-startup-stress-") as temp_dir:
                     f"startup signal iteration {iteration} left child {child_pid}"
                 )
         finally:
-            if child_pid and running(child_pid, marker):
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            with identity_observer.runner_fixture_cleanup():
+                if child_pid and running(child_pid, marker):
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 PY_STARTUP_STRESS
 }
 
@@ -314,11 +364,11 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, token) -> bool:
-    expected = f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_TEST_CHILD_TOKEN={token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-final-transition-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-final-transition-")) as temp_dir:
     marker = pathlib.Path(temp_dir) / "child.pid"
     fixture_env = os.environ.copy()
     fixture_env["YTDLP_ARIA2_TEST_CHILD_TOKEN"] = str(marker)
@@ -343,11 +393,12 @@ with tempfile.TemporaryDirectory(prefix="runner-final-transition-") as temp_dir:
                 f"final-transition signal left child {child_pid}"
             )
     finally:
-        if running(child_pid, marker):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        with identity_observer.runner_fixture_cleanup():
+            if running(child_pid, marker):
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 PY_FINAL_TRANSITION
 }
 
@@ -373,7 +424,7 @@ fixture = r'''
 set -euo pipefail
 source "$1"
 trap 'test_runner_handle_signal TERM 143' TERM
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' python3 -I -B "$2" "$3" "$4" "$5"
 status=0
@@ -457,13 +508,46 @@ with tempfile.TemporaryDirectory(prefix="runner-ordinary-descendants-") as raw:
 PY_ORDINARY_DESCENDANTS
 }
 
+# Compare the entire receipt, including its final newline. The shell supplies
+# the expected bytes directly so an independent writer cannot fail unobserved.
+assert_repeat_receipt() {
+    (($# == 3)) || test_error 'assert_repeat_receipt requires a path, expected text and failure label.'
+    local receipt=$1 expected=$2 failure_label=$3 status=0
+    { cmp -s -- "${receipt}" - || status=$?; } <<<"${expected}" \
+        || test_error 'Cannot supply the expected repeat receipt.'
+
+    case ${status} in
+        0) ;;
+        1) fail "${failure_label}" ;;
+        *) test_error "Cannot compare the repeat receipt (cmp status ${status})." ;;
+    esac
+}
+
 test_parallel_repeat_runner() {
     local barrier_root="${TEST_RUNNER_LOG_DIR}/repeat-barrier"
+    local test_locale label receipt french_decimal
 
     assert_status 64 'repeat runner rejects an invalid termination grace override' \
         env YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=0 \
         bash "${SCRIPT_DIR}/repeat-qualification.sh" \
         --runs 1 --jobs 1 -- bash -c 'exit 0'
+
+    if french_decimal=$(env LC_ALL=fr_FR.utf8 locale decimal_point 2>/dev/null) && [[ ${french_decimal} == , ]]; then
+        receipt="${TEST_RUNNER_LOG_DIR}/rejected-numeric-command"
+        assert_status_split 2 'repeat count requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 bash "${SCRIPT_DIR}/repeat-qualification.sh" --runs '١' -- touch -- "${receipt}"
+        assert_text_contains "${ASSERT_STDERR}" 'repetition count must be an integer' 'repeat count admission diagnostic'
+        assert_status_split 2 'suite concurrency requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 bash "${SCRIPT_DIR}/run-all.sh" --jobs '١' --list
+        assert_text_contains "${ASSERT_STDERR}" 'test concurrency must be an integer' 'suite concurrency admission diagnostic'
+        assert_status_split 64 'termination grace requires ASCII digits under French collation' \
+            env LC_ALL=fr_FR.utf8 YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS='١' \
+            bash "${SCRIPT_DIR}/repeat-qualification.sh" --runs 1 -- touch -- "${receipt}"
+        assert_text_contains "${ASSERT_STDERR}" 'termination poll attempts must be an integer' 'grace admission diagnostic'
+        [[ ! -e ${receipt} ]] || fail 'The repeat runner launched a worker for a rejected numeric option.'
+    else
+        printf '%s\n' 'SKIP: French decimal locale unavailable for numeric runner admission.'
+    fi
 
     assert_status 2 'repeat runner rejects run-count overflow before arithmetic' \
         bash "${SCRIPT_DIR}/repeat-qualification.sh" \
@@ -476,6 +560,24 @@ test_parallel_repeat_runner() {
         --runs 0001 --jobs 0001 -- bash -c 'exit 0'
 
     mkdir -p -- "${barrier_root}"
+    printf -v label '%160s' ''
+    label=${label// /é}
+    for test_locale in C C.UTF-8; do
+        receipt="${barrier_root}/locale-${test_locale}"
+        # The child records its inherited locale after the runner admits the label.
+        # shellcheck disable=SC2016
+        assert_status 0 'repeat runner admits 160 Unicode characters' \
+            env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+            --runs 1 --label "${label}" -- bash -c 'printf "%s\n" "$LC_ALL" >"$1"' bash "${receipt}"
+        assert_repeat_receipt "${receipt}" "${test_locale}" \
+            'The repeat child must inherit its original locale.'
+        assert_status_split 2 'repeat runner rejects 161 Unicode characters' \
+            env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+            --runs 1 --label "${label}é" -- touch -- "${receipt}-invalid"
+        assert_text_contains "${ASSERT_STDERR}" 'one non-empty line of at most 160 characters' \
+            'repeat runner reports the label limit'
+        [[ ! -e ${receipt}-invalid ]] || fail 'The repeat runner launched the rejected label.'
+    done
     # The nested Bash child, not this test shell, expands the repeat metadata.
     # shellcheck disable=SC2016
     assert_status_split 17 'parallel repeat runner preserves ordered failures' \
@@ -512,6 +614,73 @@ test_parallel_repeat_runner() {
     assert_text_contains "${ASSERT_STDERR}" \
         'Synthetic repeat 2/3: FAIL (status 17,' \
         'repeat runner reports the exact child failure'
+}
+
+test_repeat_report_preserves_child_failure() {
+    local case_root="${TEST_RUNNER_LOG_DIR}/repeat-report"
+    mkdir -p -- "${case_root}/bin" "${case_root}/tmp"
+    cat >"${case_root}/bin/cat" <<'EOF_REPEAT_READ'
+#!/usr/bin/env bash
+if [[ $# == 2 && $1 == -- && $2 == "${TMPDIR}"/tmp.*/repeat-1.log ]]; then
+    printf '%s\n' 'first log read refused' >>"${REPEAT_FAULT_RECEIPT}"
+    exit 72
+fi
+exec /usr/bin/cat "$@"
+EOF_REPEAT_READ
+    chmod 700 -- "${case_root}/bin/cat"
+    # The repeat command consumes each worker’s own iteration, inside its shell.
+    # shellcheck disable=SC2016
+    assert_status_split 29 'a replay failure cannot replace a later child failure' \
+        env TMPDIR="${case_root}/tmp" REPEAT_FAULT_RECEIPT="${case_root}/refusal" \
+        PATH="${case_root}/bin:${PATH}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
+        --label Probe --runs 2 --jobs 1 -- bash -c \
+        'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
+         if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 2 ]]; then exit 29; fi'
+    assert_repeat_receipt "${case_root}/refusal" 'first log read refused' \
+        'The first repeat log must be refused exactly once.'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'the second repeat log is replayed'
+    assert_text_contains "${ASSERT_STDERR}" 'Probe 2/2: FAIL (status 29,' 'the second child failure is reported'
+    assert_text_contains "${ASSERT_STDERR}" 'replay 72' 'the distinct replay failure is reported'
+}
+
+test_repeat_clock_preserves_child_failure() {
+    local case_root="${TEST_RUNNER_LOG_DIR}/repeat-clock"
+    local fixture="${case_root}/fixture/tests"
+    mkdir -p -- "${fixture}/lib" "${case_root}/tmp"
+    cp -- "${SCRIPT_DIR}/repeat-qualification.sh" "${fixture}/"
+    cp -- "${SCRIPT_DIR}/lib/test-runner.sh" "${fixture}/lib/"
+    cat >>"${fixture}/lib/test-runner.sh" <<'EOF_REPEAT_CLOCK'
+test_runner_read_completion() {
+    [[ $# == 2 && -s $1 ]] || return 74
+    printf 'receipt %s\n' "${1##*/}" >>"${CLOCK_RECEIPT}"
+    : >"${CLOCK_RECEIPT}.pending"
+    return 70
+}
+
+test_runner_now_ms() {
+    if [[ -f ${CLOCK_RECEIPT}.pending ]]; then
+        rm -- "${CLOCK_RECEIPT}.pending" || return 75
+        printf '%s\n' 'fallback refused' >>"${CLOCK_RECEIPT}"
+        return 73
+    fi
+    printf '%s\n' 1000
+}
+EOF_REPEAT_CLOCK
+    # The payload reads its own iteration inside the child.
+    # shellcheck disable=SC2016
+    assert_status_split 37 'a clock failure preserves the reaped child and later iterations' \
+        env TMPDIR="${case_root}/tmp" CLOCK_RECEIPT="${case_root}/receipt" \
+        bash "${fixture}/repeat-qualification.sh" --label Clock --runs 2 --jobs 1 -- bash -c \
+        'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
+         if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 1 ]]; then exit 37; fi'
+    assert_repeat_receipt "${case_root}/receipt" \
+        $'receipt repeat-1.completed\nfallback refused\nreceipt repeat-2.completed\nfallback refused' \
+        'Both published completion files must reach the injected fallback.'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=1' 'first worker log is replayed'
+    assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'second worker log is replayed'
+    assert_text_contains "${ASSERT_STDERR}" 'Clock 1/2: FAIL (status 37, unavailable)' 'first child status survives'
+    assert_text_contains "${ASSERT_STDOUT}" 'Clock 2/2: PASS (unavailable)' 'later passing child is reported'
+    assert_text_contains "${ASSERT_STDERR}" 'duration 73' 'secondary clock failure is reported'
 }
 
 test_ffmpeg_cancellation_group_registration() {
@@ -689,7 +858,7 @@ test_runner_read_start_time() {
     _test_runner_original_read_start_time "$@"
 }
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' bash -c 'exit 0'
 [[ ${TEST_RUNNER_CHILD_START_TIMES[0]:-} =~ ^[1-9][0-9]*$ ]]
@@ -706,6 +875,42 @@ BASH_DELAYED_IDENTITY
     then
         fail 'runner accepted or leaked a delayed child identity handshake'
     fi
+}
+
+test_child_identity_record_bytes() {
+    local receipt="${TEST_RUNNER_LOG_DIR}/identity-record" stamp='unchanged' wire status expected_status
+
+    printf '123 456\n' >"${receipt}"
+    test_runner_read_child_identity stamp "${receipt}" 123
+    assert_equals '456' "${stamp}" 'read the start time published for the expected PID'
+    for wire in '123 456' '124 456\n' '123 456\nother\n' '1\x0023 456\n' \
+        '123 456\x00\n' '123  456\n' '123 456 \n' '123 456\r\n' '123 ١٢٣\n' '123 １２３\n'; do
+        printf '%b' "${wire}" >"${receipt}"
+        stamp='unchanged'
+        status=0
+        expected_status=70
+        [[ ${wire} != '123 456' ]] || expected_status=1
+        # Only the incomplete publication is eligible for another read.
+        # shellcheck disable=SC2310
+        test_runner_read_child_identity stamp "${receipt}" 123 || status=$?
+        assert_equals "${expected_status}" "${status}" "reject invalid launcher record ${wire}"
+        assert_equals 'unchanged' "${stamp}" 'unauthenticated identity is never returned'
+    done
+
+    printf '123 456\n' >"${receipt}"
+    chmod 000 -- "${receipt}"
+    if [[ -r ${receipt} ]]; then
+        printf '%s\n' 'SKIP: current credentials can read mode-000 launcher receipts.'
+    else
+        stamp='unchanged'
+        status=0
+        # A complete, inaccessible record cannot justify polling for more bytes.
+        # shellcheck disable=SC2310
+        test_runner_read_child_identity stamp "${receipt}" 123 2>/dev/null || status=$?
+        assert_equals '70' "${status}" 'launcher identity open failed permanently'
+        assert_equals 'unchanged' "${stamp}" 'failed open cannot change the caller identity'
+    fi
+    chmod 600 -- "${receipt}"
 }
 
 test_partial_child_identity_handshake() {
@@ -756,7 +961,7 @@ _test_runner_launch_child() {
         >"${identity_file}"
 }
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' bash -c 'exit 0'
 [[ ${TEST_RUNNER_CHILD_START_TIMES[0]:-} =~ ^[1-9][0-9]*$ ]]
@@ -810,11 +1015,11 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, identity_token) -> bool:
-    expected = f"YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN={identity_token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN={identity_token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-stopped-identity-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-stopped-identity-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     marker = root / "launcher.pid"
     identity_token = str(root / "identity")
@@ -853,14 +1058,18 @@ with tempfile.TemporaryDirectory(prefix="runner-stopped-identity-") as temp_dir:
                 "runner left a launcher stopped before identity publication"
             )
     finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait(timeout=5)
-        if child_pid and running(child_pid, identity_token):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            with identity_observer.runner_fixture_cleanup():
+                if runner.poll() is None:
+                    runner.kill()
+                    runner.wait(timeout=5)
+        finally:
+            with identity_observer.runner_fixture_cleanup():
+                if child_pid and running(child_pid, identity_token):
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 PY_STOPPED_IDENTITY
 }
 
@@ -873,6 +1082,7 @@ test_signal_resistant_sanitized_child() {
     python3 -I -B - "${runner_library}" "${sleep_path}" <<'PY_SIGNAL_RESISTANT'
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -886,7 +1096,7 @@ source "$1"
 marker=$2
 sleep_path=$3
 
-trap 'test_runner_cleanup' EXIT
+trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=2
 test_runner_start_child 0 '' \
@@ -925,11 +1135,11 @@ identity_spec.loader.exec_module(identity_observer)
 
 
 def running(pid: int, identity_token) -> bool:
-    expected = f"YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN={identity_token}".encode()
+    expected = os.fsencode(f"YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN={identity_token}")
     return identity_observer.token_process_is_live(pid, expected)
 
 
-with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
+with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(prefix="runner-signal-resistant-")) as temp_dir:
     root = pathlib.Path(temp_dir)
     marker = root / "child.pid"
     identity_token = str(root / "identity")
@@ -937,21 +1147,35 @@ with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
     environment["YTDLP_ARIA2_STUBBORN_FIXTURE_TOKEN"] = identity_token
     child_pid = 0
     try:
-        result = subprocess.run(
-            ["bash", "-c", fixture, "bash", library, str(marker), sleep_path],
-            env=environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=5,
-            check=False,
-        )
-        if marker.exists():
-            child_pid = int(marker.read_text(encoding="ascii").strip())
-        if result.returncode != 0:
-            raise AssertionError(
-                "signal-resistant fixture failed: "
-                + result.stderr.decode(errors="replace")
+        try:
+            result = subprocess.run(
+                ["bash", "-c", fixture, "bash", library, str(marker), sleep_path],
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
             )
+            if result.returncode != 0:
+                raise AssertionError(
+                    "signal-resistant fixture failed: "
+                    + result.stderr.decode(errors="replace")
+                )
+        finally:
+            with identity_observer.runner_fixture_cleanup():
+                try:
+                    with marker.open("rb") as stream:
+                        record = stream.read(12)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # The child writes its positive Linux PID and a single LF before exec.
+                    published = int(record) if re.fullmatch(rb"[1-9][0-9]{0,9}\n", record) else 0
+                    if not 1 <= published <= 0x7fffffff:
+                        raise AssertionError("signal-resistant fixture published an invalid child PID")
+                    child_pid = published
+        if child_pid <= 0:
+            raise AssertionError("signal-resistant fixture did not publish a positive child PID")
         deadline = time.monotonic() + 2
         while child_pid and running(child_pid, identity_token):
             if time.monotonic() >= deadline:
@@ -961,11 +1185,12 @@ with tempfile.TemporaryDirectory(prefix="runner-signal-resistant-") as temp_dir:
                 )
             time.sleep(0.02)
     finally:
-        if child_pid and running(child_pid, identity_token):
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        with identity_observer.runner_fixture_cleanup():
+            if child_pid > 0 and running(child_pid, identity_token):
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 PY_SIGNAL_RESISTANT
 }
 
@@ -1015,7 +1240,10 @@ finish_fixture() {
     trap - EXIT
     printf '%s %s\n' "$status" "$TEST_RUNNER_STARTING_CHILD" >"$STARTUP_CASE/state"
     ((status != 130)) || signal_name=INT
-    test_runner_cleanup "$signal_name"
+    if ! test_runner_cleanup "$signal_name"; then
+        ((status != 0)) || status=70
+        exit "$status"
+    fi
     [[ -z $TEST_RUNNER_LOG_DIR && ${#TEST_RUNNER_CHILD_PIDS[@]} == 0 ]]
     printf 'clean\n' >"$STARTUP_CASE/clean"
     exit "$status"
@@ -1409,6 +1637,35 @@ def stop(process, records):
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
+def finish_monitor_case(case, process, records, *, terminal=None):
+    """Keep the original verdict while attempting each independent release."""
+    primary = sys.exception()
+    first = primary
+
+    def attempt(label, operation, *arguments):
+        nonlocal first
+        try:
+            operation(*arguments)
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                first.add_note(f"Monitor fixture {label} also failed.")
+
+    if terminal is not None:
+        master, slave, events = terminal
+        if primary is not None:
+            attempt("terminal observation", terminal_failure_evidence,
+                    case, process, records, events, master, primary)
+    attempt("barrier release", (case / "release").touch)
+    attempt("process collection", stop, process, records)
+    if terminal is not None:
+        attempt("slave close", os.close, slave)
+        attempt("master close", os.close, master)
+    if primary is None and first is not None:
+        raise first
+
+
 mode_observer = r'''
 set -euo pipefail
 set +m
@@ -1431,7 +1688,7 @@ set -m
 umask 077
 source "$1"
 test_runner_initialize
-trap test_runner_cleanup EXIT
+trap test_runner_exit_cleanup EXIT
 trap 'test_runner_handle_signal HUP 129' HUP
 trap 'test_runner_handle_signal INT 130' INT
 trap 'test_runner_handle_signal TERM 143' TERM
@@ -1659,8 +1916,7 @@ try:
                 for record in records:
                     assert_stopped(record, f"monitor case {index} stage={stage} signal={fatal}")
             finally:
-                (case / "release").touch()
-                stop(process, records)
+                finish_monitor_case(case, process, records)
 
         # A terminal sends INT to the foreground utility's group, which differs
         # from a kill(INT) directed at the monitor-mode runner itself. Exercise
@@ -1851,14 +2107,8 @@ exec /usr/bin/rm "$@"
                         assert_stopped(
                             record, f"terminal case {entrypoint} stage={stage} repeated={repeated}",
                         )
-                except BaseException as error:
-                    terminal_failure_evidence(case, process, records, events, master, error)
-                    raise
                 finally:
-                    (case / "release").touch()
-                    stop(process, records)
-                    os.close(slave)
-                    os.close(master)
+                    finish_monitor_case(case, process, records, terminal=(master, slave, events))
 except Interrupted as error:
     raise SystemExit(128 + error.number)
 
@@ -2206,14 +2456,16 @@ while True:
     if result.returncode or not (root / "preserve-active-engine").exists():
         raise AssertionError("outer real-tool cleanup removed an unconfirmed engine's state")
 
+    shutdown_fault = OSError(24, "controlled capture failure during shutdown")
+
     class FailedCaptureProcess(UnresponsiveProcess):
         communications = 0
 
         def communicate(self, timeout):
             self.communications += 1
             if self.communications == 1:
-                raise subprocess.TimeoutExpired("initial capture timeout", timeout)
-            raise OSError(24, "controlled capture failure during shutdown")
+                raise subprocess.TimeoutExpired(["inert"], timeout, output=b"fixture out", stderr=b"fixture err")
+            raise shutdown_fault
 
     root = base / "capture-error"
     root.mkdir()
@@ -2222,10 +2474,13 @@ while True:
     exec(implementation, namespace)
     try:
         namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
-    except subprocess.TimeoutExpired:
-        pass
+    except subprocess.TimeoutExpired as first:
+        if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
+            raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
     else:
         raise AssertionError("shutdown capture failure replaced the original timeout")
+    if shutdown_fault.__traceback__ is None:
+        raise AssertionError("shutdown capture did not raise the injected descriptor error")
     if not (root / "preserve-active-engine").exists():
         raise AssertionError("shutdown capture failure discarded the live engine's state")
 
@@ -2919,7 +3174,7 @@ import sys
 import tempfile
 
 project = Path(sys.argv[1]).resolve().parents[2]
-source = Path(sys.argv[1]).read_text()
+source = Path(sys.argv[1]).read_text(encoding="utf-8")
 match = re.search(r"^find_test_processes\(\) \{\n.*?^\}\n", source, re.M | re.S)
 if match is None:
     raise AssertionError("unable to extract actual mock process scanner")
@@ -2945,23 +3200,67 @@ fi
 
 with tempfile.TemporaryDirectory(prefix="mock-process-scan-") as directory:
     root = Path(directory)
-    token = str(root / "needle space é\nend")
+    token = str(root / os.fsdecode(b"needle space \xc3\xa9\nend-\xff"))
     fake_project = root / "project"
     (fake_project / "tests").mkdir(parents=True)
     # Inject a native observer refusal at the adapter boundary. Kernel and
     # attribution behavior are exercised separately with the real helper.
     (fake_project / "tests/process-observer.py").write_text("""import os
+import sys
+
 class Observer:
-    def __init__(self, *args, **kwargs): pass
+    def __init__(self, *args, **kwargs):
+        self.samples = 0
+        self.refusal = None
     def stat(self, pid): return {'start': 1}
     def register_root(self, pid, start): return True
-    def close(self): pass
-    def sample(self): raise OSError(int(os.environ['MOCK_OBSERVATION_FAULT']), 'fixture refusal')
-""")
-    for number in (errno.EACCES, errno.EIO):
+    def sample(self):
+        self.samples += 1
+        self.refusal = OSError(int(os.environ['MOCK_OBSERVATION_FAULT']), 'fixture refusal')
+        raise self.refusal
+    def close(self):
+        # Record the very exception the adapter handled on its way to exit 70.
+        active = sys.exception()
+        caught = active.__context__ if isinstance(active, SystemExit) and active.code == 70 else None
+        with open(__file__ + '.samples', 'a', encoding='ascii') as proof:
+            if isinstance(caught, OSError) and caught is self.refusal:
+                print(self.samples, type(caught).__name__, caught.errno, file=proof)
+            else:
+                print('unrelated refusal', file=proof)
+""", encoding='utf-8')
+    receipt = fake_project / 'tests/process-observer.py.samples'
+    expected_samples = []
+    for number, name in ((errno.EACCES, 'PermissionError'), (errno.EIO, 'OSError')):
         refused = scan(token, fake_project, check=False, fault=str(number))
-        if refused.returncode != 70 or refused.stdout or 'observation is incomplete' not in refused.stderr:
-            raise AssertionError("attributed unreadable process was classified as absent")
+        if (refused.returncode != 70 or refused.stdout
+                or refused.stderr != 'FAIL: mock process observation is incomplete.\n'):
+            raise AssertionError("unexpected status or diagnostic for the mocked scanner refusal")
+        expected_samples.append(f'1 {name} {number}')
+        if not receipt.is_file() or receipt.read_text(encoding='ascii').splitlines() != expected_samples:
+            raise AssertionError("scanner did not handle the requested sample exception exactly once")
+
+    # Substitute only the observer's stdout protocol. A malformed record
+    # anywhere in that stream must leave both prior identity arrays intact.
+    registry = "set -euo pipefail\n" + function + '''
+PROJECT_DIR=$1
+TEST_PROCESS_PIDS=(41 42)
+TEST_PROCESS_IDENTITIES=(41:401 42:402)
+TEST_ANNOUNCED_CONSUMERS=()
+python3() { printf '%s\\n' "$MOCK_REGISTRY_OUTPUT"; }
+status=0
+find_test_processes || status=$?
+printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]}"
+'''
+    for wire, expected in (
+            ("broken\n51 501", (70, "41 42", "41:401 42:402")),
+            ("51 501\nbroken", (70, "41 42", "41:401 42:402")),
+            ("51 501\n52 502", (0, "51 52", "51:501 52:502")),
+            ("", (0, "", ""))):
+        result = subprocess.run(["bash", "-c", registry, "registry", str(project)],
+                                env=dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token, MOCK_REGISTRY_OUTPUT=wire),
+                                capture_output=True, text=True, timeout=5, check=True)
+        if result.stdout.splitlines() != [str(expected[0]), *expected[1:]] or result.stderr:
+            raise AssertionError("mock scanner published an incomplete process registry")
 
     environment = dict(os.environ, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token)
     children = []
@@ -3100,7 +3399,8 @@ with tempfile.TemporaryDirectory(prefix="mock-dispatch-") as directory:
     library_root.mkdir(parents=True)
     for name in ("download-video.sh", "private-aria2-plan.py", "private-process-supervisor.py", "private-process-signals.sh"):
         shutil.copy2(tests.parent / name, project / name)
-    shutil.copy2(tests / "lib/assert.sh", library_root / "assert.sh")
+    for name in ("assert.sh", "test-runner.sh"):
+        shutil.copy2(tests / "lib" / name, library_root / name)
     for name in ("process-observer.py", "observer_build.py"):
         shutil.copy2(tests / name, project / "tests" / name)
     crate = "process-observer-rs"
@@ -3153,7 +3453,7 @@ load_mock_libraries "$@"
                    check=True, capture_output=True, timeout=5)
     sequence = 0
 
-    def run(arguments, expected, status=0, **extra):
+    def run(arguments, expected, status=0, *, error=None, **extra):
         global sequence
         sequence += 1
         case = root / str(sequence)
@@ -3165,6 +3465,8 @@ load_mock_libraries "$@"
         actual = log.read_text().splitlines() if log.exists() else []
         if result.returncode != status or actual != expected:
             raise AssertionError((arguments, result.returncode, status, actual, expected, result.stderr))
+        if error is not None and (result.stdout or result.stderr != f"TEST ERROR: {error}\n"):
+            raise AssertionError((arguments, result.stdout, result.stderr))
         if status and "integration group passed" in result.stdout:
             raise AssertionError("failed mock dispatch announced success")
         if any(path.is_dir() for path in case.iterdir()):
@@ -3181,6 +3483,15 @@ load_mock_libraries "$@"
             MOCK_DISPATCH_FAIL_PHASE=failing)
     assert Counter(union) == Counter(expected_all + [composition])
     run(["--group=engine"], core + hls + staging + network)
+    timeout_error = "MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be an integer between 1 and 120."
+    run(["--group", "locale"], [], 2, error=timeout_error, LC_ALL="C", MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="١")
+    locale_command = shutil.which("locale")
+    if (locale_command is not None
+            and "fr_FR.utf8" in subprocess.check_output([locale_command, "-a"], text=True).splitlines()):
+        run(["--group", "locale"], [], 2, error=timeout_error,
+            LC_ALL="fr_FR.utf8", MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="١")
+    else:
+        print("SKIP: French collation unavailable for the mock timeout admission.")
     run(["--group", "locale"], ["locale_contracts"])
     run(["--group", "locale"], ["locale_contracts"], 23, MOCK_DISPATCH_FAIL_PHASE="locale_contracts")
     run(["--group", "gui"], progress + state)
@@ -3188,13 +3499,19 @@ load_mock_libraries "$@"
     run(["--group", "stress-signals"], signals + ["engine_network_signals", "runtime_progress_errors"])
     for arguments in (["--group"], ["engine"], ["--group", "unknown"], ["--group", ""]):
         run(arguments, [], 2)
+    for arguments in (
+            ["--list-groups", "--unknown"], ["--unknown", "--list-groups"],
+            ["--group", "engine", "--list-groups"], ["--list-groups", "--group", "engine"],
+            ["--group=engine", "--group=gui"], ["--group", "engine", "--group", "engine"],
+            ["--list-groups", "--list-groups"], ["--help", "--group=gui"], ["--group=gui", "-h"]):
+        run(arguments, [], 2, error="specify one mock group or a single informational option.")
     for arguments in (["--help"], ["-h"], ["--list-groups"]):
         run(arguments, [])
     for signal_name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
         run(["--group", "engine-core"], core[:1], status,
             MOCK_DISPATCH_FAIL_PHASE=core[0], MOCK_DISPATCH_FAIL_SIGNAL=signal_name)
 
-print(f"Mock dispatch: all {len(expected_all) - 2} test functions plus process supervision and fixture safety, isolated crash/cleanup composition, group/aggregate order, failures, signals, library state and Git-free entry point passed.")
+print(f"Mock dispatch: {len(expected_all) - 2} directly routed scenario functions plus process supervision and fixture safety, isolated crash/cleanup composition, group/aggregate order, failures, signals, library state and Git-free entry point passed.")
 PY_MOCK_DISPATCH
 }
 
@@ -3789,20 +4106,41 @@ match = re.search(r'if ! (python3 [^\n]+) <<\x27PY_READY_DOCTOR\x27\n(.*?)\nPY_R
 if match is None:
     raise AssertionError("cannot locate the actual doctor readiness oracle")
 flags = shlex.split(match[1].split('"${doctor_output}"', 1)[0])[1:]
+# Read the actual exception class and its single string argument in the child.
+# Python's human-readable traceback allows newlines inside exception messages.
+exception_probe = """import sys
+def record_error(kind, error, traceback):
+    if kind is AssertionError and len(error.args) == 1 and type(error.args[0]) is str:
+        print(ascii(error.args[0]), file=sys.stderr)
+    else:
+        print("unexpected exception", file=sys.stderr)
+sys.excepthook = record_error
+"""
 report = {"schema_version": 1, "ready": True, "required": {"failed": 0},
           "checks": [{"id": name, "status": "pass"} for name in
                      ("python-version", "private-temp", "loopback-bind", "external-https", "shfmt-cache",
                       "shfmt-ready", "repository-state")]}
+# Keep both optimization controls and vary only one JSON field per malformed report.
 for optimize in ("1", "2"):
-    for ready in (True, False):
+    for ready, version, failed, expected_error in (
+        (True, 1, 0, None),
+        (False, 1, 0, "invalid doctor ready"),
+        (True, True, 0, "invalid doctor schema_version"),
+        (True, 1.0, 0, "invalid doctor schema_version"),
+        (True, 1, False, "invalid doctor required.failed"),
+        (True, 1, 0.0, "invalid doctor required.failed"),
+    ):
         report["ready"] = ready
-        result = subprocess.run([sys.executable, *flags, json.dumps(report)], input=match[2],
+        report["schema_version"] = version
+        report["required"]["failed"] = failed
+        result = subprocess.run([sys.executable, *flags, json.dumps(report)], input=exception_probe + match[2],
                                 text=True, capture_output=True, timeout=5,
                                 env=os.environ | {"PYTHONOPTIMIZE": optimize})
-        if ready and result.returncode:
-            raise AssertionError("the unmodified doctor positive control failed")
-        if not ready and (result.returncode == 0 or "AssertionError" not in result.stderr):
-            raise AssertionError("optimized Python disabled the actual doctor readiness oracle")
+        if expected_error is None:
+            if result.returncode:
+                raise AssertionError("the unmodified doctor positive control failed")
+        elif result.returncode != 1 or result.stderr != ascii(expected_error) + "\n":
+            raise AssertionError("the doctor readiness oracle did not reject the malformed report as expected")
 PY_DOCTOR_OPTIMIZATION
 }
 
@@ -3898,7 +4236,15 @@ set -euo pipefail
 
 case ${DOCTOR_MOCK_ARIA2_MODE:-normal} in
     control)
-        printf 'aria2 version \001control\n'
+        printf 'aria2 version \001control é中\n'
+        ;;
+    malformed)
+        printf 'aria2 version \377malformed\n'
+        ;;
+    partial-character)
+        # A partial scalar at the capture boundary exercises the byte contract
+        # without requiring an oversized producer to win a pipe-close race.
+        printf '%4095s\303' ''
         ;;
     flood)
         while :; do
@@ -3980,9 +4326,11 @@ import sys
 
 report = json.loads(sys.argv[1])
 checks = {item["id"]: item for item in report["checks"]}
-assert report["schema_version"] == 1
-assert report["ready"] is True
-assert report["required"]["failed"] == 0
+version = report["schema_version"]
+failed = report["required"]["failed"]
+assert type(version) is int and version == 1, "invalid doctor schema_version"
+assert report["ready"] is True, "invalid doctor ready"
+assert type(failed) is int and failed == 0, "invalid doctor required.failed"
 assert checks["python-version"]["status"] == "pass"
 assert checks["private-temp"]["status"] == "pass"
 assert checks["loopback-bind"]["status"] == "pass"
@@ -4019,8 +4367,10 @@ output, format_name, reason = sys.argv[1:]
 if format_name == 'json':
     report = json.loads(output)
     checks = {item['id']: item for item in report['checks']}
-    assert report['schema_version'] == 1 and report['ready'] is False
-    assert report['required']['failed'] == 1
+    version = report['schema_version']
+    failed = report['required']['failed']
+    assert type(version) is int and version == 1 and report['ready'] is False
+    assert type(failed) is int and failed == 1
     assert checks['private-temp']['level'] == 'required'
     assert checks['private-temp']['status'] == 'fail'
     detail = checks['private-temp']['detail']
@@ -4064,8 +4414,9 @@ missing_checks = [
     item for item in report["checks"]
     if item["level"] == "optional" and item["status"] == "missing"
 ]
-assert report["optional"]["missing"] == len(missing_checks)
-assert report["optional"]["missing"] >= 1
+missing = report["optional"]["missing"]
+assert type(missing) is int and missing == len(missing_checks)
+assert missing >= 1
 assert checks["external-https"]["status"] == "missing"
 PY_OFFLINE_DOCTOR
     then
@@ -4088,8 +4439,9 @@ import sys
 
 report = json.loads(sys.argv[1])
 checks = {item["id"]: item for item in report["checks"]}
+failed = report["required"]["failed"]
 assert report["ready"] is False
-assert report["required"]["failed"] == 1
+assert type(failed) is int and failed == 1
 assert checks["loopback-bind"]["status"] == "fail"
 PY_BLOCKED_DOCTOR
     then
@@ -4198,27 +4550,36 @@ PY_ARCHIVE_GIT_DOCTOR
         fi
     fi
 
-    assert_status 0 'doctor JSON escapes non-standard C0 control characters' \
-        env \
-        DOCTOR_MOCK_ARIA2_MODE=control \
-        DOCTOR_REAL_ARIA2="${real_aria2}" \
-        DOCTOR_REAL_GIT="${real_git}" \
-        DOCTOR_REAL_PYTHON="${real_python}" \
-        PATH="${doctor_mock_bin}:${PATH}" \
-        SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
-        "${run_all}" --doctor --json
-    doctor_output=${ASSERT_OUTPUT}
-    if ! python3 -I -B - "${doctor_output}" <<'PY_CONTROL_JSON_DOCTOR'
+    for aria2_probe_mode in control malformed partial-character; do
+        assert_status 0 "doctor JSON escapes the ${aria2_probe_mode} version" \
+            env \
+            DOCTOR_MOCK_ARIA2_MODE="${aria2_probe_mode}" \
+            DOCTOR_REAL_ARIA2="${real_aria2}" \
+            DOCTOR_REAL_GIT="${real_git}" \
+            DOCTOR_REAL_PYTHON="${real_python}" \
+            PATH="${doctor_mock_bin}:${PATH}" \
+            SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
+            "${run_all}" --doctor --json
+        doctor_output=${ASSERT_OUTPUT}
+        if ! python3 -I -B - "${aria2_probe_mode}" "${doctor_output}" <<'PY_CONTROL_JSON_DOCTOR'
 import json
+import os
 import sys
 
-report = json.loads(sys.argv[1])
+report = json.loads(os.fsencode(sys.argv[2]).decode("utf-8"))
 checks = {item["id"]: item for item in report["checks"]}
-assert checks["version:aria2c"]["detail"] == "aria2 version \x01control"
+expected = {
+    "control": "aria2 version \x01control é中",
+    "malformed": r"non-UTF-8 bytes (Bash-quoted): $'aria2 version \377malformed'",
+    "partial-character": "non-UTF-8 bytes (Bash-quoted): $'" + " " * 4095 + r"\303'",
+}
+assert checks["version:aria2c"]["status"] == "pass"
+assert checks["version:aria2c"]["detail"] == expected[sys.argv[1]]
 PY_CONTROL_JSON_DOCTOR
-    then
-        fail 'doctor C0-control JSON report is invalid'
-    fi
+        then
+            fail "doctor ${aria2_probe_mode} JSON report is invalid"
+        fi
+    done
 
     for aria2_probe_mode in flood stall; do
         assert_status 0 "doctor bounds ${aria2_probe_mode} version output" \
@@ -4268,7 +4629,7 @@ main() {
         require_test_command "${command_name}"
     done
 
-    trap cleanup EXIT
+    trap test_runner_exit_cleanup EXIT
     trap 'return 129' HUP
     trap 'return 130' INT
     trap 'return 143' TERM
@@ -4280,6 +4641,26 @@ main() {
 
     test_runner_format_duration 1234 duration
     assert_equals '1.234s' "${duration}" 'millisecond duration formatting'
+
+    test_runner_format_duration 00008 duration
+    assert_equals '0.008s' "${duration}" 'leading zeros preserve decimal milliseconds'
+    test_runner_format_duration 010 duration
+    assert_equals '0.010s' "${duration}" 'leading zero does not select octal'
+    test_runner_format_duration 9223372036854775808 duration
+    assert_equals '9223372036854775.808s' "${duration}" 'duration exceeds the shell integer range'
+    test_runner_format_duration 0000 duration
+    assert_equals '0.000s' "${duration}" 'zero duration has a decimal point and three places'
+    local french_decimal
+    if french_decimal=$(env LC_ALL=fr_FR.utf8 locale decimal_point 2>/dev/null) && [[ ${french_decimal} == , ]]; then
+        status=0
+        # The French collation orders some non-ASCII digits alongside 0..9.
+        # shellcheck disable=SC2310
+        LC_ALL=fr_FR.utf8 test_runner_format_duration '١٢٣' duration || status=$?
+        assert_equals '2' "${status}" 'duration machine syntax rejects non-ASCII decimal digits'
+        assert_equals '0.000s' "${duration}" 'rejected duration leaves the previous value intact'
+    else
+        printf '%s\n' 'SKIP: French decimal locale unavailable for the duration boundary.'
+    fi
 
     # A signal delivered in the launch/registration critical section must be
     # retained for replay instead of running cleanup against incomplete arrays.
@@ -4380,12 +4761,17 @@ main() {
     assert_equals '0' "${#TEST_RUNNER_CHILD_START_TIMES[@]}" \
         'all concurrent child start-time slots are released'
 
+    test_completion_record_bytes
+    test_first_dispatched_signal
     test_startup_signal_registration_stress
     test_startup_signal_final_transition
     test_parallel_repeat_runner
+    test_repeat_report_preserves_child_failure
+    test_repeat_clock_preserves_child_failure
     test_ffmpeg_cancellation_group_registration
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake
+    test_child_identity_record_bytes
     test_partial_child_identity_handshake
     test_pre_identity_stopped_launcher_signal
     test_signal_resistant_sanitized_child

@@ -6,9 +6,11 @@ events and process identities; reject missing evidence before any fixture rescue
 """
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
 import fcntl
+from functools import partial
 import hashlib
 import http.server
 import importlib.util
@@ -16,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -27,10 +30,18 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
+FIXTURE_FRAME_WIDTH, FIXTURE_FRAME_HEIGHT = 160, 90
 ORDINARY = ('success', 'error', 'cancel-transfer', 'cancel-ffmpeg',
             'signal-entry', 'signal-progress', 'new-download', 'open-folder')
 SCENARIOS = ORDINARY + ('cancel-success-race',)
+MATRIX = tuple((name, name) for name in ORDINARY) + tuple(
+    ('cancel-success-race', f'cancel-success-race-{index:02}') for index in range(10))
 DIAGNOSTICS = None
+ADMISSION_INTERRUPTS = None
+FIRST_QUALIFICATION_SIGNAL = None
+ADMISSION_PHASE = None
+ADMISSION_OPERATION = None
+ADMISSION_EVENTS = {}
 
 
 def require(condition, message):
@@ -45,59 +56,260 @@ def load_module(name, filename):
     return module
 
 
+class AdmissionInterrupts:
+    def __init__(self):
+        self.first: BaseException | None = None
+        self.active_error: BaseException | None = None
+        self.deferring = True
+
+
+def admission_operation_failed(error, *, at_operation=False):
+    if ADMISSION_PHASE is None or getattr(error, '_qualification_interrupt', False):
+        return
+    fault = {'phase': ADMISSION_PHASE, 'category': 'other'}
+    if isinstance(error, OSError):
+        fault['category'] = 'OSError'
+        if type(error.errno) is int and 0 < error.errno < 4096:
+            fault['errno'] = error.errno
+    elif isinstance(error, ValueError):
+        fault['category'] = 'ValueError'
+    ADMISSION_EVENTS.setdefault('operation', (fault, at_operation, ADMISSION_OPERATION))
+
+
+@contextmanager
+def admission_operation():
+    """Identify a single syscall while Python may be delivering its result or exception."""
+    global ADMISSION_OPERATION
+    previous = ADMISSION_OPERATION
+    ADMISSION_OPERATION = object()
+    try:
+        yield
+    except OSError as error:
+        admission_operation_failed(error, at_operation=True)
+        raise
+    finally:
+        ADMISSION_OPERATION = previous
+
+
+@contextmanager
+def admission_phase(phase):
+    """Scope an admission observation without deferring signals during blocking work."""
+    global ADMISSION_PHASE
+    previous = ADMISSION_PHASE
+    ADMISSION_PHASE = phase
+    try:
+        yield
+    except BaseException as error:
+        # A first exception seen only at this outer boundary has no precise relative timing.
+        admission_operation_failed(error)
+        raise
+    finally:
+        ADMISSION_PHASE = previous
+
+
+def admission_summary(summary):
+    """Expose at most two controlled first observations and their established order."""
+    events = ADMISSION_EVENTS.copy()
+    signal_entry = events.get('signal')
+    stop = signal_entry[0] if signal_entry else None
+    entry = events.get('operation')
+    if not entry and (not stop or stop['phase'] == 'unknown'):
+        return summary
+    observation = {'first_signal': stop, 'first_operation_failure': entry[0] if entry else None,
+                   'observed_order': None}
+    if signal_entry and entry:
+        signal_first = next(iter(events)) == 'signal'
+        same_unfinished_call = signal_first and signal_entry[2] is not None and signal_entry[2] is entry[2]
+        if entry[1] and signal_entry[1] and signal_entry[0]['phase'] != 'unknown' and not same_unfinished_call:
+            observation['observed_order'] = 'signal-first' if signal_first else 'operation-first'
+        else:
+            observation['observed_order'] = 'unknown'
+    return dict(summary, admission_observation=observation)
+
+
+def qualification_interrupt(number, _frame):
+    global FIRST_QUALIFICATION_SIGNAL
+    # The first stop request ends this invocation, including exception delivery to its caller.
+    if FIRST_QUALIFICATION_SIGNAL is None:
+        FIRST_QUALIFICATION_SIGNAL = number
+        if number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            stop = {'number': int(number), 'phase': ADMISSION_PHASE or 'unknown'}
+            # An exception may already be unwinding inside the operation, before its caller can observe it.
+            known_boundary = 'operation' in ADMISSION_EVENTS or sys.exception() is None
+            ADMISSION_EVENTS.setdefault('signal', (stop, known_boundary, ADMISSION_OPERATION))
+    message = f'Qualification interrupted by signal {number}'
+    error = InterruptedError(f'Qualification interrupted by signal {FIRST_QUALIFICATION_SIGNAL}')
+    setattr(error, '_qualification_interrupt', True)
+    if number != FIRST_QUALIFICATION_SIGNAL:
+        error.add_note(message)
+    state = ADMISSION_INTERRUPTS
+    if state is None:
+        first = sys.exception()
+        if first is not None and getattr(first, '_admission_failure', False):
+            first.add_note(message)
+            return
+        raise error
+    if state.first is None:
+        state.first = error
+        state.active_error = sys.exception()
+    if not state.deferring:
+        raise state.first
+
+@contextmanager
+def admission_update():
+    """Defer campaign signals only through a bounded ownership transition."""
+    global ADMISSION_INTERRUPTS
+    if ADMISSION_INTERRUPTS is not None:
+        yield
+        return
+    state = AdmissionInterrupts()
+    ADMISSION_INTERRUPTS = state
+    try:
+        try:
+            yield
+        except BaseException as first:
+            if state.first is not None and state.first is not first:
+                first.add_note(str(state.first))
+            state.first = first
+        # A signal received during delivery must select the already committed outcome.
+        state.deferring = False
+        if state.first is not None:
+            setattr(state.first, '_admission_failure', True)
+            raise state.first
+    finally:
+        ADMISSION_INTERRUPTS = None
+
+
+@admission_phase('release')
+def close_admissions(received, selected=None):
+    """Retire Linux FDs once, retaining the first close failure and releasing the rest."""
+    first = None
+    with admission_update():
+        closing = tuple(reversed(received)) if selected is None else (selected,)
+        for fd in closing:
+            received.remove(fd)
+            try:
+                with admission_operation():
+                    os.close(fd)
+            except OSError as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note(f'Another admission close failed (errno {error.errno}).')
+        if first is not None:
+            raise first
+
+
+@contextmanager
+def trial_admission(received, stream):
+    """Consume one admission while the campaign owns the unused descriptors."""
+    with gui_start_scope('native admission') as resources:
+        resources.callback(close_admissions, received, stream.fileno())
+        yield resources.enter_context(stream)
+
+
+@admission_phase('acquisition')
 def trial_admissions(labels, resources):
     """Receive one write-only admission per trial from the native launcher."""
     # Other same-UID processes must not reopen the unused capabilities via procfs.
     require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0, 'Cannot protect admission descriptors')
-    with socket.socket(fileno=os.dup(0)) as incoming:
-        data, fds, flags, _ = socket.recv_fds(incoming, 1024, len(labels))
-    handles = [resources.enter_context(os.fdopen(fd, 'wb', buffering=0)) for fd in fds]
+    fds = []
+    # The cleanup sees the whole packet even if signal delivery interrupts validation.
+    resources.callback(lambda: close_admissions(fds))
+    incoming = None
+    try:
+        with admission_update():
+            incoming = socket.socket(fileno=0)
+        # Keep the potentially indefinite wait interruptible; the actual transfer must not block.
+        select.select([incoming], [], [])
+        with admission_update(), gui_start_scope('admission socket mode') as restore:
+            restore.callback(os.set_blocking, 0, os.get_blocking(0))
+            os.set_blocking(0, False)
+            with admission_operation():
+                data, fds, flags, _ = socket.recv_fds(incoming, 1024, len(labels))
+    finally:
+        if incoming is not None:
+            incoming.detach()
+    handles = [resources.enter_context(os.fdopen(fd, 'wb', buffering=0, closefd=False)) for fd in fds]
     with open(os.devnull, 'rb') as empty:
         os.dup2(empty.fileno(), 0)
     require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and
-            data == ' '.join(labels).encode('ascii') and len(handles) == len(labels),
+            data == ' '.join(labels).encode('ascii') and len(fds) == len(labels),
             'Incomplete native cgroup admissions')
-    admissions = dict(zip(labels, handles, strict=True))
+    admissions = {}
     identities = set()
-    for label, handle in admissions.items():
-        fd = handle.fileno()
+    for label, stream in zip(labels, handles, strict=True):
+        fd = stream.fileno()
         os.set_inheritable(fd, False)
         expected = (Path('/qualification/trials') / label / 'members').stat()
         require(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY and
                 os.path.samestat(os.fstat(fd), expected), 'Wrong native cgroup admission')
         identities.add((expected.st_dev, expected.st_ino))
+        admissions[label] = trial_admission(fds, stream)
     require(len(identities) == len(labels), 'Reused native cgroup admission')
     return admissions
 
 
+@contextmanager
+def gui_start_scope(phase):
+    with ExitStack() as resources:
+        try:
+            yield resources
+        except BaseException as first:
+            try:
+                resources.close()
+            except OSError as secondary:
+                first.add_note(f'GUI {phase} close also failed (errno {secondary.errno}).')
+            raise
+
+
 def launch_gui(env, log, admission):
-    import select
     reader, writer = os.pipe()
+    process = None
     try:
-        command = ['bash', '-c',
-                   'ready=$1; member=$2; shift 2; printf 0 >&"$member" || exit 125; '
-                   'exec {member}>&-; printf R >&"$ready" || exit 125; exec {ready}>&-; exec "$@"',
-                   'qualification', str(writer), str(admission.fileno()),
-                   'bash', str(PROJECT / 'download-video-gui.sh')]
-        process = subprocess.Popen(command, pass_fds=(writer, admission.fileno()), env=env, stdout=log, stderr=subprocess.STDOUT)
-    except BaseException:
-        os.close(reader)
+        with gui_start_scope('admission read') as reading:
+            reading.callback(os.close, reader)
+            with gui_start_scope('admission write') as writing:
+                writing.callback(os.close, writer)
+                command = ['bash', '-c',
+                           'ready=$1; member=$2; shift 2; printf 0 >&"$member" || exit 125; '
+                           'exec {member}>&-; printf R >&"$ready" || exit 125; exec {ready}>&-; exec "$@"',
+                           'qualification', str(writer), str(admission.fileno()),
+                           'bash', str(PROJECT / 'download-video-gui.sh')]
+                process = subprocess.Popen(command, pass_fds=(writer, admission.fileno()),
+                                           env=env, stdout=log, stderr=subprocess.STDOUT)
+            require(select.select([reader], [], [], 5)[0] and os.read(reader, 1) == b'R',
+                    'GUI did not acknowledge cgroup admission')
+    except BaseException as first:
+        if process is not None:
+            kill_error = None
+            try:
+                process.kill()
+            except OSError as error:
+                kill_error = error
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as secondary:
+                if kill_error is None:
+                    raise first from secondary
+                first.add_note('GUI admission child wait also failed.')
+            if kill_error is not None:
+                raise first from kill_error
         raise
-    finally:
-        os.close(writer)
+    return process
+
+
+def kill_and_wait_child(process, timeout):
+    """Wait for the owned direct child even if the rescue signal is refused."""
     try:
-        require(select.select([reader], [], [], 5)[0] and os.read(reader, 1) == b'R',
-                'GUI did not acknowledge cgroup admission')
-        return process
+        process.kill()
     except BaseException as first:
         try:
-            process.kill()
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as secondary:
+            process.wait(timeout=timeout)
+        except BaseException as secondary:
             raise first from secondary
         raise
-    finally:
-        os.close(reader)
+    process.wait(timeout=timeout)
 
 
 def application_leaf_populated(label):
@@ -105,6 +317,29 @@ def application_leaf_populated(label):
     events = dict(line.split() for line in path.read_text().splitlines())
     require(events.get('populated') in ('0', '1'), 'Invalid application cgroup event')
     return events['populated'] == '1'
+
+
+def validate_progress_cancel(row, mapped, *, observed_through_ns):
+    # X11 records the intended target before sending the key pair. The real
+    # Zenity child's subsequent response completes the evidence for the action.
+    title = f"qualification:{row['label']}:progress"
+    actions = [event for event in row['events'] if event.get('action') == 'cancel']
+    windows = [event for event in mapped if event.get('dialog') == 'progress' and event.get('title') == title]
+    responses = [event for event in row['events'] if event.get('event') == 'dialog-result' and
+                 event.get('dialog') == 'progress' and event.get('title') == title]
+    reason = 'Cancel action and response do not match the mapped progress window'
+    require(len(actions) == len(windows) == len(responses) == 1, reason)
+    action, window, response = actions[0], windows[0], responses[0]
+    require(action.get('event') == 'input-action' and action.get('real_window') is True and
+            action.get('title') == title and
+            window.get('real_window') is True and type(window.get('window')) is int and window['window'] > 0 and
+            type(action.get('window')) is int and action['window'] == window['window'] and
+            type(response.get('status')) is int and response['status'] == 1 and
+            all(type(value) is int and value > 0 for value in (window.get('monotonic_ns'), row['closure_ns'],
+                action.get('monotonic_ns'), response.get('monotonic_ns'), observed_through_ns)) and
+            window['monotonic_ns'] <= row['closure_ns'] <= action['monotonic_ns'] <=
+            response['monotonic_ns'] <= observed_through_ns, reason)
+    return action['monotonic_ns']
 
 
 def validate_scenario(row):
@@ -211,8 +446,7 @@ def validate_scenario(row):
             require(any(event.get('event') == 'progress-rendered' and
                         5 <= event.get('value', 0) < 99 and event['monotonic_ns'] < row['closure_ns']
                         for event in events), 'Cancellation preceded visibly rendered transfer progress')
-        require(any(event.get('action') == 'cancel' and event.get('real_window') is True
-                    for event in events), 'No real Cancel action')
+        validate_progress_cancel(row, mapped, observed_through_ns=row['exit_ns'])
     elif scenario == 'cancel-success-race':
         attempts = [event for event in events if event.get('event') == 'race-attempt']
         require(len(attempts) == 1 and type(attempts[0].get('mapped')) is bool and
@@ -232,30 +466,36 @@ def validate_scenario(row):
             require(row['status'] == 0 and attempt.get('final_present') is True and
                     attempt.get('result_published') is True and attempt.get('final_verified') is True,
                     'Published completion was misclassified')
-        require(any(event.get('action') == 'cancel' and event.get('real_window') is True and
-                    event['monotonic_ns'] >= attempt['monotonic_ns'] for event in events),
+        require(validate_progress_cancel(row, mapped, observed_through_ns=row['exit_ns']) >= attempt['monotonic_ns'],
                 'Race never attempted a real Cancel action')
+    if scenario not in ('new-download', 'open-folder'):
+        return
+    question_title = f"qualification:{row['label']}:question"
+    selected = [event for event in events if event.get('event') == 'dialog-result' and
+                event.get('selected_action') == scenario]
+    require(len(selected) == 1 and
+            all(event.get('dialog') == 'question' and event.get('title') == question_title
+                for event in (success[0], selected[0])),
+            'The completion choice does not match the attributed question')
     if scenario == 'new-download':
-        selected = [event for event in events if event.get('event') == 'dialog-result' and
-                    event.get('selected_action') == 'new-download']
+        entry_title = f"qualification:{row['label']}:entry"
         entries = [event for event in mapped if event.get('dialog') == 'entry']
-        require(len(selected) == 1 and type(selected[0].get('status')) is int and
-                selected[0]['status'] in (0, 1) and len(entries) == 1 and
+        require(type(selected[0].get('status')) is int and selected[0]['status'] in (0, 1) and
+                len(entries) == 1 and entries[0].get('title') == entry_title and
                 success[0]['monotonic_ns'] < selected[0]['monotonic_ns'] < entries[0]['monotonic_ns'],
                 'New download did not causally open a fresh real entry')
         require(any(event.get('event') == 'dialog-result' and event.get('dialog') == 'entry' and
-                    event.get('status') == 1 and event['monotonic_ns'] > entries[0]['monotonic_ns']
+                    event.get('title') == entry_title and type(event.get('status')) is int and
+                    event['status'] == 1 and event['monotonic_ns'] > entries[0]['monotonic_ns']
                     for event in events), 'Second entry did not cancel cleanly')
-    if scenario == 'open-folder':
+    else:
         folders = [event for event in events if event.get('event') == 'folder-mapped']
         closed = [event for event in events if event.get('event') == 'folder-closed']
         exited = [event for event in events if event.get('event') == 'folder-gui-exited']
-        selected = [event for event in events if event.get('event') == 'dialog-result' and
-                    event.get('selected_action') == 'open-folder']
         require(len(folders) == 1 and folders[0].get('destination_exact') is True and
                 folders[0].get('real_window') is True and folders[0].get('location_property_exact') is True,
                 'Selected destination was not visibly opened')
-        require(len(selected) == 1 and selected[0].get('status') == 0 and
+        require(type(selected[0].get('status')) is int and selected[0]['status'] == 0 and
                 success[0]['monotonic_ns'] < selected[0]['monotonic_ns'] < folders[0]['monotonic_ns'],
                 'Selected folder lacks a causal Open folder button action')
         require(len(exited) == 1 and exited[0].get('viewer_alive') is True and
@@ -433,21 +673,36 @@ def export_evidence(root, evidence, summary):
 
 
 def read_events(path, label, complete=False):
-    if not path.exists():
-        return []
+    with gui_start_scope('dialog evidence') as resources:
+        try:
+            stream = resources.enter_context(open(
+                path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)))
+        except FileNotFoundError:
+            if complete:
+                raise
+            return []
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'Dialog evidence must be a regular file')
+        content = stream.read()
+    # Writers commit a record with LF. A bare CR cannot hide a record in the middle.
+    lines = content.split(b'\n')
+    tail = lines.pop()
+    require(not complete or not tail, 'Truncated final dialog evidence')
     rows = []
-    # Each writer appends one bounded line. Ignore only its currently partial
-    # final line; final observation after child exit requires a complete file.
-    content = path.read_bytes()
-    require(not complete or not content or content.endswith(b'\n'), 'Truncated final dialog evidence')
-    lines = content.splitlines(keepends=True)
     for line in lines:
-        if not line.endswith(b'\n'):
-            continue
         row = json.loads(line)
-        if row.get('title', '').startswith('qualification:' + label + ':') or row.get('label') == label:
+        title_owner = re.match(r'qualification:([^:]+):', row.get('title', ''))
+        if title_owner and 'label' in row:
+            require(row['label'] == title_owner.group(1), 'Conflicting dialog event attribution')
+        if (title_owner and title_owner.group(1) == label) or row.get('label') == label:
             rows.append(row)
     return rows
+
+
+def read_engine_argv(path):
+    with path.open('rb') as stream:
+        raw = stream.read(8 * 1024 * 1024 + 1)
+    require(len(raw) <= 8 * 1024 * 1024, 'Engine arguments exceed the native read bound')
+    return raw
 
 
 class ResultWitness:
@@ -461,81 +716,130 @@ class ResultWitness:
         self.observer_module = observer_module
         self.parent_fd = None
         self.parent_identity = None
+        self.engine_identity = None
         self.result_path = None
         self.published_ns = None
         self.record_sha256 = None
 
+    def _stat(self, pid, stage):
+        try:
+            return self.observer_module.process_generation(str(pid))
+        except self.observer_module.ObservationError as error:
+            error.result_stat_stage = stage
+            raise
+
+    def check_held_parent(self):
+        parent = self.result_path.parent
+        try:
+            current = parent.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            # A directory removed by normal GUI cleanup can hold no new record.
+            require(os.fstat(self.parent_fd).st_nlink == 0, 'GUI lost its named result parent')
+            return
+        require((current.st_dev, current.st_ino) == self.parent_identity and parent.resolve() == parent and
+                current.st_uid == os.getuid() and stat.S_IMODE(current.st_mode) == 0o700, 'GUI replaced its result parent')
+
     def observe(self, state):
         engine = os.fsencode(PROJECT / 'download-video.sh')
-        for pid, identity in state['live'].items():
+        for pid, start, same_operand in state['result_candidates']:
+            # A fresh complete argv from the bound generation names the same
+            # operand. Publication still needs a validated record at our held fd.
+            if same_operand and self.parent_fd is not None and self.engine_identity == (pid, start):
+                self.check_held_parent()
+                continue
             try:
-                current = self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
-                if current['start'] != identity['start']:
+                current = self._stat(pid, 'before-argv')
+                if current != start:
                     continue
-                argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-                current = self.observer_module.process_row(Path(f'/proc/{pid}/stat'))
-                if current['start'] != identity['start'] or engine not in argv or b'--result-file' not in argv:
+                raw = read_engine_argv(Path(f'/proc/{pid}/cmdline'))
+                current = self._stat(pid, 'after-argv')
+                if current != start or not raw:
                     continue
-                index = argv.index(b'--result-file')
-                require(index + 1 < len(argv) and bool(argv[index + 1]), 'Missing observed result-file argument')
-                candidate = Path(os.fsdecode(argv[index + 1]))
+                require(raw.endswith(b'\0'), 'Truncated engine arguments')
+                argv = raw[:-1].split(b'\0')
+                if (len(argv) < 7 or argv[0] not in (b'bash', b'/usr/bin/bash', b'/bin/bash') or
+                        argv[1:3] != [engine, b'--output-dir'] or not argv[3] or
+                        argv[4:6] != [b'--machine-progress', b'--result-file']):
+                    continue
+                require(len(argv) >= 9 and argv[6] and argv[7] == b'--url-file' and argv[8] and
+                        b'--result-file' not in argv[9:], 'Invalid observed GUI result arguments')
+                candidate = Path(os.fsdecode(argv[6]))
                 require(candidate.is_absolute() and candidate.name == 'result.txt' and
                         candidate.parent.resolve() == candidate.parent, 'Unsafe observed GUI result path')
                 if self.result_path is not None:
                     require(candidate == self.result_path, 'GUI changed its result-file boundary')
+                    self.check_held_parent()
+                    self.engine_identity = (pid, start)
                     continue
                 handle = os.open(candidate.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
                     info = os.fstat(handle)
                     require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
                             'GUI result parent is not private')
-                    self.parent_identity = (info.st_dev, info.st_ino)
-                    self.parent_fd, handle = handle, None
-                    self.result_path = candidate
-                finally:
-                    if handle is not None:
+                except BaseException as first:
+                    try:
                         os.close(handle)
+                    except OSError as secondary:
+                        raise first from secondary
+                    raise
+                self.parent_identity = (info.st_dev, info.st_ino)
+                self.parent_fd = handle
+                self.result_path = candidate
+                self.engine_identity = (pid, start)
             except (FileNotFoundError, ProcessLookupError):
                 # A vanished attributed engine does not manufacture a result;
                 # successful scenarios still require explicit prior admission.
                 continue
         return self.refresh()
 
+    def read_record(self):
+        """Inspect one record from the held private parent without committing an observation."""
+        require(self.parent_fd is not None, 'Result parent was not acquired')
+        try:
+            handle = os.open('result.txt', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=self.parent_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(handle)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
+                    'Invalid published GUI result identity')
+            payload = os.read(handle, 4097)
+            require(len(payload) == info.st_size, 'Incomplete published GUI result record')
+            require(payload == os.fsencode(self.expected_final) + b'\n',
+                    'Published GUI result does not name the selected media')
+            after = os.fstat(handle)
+            require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                    'Published GUI result changed during observation')
+            require(self.expected_final.is_file() and not self.expected_final.is_symlink(),
+                    'Published GUI result lacks regular media')
+        except BaseException as first:
+            try:
+                os.close(handle)
+            except OSError as secondary:
+                raise first from secondary
+            raise
+        else:
+            os.close(handle)
+        return hashlib.sha256(payload).hexdigest()
+
     def refresh(self):
         if self.parent_fd is not None:
-            try:
-                handle = os.open('result.txt', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                 dir_fd=self.parent_fd)
-            except FileNotFoundError:
-                pass
-            else:
-                try:
-                    info = os.fstat(handle)
-                    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
-                            stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
-                            'Invalid published GUI result identity')
-                    payload = os.read(handle, 4097)
-                    require(payload == os.fsencode(self.expected_final) + b'\n',
-                            'Published GUI result does not name the selected media')
-                    after = os.fstat(handle)
-                    require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
-                            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
-                            'Published GUI result changed during observation')
-                    require(self.expected_final.is_file() and not self.expected_final.is_symlink(),
-                            'Published GUI result lacks regular media')
-                    if self.published_ns is None:
-                        self.published_ns = time.monotonic_ns()
-                        self.record_sha256 = hashlib.sha256(payload).hexdigest()
-                finally:
-                    os.close(handle)
+            digest = self.read_record()
+            if digest is not None and self.published_ns is None:
+                self.check_held_parent()
+                self.published_ns, self.record_sha256 = time.monotonic_ns(), digest
         return dict(result_discovered=self.result_path is not None,
                     result_published=self.published_ns is not None,
                     published_ns=self.published_ns, record_sha256=self.record_sha256)
 
     def close(self):
         if self.parent_fd is not None:
-            os.close(self.parent_fd)
-            self.parent_fd = None
+            # Linux releases the descriptor even when close reports a late error.
+            handle, self.parent_fd = self.parent_fd, None
+            os.close(handle)
 
 
 class FailureDiagnostics:
@@ -560,6 +864,11 @@ class FailureDiagnostics:
         self.omitted = 0
         self.sites = {}
         self.observer_copy = None
+        self.stat_failure = None
+        self.stat_copy = None
+        self.cmdline_copy = None
+        self.membership_copy = None
+        self.registered_group_read_copy = None
         self.identity_copy = None
         self.identity_export_copy = None
         self.identity_projection = None
@@ -577,16 +886,22 @@ class FailureDiagnostics:
             self.identity = (info.st_dev, info.st_ino)
         finally:
             os.close(handle)
-        for name in ('observe', 'refresh', 'close'):
+        for name in ('observe', '_stat', 'refresh', 'read_record', 'close'):
             self.sites[getattr(ResultWitness, name).__code__] = 'result.' + name
         for function in (main, wait_until, require, validate_scenario, validate_evidence,
                          validate_process_observation, write_json, export_evidence):
             self.sites[function.__code__] = 'qualification.' + function.__name__
 
-    def register_observer(self, module):
+    def register_observer(self, module, *, include_result_stat=False):
         # Only reviewed code objects are named. No frame values are inspected.
         self.observer_copy = getattr(module, 'copy_diagnostic', None)
-        for name in ('current_process', 'process_row', 'snapshot', 'threads_are_quiescent'):
+        if include_result_stat:
+            self.stat_failure = module.result_stat_failure
+            self.stat_copy = module.copy_stat_failure
+        self.cmdline_copy = getattr(module, 'copy_cmdline_read', None)
+        self.membership_copy = getattr(module, 'copy_membership_read', None)
+        self.registered_group_read_copy = getattr(module, 'copy_registered_group_read', None)
+        for name in ('current_process', 'process_row', 'process_generation', 'snapshot', 'threads_are_quiescent'):
             self.sites[getattr(module, name).__code__] = 'observer.' + name
         self.sites[module.Observer.sample.__code__] = 'observer.sample'
 
@@ -695,12 +1010,32 @@ class FailureDiagnostics:
             identity_record = None
             try:
                 record['sites'] = self._metadata(error)
+                if operation == 'result-observe' and self.stat_failure is not None:
+                    failure = self.stat_failure(error)
+                    if failure is not None:
+                        record['stat_failure'] = failure
                 if (observer_source is not None
                         and getattr(observer_source, 'diagnostics_enabled', False) is True):
                     require(operation == 'observer-sample' and self.observer_copy is not None,
                             'Primitive diagnostic projector is unavailable')
                     record['observer_detail'] = self.observer_copy(observer_source.diagnostic_failure(error))
-                    if not record['observer_detail']['complete']:
+                    read = getattr(error, 'cmdline_read', None)
+                    if read is not None:
+                        require(record['observer_detail']['operation'] == 'cmdline_read'
+                                and self.cmdline_copy is not None, 'Unexpected native read diagnostic')
+                        record['cmdline_read'] = self.cmdline_copy(read)
+                    membership = getattr(error, 'membership_read', None)
+                    if membership is not None:
+                        if self.membership_copy is None:
+                            raise ValueError('Membership diagnostic projector is unavailable')
+                        record['membership_read'] = self.membership_copy(membership, record['observer_detail'])
+                    rank = getattr(error, 'registered_group_read', None)
+                    if rank is not None:
+                        if self.registered_group_read_copy is None:
+                            raise ValueError('Registered group read projector is unavailable')
+                        record['registered_group_read'] = self.registered_group_read_copy(rank, record['observer_detail'])
+                    if (not record['observer_detail']['complete']
+                            or getattr(observer_source, 'diagnostics_incomplete', False) is True):
                         self.incomplete = True
                 if (observer_source is not None
                         and getattr(observer_source, 'identity_diagnostics_enabled', False) is True):
@@ -773,9 +1108,22 @@ class FailureDiagnostics:
             events = []
             for row in self.events:
                 copied = dict(row, sites=[dict(site) for site in row['sites']])
+                if 'stat_failure' in row:
+                    copied['stat_failure'] = self.stat_copy(row['stat_failure'])
                 if 'observer_detail' in row:
                     require(self.observer_copy is not None, 'Primitive diagnostic projector is unavailable')
                     copied['observer_detail'] = self.observer_copy(row['observer_detail'])
+                if 'cmdline_read' in row:
+                    copied['cmdline_read'] = self.cmdline_copy(row['cmdline_read'])
+                if 'membership_read' in row:
+                    if self.membership_copy is None:
+                        raise ValueError('Membership diagnostic projector is unavailable')
+                    copied['membership_read'] = self.membership_copy(row['membership_read'], copied['observer_detail'])
+                if 'registered_group_read' in row:
+                    if self.registered_group_read_copy is None:
+                        raise ValueError('Registered group read projector is unavailable')
+                    copied['registered_group_read'] = self.registered_group_read_copy(
+                        row['registered_group_read'], copied['observer_detail'])
                 if 'observer_identity_detail' in row:
                     require(self.identity_export_copy is not None, 'Identity diagnostic projector is unavailable')
                     copied['observer_identity_detail'] = self.identity_export_copy(row['observer_identity_detail'])
@@ -804,7 +1152,19 @@ class Watch:
             self.thread.start()
         except BaseException as error:
             self.diagnose('thread-start', error)
+            try:
+                self.stop_after_failed_start()
+            except BaseException as secondary:
+                raise error from secondary
             raise
+
+    def stop_after_failed_start(self):
+        """Stop an untransferred sampler without taking a terminal sample."""
+        self.stop.set()
+        # A thread that has not entered run() yet sees stop before its first sample.
+        if self.thread.is_alive():
+            self.thread.join(timeout=10)
+            require(not self.thread.is_alive(), 'Observer thread did not stop')
 
     def diagnose(self, operation, error, propagation=False):
         if self.diagnostics is not None:
@@ -825,9 +1185,14 @@ class Watch:
         operation, captured = 'lock-acquire', None
         try:
             with self.lock:
+                if self.error is not None:
+                    captured = self.error
+                    raise captured
                 try:
                     operation = 'observer-sample'
-                    state = self.observer.sample()
+                    state = self.observer.sample(result_engine=PROJECT / 'download-video.sh',
+                                                 admitted_result=self.result.result_path if self.result.parent_fd is not None
+                                                 else None)
                     if self.diagnostics is not None:
                         try:
                             if (getattr(self.observer, 'diagnostics_enabled', False) is True
@@ -837,27 +1202,40 @@ class Watch:
                             self.diagnostics.incomplete = True
                     operation = 'result-observe'
                     result = self.result.observe(state)
+                    # Only the in-process witness consumes generation-bound private candidates.
+                    state.pop('result_candidates')
                     operation = 'state-update'
                     state.update(result)
                     self.last = state
                     operation = 'observation-open'
-                    with self.path.open('a') as stream:
+                    stream = self.path.open('a')
+                    try:
+                        operation = 'observation-serialize'
+                        payload = json.dumps(state) + '\n'
+                        operation = 'observation-write'
+                        stream.write(payload)
+                    except BaseException as error:
+                        self.diagnose(operation, error)
+                        captured = error
+                        raise
+                    finally:
+                        operation = 'observation-close'
                         try:
-                            operation = 'observation-serialize'
-                            payload = json.dumps(state) + '\n'
-                            operation = 'observation-write'
-                            stream.write(payload)
-                        except BaseException as error:
-                            self.diagnose(operation, error)
-                            captured = error
-                            raise
-                        finally:
-                            operation = 'observation-close'
+                            stream.close()
+                        except BaseException as secondary:
+                            if captured is None:
+                                raise
+                            self.diagnose(operation, secondary)
+                            raise captured from secondary
                     operation = 'lock-release'
                 except BaseException as error:
                     if error is not captured:
                         self.diagnose(operation, error)
                         captured = error
+                    # check() reads without this lock. Publish the refusal only
+                    # after its primary diagnostic, before any next sample.
+                    if isinstance(error, Exception) and self.error is None:
+                        self.error = error
                     raise
                 finally:
                     operation = 'lock-release'
@@ -872,13 +1250,15 @@ class Watch:
             try:
                 self.sample()
             except Exception as error:
-                self.error = type(error).__name__
+                if self.error is None:
+                    self.error = error
                 return
             self.stop.wait(.05)
 
     def check(self):
         try:
-            require(self.error is None, 'Continuous process observation failed')
+            if self.error is not None:
+                raise ValueError('Continuous process observation failed') from self.error
         except BaseException as error:
             self.diagnose('watch-check', error, propagation=True)
             raise
@@ -887,12 +1267,17 @@ class Watch:
         operation, captured = 'lock-acquire', None
         try:
             with self.lock:
+                if self.error is not None:
+                    captured = self.error
+                    raise captured
                 try:
                     operation = 'result-refresh'
                     state = self.result.refresh()
                 except BaseException as error:
                     self.diagnose(operation, error)
                     captured = error
+                    if isinstance(error, Exception):
+                        self.error = error
                     raise
                 finally:
                     operation = 'lock-release'
@@ -923,6 +1308,91 @@ class Watch:
         finally:
             self.context.phase = previous
 
+    def result_after_fault(self):
+        """Read only through an already owned parent, without waiting for a failed sampler."""
+        if not self.lock.acquire(blocking=False):
+            return 'unknown'
+        try:
+            if self.result.parent_fd is None:
+                return 'parent-not-acquired'
+            return 'record-absent' if self.result.read_record() is None else 'record-verified'
+        finally:
+            self.lock.release()
+
+
+def child_observation(process):
+    """Poll the GUI's owned Popen once, keeping an unavailable status explicit."""
+    try:
+        status = process.poll()
+    except (OSError, ValueError):
+        return dict(state='unknown', status=None)
+    return dict(state='running' if status is None else 'exited', status=status)
+
+
+def fault_before_rescue(label, process, watch):
+    child = child_observation(process)
+    try:
+        result = watch.result_after_fault() if watch is not None else 'parent-not-acquired'
+    except (OSError, ValueError):
+        result = 'unknown'
+    return dict(schema=1, qualifying=False, scope_label=label, phase='before-rescue',
+                monotonic_ns=time.monotonic_ns(), child=child, result=result)
+
+
+def validate_fault_measurement(packet, label, phase):
+    fields = {'schema', 'qualifying', 'scope_label', 'phase', 'monotonic_ns', 'child'}
+    if phase == 'before-rescue':
+        fields.add('result')
+        require(packet.get('result') in ('parent-not-acquired', 'unknown', 'record-absent', 'record-verified'),
+                'Invalid result measurement after failure')
+    require(set(packet) == fields and type(packet['schema']) is int and packet['schema'] == 1 and
+            packet['qualifying'] is False and packet['scope_label'] == label and packet['phase'] == phase and
+            type(packet['monotonic_ns']) is int and packet['monotonic_ns'] > 0, 'Invalid failure measurement')
+    child = packet['child']
+    require(isinstance(child, dict) and set(child) == {'state', 'status'} and
+            ((child['state'] in ('running', 'unknown') and child['status'] is None) or
+             (child['state'] == 'exited' and type(child['status']) is int and -signal.NSIG < child['status'] <= 255)),
+            'Invalid owned GUI measurement')
+
+
+def read_fault_measurement(path, label, phase):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), 'Invalid failure measurement file')
+        payload = stream.read(1025)
+    require(0 < len(payload) <= 1024, 'Oversized or empty failure measurement')
+    packet = json.loads(payload)
+    if phase == 'rescue-attempt':
+        require(isinstance(packet, dict) and set(packet) == {'event', 'label', 'monotonic_ns'} and
+                packet['event'] == 'failure-before-rescue' and packet['label'] == label and
+                type(packet['monotonic_ns']) is int and packet['monotonic_ns'] > 0, 'Invalid rescue marker')
+    else:
+        validate_fault_measurement(packet, label, phase)
+    return packet
+
+
+def wait_after_progress_cancel(process, cancel_child, watch, first, label, closure_ns, observed):
+    """Use only the original shutdown budget and the owned child after a confirmed remux Cancel."""
+    cause = first.__cause__
+    detail = getattr(cause, 'detail', None)
+    if (cancel_child is not process or not isinstance(cause, OSError) or cause is not watch.error or
+            cause is not watch.observer.error or getattr(cause, 'origin', None) != 'native' or
+            cause.errno != errno.ESRCH or not isinstance(detail, dict) or detail.get('complete') is not True or
+            detail.get('errno') != errno.ESRCH or detail.get('operation') != 'cmdline_read' or
+            detail.get('phase') != 'sample' or detail.get('source') != 'registered'):
+        return
+    try:
+        events = observed()
+        mapped = [event for event in events if event.get('event') == 'window-mapped']
+        validate_progress_cancel(dict(label=label, events=events, closure_ns=closure_ns), mapped,
+                                 observed_through_ns=time.monotonic_ns())
+        remaining_ns = closure_ns + 10_000_000_000 - time.monotonic_ns()
+        if remaining_ns > 0:
+            process.wait(timeout=remaining_ns / 1_000_000_000)
+    except BaseException as secondary:
+        # Keep the watch wrapper, its native cause and positive findings intact for finalization.
+        first.add_note('Passive child observation: ' + type(secondary).__name__)
+
 
 def wait_until(predicate, message, watch=None, timeout=20):
     deadline = time.monotonic() + timeout
@@ -940,6 +1410,9 @@ def decoded_hash(path, ffmpeg):
     data = subprocess.check_output([ffmpeg, '-v', 'error', '-nostdin', '-i', str(path),
                                     '-map', '0:v:0', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
                                    timeout=20, stderr=subprocess.PIPE)
+    require(bool(data), 'Media decoder returned no video frames')
+    require(len(data) % (FIXTURE_FRAME_WIDTH * FIXTURE_FRAME_HEIGHT * 3) == 0,
+            'Media decoder returned an incomplete RGB frame')
     return hashlib.sha256(data).hexdigest()
 
 
@@ -1032,8 +1505,464 @@ def make_media_handler(routes, active, event_log):
     return Handler
 
 
+def leaf_identity(label):
+    leaf = Path('/qualification/trials') / label
+    members, events = ((leaf / name).stat() for name in ('members', 'events'))
+    require(members.st_dev == events.st_dev, 'Application leaf device mismatch')
+    return dict(device=members.st_dev, members=members.st_ino, events=events.st_ino)
+
+
+def wait_empty_leaf(label, timeout=5):
+    leaf = Path('/qualification/trials') / label
+    start = time.monotonic_ns()
+    while True:
+        populated = application_leaf_populated(label)
+        members = (leaf / 'members').read_bytes()
+        if not populated and members == b'':
+            return dict(terminal_populated=False, members_bytes=0, elapsed_ns=time.monotonic_ns() - start)
+        require(time.monotonic_ns() - start < timeout * 1_000_000_000,
+                'Application leaf confinement could not be confirmed')
+        time.sleep(0.025)
+
+
+@contextmanager
+def trial_resource(resource, phase, record_failure):
+    """Report each release failure while preserving a prior worker or cleanup exception."""
+    with ExitStack() as owner:
+        value = owner.enter_context(resource)
+        body_failed = True
+        try:
+            yield value
+            body_failed = False
+        finally:
+            try:
+                owner.close()
+            except (Exception, KeyboardInterrupt) as error:
+                record_failure(phase, error)
+                if not body_failed:
+                    raise
+
+
+def isolated_trial(label, admission, output, options, campaign, acquire):
+    # The outer namespace already owns its display endpoint, filtered environment
+    # and read-only candidate. Shadow all writable fixture roots for each trial.
+    staging = acquire(tempfile.TemporaryDirectory(prefix='zenity-worker-', dir='/tmp'), 'worker-staging-close')
+    base = Path(staging)
+    work = base / 'work'
+    work.mkdir(mode=0o700)
+    for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'fixtures', 'var-tmp', 'record'):
+        (work / name).mkdir(mode=0o700)
+    output.mkdir(mode=0o700)
+    command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--as-pid-1',
+               '--new-session', '--die-with-parent', '--cap-drop', 'ALL', '--dev-bind', '/', '/',
+               '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/run', '--bind', str(work), '/work',
+               '--bind', str(work / 'fixtures'), '/tmp', '--perms', '01777', '--dir', '/tmp/.X11-unix',
+               '--bind', str(work / 'var-tmp'), '/var/tmp', '--bind', str(output), '/work/record',
+               '--', sys.executable, '-IB', str(Path(__file__).resolve()), '--isolated-trial', label,
+               '--campaign-id', campaign, '--evidence-dir', '/work/record/export', *options]
+    sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    sender = acquire(sender, 'worker-sender-close')
+    receiver = acquire(receiver, 'worker-receiver-close')
+    require(socket.send_fds(sender, [label.encode('ascii')], [admission.fileno()]) == len(label),
+            'Incomplete worker admission')
+    # The parent records this waited status before closing the sockets and staging.
+    return subprocess.run(command, stdin=receiver, timeout=300).returncode
+
+
+def validate_worker_terminal(terminal, label, errors):
+    require(isinstance(terminal, dict) and terminal.get('scope_label') == label,
+            'Invalid original terminal observation')
+    phases = {entry['phase'] for entry in errors}
+    if 'terminal_populated' in terminal:
+        require(type(terminal['terminal_populated']) is bool and terminal['terminal_populated'] ==
+                ('Application cgroup occupied before rescue.' in phases), 'Inconsistent terminal cgroup state')
+    else:
+        require('Terminal cgroup observation failed.' in phases and
+                terminal.get('observation_complete') is False, 'Missing terminal cgroup fault')
+    if 'observation_complete' not in terminal or 'monotonic_ns' in terminal:
+        validate_process_observation(terminal)
+        require(bool(terminal['url_in_argv']) == ('Terminal URL argument exposure.' in phases),
+                'Inconsistent terminal privacy finding')
+        require('observation_complete' not in terminal or
+                (terminal['observation_complete'] is False and 'Terminal cgroup observation failed.' in phases),
+                'Invalid terminal completeness claim')
+        return
+    require(terminal['observation_complete'] is False and
+            terminal.keys() <= {'scope_label', 'observation_complete', 'terminal_populated', 'url_in_argv'} and
+            'Terminal process observation failed.' in phases, 'Missing terminal process fault')
+    if 'url_in_argv' in terminal:
+        require(isinstance(terminal['url_in_argv'], list) and terminal['url_in_argv'] and
+                'URL argument exposure in incomplete observation.' in phases and
+                all(isinstance(identity, list) and len(identity) == 2 and
+                    type(identity[0]) is int and 0 < identity[0] <= (1 << 32) - 1 and
+                    type(identity[1]) is int and 0 <= identity[1] <= (1 << 64) - 1
+                    for identity in terminal['url_in_argv']), 'Invalid incomplete privacy finding')
+    else:
+        require('URL argument exposure in incomplete observation.' not in phases,
+                'Missing confirmed privacy finding')
+
+
+def read_worker(output, label, scenario, campaign, source, leaf, code):
+    summary = json.loads((output / 'summary.json').read_bytes())
+    require(summary.get('scope') == 'trial' and type(summary.get('schema')) is int and summary['schema'] == 1 and
+            type(summary.get('passed')) is bool and code == (0 if summary['passed'] else 1),
+            'Missing or inconsistent trial verdict')
+    witness = json.loads((output / 'trial-identity.json').read_bytes())
+    require(witness['label'] == label and witness['campaign'] == campaign and witness['leaf'] == leaf and
+            type(witness['pid_namespace']) is int and witness['pid_namespace'] > 0 and
+            witness['pid_namespace'] != Path('/proc/self/ns/pid').stat().st_ino
+            and json.loads((output / 'source-identity.json').read_bytes()) == source,
+            'Trial source, namespace or admission mismatch')
+    terminal = json.loads((output / (label + '.final-before-rescue.json')).read_bytes())
+    validate_worker_terminal(terminal, label, summary['errors'])
+    before = output / (label + '.fault-before-rescue.json')
+    after = output / (label + '.after-rescue.json')
+    marker = output / (label + '.rescue.json')
+    if summary['passed']:
+        require(not any(p.exists(follow_symlinks=False) for p in (before, marker, after)),
+                'Passing trial contains failure or rescue measurements')
+        require(len(summary['scenarios']) == 1 and not summary['errors'] and summary['failure'] is None,
+                'Invalid passing trial evidence')
+        row = summary['scenarios'][0]
+        require((row['label'], row['scenario']) == (label, scenario), 'Trial result was misattributed')
+        validate_scenario(row)
+        for event in row['events']:
+            if 'screenshot' in event:
+                image = output / event['screenshot']
+                require(image.parent == output and image.suffix == '.ppm' and image.is_file() and
+                        not image.is_symlink() and hashlib.sha256(image.read_bytes()).hexdigest() ==
+                        event['screenshot_sha256'], 'Invalid exported window evidence')
+        validate_process_observation(terminal)
+        require(terminal['terminal_populated'] is False and terminal['live'] == {} and
+                not terminal['url_in_argv'] and type(terminal['argv_exit_gaps']) is int and
+                terminal['argv_exit_gaps'] >= 0 and all(terminal[key] is row[key]
+                for key in ('result_published', 'result_discovered')), 'Invalid exported terminal evidence')
+        return row
+    errors = summary['errors']
+    allowed = {'Scenario qualification failed.', 'Terminal process observation failed.',
+               'Application cgroup occupied before rescue.', 'Terminal cgroup observation failed.',
+               'URL argument exposure in incomplete observation.', 'Terminal URL argument exposure.',
+               'Rescue observation is incomplete.', 'Live process residue before rescue.',
+               'Direct child remained alive before rescue.', 'First-failure diagnostic recorded an error.'}
+    require(errors and summary['failure'] == errors[0]['phase'] and
+            all(entry.get('category') in ('ValueError', 'AssertionError') for entry in errors
+                if entry['phase'] == 'Scenario qualification failed.') and
+            all(entry['phase'] in allowed and entry.get('category') not in
+                ('InterruptedError', 'KeyboardInterrupt', 'SystemExit') for entry in errors),
+            'Trial interruption or infrastructure failure')
+    phases = {e['phase'] for e in errors}
+    attempted = marker.exists(follow_symlinks=False)
+    require(attempted or not phases.intersection({'Live process residue before rescue.',
+                                                 'Direct child remained alive before rescue.'}), 'Missing rescue marker')
+    require(attempted == after.exists(follow_symlinks=False), 'Incomplete rescue evidence')
+    if attempted or before.exists(follow_symlinks=False) or 'Terminal process observation failed.' in phases:
+        measurement = read_fault_measurement(before, label, 'before-rescue')
+    if attempted:
+        action = read_fault_measurement(marker, label, 'rescue-attempt')
+        subsequent = read_fault_measurement(after, label, 'after-rescue')
+        require(measurement['monotonic_ns'] <= action['monotonic_ns'] <= subsequent['monotonic_ns'],
+                'Unordered rescue observations')
+    return None
+
+
+class WorkerFailureTrace:
+    """Append bounded diagnostic checkpoints in the fresh per-worker export."""
+    PHASES = frozenset(('finish-observer', 'close-admissions', 'close-utilities', 'release-gates',
+                        'close-server', 'close-session', 'rescue-attempt', 'export'))
+    LIMIT = 16384
+    NAME = 'worker-progress.jsonl'
+
+    def __init__(self, evidence, campaign, label):
+        require(type(campaign) is str and re.fullmatch('[0-9a-f]{32}', campaign) and
+                type(label) is str and label in FailureDiagnostics.LABELS, 'Invalid worker diagnostic admission')
+        self.label = label
+        self.path = evidence / self.NAME
+        self.identity = None
+        self.size = 0
+        self.broken = False
+        self.failed = False
+        self._append(dict(event='admitted', schema=1, qualifying=False, campaign=campaign, label=label))
+        require(not self.broken, 'Worker diagnostic admission could not be written')
+
+    def _append(self, record):
+        if self.broken:
+            return
+        try:
+            data = (json.dumps(dict(record, at_ns=time.monotonic_ns()), separators=(',', ':')) + '\n').encode('ascii')
+            require(self.size + len(data) <= self.LIMIT, 'Worker diagnostic exceeds bound')
+            flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            if self.identity is None:
+                flags |= os.O_CREAT | os.O_EXCL
+            with ExitStack() as held:
+                fd = os.open(self.path, flags, 0o600)
+                held.callback(os.close, fd)
+                info = os.fstat(fd)
+                identity = (info.st_dev, info.st_ino)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                        stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and
+                        info.st_size == self.size and (self.identity is None or self.identity == identity),
+                        'Worker diagnostic identity changed')
+                self.identity = identity
+                while data:
+                    written = os.write(fd, data)
+                    require(type(written) is int and 0 < written <= len(data), 'Worker diagnostic write failed')
+                    self.size += written
+                    data = data[written:]
+        except (OSError, ValueError):
+            # The authoritative verdict and all subsequent cleanup still run.
+            self.broken = True
+
+    def failure(self, scenario_failure, error):
+        if self.failed:
+            return
+        self.failed = True
+        category = next((cls.__name__ for cls in FailureDiagnostics.CATEGORIES if type(error) is cls),
+                        'OSError' if isinstance(error, OSError) else 'OtherException')
+        number = OSError.errno.__get__(error) if isinstance(error, OSError) else None
+        lines = []
+        frame = BaseException.__traceback__.__get__(error) if isinstance(error, BaseException) else None
+        for _ in range(32):
+            if frame is None:
+                break
+            if frame.tb_frame.f_code.co_filename == __file__:
+                lines.append(frame.tb_lineno)
+            frame = frame.tb_next
+        self._append(dict(event='first-failure', origin='scenario' if scenario_failure else 'cleanup',
+                         category=category, errno=number if type(number) is int and 0 < number < 4096 else None,
+                         lines=lines))
+
+    def phase(self, name):
+        if self.failed:
+            if type(name) is not str or name not in self.PHASES:
+                self.broken = True
+                return
+            self._append(dict(event='cleanup', phase=name))
+
+    def measurement(self, packet):
+        if self.failed:
+            try:
+                require(isinstance(packet, dict) and packet.get('phase') in ('before-rescue', 'after-rescue'),
+                        'Invalid worker measurement')
+                validate_fault_measurement(packet, self.label, packet['phase'])
+            except (TypeError, ValueError, KeyError):
+                self.broken = True
+                return
+            self._append(dict(event='measurement', packet=packet))
+
+    def terminal(self, populated, state, known_exposures):
+        if not self.failed:
+            return
+        gaps = state.get('argv_exit_gaps') if type(state) is dict else None
+        findings = state.get('url_in_argv') if type(state) is dict else None
+        if type(findings) is list:
+            count = len(findings)
+        elif type(known_exposures) in (set, frozenset, tuple, list) and known_exposures:
+            count = len(known_exposures)
+        else:
+            count = None
+        self._append(dict(event='terminal', populated=populated if type(populated) is bool else None,
+                          argv_exit_gaps=gaps if type(gaps) is int and 0 <= gaps < 2**64 else None,
+                          exposure_count=count))
+
+
+def read_worker_progress(output, campaign, label):
+    """Accept only a closed prefix; never copy unvalidated worker bytes to the campaign."""
+    result = dict(qualifying=False, state='absent', records=[])
+    try:
+        with ExitStack() as stack:
+            directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            parent = os.fstat(directory)
+            require(parent.st_uid == os.getuid() and stat.S_IMODE(parent.st_mode) == 0o700,
+                    'Invalid worker diagnostic directory')
+            fd = os.open(WorkerFailureTrace.NAME, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and
+                    info.st_uid == os.getuid() and info.st_nlink == 1 and
+                    info.st_size > 0, 'Invalid diagnostic file')
+            payload = bytearray()
+            while len(payload) <= WorkerFailureTrace.LIMIT:
+                chunk = os.read(fd, WorkerFailureTrace.LIMIT + 1 - len(payload))
+                if not chunk:
+                    break
+                payload.extend(chunk)
+        short = len(payload) != info.st_size or len(payload) > WorkerFailureTrace.LIMIT
+        payload = payload[:WorkerFailureTrace.LIMIT]
+        first = False
+        last_ns = 0
+        categories = {cls.__name__ for cls in FailureDiagnostics.CATEGORIES} | {'OtherException'}
+        def unique(pairs):
+            values = dict(pairs)
+            require(len(pairs) == len(values), 'Duplicate worker diagnostic field')
+            return values
+        for i, line in enumerate(payload.splitlines(keepends=True)):
+            require(line.endswith(b'\n') and i < 32, 'Incomplete or excessive worker diagnostics')
+            row = json.loads(line, object_pairs_hook=unique)
+            require(isinstance(row, dict), 'Invalid worker diagnostic row')
+            timestamp = row.pop('at_ns', None)
+            require(type(timestamp) is int and last_ns <= timestamp <= 2**63 - 1 and timestamp > 0,
+                    'Invalid worker diagnostic clock')
+            last_ns = timestamp
+            event = row.get('event')
+            if i == 0:
+                require(row == dict(event='admitted', schema=1, qualifying=False, campaign=campaign, label=label)
+                        and type(row['schema']) is int and row['qualifying'] is False,
+                        'Wrong worker diagnostic admission')
+            elif event == 'first-failure' and not first:
+                require(set(row) == {'event', 'origin', 'category', 'errno', 'lines'} and
+                        row['origin'] in ('scenario', 'cleanup') and row['category'] in categories and
+                        (row['errno'] is None or type(row['errno']) is int and 0 < row['errno'] < 4096) and
+                        isinstance(row['lines'], list) and len(row['lines']) <= 32 and
+                        all(type(n) is int and 0 < n < 1_000_000 for n in row['lines']),
+                        'Invalid worker diagnostic failure')
+                first = True
+            elif first and event == 'cleanup':
+                require(set(row) == {'event', 'phase'} and row['phase'] in WorkerFailureTrace.PHASES,
+                        'Invalid worker diagnostic phase')
+            elif first and event == 'terminal':
+                require(set(row) == {'event', 'populated', 'argv_exit_gaps', 'exposure_count'} and
+                        (row['populated'] is None or type(row['populated']) is bool) and
+                        all(n is None or type(n) is int and 0 <= n <= 2**64 - 1
+                            for n in (row['argv_exit_gaps'], row['exposure_count'])),
+                        'Invalid terminal worker diagnostic')
+            elif first and event == 'measurement':
+                require(set(row) == {'event', 'packet'} and isinstance(row['packet'], dict)
+                        and row['packet'].get('phase') in ('before-rescue', 'after-rescue'),
+                        'Invalid worker diagnostic measurement')
+                validate_fault_measurement(row['packet'], label, row['packet']['phase'])
+            else:
+                raise ValueError('Unexpected worker diagnostic row')
+            result['records'].append(dict(row, at_ns=timestamp))
+        result['state'] = 'incomplete' if short else 'available'
+    except FileNotFoundError:
+        return result
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        result['state'] = 'incomplete'
+    return result
+
+
+def recover_worker_failure(output, campaign, label, leaf):
+    """Collect the surviving checkpoint and independently sample the original leaf after failure."""
+    result = dict(qualifying=False)
+    try:
+        result['worker_progress'] = read_worker_progress(output, campaign, label)
+    except (OSError, ValueError):
+        result['worker_progress'] = dict(qualifying=False, state='unavailable', records=[])
+    try:
+        require(leaf_identity(label) == leaf, 'Recovery leaf changed')
+        populated = application_leaf_populated(label)
+        with (Path('/qualification/trials') / label / 'members').open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            require((info.st_dev, info.st_ino) == (leaf['device'], leaf['members']), 'Wrong recovery members')
+            has_members = bool(stream.read(1))
+        require(leaf_identity(label) == leaf, 'Recovery leaf identity changed')
+        result['leaf_after_failure'] = dict(state='observed', populated=populated, members_present=has_members)
+    except (OSError, ValueError):
+        result['leaf_after_failure'] = dict(state='unavailable')
+    return result
+
+
+def isolated_campaign(args, resources, evidence):
+    ADMISSION_EVENTS.clear()
+    campaign = os.urandom(16).hex()
+    labels = [label for _, label in MATRIX]
+    verdicts = [dict(label=label, verdict='unexecuted') for label in labels]
+    rows = []
+    summary = dict(schema=1, scope='campaign', campaign=campaign, passed=False,
+                   failure=None, first_failed_trial=None, scenarios=rows, trials=verdicts)
+    cleanup_failures: list[dict[str, str]] = []
+
+    def record_cleanup_failure(phase: str, error: BaseException):
+        fault = dict(phase=phase, category=type(error).__name__)
+        cleanup_failures.append(fault)
+        return fault
+
+    step = 'admissions'
+    try:
+        admissions = trial_admissions(labels, resources)
+        source = source_identity()
+        original = {label: leaf_identity(label) for label in labels}
+        manifest = dict(campaign=campaign, source=source, admissions=[
+            dict(label=label, **original[label]) for label in labels])
+        write_json(evidence / 'campaign-manifest.json', manifest)
+        options = ['--' + key.replace('_', '-') for key in
+                   ('watch_diagnostics', 'observer_diagnostics', 'observer_identity_diagnostics')
+                   if getattr(args, key)]
+        for (scenario, label), verdict in zip(MATRIX, verdicts, strict=True):
+            step = 'initial-confinement'
+            wait_empty_leaf(label)
+            require(leaf_identity(label) == original[label], 'Application leaf changed before admission')
+            output = evidence / label
+            verdict['verdict'] = 'failed'
+            write_json(evidence / 'summary.json', summary)
+            step = 'worker'
+            with ExitStack() as trial:
+                def acquire(resource, phase):
+                    return trial.enter_context(trial_resource(resource, phase, record_cleanup_failure))
+
+                admission = acquire(admissions.pop(label), 'admission-close')
+                code = isolated_trial(label, admission, output, options, campaign, acquire)
+                verdict['code'] = code
+                if code and summary['first_failed_trial'] is None:
+                    summary['first_failed_trial'] = dict(label=label, code=code)
+                step = 'trial-cleanup'
+            step = 'post-rescue-confinement'
+            verdict['confinement'] = wait_empty_leaf(label)
+            require(leaf_identity(label) == original[label], 'Application leaf changed during trial')
+            step = 'worker-evidence'
+            row = read_worker(output / 'export', label, scenario, campaign, source, original[label], code)
+            if row is None and summary['first_failed_trial']['label'] == label:
+                summary['first_failed_trial']['report'] = f'{label}/export/summary.json'
+            if row is not None:
+                rows.append(row)
+                verdict['verdict'] = 'passed'
+            write_json(evidence / 'summary.json', summary)
+        step = 'final-identity'
+        require(source_identity() == source, 'Candidate source changed during qualification')
+        step = 'matrix'
+        require(all(verdict['verdict'] == 'passed' for verdict in verdicts), 'One or more graphical trials failed')
+        validate_evidence(dict(schema=1, scenarios=rows))
+        summary['passed'] = True
+    except (Exception, KeyboardInterrupt) as error:
+        failure_phase = cleanup_failures[0]['phase'] if step == 'trial-cleanup' and cleanup_failures else step
+        summary['failure'] = dict(phase=failure_phase, category=type(error).__name__)
+        if step in ('worker', 'trial-cleanup', 'worker-evidence', 'post-rescue-confinement'):
+            try:
+                verdict['recovery'] = recover_worker_failure(output / 'export', campaign, label, original[label])
+            except (Exception, KeyboardInterrupt):
+                verdict['recovery'] = dict(qualifying=False, state='unavailable')
+        print('FAIL: isolated campaign: ' + type(error).__name__, file=sys.stderr, flush=True)
+    finally:
+        try:
+            with admission_update():
+                resources.close()
+        except (Exception, KeyboardInterrupt) as error:
+            summary['passed'] = False
+            close_error = record_cleanup_failure('admission-close', error)
+            if summary['failure'] is None:
+                summary['failure'] = close_error
+        # Keep the previously published, nonpassing checkpoint until the final
+        # bytes have been closed and their permissions set successfully.
+        final = evidence / '.final-summary.json'
+        try:
+            cleanup_fields: dict[str, object] = {}
+            if cleanup_failures:
+                cleanup_fields['cleanup_failure'] = cleanup_failures[0]
+            if len(cleanup_failures) > 1:
+                cleanup_fields['additional_cleanup_failures'] = cleanup_failures[1:]
+            write_json(final, admission_summary({**summary, **cleanup_fields}))
+            final.replace(evidence / 'summary.json')
+        except (Exception, KeyboardInterrupt) as error:
+            print('FAIL: campaign summary export: ' + type(error).__name__, file=sys.stderr, flush=True)
+            raise
+    return 0 if summary['passed'] else 1
+
+
 def main():
-    global DIAGNOSTICS
+    global DIAGNOSTICS, FIRST_QUALIFICATION_SIGNAL
+    FIRST_QUALIFICATION_SIGNAL = None
+    ADMISSION_EVENTS.clear()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence-dir', type=Path)
     parser.add_argument('--watch-diagnostics', action='store_true',
@@ -1042,7 +1971,15 @@ def main():
                         help='include closed primitive exception metadata in Watch diagnostics')
     parser.add_argument('--observer-identity-diagnostics', action='store_true',
                         help='correlate private task identities and export only qualification-local aliases')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--isolated-trials', action='store_true',
+                      help='run the complete matrix in independently confined PID namespaces')
+    mode.add_argument('--isolated-trial', choices=[label for _, label in MATRIX], help=argparse.SUPPRESS)
+    parser.add_argument('--campaign-id', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.isolated_trial or args.campaign_id:
+        if not args.isolated_trial or not re.fullmatch('[0-9a-f]{32}', args.campaign_id or '') or os.getpid() != 1:
+            parser.error('isolated worker requires the campaign namespace and identifier')
     if args.observer_diagnostics and not args.watch_diagnostics:
         parser.error('--observer-diagnostics requires --watch-diagnostics')
     if args.observer_identity_diagnostics and not (args.observer_diagnostics and args.watch_diagnostics):
@@ -1053,22 +1990,47 @@ def main():
     evidence = args.evidence_dir.resolve() if args.evidence_dir else root
     if evidence != root:
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.isolated_trials:
+        with ExitStack() as handlers:
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                handlers.callback(signal.signal, number, signal.signal(number, qualification_interrupt))
+            return isolated_campaign(args, ExitStack(), evidence)
     print(f'Evidence: {evidence}\nPrivate fixture: {root}', flush=True)
     observer_module = load_module('autonomous_observer', 'process-observer.py')
     events_module = load_module('autonomous_events', 'zenity-x11-events.py')
     rows, gates, active, routes = [], {}, set(), {}
     in_flight = None
+    retirement_interrupts = None
+    recorded_stop = None
     resources = ExitStack()
     session = None
     server = None
+    server_serving = False
     passed = False
     failure = None
     errors = []
     diagnostic_label = 'unknown'
 
+    worker_trace = None
+
+    def trace_phase(name):
+        if worker_trace is not None:
+            worker_trace.phase(name)
+
     def record_failure(phase, error=None):
-        nonlocal passed, failure
+        nonlocal passed, failure, recorded_stop
+        if error is not None and error is recorded_stop:
+            return
+        if retirement_interrupts is not None and ADMISSION_INTERRUPTS is retirement_interrupts:
+            pending = retirement_interrupts.first
+            if pending is not None and pending is not recorded_stop:
+                if error is pending:
+                    recorded_stop = pending
+                elif error is None or error is not retirement_interrupts.active_error:
+                    record_failure('Scenario qualification failed.', pending)
         passed = False
+        if worker_trace is not None:
+            worker_trace.failure(phase == 'Scenario qualification failed.', error)
         if DIAGNOSTICS is not None:
             cleanup = phase != 'Scenario qualification failed.'
             try:
@@ -1095,8 +2057,10 @@ def main():
         except BaseException as error:
             record_failure('Cleanup evidence write failed.', error)
 
-    def save_terminal(label, state):
+    def save_terminal(label, state, observed_exposures=()):
         proof = dict(state) if state is not None else {'observation_complete': False}
+        if state is None and observed_exposures:
+            proof['url_in_argv'] = sorted(observed_exposures)
         proof['scope_label'] = label
         try:
             proof['terminal_populated'] = application_leaf_populated(label)
@@ -1106,19 +2070,90 @@ def main():
             proof['observation_complete'] = False
             record_failure('Terminal cgroup observation failed.', error)
         record_cleanup(root / (label + '.final-before-rescue.json'), proof)
+        if worker_trace is not None:
+            worker_trace.terminal(proof.get('terminal_populated'), state, observed_exposures)
+
+    def mark_rescue(label):
+        trace_phase('rescue-attempt')
+        record_cleanup(root / (label + '.rescue.json'), dict(label=label, monotonic_ns=time.monotonic_ns(),
+                                                            event='failure-before-rescue'))
+
+    def save_fault_measurement(label, process, watch, *, after=False):
+        try:
+            if after:
+                packet = dict(schema=1, qualifying=False, scope_label=label, phase='after-rescue',
+                              monotonic_ns=time.monotonic_ns(), child=child_observation(process))
+                suffix = '.after-rescue.json'
+            else:
+                packet = fault_before_rescue(label, process, watch)
+                suffix = '.fault-before-rescue.json'
+            validate_fault_measurement(packet, label, packet['phase'])
+            if worker_trace is not None:
+                worker_trace.measurement(packet)
+            record_cleanup(root / (label + suffix), packet)
+        except BaseException as error:
+            record_failure('Cleanup evidence write failed.', error)
+
+    def stop_starting_watch():
+        if watch is not None:
+            try:
+                watch.stop_after_failed_start()
+            except BaseException as error:
+                record_failure('Startup sampler cleanup failed.', error)
 
     def finalize_trial(label, process, watch):
-        nonlocal diagnostic_label
+        nonlocal diagnostic_label, in_flight
         diagnostic_label = label
+        rescue_attempted = False
+        fault_measured = False
+
+        @admission_update()
+        def release():
+            nonlocal in_flight, retirement_interrupts, rescue_attempted
+            # The campaign always has a fallback until the mandatory releases own the trial.
+            retirement_interrupts = ADMISSION_INTERRUPTS
+            in_flight = None
+            # Rescue remains possible even if a malformed snapshot or a
+            # failed pidfd interrupted the per-identity rescue above.
+            if process.poll() is None:
+                record_failure('Direct child remained alive before rescue.')
+                if not fault_measured:
+                    save_fault_measurement(label, process, watch)
+                if not rescue_attempted:
+                    mark_rescue(label)
+                rescue_attempted = True
+                try:
+                    kill_and_wait_child(process, 10)
+                except BaseException as error:
+                    record_failure('Direct child cleanup failed.', error)
+                    record_cleanup(root / (label + '.parent-cleanup-error.json'),
+                                   {'category': type(error).__name__})
+            if rescue_attempted:
+                save_fault_measurement(label, process, watch, after=True)
+            try:
+                watch.observer.close()
+            except BaseException as error:
+                record_failure('Native observer cleanup failed.', error)
+            try:
+                watch.result.close()
+            except BaseException as error:
+                record_failure('Result witness cleanup failed.', error)
+                record_cleanup(root / (label + '.result-cleanup-error.json'),
+                               {'category': type(error).__name__})
+
         try:
             state = None
             try:
+                in_flight = release
                 observed = watch.finish()
                 validate_process_observation(observed)
                 state = observed
             except BaseException as error:
                 record_failure('Terminal process observation failed.', error)
                 record_cleanup(root / (label + '.observer-error.json'), {'category': type(error).__name__})
+            observed_exposures = getattr(watch.observer, 'leaks', ()) if state is None else ()
+            if state is None and observed_exposures:
+                record_failure('URL argument exposure in incomplete observation.')
             if state is not None and state['url_in_argv']:
                 record_failure('Terminal URL argument exposure.')
             # An older sample is only a rescue hint, never a replacement
@@ -1131,13 +2166,16 @@ def main():
                     rescue = watch.last
                 except BaseException as error:
                     record_failure('Rescue observation is incomplete.', error)
-            live_residue = (rescue is not None and bool(rescue['live'])) or process.poll() is None
+            live_residue = (state is not None and bool(state['live'])) or process.poll() is None
             if live_residue:
                 record_failure('Live process residue before rescue.')
-            save_terminal(label, state)
-            if live_residue:
-                record_cleanup(root / (label + '.rescue.json'), dict(label=label,
-                               monotonic_ns=time.monotonic_ns(), event='failure-before-rescue'))
+            save_terminal(label, state, observed_exposures)
+            if errors:
+                save_fault_measurement(label, process, watch)
+                fault_measured = True
+            if live_residue or (rescue is not None and rescue['live']):
+                rescue_attempted = True
+                mark_rescue(label)
                 if process.poll() is None:
                     process.terminate()
                 for pid, identity in (rescue['live'].items() if rescue is not None else ()):
@@ -1161,47 +2199,26 @@ def main():
                 except subprocess.TimeoutExpired:
                     # Popen still owns this unreaped direct child; it is
                     # safe to rescue even if no observer sample succeeded.
-                    process.kill()
-                    process.wait(timeout=10)
+                    kill_and_wait_child(process, 10)
         except BaseException as error:
             record_failure('Process cleanup failed.', error)
             record_cleanup(root / (label + '.cleanup-error.json'), {'category': type(error).__name__})
         finally:
-            # Rescue remains possible even if a malformed snapshot or a
-            # failed pidfd interrupted the per-identity rescue above.
-            if process.poll() is None:
-                record_failure('Direct child remained alive before rescue.')
-                try:
-                    process.kill()
-                    process.wait(timeout=10)
-                except BaseException as error:
-                    record_failure('Direct child cleanup failed.', error)
-                    record_cleanup(root / (label + '.parent-cleanup-error.json'),
-                                   {'category': type(error).__name__})
-            try:
-                watch.observer.close()
-            except BaseException as error:
-                record_failure('Native observer cleanup failed.', error)
-            try:
-                watch.result.close()
-            except BaseException as error:
-                record_failure('Result witness cleanup failed.', error)
-                record_cleanup(root / (label + '.result-cleanup-error.json'),
-                               {'category': type(error).__name__})
+            release()
 
-    def interrupted(number, _frame):
-        raise InterruptedError(f'Qualification interrupted by signal {number}')
-
-    old_handlers = {number: signal.signal(number, interrupted)
+    old_handlers = {number: signal.signal(number, qualification_interrupt)
                     for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
 
     try:
-        matrix = [(name, name) for name in ORDINARY]
-        matrix += [('cancel-success-race', f'cancel-success-race-{index:02}') for index in range(10)]
+        matrix = [(name, label) for name, label in MATRIX if args.isolated_trial in (None, label)]
         admissions = trial_admissions([label for _, label in matrix], resources)
+        if args.isolated_trial:
+            write_json(root / 'trial-identity.json', dict(label=args.isolated_trial, campaign=args.campaign_id,
+                       leaf=leaf_identity(args.isolated_trial), pid_namespace=Path('/proc/self/ns/pid').stat().st_ino))
+            worker_trace = WorkerFailureTrace(evidence, args.campaign_id, args.isolated_trial)
         if args.watch_diagnostics:
             DIAGNOSTICS = FailureDiagnostics(root)
-            DIAGNOSTICS.register_observer(observer_module)
+            DIAGNOSTICS.register_observer(observer_module, include_result_stat=args.observer_diagnostics)
             if args.observer_identity_diagnostics:
                 DIAGNOSTICS.register_identity_observer(observer_module)
         os_release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
@@ -1267,7 +2284,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         shared.update(PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'], FIXTURE_REAL_FFMPEG=ffmpeg)
         source = root / 'source.mp4'
         subprocess.run([ffmpeg, '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
-                        'color=c=blue:s=160x90:r=10,noise=alls=20:allf=t+u:all_seed=7',
+                        f'color=c=blue:s={FIXTURE_FRAME_WIDTH}x{FIXTURE_FRAME_HEIGHT}:r=10,noise=alls=20:allf=t+u:all_seed=7',
                         '-f', 'lavfi', '-i', 'sine=frequency=880', '-t', '4', '-c:v', 'libx264',
                         '-preset', 'ultrafast', '-crf', '0', '-c:a', 'aac', '-movflags', '+faststart',
                         str(source)], check=True, timeout=20, env=shared)
@@ -1277,7 +2294,10 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
         handler = make_media_handler(routes, active, root / 'dialog-events.jsonl')
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A refused start leaves a bound socket without a serve_forever loop to stop.
+        with admission_update():
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            server_serving = True
         base = f'http://127.0.0.1:{server.server_port}'
         for scenario, label in matrix:
             diagnostic_label = label
@@ -1310,24 +2330,45 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                             observer_module.Observer(token))
                 starting.callback(observer.close)
                 observer.use_leaf(label)
-                with raw.open('wb') as log, admissions.pop(label) as admission:
-                    process = launch_gui(env, log, admission)
+                process = None
+                watch = None
                 try:
+                    with gui_start_scope('startup log') as logs:
+                        log = logs.enter_context(raw.open('wb'))
+                        with gui_start_scope('startup admission') as admissions_to_close:
+                            admission = admissions_to_close.enter_context(admissions.pop(label))
+                            process = launch_gui(env, log, admission)
                     observer.child(process)
                     result = ResultWitness(final, observer_module)
                     starting.callback(result.close)
-                    watch = Watch(observer, root / (label + '.topology.jsonl'), result)
+                    starting.callback(stop_starting_watch)
+                    # Transfer the live watcher and Startup's callbacks before a pending stop can unwind them.
+                    with admission_update():
+                        watch = Watch(observer, root / (label + '.topology.jsonl'), result)
+                        next_owner = partial(finalize_trial, label, process, watch)
+                        starting.pop_all()
+                        in_flight = next_owner
                 except BaseException as first:
+                    if process is None or in_flight is not None:
+                        raise
                     record_failure('Scenario qualification failed.', first)
                     save_terminal(label, None)
+                    save_fault_measurement(label, process, None)
                     if process.poll() is None:
-                        process.kill()
-                    process.wait(timeout=5)
+                        record_failure('Direct child remained alive before rescue.')
+                        mark_rescue(label)
+                        try:
+                            kill_and_wait_child(process, 5)
+                        except BaseException as secondary:
+                            record_failure('Direct child cleanup failed.', secondary)
+                        finally:
+                            save_fault_measurement(label, process, None, after=True)
+                    else:
+                        process.wait(timeout=5)
                     raise
-                in_flight = (label, process, watch)
-                starting.pop_all()
             stage = dict(transfer_active=False, ffmpeg_active=False)
             closure = None
+            cancel_child = None
             dialog_file = root / 'dialog-events.jsonl'
 
             def observed(complete=False):
@@ -1371,6 +2412,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     stage['ffmpeg_active'] = True
                     closure = time.monotonic_ns()
                     session.progress_action(label, 'cancel')
+                    # child() authenticated this Popen before the live FFmpeg and the completed X11 gesture.
+                    cancel_child = process
                 if scenario == 'cancel-success-race':
                     threshold = 97 if race_side == 'before-publication' else 100
                     wait_until(lambda: any(event.get('event') == 'progress-value' and event['value'] >= threshold
@@ -1402,8 +2445,12 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                                                      result_published=watch.result_state()['result_published'],
                                                      ffmpeg_active=ffmpeg_active)) + '\n')
                     session.progress_action(label, 'cancel')
-            wait_until(lambda: process.poll() is not None, 'GUI did not terminate', watch,
-                       timeout=10 if closure is not None else 30)
+            try:
+                wait_until(lambda: process.poll() is not None, 'GUI did not terminate', watch,
+                           timeout=10 if closure is not None else 30)
+            except ValueError as first:
+                wait_after_progress_cancel(process, cancel_child, watch, first, label, closure, observed)
+                raise
             exited = time.monotonic_ns()
             present = final.is_file()
             verified = False
@@ -1454,13 +2501,16 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                             'Captured pixel evidence changed or is absent')
             require(not (root / (label + '.barrier-failed.json')).exists(), 'Transfer barrier expired')
             gates[label].set()
-            trial, in_flight = in_flight, None
-            finalize_trial(*trial)
+            finalize_trial(label, process, watch)
             if errors:
                 break
         if errors:
             raise ValueError('Individual trial finalization failed')
-        validate_evidence(dict(schema=1, scenarios=rows))
+        if args.isolated_trial:
+            require(len(rows) == 1 and rows[0]['label'] == args.isolated_trial, 'Isolated trial is incomplete')
+            validate_scenario(rows[0])
+        else:
+            validate_evidence(dict(schema=1, scenarios=rows))
         for row in rows:
             label = row['label']
             saved = json.loads((root / (label + '.final-before-rescue.json')).read_bytes())
@@ -1468,7 +2518,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             require(saved['scope_label'] == label and saved['terminal_populated'] is False and
                     saved['live'] == {} and not saved['url_in_argv'] and
                     type(saved['argv_exit_gaps']) is int and saved['argv_exit_gaps'] >= 0 and
-                    all(saved[key] == row[key] for key in ('result_published', 'result_discovered')),
+                    all(saved[key] is row[key] for key in ('result_published', 'result_discovered')),
                     'Invalid saved terminal evidence')
         require(source_identity() == identity, 'Candidate source changed during qualification')
         passed = True
@@ -1482,31 +2532,45 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 signal.signal(number, signal.SIG_IGN)
             except BaseException as error:
                 record_failure('Cleanup signal handler setup failed.', error)
-        record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
-                                                  errors=errors, scenarios=rows))
+        record_cleanup(root / 'summary.json', admission_summary(dict(schema=1, passed=False, failure=failure,
+                                                                    errors=errors, scenarios=rows)))
         if in_flight is not None:
-            finalize_trial(*in_flight)
+            trace_phase('finish-observer')
+            in_flight()
+        trace_phase('close-admissions')
         try:
             resources.close()
         except OSError as error:
             record_failure('Cgroup admission cleanup failed.', error)
+        trace_phase('close-utilities')
         try:
             observer_module.close_utilities()
         except BaseException as error:
             record_failure('Native identity helper cleanup failed.', error)
+        trace_phase('release-gates')
         for gate in gates.values():
             try:
                 gate.set()
             except BaseException as error:
                 record_failure('Fixture barrier cleanup failed.', error)
+        trace_phase('close-server')
         try:
-            if server:
-                server.shutdown()
+            if server is not None:
+                if server_serving:
+                    try:
+                        server.shutdown()
+                    except BaseException as first:
+                        try:
+                            server.server_close()
+                        except BaseException:
+                            first.add_note('Fixture server socket close also failed.')
+                        raise
                 server.server_close()
         except BaseException as error:
             record_failure('Fixture server cleanup failed.', error)
             record_cleanup(root / 'server-cleanup-error.json', {'category': type(error).__name__})
         finally:
+            trace_phase('close-session')
             if session:
                 try:
                     session.close()
@@ -1536,11 +2600,13 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
             except BaseException as error:
                 DIAGNOSTICS.incomplete = True
                 record_failure('First-failure diagnostic snapshot failed.', error)
-        record_cleanup(root / 'summary.json', dict(schema=1, passed=False, failure=failure,
-                                                  errors=errors, scenarios=rows))
+        record_cleanup(root / 'summary.json', admission_summary(dict(schema=1, passed=False, failure=failure,
+                                                                    errors=errors, scenarios=rows)))
+        trace_phase('export')
         try:
-            export_evidence(root, evidence, dict(schema=1, passed=passed, failure=failure,
-                                                 errors=errors, scenarios=rows))
+            summary = dict(schema=1, scope='trial' if args.isolated_trial else 'campaign', passed=passed,
+                           failure=failure, errors=errors, scenarios=rows)
+            export_evidence(root, evidence, admission_summary(summary))
         except BaseException as error:
             record_failure('Qualification evidence export failed.', error)
             if DIAGNOSTICS is not None:
@@ -1552,7 +2618,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
     if passed:
         for row in rows:
             print(f"PASS: {row['label']}", flush=True)
-    print('PASS: autonomous Zenity qualification' if passed else 'FAIL: autonomous Zenity qualification', flush=True)
+    if not args.isolated_trial:
+        print('PASS: autonomous Zenity qualification' if passed else 'FAIL: autonomous Zenity qualification', flush=True)
     return 0 if passed else 1
 
 

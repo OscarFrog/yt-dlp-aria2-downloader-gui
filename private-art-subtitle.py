@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 import hashlib
 import html
 import importlib.util
@@ -26,6 +28,8 @@ from pathlib import Path
 
 
 SPEC = importlib.util.spec_from_file_location("art_tracks", Path(__file__).with_name("private-art-tracks.py"))
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("Cannot load the ARTE track helper")
 TRACKS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TRACKS)
 MAX_BYTES = 8 * 1024 * 1024
@@ -46,7 +50,7 @@ class SubtitleError(Exception):
 
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
-    if match is None or (not srt and match[4] != "."):
+    if match is None or (not srt and (not value.isascii() or match[4] != ".")):
         raise SubtitleError("Subtitle timestamp is invalid")
     return ((int(match[1] or 0) * 60 + int(match[2])) * 60 + int(match[3])) * 1000 + int(match[5])
 
@@ -149,7 +153,7 @@ def parse_settings(value: str) -> dict:
 def parse_webvtt(payload: bytes | str) -> dict:
     value = normalized_input(payload)
     blocks = re.split(r"\n[ \t]*\n", value.rstrip("\n"))
-    if not blocks or not re.fullmatch(r"WEBVTT(?:[ \t].*)?", blocks[0].split("\n")[0]):
+    if not TRACKS.WEBVTT_HEADER.match(value):
         raise SubtitleError("Source is not a WebVTT file")
     mapping = None
     for line in blocks[0].split("\n")[1:]:
@@ -328,13 +332,28 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
                     "mapping_applied": "raw-fragment-once", "discontinuities": sum(bool(item) for item in discontinuities)}
 
 
+@contextmanager
+def owned_descriptor(descriptor: int) -> Iterator[int]:
+    """Close once, propagating a close error only when processing succeeded."""
+    try:
+        yield descriptor
+    except BaseException as primary:
+        TRACKS.close_after_error(descriptor, primary)
+        raise
+    else:
+        os.close(descriptor)
+
+
 def read_private_bytes(path: Path) -> bytes:
     parent = TRACKS.private_parent(path)
     try:
         descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent)
-    finally:
+    except BaseException:
+        with suppress(OSError):
+            os.close(parent)
+        raise
+    with owned_descriptor(descriptor):
         os.close(parent)
-    try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_nlink != 1 or metadata.st_size > MAX_BYTES:
             raise SubtitleError("Subtitle source must be a bounded private regular file")
@@ -343,42 +362,38 @@ def read_private_bytes(path: Path) -> bytes:
         if len(payload) > MAX_BYTES:
             raise SubtitleError("Subtitle source exceeds the byte limit")
         return payload
-    finally:
-        os.close(descriptor)
 
 
 def write_private_bytes(path: Path, payload: bytes) -> None:
     if len(payload) > MAX_BYTES:
         raise SubtitleError("Prepared subtitle exceeds the byte limit")
-    parent = TRACKS.private_parent(path)
-    try:
-        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(payload)
-    finally:
-        os.close(parent)
+    with owned_descriptor(TRACKS.private_parent(path)) as parent:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with owned_descriptor(os.open(path.name, flags, 0o600, dir_fd=parent)) as descriptor:
+            remaining = memoryview(payload)
+            while remaining:
+                count = os.write(descriptor, remaining)
+                if not count:
+                    raise SubtitleError("Prepared subtitle write made no progress")
+                remaining = remaining[count:]
 
 
 def ffmpeg_convert(binary: str, source: Path, destination: Path) -> bool:
     """Run a bounded local conversion in the engine's existing process group."""
-    source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    output_fd = -1
-    try:
+    with owned_descriptor(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)) as source_fd:
         metadata = os.fstat(source_fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_size > MAX_BYTES:
             raise SubtitleError("Conversion source is no longer a private regular file")
-        output_fd = os.open(destination, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
-                                 "-f", "webvtt", "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", "srt", "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                pass_fds=(source_fd, output_fd), timeout=30, check=False)
-        return result.returncode == 0
-    except subprocess.TimeoutExpired:
-        raise SubtitleError("Subtitle conversion exceeded its deadline") from None
-    finally:
-        os.close(source_fd)
-        if output_fd >= 0:
-            os.close(output_fd)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with owned_descriptor(os.open(destination, flags, 0o600)) as output_fd:
+            try:
+                result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                                         "-f", "webvtt", "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", "srt", "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        pass_fds=(source_fd, output_fd), timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                raise SubtitleError("Subtitle conversion exceeded its deadline") from None
+            return result.returncode == 0
 
 
 def ffmpeg_capability(binary: str, directory: Path) -> bool:
@@ -455,7 +470,8 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
             native_mapped.append(mapped)
         native_exact = normalized_cues(native_mapped) == expected_cues
         if not native_exact:
-            print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
+            with TRACKS.diagnostic_output(), suppress(OSError):
+                print("[SUBTITLE_VALIDATION] Native WebVTT transformed source cues; preserving every independently parsed raw cue in controlled SRT.", file=sys.stderr)
         candidate = directory / f"candidate.{key}.srt"
         prepared = directory / f"prepared.{key}.srt"
         conversion = "controlled-srt"
@@ -469,7 +485,7 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 raise SubtitleError("FFmpeg subtitle conversion is empty, partial or changed source text/timing despite its exit status")
             write_private_bytes(prepared, candidate_bytes)
             conversion = "ffmpeg-validated"
-        if not prepared.exists():
+        else:
             controlled = serialize_srt(cues)
             if parse_srt(controlled) != expected_cues:
                 raise SubtitleError("Controlled SRT conversion changed a source cue")
@@ -494,6 +510,11 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    with TRACKS.diagnostic_output():
+        return run_cli()
+
+
+def run_cli() -> int:
     os.umask(0o077)
     args = create_parser().parse_args()
     try:
@@ -502,10 +523,12 @@ def main() -> int:
         print(f'[SUBTITLE_VALIDATION] Verified {len(reference["tracks"])} source subtitle track(s); original WebVTT retained privately.')
         return 0
     except (SubtitleError, TRACKS.ArteError) as error:
-        print(f"[SUBTITLE_VALIDATION] {error}", file=sys.stderr)
+        with suppress(OSError):
+            print(f"[SUBTITLE_VALIDATION] {error}", file=sys.stderr)
         return 65
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
-        print("[SUBTITLE_VALIDATION] Unable to verify private subtitle sources or conversion; analyse and select again.", file=sys.stderr)
+        with suppress(OSError):
+            print("[SUBTITLE_VALIDATION] Unable to verify private subtitle sources or conversion; analyse and select again.", file=sys.stderr)
         return 65
 
 

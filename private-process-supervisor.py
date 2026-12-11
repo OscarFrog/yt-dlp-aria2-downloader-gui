@@ -6,6 +6,7 @@ The caller supervises this process in its own session; no daemon or subreaper.
 """
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
@@ -13,14 +14,14 @@ import sys
 import time
 
 
-def process_stat(path):
+def process_stat(path: Path) -> list[str]:
     """Decode identity fields independently of locale and arbitrary comm bytes."""
     # Linux truncates comm at a byte boundary, including inside UTF-8. Its
     # uninterpreted bytes do not make the following ASCII identity unreadable.
     return path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
 
 
-def process_paths():
+def process_paths() -> list[Path]:
     """An explicit directory scan must fail, rather than silently match nothing."""
     paths = [entry / 'stat' for entry in Path('/proc').iterdir()
              if entry.name.isdecimal()]
@@ -29,7 +30,7 @@ def process_paths():
     return paths
 
 
-def process_quiescent(pid, start):
+def process_quiescent(pid: int | str, start: int | str) -> bool:
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
@@ -48,7 +49,7 @@ def process_quiescent(pid, start):
     return True
 
 
-def session_alive(session):
+def session_alive(session: int) -> bool:
     """Presence is independent of signaling authority and wait-status ownership."""
     previous = None
     try:
@@ -59,6 +60,8 @@ def session_alive(session):
                     fields = process_stat(path)
                 except FileNotFoundError:
                     continue
+                if not fields[3].isdecimal() or not fields[19].isdecimal():
+                    return True
                 if int(fields[3]) == session:
                     if not process_quiescent(path.parent.name, fields[19]):
                         return True
@@ -72,7 +75,7 @@ def session_alive(session):
     return False
 
 
-def signal_session(session, number):
+def signal_session(session: int, number: int) -> None:
     """The unreaped direct child pins this private SID, including subgroups."""
     try:
         paths = process_paths()
@@ -98,7 +101,26 @@ def signal_session(session, number):
                 os.close(descriptor)
 
 
-def check_capabilities():
+@contextmanager
+def probe_cleanup(phase, release):
+    """Keep the first OS failure and propagate an interruption during cleanup."""
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            release()
+        except OSError:
+            primary.add_note(f'capability probe {phase} failed')
+        except KeyboardInterrupt as interrupt:
+            # A pending SIGINT may run as the mask is restored. Its CLI traceback
+            # must not print the preceding probe exception or private context.
+            raise interrupt from None
+        raise
+    else:
+        release()
+
+
+def check_capabilities() -> None:
     """Probe APIs and kernel permissions using only our own unreaped child."""
     for module, names in ((os, ('pidfd_open', 'waitid', 'WNOWAIT', 'WEXITED',
                                'WSTOPPED', 'waitstatus_to_exitcode')),
@@ -132,45 +154,51 @@ def check_capabilities():
     descriptor = None
     managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, managed)
-    try:
+    pid = None
+
+    def restore_mask():
+        if pid != 0:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    with probe_cleanup('mask restore', restore_mask):
         pid = os.fork()
-    except BaseException:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        raise
-    if pid == 0:
-        # This disposable probe never opens media or runtime resources.
-        time.sleep(2)
-        os._exit(0)
-    try:
-        descriptor = os.pidfd_open(pid)
-        signal.pidfd_send_signal(descriptor, 0)
-        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-        stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
-        if stopped is None or stopped.si_code != os.CLD_STOPPED:
-            raise OSError('unable to observe the supervision probe stop')
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-            raise OSError('the stopped supervision probe unexpectedly exited')
-        signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-        exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-        if exited is None:
-            raise OSError('unable to retain the supervision probe status')
-    finally:
-        # The direct child cannot be recycled before this sole parent reaps it.
-        # This rescue is limited to the empty capability probe, never consumers.
-        try:
+        if pid == 0:
+            # This disposable probe never opens media or runtime resources.
+            try:
+                time.sleep(2)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+
+        def close_descriptor():
+            if descriptor is not None:
+                os.close(descriptor)
+
+        def retire_child():
+            # Only this parent may reap the probe; until then its PID is pinned.
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             os.waitpid(pid, 0)
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+        with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
+            descriptor = os.pidfd_open(pid)
+            signal.pidfd_send_signal(descriptor, 0)
+            signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+            if stopped is None or stopped.si_code != os.CLD_STOPPED:
+                raise OSError('unable to observe the supervision probe stop')
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                raise OSError('the stopped supervision probe unexpectedly exited')
+            signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            if exited is None:
+                raise OSError('unable to retain the supervision probe status')
 
 
-def report_capability_error(error):
+def report_capability_error(error: Exception) -> None:
     """Expose a bounded failure category, never exception text or private data."""
     kinds = (PermissionError, ProcessLookupError, FileNotFoundError,
              UnicodeDecodeError, AttributeError, IndexError, ValueError, OSError)
@@ -182,7 +210,7 @@ def report_capability_error(error):
           f'cause={kind} errno={number}', file=sys.stderr)
 
 
-def supervise(command, seconds, grace):
+def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     try:
         check_capabilities()
     except (AttributeError, OSError, ValueError, IndexError) as error:
@@ -289,7 +317,7 @@ def supervise(command, seconds, grace):
         time.sleep(0.02)
 
 
-def main():
+def main() -> int:
     if sys.argv[1:] == ['--check-capabilities']:
         try:
             check_capabilities()

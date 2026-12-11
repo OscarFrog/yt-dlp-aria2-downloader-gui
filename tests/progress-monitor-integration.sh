@@ -13,7 +13,7 @@ readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 
-for required_command in bash cmp grep head mkdir mkfifo mktemp rm sed sleep sort tail timeout tr wc; do
+for required_command in bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep sort stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -30,7 +30,7 @@ read_monitor_integer_constant() {
         sed -n \
             "s/^[[:space:]]*readonly ${name}=\\([0-9][0-9]*\\)$/\\1/p" \
             "${MONITOR}"
-    )
+    ) || return "$?"
     [[ ${value} =~ ^[0-9]+$ ]] \
         || fail "unable to read one integer progress-monitor constant: ${name}"
     printf '%d' "$((10#${value}))"
@@ -42,16 +42,6 @@ map_download_to_zenity() {
     printf '%d' "$((\
     DOWNLOAD_START_VALUE + \
     download_percent * (DOWNLOAD_END_VALUE - DOWNLOAD_START_VALUE) / 100))"
-}
-
-video_audio_fallback_percent() {
-    local video_percent=$1
-    local audio_percent=$2
-
-    printf '%d' "$(((\
-    video_percent * VIDEO_FALLBACK_WEIGHT_VALUE + \
-    audio_percent * AUDIO_FALLBACK_WEIGHT_VALUE) / (\
-    VIDEO_FALLBACK_WEIGHT_VALUE + AUDIO_FALLBACK_WEIGHT_VALUE)))"
 }
 
 DOWNLOAD_START_VALUE=$(read_monitor_integer_constant DOWNLOAD_START)
@@ -84,26 +74,44 @@ trap 'exit 143' TERM
 FAST_MONITOR="${TEST_ROOT}/progress-monitor-fast.sh"
 readonly FAST_MONITOR
 
-fast_poll_count=$(
-    grep -Fxc -- '            sleep 0.4' "${MONITOR}" || true
-)
+# grep -c may publish a partial count on a read failure. The zero-match
+# status supplies zero independently of any bytes written in that case.
+count_progress_lines() {
+    local output_name=$1
+    local mode=$2
+    local pattern=$3
+    local file=$4
+    local observed=''
+    local status=0
+
+    observed=$(grep "${mode}" -- "${pattern}" "${file}") || status=$?
+    case ${status} in
+        0)
+            [[ ${observed} =~ ^(0|[1-9][0-9]*)$ ]] \
+                || test_error 'grep returned an invalid line count.'
+            ;;
+        1) observed=0 ;;
+        *) test_error "grep failed with status ${status} while counting progress lines." ;;
+    esac
+    printf -v "${output_name}" '%s' "${observed}"
+}
+
+fast_poll_count=0
+short_poll_count_before=0
+fast_poll_count_after=0
+short_poll_count_after=0
+count_progress_lines fast_poll_count -Fxc '            sleep 0.4' "${MONITOR}"
 assert_equals '1' "${fast_poll_count}" \
     'production progress monitor has one expected idle-poll sleep'
 
-short_poll_count_before=$(
-    grep -Fxc -- '            sleep 0.05' "${MONITOR}" || true
-)
+count_progress_lines short_poll_count_before -Fxc '            sleep 0.05' "${MONITOR}"
 
 sed \
     's/^            sleep 0[.]4$/            sleep 0.05/' \
     "${MONITOR}" >"${FAST_MONITOR}"
 
-fast_poll_count_after=$(
-    grep -Fxc -- '            sleep 0.4' "${FAST_MONITOR}" || true
-)
-short_poll_count_after=$(
-    grep -Fxc -- '            sleep 0.05' "${FAST_MONITOR}" || true
-)
+count_progress_lines fast_poll_count_after -Fxc '            sleep 0.4' "${FAST_MONITOR}"
+count_progress_lines short_poll_count_after -Fxc '            sleep 0.05' "${FAST_MONITOR}"
 
 assert_equals '0' "${fast_poll_count_after}" \
     'fast progress monitor contains no production idle-poll sleep'
@@ -141,80 +149,145 @@ process_is_running() {
     return 0
 }
 
-wait_for_process_exit() {
-    local pid=$1
-    local label=$2
-    local attempts=${3:-300}
-    local attempt
-    local status=0
+# Reap a direct child in this shell. A clock fault still permits one last
+# liveness check. Its status and the child's wait result are independent.
+poll_child_exit() {
+    local pid=$1 attempts=$2 attempt interval_status=0 role=child
+
+    if [[ ${pid} == "${ACTIVE_WORKER:-}" ]]; then
+        role=worker
+    elif [[ ${pid} == "${ACTIVE_MONITOR:-}" ]]; then
+        role=monitor
+    fi
 
     WAITED_PROCESS_STATUS=''
-    for ((attempt = 0; attempt < attempts; attempt++)); do
+    for ((attempt = 0; attempt <= attempts; attempt++)); do
+        if ((attempt > 0)); then
+            sleep 0.05 || interval_status=$?
+        fi
         # shellcheck disable=SC2310 # Predicate failure means the child exited.
         if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || status=$?
-            WAITED_PROCESS_STATUS=${status}
-            return 0
+            WAITED_PROCESS_STATUS=0
+            wait "${pid}" 2>/dev/null || WAITED_PROCESS_STATUS=$?
+            # Retire an owned PID at wait, including when a later caller returns an error.
+            case ${role} in
+                worker) ACTIVE_WORKER='' ;;
+                monitor) ACTIVE_MONITOR='' ;;
+                *) ;; # Other direct children have no recorded role to retire.
+            esac
         fi
-        sleep 0.05
+        if ((interval_status != 0)); then
+            printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
+                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            return 2
+        fi
+        [[ -z ${WAITED_PROCESS_STATUS} ]] || return 0
     done
+    return 1
+}
 
+wait_for_process_exit() {
+    local pid=$1 label=$2 attempts=${3:-300}
+    local status=0
+
+    # shellcheck disable=SC2310 # Only an exhausted polling budget starts a timeout phase.
+    poll_child_exit "${pid}" "${attempts}" || status=$?
+    ((status == 1)) || return "${status}"
+    (printf 'FAIL: %s: natural exit was unobserved within the polling limit. Requesting SIGTERM.\n' "${label}") >&2 || :
     kill -TERM -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            fail "${label}: process timed out and required SIGTERM"
-        fi
-        sleep 0.05
-    done
+    # shellcheck disable=SC2310
+    if poll_child_exit "${pid}" 20; then
+        fail "${label}: child wait status after the SIGTERM request was ${WAITED_PROCESS_STATUS}"
+    elif (($? == 2)); then
+        return 1
+    fi
+    (printf 'FAIL: %s: exit remained unobserved after SIGTERM. Requesting SIGKILL.\n' "${label}") >&2 || :
     kill -KILL -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            fail "${label}: process timed out and required SIGKILL"
-        fi
-        sleep 0.05
-    done
-    fail "${label}: process did not exit after SIGKILL"
+    # shellcheck disable=SC2310
+    if poll_child_exit "${pid}" 20; then
+        fail "${label}: child wait status after the SIGKILL request was ${WAITED_PROCESS_STATUS}"
+    elif (($? == 2)); then
+        return 1
+    fi
+    fail "${label}: child exit was unobserved after the SIGKILL request"
 }
 
 stop_process_bounded() {
-    local pid=$1
-    local attempt
+    local pid=$1 after_term=0 after_kill=0
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 0
-    kill -TERM -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        process_is_running "${pid}" || {
-            wait "${pid}" 2>/dev/null || true
-            return 0
-        }
-        sleep 0.05
-    done
+    # shellcheck disable=SC2310 # Reap an already-finished child without signaling it.
+    if process_is_running "${pid}"; then
+        kill -TERM -- "${pid}" 2>/dev/null || true
+    fi
+    # shellcheck disable=SC2310 # A clock error and a successful wait can coexist.
+    poll_child_exit "${pid}" 20 || after_term=$?
+    [[ -z ${WAITED_PROCESS_STATUS} ]] || return "${after_term}"
     kill -KILL -- "${pid}" 2>/dev/null || true
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310
-        if ! process_is_running "${pid}"; then
-            wait "${pid}" 2>/dev/null || true
-            return 0
+    # shellcheck disable=SC2310
+    poll_child_exit "${pid}" 20 || after_kill=$?
+    if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
+        printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2
+    fi
+    if ((after_term == 2)); then
+        if ((after_kill != 2)); then
+            printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
         fi
-        sleep 0.05
-    done
-    fail "process ${pid} did not exit after SIGKILL"
+        return 2
+    fi
+    return "${after_kill}"
 }
 
 stop_active_processes() {
-    if [[ -n ${ACTIVE_MONITOR} ]]; then
-        stop_process_bounded "${ACTIVE_MONITOR}"
-        ACTIVE_MONITOR=''
-    fi
+    local cleanup_status=0 observation=0
+
     if [[ -n ${ACTIVE_WORKER} ]]; then
-        stop_process_bounded "${ACTIVE_WORKER}"
-        ACTIVE_WORKER=''
+        # shellcheck disable=SC2310 # A worker failure must not skip the monitor.
+        stop_process_bounded "${ACTIVE_WORKER}" || cleanup_status=2
     fi
+    if [[ -n ${ACTIVE_MONITOR} ]]; then
+        # Let the monitor reap its foreground sleep and observe the stopped worker.
+        # shellcheck disable=SC2310 # The child may be reaped even if an interval failed.
+        poll_child_exit "${ACTIVE_MONITOR}" 300 || observation=$?
+        if ((observation == 2)); then
+            cleanup_status=2
+        fi
+        if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
+            if ((observation == 1)); then
+                printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2
+            fi
+            # shellcheck disable=SC2310 # Retain this child's status independently of the first observation.
+            stop_process_bounded "${ACTIVE_MONITOR}" || cleanup_status=2
+            printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            cleanup_status=2
+        elif ((observation == 0 && WAITED_PROCESS_STATUS != 0)); then
+            printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2
+            cleanup_status=2
+        fi
+    fi
+    return "${cleanup_status}"
+}
+
+cleanup_progress_test() {
+    local primary=$1 cleanup_status=0
+
+    trap - EXIT
+    trap '' HUP INT TERM
+    # shellcheck disable=SC2310 # Preserve the initial failure and finish fixture cleanup.
+    stop_active_processes || cleanup_status=$?
+    if [[ -n ${ACTIVE_WORKER} || -n ${ACTIVE_MONITOR} ]]; then
+        printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2
+        cleanup_status=2
+    elif ! rm -rf -- "${TEST_ROOT}"; then
+        printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2
+        cleanup_status=2
+    fi
+    if ((primary != 0)); then
+        exit "${primary}"
+    fi
+    exit "${cleanup_status}"
 }
 
 wait_for_text() {
@@ -244,8 +317,8 @@ wait_for_numeric_occurrences() {
     local count=0
 
     for ((attempt = 0; attempt < 300; attempt++)); do
-        count=$(grep -Fxc -- "${value}" "${file}" 2>/dev/null || true)
-        if [[ ${count} =~ ^[0-9]+$ ]] && ((count >= expected)); then
+        count_progress_lines count -Fxc "${value}" "${file}"
+        if ((count >= expected)); then
             return 0
         fi
         sleep 0.05
@@ -319,46 +392,172 @@ start_scenario() {
     ACTIVE_WORKER=$!
     bash "${monitor}" \
         "${LOG_FILE}" "${ACTIVE_WORKER}" "${RESULT_FILE}" "${profile}" \
-        "${SCENARIO_DIR}" >"${CAPTURE_FILE}" &
+        "${SCENARIO_DIR}" >>"${CAPTURE_FILE}" &
     ACTIVE_MONITOR=$!
     wait_for_text "${CAPTURE_FILE}" 'Analyzing the webpage...' \
         "${name} monitor startup"
 }
 
-finish_success() {
-    local requested_path=$1
-    local final_path="${SCENARIO_DIR}/${requested_path##*/}"
-    local monitor_status=0
+# FD 3 reads the original monitor capture after its writer has exited.
+assert_terminal_progress() {
+    python3 -I -B - "$@" <<'PY_TERMINAL_PROGRESS'
+import os
+import stat
+import sys
 
-    : >"${final_path}"
-    printf '%s\n' "${final_path}" >"${RESULT_FILE}"
-    stop_process_bounded "${ACTIVE_WORKER}"
-    ACTIVE_WORKER=''
-    wait_for_process_exit "${ACTIVE_MONITOR}" 'successful monitor exit'
-    monitor_status=${WAITED_PROCESS_STATUS}
-    ACTIVE_MONITOR=''
-    assert_equals '0' "${monitor_status}" 'successful monitor exit status'
-    assert_file_has_line "${CAPTURE_FILE}" '100' 'successful progress reaches 100%'
-    assert_percentages_never_decrease \
-        "${CAPTURE_FILE}" 'successful progress'
+previous = -1
+complete = False
+offset = 0
+
+def refuse(status, message):
+    diagnostic = ('FAIL: ' if status == 1 else 'TEST ERROR: ') + message + '\n'
+    try:
+        os.write(2, diagnostic.encode('ascii'))
+    except OSError:
+        pass
+    raise SystemExit(status)
+
+if (len(sys.argv) != 4 or sys.argv[1] not in ('successful', 'incomplete')
+        or not all(value.isascii() and value.isdecimal() and len(value) <= 20 for value in sys.argv[2:])):
+    refuse(2, 'Invalid terminal progress observation arguments.')
+outcome, lower, upper = sys.argv[1:]
+lower, upper = int(lower), int(upper)
+
+try:
+    with os.fdopen(3, 'rb') as capture:
+        info = os.fstat(capture.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 <= lower <= upper <= info.st_size:
+            refuse(2, 'Invalid progress capture or publication bounds.')
+        for record in capture:
+            start = offset
+            offset += len(record)
+            if not record.endswith(b'\n'):
+                refuse(1, 'Incomplete terminal progress record.')
+            line = record[:-1]
+            if line.startswith(b'#'):
+                positive = line[1:].strip(b' \t') == b'Download complete.'
+            else:
+                digits = line.lstrip(b'0') or b'0'
+                if not line.isdigit() or len(digits) > 3 or int(digits) > 100:
+                    refuse(1, 'Invalid global progress percentage.')
+                value = int(digits)
+                if value < previous:
+                    refuse(1, 'Terminal progress decreased.')
+                previous = value
+                positive = value == 100
+                complete |= line == b'100'
+            if positive:
+                if outcome == 'incomplete':
+                    refuse(1, 'Incomplete download reported completion.')
+                if offset <= lower:
+                    refuse(1, 'Monitor reported completion before result publication.')
+                if start < upper:
+                    refuse(2, 'Cannot order completion relative to result publication.')
+        if offset != info.st_size or os.fstat(capture.fileno()).st_size != offset:
+            refuse(2, 'Terminal progress capture changed during observation.')
+except OSError:
+    refuse(2, 'Unable to inspect terminal progress capture.')
+if previous < 0 or (outcome == 'successful' and not complete):
+    refuse(1, 'Missing expected terminal progress percentage.')
+PY_TERMINAL_PROGRESS
+}
+
+finish_progress() {
+    local outcome=$1 requested_path=${2:-} capture_fd lower=0 upper=0 final_path
+    local field value rest flags='' access_mode
+
+    exec {capture_fd}<"${CAPTURE_FILE}" || test_error 'Cannot open the monitor capture.'
+    [[ -f /dev/fd/${capture_fd} && /proc/${ACTIVE_MONITOR}/fd/1 -ef /dev/fd/${capture_fd} ]] \
+        || test_error 'Cannot bind the live monitor to its regular capture.'
+    while read -r field value rest; do
+        if [[ ${field} == flags: && -z ${rest} ]]; then
+            flags=${value}
+            break
+        fi
+    done <"/proc/${ACTIVE_MONITOR}/fdinfo/1" || test_error 'Cannot inspect monitor output flags.'
+    [[ ${flags} =~ ^[0-7]{1,11}$ ]] || test_error 'Cannot read monitor output flags.'
+    flags=$((8#${flags}))
+    # Linux fdinfo exposes octal O_APPEND and the low two access-mode bits.
+    access_mode=$((flags & 3))
+    if ((! (flags & 02000) || (access_mode != 1 && access_mode != 2))); then
+        test_error 'Monitor output is not a writable append-only capture.'
+    fi
+    if [[ ${outcome} == successful ]]; then
+        final_path="${SCENARIO_DIR}/${requested_path##*/}"
+        [[ ! -e ${RESULT_FILE} && ! -L ${RESULT_FILE} ]] || test_error 'Result exists before fixture publication.'
+        : >"${final_path}" || test_error 'Cannot create the fixture output.'
+        # The worker remains live through both observations. A record that
+        # overlaps this interval cannot establish which side produced it.
+        lower=$(stat -Lc %s -- "/dev/fd/${capture_fd}") || test_error 'Cannot observe capture before publication.'
+        printf '%s\n' "${final_path}" >"${RESULT_FILE}" || test_error 'Cannot publish the fixture result.'
+        upper=$(stat -Lc %s -- "/dev/fd/${capture_fd}") || test_error 'Cannot observe capture after publication.'
+    fi
+    # shellcheck disable=SC2310 # Preserve each explicit observation status before the capture is released.
+    stop_process_bounded "${ACTIVE_WORKER}" || exit "$?"
+    # shellcheck disable=SC2310
+    wait_for_process_exit "${ACTIVE_MONITOR}" "${outcome} monitor exit" || exit "$?"
+    assert_equals '0' "${WAITED_PROCESS_STATUS}" "${outcome} monitor exit status"
+    [[ ${CAPTURE_FILE} -ef /dev/fd/${capture_fd} ]] || test_error 'Monitor capture name changed before observation.'
+    # shellcheck disable=SC2310 # The Python observer returns the terminal verdict.
+    assert_terminal_progress "${outcome}" "${lower}" "${upper}" 3<&"${capture_fd}" || exit "$?"
+    exec {capture_fd}<&- || test_error 'Cannot close the progress capture.'
+}
+
+finish_success() {
+    finish_progress successful "$1"
 }
 
 finish_failure() {
-    local monitor_status=0
+    finish_progress incomplete
+}
 
-    stop_process_bounded "${ACTIVE_WORKER}"
-    ACTIVE_WORKER=''
-    wait_for_process_exit "${ACTIVE_MONITOR}" 'incomplete monitor exit'
-    monitor_status=${WAITED_PROCESS_STATUS}
-    ACTIVE_MONITOR=''
-    assert_equals '0' "${monitor_status}" 'incomplete monitor exit status'
-    assert_file_has_no_line "${CAPTURE_FILE}" '100' 'failed progress never reaches 100%'
-    assert_percentages_never_decrease \
-        "${CAPTURE_FILE}" 'incomplete progress'
+test_terminal_progress_observation() {
+    local capture="${TEST_ROOT}/terminal-progress-observation"
+
+    printf '0\n100\n' >"${capture}"
+    assert_status_split 0 'completion after the upper bound' \
+        assert_terminal_progress successful 2 2 3<"${capture}"
+    assert_status_split 2 'completion spanning publication has unknown order' \
+        assert_terminal_progress successful 2 3 3<"${capture}"
+    assert_equals 'TEST ERROR: Cannot order completion relative to result publication.' "${ASSERT_STDERR}" \
+        'publication overlap is reported as an observation error'
+    printf '100\n' >>"${capture}"
+    assert_status_split 1 'a later 100 does not erase early completion' \
+        assert_terminal_progress successful 6 6 3<"${capture}"
+    assert_equals 'FAIL: Monitor reported completion before result publication.' "${ASSERT_STDERR}" \
+        'complete early line retains its failure'
+    printf '0\n# Download complete.\n99\n' >"${capture}"
+    assert_status_split 1 'failed download emitted a success message' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Incomplete download reported completion.' "${ASSERT_STDERR}" 'positive message was detected'
+    printf '0\n0100\n' >"${capture}"
+    assert_status_split 1 'failed download emitted an alternate spelling of 100' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Incomplete download reported completion.' "${ASSERT_STDERR}" 'decimal completion was detected'
+    printf '0\n101\n' >"${capture}"
+    assert_status_split 1 'global percentage above the permitted range' \
+        assert_terminal_progress incomplete 0 0 3<"${capture}"
+    assert_equals 'FAIL: Invalid global progress percentage.' "${ASSERT_STDERR}" 'invalid percentage was detected'
+    printf '0\n100' >"${capture}"
+    assert_status_split 1 'partial completion is not a terminal record' \
+        assert_terminal_progress successful 2 2 3<"${capture}"
+    assert_equals 'FAIL: Incomplete terminal progress record.' "${ASSERT_STDERR}" 'missing newline was detected'
+    printf '7\n010\n00100\n' >"${capture}"
+    assert_percentages_never_decrease "${capture}" 'zero-padded decimal gauge'
+    printf '010\n9\n' >"${capture}"
+    assert_status_split 1 'decimal decrease from padded ten to nine' \
+        assert_percentages_never_decrease "${capture}" 'gauge'
+    assert_equals 'FAIL: gauge: progress decreased from 10 to 9 at capture line 2' \
+        "${ASSERT_STDERR}" 'decrease uses the decimal values'
+    printf '101\n' >"${capture}"
+    assert_status_split 1 'out-of-range percentage' \
+        assert_percentages_never_decrease "${capture}" 'gauge'
+    assert_equals 'FAIL: gauge: invalid percentage at capture line 1' \
+        "${ASSERT_STDERR}" 'invalid percentage is rejected before arithmetic'
 }
 
 max_percentage() {
-    grep -E '^[0-9]+$' "$1" | sort -n | tail -n 1 || true
+    grep -E '^[0-9]+$' "$1" | sort -n | tail -n 1
 }
 
 assert_percentages_never_decrease() {
@@ -372,6 +571,10 @@ assert_percentages_never_decrease() {
     while IFS= read -r current || [[ -n ${current} ]]; do
         line_number=$((line_number + 1))
         [[ ${current} =~ ^[0-9]+$ ]] || continue
+        # The gauge protocol admits zero-padded decimal values in 0..100.
+        [[ ${current} =~ ^0*(100|[1-9][0-9]?|0)$ ]] \
+            || fail "${label}: invalid percentage at capture line ${line_number}"
+        current=${BASH_REMATCH[1]}
         numeric_count=$((numeric_count + 1))
 
         if ((previous >= 0 && current < previous)); then
@@ -385,35 +588,188 @@ assert_percentages_never_decrease() {
     fi
 }
 
+test_progress_count_read_failure() {
+    local capture="${TEST_ROOT}/numeric-count-probe"
+    local receipt="${TEST_ROOT}/numeric-count-reader-receipt"
+    local probe="${TEST_ROOT}/numeric-count-probe.sh"
+
+    local constant_receipt="${TEST_ROOT}/constant-reader-receipt"
+    local constant_probe="${TEST_ROOT}/constant-reader.sh"
+    declare -f read_monitor_integer_constant fail >"${constant_probe}"
+    cat >>"${constant_probe}" <<'EOF_CONSTANT_READER'
+set -euo pipefail
+MONITOR=$1
+receipt=$2
+sed() {
+    [[ $# == 3 && $1 == -n && $2 == *'readonly DOWNLOAD_START='* && $3 == "${MONITOR}" ]] || return 99
+    printf '%s\n' reached >"${receipt}" || return "$?"
+    printf '%s\n' 5 || return "$?"
+    return 37
+}
+# Startup captures the reader in a substitution. Exercise its explicit status
+# handling and allow the parent to observe any forwarded partial output.
+read_monitor_integer_constant DOWNLOAD_START || exit "$?"
+EOF_CONSTANT_READER
+    assert_status_split 37 'constant reader preserves the original read error' \
+        bash "${constant_probe}" "${MONITOR}" "${constant_receipt}"
+    assert_file_has_line "${constant_receipt}" reached 'constant reader reached its late read failure'
+    assert_equals '' "${ASSERT_STDOUT}" 'constant reader discards an incomplete observation'
+
+    : >"${capture}"
+    declare -f count_progress_lines wait_for_numeric_occurrences test_error fail >"${probe}"
+    cat >>"${probe}" <<'EOF_COUNT_READER'
+set -euo pipefail
+capture=$1
+receipt=$2
+grep() {
+    [[ $# == 4 && $1 == -Fxc && $2 == -- && $3 == 98 && $4 == "${capture}" ]] || return 99
+    printf '%s\n' observed >"${receipt}"
+    printf '%s\n' 3
+    return 2
+}
+wait_for_numeric_occurrences "${capture}" 98 3 'failed numeric read'
+EOF_COUNT_READER
+    assert_status_split 2 'an incomplete count cannot satisfy the plateau' \
+        bash "${probe}" "${capture}" "${receipt}"
+    assert_file_has_line "${receipt}" observed 'the failing count reader was called'
+    assert_text_contains "${ASSERT_STDERR}" 'grep failed with status 2' \
+        'the observer preserves the reason for the count failure'
+}
+
+# FD 3 holds both ends just for startup, and FD 4 is this test's reader.
+# The caller scopes both redirections to this function. Returning closes the
+# last reader while the real monitor is writing to the full pipe.
+close_progress_reader_during_write() {
+    local fifo=$1 log=$2 worker=$3 result=$4 scenario=$5
+    local ready='' call='' descriptor='' size='' attempt
+    {
+        printf 'ready\n' || exit 70
+        exec bash "${MONITOR}" "${log}" "${worker}" "${result}" video "${scenario}"
+    } >"${fifo}" 3>&- 4<&- &
+    ACTIVE_MONITOR=$!
+    LC_ALL=C IFS= read -r -n 6 -t 5 -u 4 ready && builtin test "${ready}" = ready || return 74
+    exec 3>&- || return 74
+    # Read the public pair as bounded bytes, then fill the same FIFO through a
+    # separate nonblocking description. The monitor keeps its blocking stdout.
+    # FD 4 stays open without further reads until this function returns.
+    python3 -IB - "${fifo}" <<'PY_FILL_PROGRESS_FIFO' || return "$?"
+import fcntl
+import os
+import select
+import sys
+import time
+
+try:
+    deadline = time.monotonic() + 5.0
+    data = b''
+    while data.count(b'\n') < 2:
+        if len(data) == 128:
+            raise SystemExit(65)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([4], [], [], remaining)[0]:
+            raise SystemExit(75)
+        chunk = os.read(4, 128 - len(data))
+        if not chunk:
+            raise SystemExit(65)
+        data += chunk
+    percent, label, _ = data.split(b'\n', 2)
+    if not (1 <= len(percent) <= 3 and percent.isdigit() and int(percent) <= 100
+            and label == b'# Analyzing the webpage...'):
+        raise SystemExit(65)
+
+    flags = os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(sys.argv[1], flags), 'wb', buffering=0) as fill:
+        if not os.path.samestat(os.fstat(4), os.fstat(fill.fileno())):
+            raise OSError
+        budget = fcntl.fcntl(fill, fcntl.F_GETPIPE_SZ)
+        for block in (bytes(min(4096, budget)), b'x'):
+            while True:
+                try:
+                    written = os.write(fill.fileno(), block)
+                except BlockingIOError:
+                    break
+                if written <= 0 or written > budget:
+                    raise OSError
+                budget -= written
+except OSError:
+    raise SystemExit(74) from None
+PY_FILL_PROGRESS_FIFO
+    # Fedora x86_64 write(2) is syscall 1. Its first operand is the descriptor
+    # and its third is the byte count. Only the test's own, unreaped child is
+    # eligible. Neither process memory nor syscall arguments are reported.
+    for ((attempt = 0; attempt <= 300; attempt++)); do
+        if ((attempt > 0)); then
+            sleep 0.01 || return 74
+        fi
+        # shellcheck disable=SC2310 # This predicate distinguishes a departed child from a failed read.
+        process_is_running "${ACTIVE_MONITOR}" || return 66
+        if ! { IFS=' ' read -r call descriptor _ size _ <"/proc/${ACTIVE_MONITOR}/syscall"; } 2>/dev/null; then
+            # shellcheck disable=SC2310 # Recheck the same unreaped child after a procfs read failure.
+            process_is_running "${ACTIVE_MONITOR}" || return 66
+            return 74
+        fi
+        if [[ ${call} == 1 && ${descriptor} =~ ^0x[0-9a-f]{1,8}$ &&
+            ${size} =~ ^0x[0-9a-f]*[1-9a-f][0-9a-f]*$ &&
+            /proc/${ACTIVE_MONITOR}/fd/$((descriptor)) -ef /dev/fd/4 ]]; then
+            return 0
+        fi
+    done
+    return 75
+}
+
 test_monitor_reader_lifecycle() {
     local partial_capture_lines pipe_log pipe_result pipe_scenario_dir
     local pipe_status pipe_worker reader_value_count
 
-    # Closing the Zenity side of the pipe must end the monitor normally instead of
-    # leaking a SIGPIPE status to the GUI pipeline.
-    pipe_scenario_dir="${TEST_ROOT}/closed-progress-pipe"
+    # Final output attests that the monitor observed the worker's exit during cleanup.
+    start_scenario early-cleanup audio
+    stop_active_processes
+    assert_file_has_line "${CAPTURE_FILE}" '# Download ended before the final file was confirmed.' \
+        'early cleanup lets the monitor finish observing its worker'
+
+    # Close the only reader with a nonempty write in flight, then inspect the
+    # monitor's own wait status while the download worker is still running.
+    pipe_scenario_dir=$(mktemp -d --tmpdir="${TEST_ROOT}" 'closed-progress-pipe.XXXXXXXX') || return
     pipe_log="${pipe_scenario_dir}/download.log"
     pipe_result="${pipe_scenario_dir}/result.txt"
-    mkdir -p -- "${pipe_scenario_dir}"
     : >"${pipe_log}"
+    mkfifo -- "${pipe_scenario_dir}/progress"
     sleep 300 &
     ACTIVE_WORKER=$!
     pipe_worker=${ACTIVE_WORKER}
     pipe_status=0
-    set +e
-    # The positional parameters are intentionally expanded by the inner Bash.
-    # shellcheck disable=SC2016
-    timeout --signal=TERM --kill-after=1s 5s \
-        bash -o pipefail -c '
-            bash "$1" "$2" "$3" "$4" video "$5" | head -n 2 >/dev/null
-        ' bash "${MONITOR}" "${pipe_log}" "${pipe_worker}" "${pipe_result}" \
-        "${pipe_scenario_dir}"
-    pipe_status=$?
-    set -e
+    # FD 3 and FD 4 deliberately open the same FIFO for the startup handshake.
+    # shellcheck disable=SC2094,SC2310 # The probe returns distinct protocol and observation failures.
+    close_progress_reader_during_write "${pipe_scenario_dir}/progress" "${pipe_log}" "${pipe_worker}" \
+        "${pipe_result}" "${pipe_scenario_dir}" 3<>"${pipe_scenario_dir}/progress" 4<"${pipe_scenario_dir}/progress" \
+        || pipe_status=$?
+    if ((pipe_status != 0)); then
+        local observed_exit=unobserved
+        if [[ -n ${ACTIVE_MONITOR} ]]; then
+            # shellcheck disable=SC2310 # No wait intervals or rescue before the first verdict.
+            poll_child_exit "${ACTIVE_MONITOR}" 0 && observed_exit=${WAITED_PROCESS_STATUS}
+        fi
+        case ${pipe_status} in
+            65) fail "closed progress reader received an incomplete or invalid first update (monitor ${observed_exit})" ;;
+            66) fail "monitor exited before a pending write to the progress reader (monitor ${observed_exit})" ;;
+            75) test_error "could not observe the closed-pipe precondition within its bound (monitor ${observed_exit})" ;;
+            *) test_error "could not inspect the closed progress pipe (probe ${pipe_status}, monitor ${observed_exit})" ;;
+        esac
+    fi
+    wait_for_process_exit "${ACTIVE_MONITOR}" 'monitor with closed progress reader'
+    assert_equals 0 "${WAITED_PROCESS_STATUS}" 'closed progress pipe exits normally'
+
+    # The monitor may exit cleanly even if its test worker has already stopped.
+    # Check the owner's running jobs before sending any cleanup signal.
+    local running_jobs='' worker_exit=unobserved
+    running_jobs=$(builtin jobs -pr) \
+        || test_error 'could not observe the worker after the progress reader closed'
+    if [[ $'\n'${running_jobs}$'\n' != *$'\n'"${pipe_worker}"$'\n'* ]]; then
+        # shellcheck disable=SC2310 # A zero-interval probe can collect an already terminated worker.
+        poll_child_exit "${pipe_worker}" 0 && worker_exit=${WAITED_PROCESS_STATUS}
+        test_error "closed progress reader lost its worker fixture (worker ${worker_exit})"
+    fi
     stop_process_bounded "${pipe_worker}"
-    ACTIVE_WORKER=''
-    assert_equals '0' "${pipe_status}" \
-        "closed progress pipe exits normally (status ${pipe_status})"
 
     # A partial record must be retained until its terminating newline arrives.
     start_scenario partial-progress-record audio
@@ -456,8 +812,7 @@ test_monitor_reader_lifecycle() {
         'Progress information is unavailable; the download continues...' \
         'missing progress log diagnostic'
     sleep 1
-    reader_value_count=$(grep -Ec '^[0-9]+$' "${CAPTURE_FILE}" || true)
-    [[ ${reader_value_count} =~ ^[0-9]+$ ]] || reader_value_count=0
+    count_progress_lines reader_value_count -Ec '^[0-9]+$' "${CAPTURE_FILE}"
     ((reader_value_count <= 8)) \
         || fail "missing progress log produced an unbounded loop: ${reader_value_count} values"
     finish_failure
@@ -475,7 +830,7 @@ test_monitor_reader_lifecycle() {
 }
 
 test_monitor_planning_progress() {
-    local fallback_video_complete fallback_video_internal
+    local fallback_video_complete
     local generic_three_expected generic_three_max
     local metadata_capture_lines metadata_download_max metadata_preprocess_max
     local private_after_second_max private_first_max
@@ -539,9 +894,7 @@ test_monitor_planning_progress() {
         'malformed storage notice is ignored'
     finish_success '/tmp/local-disk-storage-malformed.mkv'
 
-    fallback_video_internal=$(video_audio_fallback_percent 100 0)
-    fallback_video_complete=$(map_download_to_zenity \
-        "${fallback_video_internal}")
+    fallback_video_complete=$(map_download_to_zenity 80)
 
     # Regression guard: --parse-metadata creates a MetadataParser postprocessor
     # at yt-dlp's pre_process stage. The generic postprocess progress hook fires
@@ -763,18 +1116,18 @@ test_monitor_native_transfer_progress() {
 }
 
 test_monitor_video_audio_weighting() {
-    local audio_half_expected audio_half_internal audio_half_max
+    local audio_half_expected audio_half_max
     local download_complete_expected download_complete_max
     local known_audio_half_expected known_audio_half_max
     local known_video_complete_expected known_video_complete_max
-    local transition_max video_complete_expected video_complete_internal
-    local video_complete_max
+    local transition_max video_complete_expected video_partial_expected
+    local video_complete_max video_partial_max
 
-    video_complete_internal=$(video_audio_fallback_percent 100 0)
-    video_complete_expected=$(map_download_to_zenity \
-        "${video_complete_internal}")
-    audio_half_internal=$(video_audio_fallback_percent 100 50)
-    audio_half_expected=$(map_download_to_zenity "${audio_half_internal}")
+    # Compute the display checkpoints from the documented 80/20 fallback.
+    # At 99% video progress the internal percentage is floor(99 * 0.8).
+    video_partial_expected=$(map_download_to_zenity 79)
+    video_complete_expected=$(map_download_to_zenity 80)
+    audio_half_expected=$(map_download_to_zenity 90)
     download_complete_expected=$(map_download_to_zenity 100)
 
     # Regression guard: when neither stream has a reliable total yet, the
@@ -782,6 +1135,14 @@ test_monitor_video_audio_weighting() {
     start_scenario native-video-audio-unknown-sizes video
     printf '%s\n' \
         'YTDLP_PLAN|media|137+140|137|140' \
+        'YTDLP_PROGRESS_V2|media|137|downloading|0|0|0|0|0|99.0%||Unknown' \
+        >>"${LOG_FILE}"
+    wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 99%' \
+        'unknown-size video near completion'
+    video_partial_max=$(max_percentage "${CAPTURE_FILE}")
+    assert_equals "${video_partial_expected}" "${video_partial_max}" \
+        '99% of the unknown-size video occupies 79% of the download phase'
+    printf '%s\n' \
         'YTDLP_PROGRESS_V2|media|137|finished|0|0|0|0|0|100.0%||Unknown' \
         >>"${LOG_FILE}"
     wait_for_text "${CAPTURE_FILE}" 'Downloading item 1/2 - 100%' \
@@ -990,7 +1351,7 @@ test_monitor_composite_and_postprocess_progress() {
 # A stopped fixture worker makes the production monitor drain the complete
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
-    local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected
+    local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
     mkdir -- "${dir}"
     true &
     worker=$!
@@ -1001,6 +1362,8 @@ test_monitor_byte_estimates() {
         timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" audio "${dir}" >"${dir}/out"
         assert_file_has_line "${dir}/out" "# Downloading the audio track - ${expected}%" \
             "estimated bytes: ${downloaded}/${total}/${estimate}"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        assert_file_has_line "${dir}/out" "${expected_bar}" 'aggregate byte percentage'
         assert_file_has_no_line "${dir}/out" '100' 'byte estimate cannot confirm publication'
     done <<'ESTIMATES'
 600 0 1000 60
@@ -1015,56 +1378,84 @@ test_monitor_byte_estimates() {
 600 0 1000,0 20
 600 0 1e+25 20
 600 0 10000000000000000.0 20
+50000000000000 100000000000000 0 50
 4500000000000000 0 9000000000000000.0 50
 4500000000000000 0 9000000000000000.1 20
 4500000000000000 0 9000000000000001 20
 ESTIMATES
+    for topology in planned discovered; do
+        {
+            if [[ ${topology} == planned ]]; then
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a'
+            fi
+            for downloaded in 0 4500000000000000; do
+                for key in v a; do
+                    printf 'YTDLP_PROGRESS_V2|m|%s|downloading|%s|6000000000000000|0|0|0|||\n' "${key}" "${downloaded}"
+                done
+            done
+        } >"${dir}/log"
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+        assert_file_has_line "${dir}/out" '68' "75 percent across large ${topology} streams"
+        assert_file_has_no_line "${dir}/out" '90' 'partial inputs cannot complete the download phase'
+    done
+    printf '%s\n' 'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
+    timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+    assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
 }
 
 test_monitor_display_fields() {
     local dir="${TEST_ROOT}/display-fields" worker record expected
+    local cases=0
+    local -A seen_inputs=()
     local speed eta suffix oversized native aria
     native='# Downloading the audio track - 25%'
     aria="${native} (aria2c)"
-    mkdir -- "${dir}"
+    mkdir -- "${dir}" || return
     true &
     worker=$!
-    wait "${worker}"
-    printf -v oversized '%080d' 1
-    while IFS= read -r record && IFS= read -r expected; do
-        printf '%s\n' "${record}" >"${dir}/log"
-        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/result" audio "${dir}" \
-            >"${dir}/out" 2>"${dir}/err"
-        printf '26\n%s\n26\n# Download ended before the final file was confirmed.\n' \
-            "${expected}" >"${dir}/expected"
-        cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
-        [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
-    done < <(
+    wait "${worker}" || return
+    printf -v oversized '%080d' 1 || return
+    (
         for speed in '     0.00B/s' '1KiB/s' '21.83MiB/s' '0GiB/s' '1.25TiB/s'; do
             printf 'YTDLP_PROGRESS|downloading|25%%|%s|00:00\n%s - %s - 00:00 remaining\n' \
-                "${speed}" "${native}" "${speed}"
+                "${speed}" "${native}" "${speed}" || exit
         done
         for eta in '00:00' '00:59' '99:59:59' '   01:06'; do
             printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|0B/s|%s\n%s - 0B/s - %s remaining\n' \
-                "${eta}" "${native}" "${eta}"
+                "${eta}" "${native}" "${eta}" || exit
         done
         for eta in 0s 3m 1m9s 2h 1h2s 596523h14m7s; do
             printf '[#abc 1B/4B(25%%) DL:2.50MiB ETA:%s]\n%s - 2.50MiB - %s remaining\n' \
-                "${eta}" "${aria}" "${eta}"
+                "${eta}" "${aria}" "${eta}" || exit
         done
-        printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}"
+        printf '[#abc 1B/4B(25%%) SPD:0B]\n%s - 0B\n' "${aria}" || exit
         for suffix in 'SYNTH_PRIVATE' 'https://example.invalid/private' 'arbitrary text' \
             $'\t' $'\033[31m' "${oversized}" ']private' ' private'; do
-            printf 'YTDLP_PROGRESS|downloading|25%%|2MiB/s%s|00:00\n%s - 00:00 remaining\n' "${suffix}" "${native}"
-            printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|2MiB/s|00:00%s\n%s - 2MiB/s\n' "${suffix}" "${native}"
-            printf '[#abc 1B/4B(25%%) DL:2MiB%s ETA:4s]\n%s - 4s remaining\n' "${suffix}" "${aria}"
-            printf '[#abc 1B/4B(25%%) SPD:2Mi ETA:4s%s]\n%s - 2Mi\n' "${suffix}" "${aria}"
+            printf 'YTDLP_PROGRESS|downloading|25%%|2MiB/s%s|00:00\n%s - 00:00 remaining\n' "${suffix}" "${native}" || exit
+            printf 'YTDLP_PROGRESS_V2|m|v|downloading|25|100|0|0|0|25%%|2MiB/s|00:00%s\n%s - 2MiB/s\n' "${suffix}" "${native}" || exit
+            printf '[#abc 1B/4B(25%%) DL:2MiB%s ETA:4s]\n%s - 4s remaining\n' "${suffix}" "${aria}" || exit
+            printf '[#abc 1B/4B(25%%) SPD:2Mi ETA:4s%s]\n%s - 2Mi\n' "${suffix}" "${aria}" || exit
         done
-        printf 'YTDLP_PROGRESS|downloading|25%%| Unknown B/s|--:--:--\n%s\n' "${native}"
-        printf 'YTDLP_PROGRESS|downloading|25%%||\n%s\n' "${native}"
-        printf 'YTDLP_PROGRESS|downloading|25%%|12345B/s|12:60\n%s\n' "${native}"
-        printf '[#abc 1B/4B(25%%) DL:1MiB|private ETA:60m60s]\n%s\n' "${aria}"
-    )
+        printf 'YTDLP_PROGRESS|downloading|25%%| Unknown B/s|--:--:--\n%s\n' "${native}" || exit
+        printf 'YTDLP_PROGRESS|downloading|25%%||\n%s\n' "${native}" || exit
+        printf 'YTDLP_PROGRESS|downloading|25%%|12345B/s|12:60\n%s\n' "${native}" || exit
+        printf '[#abc 1B/4B(25%%) DL:1MiB|private ETA:60m60s]\n%s\n' "${aria}" || exit
+    ) >"${dir}/matrix" || return
+    while IFS= read -r record || [[ -n ${record} ]]; do
+        IFS= read -r expected || fail 'unpaired display-field case'
+        # Prefix the full input so an empty record also has a valid array key.
+        [[ -z ${seen_inputs["x${record}"]+x} ]] || fail 'duplicate display-field input record'
+        seen_inputs["x${record}"]=1
+        cases=$((cases + 1))
+        printf '%s\n' "${record}" >"${dir}/log" || return
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/result" audio "${dir}" \
+            >"${dir}/out" 2>"${dir}/err" || return
+        printf '26\n%s\n26\n# Download ended before the final file was confirmed.\n' \
+            "${expected}" >"${dir}/expected" || return
+        cmp -- "${dir}/expected" "${dir}/out" || fail 'unexpected public progress fields'
+        [[ ! -s ${dir}/err ]] || fail 'a rejected progress field generated a diagnostic'
+    done <"${dir}/matrix"
+    assert_equals 52 "${cases}" 'all display-field input/output pairs are exercised'
 }
 
 test_monitor_failure_and_input_hardening() {
@@ -1257,8 +1648,10 @@ test_monitor_multistream_unicode_plan() {
 }
 
 main() {
-    trap 'stop_active_processes; rm -rf -- "${TEST_ROOT}" || true' EXIT
+    trap 'cleanup_progress_test "$?"' EXIT
 
+    test_progress_count_read_failure
+    test_terminal_progress_observation
     test_monitor_reader_lifecycle
     test_monitor_planning_progress
     test_monitor_direct_transfer_progress
