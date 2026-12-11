@@ -1793,9 +1793,11 @@ class AdapterFailureTests(unittest.TestCase):
         bus.wait.assert_called_once_with(timeout=10)
 
     def test_autonomous_window_close_keeps_the_refused_window_as_primary(self):
+        self.record.touch(mode=0o600, exist_ok=False)
         for route in ('dialog', 'folder'):
             for close_fails in (False, True):
                 with self.subTest(route=route, close=close_fails):
+                    previous = self.events()
                     primary = PermissionError(errno.EACCES, 'private lookup detail')
                     secondary = OSError(errno.EIO, 'private X detail')
                     display = mock.Mock()
@@ -1816,7 +1818,12 @@ class AdapterFailureTests(unittest.TestCase):
                     self.assertIs(caught.exception, primary)
                     self.assertEqual(getattr(primary, '__notes__', []),
                                      ['Closing the dedicated adapter display also failed'] if close_fails else [])
-                    self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                    records = self.events()
+                    fresh = [(row.get('event'), row.get('title')) for row in records[len(previous):]]
+                    expected_title = 'qualification:new-download:' + ('error' if route == 'dialog' else 'folder')
+                    self.assertTrue(records[:len(previous)] == previous and
+                                    fresh == [('adapter-failed-before-rescue', expected_title)],
+                                    'Expected one new adapter failure receipt for this route')
                     title = 'qualification:new-download:error' if route == 'dialog' else self.destination.name
                     display.wait_window.assert_called_once_with(title)
                     display.close.assert_called_once_with()
