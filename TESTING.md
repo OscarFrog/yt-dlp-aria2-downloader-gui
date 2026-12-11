@@ -101,6 +101,13 @@ Apply the same rule to checks shared with FAST. Run a separate selection when
 its parameters or environment differ, or when it answers a specific diagnostic
 question.
 
+When a candidate changes, compare its diff with each affected check's inputs,
+including callers, fixtures, runner selection, tools and environment. For
+reused evidence, retain the original commit, tree and run ID or local log,
+and record why it still applies. List checks executed on the new candidate
+separately. Run any required check whose evidence cannot carry forward.
+Keep all scenarios supporting a complete graphical verdict in one campaign.
+
 A task prompt only needs the problem, current/expected behavior, observable
 acceptance criteria, task-specific constraints and any limit on the standing
 delivery authority in `AGENTS.md`.

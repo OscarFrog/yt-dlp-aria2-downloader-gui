@@ -34,6 +34,36 @@ instructions and enforced permissions, use this order:
 A mismatch between documented policy and mechanical validation is a repository
 defect. Resolve both surfaces together.
 
+## Conserve agent quota and CI minutes on every task
+
+At the start of every task, check the candidate, the requested outcome and the
+work already recorded. Choose the smallest next step that adds the missing
+evidence. For a small edit the diff and its focused check usually suffice.
+
+- Resume audits from the existing register. Use stable IDs and the caller/callee
+  index to find affected sites. Reuse earlier review while its assumptions about
+  callers, dependencies, inputs and error paths still hold. Link shared evidence
+  to each site it covers. For repeated calls, review the common contract once
+  and record each site's arguments, result handling and exceptions. Keep body
+  review, argument binding, behavior and observed execution distinct.
+- Work in bounded batches. Within the assigned scope, prioritize shared
+  functions with many open callers and failures that affect test verdicts.
+  At each checkpoint, record the candidate, decisions, remaining IDs and next
+  step so another session can resume directly.
+- Give parallel agents distinct open items and a concrete deliverable. Use
+  independent review for sensitive changes, oracles and conclusions. Batch
+  related searches, read relevant excerpts and keep full logs in the evidence
+  directory. Share conclusions and references in progress updates.
+- Select focused checks using the [task routing table](TESTING.md#codex-session-setup-and-task-routing).
+  Reuse completed FULL groups and overlapping FAST checks under its evidence
+  rules. Before starting an expensive run, check for a matching run already
+  in progress and designate one owner to collect its result. Preserve first
+  failures and state what a retry will establish.
+- Group related, reviewed changes before expensive qualification and an
+  authorized push. Follow CI by run ID using completion notifications or spaced
+  checks. Required stress repetitions, independent review, graphical campaign
+  evidence and protected PR checks remain part of the task. Record any gap.
+
 ## Project map and sources of truth
 
 | Document | Authoritative scope |
