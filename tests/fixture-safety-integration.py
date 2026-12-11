@@ -9,6 +9,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -1391,6 +1392,17 @@ assert_link_target "${LINK}" one probe
         self.assertIn('(status 37)', result.stderr)
 
     def test_split_capture_retains_worker_status_and_each_read_failure(self):
+        def inspect_entry(path):
+            try:
+                return path.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                raise self.failureException('Cannot inspect a split capture entry') from None
+
+        def same_recorded_identity(status, receipt):
+            return f'{status.st_dev}:{status.st_ino}'.encode('ascii') == receipt.read_bytes()
+
         cases = (
             # Missing streams, unreadable stream, worker status, expected status, cleanup failure.
             ((), None, 0, 0, False),
@@ -1422,9 +1434,11 @@ rm() {
 capture_worker() {
     local channel
     local -a roots=("${TMPDIR}"/tmp.*)
-    [[ ${#roots[@]} == 1 && -d ${roots[0]} ]] || return 90
+    [[ ${#roots[@]} == 1 && -d ${roots[0]} && ! -L ${roots[0]} ]] || return 90
+    LC_ALL=C stat --printf='%d:%i' -- "${roots[0]}" >"${CASE}/root-identity" || return 93
     for channel in stdout stderr; do
         if [[ ${MISSING} == *" ${channel} "* || ${UNREADABLE} == "${channel}" ]]; then
+            LC_ALL=C stat --printf='%d:%i' -- "${roots[0]}/${channel}" >"${CASE}/${channel}-identity" || return 93
             command mv -- "${roots[0]}/${channel}" "${CASE}/${channel}-displaced" || return 91
             if [[ ${UNREADABLE} == "${channel}" ]]; then
                 mkdir -- "${roots[0]}/${channel}" || return 92
@@ -1440,31 +1454,44 @@ printf '<%s>|<%s>\n' "${ASSERT_STDOUT}" "${ASSERT_STDERR}"
           'MISSING': ' ' + ' '.join(missing) + ' ', 'UNREADABLE': unreadable or '',
           'WORKER': str(worker), 'EXPECTED': str(expected),
           'CLEANUP_FAILS': 'yes' if cleanup else 'no'}, errors='surrogateescape')
-                    self.assertEqual((case / 'worker-status').read_text(), str(worker))
+                    self.assertTrue((case / 'worker-status').read_bytes() == str(worker).encode('ascii'),
+                                    'Unexpected capture worker receipt')
                     for channel in ('stdout', 'stderr'):
-                        displaced = case / f'{channel}-displaced'
-                        self.assertEqual(displaced.exists(), channel in missing or channel == unreadable)
-                        if displaced.exists():
-                            self.assertEqual(displaced.read_bytes(), b'')
-                    before = (case / 'options-before').read_text()
-                    self.assertEqual('e' in before, option == 'on')
-                    self.assertEqual((case / 'options-after').read_text(), before)
+                        displaced = inspect_entry(case / f'{channel}-displaced')
+                        self.assertEqual(displaced is not None, channel in missing or channel == unreadable,
+                                         'Unexpected displaced capture entry')
+                        if displaced is not None:
+                            self.assertTrue(stat.S_ISREG(displaced.st_mode) and displaced.st_size == 0
+                                            and same_recorded_identity(displaced, case / f'{channel}-identity'),
+                                            'Unexpected displaced capture identity or contents')
+                    before = (case / 'options-before').read_bytes()
+                    self.assertEqual(b'e' in before, option == 'on')
+                    self.assertTrue((case / 'options-after').read_bytes() == before,
+                                    'Unexpected Bash option state after capture')
                     failures = set(missing)
                     if unreadable:
                         failures.add(unreadable)
-                    self.assertEqual(result.returncode, 2 if failures else 0, result.stderr)
+                    self.assertEqual(result.returncode, 2 if failures else 0)
                     for channel in ('stdout', 'stderr'):
                         message = f'probe: unable to read captured {channel}'
                         self.assertEqual(message in result.stderr, channel in failures)
                         if channel in failures:
-                            self.assertRegex(result.stderr, rf'{message} \(status [1-9][0-9]*, command status {worker}\)')
+                            self.assertTrue(re.search(rf'{message} \(status [1-9][0-9]*, command status {worker}\)',
+                                                      result.stderr), 'Invalid stream read failure diagnostic')
                     if worker != expected:
-                        self.assertIn(f'Expected status: {expected}\nActual status:   {worker}\n', result.stderr)
+                        self.assertTrue(f'Expected status: {expected}\nActual status:   {worker}\n' in result.stderr,
+                                        'Missing worker status disagreement')
                     self.assertEqual('unable to remove output-capture directory' in result.stderr, cleanup)
-                    self.assertEqual(result.stdout, '' if failures else '<>|<>\n')
+                    self.assertTrue(result.stdout == ('' if failures else '<>|<>\n'), 'Unexpected split capture bytes')
                     capture = Path(os.fsdecode((case / 'cleanup-path').read_bytes()))
-                    self.assertEqual(capture.parent, captures)
-                    self.assertEqual(list(captures.iterdir()), [capture] if cleanup else [])
+                    self.assertTrue(capture.parent == captures, 'Unexpected capture cleanup parent')
+                    self.assertTrue(list(captures.iterdir()) == ([capture] if cleanup else []),
+                                    'Unexpected capture cleanup entries')
+                    if cleanup:
+                        retained = inspect_entry(capture)
+                        self.assertTrue(retained is not None and stat.S_ISDIR(retained.st_mode)
+                                        and same_recorded_identity(retained, case / 'root-identity'),
+                                        'Unexpected retained capture directory identity')
 
     def test_split_capture_discards_partial_reads_and_retains_the_other_stream(self):
         for broken, intact in (('stdout', 'stderr'), ('stderr', 'stdout')):
