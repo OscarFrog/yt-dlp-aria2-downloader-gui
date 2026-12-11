@@ -1635,7 +1635,8 @@ printf 'owner root survives subshell\n'
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("owner root survives subshell", result.stdout)
-        self.assertFalse(self.root().exists())
+        self.assertTrue(self.root().parent == self.tmp, "Unexpected owned root location")
+        self.assertFalse(any(self.tmp.iterdir()), "Private fixture directory still contains an entry")
         self.assert_foreign_preserved()
 
     def test_initial_failure_survives_cleanup_refusal(self):
@@ -1899,8 +1900,10 @@ test_mock_gui_relative_xdg_fallback
                     self.assertEqual(sentinel.read_bytes(), b"preexisting\x00data")
                     self.assertEqual(sentinel.stat().st_ino, inode)
                 probe_cwd = Path(os.fsdecode((self.base / "probe-cwd").read_bytes()))
-                self.assertEqual(probe_cwd.parent, self.root())
-                self.assertFalse(self.root().exists())
+                root = self.root()
+                self.assertTrue(probe_cwd.parent == root, "Unexpected probe working directory")
+                self.assertTrue(root.parent == self.tmp, "Unexpected owned root location")
+                self.assertFalse(any(self.tmp.iterdir()), "Private fixture directory still contains an entry")
                 self.assert_foreign_preserved()
 
     def test_relative_directory_usage_is_rejected(self):
