@@ -4766,17 +4766,17 @@ DOWNLOAD_SESSION_ID=$fixture_session
 status=0
 wait_for_download_exit 1 || status=$?
 printf '%s:%s\n' "$status" "$DOWNLOAD_SESSION_ID"
-''', '1:515151'),
+''', '1:515151\n', '0:\n'),
             'gui-current-leader': (gui_probe, gui_wait + r'''
 WORKER_PGID=$fixture_session
 worker_group_is_current() { return 0; }
 status=0
 worker_group_may_be_alive || status=$?
 printf '%s\n' "$status"
-''', '0'),
-            'sentinel': (sentinel, '', 'held'),
+''', '0\n', '1\n'),
+            'sentinel': (sentinel, '', 'held\n', ''),
         }
-        for label, (probe, suffix, expected) in cases.items():
+        for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             for second_inventory in (True, False):
                 with self.subTest(target=label, second_inventory=second_inventory):
@@ -4797,12 +4797,8 @@ printf '%s\n' "$status"
                     self.assertTrue((directory / 'changed').exists())
                     wanted_status = 64 if label == 'sentinel' and second_inventory else 0
                     self.assertEqual(completed.returncode, wanted_status, completed.stdout)
-                    if second_inventory:
-                        self.assertEqual(completed.stdout.strip(), expected,
-                                         'live fixture escaped quiescence proof')
-                    else:
-                        self.assertNotEqual(completed.stdout.strip(), expected,
-                                            'single-inventory mutation escaped the oracle')
+                    self.assertEqual(completed.stdout, retained if second_inventory else released,
+                                     'unexpected quiescence observation for this inventory')
 
     def source_without_main(self, name):
         source = (PROJECT / name).read_text().removesuffix('main "$@"\n')
