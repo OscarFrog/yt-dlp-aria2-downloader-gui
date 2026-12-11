@@ -25,6 +25,10 @@ SEMVER = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 MAX_BYTES = 1024 * 1024
 GIT_TIMEOUT = 20
+PUSH_ATTESTATIONS = {
+    "attest-push": "fix/function-contracts",
+    "attest-test-oracles": "fix/test-oracle-verdicts",
+}
 DEVELOPMENT_MARKERS = {
     "README.md": "development version is **{version}**.",
     "README.fr.md": "développement actuelle est la **{version}**.",
@@ -219,10 +223,13 @@ def worktree_version(root=None):
     return coherent_version(lambda path: worktree_source(root, path))
 
 
-def attest_push():
+def attest_push(action="attest-push"):
     """Inspect the assigned branch using the normal push's effective config, offline."""
     root = Path(__file__).resolve().parents[1]
-    branch = "fix/function-contracts"
+    try:
+        branch = PUSH_ATTESTATIONS[action]
+    except KeyError:
+        raise CheckError("Unsupported push attestation action.") from None
     repository = "OscarFrog/yt-dlp-aria2-downloader-gui"
     if Path.cwd() != root or any(
         not os.path.samefile(shutil.which(tool) or "/dev/null", f"/usr/bin/{tool}")
@@ -433,7 +440,8 @@ def check_hook(remote, data):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("attest-push", help="fixed offline receipt for the reviewed maintainer push")
+    for action, branch in PUSH_ATTESTATIONS.items():
+        commands.add_parser(action, help=f"fixed offline push receipt for {branch}")
     coherence = commands.add_parser("coherence", help="check all linked version metadata offline")
     coherence.add_argument("--root", type=Path, help="alternate source tree for isolated qualification")
     check = commands.add_parser("check", help="check working version coherence and the intended remote")
@@ -449,8 +457,8 @@ def main(argv=None):
     hook.add_argument("remote")
     args = parser.parse_args(argv)
     try:
-        if args.command == "attest-push":
-            print(json.dumps(attest_push(), sort_keys=True))
+        if args.command in PUSH_ATTESTATIONS:
+            print(json.dumps(attest_push(args.command), sort_keys=True))
         elif args.command == "coherence":
             version = worktree_version(args.root)
             print(f"Source and published version metadata are coherent (development {version_text(version)}).")

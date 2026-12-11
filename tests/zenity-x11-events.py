@@ -689,6 +689,17 @@ def close_multi_dialog(display, process):
     return failures
 
 
+def new_download_marker_present(marker):
+    """The fixture owns the parent; only a missing marker permits a scripted entry."""
+    try:
+        marker.stat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise OSError(error.errno, 'Cannot inspect the new-download marker') from None
+    return True
+
+
 def dialog(args):
     if os.environ.get('FIXTURE_AUTONOMOUS') == '1':
         return autonomous_dialog(args)
@@ -699,7 +710,7 @@ def dialog(args):
                  if '--' + name in args), '')
     if '--version' in args:
         os.execv(os.environ['FIXTURE_REAL_ZENITY'], [os.environ['FIXTURE_REAL_ZENITY'], *args])
-    if kind == 'entry' and not (label.startswith('entry-') or new_marker.exists()):
+    if kind == 'entry' and not (label.startswith('entry-') or new_download_marker_present(new_marker)):
         print(os.environ['FIXTURE_URL'])
         return 0
     if '--file-selection' in args:
@@ -800,7 +811,7 @@ def drive_autonomous_dialog(args, cleanup):
         os.execv(os.environ['FIXTURE_REAL_ZENITY'], [os.environ['FIXTURE_REAL_ZENITY'], *args])
     kind = next((name for name in ('entry', 'progress', 'question', 'info', 'error', 'text-info')
                  if '--' + name in args), '')
-    if kind == 'entry' and scenario != 'signal-entry' and not marker.exists():
+    if kind == 'entry' and scenario != 'signal-entry' and not new_download_marker_present(marker):
         print(os.environ['FIXTURE_URL'])
         return 0
     if '--file-selection' in args:

@@ -680,9 +680,15 @@ with no custom hook configuration or pre-push hook, activate this tracked path:
 git config --local core.hooksPath .githooks
 ```
 
-For the assigned `fix/function-contracts` push to `origin` in
-`OscarFrog/yt-dlp-aria2-downloader-gui`, submit the fixed maintenance action
-`./scripts/git-inspect.sh attest-push` for explicit review before its first use.
+For assigned pushes to `origin` in `OscarFrog/yt-dlp-aria2-downloader-gui`,
+use the fixed maintenance action for the exact branch.
+
+| Branch | Read-only action |
+| --- | --- |
+| `fix/function-contracts` | `./scripts/git-inspect.sh attest-push` |
+| `fix/test-oracle-verdicts` | `./scripts/git-inspect.sh attest-test-oracles` |
+
+Submit each action for explicit review before its first use on a real checkout.
 After approval, invoke it without additional arguments from the physical root
 of the checkout that will supply the push. Use the same Git configuration and
 relevant environment as the proposed push. The action works offline and reports
