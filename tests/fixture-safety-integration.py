@@ -1801,7 +1801,14 @@ export PATH="${INJECTION_BIN}:${PATH}"
                     ["bash", "-c", "set -euo pipefail\n" + ADMIT_ROOT + """
 ln -s "${FOREIGN}" "${TEST_ROOT}/external-link"
 printf ready >"${READY}"
-read -r ignored
+# Keep stdin open until the signal trap exits. A timeout gives Bash another
+# opportunity to dispatch the trap. Any input or EOF is a fixture failure.
+while :; do
+    read_status=0
+    IFS= read -r -d '' -n 1 -t 1 input || read_status=$?
+    ((read_status > 128)) || exit 1
+    [[ -z ${input} ]] || exit 1
+done
 """], cwd=self.checkout, env=self.environment,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True,
@@ -1837,10 +1844,17 @@ read -r ignored
                     if links:
                         self.fail("Owned root is still linked after signal cleanup")
                     self.assert_foreign_preserved()
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.communicate(timeout=2)
+                except BaseException as primary:
+                    try:
+                        if process.poll() is None:
+                            process.kill()
+                    except BaseException:
+                        primary.add_note("Stopping the signal fixture owner also failed.")
+                    try:
+                        process.communicate(timeout=2)
+                    except BaseException:
+                        primary.add_note("Collecting the signal fixture owner also failed.")
+                    raise
 
     def relative_probe(self, mode="valid", *, cwd=None, extra=""):
         gui = self.base / "synthetic-gui"
