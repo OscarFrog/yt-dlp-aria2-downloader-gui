@@ -450,6 +450,40 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                             **streams, timeout=5)
                     self.assertEqual(result.returncode, status)
 
+    def test_mock_ytdlp_timeout_preserves_its_status_when_stderr_fails(self):
+        bash, option, script, name = self.mock_ytdlp_command()
+        # Advance only the marker poll, keeping both callers and the timeout
+        # branch of the generated program intact. Each poll records its visit.
+        clock = 'sleep() { [[ $# == 1 && $1 == 0.1 ]] || return 88; printf . >>"$POLL_LOG"; }\n'
+        command = [bash, option, clock + script, name]
+        branches = (('initial progress', (), b'YTDLP_PROGRESS|', '.progress-ready'),
+                    ('post-processing progress', ('--skip-download',), b'YTDLP_POSTPROCESS|', '.postprocess-ready'))
+        with open('/dev/full', 'wb', buffering=0) as full:
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, 'rb', buffering=0) as reader, os.fdopen(write_fd, 'wb', buffering=0) as writer:
+                reader.close()
+                for label, args, prefix, suffix in branches:
+                    for sink, stderr in (('normal', subprocess.PIPE), ('full', full), ('closed-pipe', writer)):
+                        with self.subTest(label=label, sink=sink):
+                            case = self.tmp / (label + '-' + sink)
+                            case.mkdir()
+                            capture = case / 'capture'
+                            polls = case / 'polls'
+                            env = dict(PATH=os.defpath, LC_ALL='C', YTDLP_NO_PLUGINS='1', TMPDIR=str(case),
+                                       MOCK_OUTPUT_DIR=str(case), MOCK_PROGRESS_CAPTURE=str(capture),
+                                       MOCK_PLAN_ARG_LOG=str(case / 'plan-args'), MOCK_PLAN_CALL_LOG=str(case / 'plan-calls'),
+                                       MOCK_ARG_LOG=str(case / 'args'), MOCK_POST_CALL_LOG=str(case / 'calls'), POLL_LOG=str(polls))
+                            result = subprocess.run([*command, *args], env=env, cwd=case, stdin=subprocess.DEVNULL,
+                                                    stdout=subprocess.PIPE, stderr=stderr, timeout=5)
+                            self.assertEqual(polls.read_bytes(), b'.' * 100)
+                            self.assertTrue(result.stdout.startswith(prefix))
+                            if label == 'initial progress':
+                                self.assertNotIn(b'YTDLP_POSTPROCESS|', result.stdout)
+                            self.assertEqual(result.returncode, 66)
+                            if sink == 'normal':
+                                diagnostic = f'Timed out waiting for {label} marker: '.encode('ascii')
+                                self.assertEqual(result.stderr, diagnostic + os.fsencode(str(capture) + suffix) + b'\n')
+
     def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
         command = self.mock_ytdlp_command()
         escaped_dollar = '%(id&$|$)s'

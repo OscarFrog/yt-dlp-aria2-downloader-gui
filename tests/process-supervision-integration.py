@@ -1355,6 +1355,11 @@ class ObservationFailureTests(unittest.TestCase):
                 method = 'test_gui_stops_timeout_subgroup_after_leader_exit'
                 case = ProcessTests(method)
                 case.setUp()
+                parent_fd = os.open(case.root.parent, os.O_RDONLY | os.O_DIRECTORY)
+                handles.callback(os.close, parent_fd)
+                root_name = case.root.name
+                root_fd = os.open(root_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                handles.callback(os.close, root_fd)
                 public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
                               phase='attribution', source='descendant')
                 first = observer.ObservationError(errno.EIO, dict(public, pid=0, tid=0, start=0, task_start=0))
@@ -1414,6 +1419,12 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertTrue(select.select([descriptor], [], [], 0)[0], 'fixture process still active')
                     with self.assertRaises(ChildProcessError):
                         os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                # All fixture generations are reaped. Check the original entry in its pinned parent before removal.
+                self.assertTrue(os.path.samestat(os.fstat(root_fd), os.lstat(root_name, dir_fd=parent_fd)),
+                                'fixture root changed before test-owned cleanup')
+                shutil.rmtree(root_name, dir_fd=parent_fd)
+                with self.assertRaises(FileNotFoundError):
+                    os.lstat(root_name, dir_fd=parent_fd)
 
     def test_failed_oracle_still_rescues_owned_child_and_preserves_unknown_root(self):
         for denied in (False, True):

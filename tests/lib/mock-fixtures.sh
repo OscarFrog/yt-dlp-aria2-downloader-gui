@@ -639,8 +639,8 @@ wait_for_marker() {
         sleep 0.1
     done
 
-    printf 'Timed out waiting for %s marker: %s\n' \
-        "${label}" "${marker}" >&2
+    (printf 'Timed out waiting for %s marker: %s\n' \
+        "${label}" "${marker}" >&2) || :
     exit 66
 }
 
