@@ -209,6 +209,16 @@ class ParserTests(unittest.TestCase):
             with self.subTest(cue=cue), self.assertRaisesRegex(SUBS.SubtitleError, cause):
                 SUBS.parse_webvtt(("WEBVTT\n\n" + cue + "\n").encode())
 
+    def test_webvtt_requires_ascii_digits_only_in_timestamps(self):
+        def parse(start):
+            return SUBS.parse_webvtt(f"WEBVTT\n\n{start} --> 00:02.000\nÉpisode ٢\n")["cues"]
+
+        cue, = parse("00:01.000")
+        self.assertEqual((cue["start_ms"], cue["end_ms"], cue["text"]), (1000, 2000, "Épisode ٢"))
+        for start in ("００:00:01.000", "0０:01.000", "00:0１.000", "00:01.٠٠٠"):
+            with self.subTest(start=start), self.assertRaisesRegex(SUBS.SubtitleError, "^Subtitle timestamp is invalid$"):
+                parse(start)
+
     def test_genuinely_empty_webvtt_has_zero_cues(self):
         self.assertEqual(SUBS.parse_webvtt(b"WEBVTT\n\nNOTE no dialogue\n")["cues"], [])
         self.assertEqual(SUBS.parse_srt(b""), [])

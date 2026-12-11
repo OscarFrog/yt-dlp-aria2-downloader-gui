@@ -50,7 +50,7 @@ class SubtitleError(Exception):
 
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
-    if match is None or (not srt and match[4] != "."):
+    if match is None or (not srt and (not value.isascii() or match[4] != ".")):
         raise SubtitleError("Subtitle timestamp is invalid")
     return ((int(match[1] or 0) * 60 + int(match[2])) * 60 + int(match[3])) * 1000 + int(match[5])
 
