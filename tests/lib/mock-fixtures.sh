@@ -1026,8 +1026,8 @@ case ${1:-} in
         done
 
         if [[ ${progress_seen} != true ]]; then
-            printf 'Timed out waiting for aria2 progress marker: %s\n' \
-                "${progress_ready_marker}" >&2
+            (printf 'Timed out waiting for aria2 progress marker: %s\n' \
+                "${progress_ready_marker}" >&2) || :
             exit 66
         fi
     fi

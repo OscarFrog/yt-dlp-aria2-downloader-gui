@@ -420,16 +420,16 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             if directory.is_dir():
                 directory.chmod(0o700)
 
-    def mock_ytdlp_command(self):
+    def mock_downloader_command(self, heredoc):
         factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
-        marker = "<<'EOF_YTDLP'\n"
+        marker = f"<<'EOF_{heredoc}'\n"
         self.assertEqual(factory.count(marker), 1)
-        body, end, _ = factory.split(marker, 1)[1].partition('\nEOF_YTDLP\n')
+        body, end, _ = factory.split(marker, 1)[1].partition(f'\nEOF_{heredoc}\n')
         self.assertTrue(end)
-        return ['bash', '-c', body, 'mock-ytdlp']
+        return ['bash', '-c', body, f'mock-{heredoc.lower()}']
 
     def test_mock_ytdlp_preserves_probe_refusal_on_diagnostic_failure(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         flags = ['--ignore-config', '--no-plugin-dirs', '--no-update']
         cases = (
             ([], '0', 67, 'stderr', b'yt-dlp plugins were not disabled by the wrapper.\n'),
@@ -451,13 +451,24 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                     self.assertEqual(result.returncode, status)
 
     def test_mock_ytdlp_timeout_preserves_its_status_when_stderr_fails(self):
-        bash, option, script, name = self.mock_ytdlp_command()
-        # Advance only the marker poll, keeping both callers and the timeout
-        # branch of the generated program intact. Each poll records its visit.
-        clock = 'sleep() { [[ $# == 1 && $1 == 0.1 ]] || return 88; printf . >>"$POLL_LOG"; }\n'
-        command = [bash, option, clock + script, name]
         branches = (('initial progress', (), b'YTDLP_PROGRESS|', '.progress-ready'),
                     ('post-processing progress', ('--skip-download',), b'YTDLP_POSTPROCESS|', '.postprocess-ready'))
+        self.check_mock_marker_timeouts('YTDLP', branches)
+
+    def test_mock_aria2_timeout_preserves_its_status_when_stderr_fails(self):
+        plan = self.tmp / 'aria2.input'
+        plan.write_bytes(b'')
+        cookies = self.tmp / 'cookies.txt'
+        cookies.write_bytes(b'')
+        cookies.chmod(0o600)
+        args = (f'--input-file={plan}', f'--dir={self.output}', f'--load-cookies={cookies}')
+        self.check_mock_marker_timeouts('ARIA2', (('aria2 progress', args, b'\r[#a1b2c3 ', '.progress-ready'),))
+
+    def check_mock_marker_timeouts(self, heredoc, branches):
+        bash, option, script, name = self.mock_downloader_command(heredoc)
+        # Advance only the marker poll. Each visit to the generated program's wait loop is recorded.
+        clock = 'sleep() { [[ $# == 1 && $1 == 0.1 ]] || return 88; printf . >>"$POLL_LOG"; }\n'
+        command = [bash, option, clock + script, name]
         with open('/dev/full', 'wb', buffering=0) as full:
             read_fd, write_fd = os.pipe()
             with os.fdopen(read_fd, 'rb', buffering=0) as reader, os.fdopen(write_fd, 'wb', buffering=0) as writer:
@@ -473,6 +484,8 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                        MOCK_OUTPUT_DIR=str(case), MOCK_PROGRESS_CAPTURE=str(capture),
                                        MOCK_PLAN_ARG_LOG=str(case / 'plan-args'), MOCK_PLAN_CALL_LOG=str(case / 'plan-calls'),
                                        MOCK_ARG_LOG=str(case / 'args'), MOCK_POST_CALL_LOG=str(case / 'calls'), POLL_LOG=str(polls))
+                            if heredoc == 'ARIA2':
+                                env.update(MOCK_ARIA_ONLY='1', MOCK_ARIA2_ARG_LOG=str(case / 'aria2-args'))
                             result = subprocess.run([*command, *args], env=env, cwd=case, stdin=subprocess.DEVNULL,
                                                     stdout=subprocess.PIPE, stderr=stderr, timeout=5)
                             self.assertEqual(polls.read_bytes(), b'.' * 100)
@@ -485,7 +498,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                 self.assertEqual(result.stderr, diagnostic + os.fsencode(str(capture) + suffix) + b'\n')
 
     def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         escaped_dollar = '%(id&$|$)s'
         names = (
             ('plain %', 'plain %%'), ('$VAR', escaped_dollar + 'VAR'),
@@ -519,7 +532,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                  str(output / 'Mock media [abc123].webm'))
 
     def test_mock_post_records_the_exact_argument_count(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         for index, (args, expected) in enumerate((([], b''), ([''], b'\0'), (['', 'a', ''], b'\0a\0\0'))):
             with self.subTest(args=args):
                 capture = self.base / f'post-{index}.nul'
@@ -536,7 +549,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(capture.read_bytes(), expected)
 
     def test_mock_post_writes_the_transaction_only_for_the_hls_cli_logs(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         plan = self.tmp / 'transfer-plan.json'
         plan.write_bytes(b'{}')
         inherited = self.sentinel.read_bytes()
