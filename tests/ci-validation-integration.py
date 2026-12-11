@@ -4475,6 +4475,7 @@ class RustSyntaxTests(unittest.TestCase):
         self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
         records = files["probe.rs"]["records"]
         names = {row["name"]: row for row in records["declarations"]}
+        self.assertEqual(len(records["declarations"]), len(names), "duplicate declaration name in the Rust fixture")
         self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
         self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
         self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
@@ -4485,6 +4486,7 @@ class RustSyntaxTests(unittest.TestCase):
             return source.splitlines(keepends=True)[line - 1][col:stop].decode("utf-8")
 
         calls = {token(s["callee"]): s for s in records["sites"]}
+        self.assertEqual(len(records["sites"]), len(calls), "duplicate callee in the Rust fixture")
         self.assertCountEqual(calls, ("café", "tâche", "log", "work"))
         self.assertEqual(calls["café"]["owner"], names["<closure>"]["id"])
         self.assertEqual(calls["work"]["owner"], names["<async>"]["id"])
