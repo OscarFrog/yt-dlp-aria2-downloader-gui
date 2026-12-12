@@ -91,13 +91,14 @@ test_mock_signal_cleanup_requires_quiescence() {
     local source_copy="${TEST_ROOT}/download-video-cleanup-quiescence.sh"
     local fixture_script="${TEST_ROOT}/cleanup-quiescence-fixture.sh"
     local case_root diagnostic_log lock_file retained_lock_fd stop_status
-    local fixture_status relative_path lock_status
+    local fixture_status relative_path lock_status expected compare_status staging
     local -a active_paths=(
         worker.pgid worker.pgid.tmp worker.ready worker.ready.tmp
         runtime.attestation url.batch
         output/path.record output/remux.mkv
         output/.yt-dlp-aria2.AbcD1234/plan.json
         output/.yt-dlp-aria2.AbcD1234/item-001.download
+        output/.yt-dlp-aria2.AbcD1234/.yt-dlp-aria2-owner-v1
     )
 
     write_mock_signal_functions download-video.sh >"${source_copy}"
@@ -171,10 +172,21 @@ EOF_CLEANUP_QUIESCENCE
 
         for relative_path in "${active_paths[@]}"; do
             if ((stop_status != 0)); then
-                assert_file_has_line "${case_root}/${relative_path}" \
-                    'active state' 'unconfirmed stop preserves active file bytes'
+                expected='active state'
+                if [[ ${relative_path} == */.yt-dlp-aria2-owner-v1 ]]; then
+                    expected='yt-dlp-aria2-private-staging-v1'
+                fi
+                [[ -f ${case_root}/${relative_path} && ! -L ${case_root}/${relative_path} ]] \
+                    || fail "Unconfirmed stop lost active file: ${relative_path}"
+                compare_status=0
+                cmp -s -- "${case_root}/${relative_path}" - <<<"${expected}" || compare_status=$?
+                case ${compare_status} in
+                    0) ;;
+                    1) fail "Unconfirmed stop changed active file: ${relative_path}" ;;
+                    *) test_error "Cannot compare ${relative_path} (cmp status ${compare_status})." ;;
+                esac
             else
-                [[ ! -e ${case_root}/${relative_path} ]] \
+                [[ ! -e ${case_root}/${relative_path} && ! -L ${case_root}/${relative_path} ]] \
                     || fail "Confirmed stop retained active state: ${relative_path}"
             fi
         done
@@ -184,7 +196,8 @@ EOF_CLEANUP_QUIESCENCE
             assert_file_contains "${diagnostic_log}" 'preserv' \
                 'unconfirmed stop explains state preservation'
         else
-            [[ ! -d ${case_root}/output/.yt-dlp-aria2.AbcD1234 ]] \
+            staging="${case_root}/output/.yt-dlp-aria2.AbcD1234"
+            [[ ! -e ${staging} && ! -L ${staging} ]] \
                 || fail 'Confirmed stop retained the owned private staging directory.'
             [[ ! -s ${diagnostic_log} ]] \
                 || fail 'Confirmed cleanup emitted an unexpected warning.'
@@ -838,15 +851,21 @@ printf '%s\n' "${DOWNLOAD_WORKER_PID}" >"${fixture_root}/registered"
 wait "${DOWNLOAD_WORKER_PID}"
 [[ ! -e /proc/${DOWNLOAD_WORKER_PID}/stat ]]
 
-# Record and reject every actual signaling attempt after authority is lost.
-# Read-only kill -0 probes still consult the real kernel process table.
-kill() {
-    if [[ ${1:-} != -0 ]]; then
-        printf '%s\n' "$*" >>"${fixture_root}/signal-attempts"
-        return 1
-    fi
-    builtin kill "$@"
+# Lost authority forbids dispatch through either Bash or the pidfd helpers.
+# Preserve real read-only group probes.
+reject_signal_attempt() {
+    printf '%s\n' "$*" >>"${fixture_root}/signal-attempts" || exit 70
+    return 1
 }
+kill() {
+    if [[ ${1:-} == -0 ]]; then
+        builtin kill "$@"
+    else
+        reject_signal_attempt kill "$@"
+    fi
+}
+signal_owned_process() { reject_signal_attempt signal_owned_process "$@"; }
+escalate_owned_process() { reject_signal_attempt escalate_owned_process "$@"; }
 if [[ ${fixture_mode} == signal ]]; then
     signal_download_worker TERM
 fi
@@ -877,10 +896,13 @@ def wait_for_record(path, process, count, *, seconds=20):
     while time.monotonic() < deadline:
         check_interruption()
         try:
-            fields = path.read_text(encoding="ascii").split()
+            record = path.read_bytes()
         except FileNotFoundError:
-            fields = []
-        if len(fields) == count:
+            record = b""
+        if record.endswith(b"\n"):
+            fields = record[:-1].split(b" ")
+            if len(fields) != count or not all(field.isdigit() and (field == b"0" or not field.startswith(b"0")) for field in fields):
+                raise AssertionError(f"malformed {path.name} receipt")
             return list(map(int, fields))
         if process.poll() is not None:
             stdout, stderr = process.communicate(timeout=2)
@@ -903,6 +925,7 @@ def reap_descendant(pid, *, seconds=5):
 for mode in ("wait", "signal", "unadopted"):
     case_root = root / f"lost-leader-{mode}"
     case_root.mkdir(mode=0o700)
+    (case_root / "signal-attempts").touch(exist_ok=False)
     pipes = [os.pipe() for _ in range(3)]
     reads = [pair[0] for pair in pipes]
     writes = [pair[1] for pair in pipes]
@@ -931,18 +954,18 @@ for mode in ("wait", "signal", "unadopted"):
         # Stop and EXIT cleanup each perform a full bounded shutdown sequence
         # with procfs scans. Observe their boundaries rather than imposing one
         # shared deadline on both independent sequences.
-        wait_for_record(case_root / "wait-observed", process, 1)
-        wait_for_record(case_root / "stop-observed", process, 1)
+        first_wait, = wait_for_record(case_root / "wait-observed", process, 1)
+        first_stop, = wait_for_record(case_root / "stop-observed", process, 1)
         observed = wait_for_record(case_root / "observed", process, 4)
         wait_status, stop_status, cleanup_status, replacement_status = observed
-        assert wait_status != 0, (mode, "lost leader made wait claim quiescence", observed)
-        assert stop_status != 0, (mode, "lost leader made stop claim quiescence", observed)
+        assert first_wait == wait_status == 1, (mode, "expected wait refusal", first_wait, observed)
+        assert first_stop == stop_status == 1, (mode, "expected stop refusal", first_stop, observed)
         assert cleanup_status == 7, "cleanup replaced the original failure status"
-        assert replacement_status == 125 and not (case_root / "unexpected-command").exists(), "a new command discarded unresolved group state"
-        assert (case_root / "active.url").read_text() == "active private state\n", "cleanup removed live private state"
+        assert replacement_status == 125 and not os.path.lexists(case_root / "unexpected-command"), "a new command discarded unresolved group state"
+        assert (case_root / "active.url").read_bytes() == b"active private state\n", "cleanup removed live private state"
         for filename in ("worker.pgid", "worker.ready"):
-            assert (case_root / filename).read_text() == f"{leader_pid}\n", "cleanup removed unresolved readiness state"
-        assert not (case_root / "signal-attempts").exists(), "lost leader authorized an actual signal"
+            assert (case_root / filename).read_bytes() == f"{leader_pid}\n".encode("ascii"), "cleanup removed unresolved readiness state"
+        assert (case_root / "signal-attempts").read_bytes() == b"", "lost leader attempted a signal"
         child = process_fields(descendant_pid)
         assert child[0] not in {"Z", "X"} and int(child[19]) == start_time
         assert list(map(int, child[2:4])) == [leader_pid, leader_pid]
@@ -960,12 +983,15 @@ for mode in ("wait", "signal", "unadopted"):
         stdout, stderr = process.communicate(timeout=10)
         check_interruption()
         assert process.returncode == 0, (mode, process.returncode, stdout, stderr)
+        assert (case_root / "signal-attempts").read_bytes() == b"", "lost leader attempted a late signal"
+        assert not os.path.lexists(case_root / "unexpected-command"), "replacement ran after release"
+        assert b"previous command shutdown is unconfirmed; refusing to replace its process tracking." in stderr
         assert b"shutdown could not be confirmed" in stderr and b"preserving active temporary files" in stderr
         assert b"leader identity was lost" in stderr
-        assert (case_root / "quiescent").read_text() == "quiescent\n"
-        assert not (case_root / "active.url").exists(), "confirmed shutdown retained active private state"
+        assert (case_root / "quiescent").read_bytes() == b"quiescent\n"
+        assert not os.path.lexists(case_root / "active.url"), "confirmed shutdown retained active private state"
         for filename in ("worker.pgid", "worker.ready"):
-            assert not (case_root / filename).exists(), "confirmed shutdown retained readiness state"
+            assert not os.path.lexists(case_root / filename), "confirmed shutdown retained readiness state"
     finally:
         for descriptor in reads + writes:
             os.close(descriptor)
@@ -1451,7 +1477,7 @@ PY_PRE_ENV_CUSTODY
         && [[ ${announced} == "${pre_env_keeper}" && ${#pre_env_ticket} == 64 ]]; then
         return 0
     fi
-    close_mock_pre_env_custody || printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close' >&2
+    close_mock_pre_env_custody || (printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close') >&2 || :
     return 65
 }
 
@@ -1519,13 +1545,26 @@ capture_mock_pre_env_child() {
         pre_env_ticket=''
         pre_env_proc_fd="${pre_env_keeper}:${pre_env_address}"
         if read_mock_pre_env_result pre_env_identity --capture "${target}" 0 "${launching_parent}" 0 0 launch /dev/null \
+            && printf -v "$1" '%s' "${pre_env_identity%%:*}" \
             && { (printf G); } >&"${pre_env_writer}"; then
-            printf -v "$1" '%s' "${pre_env_identity%%:*}"
             return 0
         fi
     fi
     close_mock_pre_env_custody || (printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close') >&2 || :
     return 65
+}
+
+# Only the observer and final timer produce these ASCII records. Make NUL
+# visible before Bash drops it and protect the final LF with a sentinel.
+mock_pre_env_receipt() {
+    local -a codes
+    if "$@" | LC_ALL=C tr '\000' '?'; then
+        printf .
+    else
+        codes=("${PIPESTATUS[@]}")
+        ((codes[0] == 0)) || return "${codes[0]}"
+        return 65
+    fi
 }
 
 # Observe this shell's child without stealing its wait status. Expiration is a
@@ -1538,11 +1577,33 @@ read_mock_pre_env_result() {
     shift
     { (printf R); } >&"${pre_env_writer}" && IFS= read -r -t 1 -u "${pre_env_reader}" pre_env_query || return 65
     [[ ${pre_env_query} =~ ^[0-9a-f]{64}$ ]] || return 65
-    answer=$(run_mock_pre_env_observer "$@") || status=$?
+    # Keep the final LF through command substitution. Empty success is
+    # reserved for operations with no result, never for a launch receipt.
+    answer=$(mock_pre_env_receipt run_mock_pre_env_observer "$@") || status=$?
+    if ((status == 0)); then
+        local positive='[123456789][0123456789]{0,19}'
+        case $1 in
+            --reap | --harvest | --signal-*)
+                [[ ${answer} == . ]] || status=65
+                answer=''
+                ;;
+            --capture)
+                [[ ${answer} == *$'\n.' ]] || status=65
+                answer=${answer%$'\n.'}
+                [[ ${answer} =~ ^${positive}:"$2":"$4":(0|${positive}):${positive}$ ]] || status=65
+                ;;
+            *)
+                [[ ${answer} == *$'\n.' ]] || status=65
+                answer=${answer%$'\n.'}
+                [[ ${answer} =~ ^(0|[123456789][0123456789]{0,17})$ ]] || status=65
+                ;;
+        esac
+    fi
+    ((status == 0)) || answer=''
     if [[ -n ${destination} ]]; then
-        printf -v "${destination}" '%s' "${answer}"
+        printf -v "${destination}" '%s' "${answer}" || { ((status != 0)) || status=65; }
     elif [[ -n ${answer} ]]; then
-        printf '%s\n' "${answer}"
+        (printf '%s\n' "${answer}") || status=65
     fi
     return "${status}"
 }
@@ -2326,14 +2387,14 @@ reap_mock_pre_env_child() {
         verdict=${proof_status}
     fi
     if ! close_mock_pre_env_custody; then
-        printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close' >&2
+        (printf '%s\n' 'PRE_ENV_SECONDARY launch_custody_close') >&2 || :
         ((verdict != 0)) || verdict=65
     fi
     if [[ ${role} == reap ]] && ((verdict == 0)); then
         local start_ns budget_ns
         mock_pre_env_nanoseconds "${started}" start_ns && mock_pre_env_nanoseconds "${budget}" budget_ns || return 65
         if measured_total=$(
-            python3 -I -B - "${start_ns}" "${budget_ns}" <<'PY_PRE_ENV_TOTAL'
+            mock_pre_env_receipt python3 -I -B - "${start_ns}" "${budget_ns}" <<'PY_PRE_ENV_TOTAL'
 import sys
 import time
 
@@ -2344,17 +2405,24 @@ if finished_ns >= started_ns + budget_ns:
 print(finished_ns - started_ns)
 PY_PRE_ENV_TOTAL
         ); then
-            pre_env_elapsed_ns=${measured_total}
-            printf -v "$8" '%s' "$((pre_env_elapsed_ns / 1000000))"
+            if [[ ${measured_total} == *$'\n.' && ${measured_total%$'\n.'} =~ ^(0|[123456789][0123456789]{0,17})$ ]]; then
+                pre_env_elapsed_ns=${measured_total%$'\n.'}
+                printf -v "$8" '%s' "$((pre_env_elapsed_ns / 1000000))"
+            else
+                verdict=65
+            fi
         else
             verdict=$?
         fi
     fi
+    if ! (printf 'PRE_ENV_CHILD_STATUS scenario=%s pid=%s observer=%s child=%s wait_attempted=%s wait_role=%s\n' \
+        "${label}" "${child_pid}" "${verdict}" "${child_result}" "${can_reap}" "${role}"); then
+        ((verdict != 0)) || verdict=65
+    fi
     if (($# == 8 && verdict != 0)); then
+        pre_env_elapsed_ns=''
         printf -v "$8" '%s' ''
     fi
-    printf 'PRE_ENV_CHILD_STATUS scenario=%s pid=%s observer=%s child=%s wait_attempted=%s wait_role=%s\n' \
-        "${label}" "${child_pid}" "${verdict}" "${child_result}" "${can_reap}" "${role}"
 }
 
 # A kernel-accepted delivery and the child's eventual handler status are separate assertions.
@@ -2389,26 +2457,32 @@ wait_for_mock_pre_env_marker() {
 # Hold real external commands on private FIFOs so /proc is sampled during exec.
 check_mock_pre_env_descriptors() {
     local child=$1 owner=${BASHPID} fifo="${TEST_ROOT}/observer-fd"
-    local input second grep_pid cat_pid verdict=0
-    mkfifo -m 600 -- "${fifo}" "${fifo}-cat"
-    grep -Fxq -- probe "${fifo}" &
+    local input second grep_pid cat_pid pid verdict=0
+    mkfifo -m 600 -- "${fifo}" "${fifo}-cat" || return 65
+    exec {input}<>"${fifo}" || return 65
+    if ! exec {second}<>"${fifo}-cat"; then
+        exec {input}>&- || :
+        return 65
+    fi
+    # Open stdin while the child still holds a writer, even if the owner
+    # has already abandoned the probe. No writer may survive exec.
+    grep -Fxq -- probe <"/proc/self/fd/${input}" {input}>&- {second}>&- &
     grep_pid=$!
-    cat -- "${fifo}-cat" >/dev/null &
+    cat <"/proc/self/fd/${second}" {input}>&- {second}>&- >/dev/null &
     cat_pid=$!
-    exec {input}<>"${fifo}"
-    exec {second}<>"${fifo}-cat"
     (
         local probe_status=0
         # The trailing builtin keeps this Bash subshell observable independently.
         python3 -I -B - "${child}" "${pre_env_keeper}" "${owner}" "${BASHPID}" "${grep_pid}" "${cat_pid}" \
-            "${pre_env_writer}" "${pre_env_reader}" <<'PY_PRE_ENV_FD' || probe_status=$?
+            "${pre_env_writer}" "${pre_env_reader}" "${input}" "${second}" <<'PY_PRE_ENV_FD' || probe_status=$?
 import os
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
 
-child, keeper, parent, sub, grep, cat, writer, reader = map(int, sys.argv[1:])
+child, keeper, parent, sub, grep, cat, writer, reader, first, second = map(int, sys.argv[1:])
 def key(path):
     st = os.stat(path)
     return st.st_dev, st.st_ino
@@ -2418,19 +2492,29 @@ def inventory(pid):
     for entry in Path(f"/proc/{pid}/fd").iterdir():
         try:
             identity = key(entry)
-            info = Path(f"/proc/{pid}/fdinfo/{entry.name}").read_text().splitlines()
+            info = Path(f"/proc/{pid}/fdinfo/{entry.name}").read_bytes().splitlines()
         except FileNotFoundError:
-            continue
-        flags = int(next(x.split()[1] for x in info if x.startswith("flags:")), 8)
+            # Scanning our own table can expose the transient directory FD.
+            # Missing information for a still-listed entry is not absence.
+            try:
+                entry.lstat()
+            except FileNotFoundError:
+                continue
+            raise AssertionError(("missing-fdinfo", pid)) from None
+        flags = int(next(x.split()[1] for x in info if x.startswith(b"flags:")), 8)
         result.append((identity, bool(flags & os.O_CLOEXEC)))
+    assert result, ("empty-inventory", pid)
     return result
 
 until = time.monotonic_ns() + 1_000_000_000
-for target, name in ((grep, "grep"), (cat, "cat")):
+for target, name, descriptor in ((grep, "grep", first), (cat, "cat", second)):
+    expected = os.stat(f"/proc/{parent}/fd/{descriptor}")
+    assert stat.S_ISFIFO(expected.st_mode), ("not a FIFO", name)
     while key(f"/proc/{target}/exe") != key(shutil.which(name)):
         if time.monotonic_ns() >= until:
             raise AssertionError("fixture exec unavailable")
         time.sleep(.001)
+    assert key(f"/proc/{target}/fd/0") == (expected.st_dev, expected.st_ino), ("wrong FIFO", name)
 anchor = key(f"/proc/{child}")
 control = {key(f"/proc/{parent}/fd/{n}") for n in (writer, reader)}
 assert (anchor, True) in inventory(keeper), "custodian must hold the launch anchor CLOEXEC"
@@ -2440,16 +2524,28 @@ for target, name in ((grep, "grep"), (cat, "cat"), (sub, "subshell"), (parent, "
     assert all(identity != anchor for identity, _ in table), ("anchor-inherited", name)
     if target != parent:
         assert all(identity not in control for identity, _ in table), ("control-pipe-inherited", name)
-print("PASS fd-isolation owner worker subshell grep cat external-python")
 PY_PRE_ENV_FD
         exit "${probe_status}"
     ) || verdict=$?
-    printf '%s\n' probe >&"${input}"
-    exec {input}>&-
-    exec {second}>&-
-    wait "${grep_pid}" || verdict=65
-    wait "${cat_pid}" || verdict=65
-    return "${verdict}"
+    printf '%s\n' probe >&"${input}" || ((verdict != 0)) || verdict=65
+    exec {input}>&- || ((verdict != 0)) || verdict=65
+    exec {second}>&- || ((verdict != 0)) || verdict=65
+    # Bash reaps asynchronous jobs and caches their status. A stalled job
+    # is left to the existing identity-bound EXIT cleanup, never signaled
+    # on the authority of a numeric PID.
+    for pid in "${grep_pid}" "${cat_pid}"; do
+        for _ in {1..100}; do
+            [[ -d /proc/${pid} ]] || break
+            sleep 0.01 || break
+        done
+        if [[ -d /proc/${pid} ]] || kill -0 -- "${pid}" 2>/dev/null; then
+            ((verdict != 0)) || verdict=124
+        elif ! wait "${pid}"; then
+            ((verdict != 0)) || verdict=65
+        fi
+    done
+    ((verdict == 0)) || return "${verdict}"
+    (printf '%s\n' 'PASS fd-isolation owner worker subshell grep cat external-python') || return 65
 }
 
 test_mock_pre_env_observer_controls() {
@@ -2458,7 +2554,7 @@ test_mock_pre_env_observer_controls() {
     local +x pre_env_ticket
     local child_pid child_start child_status control expected_status observed_status
     local tested_start tested_parent release_status expected_observer_status first_elapsed
-    local captured_identity capture_status
+    local captured_identity capture_status descriptor_status=0
     local ready release started unused elapsed observer_log worker_log
     local parent_pid=${BASHPID}
     local -a observer_options=()
@@ -3512,7 +3608,8 @@ PY_PRE_ENV_CONTROL
             || fail "Pre-env observer ${control}: child identity unavailable."
         wait_for_file "${ready}" 3 "pre-env observer ${control} startup"
         if [[ ${control} == success ]]; then
-            check_mock_pre_env_descriptors "${child_pid}" || fail 'Pre-env descriptor isolation failed.'
+            # Release and collect the gated worker even if the descriptor probe failed.
+            check_mock_pre_env_descriptors "${child_pid}" || descriptor_status=$?
         fi
         read -r started unused </proc/uptime
         elapsed=''
@@ -3568,7 +3665,9 @@ PY_PRE_ENV_CONTROL
                 "${child_pid}" "${child_start}" "${parent_pid}" \
                 "${started}" 1 "${control}" "${worker_log}" "${ready}" \
                 2>"${observer_log}" || observed_status=$?
-            assert_equals 0 "${observed_status}" 'pre-env observer only observes termination'
+            if ((descriptor_status == 0)); then
+                assert_equals 0 "${observed_status}" 'pre-env observer only observes termination'
+            fi
         fi
         expected_observer_status=${observed_status}
         first_elapsed=${elapsed}
@@ -3607,6 +3706,7 @@ PY_PRE_ENV_CONTROL
         else
             reap_mock_pre_env_child "${child_pid}" "${child_start}" child_status \
                 "${control}" observed_status "${started}" 1 elapsed
+            ((descriptor_status == 0)) || fail "Pre-env descriptor isolation failed (status ${descriptor_status}, observer ${observed_status}, child ${child_status})."
             if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
                 assert_equals 65 "${expected_observer_status}" 'pre-env observer rejects unauthenticated identity'
                 # An invalid time budget also returns 65 before checking the child.

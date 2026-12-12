@@ -1628,8 +1628,13 @@ The automated suite checks, among other things:
 - fallback from relative XDG configuration and state paths;
 - retention of process-group tracking until quiescence, distinct from permission
   to signal it: a real vanished-leader/live-descendant fixture verifies refusal
-  to claim shutdown, preservation of private state and the inherited lock, no
-  signal without authority, and cleanup after the descendant actually exits;
+  to claim shutdown (both bounded waits return 1, with matching intermediate
+  and final receipts), preservation of private state and the inherited lock,
+  no signal attempt through Bash or either pidfd helper, and cleanup after the
+  descendant actually exits. An unresolved shutdown must also reject the next
+  command with status 125 and the specific tracking refusal. The cleanup
+  fixture compares the complete active files and ownership marker byte for
+  byte. A dangling symlink does not establish removal;
 - positive zombie-only quiescence without requiring an external reaper: after
   lost leader authority, two complete matching PGID/SID inventories and final
   PID/start/state revalidation are required; live members, changed inventories
@@ -2802,6 +2807,17 @@ two-second limit and verifies that a startup loop cannot recreate a child betwee
 escalation attempts. Its private readiness marker is published from the registration
 loop after the first signal handler returns, so a second INT tests escalation
 instead of signal coalescing while an instrumented handler is still active.
+The pre-env observer returns one LF-terminated launch identity or elapsed
+time for operations that publish data. Reap, harvest and signal requests
+return status only. Validate the record before opening the launch gate or
+using a duration in arithmetic. Reject embedded NUL bytes even when Bash
+command substitution would discard them. A lost status diagnostic fails
+the observation without replacing a prior error or the child's wait status.
+The descriptor probe checks each reader's executable and FIFO on standard
+input, then collects both readers before reporting success. An empty table
+or missing metadata for a descriptor still present in procfs cannot prove
+isolation. A descriptor that has closed since enumeration may be skipped.
+
 Uncertain-stop fixtures publish their first escalation
 observation once, so retries cannot truncate a witness while it is being read.
 The runtime contention fixture holds the update lock in a foreground subshell.
