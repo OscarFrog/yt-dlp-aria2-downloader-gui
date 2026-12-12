@@ -2150,7 +2150,9 @@ import time
 
 name, engine, output, result, log_path = sys.argv[1:]
 started = Path(os.environ["MOCK_STARTED_MARKER"])
-with open(log_path, "wb") as log:
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+log = open(log_path, "wb")
+try:
     process = subprocess.Popen(
         [engine, "--output-dir", output, "--mode", "video", "--result-file", result,
          "--", "https://example.com/watch?v=network-signal"], stdout=log,
@@ -2165,20 +2167,42 @@ with open(log_path, "wb") as log:
             [engine, "--output-dir", output, "--mode", "video",
              "--", "https://example.com/watch?v=network-competing"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
-        if competing.returncode != 75:
-            raise RuntimeError("a second session acquired the active network destination")
+        # A temporary failure elsewhere in the engine can also return 75.
+        conflict = (b"Error: media resources are currently reserved by another download; "
+                    b"retry after it finishes.")
+        if competing.returncode != 75 or conflict not in competing.stdout.splitlines():
+            raise RuntimeError(f"expected a media reservation conflict, got status {competing.returncode}")
         signum = getattr(signal, "SIG" + name)
-        process.send_signal(signum)
+        early = process.poll()
+        if early is not None:
+            raise RuntimeError(f"network worker exited before signal {name} with status {early}")
+        # No other waiter can release this direct child's PID. Unlike
+        # Popen.send_signal, do not silently accept a missing target.
+        os.kill(process.pid, signum)
         status = process.wait(timeout=15)
         if status != 128 + signum:
             raise RuntimeError(f"network signal {name} returned unexpected status {status}")
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        primary = sys.exception()
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        except BaseException as cleanup_error:
+            if primary is None:
+                raise
+            primary.add_note(f"network worker cleanup also failed ({type(cleanup_error).__name__})")
+finally:
+    primary = sys.exception()
+    try:
+        log.close()
+    except BaseException as close_error:
+        if primary is None:
+            raise
+        primary.add_note(f"network log close also failed ({type(close_error).__name__})")
 PY_NETWORK_SIGNAL
 }

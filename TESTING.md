@@ -1491,7 +1491,12 @@ The automated suite checks, among other things:
   groups while worker PGID publication is blocked, with runtime proof that the
   directly supervised worker has identical PID, PGID, and SID and leaves no
   detached descendant; repeated pre-publication requests retain the first
-  status while escalating immediately;
+  status while escalating immediately. The CLI repeat case waits for the
+  deferred HUP handler to return before TERM, checks the engine's escalation
+  trace while registration is active and requires exit in under five seconds
+  from the second request. The mock never receives permission to publish
+  the PGID. Its polling loop fails closed if the worker survives. The separate
+  seven-second polling budget does not bound an individual observer call;
 - independent progress-monitor and Zenity statuses across the private
   owner-only FIFO, plus 64 KiB accepted-stdout and in-memory stderr bounds for
   captured dialogs;
@@ -3247,6 +3252,12 @@ plus unchanged preexisting entries in the destination. An old staging directory
 with a mode-`0755` marker must survive. Local audio/video success cases require
 active staging removal; identity replacements and active directory/marker mode
 changes must instead preserve ambiguous state with an explicit diagnostic.
+
+For network cancellation, the competing mock engine must return 75 with the
+media reservation conflict line. Other temporary failures cannot qualify the
+case. The original engine must still be running before signal delivery and
+return the requested status. Neither the network supervisor nor the GUI
+orphan fixture may replace an initial failure with a cleanup exception.
 
 The real-tool simulation serves tiny generated media over loopback and makes
 only its disposable output directories permissive. It exercises real direct,

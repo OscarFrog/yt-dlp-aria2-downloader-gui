@@ -3967,6 +3967,8 @@ test_mock_signal_registration_handoff() {
 
 test_mock_signal_cli_foreground_group_registration() {
     local continue_marker engine_pid engine_status index signal_log signal_name
+    local elapsed_milliseconds engine_start_time first_handler_returned_marker
+    local signal_started_at signal_finished_at
     local marker_pgid marker_pid marker_sid started_marker termination_marker
     local process_fields worker_identity worker_pid
     local worker_parent worker_pgid worker_sid
@@ -4038,13 +4040,16 @@ test_mock_signal_cli_foreground_group_registration() {
     termination_marker="${TEST_ROOT}/group-registration-repeat-terminated"
     worker_identity="${TEST_ROOT}/group-registration-repeat-worker"
     signal_log="${TEST_ROOT}/group-registration-repeat.log"
+    first_handler_returned_marker="${TEST_ROOT}/group-registration-repeat-deferred"
     prepare_argument_log 'group-registration-repeat'
     "${REAL_SETSID}" --wait env \
         --default-signal=HUP \
         --default-signal=INT \
         --default-signal=TERM \
         MOCK_DELAY_PGID_PUBLISH=1 \
-        MOCK_PGID_PUBLISH_DELAY_SECONDS=30 \
+        MOCK_PGID_DELAY_CONTINUE_MARKER="${TEST_ROOT}/group-registration-repeat-withheld" \
+        MOCK_DEFERRED_SIGNAL_RETURNED_MARKER="${first_handler_returned_marker}" \
+        MOCK_PRE_ENV_TRACE="${signal_log}.trace" \
         MOCK_PGID_DELAY_STARTED_MARKER="${started_marker}" \
         MOCK_PGID_DELAY_TERMINATION_MARKER="${termination_marker}" \
         MOCK_WORKER_IDENTITY="${worker_identity}" \
@@ -4055,13 +4060,32 @@ test_mock_signal_cli_foreground_group_registration() {
     engine_pid=$!
     wait_for_file "${started_marker}" 10 \
         'foreground-group repeated-signal registration barrier'
+    # shellcheck disable=SC2310 # Convert an unavailable identity to a fixture failure.
+    read_mock_process_start_time engine_start_time "${engine_pid}" \
+        || fail 'Cannot authenticate the foreground-group engine.'
     kill -HUP -- "-${engine_pid}"
-    sleep 0.05
+    wait_for_file "${first_handler_returned_marker}" 5 \
+        'foreground-group first handler return'
+    assert_file_has_line "${first_handler_returned_marker}" 129 \
+        'foreground-group HUP is deferred'
+    signal_started_at=$(test_runner_now_ms)
     kill -TERM -- "-${engine_pid}"
+    wait_for_mock_process_to_stop "${engine_pid}" "${engine_start_time}" 7 \
+        'foreground-group escalation did not stop the engine'
     engine_status=0
     wait "${engine_pid}" || engine_status=$?
+    signal_finished_at=$(test_runner_now_ms)
     assert_equals 129 "${engine_status}" \
         'foreground-group escalation preserves first HUP status'
+    assert_file_contains "${signal_log}.trace" \
+        "parent=${engine_pid} active=true deferred=HUP deferred_status=129 escalation=true " \
+        'foreground-group second request reached the active registration'
+    [[ ${signal_started_at} =~ ^[0123456789]{1,18}$ &&
+        ${signal_finished_at} =~ ^[0123456789]{1,18}$ ]] \
+        || fail 'Invalid foreground-group escalation clock.'
+    elapsed_milliseconds=$((10#${signal_finished_at} - 10#${signal_started_at}))
+    ((elapsed_milliseconds >= 0 && elapsed_milliseconds < 5000)) \
+        || fail "Foreground-group escalation took ${elapsed_milliseconds}ms."
     # Do not release the blocked publication helper: the repeated signal must
     # discover PID=PGID and kill the complete no-fork session by itself.
     assert_no_test_processes \
@@ -4388,7 +4412,9 @@ libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(36, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "unable to adopt orphaned fixture processes")
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-source = Path(sys.argv[1]).read_text().rsplit('\nmain "$@"', 1)[0] + "\n" + Path(sys.argv[1]).with_name("private-process-signals.sh").read_text()
+gui = Path(sys.argv[1])
+source = gui.read_text(encoding="utf-8").rsplit('\nmain "$@"', 1)[0] + "\n" + gui.with_name(
+    "private-process-signals.sh").read_text(encoding="utf-8")
 marker = Path(sys.argv[2]) / "gui-untrusted-group-child.pid"
 # This interpreter is exec'd by env -u. Read its initial environment before
 # publishing; both sides of the subsequent exec are therefore unmarked.
@@ -4492,29 +4518,35 @@ if ! wait_for_worker_exit 1; then exit 78; fi
 '''
 try:
     result = subprocess.run(["bash", "-s", "--", str(marker), descendant_program], input=program,
-                            text=True, capture_output=True, timeout=10)
+                            encoding="utf-8", capture_output=True, timeout=10)
     if result.returncode:
         raise AssertionError(f"GUI lost-group observation failed: {result.returncode}: {result.stderr}")
 finally:
     # This single-threaded subreaper launched only the fixture. Reap successive
     # generations even when publication failed or the controlling shell timed out.
-    children = Path("/proc/thread-self/children")
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            reaped, _ = os.waitpid(-1, os.WNOHANG)
-        except ChildProcessError:
-            break
-        if time.monotonic() >= deadline:
-            raise TimeoutError("fixture children were not all reaped")
-        if reaped:
-            continue
-        for child in map(int, children.read_text().split()):
-            # With default SIGCHLD and no other waiter, this child's PID stays
-            # reserved until our next wait, even if it exits before the signal.
-            if os.waitpid(child, os.WNOHANG)[0] == 0:
-                os.kill(child, signal.SIGKILL)
-        time.sleep(.01)
+    primary = sys.exception()
+    try:
+        children = Path("/proc/thread-self/children")
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                reaped, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("fixture child cleanup reached its deadline")
+            if reaped:
+                continue
+            for child in map(int, children.read_text(encoding="ascii").split()):
+                # With default SIGCHLD and no other waiter, this child's PID stays
+                # reserved until our next wait, even if it exits before the signal.
+                if os.waitpid(child, os.WNOHANG)[0] == 0:
+                    os.kill(child, signal.SIGKILL)
+            time.sleep(.01)
+    except BaseException as cleanup_error:
+        if primary is None:
+            raise
+        primary.add_note(f"GUI fixture cleanup also failed ({type(cleanup_error).__name__})")
 PY_GUI_UNTRUSTED_GROUP
 }
 
