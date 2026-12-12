@@ -951,10 +951,14 @@ case ${1:-} in
     printf '%s\0' "$@" >"${MOCK_ARIA2_ARG_LOG}"
 
     if [[ ${MOCK_ARIA2_INVALID_UTF8_DIAGNOSTIC:-0} == 1 ]]; then
-        printf 'Malformed diagnostic URL: https://secret.example/\377private-suffix-token\n' >&2
+        # A broken diagnostic sink must not mask an injected producer failure.
+        # Without a pending failure, a lost diagnostic remains fatal.
+        (printf 'Malformed diagnostic URL: https://secret.example/\377private-suffix-token\n' >&2) \
+            || [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]
         for scheme in http https HTTP HTTPS hTtP hTtPs; do
-            printf 'Scheme diagnostic: %s://secret.example/Token_%s_CaseSensitive\n' \
-                "${scheme}" "${scheme}" >&2
+            (printf 'Scheme diagnostic %s: %s://secret.example/Token_%s_CaseSensitive\n' \
+                "${scheme}" "${scheme}" "${scheme}" >&2) \
+                || [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]
         done
     fi
 

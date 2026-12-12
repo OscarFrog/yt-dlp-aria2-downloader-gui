@@ -1215,7 +1215,7 @@ test_mock_engine_youtube_hls() {
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file existing_result_fd held_lock_fd
     local result_comparison=0
-    local lock_file lock_key lock_root
+    local lock_file lock_key lock_root scheme
     local result_hardlink_fallback_file hardlink_failure_receipt
     local replaced_result_file replaced_result_record replaced_result_record_path
     local unsafe_output_dir unsafe_output_parent shared_media
@@ -1408,6 +1408,10 @@ test_mock_engine_failure_paths() {
         'malformed UTF-8 URL is redacted under the inherited UTF-8 locale'
     assert_text_not_contains "${ASSERT_OUTPUT}" 'CaseSensitive' \
         'aria2 diagnostics redact every supported HTTP scheme casing'
+    for scheme in http https HTTP HTTPS hTtP hTtPs; do
+        assert_text_contains "${ASSERT_OUTPUT}" "Scheme diagnostic ${scheme}: [REDACTED_URL]" \
+            "aria2 preserves the redacted diagnostic for ${scheme}"
+    done
 
     prepare_argument_log 'pipeline-redactor-status'
     assert_status 75 'a successful producer does not mask redactor failure' \

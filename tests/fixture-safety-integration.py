@@ -458,6 +458,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         self.check_mock_marker_timeouts('YTDLP', branches)
 
     def test_mock_tools_preserve_explicit_refusals_when_reporting_fails(self):
+        """Require the exact diagnostic and the same refusal path on two broken sinks."""
         commands = {name: self.mock_downloader_command(name)
                     for name in ('ARIA2', 'DENO', 'FFMPEG', 'GUI_TIMEOUT', 'YTDLP')}
         plan = self.tmp / 'aria2.input'
@@ -470,6 +471,15 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             ('ARIA2', 'version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
             ('ARIA2', 'help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
             ('ARIA2', 'injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
+            ('ARIA2', 'malformed', ['--fixture'], 29, 'stderr',
+             b'Malformed diagnostic URL: https://secret.example/\xffprivate-suffix-token\n'
+             b'Scheme diagnostic http: http://secret.example/Token_http_CaseSensitive\n'
+             b'Scheme diagnostic https: https://secret.example/Token_https_CaseSensitive\n'
+             b'Scheme diagnostic HTTP: HTTP://secret.example/Token_HTTP_CaseSensitive\n'
+             b'Scheme diagnostic HTTPS: HTTPS://secret.example/Token_HTTPS_CaseSensitive\n'
+             b'Scheme diagnostic hTtP: hTtP://secret.example/Token_hTtP_CaseSensitive\n'
+             b'Scheme diagnostic hTtPs: hTtPs://secret.example/Token_hTtPs_CaseSensitive\n'
+             b'Simulated aria2 failure for https://secret.example/private.'),
             ('ARIA2', 'input', ['--fixture'], 64, 'stderr', b'Unexpected aria2c mock invocation: missing input file.'),
             ('ARIA2', 'cookie', [plan_arg], 69, 'stderr', b'Missing or unsafe private aria2 cookie file.'),
             ('ARIA2', 'mode', [plan_arg, cookie_arg], 69, 'stderr', b'Unsafe private aria2 cookie-file mode: 644'),
@@ -499,6 +509,9 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                            MOCK_ARIA2_ARG_LOG=str(self.tmp / 'args'))
                 if case == 'injected':
                     env[f'MOCK_{tool}_EXIT_STATUS'] = str(expected)
+                elif case == 'malformed':
+                    env.update(MOCK_ARIA2_EXIT_STATUS=str(expected),
+                               MOCK_ARIA2_INVALID_UTF8_DIAGNOSTIC='1')
                 elif tool == 'GUI_TIMEOUT':
                     env.update(MOCK_GUI_REAL='/bin/bash', MOCK_GUI_SCENARIO_TIMEOUT_SECONDS='5')
                 elif tool == 'YTDLP':
