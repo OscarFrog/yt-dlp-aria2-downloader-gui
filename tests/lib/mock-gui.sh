@@ -1879,11 +1879,15 @@ with (root / 'dialogs.jsonl').open('a') as output:
     output.write(json.dumps(args) + '\n')
 text = next((x[7:] for x in args if x.startswith('--text=')), '')
 if '--progress' in args:
-    if config.get('cancel') == 'analysis':
-        sys.exit(1)
-    for line in sys.stdin:
-        if line.strip() == '100':
-            break
+    with (root / 'analysis-progress').open('xb') as receipt:
+        if config.get('cancel') == 'analysis':
+            receipt.write(b'cancel\n')
+            sys.exit(1)
+        for line in sys.stdin.buffer:
+            receipt.write(line)
+            receipt.flush()
+            if line == b'100\n':
+                break
     sys.exit(0)
 elif '--checklist' in args and text.startswith('Audio tracks:'):
     stage = 'audio'
@@ -2131,15 +2135,27 @@ done
     subprocess.run(['bash', '-c', hosts, 'bash', str(functions)], check=True, timeout=5)
 
     engine = root / 'catalogue-engine.py'
-    engine.write_text('''import os, pathlib, sys, time
-time.sleep(0.3)
-if sys.argv[2] != 'missing':
+    engine.write_text(r'''import os
+import pathlib
+import sys
+import time
+
+# Publish or refuse only after the registered dialog has read the initial event.
+if sys.argv[2] != 'cancel':
+    receipt = pathlib.Path(os.environ['ARTE_GUI_CASE']) / 'analysis-progress'
+    deadline = time.monotonic() + 5
+    while not receipt.exists() or receipt.read_bytes() != b'0\n':
+        if time.monotonic() >= deadline:
+            sys.exit(70)
+        time.sleep(0.02)
+if sys.argv[2] == 'ready':
     target = pathlib.Path(sys.argv[1])
     temporary = target.with_suffix('.tmp')
     temporary.write_text('{}')
     temporary.chmod(0o600)
     os.replace(temporary, target)
-else:
+elif sys.argv[2] == 'missing':
+    pathlib.Path(sys.argv[1]).with_suffix('.refused').touch(exist_ok=False)
     sys.exit(65)
 while True:
     time.sleep(0.2)
@@ -2156,14 +2172,26 @@ LOG_FILE="${TEMP_DIR}/live.log"
 PGID_FILE="${TEMP_DIR}/pgid"
 WORKER_IDENTITY_TOKEN="${TEMP_DIR}/identity"
 mkfifo -m 600 -- "${PROGRESS_PIPE}"
-show_error() { printf '%s\n' "$1" >&2; }
-show_error_with_log() { printf '%s\n' "$1" "$2" >&2; }
-trap 'stop_worker || true; stop_gui_children || true' EXIT
+show_error() { printf '%s\0' error "$@"; }
+show_error_with_log() { printf '%s\0' with-log "$@"; }
+finish_analysis() {
+    local primary=$1 worker=0 dialogs=0
+    stop_worker || worker=$?
+    stop_gui_children || dialogs=$?
+    printf '%s %s %s %s\n' "${primary}" "${worker}" "${dialogs}" "${WAITED_WORKER_STATUS}" \
+        >"${TEMP_DIR}/analysis-cleanup" || return "${primary}"
+    return "${primary}"
+}
+trap 'finish_analysis "$?"' EXIT
 COMMAND=(python3 -I -B "$4" "${ARTE_CATALOG_FILE}" "$5")
 start_download_worker
 wait_for_arte_catalogue
 '''
-    for name, config, expected in [('ready', {}, 0), ('cancel', {'cancel': 'analysis'}, 130), ('missing', {}, 1)]:
+    missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
+               b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
+    for name, config, expected, progress in (
+        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'), ('missing', {}, 1, b'0\n'),
+    ):
         case = root / ('analysis-' + name)
         case.mkdir(mode=0o700)
         (case / 'session').mkdir(mode=0o700)
@@ -2171,10 +2199,25 @@ wait_for_arte_catalogue
         environment = os.environ.copy()
         environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
         result = subprocess.run(['bash', '-c', analysis_fixture, 'bash', str(functions), str(case), str(project), str(engine), name],
-                                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=15, check=False)
         if result.returncode != expected:
-            raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}: {result.stderr}')
+            raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}')
+        if result.stdout != (missing if name == 'missing' else b''):
+            raise AssertionError(f'analysis-{name}: unexpected diagnostic path')
+        session = case / 'session'
+        if (case / 'analysis-progress').read_bytes() != progress:
+            raise AssertionError(f'analysis-{name}: unexpected dialog events')
+        # Only the missing engine returns naturally. The looping workers must be reaped after TERM.
+        worker_status = 65 if name == 'missing' else 143
+        cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
+        if (session / 'analysis-cleanup').read_bytes() != cleanup:
+            raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
+        if name == 'missing' and (not (session / 'catalogue.refused').is_file()
+                                  or os.path.lexists(session / 'catalogue.json')):
+            raise AssertionError('analysis-missing: engine refusal was not observed')
+        if name == 'ready' and (session / 'catalogue.json').read_bytes() != b'{}':
+            raise AssertionError('analysis-ready: engine did not publish the catalogue')
 print('GUI two-checklist track choices, audio transitions, strict None conflicts, URL reset and cancellation checks passed.')
 PY_ARTE_SELECTION
 }
@@ -2188,6 +2231,7 @@ run_mock_gui_progress_group() {
 
 test_mock_gui_settings_signal_cleanup() {
     python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" <<'PY_SETTINGS_SIGNAL'
+import os
 import pathlib
 import subprocess
 import sys
@@ -2201,20 +2245,39 @@ fixture = r'''
 source "$1"
 CONFIG_DIR="$2/config"
 CONFIG_FILE="${CONFIG_DIR}/gui.conf"
-LAST_OUTPUT_DIR=$2
-LAST_PROFILE=video
+SETTINGS_CASE=$2
+LAST_OUTPUT_DIR="$2/initial folder"
+LAST_PROFILE=audio
 SIGNAL_UNDER_TEST=$3
+record_signal() {
+    handle_gui_signal "$1"
+    # A deferred signal returns here before the settings rename completes.
+    printf 'deferred %s\n' "$1" || exit 70
+}
 trap cleanup EXIT
-trap 'handle_gui_signal 129' HUP
-trap 'handle_gui_signal 130' INT
-trap 'handle_gui_signal 143' TERM
-select_url() { printf -v "$1" '%s' 'https://example.invalid/video'; }
-select_profile() { printf -v "$1" '%s' video; }
-select_output_dir() { printf -v "$1" '%s' "${LAST_OUTPUT_DIR}"; }
+trap 'record_signal 129' HUP
+trap 'record_signal 130' INT
+trap 'record_signal 143' TERM
+select_url() {
+    [[ $# == 1 && $1 == URL ]] || exit 70
+    printf -v "$1" '%s' 'https://example.invalid/video' || exit 70
+    printf 'url\n' || exit 70
+}
+select_profile() {
+    [[ $# == 2 && $1 == PROFILE && $2 == false && ${URL} == https://example.invalid/video ]] || exit 70
+    printf -v "$1" '%s' video || exit 70
+    printf 'profile\n' || exit 70
+}
+select_output_dir() {
+    [[ $# == 2 && $1 == OUTPUT_DIR && $2 == "${SETTINGS_CASE}/initial folder" && ${PROFILE} == video ]] || exit 70
+    printf -v "$1" '%s' "${SETTINGS_CASE}" || exit 70
+    printf 'directory\n' || exit 70
+}
 chmod() {
     command chmod "$@" || return
-    if [[ $1 == 600 && ${*: -1} == */gui.conf.* ]]; then
-        kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}"
+    if [[ $1 == 600 && ${*: -1} == "${CONFIG_DIR}"/gui.conf.* ]]; then
+        printf 'inject %s\n' "${SIGNAL_UNDER_TEST}" || exit 70
+        kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}" || exit 70
     fi
 }
 collect_download_request
@@ -2226,6 +2289,7 @@ with tempfile.TemporaryDirectory(prefix="gui-settings-signal-") as directory:
     for signal_name, expected_status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
         case = root / signal_name
         case.mkdir()
+        (case / "initial folder").mkdir()
         result = subprocess.run(
             ["bash", "-c", fixture, "bash", str(functions), str(case), signal_name],
             stdout=subprocess.PIPE,
@@ -2234,15 +2298,16 @@ with tempfile.TemporaryDirectory(prefix="gui-settings-signal-") as directory:
             check=False,
         )
         if result.returncode != expected_status:
-            raise AssertionError(
-                f"settings signal {signal_name} returned {result.returncode}: "
-                + result.stderr.decode(errors="replace")
-            )
+            raise AssertionError(f"settings signal {signal_name} returned {result.returncode}")
+        events = f"url\nprofile\ndirectory\ninject {signal_name}\ndeferred {expected_status}\n"
+        if result.stdout != events.encode("ascii"):
+            raise AssertionError(f"settings event sequence mismatch for {signal_name}")
         config_directory = case / "config"
         if list(config_directory.glob("gui.conf.*")):
             raise AssertionError(f"settings temporary leaked after {signal_name}")
-        expected = f"output_dir={case}\nprofile=video\n"
-        if (config_directory / "gui.conf").read_text(encoding="utf-8") != expected:
+        expected = b"output_dir=" + os.fsencode(case) + b"\nprofile=video\n"
+        config = config_directory / "gui.conf"
+        if config.is_symlink() or not config.is_file() or config.read_bytes() != expected:
             raise AssertionError(f"settings commit was incomplete after {signal_name}")
 PY_SETTINGS_SIGNAL
 }
