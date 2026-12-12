@@ -464,15 +464,50 @@ test_mock_gui_progress_completion() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The chooser returns OUTPUT_DIR regardless of what the GUI preselected.
+# Check the incoming folder separately from the settings written on success.
+assert_gui_config_choice() {
+    (($# == 4)) || test_error 'Expected scenario, configuration file, initial folder and profile.'
+    local scenario=$1 config_file=$2 expected_folder=$3 expected_profile=$4
+    local capture="${TEST_ROOT}/${scenario}-chooser.bin"
+    local argument status=0
+    local -a arguments=() folders=()
+
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    prepare_argument_log "${scenario}"
+    : >"${capture}"
+    MOCK_FILE_SELECTION_ARGS_LOG="${capture}" MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
+    read_arguments "${capture}" arguments
+    for argument in "${arguments[@]}"; do
+        if [[ ${argument} == --filename=* ]]; then
+            folders+=("${argument#--filename=}")
+        fi
+    done
+    assert_equals 1 "${#folders[@]}" "${scenario} initial folder count"
+    assert_equals "${expected_folder%/}/" "${folders[0]}" "${scenario} initial folder"
+
+    # The input may already contain the expected profile even if saving failed.
+    [[ -f ${config_file} && ! -L ${config_file} ]] \
+        || fail "${scenario}: saved settings are not a regular file."
+    cmp -s -- "${config_file}" - \
+        <<<"output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" || status=$?
+    case ${status} in
+        0) ;;
+        1) fail "${scenario}: saved settings do not match the selected folder and profile." ;;
+        *) test_error "${scenario}: cannot compare saved settings (cmp status ${status})." ;;
+    esac
+}
+
 test_mock_gui_config_recovery() {
     local config_file config_line_count config_padding_bytes config_prefix_bytes
     local config_profile_suffix=$'\nprofile=audio\n'
     local config_size line_number
+    local remembered_dir="${TEST_ROOT}/remembered folder %"
     local special_file_timeout_seconds=10
 
     # Scenario group: legacy and malformed configuration recovery.
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
-    mkdir -p -- "${config_file%/*}"
+    mkdir -p -- "${config_file%/*}" "${remembered_dir}"
     cat >"${config_file}" <<EOF_OLD_CONFIG
 output_dir=${OUTPUT_DIR}
 profile=audio-mp3
@@ -493,20 +528,14 @@ EOF_BAD_CONFIG
     assert_file_has_line "${config_file}" 'profile=video' \
         'malformed configuration falls back to video'
 
-    printf 'output_dir=%s\nprofile=audio' "${OUTPUT_DIR}" >"${config_file}"
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-without-final-newline'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration final line without newline is loaded'
+    printf 'output_dir=%s\nprofile=audio' "${remembered_dir}" >"${config_file}"
+    assert_gui_config_choice 'config-without-final-newline' "${config_file}" \
+        "${remembered_dir}" audio
 
     printf 'output_dir=%s\r\nprofile=audio\r\n' \
-        "${OUTPUT_DIR}" >"${config_file}"
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-crlf'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'CRLF configuration values are normalized when loaded'
+        "${remembered_dir}" >"${config_file}"
+    assert_gui_config_choice 'config-crlf' "${config_file}" \
+        "${remembered_dir}" audio
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     mkfifo -- "${config_file}"
@@ -534,7 +563,7 @@ EOF_BAD_CONFIG
     assert_file_has_line "${config_file}" 'profile=video' \
         'configuration device symlink falls back to the default profile'
 
-    printf 'output_dir=%s\npadding=' "${OUTPUT_DIR}" >"${config_file}"
+    printf 'output_dir=%s\npadding=' "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")
     config_padding_bytes=$((65536 - config_prefix_bytes - \
         ${#config_profile_suffix}))
@@ -545,14 +574,11 @@ EOF_BAD_CONFIG
     config_size=$(stat -c '%s' -- "${config_file}")
     assert_equals '65536' "${config_size}" \
         'configuration byte-limit fixture size'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-byte-limit'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration at the byte limit is loaded'
+    assert_gui_config_choice 'config-byte-limit' "${config_file}" \
+        "${remembered_dir}" audio
 
     printf 'output_dir=%s\nprofile=audio\npadding=' \
-        "${OUTPUT_DIR}" >"${config_file}"
+        "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")
     config_padding_bytes=$((65537 - config_prefix_bytes))
     # shellcheck disable=SC2312 # The mock entry point enables pipefail for the complete fixture write.
@@ -561,14 +587,11 @@ EOF_BAD_CONFIG
     config_size=$(stat -c '%s' -- "${config_file}")
     assert_equals '65537' "${config_size}" \
         'oversized configuration fixture size'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-oversized-fallback'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'oversized configuration falls back atomically'
+    assert_gui_config_choice 'config-oversized-fallback' "${config_file}" \
+        "${HOME}" video
 
     {
-        printf 'output_dir=%s\n' "${OUTPUT_DIR}"
+        printf 'output_dir=%s\n' "${remembered_dir}"
         for ((line_number = 1; line_number <= 126; line_number++)); do
             printf 'future_%03d=value\n' "${line_number}"
         done
@@ -577,14 +600,11 @@ EOF_BAD_CONFIG
     config_line_count=$(wc -l <"${config_file}")
     assert_equals '128' "${config_line_count}" \
         'configuration line-limit fixture count'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-line-limit'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration at the line limit is loaded'
+    assert_gui_config_choice 'config-line-limit' "${config_file}" \
+        "${remembered_dir}" audio
 
     {
-        printf 'output_dir=%s\nprofile=audio\n' "${OUTPUT_DIR}"
+        printf 'output_dir=%s\nprofile=audio\n' "${remembered_dir}"
         for ((line_number = 1; line_number <= 127; line_number++)); do
             printf 'future_%03d=value\n' "${line_number}"
         done
@@ -592,11 +612,8 @@ EOF_BAD_CONFIG
     config_line_count=$(wc -l <"${config_file}")
     assert_equals '129' "${config_line_count}" \
         'overlong configuration fixture count'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-overlong-fallback'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'overlong configuration falls back atomically'
+    assert_gui_config_choice 'config-overlong-fallback' "${config_file}" \
+        "${HOME}" video
 
     test_mock_gui_relative_xdg_fallback
 }
@@ -966,7 +983,8 @@ test_mock_gui_diagnostic_logs() {
     local -a inside_dialog=() inside_texts=()
     local inconsistent_state log_size logs_after logs_before outside_question_log
     local postprocess_status=0
-    local outside_result_path retained_log runtime_question_log
+    local outside_case outside_fd outside_result_path
+    local retained_log runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
     local single_line_error_capture
@@ -1304,20 +1322,29 @@ EOF_MISSING_FINAL_ENGINE
     [[ ! -s ${final_result_text_info_log} ]] \
         || fail 'Close unexpectedly opened the final-result diagnostic log.'
 
-    outside_result_path="${TEST_ROOT}/independent-outside.webm"
+    # A missing result and a path outside the destination share a diagnostic.
+    # Require the engine's exact record before crediting a containment refusal.
+    outside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'outside-result.XXXXXXXX') \
+        || test_error 'Cannot prepare the independent GUI refusal witnesses.'
+    outside_result_path="${outside_case}/independent-outside.webm"
     printf 'foreign independent media\n' >"${outside_result_path}"
-    final_result_question_log="${TEST_ROOT}/independent-outside-result-question.bin"
+    exec {outside_fd}<"${outside_result_path}"
+    final_result_question_log="${outside_case}/question.bin"
     prepare_argument_log 'gui-independent-outside-result'
     assert_status 1 'GUI itself rejects a successful engine outside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \
         MOCK_FAKE_ENGINE_FINAL="${outside_result_path}" \
-        MOCK_FAKE_ENGINE_READY="${TEST_ROOT}/outside-engine-ready" \
+        MOCK_FAKE_ENGINE_READY="${outside_case}/progress-ready" \
+        MOCK_FAKE_ENGINE_RESULT_RECEIPT="${outside_case}/engine-result" \
         MOCK_QUESTION_ARGS_LOG="${final_result_question_log}" \
-        "${GUI_UNDER_TEST}"
+        "${GUI_UNDER_TEST}" {outside_fd}<&-
+    assert_mock_result_path "${outside_case}/engine-result" "${outside_result_path}" \
+        'the independent engine published the expected outside result'
     assert_diagnostic_question "${final_result_question_log}" \
         'final media file could not be confirmed' 'independent GUI containment refusal'
-    assert_file_has_line "${outside_result_path}" 'foreign independent media' \
+    assert_mock_preserved_media "${outside_result_path}" "${outside_fd}" 'foreign independent media' \
         'GUI preserves the outside media'
+    exec {outside_fd}<&-
     # Use one fresh media name and private receipt directory per invocation.
     inside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inside-result.XXXXXXXX') \
         || test_error 'Cannot prepare the independent GUI success witnesses.'
