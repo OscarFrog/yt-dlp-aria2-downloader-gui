@@ -515,8 +515,8 @@ PY_ORDINARY_DESCENDANTS
 
 # Compare the entire receipt, including its final newline. The shell supplies
 # the expected bytes directly so an independent writer cannot fail unobserved.
-assert_repeat_receipt() {
-    (($# == 3)) || test_error 'assert_repeat_receipt requires a path, expected text and failure label.'
+assert_runner_receipt() {
+    (($# == 3)) || test_error 'assert_runner_receipt requires a path, expected text and failure label.'
     local receipt=$1 expected=$2 failure_label=$3 status=0
     { cmp -s -- "${receipt}" - || status=$?; } <<<"${expected}" \
         || test_error 'Cannot supply the expected repeat receipt.'
@@ -575,7 +575,7 @@ test_parallel_repeat_runner() {
         assert_status 0 'repeat runner admits 160 Unicode characters' \
             env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
             --runs 1 --label "${label}" -- bash -c 'printf "%s\n" "$LC_ALL" >"$1"' bash "${receipt}"
-        assert_repeat_receipt "${receipt}" "${test_locale}" \
+        assert_runner_receipt "${receipt}" "${test_locale}" \
             'The repeat child must inherit its original locale.'
         assert_status_split 2 'repeat runner rejects 161 Unicode characters' \
             env LC_ALL="${test_locale}" bash "${SCRIPT_DIR}/repeat-qualification.sh" \
@@ -647,7 +647,7 @@ EOF_REPEAT_READ
         --label Probe --runs 2 --jobs 1 -- bash -c \
         'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
          if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 2 ]]; then exit 29; fi'
-    assert_repeat_receipt "${case_root}/refusal" 'first log read refused' \
+    assert_runner_receipt "${case_root}/refusal" 'first log read refused' \
         'The first repeat log must be refused exactly once.'
     assert_text_contains "${ASSERT_STDOUT}" 'worker-content=2' 'the second repeat log is replayed'
     assert_text_contains "${ASSERT_STDERR}" 'Probe 2/2: FAIL (status 29,' 'the second child failure is reported'
@@ -684,7 +684,7 @@ EOF_REPEAT_CLOCK
         bash "${fixture}/repeat-qualification.sh" --label Clock --runs 2 --jobs 1 -- bash -c \
         'printf "worker-content=%s\n" "${YTDLP_ARIA2_REPEAT_ITERATION}"
          if [[ ${YTDLP_ARIA2_REPEAT_ITERATION} == 1 ]]; then exit 37; fi'
-    assert_repeat_receipt "${case_root}/receipt" \
+    assert_runner_receipt "${case_root}/receipt" \
         $'receipt repeat-1.completed\nfallback refused\nreceipt repeat-2.completed\nfallback refused' \
         'Both published completion files must reach the injected fallback.'
     assert_text_contains "${ASSERT_STDOUT}" 'worker-content=1' 'first worker log is replayed'
@@ -3690,6 +3690,39 @@ print("Hardening groups: exact all/partition, private fixtures, hostile config, 
 PY_HARDENING_DISPATCH
 }
 
+# The status comes from manifest order. The completion timestamps must
+# independently prove that the other failure finished first.
+assert_manifest_failure_order() {
+    (($# == 5)) || test_error 'Expected phase and two task/status pairs in manifest order.'
+    local phase=$1 primary=$2 primary_status=$3 secondary=$4 secondary_status=$5
+    local LC_ALL=C line stamp primary_ms='' secondary_ms=''
+
+    while IFS= read -r line; do
+        [[ ${line} == "Runner event: phase=${phase} task="*" event=complete"* ]] || continue
+        [[ ${line} =~ ^Runner\ event:\ phase=[^[:space:]]+\ task=([^[:space:]]+)\ event=complete\ monotonic_ms=(0|[1-9][0-9]{0,18})\ status=([0-9]+)$ ]] \
+            || fail 'Malformed completion event in the manifest fixture.'
+        printf -v stamp '%d' "${BASH_REMATCH[2]}" 2>/dev/null \
+            || fail 'Out-of-range completion time in the manifest fixture.'
+        case ${BASH_REMATCH[1]} in
+            "${primary}")
+                [[ -z ${primary_ms} && ${BASH_REMATCH[3]} == "${primary_status}" ]] \
+                    || fail "Unexpected or duplicate completion for ${primary}."
+                primary_ms=${stamp}
+                ;;
+            "${secondary}")
+                [[ -z ${secondary_ms} && ${BASH_REMATCH[3]} == "${secondary_status}" ]] \
+                    || fail "Unexpected or duplicate completion for ${secondary}."
+                secondary_ms=${stamp}
+                ;;
+            *) ;;
+        esac
+    done <<<"${ASSERT_OUTPUT}"
+    [[ -n ${primary_ms} && -n ${secondary_ms} ]] \
+        || fail "Missing completion for ${primary} or ${secondary}."
+    ((secondary_ms < primary_ms)) \
+        || fail "${secondary} did not finish before ${primary} by monotonic time."
+}
+
 test_run_all_manifest_execution() {
     local manifest_root="${TEST_RUNNER_LOG_DIR}/run-all-manifest"
     local mock_bin="${manifest_root}/bin"
@@ -3703,15 +3736,23 @@ test_run_all_manifest_execution() {
     local output_line_number=0
     local private_report_order=0
     local previous_report_order=0
-    local completion_sequence=0
-    local private_complete_order=0
-    local runner_complete_order=0
-    local private_complete_time=0
-    local runner_complete_time=0
 
     real_bash=$(command -v -- bash) \
         || fail 'run-all manifest test could not resolve Bash'
     mkdir -p -- "${mock_bin}"
+    # The runner token ends in :slot:sequence. Wait for the peer's nonempty
+    # completion record in this invocation, independently of collection order.
+    cat >"${mock_bin}/wait-completion" <<'EOF_MANIFEST_WAIT'
+#!/bin/bash
+set -euo pipefail
+
+root=${YTDLP_ARIA2_TEST_RUNNER_CHILD_TOKEN%:*:*}
+for attempt in {1..500}; do
+    [[ -s ${root}/$1.completed ]] && exit 0
+    sleep 0.01
+done
+exit 72
+EOF_MANIFEST_WAIT
     cat >"${mock_bin}/bash" <<'EOF_MANIFEST_BASH'
 #!/bin/bash
 set -euo pipefail
@@ -3724,7 +3765,7 @@ printf '%s\0' "$@" >"${record}"
 if [[ ${RUN_ALL_MANIFEST_FAILURE_MODE:-} == ordered ]]; then
     case " $* " in
         *test-runner-integration.sh*)
-            sleep 0.2
+            /bin/bash "${0%/*}/wait-completion" runtime-manager
             exit 17
             ;;
         *' ./tests/runtime-manager-integration.sh '*)
@@ -3741,7 +3782,7 @@ if [[ ${RUN_ALL_MANIFEST_FAILURE_MODE:-} == full-priority ]]; then
                 sleep 0.01
             done
             [[ -e ${RUN_ALL_MANIFEST_LOG_DIR}/private-ready ]] || exit 70
-            sleep 0.2
+            /bin/bash "${0%/*}/wait-completion" private-aria2-plan
             exit 17
             ;;
         *private-aria2-plan-integration.sh*)
@@ -3783,7 +3824,8 @@ if [[ ${1:-} == -B && ${2:-} == ./tests/*-integration.py ]]; then
     if [[ ${RUN_ALL_MANIFEST_FAILURE_MODE:-} == python-ordered ]]; then
         case $2 in
             ./tests/shfmt-version-handoff-integration.py)
-                sleep 0.2
+                # release-docs is static validation index 3 in the manifest.
+                /bin/bash "${0%/*}/wait-completion" static-3
                 exit 19
                 ;;
             ./tests/release-docs-integration.py) exit 29 ;;
@@ -3957,6 +3999,8 @@ PY_MANIFEST
         "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
         --fast --jobs 4
 
+    assert_manifest_failure_order integration test-runner 17 runtime-manager 23
+
     assert_status 19 \
         'run-all preserves Python manifest failure order and the static barrier' \
         env \
@@ -3965,6 +4009,7 @@ PY_MANIFEST
         RUN_ALL_MANIFEST_FAILURE_MODE=python-ordered \
         "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
         --fast --jobs 4
+    assert_manifest_failure_order static shfmt-version-handoff 19 release-docs 29
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Starting: Runtime-manager integration' \
         'failed Python validation prevents the integration phase'
 
@@ -3976,34 +4021,7 @@ PY_MANIFEST
         RUN_ALL_MANIFEST_FAILURE_MODE=full-priority \
         "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
         --full --jobs 4
-    completion_sequence=0
-    private_complete_order=0
-    runner_complete_order=0
-    private_complete_time=0
-    runner_complete_time=0
-    while IFS= read -r output_line; do
-        if [[ ${output_line} =~ ^Runner\ event:\ phase=integration\ task=([^[:space:]]+)\ event=complete\ monotonic_ms=([0-9]+)\ status=([0-9]+)$ ]]; then
-            completion_sequence=$((completion_sequence + 1))
-            case ${BASH_REMATCH[1]} in
-                private-aria2-plan)
-                    private_complete_order=${completion_sequence}
-                    private_complete_time=${BASH_REMATCH[2]}
-                    [[ ${BASH_REMATCH[3]} == 23 ]] \
-                        || fail 'priority private-plan fixture did not preserve its distinct failure status'
-                    ;;
-                test-runner)
-                    runner_complete_order=${completion_sequence}
-                    runner_complete_time=${BASH_REMATCH[2]}
-                    [[ ${BASH_REMATCH[3]} == 17 ]] \
-                        || fail 'canonical test-runner fixture did not preserve its distinct failure status'
-                    ;;
-                *) ;;
-            esac
-        fi
-    done <<<"${ASSERT_OUTPUT}"
-    ((private_complete_order > 0 && runner_complete_order > 0 && \
-    private_complete_time < runner_complete_time)) \
-        || fail 'priority private-plan failure did not finish before test-runner by monotonic time'
+    assert_manifest_failure_order integration test-runner 17 private-aria2-plan 23
 }
 
 test_doctor_private_path_contract() {
@@ -4164,7 +4182,7 @@ test_run_all_doctor_contract() {
     local private_probe_result=''
     local -a doctor_format_arguments=()
     local project_has_git_metadata=false
-    local aria2_probe_mode=''
+    local aria2_probe_mode='' expected_signal=''
     local command_name=''
     local command_path=''
     local managed_shfmt=''
@@ -4258,11 +4276,15 @@ case ${DOCTOR_MOCK_ARIA2_MODE:-normal} in
         printf '%4095s\303' ''
         ;;
     flood)
+        [[ $# == 1 && $1 == --version ]] || exit 64
+        trap 'printf "%s\n" PIPE >>"${DOCTOR_BOUND_RECEIPT:?}"; exit 141' PIPE
         while :; do
             printf '%4096s' ''
         done
         ;;
     stall)
+        [[ $# == 1 && $1 == --version ]] || exit 64
+        trap 'printf "%s\n" TERM >>"${DOCTOR_BOUND_RECEIPT:?}"; exit 143' TERM
         sleep 30
         ;;
     normal)
@@ -4593,9 +4615,14 @@ PY_CONTROL_JSON_DOCTOR
     done
 
     for aria2_probe_mode in flood stall; do
+        expected_signal=PIPE
+        if [[ ${aria2_probe_mode} == stall ]]; then
+            expected_signal=TERM
+        fi
         assert_status 0 "doctor bounds ${aria2_probe_mode} version output" \
             timeout --signal=TERM --kill-after=1s 8s \
             env \
+            DOCTOR_BOUND_RECEIPT="${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal" \
             DOCTOR_MOCK_ARIA2_MODE="${aria2_probe_mode}" \
             DOCTOR_REAL_ARIA2="${real_aria2}" \
             DOCTOR_REAL_GIT="${real_git}" \
@@ -4603,6 +4630,10 @@ PY_CONTROL_JSON_DOCTOR
             PATH="${doctor_mock_bin}:${PATH}" \
             SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
             "${run_all}" --doctor --json
+        [[ -s ${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal ]] \
+            || fail "doctor ${aria2_probe_mode} did not reach its expected limit"
+        assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal" "${expected_signal}" \
+            "doctor ${aria2_probe_mode} did not reach its expected limit"
         doctor_output=${ASSERT_OUTPUT}
         if ! python3 -I -B - "${doctor_output}" <<'PY_BOUNDED_VERSION_DOCTOR'
 import json

@@ -911,6 +911,11 @@ shfmt binary is already cached; otherwise both a provisionable cache target
 and successful HTTPS probe are required for formatter readiness. Any failed
 required capability makes the command exit with status `69`.
 
+The doctor integration checks require private signal receipts from the
+synthetic aria2 version probe. The unbounded writer must encounter a closed
+pipe and the stalled producer must receive TERM. An immediate tool failure can
+also yield `unavailable`, so that report alone cannot prove either limit.
+
 For automation, request the versioned JSON schema:
 
 ```bash
@@ -1026,6 +1031,11 @@ The scheduler immediately reuses a slot when any suite finishes; a short suite
 therefore cannot leave a worker idle while an unrelated long suite is still
 running. Reports and the first nonzero status remain selected in manifest order
 rather than completion order.
+
+The manifest fixtures exercise this rule with two distinct failures per case.
+The first task in manifest order waits for its peer's completion record in
+the current invocation. Check both statuses exactly once and use the recorded
+monotonic milliseconds to prove inverse completion, regardless of report order.
 
 The Python version, source-archive, CI-proof, automation-handoff, formatter
 bootstrap and autonomous Zenity evidence suites are explicit timed tasks in
