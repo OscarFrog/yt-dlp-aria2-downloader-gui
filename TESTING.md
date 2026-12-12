@@ -1096,6 +1096,21 @@ handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner fixtures observe an incomplete identity record before releasing its
+writer and check the final start tick after the writer exits. A stopped
+launcher must be observed in state T before TERM. At the two monitor handoff
+barriers, the observed supervisor must match its registered generation and
+the group predicate must refuse with status 1 after a positive control.
+Ordinary-exit cancellation waits for adoption by the session leader. The
+separate FFmpeg fixture checks the initial caller group, mock executable PID
+and wait status 143. Startup cases require exact status and cleanup records
+and an empty, unchanged private log parent. Failure to write a record must
+still allow cleanup and preserve a prior failure or signal.
+The ordinary-exit and startup controllers each own one workload at a time.
+They require an otherwise childless subreaper and retain the original error
+through pipe closure and bounded descendant rescue. Reaching quiescence
+through rescue cannot make either case pass. Reaping an already exited
+child after a group-wide KILL requires no rescue signal.
 The runner reports a failed removal of its log directory and retains the
 path for inspection or retry. It checks the device and inode of the parent
 and scratch leaf before removal, then verifies the leaf is absent under the

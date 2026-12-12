@@ -412,8 +412,8 @@ test_ordinary_exit_descendant_cleanup() {
 import ctypes
 import os
 from pathlib import Path
+import runpy
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -425,6 +425,7 @@ if libc.prctl(36, 1, 0, 0, 0) != 0:
 if libc.prctl(15, "révision".encode(), 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "unable to name the runner fixture controller")
 library = sys.argv[1]
+runner_process = runpy.run_path(str(Path(library).parents[1] / "process-observer.py"))["isolated_runner_process"]
 fixture = r'''
 set -euo pipefail
 source "$1"
@@ -453,63 +454,68 @@ with open("/proc/self/environ", "rb") as environment:
         raise RuntimeError("fixture descendant still exposes the runner token")
 if sys.argv[3] == "resistant":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-with open(sys.argv[1] + ".tmp", "w") as marker:
-    marker.write(str(os.getpid()))
+with open("/proc/self/stat", "rb") as state:
+    start = int(state.read().rsplit(b") ", 1)[1].split()[19])
+with open(sys.argv[1] + ".tmp", "w", encoding="ascii") as marker:
+    marker.write(f"{os.getpid()} {start}")
 os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 while True:
     time.sleep(1)
 """, *sys.argv[1:]], os.environ)
 '''
 
-def live(pid):
+def snapshot(pid):
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
-    except FileNotFoundError:
-        return False
-    return fields[0] not in {"Z", "X"}
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    if fields[0] in {b"Z", b"X"}:
+        return None
+    return int(fields[19]), int(fields[1]), int(fields[2]), int(fields[3])
 
 with tempfile.TemporaryDirectory(prefix="runner-ordinary-descendants-") as raw:
     root = Path(raw)
     program = root / "worker.py"
-    program.write_text(worker)
+    program.write_text(worker, encoding="utf-8")
     for status, behavior, cancel in ((0, "normal", False), (42, "normal", False),
                                      (42, "resistant", False), (0, "resistant", True)):
         marker = root / f"child-{status}-{behavior}-{cancel}"
-        child = 0
-        process = subprocess.Popen(["bash", "-c", fixture, "bash", library, str(program),
-                                    str(marker), str(status), behavior], stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True,
-                                   env=os.environ | {"YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS": "5"})
-        try:
+        environment = dict(os.environ, TMPDIR=raw, YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS="5")
+        with runner_process(["bash", "-c", fixture, "bash", library, str(program),
+                             str(marker), str(status), behavior], env=environment, text=True) as process:
             deadline = time.monotonic() + 5
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             if not marker.exists():
                 raise AssertionError("ordinary-exit fixture did not publish its descendant")
-            child = int(marker.read_text())
+            child, start = map(int, marker.read_text(encoding="ascii").split())
+            if child <= 0 or start <= 0:
+                raise AssertionError("invalid descendant identity")
             if cancel:
-                # The direct command is gone; the supervisor must still own
-                # its group when cancellation arrives during descendant cleanup.
-                time.sleep(0.05)
+                # Adoption by the runner's session leader proves the direct
+                # command has exited before we request cancellation.
+                while time.monotonic() < deadline:
+                    current = snapshot(child)
+                    if process.poll() is not None or current is None or current[0] != start:
+                        raise AssertionError("lost descendant before adoption")
+                    _, parent, group, session = current
+                    if parent == group == session:
+                        leader = snapshot(parent)
+                        if leader and leader[1:] == (process.pid, group, session):
+                            break
+                    time.sleep(0.005)
+                else:
+                    raise AssertionError("timed out waiting for descendant adoption")
                 process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=8)
             expected = 143 if cancel else status
             if process.returncode != expected:
                 raise AssertionError(f"ordinary exit lost status {expected}: {process.returncode}: {stderr}")
-            if live(child):
+            current = snapshot(child)
+            if current and current[0] == start:
                 raise AssertionError("runner released a live descendant after its direct command exited")
-            if not cancel and f"status={status} slots=0" not in stdout:
+            if not cancel and stdout != f"status={status} slots=0\n":
                 raise AssertionError("runner did not complete ordinary child cleanup before releasing its slot")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-            if child:
-                try:
-                    os.kill(child, signal.SIGKILL)
-                    os.waitpid(child, 0)
-                except (ProcessLookupError, ChildProcessError):
-                    pass
 PY_ORDINARY_DESCENDANTS
 }
 
@@ -714,7 +720,8 @@ TEST_ROOT=$2
 trap cleanup EXIT
 trap 'exit 143' TERM
 REAL_SETSID=$3
-GATE="${TEST_ROOT}/parent-group-observed"
+GATE="$4/parent-group-observed"
+REAPED="$4/reaped"
 
 # Fixture generation is irrelevant to group ownership; the actual session
 # launches a bounded external process through the real setsid executable.
@@ -730,10 +737,29 @@ setsid() {
 }
 ps() {
     # Publish the first real PGID observation before allowing setsid to run.
-    command ps "$@" || return
-    : >"${GATE}"
+    local pgid=''
+    if [[ -e ${GATE} ]]; then
+        # Avoid racing TERM against the mock executable's first instruction.
+        for _ in {1..100}; do
+            [[ ! -s ${FFMPEG_LAUNCHED} ]] || break
+            sleep 0.01
+        done
+    fi
+    pgid=$(command ps "$@") || return
+    if [[ ! -e ${GATE} ]]; then
+        [[ ${pgid} =~ ^[[:space:]]*([1-9][0-9]*)$ && ${BASH_REMATCH[1]} == "$$" ]] || return 70
+        printf '%s\n' "${FFMPEG_PID}" >"${GATE}" || return 70
+    fi
+    printf '%s\n' "${pgid}"
+}
+wait() {
+    local status=0
+    builtin wait "$@" || status=$?
+    printf '%s %s\n' "$1" "${status}" >>"${REAPED}" || return 70
+    return "${status}"
 }
 qualify_ffmpeg_cancellation
+[[ -s ${REAPED} ]] || fail_test 'missing FFmpeg wait receipt'
 printf 'qualified safely\n'
 '''
 with tempfile.TemporaryDirectory(prefix="ffmpeg-group-regression-") as directory:
@@ -743,14 +769,19 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-group-regression-") as directory
     mock_bin = root / "bin"
     mock_bin.mkdir()
     mock_ffmpeg = mock_bin / "ffmpeg"
-    mock_ffmpeg.write_text("#!/bin/sh\nexec sleep 2\n", encoding="ascii")
+    mock_ffmpeg.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$$" >"$FFMPEG_LAUNCHED" || exit 70\nexec sleep 2\n',
+        encoding="ascii",
+    )
     mock_ffmpeg.chmod(0o700)
     case = root / "case"
     case.mkdir()
-    environment = dict(os.environ, PATH=f"{mock_bin}:{os.environ['PATH']}")
+    launched = root / "launched"
+    environment = dict(os.environ, FFMPEG_LAUNCHED=str(launched),
+                       PATH=f"{mock_bin}:{os.environ['PATH']}")
     process = subprocess.Popen(
         ["bash", "-c", fixture, "bash", str(functions), str(case),
-         shutil.which("setsid")],
+         shutil.which("setsid"), str(root)],
         env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -760,9 +791,16 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-group-regression-") as directory
         stdout, stderr = process.communicate(timeout=10)
         if process.returncode != 0 or stdout != b"qualified safely\n":
             raise AssertionError(
-                f"qualification signaled its caller group: {process.returncode}; "
+                f"FFmpeg group qualification failed: {process.returncode}; "
                 + stderr.decode(errors="replace")
             )
+        gate = (root / "parent-group-observed").read_bytes()
+        pid = int(gate)
+        if (pid <= 0 or pid == process.pid or gate != f"{pid}\n".encode("ascii")
+                or launched.read_bytes() != gate
+                or (root / "reaped").read_bytes() != f"{pid} 143\n".encode("ascii")
+                or case.exists()):
+            raise AssertionError("FFmpeg group launch, termination or cleanup was not confirmed")
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -931,29 +969,41 @@ test_partial_child_identity_handshake() {
 set -euo pipefail
 source "$1"
 
-# These definitions are emitted by this trusted shell and renamed only at
-# their declarations so the fixture can expose the handoff race exactly.
-eval "$(
-    declare -f test_runner_read_active_child_start_time \
-        | sed '1s/^test_runner_read_active_child_start_time /_test_runner_original_read_active_child_start_time /'
-)"
+# Rename only the trusted reader declaration to observe both actual reads.
 eval "$(
     declare -f test_runner_read_child_identity \
         | sed '1s/^test_runner_read_child_identity /_test_runner_original_read_child_identity /'
 )"
 
 identity_read_attempts=0
+expected_start=''
 test_runner_read_child_identity() {
+    local partial=''
+    local status=0
     identity_read_attempts=$((identity_read_attempts + 1))
     if ((identity_read_attempts == 1)); then
-        return 1
+        for _ in {1..300}; do
+            [[ -s $2 ]] && break
+            sleep 0.01 || return 70
+        done
+        [[ -s $2 ]] || return 70
+        if IFS= read -r partial <"$2"; then
+            return 70
+        fi
+        [[ ${partial} == "$3 " ]] || return 70
+        test_runner_read_start_time expected_start "$3" || return 70
+        _test_runner_original_read_child_identity "$@" || status=$?
+        ((status == 1)) || return 70
+        # Release the publisher only after a real incomplete read. The
+        # launcher must be gone when the runner decides whether to retry.
+        : >"$2.seen" || return 70
+        for _ in {1..300}; do
+            [[ -e /proc/$3/stat ]] || return 1
+            sleep 0.01 || return 70
+        done
+        return 70
     fi
     _test_runner_original_read_child_identity "$@"
-}
-
-test_runner_read_active_child_start_time() {
-    sleep 0.2
-    _test_runner_original_read_active_child_start_time "$@"
 }
 
 _test_runner_launch_child() {
@@ -966,16 +1016,23 @@ _test_runner_launch_child() {
     export YTDLP_ARIA2_TEST_RUNNER_CHILD_TOKEN=${child_token}
     test_runner_read_start_time launcher_start_time "${launcher_pid}" \
         || return 70
-    : >"${identity_file}"
-    sleep 0.05
-    printf '%s %s\n' "${launcher_pid}" "${launcher_start_time}" \
-        >"${identity_file}"
+    printf '%s ' "${launcher_pid}" >"${identity_file}" || return 70
+    for _ in {1..300}; do
+        if [[ -e ${identity_file}.seen ]]; then
+            printf '%s\n' "${launcher_start_time}" >>"${identity_file}" || return 70
+            return 0
+        fi
+        sleep 0.01 || return 70
+    done
+    return 70
 }
 
 trap test_runner_exit_cleanup EXIT
 test_runner_initialize
 test_runner_start_child 0 '' bash -c 'exit 0'
-[[ ${TEST_RUNNER_CHILD_START_TIMES[0]:-} =~ ^[1-9][0-9]*$ ]]
+((identity_read_attempts == 2))
+[[ ${expected_start} =~ ^[1-9][0-9]*$ &&
+    ${TEST_RUNNER_CHILD_START_TIMES[0]:-} == "${expected_start}" ]]
 test_runner_wait_child 0
 test_runner_cleanup
 trap - EXIT
@@ -1034,7 +1091,10 @@ with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(pref
     root = pathlib.Path(temp_dir)
     marker = root / "launcher.pid"
     identity_token = str(root / "identity")
-    environment = os.environ.copy()
+    # Initialize the native observer outside the launcher's three-second bound.
+    if not identity_observer.current_process(os.getpid()):
+        raise AssertionError("stopped launcher observer unavailable")
+    environment = dict(os.environ, TMPDIR=temp_dir)
     environment["YTDLP_ARIA2_STOPPED_IDENTITY_TOKEN"] = identity_token
     runner = subprocess.Popen(
         ["bash", "-c", fixture, "bash", str(library), str(marker)],
@@ -1046,16 +1106,23 @@ with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(pref
     try:
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            if marker.exists() and marker.stat().st_size:
-                child_pid = int(marker.read_text(encoding="ascii").strip())
-                break
             if runner.poll() is not None:
-                raise AssertionError(
-                    "runner exited before the stopped launcher published its PID"
-                )
+                raise AssertionError("runner exited before its launcher was observed stopped")
+            if not child_pid and marker.exists() and marker.stat().st_size:
+                candidate = int(marker.read_bytes())
+                if candidate <= 0 or candidate == runner.pid:
+                    raise AssertionError("invalid launcher PID")
+                child_pid = candidate
+            if child_pid:
+                first = identity_observer.current_process(child_pid)
+                if first and first["state"] == "T" and first["parent"] == runner.pid:
+                    if (first["start"] <= 0 or not running(child_pid, identity_token)
+                            or identity_observer.current_process(child_pid) != first):
+                        raise AssertionError("stopped launcher identity changed")
+                    break
             time.sleep(0.01)
-        if not child_pid:
-            raise AssertionError("stopped launcher did not publish its PID")
+        else:
+            raise AssertionError("direct launcher was not observed stopped before TERM")
 
         runner.send_signal(signal.SIGTERM)
         _, stderr = runner.communicate(timeout=5)
@@ -1210,13 +1277,15 @@ test_startup_foreground_statuses() {
 import ctypes
 import os
 from pathlib import Path
+import re
+import runpy
 import signal
-import subprocess
 import sys
 import tempfile
 import time
 
 library = Path(sys.argv[1])
+runner_process = runpy.run_path(str(library.parents[1] / "process-observer.py"))["isolated_runner_process"]
 source = library.read_text(encoding="utf-8")
 opening = "test_runner_read_child_identity() {\n"
 start = source.index(opening)
@@ -1249,14 +1318,18 @@ finish_fixture() {
     local signal_name=TERM
     trap '' HUP INT TERM
     trap - EXIT
-    printf '%s %s\n' "$status" "$TEST_RUNNER_STARTING_CHILD" >"$STARTUP_CASE/state"
     ((status != 130)) || signal_name=INT
-    if ! test_runner_cleanup "$signal_name"; then
+    if ! printf '%s %s\n' "$status" "$TEST_RUNNER_STARTING_CHILD" >"$STARTUP_CASE/state"; then
+        ((status != 0)) || status=70
+    fi
+    if ! test_runner_cleanup "$signal_name" ||
+        [[ -n $TEST_RUNNER_LOG_DIR || ${#TEST_RUNNER_CHILD_PIDS[@]} != 0 ]]; then
         ((status != 0)) || status=70
         exit "$status"
     fi
-    [[ -z $TEST_RUNNER_LOG_DIR && ${#TEST_RUNNER_CHILD_PIDS[@]} == 0 ]]
-    printf 'clean\n' >"$STARTUP_CASE/clean"
+    if ! printf 'clean\n' >"$STARTUP_CASE/clean"; then
+        ((status != 0)) || status=70
+    fi
     exit "$status"
 }
 trap finish_fixture EXIT
@@ -1346,7 +1419,7 @@ elif mode == "permission":
             os.setuid(65534)
     try:
         result = subprocess.run(["/usr/bin/rm", *arguments], capture_output=True,
-                                preexec_fn=unprivileged)
+                                env=dict(os.environ, LC_ALL="C"), preexec_fn=unprivileged)
         status, diagnostic = result.returncode, result.stderr
     finally:
         directory.chmod(0o700)
@@ -1394,15 +1467,15 @@ with tempfile.TemporaryDirectory(prefix="runner-foreground-status-") as director
     for index, (stage, mode) in enumerate(cases):
         case = root / str(index)
         case.mkdir()
-        environment = dict(os.environ, LC_ALL="C", STARTUP_CASE=str(case),
+        scratch = case / "logs"
+        scratch.mkdir(mode=0o700)
+        scratch_identity = scratch.lstat()
+        environment = dict(os.environ, TMPDIR=str(scratch), STARTUP_CASE=str(case),
                            STARTUP_STAGE=stage, STARTUP_MODE=mode,
                            STARTUP_WORKER=str(worker_path), STARTUP_UTILITY=str(utility_path),
                            PATH=f"{binary_dir}:{os.environ['PATH']}")
-        process = None
-        try:
-            process = subprocess.Popen(["bash", str(runner_path), str(library)],
-                                       env=environment, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, start_new_session=True)
+        with runner_process(["bash", str(runner_path), str(library)],
+                            env=environment, start_new_session=True) as process:
             stdout, stderr = process.communicate(timeout=8)
             expected = (128 + getattr(signal, "SIG" + mode) if mode in ("HUP", "INT", "TERM")
                         else 130 if mode == "interrupted"
@@ -1414,13 +1487,18 @@ with tempfile.TemporaryDirectory(prefix="runner-foreground-status-") as director
                     or stderr != expected_stderr):
                 raise AssertionError(f"{stage}/{mode}: status={process.returncode}, expected={expected}, "
                                      f"stdout={stdout!r}, stderr={stderr!r}, expected_stderr={expected_stderr!r}")
-            if (case / "state").read_text().split() != [str(expected), "false"]:
+            if (case / "state").read_bytes() != f"{expected} false\n".encode("ascii"):
                 raise AssertionError(f"{stage}/{mode}: startup transition was left open")
-            if not (case / "clean").exists():
+            if (case / "clean").read_bytes() != b"clean\n":
                 raise AssertionError(f"{stage}/{mode}: cleanup did not finish")
-            if Path((case / "log-dir").read_text().strip()).exists():
-                raise AssertionError(f"{stage}/{mode}: identity scratch directory survived")
-            if (case / "worker").exists():
+            # Verify the original private parent, even if the reported leaf is wrong.
+            if (not re.fullmatch(re.escape(os.fsencode(scratch)) + rb"/tmp\.[A-Za-z0-9]{10}\n",
+                                 (case / "log-dir").read_bytes())
+                    or not os.path.samestat(scratch_identity, scratch.lstat()) or os.listdir(scratch)):
+                raise AssertionError(f"{stage}/{mode}: invalid scratch receipt or surviving logs")
+            if (case / "worker").exists() != (stage != "rm-no-identity"):
+                raise AssertionError(f"{stage}/{mode}: unexpected worker registration state")
+            if stage != "rm-no-identity":
                 pid, start_time, parent, pgid, sid = map(int, (case / "worker").read_text().split())
                 if not (parent == pgid == sid and pid != pgid):
                     raise AssertionError(f"{stage}/{mode}: worker escaped its supervisor session")
@@ -1431,26 +1509,6 @@ with tempfile.TemporaryDirectory(prefix="runner-foreground-status-") as director
                     expected_signal = signal.SIGINT if mode == "interrupted" else getattr(signal, "SIG" + mode)
                     if (case / "received").read_text() != str(int(expected_signal)):
                         raise AssertionError(f"{stage}/{mode}: deferred signal was replaced by utility status")
-        finally:
-            if process and process.poll() is None:
-                process.kill()
-                process.communicate(timeout=3)
-            if (case / "worker").exists():
-                fields = list(map(int, (case / "worker").read_text().split()))
-                current = identity(fields[0])
-                if current and current[:2] == tuple(fields[:2]):
-                    try:
-                        os.killpg(fields[3], signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                try:
-                    child, _ = os.waitpid(-1, os.WNOHANG)
-                except ChildProcessError:
-                    break
-                if child == 0:
-                    time.sleep(0.005)
 
 print("Foreground startup/poll statuses, removal errors, deferred signals and cleanup passed.")
 PY_STARTUP_STATUS
@@ -1710,12 +1768,22 @@ if [[ -f $3/parent-stderr ]]; then
     cat -- "$3/parent-stderr" >&2
 fi
 if [[ $4 == long ]]; then
+    # Probe the requested handoff phase, not whichever group won the race
+    # with interpreter startup. The runner is itself a dedicated session.
+    for _ in {1..400}; do
+        [[ -s $3/gate ]] && break
+        sleep 0.005
+    done
+    [[ -s $3/gate ]] || exit 70
+    own_start=''
+    test_runner_read_start_time own_start "$BASHPID"
+    test_runner_pid_has_group_identity "$BASHPID" "$BASHPID" '' "$own_start"
     if test_runner_pid_has_group_identity \
         "${TEST_RUNNER_CHILD_PIDS[0]}" "${TEST_RUNNER_CHILD_PGIDS[0]}" \
         "${TEST_RUNNER_CHILD_TOKENS[0]}" "${TEST_RUNNER_CHILD_START_TIMES[0]}"; then
         printf 'accepted\n' >"$3/group-identity"
     else
-        printf 'refused\n' >"$3/group-identity"
+        printf 'refused %s\n' "$?" >"$3/group-identity"
     fi
 fi
 status=0
@@ -1862,15 +1930,21 @@ try:
                 if fatal:
                     pid, pgid, sid = map(int, wait_marker(case / "gate", process))
                     record = identity(pid)
-                    if record is None:
-                        raise AssertionError("gated supervisor disappeared")
+                    if (record is None or record[1] <= 0 or record[2] == "Z"
+                            or record[3:] != (process.pid, pgid, sid)):
+                        raise AssertionError("gate does not identify a live direct supervisor")
                     records.append(record)
-                    if stage == "before" and not (pid == pgid and pid != sid):
+                    if stage == "before" and not (pid == pgid and pid != sid == process.pid):
                         raise AssertionError("monitor launcher did not precede its dedicated session")
                     if stage == "after" and not (pid != pgid and pgid == sid == process.pid):
                         raise AssertionError("monitor launcher did not rejoin its parent group")
-                    if wait_marker(case / "group-identity", process) != ["refused"]:
-                        raise AssertionError("pre-session process group authenticated as a private session")
+                    if wait_marker(case / "group-identity", process) != ["refused", "1"]:
+                        raise AssertionError("expected a predicate refusal of the pre-session group")
+                    expected_supervisor = f"{pid} {pid} {record[1]}\n".encode("ascii")
+                    current = still_owned(record)
+                    if ((case / "supervisor").read_bytes() != expected_supervisor
+                            or not current or current[2] == "Z" or current[3:] != record[3:]):
+                        raise AssertionError("monitor did not retain the gated supervisor identity")
                     process.send_signal(fatal)
                     deadline = time.monotonic() + 0.8
                     while time.monotonic() < deadline:
@@ -1905,7 +1979,8 @@ try:
                 supervisor_pid, supervisor_pgid, supervisor_start = map(
                     int, (case / "supervisor").read_text(encoding="ascii").split()
                 )
-                if supervisor_pid != supervisor_pgid or (fatal and supervisor_pid != pid):
+                if (supervisor_pid <= 0 or supervisor_start <= 0 or supervisor_pid != supervisor_pgid
+                        or (fatal and (supervisor_pid, supervisor_start) != record[:2])):
                     raise AssertionError("monitor replaced its authenticated supervisor")
                 records.append((supervisor_pid, supervisor_start, None, process.pid,
                                 supervisor_pgid, supervisor_pgid))

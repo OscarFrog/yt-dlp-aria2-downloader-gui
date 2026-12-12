@@ -148,6 +148,35 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_isolated_runner_refuses_existing_children_and_keeps_first_error(self):
+        primary = ValueError('observation interrupted')
+        command = ['private-fixture']
+        with (mock.patch.object(observer.subprocess, 'Popen') as launch,
+              mock.patch.object(observer.os, 'waitid', return_value=None) as ownership,
+              mock.patch.object(observer.signal, 'getsignal', return_value=signal.SIG_DFL),
+              mock.patch.object(observer.threading, 'active_count', return_value=1)):
+            with self.assertRaisesRegex(RuntimeError, 'already owns another process'):
+                with observer.isolated_runner_process(command, env={}):
+                    self.fail('accepted unrelated child')
+            launch.assert_not_called()
+            ownership.assert_called_once_with(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            ownership.side_effect = ChildProcessError
+            runner = launch.return_value
+            runner.returncode = None
+            runner.stdout.close.side_effect = OSError(errno.EIO, 'private path')
+            with (mock.patch.object(observer, '_drain_runner_orphans') as drain,
+                  self.assertRaises(ValueError) as caught):
+                with observer.isolated_runner_process(command, env={}) as process:
+                    self.assertIs(process, runner)
+                    raise primary
+            self.assertIs(caught.exception, primary)
+            self.assertEqual(primary.__notes__,
+                             [f'Runner stdout close also failed (errno {errno.EIO}).'])
+            runner.kill.assert_called_once_with()
+            runner.wait.assert_called_once_with(timeout=3)
+            runner.stderr.close.assert_called_once_with()
+            drain.assert_called_once_with()
+
     def test_wait_file_reports_exit_without_draining_inherited_pipes(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = ProcessTests()

@@ -556,6 +556,21 @@ def abort_runner_fixture_session(process):
     return None
 
 
+def _release_runner_resources(primary, releases):
+    """Attempt every release, retaining the first error even during cancellation."""
+    first = primary
+    for operation, release in releases:
+        try:
+            release()
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                _note_runner_cleanup_error(first, error, operation)
+    if primary is None and first is not None:
+        raise first
+
+
 @contextmanager
 def runner_fixture_directory(directory):
     """Release the observer and its private fixture directory in order, preserving the first error."""
@@ -566,18 +581,77 @@ def runner_fixture_directory(directory):
         primary = error
         raise
     finally:
-        first = primary
-        for operation, release in (('Runner fixture observer shutdown', close_utilities),
-                                   ('Runner fixture directory cleanup', directory.cleanup)):
+        _release_runner_resources(primary, (
+            ('Runner fixture observer shutdown', close_utilities),
+            ('Runner fixture directory cleanup', directory.cleanup),
+        ))
+
+
+def _drain_runner_orphans():
+    """Reap only in a dedicated subreaper with no concurrent waiter."""
+    deadline = time.monotonic() + 2
+    children = Path(f'/proc/self/task/{os.getpid()}/children')
+    rescued = False
+    while time.monotonic() < deadline:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            if rescued:
+                raise AssertionError('Runner left children for the fixture to rescue') from None
+            return
+        # A group-wide KILL can leave a waitable zombie when the supervisor
+        # exits first. Collecting that status requires no rescue signal.
+        if pid:
+            continue
+        # A dying parent may transfer another generation to us. Only signal
+        # direct children, keeping their PIDs reserved until the next reap.
+        for field in children.read_bytes().split():
+            child = int(field)
+            if child <= 0:
+                raise ValueError('Invalid adopted child PID')
             try:
-                release()
-            except BaseException as error:
-                if first is None:
-                    first = error
-                else:
-                    _note_runner_cleanup_error(first, error, operation)
-        if primary is None and first is not None:
-            raise first
+                pending = os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if pending is None:
+                    os.kill(child, signal.SIGKILL)
+                    rescued = True
+            except (ChildProcessError, ProcessLookupError):
+                continue
+        time.sleep(0.005)
+    raise TimeoutError('Runner fixture child cleanup did not reach ECHILD')
+
+
+@contextmanager
+def isolated_runner_process(command, *, env, text=False, start_new_session=False):
+    """Run one workload in an otherwise childless, single-threaded test subreaper."""
+    if threading.active_count() != 1 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError('Uncertain runner fixture wait ownership')
+    try:
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        pass
+    else:
+        raise RuntimeError('Runner fixture already owns another process')
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=text, start_new_session=start_new_session)
+    primary = None
+    try:
+        yield process
+        if process.returncode is None:
+            raise AssertionError('Runner status was not collected')
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        releases = []
+        if process.returncode is None:
+            releases.extend((('Runner kill', process.kill),
+                             ('Runner wait', lambda: process.wait(timeout=3))))
+        if process.stdout is not None:
+            releases.append(('Runner stdout close', process.stdout.close))
+        if process.stderr is not None:
+            releases.append(('Runner stderr close', process.stderr.close))
+        releases.append(('Runner autonomous shutdown', _drain_runner_orphans))
+        _release_runner_resources(primary, releases)
 
 
 def token_process_is_live(pid, marker):
