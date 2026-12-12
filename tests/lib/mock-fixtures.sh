@@ -882,29 +882,83 @@ else
         "${REAL_LN:?}" -PT -- "${output_path}" "${MOCK_YTDLP_RETAINED_SOURCE}" || exit 70
     fi
 fi
-if [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
+if [[ ${MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE:-0} == 1 && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
+    # Only the two record fixtures may exchange an authenticated engine inode.
+    # No path reported by yt-dlp is authority to mutate outside the mock root.
+    python3 -IB - "${result_file}" "${output_path}" <<'PY_MOCK_RECORD' || exit 70
+"""Exchange one authenticated result record inside the private mock directory."""
+from contextlib import ExitStack
+import os
+import re
+import stat
+import sys
+
+
+def require(condition):
+    """Reject an ambiguous exchange without printing private paths."""
+    if not condition:
+        raise SystemExit("Unsafe mock result-record exchange.")
+
+
+def identity(info):
+    """Match the device and inode pair pinned by the parent shell."""
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+record, output = sys.argv[1:]
+root = os.environ["YTDLP_ARIA2_MOCK_PROCESS_TOKEN"]
+source = os.environ["MOCK_RECORD_SOURCE"]
+require(re.fullmatch(r"/proc/[1-9][0-9]*/fd/[0-9]+", record))
+role = re.fullmatch(r"mock-(result|path)\.[A-Za-z0-9]{8}", source)
+if role is None:
+    raise SystemExit("Unknown mock record kind.")
+parent, name = os.path.split(os.readlink(record))
+pattern = re.compile(rf"\.yt-dlp-{role[1]}\.[A-Za-z0-9]{{8}}")
+require(pattern.fullmatch(name))
+with ExitStack() as stack:
+    def directory(component, parent_fd=None):
+        """Retain a private directory until the exchange completes."""
+        fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+        return fd
+
+    base = directory(root)
+    require(identity(os.fstat(base)) == os.environ["MOCK_RECORD_ROOT_ID"])
+    target = base
+    if role[1] == "path":
+        leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
+        session = os.path.basename(parent)
+        require(re.fullmatch(r"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", session))
+        require(parent == os.environ["TMPDIR"] == os.path.join(root, "runtime", leaf, session))
+        target = directory(session, directory(leaf, directory("runtime", base)))
+    else:
+        require(parent == root)
+    require([entry for entry in os.listdir(target) if pattern.fullmatch(entry)] == [name])
+    replacement = os.stat(source, dir_fd=base, follow_symlinks=False)
+    original = os.stat(name, dir_fd=target, follow_symlinks=False)
+    for entry in (replacement, original):
+        require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid())
+        require(entry.st_nlink == 1 and stat.S_IMODE(entry.st_mode) == 0o600)
+    require(identity(replacement) == os.environ["MOCK_RECORD_SOURCE_ID"])
+    require(original.st_size == 0 and os.path.samestat(original, os.stat(record)))
+    record_fd = os.open(record, os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK)
+    stack.callback(os.close, record_fd)
+    with os.fdopen(record_fd, "ab", closefd=False) as stream:
+        require(os.path.samestat(original, os.fstat(stream.fileno())))
+        if os.environ.get("MOCK_PREPEND_STALE_RESULT") == "1":
+            stream.write(os.fsencode(os.environ["MOCK_OUTPUT_DIR"]) + b"/stale-result.webm\n")
+        stream.write(os.fsencode(output) + b"\n")
+    require(os.path.samestat(original, os.stat(name, dir_fd=target, follow_symlinks=False)))
+    require(os.path.samestat(replacement, os.stat(source, dir_fd=base, follow_symlinks=False)))
+    os.replace(source, name, src_dir_fd=base, dst_dir_fd=target)
+PY_MOCK_RECORD
+elif [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
     if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then
         printf '%s\n' "${MOCK_OUTPUT_DIR}/stale-result.webm" >>"${result_file}"
     fi
     printf '%s\n' "${output_path}" >>"${result_file}"
-    if [[ ${MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE:-0} == 1 ]]; then
-        result_record_path=$(readlink -- "${result_file}")
-        if [[ ${result_record_path##*/} != .yt-dlp-result.* &&
-            ${result_record_path##*/} != .yt-dlp-path.* ]]; then
-            (printf 'Unexpected private result-record target: %s\n' \
-                "${result_record_path}" >&2) || :
-            exit 70
-        fi
-        result_record_backup="${result_record_path}.authenticated-backup"
-        "${REAL_MV:?}" -T -- \
-            "${result_record_path}" "${result_record_backup}"
-        printf '%s\n' 'foreign result-record replacement' \
-            >"${result_record_path}"
-        chmod 600 -- "${result_record_path}"
-        rm -f -- "${result_record_backup}"
-        printf '%s\n' "${result_record_path}" \
-            >"${MOCK_REPLACED_RESULT_RECORD_PATH:?}"
-    fi
 fi
 EOF_YTDLP
     chmod +x "${MOCK_BIN}/yt-dlp"

@@ -9,7 +9,7 @@
 # Caller-owned globals: declare names without assigning values or changing
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
-    TEST_ROOT TEST_ROOT_FD GUI_UNDER_TEST OUTPUT_DIR \
+    TEST_ROOT TEST_ROOT_FD TEST_ROOT_IDENTITY GUI_UNDER_TEST OUTPUT_DIR \
     PROJECT_DIR MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARG_LOG MOCK_ARIA2_ARG_LOG MOCK_PLAN_ARG_LOG \
     ASSERT_STDOUT ASSERT_STDERR ASSERT_OUTPUT \
@@ -1212,12 +1212,54 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS URL diagnostic'
 }
 
+# Pin the replacement before starting the engine. The mock root owns both
+# possible destinations and reclaims them only after child quiescence.
+assert_mock_record_exchange() {
+    (($# >= 5)) || test_error 'Expected record kind, status, label and engine arguments.'
+    local kind=$1 expected=$2 label=$3 replacement held identity directory entry
+    local -a records=()
+    shift 3
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'Cannot authenticate the record exchange root.'
+    [[ ${kind} == result || ${kind} == path ]] || test_error 'Unexpected record kind.'
+    replacement=$(mktemp --tmpdir="${TEST_ROOT}" "mock-${kind}.XXXXXXXX") \
+        || test_error 'Cannot prepare the mock record.'
+    printf '%s\n' 'foreign result-record replacement' >"${replacement}" \
+        || test_error 'Cannot write the mock record.'
+    exec {held}<"${replacement}" || test_error 'Cannot retain the mock record.'
+    identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/${held}") \
+        || test_error 'Cannot identify the mock record.'
+    assert_status "${expected}" "${label}" \
+        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
+        MOCK_RECORD_ROOT_ID="${TEST_ROOT_IDENTITY}" \
+        MOCK_RECORD_SOURCE="${replacement##*/}" MOCK_RECORD_SOURCE_ID="${identity}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio "$@" {held}<&-
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'The record exchange root changed.'
+    [[ ! -e ${replacement} && ! -L ${replacement} ]] \
+        || fail 'The replacement was not moved into the record slot.'
+    if [[ ${kind} == result ]]; then
+        directory=${TEST_ROOT}
+    else
+        directory=$(mock_private_metadata_directory) || exit "$?"
+        for entry in plan.json cookies.txt aria2.input manifest.json; do
+            [[ ! -e ${directory}/${entry} && ! -L ${directory}/${entry} ]] \
+                || fail 'Preserved internal-record replacement retained authentication metadata.'
+        done
+    fi
+    records=("${directory}/.yt-dlp-${kind}."????????)
+    ((${#records[@]} == 1)) || fail 'Expected exactly one exchanged path record.'
+    assert_mock_preserved_media "${records[0]}" "${held}" 'foreign result-record replacement' "${label}"
+    exec {held}<&- || test_error 'Cannot close the mock record.'
+}
+
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file existing_result_fd held_lock_fd
     local result_comparison=0
     local lock_file lock_key lock_root scheme
     local result_hardlink_fallback_file hardlink_failure_receipt
-    local replaced_result_file replaced_result_record replaced_result_record_path
+    local replaced_result_file
     local unsafe_output_dir unsafe_output_parent shared_media
     local unsafe_result_parent
     local unsafe_runtime_dir unsafe_runtime_parent
@@ -1361,32 +1403,19 @@ test_mock_engine_failure_paths() {
     # The descriptor-bound record remains authoritative for normalization,
     # validation, and no-clobber publication; the foreign pathname is preserved.
     replaced_result_file="${TEST_ROOT}/replaced-result-record.txt"
-    replaced_result_record="${TEST_ROOT}/replaced-result-record-path.txt"
     prepare_argument_log 'replaced-result-record'
-    assert_status 13 'an unlinked authenticated result inode fails closed' \
-        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
-        MOCK_REPLACED_RESULT_RECORD_PATH="${replaced_result_record}" \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
+    assert_mock_record_exchange result 13 'an unlinked authenticated result inode fails closed' \
         --result-file "${replaced_result_file}" \
         -- 'https://example.com/watch?v=replaced-result-record'
     [[ ! -e ${replaced_result_file} && ! -L ${replaced_result_file} ]] \
         || fail 'A replacement temporary record reached the public result path.'
-    replaced_result_record_path=$(<"${replaced_result_record}")
-    assert_file_has_line "${replaced_result_record_path}" \
-        'foreign result-record replacement' \
-        'foreign temporary result-record replacement is preserved'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'preserving a changed temporary path record' \
         'changed temporary result-record diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'private result-path pathname changed during publication' \
         'unlinked authenticated result-record refusal diagnostic'
-    rm -f -- \
-        "${replaced_result_file}" \
-        "${replaced_result_record}" \
-        "${replaced_result_record_path}" \
-        "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'aria2-producer-status'
     assert_status 29 'aria2 pipeline preserves the transport status' \
@@ -1475,7 +1504,7 @@ test_mock_engine_failure_paths() {
     exec {held_lock_fd}>&-
 }
 
-# All three callers have observed worker startup or the completed mutation.
+# Callers have observed worker startup or the completed mutation.
 # The PLAN and transfer vectors must already be complete and agree. Only the
 # fixture's own runtime is eligible for test mutation or cleanup.
 mock_private_metadata_directory() {
@@ -2664,25 +2693,9 @@ test_mock_engine_network_signals() {
 }
 
 mock_engine_internal_record_cleanup() {
-    local internal_record_log="${TEST_ROOT}/internal-record-replacement-path"
-    local internal_record=''
-
     prepare_argument_log 'internal-record-replacement-after-download'
-    assert_status 0 'CLI without result-file preserves an exchanged internal path record' \
-        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
-        MOCK_REPLACED_RESULT_RECORD_PATH="${internal_record_log}" \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
+    assert_mock_record_exchange path 0 'CLI without result-file preserves an exchanged internal path record' \
         -- 'https://example.com/watch?v=internal-record-replacement'
-    IFS= read -r internal_record <"${internal_record_log}"
-    assert_file_has_line "${internal_record}" 'foreign result-record replacement' \
-        'parent metadata cleanup cannot erase a refused internal-record replacement'
-    [[ ! -e ${internal_record%/*}/plan.json &&
-        ! -e ${internal_record%/*}/cookies.txt &&
-        ! -e ${internal_record%/*}/aria2.input &&
-        ! -e ${internal_record%/*}/manifest.json ]] \
-        || fail 'Preserved internal-record replacement retained authentication metadata.'
-    rm -rf -- "${internal_record%/*}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
