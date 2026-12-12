@@ -2491,23 +2491,40 @@ PY_LIVE_LOG_RETENTION
 test_mock_gui_cleanup_unconfirmed_shutdown() {
     local source_copy="${TEST_ROOT}/gui-cleanup-source.sh"
     local fixture="${TEST_ROOT}/gui-cleanup-fixture.sh"
-    local case_name session
+    local case_name session events events_fd sentinel_fd reason
 
-    sed '$d' "${PROJECT_DIR}/download-video-gui.sh" >"${source_copy}"
+    sed '$ { /^main "\$@"$/d; q 70; }' "${PROJECT_DIR}/download-video-gui.sh" >"${source_copy}" \
+        || test_error 'Cannot isolate the GUI cleanup functions.'
     cat >"${fixture}" <<'EOF_GUI_CLEANUP_QUIESCENCE'
 #!/usr/bin/env bash
 set -euo pipefail
 # Load the real cleanup function without entering the GUI main loop.
 # shellcheck disable=SC1090
 source "${MOCK_GUI_CLEANUP_SOURCE:?}"
-signal_gui_children() { :; }
-stop_worker() { return 1; }
-stop_gui_children() { return 1; }
-retain_sanitized_log() { printf 'unsafe retention\n' >"${TEMP_DIR}/retention"; }
+# Keep the call record outside the session whose survival is under test.
+signal_gui_children() {
+    [[ $# == 1 && $1 == TERM ]] || exit 70
+    printf 'TERM\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+}
+stop_worker() {
+    (($# == 0)) || exit 70
+    printf 'worker\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    return 1
+}
+stop_gui_children() {
+    (($# == 0)) || exit 70
+    printf 'gui\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    return 1
+}
+retain_sanitized_log() {
+    printf 'retention\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    printf 'unsafe retention\n' >"${TEMP_DIR}/retention"
+}
 TEMP_DIR=${MOCK_GUI_CLEANUP_SESSION:?}
 case ${MOCK_GUI_CLEANUP_CASE:?} in
     worker) WORKER_PID=999999 ;;
     gui) ZENITY_PID=999999 ;;
+    *) exit 70 ;;
 esac
 trap cleanup EXIT
 exit 7
@@ -2515,15 +2532,30 @@ EOF_GUI_CLEANUP_QUIESCENCE
     for case_name in worker gui; do
         session="${TEST_ROOT}/gui-cleanup-unconfirmed-${case_name}"
         mkdir -- "${session}"
+        events="${session}.events"
+        : >"${events}"
         printf '%s\n' 'active private state' >"${session}/sentinel"
+        exec {sentinel_fd}<"${session}/sentinel" || test_error 'Cannot hold the GUI cleanup sentinel.'
+        exec {events_fd}<"${events}" || test_error 'Cannot hold the GUI cleanup call record.'
         assert_status 7 "GUI preserves active private files after unconfirmed ${case_name} shutdown" \
             env MOCK_GUI_CLEANUP_SOURCE="${source_copy}" \
             MOCK_GUI_CLEANUP_SESSION="${session}" \
-            MOCK_GUI_CLEANUP_CASE="${case_name}" bash "${fixture}"
-        assert_file_has_line "${session}/sentinel" 'active private state' \
-            "unconfirmed ${case_name} state is preserved"
-        [[ ! -e ${session}/retention ]] \
+            MOCK_GUI_CLEANUP_EVENTS="${events}" \
+            MOCK_GUI_CLEANUP_CASE="${case_name}" bash "${fixture}" {sentinel_fd}<&- {events_fd}<&-
+        [[ -d ${session} && ! -L ${session} ]] || fail 'GUI cleanup session disappeared or became a link.'
+        assert_mock_preserved_media "${events}" "${events_fd}" $'TERM\n'"${case_name}" "${case_name} cleanup calls"
+        assert_mock_preserved_media "${session}/sentinel" "${sentinel_fd}" 'active private state' \
+            "unconfirmed ${case_name} state"
+        exec {events_fd}<&- || test_error 'Cannot close the GUI cleanup call record.'
+        exec {sentinel_fd}<&- || test_error 'Cannot close the GUI cleanup sentinel.'
+        [[ ! -e ${session}/retention && ! -L ${session}/retention ]] \
             || fail 'GUI read a live producer log after unconfirmed shutdown.'
+        case ${case_name} in
+            worker) reason='worker shutdown could not be confirmed after SIGKILL.' ;;
+            gui) reason='a GUI child did not terminate after SIGKILL.' ;;
+            *) test_error 'Unknown mock GUI cleanup case.' ;;
+        esac
+        assert_text_contains "${ASSERT_OUTPUT}" "${reason}" "unconfirmed ${case_name} shutdown reason"
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving active private GUI temporary files' \
             'unconfirmed shutdown preservation diagnostic'
