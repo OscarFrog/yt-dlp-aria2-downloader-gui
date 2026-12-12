@@ -34,6 +34,28 @@ instructions and enforced permissions, use this order:
 A mismatch between documented policy and mechanical validation is a repository
 defect. Resolve both surfaces together.
 
+## Continuous improvement on every task
+
+Every agent must improve how work is done whenever a safe, useful opportunity
+arises within the assigned scope. This applies to review methods, tools and
+the mapping of declarations, callers, arguments, results and error paths.
+Preserve correctness, complete coverage of the agreed scope and the strength
+of each verdict. Minimize repeated reading, agent quota, elapsed time and CI
+minutes within those constraints.
+
+At each checkpoint, look for duplicated work, missing evidence and recurring
+manual steps. Apply the smallest justified improvement and
+[verify the gain and coverage](TESTING.md#verify-review-improvements).
+Keep the existing method if equivalence is uncertain. Record unresolved
+gaps and out-of-scope ideas for the next review. Avoid extra runs solely to
+produce a metric.
+
+Make reusable improvements available to other agents in the repository.
+Update the relevant procedure and existing tool or tests together as needed.
+Document prerequisites, invocation, expected results, limits and recovery
+without requiring a particular assistant, private conversation or local path.
+Keep candidate-specific evidence private.
+
 ## Conserve agent quota and CI minutes on every task
 
 At the start of every task, check the candidate, the requested outcome and the

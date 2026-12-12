@@ -190,6 +190,45 @@ cleanup after rescue separately whenever they affect the verdict.
 | Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
 | Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
 
+### Verify review improvements
+
+Apply the [continuous improvement rule](AGENTS.md#continuous-improvement-on-every-task)
+when changing how a procedure or tool collects, maps, queries or evaluates
+evidence. Compare the sites and categories whose coverage or verdict could
+change. Reuse verified results for the rest. Adding a decision under an
+unchanged method requires only the normal review of that decision and its
+dependencies.
+
+1. **Establish the baseline.** Identify the repeated work or missed case,
+   candidate commit and tree, local changes, selected paths, tool versions
+   and trusted evidence digests. Choose a measurable cost such as files
+   reparsed, repeated suite runs or bytes read by the reviewer. Report the
+   unit measured. Export size alone cannot establish token or time savings.
+2. **Check coverage in both directions.** For the same inputs compare the
+   exact sets of declarations, incoming and outgoing call sites and recorded
+   exits. Check each site's owner, operands, bindings, result use, error and
+   resource paths against the underlying evidence. Keep auxiliary records,
+   unresolved targets and missing observations visible. Across source changes,
+   account for additions, removals, moves and rewrites separately. Revisit
+   affected dependencies before carrying a decision forward.
+3. **Check the verdict.** Preserve failures, skips, cleanup evidence and all
+   required checks. When changing how evidence is collected or reused, use a
+   focused negative control such as a stale digest or a substituted site with
+   unchanged totals. Verify the expected refusal. On a mismatch, retain both
+   results, reopen the affected decisions and use the established path.
+4. **Leave a reproducible handoff.** Record the change, observed gain or
+   unmeasured cost, limitations, open IDs and next action in the existing
+   review record. Put the reusable procedure here or in its owning guide.
+
+For example, keep one private [detailed register export](#query-a-local-contract-register)
+per verified selection. Use the [pending queue](#prioritize-pending-call-sites)
+with `--details` to select IDs, then look up just those records in the export.
+Match commit, tree, register digest and file selection first. Check that
+each requested ID resolves once in the expected language and spelling.
+Retain the full records for lookup and the decision digest for replay.
+A smaller view must never replace the inventory or imply that omitted
+sites were reviewed.
+
 ### Query a local contract register
 
 For changes covered by an existing audit register, query the affected files
