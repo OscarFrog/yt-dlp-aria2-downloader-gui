@@ -3263,9 +3263,19 @@ operation. Every such refusal preserves EIO and omits the field value.
 On a refused group field, `SNAPSHOT` distinguishes a missing field, invalid
 syntax, an unsigned overflow, a negative value, and the complete Linux
 no-sighand tuple. The last category requires the original record to match
-the enumerated PID and the full stat layout. All five refuse the census. The
-public packet carries no PID, field value or start tick. Other commands retain
-their existing stat diagnostics.
+the enumerated PID and the full stat layout. All five reject the stat record.
+Only the complete no-sighand tuple (PPID 0, PGID and SID -1, zero threads,
+positive start) can trigger a separate check for concurrent reap. It supplies
+no identity, membership or absence evidence. After clean descriptor release,
+`SNAPSHOT` may omit that entry only if two consecutive fresh opens of the
+same PID directory under the same procfs root both return `ENOENT`. This
+requires stable procfs visibility, as for a PID already missing at first open.
+A present or reused PID, `ESRCH`, any other error or a failed close stops
+confirmation and preserves the original refusal and any close failure.
+There is no second stat read or retry of the census. This checks pathname
+absence only. It never proves exit, reaping or argv coverage. The observer
+must still appear in its own census. The public packet carries no PID, field
+value or start tick. Other commands retain their existing stat diagnostics.
 After `communicate` returns the captured streams, an observation refusal during the
 HLS terminal quiescence check retains its primary error. When both streams are
 available as bytes, the private controller may attach a public

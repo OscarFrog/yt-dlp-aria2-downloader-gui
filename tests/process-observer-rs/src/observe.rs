@@ -118,10 +118,36 @@ fn retain_bound_group<T>(
 fn snapshot_row(
     pid: u32,
     row: Result<Row>,
-    reopen: impl FnOnce() -> Result<()>,
+    mut reopen: impl FnMut() -> Result<()>,
 ) -> Result<Option<Row>> {
     match row {
         Ok(row) => Ok(Some(row)),
+        Err(mut first)
+            if first.op == "snapshot_group_sentinel"
+                && first.errno == EIO
+                && !first.secondary_close =>
+        {
+            // The rejected stat supplies no absence evidence. Require both
+            // fresh lookups of this PID under the same procfs root to fail
+            // with ENOENT, as for a PID missing from the very first open.
+            for _ in 0..2 {
+                match reopen() {
+                    Err(next)
+                        if next.op == "group_open"
+                            && next.errno == crate::linux::ENOENT
+                            && !next.secondary_close =>
+                    {
+                        continue;
+                    }
+                    Err(next) => {
+                        first.secondary_close |= next.op == "close" || next.secondary_close;
+                    }
+                    Ok(()) => (),
+                }
+                return Err(first.at(pid, pid, 0));
+            }
+            Ok(None)
+        }
         Err(first) => confirm_disappearance(first, reopen)
             .map(|()| None)
             .map_err(|e| e.at(pid, pid, 0)),
@@ -1249,6 +1275,58 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_sentinel_requires_two_clean_pid_directory_absences() {
+        let pid = 17;
+        let sentinel = Fault::new("snapshot_group_sentinel", EIO);
+        let absent = Fault::new("group_open", ENOENT);
+        let close = Fault::new("close", ENOENT);
+        for first in [
+            Fault::new("snapshot_group_negative", EIO),
+            Fault::new("registered_group_sentinel", EIO),
+            Fault::new("snapshot_group_sentinel", crate::linux::EINVAL),
+            checked::<Row>(Err(sentinel.clone()), Err(close.clone())).unwrap_err(),
+        ] {
+            let expected = first.clone().at(pid, pid, 0);
+            let result = snapshot_row(pid, Err(first), || panic!("unexpected confirmation"));
+            assert_eq!(result, Err(expected));
+        }
+
+        for step in [1, 2] {
+            for (confirmation, secondary) in [
+                (Ok(()), false),
+                (Err(Fault::new("group_open", ESRCH)), false),
+                (Err(Fault::new("group_open", EIO)), false),
+                (Err(Fault::new("group_open", 13)), false), // EACCES
+                (Err(Fault::new("stat", ENOENT)), false),
+                (Err(close.clone()), true),
+                (checked(Err(absent.clone()), Err(close.clone())), true),
+            ] {
+                let calls = Cell::new(0);
+                let result = snapshot_row(pid, Err(sentinel.clone()), || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == step {
+                        confirmation.clone()
+                    } else {
+                        Err(absent.clone())
+                    }
+                });
+                let mut expected = sentinel.clone().at(pid, pid, 0);
+                expected.secondary_close = secondary;
+                assert_eq!(result, Err(expected));
+                assert_eq!(calls.get(), step);
+            }
+        }
+
+        let calls = Cell::new(0);
+        let result = snapshot_row(pid, Err(sentinel), || {
+            calls.set(calls.get() + 1);
+            Err(absent.clone())
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(result, Ok(None));
+    }
+
+    #[test]
     fn snapshot_refuses_a_close_error_while_confirming_absence() {
         let pid = 17;
         let first = Fault::new("stat", ESRCH);
@@ -1268,7 +1346,7 @@ mod tests {
             ),
         ] {
             let first = Fault::new("stat", ESRCH);
-            let error = snapshot_row(pid, Err(first.clone()), || confirmation).unwrap_err();
+            let error = snapshot_row(pid, Err(first.clone()), || confirmation.clone()).unwrap_err();
             assert_eq!(error.sequence, first.sequence);
             assert_eq!((error.op, error.errno, error.pid), ("stat", ESRCH, pid));
             assert!(error.secondary_close);
