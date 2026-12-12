@@ -53,13 +53,13 @@ for argument in "$@"; do
     [[ ${argument} == --output ]] && previous=--output
 done
 [[ -n ${output} ]] || exit 64
-printf '%s\n' fixture >"${output}"
+case ${output##*/} in
+    RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
+    rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
+    *) exit 70 ;;
+esac
+printf 'fixture-%s\n' "${source_role}" >"${output}"
 if [[ -n ${MOCK_RPMFUSION_ORIGINALS:-} ]]; then
-    case ${output##*/} in
-        RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
-        rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
-        *) exit 70 ;;
-    esac
     [[ ${output} == /* ]] || exit 70
     ln -sT -- "${output}" "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.download"
 fi
@@ -91,7 +91,7 @@ if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
     key_content=$(<"${key_path}")
     printf 'rpmfusion-gpg-path=%s\nrpmfusion-gpg-content=%s\n' \
         "${key_path}" "${key_content}" >>"${MOCK_STAGE_LOG}"
-    [[ ${key_content} == fixture ]] || exit 2
+    [[ ${key_content} == fixture-key ]] || exit 2
 fi
 validity=${MOCK_GPG_VALIDITY:--}
 fingerprint=${MOCK_GPG_FINGERPRINT:-E9A491A3DE247814E7E067EAE06F8ECDD651FF2E}
@@ -188,6 +188,9 @@ if [[ " $* " == *' --checksig '* && ${MOCK_RPMKEYS_CHECK_FAIL:-0} == 1 ]]; then
 fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     operand=${*: -1}
+    for argument in "$@"; do
+        [[ ${argument} != "${MOCK_ORIGINAL_KEY:?}" ]] || exit 74
+    done
     if [[ " $* " == *' --checksig '* ]]; then
         [[ $(<"${operand}") == verified-rpm ]] || exit 1
         printf 'isolated-check-path=%s\nisolated-check-content=%s\n' \
@@ -200,7 +203,7 @@ fi
 if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
     operand=${*: -1}
     if [[ " $* " == *' --checksig '* ]]; then
-        [[ $(<"${operand}") == fixture ]] || exit 1
+        [[ $(<"${operand}") == fixture-rpm ]] || exit 1
         printf 'rpmfusion-isolated-check-path=%s\nrpmfusion-isolated-check-content=%s\n' \
             "${operand}" "$(<"${operand}")" >>"${MOCK_STAGE_LOG}"
     elif [[ " $* " == *' --import '* && " $* " != *' --define '* ]]; then
@@ -572,6 +575,7 @@ main() {
     local staged_rpm_path=''
     local staged_key_path=''
     local staged_rpmfusion_path=''
+    local quoted_rpm='' quoted_key='' imported_key=''
     local rpmfusion_originals='' source_role='' comparison=0
 
     for command_name in bash chmod cmp ln mktemp python3 rm sed; do
@@ -618,21 +622,25 @@ main() {
         ((comparison == 0)) || fail "RPM Fusion ${source_role} original replacement was not observed exactly once."
     done
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-system-import-content=fixture' \
+        'rpmfusion-system-import-content=fixture-key' \
         'RPM Fusion system import consumes the staged verified certificate'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-gpg-content=fixture' \
+        'rpmfusion-gpg-content=fixture-key' \
         'RPM Fusion fingerprint inspection consumes the staged certificate'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-isolated-check-content=fixture' \
+        'rpmfusion-isolated-check-content=fixture-rpm' \
         'RPM Fusion isolated verification consumes the staged package'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-dnf-content=fixture' \
+        'rpmfusion-dnf-content=fixture-rpm' \
         'RPM Fusion DNF consumes the staged verified package'
     staged_rpmfusion_path=$(sed -n 's/^rpmfusion-dnf-path=//p' \
         "${TEST_ROOT}/stage.log")
     [[ ${staged_rpmfusion_path} == /tmp/yt-dlp-aria2-downloader-rpmfusion.*/rpmfusion-release.rpm ]] \
         || fail 'RPM Fusion DNF did not use root staging.'
+    imported_key=$(sed -n 's/^rpmfusion-system-import-path=//p' "${TEST_ROOT}/stage.log") \
+        || test_error 'Cannot inspect the RPM Fusion system import.'
+    [[ ${imported_key} == "${staged_rpmfusion_path%/*}/rpmfusion-key.asc" ]] \
+        || fail 'RPM Fusion system import did not use the staged certificate.'
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
     assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
@@ -707,6 +715,8 @@ main() {
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_PACKAGE_ARCH=noarch \
         bash -c 'source "$1"; run_root() { "$@"; }; export MOCK_APPLICATION_VERSION=$APP_VERSION; validate_rpm_identity "$2"' \
         bash "${library_copy}" "${TEST_ROOT}/wrong-architecture/application.rpm"
+    [[ ${ASSERT_OUTPUT} == 'Error: unexpected Fedora 45 x86_64 application RPM identity.' ]] \
+        || fail 'Wrong architecture did not reach the application RPM identity check.'
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     assert_status 69 'a preinstalled repository cannot admit an unqualified Fedora release' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_RPM_FUSION_INSTALLED=1 \
@@ -785,10 +795,14 @@ main() {
     assert_file_contains "${TEST_ROOT}/stage.log" \
         'dnf-application-content=verified-rpm' \
         'DNF consumes the staged verified package'
-    assert_file_not_contains "${TEST_ROOT}/dnf.log" "${source_rpm}" \
+    # These two logs serialize each argument with Bash %q. The rpmkeys mock
+    # also checks argv directly when root execution does not pass through sudo.
+    printf -v quoted_rpm '%q' "${source_rpm}"
+    printf -v quoted_key '%q' "${source_key}"
+    assert_file_not_contains "${TEST_ROOT}/dnf.log" "${quoted_rpm}" \
         'DNF never reopens the mutable source RPM path'
     assert_file_not_contains "${TEST_ROOT}/root-commands.log" \
-        "rpmkeys --import ${source_key}" \
+        "rpmkeys --import ${quoted_key}" \
         'system key import never reopens the mutable source key path'
     staged_key_path=$(sed -n 's/^system-import-path=//p' \
         "${TEST_ROOT}/stage.log")
