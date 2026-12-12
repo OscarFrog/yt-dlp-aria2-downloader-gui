@@ -41,6 +41,16 @@ def identity(pid):
             return None
 
 
+def note_capture_stage(first, capture_after_term):
+    """Only recurring capture samples have a known order against the nominal send."""
+    if type(capture_after_term) is bool:
+        try:
+            stage = 'after-nominal-term-return' if capture_after_term else 'before-nominal-term-return'
+            first.add_note('{"hls_capture_loop":"' + stage + '"}')
+        except BaseException:
+            pass
+
+
 def direct_children():
     children = set()
     for task in Path('/proc/self/task').iterdir():
@@ -205,13 +215,7 @@ class CancellationWitness:
         try:
             rows = observer.snapshot()
         except observer.ObservationError as first:
-            # Only the recurring capture census has a known ordering against the nominal send.
-            if type(capture_after_term) is bool:
-                try:
-                    first.add_note('{"hls_capture_loop":"after-nominal-term-return"}' if capture_after_term else
-                                   '{"hls_capture_loop":"before-nominal-term-return"}')
-                except BaseException:
-                    pass
+            note_capture_stage(first, capture_after_term)
             raise
         # A detached worker that outlives its parent is adopted here, even if
         # its marker is unreadable or was removed before our first sample.
@@ -241,7 +245,12 @@ class CancellationWitness:
                 continue
             if current['start'] != row['start']:
                 raise AssertionError('HLS attributed process identity is uncertain')
-            if not observer.threads_are_quiescent(pid, current):
+            try:
+                quiet = observer.threads_are_quiescent(pid, current)
+            except observer.ObservationError as first:
+                note_capture_stage(first, capture_after_term)
+                raise
+            if not quiet:
                 live[pid] = current
         return live
 

@@ -911,6 +911,70 @@ class ObservationFailureTests(unittest.TestCase):
         snapshot.assert_called_once_with()
         self.assertFalse(getattr(unrelated, '__notes__', []))
 
+    def test_hls_quiescence_failure_after_snapshot_keeps_only_public_evidence(self):
+        """A successful census does not explain a later failure to check a group."""
+        module = ProcessTests.hls_witness_module()
+        client = module.observer
+        witness = object.__new__(module.CancellationWitness)
+        row = dict(parent=1, start=91357, state='R', group=78, session=78)
+        witness.records = {(45321, row['start']): row}
+        public = dict(schema=3, complete=True, errno=errno.EIO, operation='fdinfo',
+                      phase='query', source='unknown')
+        wire = dict(errno=errno.EIO, operation='fdinfo', phase='query', source='unknown',
+                    pid=45321, tid=45321, start=91357, task_start=91357)
+        cases = ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
+                 (None, None))
+        for flag, stage in cases:
+            with self.subTest(stage=stage), io.BytesIO() as sent, io.BytesIO(
+                (json.dumps({'error': wire}) + '\n').encode('ascii')
+            ) as reply:
+                channel = object.__new__(client._Connection)
+                channel.lock = client.threading.Lock()
+                channel.process = SimpleNamespace(stdin=sent, stdout=reply)
+                with (mock.patch.object(client, '_utility', return_value=channel),
+                      mock.patch.object(client, 'snapshot', return_value={45321: row}) as census,
+                      mock.patch.object(module, 'direct_children', return_value=set()),
+                      mock.patch.object(module, 'identity', return_value=row) as identity):
+                    with self.assertRaises(client.ObservationError) as caught:
+                        witness.sample(capture_after_term=flag)
+                census.assert_called_once_with()
+                identity.assert_called_once_with(45321)
+                self.assertEqual(sent.getvalue(), b'QUIESCENT 45321 91357\n')
+                self.assertEqual((caught.exception.origin, caught.exception.errno),
+                                 ('native', errno.EIO))
+                expected = [{'quiescent_failure': public}]
+                if stage:
+                    expected.append({'hls_capture_loop': stage})
+                notes = getattr(caught.exception, '__notes__', ())
+                self.assertEqual([json.loads(v) for v in notes], expected)
+
+    def test_quiescence_annotation_never_replaces_the_original_error(self):
+        """Reject foreign diagnostics and keep the native error on annotation failure."""
+        detail = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
+                      phase='query', source='unknown', pid=2468, tid=2468, start=777, task_start=777)
+        for origin, change, attempted in (('protocol', {}, False), ('native', {'complete': False}, False),
+                                          ('native', {'errno': errno.EACCES}, False),
+                                          ('native', {'operation': 'private'}, False),
+                                          ('native', {'phase': 'sample'}, False),
+                                          ('native', {'source': 'marker'}, False),
+                                          ('native', {'pid': 2469}, False),
+                                          ('native', {'tid': 2469}, False),
+                                          ('native', {'start': 778}, False),
+                                          ('native', {'task_start': 778}, False),
+                                          ('native', {}, True)):
+            with self.subTest(origin=origin, change=change):
+                first = observer.ObservationError(errno.EIO, detail | change, origin=origin)
+                first.add_note('earlier failure')
+                with (mock.patch.object(observer, '_utility') as utility,
+                      mock.patch.object(first, 'add_note', side_effect=MemoryError('private')) as note):
+                    utility.return_value.request.side_effect = first
+                    with self.assertRaises(observer.ObservationError) as caught:
+                        observer.threads_are_quiescent(2468, {'start': 777})
+                    utility.return_value.request.assert_called_once_with('QUIESCENT 2468 777')
+                self.assertIs(caught.exception, first)
+                self.assertEqual(first.__notes__, ['earlier failure'])
+                self.assertEqual(note.call_count, int(attempted))
+
     def test_hls_completion_checks_only_the_bound_consumer_before_the_census(self):
         module = ProcessTests.hls_witness_module()
         self.addCleanup(module.observer.close_utilities)
@@ -1852,6 +1916,70 @@ esac
                             self.assertIs(type(check.call_args.args[0]), int)
             self.assertEqual(examined, set(expected))
 
+
+    def test_startup_timeout_survives_broken_diagnostic_and_drains_session(self):
+        """A lost diagnostic reader must not interrupt group rescue or replace the timeout."""
+        source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')
+        body = source.split("<<'PY_STARTUP_STRESS'\n", 1)[1].split('\nPY_STARTUP_STRESS\n', 1)[0]
+        scope, = [node for node in ast.walk(ast.parse(body)) if isinstance(node, ast.Try)
+                  and any(handler.type and ast.unparse(handler.type) == 'subprocess.TimeoutExpired'
+                          for handler in node.handlers)]
+        program = compile(ast.Module([scope], []), 'PY_STARTUP_STRESS', 'exec')
+        first = subprocess.TimeoutExpired('fixture', 10)
+        process = mock.Mock(pid=123, returncode=None)
+        calls = mock.Mock()
+        calls.attach_mock(process.communicate, 'drain')
+        process.communicate.side_effect = [first, (None, b'rescued')]
+        calls.report.side_effect = BrokenPipeError(errno.EPIPE, 'private')
+        missing = mock.Mock()
+        missing.exists.return_value = False
+        missing.read_text.side_effect = FileNotFoundError()
+        namespace = dict(identity_observer=observer, process=process, subprocess=subprocess,
+                         os=SimpleNamespace(waitid=mock.Mock(return_value=None), P_PID=os.P_PID,
+                                            WEXITED=os.WEXITED, WNOHANG=os.WNOHANG, WNOWAIT=os.WNOWAIT,
+                                            readlink=mock.Mock(side_effect=FileNotFoundError())),
+                         pathlib=SimpleNamespace(Path=mock.Mock(return_value=missing)),
+                         signal=signal, json=json, time=time, print=calls.report,
+                         started=0, iteration=7, marker=missing, registration_gate=missing,
+                         signal_sent_gate=missing, unregistered_signal_gate=missing)
+        with (mock.patch.object(observer.os, 'waitid', calls.authority),
+              mock.patch.object(observer.os, 'killpg', calls.rescue)):
+            with self.assertRaisesRegex(AssertionError, 'iteration 7 timed out: rescued') as caught:
+                exec(program, namespace)
+        self.assertIs(caught.exception.__cause__, first)
+        self.assertEqual(calls.mock_calls, [
+            mock.call.drain(timeout=10), mock.call.report(mock.ANY, flush=True),
+            mock.call.authority(os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+            mock.call.rescue(123, signal.SIGKILL), mock.call.drain(timeout=5),
+        ])
+        self.assertEqual(json.loads(calls.report.call_args.args[0])['event'],
+                         'startup-timeout-before-rescue')
+        self.assertEqual(getattr(first, '__notes__', []), [
+            f'Runner fixture cleanup also failed (errno {errno.EPIPE}).',
+        ])
+
+        calls.reset_mock()
+        calls.authority.side_effect = ChildProcessError(errno.ECHILD, 'private')
+        initial = OSError(errno.EIO, 'primary')
+        process.communicate.side_effect = [initial, BrokenPipeError(errno.EPIPE, 'private')]
+        process.wait.side_effect = subprocess.TimeoutExpired('fixture', 5)
+        with (mock.patch.object(observer.os, 'waitid', calls.authority),
+              mock.patch.object(observer.os, 'killpg', calls.rescue)):
+            with self.assertRaises(OSError) as raised:
+                exec(program, namespace)
+        self.assertIs(raised.exception, initial)
+        calls.authority.assert_called_once_with(os.P_PID, 123, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        calls.rescue.assert_not_called()
+        process.kill.assert_not_called()
+        self.assertEqual(process.communicate.call_args_list,
+                         [mock.call(timeout=10), mock.call(timeout=5)])
+        process.wait.assert_called_once_with(timeout=5)
+        process.stderr.close.assert_called_once_with()
+        self.assertEqual(getattr(initial, '__notes__', []), [
+            f'Runner fixture cleanup also failed (errno {errno.ECHILD}).',
+            f'Runner fixture cleanup also failed (errno {errno.EPIPE}).',
+            'Runner fixture cleanup also failed.',
+        ])
 
     def test_runner_controller_cleanup_keeps_the_first_fault(self):
         source = (PROJECT / 'tests/test-runner-integration.sh').read_text(encoding='utf-8')

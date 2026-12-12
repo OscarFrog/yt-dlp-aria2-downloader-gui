@@ -3187,11 +3187,18 @@ available as bytes, the private controller may attach a public
 either stream contained the complete fixed success message. The note contains
 only that boolean. The failed census and the final scenario verdict remain open.
 
-An HLS capture-loop census refusal can carry a separate `hls_capture_loop`
+After a successful census, the per-group `QUIESCENT` request can still fail.
+A native refusal can carry a `quiescent_failure` note with the same six
+validated public fields as `snapshot_failure`. Require the query scope,
+the original errno and the requested leader identity on both coordinates
+before projecting the diagnostic. No PID, start tick or command is included. The refusal
+remains fatal even if the note cannot be recorded.
+
+An HLS capture-loop census or group check refusal can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
 according to whether the nominal SIGTERM call has returned at that iteration.
 This note identifies the controller step only. The original observation error
-and its six-field snapshot diagnostic remain authoritative. Other census sites
+and its available native diagnostic remain authoritative. Other sampling sites
 do not have this note.
 During SAMPLE or SAMPLE_RESULT, binding a new member of the trial cgroup uses
 the same original stat bytes and expected leader PID to distinguish a missing,

@@ -11,6 +11,7 @@ import os
 from functools import cache
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -482,13 +483,35 @@ def snapshot():
 
 
 def threads_are_quiescent(pid, row):
-    return _utility().request('QUIESCENT ' + _id(pid) + ' ' + _id(row['start']))
+    start = row['start']
+    command = 'QUIESCENT ' + _id(pid) + ' ' + _id(start)
+    try:
+        return _utility().request(command)
+    except ObservationError as first:
+        # A fresh group check can fail after a successful census. Report its
+        # operation without serializing the command or its private coordinates.
+        if first.origin == 'native' and first.detail is not None:
+            try:
+                detail = copy_identity_diagnostic(first.detail)
+                if (detail['complete'] and detail['errno'] == first.errno
+                        and (detail['phase'], detail['source']) == ('query', 'unknown')
+                        and tuple(detail[k] for k in _COORDINATES) == (pid, pid, start, start)):
+                    public = {k: detail[k] for k in _DETAILS}
+                    first.add_note(json.dumps({'quiescent_failure': public}, sort_keys=True,
+                                              separators=(',', ':')))
+            except BaseException:
+                pass
+        raise
 
 
 def _note_runner_cleanup_error(first, secondary, operation):
     number = secondary.errno if isinstance(secondary, OSError) else None
     detail = f' (errno {number})' if type(number) is int else ''
-    first.add_note(f'{operation} also failed{detail}.')
+    try:
+        first.add_note(f'{operation} also failed{detail}.')
+    except BaseException:
+        # Reporting a cleanup error must not prevent the next rescue step.
+        pass
 
 
 @contextmanager
@@ -501,6 +524,36 @@ def runner_fixture_cleanup():
         if first is None:
             raise
         _note_runner_cleanup_error(first, secondary, 'Runner fixture cleanup')
+
+
+def abort_runner_fixture_session(process):
+    """Rescue a private session as its sole reaper. Return drained stderr or None on failure."""
+    if process.returncode is not None:
+        return None
+    # start_new_session makes the child its own group leader. Keep it
+    # unreaped until signalling ends, including if it exited during capture.
+    owned = False
+    with runner_fixture_cleanup():
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise ChildProcessError(errno.ECHILD, 'Uncertain fixture child ownership')
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        owned = True
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    with runner_fixture_cleanup():
+        return process.communicate(timeout=5)[1]
+    with runner_fixture_cleanup():
+        if owned and process.returncode is None:
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            process.kill()
+    with runner_fixture_cleanup():
+        process.wait(timeout=5)
+    if process.stderr is not None:
+        with runner_fixture_cleanup():
+            process.stderr.close()
+    return None
 
 
 @contextmanager

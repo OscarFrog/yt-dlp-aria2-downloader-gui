@@ -211,52 +211,52 @@ with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(pref
         try:
             _, stderr = process.communicate(timeout=10)
         except subprocess.TimeoutExpired as error:
-            # Record the failure while the original Popen child still pins its
-            # private session. Observation precedes rescue and never reaps it.
-            observation = {
-                "event": "startup-timeout-before-rescue",
-                "iteration": iteration,
-                "monotonic_start_ns": started,
-                "monotonic_failure_ns": time.monotonic_ns(),
-                "registration_ready": registration_gate.exists(),
-                "sender_acknowledged": signal_sent_gate.exists(),
-                "handler_observed_unregistered": unregistered_signal_gate.exists(),
-                "processes": {},
-            }
-            try:
-                observed = os.waitid(os.P_PID, process.pid,
-                                     os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                observation["parent_waitable"] = (None if observed is None else
-                                                 {"code": observed.si_code, "status": observed.si_status})
-            except OSError as wait_error:
-                observation["parent_waitable"] = {"unavailable_errno": wait_error.errno}
-            pids = [process.pid]
-            try:
-                pids.append(int(marker.read_text(encoding="ascii").strip()))
-            except (OSError, ValueError):
-                pass
-            for pid in pids:
-                details = {}
-                for name in ("stat", "status", "wchan"):
-                    try:
-                        details[name] = pathlib.Path(f"/proc/{pid}/{name}").read_text()
-                    except OSError as read_error:
-                        details[name] = {"unavailable_errno": read_error.errno}
+            with identity_observer.runner_fixture_cleanup():
+                # Record the failure while the original Popen child still pins its
+                # private session. Observation precedes rescue and never reaps it.
+                observation = {
+                    "event": "startup-timeout-before-rescue",
+                    "iteration": iteration,
+                    "monotonic_start_ns": started,
+                    "monotonic_failure_ns": time.monotonic_ns(),
+                    "registration_ready": registration_gate.exists(),
+                    "sender_acknowledged": signal_sent_gate.exists(),
+                    "handler_observed_unregistered": unregistered_signal_gate.exists(),
+                    "processes": {},
+                }
                 try:
-                    details["stderr_descriptor"] = os.readlink(f"/proc/{pid}/fd/2")
-                except OSError as read_error:
-                    details["stderr_descriptor"] = {"unavailable_errno": read_error.errno}
-                observation["processes"][str(pid)] = details
-            print(json.dumps(observation, sort_keys=True), flush=True)
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            _, stderr = process.communicate()
+                    observed = os.waitid(os.P_PID, process.pid,
+                                         os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    observation["parent_waitable"] = (None if observed is None else
+                                                     {"code": observed.si_code, "status": observed.si_status})
+                except OSError as wait_error:
+                    observation["parent_waitable"] = {"unavailable_errno": wait_error.errno}
+                pids = [process.pid]
+                try:
+                    pids.append(int(marker.read_text(encoding="ascii").strip()))
+                except (OSError, ValueError):
+                    pass
+                for pid in pids:
+                    details = {}
+                    for name in ("stat", "status", "wchan"):
+                        try:
+                            details[name] = pathlib.Path(f"/proc/{pid}/{name}").read_text()
+                        except OSError as read_error:
+                            details[name] = {"unavailable_errno": read_error.errno}
+                    try:
+                        details["stderr_descriptor"] = os.readlink(f"/proc/{pid}/fd/2")
+                    except OSError as read_error:
+                        details["stderr_descriptor"] = {"unavailable_errno": read_error.errno}
+                    observation["processes"][str(pid)] = details
+                print(json.dumps(observation, sort_keys=True), flush=True)
+            stderr = identity_observer.abort_runner_fixture_session(process) or error.stderr or b""
             raise AssertionError(
                 f"startup signal iteration {iteration} timed out: "
                 f"{stderr.decode(errors='replace')}"
             ) from error
+        except BaseException:
+            identity_observer.abort_runner_fixture_session(process)
+            raise
         child_pid = 0
         if marker.exists():
             child_pid = int(marker.read_text(encoding="ascii").strip())
@@ -372,21 +372,26 @@ with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(pref
     marker = pathlib.Path(temp_dir) / "child.pid"
     fixture_env = os.environ.copy()
     fixture_env["YTDLP_ARIA2_TEST_CHILD_TOKEN"] = str(marker)
-    result = subprocess.run(
+    result = subprocess.Popen(
         ["bash", "-c", fixture, "bash", str(library), str(marker)],
         env=fixture_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        timeout=5,
-        check=False,
+        start_new_session=True,
     )
-    child_pid = int(marker.read_text(encoding="ascii").strip())
+    child_pid = 0
     try:
+        try:
+            _, stderr = result.communicate(timeout=5)
+        except BaseException:
+            identity_observer.abort_runner_fixture_session(result)
+            raise
+        child_pid = int(marker.read_text(encoding="ascii").strip())
         if result.returncode != 143:
             raise AssertionError(
                 "final-transition signal returned "
                 f"{result.returncode}, expected 143: "
-                f"{result.stderr.decode(errors='replace')}"
+                f"{stderr.decode(errors='replace')}"
             )
         if running(child_pid, marker):
             raise AssertionError(
@@ -394,7 +399,7 @@ with identity_observer.runner_fixture_directory(tempfile.TemporaryDirectory(pref
             )
     finally:
         with identity_observer.runner_fixture_cleanup():
-            if running(child_pid, marker):
+            if child_pid and running(child_pid, marker):
                 try:
                     os.kill(child_pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -526,6 +531,7 @@ assert_repeat_receipt() {
 test_parallel_repeat_runner() {
     local barrier_root="${TEST_RUNNER_LOG_DIR}/repeat-barrier"
     local test_locale label receipt french_decimal
+    local line child_order=''
 
     assert_status 64 'repeat runner rejects an invalid termination grace override' \
         env YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=0 \
@@ -603,17 +609,22 @@ test_parallel_repeat_runner() {
                 -e ${root}/started-3 ]]
             printf "child=%s/%s\n" "${iteration}" "${total}"
             [[ ${iteration} != 2 ]] || exit 17
+            [[ ${iteration} != 3 ]] || exit 29
         ' bash "${barrier_root}"
 
-    assert_text_contains "${ASSERT_STDOUT}" 'child=1/3' \
-        'repeat runner reports first child output'
-    assert_text_contains "${ASSERT_STDOUT}" 'child=2/3' \
-        'repeat runner reports failing child output'
-    assert_text_contains "${ASSERT_STDOUT}" 'child=3/3' \
-        'repeat runner reports last child output'
+    while IFS= read -r line; do
+        if [[ ${line} == child=* ]]; then
+            child_order+="${line}"$'\n'
+        fi
+    done <<<"${ASSERT_STDOUT}"
+    assert_equals $'child=1/3\nchild=2/3\nchild=3/3\n' "${child_order}" \
+        'repeat runner replays each child exactly once in numeric order'
     assert_text_contains "${ASSERT_STDERR}" \
         'Synthetic repeat 2/3: FAIL (status 17,' \
         'repeat runner reports the exact child failure'
+    assert_text_contains "${ASSERT_STDERR}" \
+        'Synthetic repeat 3/3: FAIL (status 29,' \
+        'the later failure is reported without replacing status 17'
 }
 
 test_repeat_report_preserves_child_failure() {
