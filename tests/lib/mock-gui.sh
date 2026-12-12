@@ -2335,15 +2335,22 @@ LOG_FILE="${TEMP_DIR}/live-download-log.fixture"
 LOG_TIMESTAMP=20260920-120000
 trap cleanup EXIT
 if [[ $3 == unconfirmed ]]; then
+    readonly LIVE_PRODUCER_PID=$4
     WORKER_PID=$4
     # A live producer models a bounded shutdown whose completion is unknown.
     # Only that outcome is injected: retention and cleanup are production code.
-    stop_worker() { return 1; }
+    stop_worker() {
+        [[ $# == 0 && ${WORKER_PID} == "${LIVE_PRODUCER_PID}" ]] || exit 70
+        printf 'worker\n' || exit 70
+        return 1
+    }
     show_diagnostic_dialog() {
         local validated=''
-        validated_retained_log_path validated
-        [[ $5 == "${validated}" ]]
-        printf '%s\n' "${validated}"
+        [[ $# == 5 && $1 == 'Download failed' && $2 == 'Worker shutdown remains unconfirmed.' &&
+            $3 == retained && -z $4 ]] || exit 70
+        validated_retained_log_path validated || exit 70
+        [[ $5 == "${validated}" ]] || exit 70
+        printf '%s\0' "${validated}" || exit 70
     }
     show_error_with_log 'Download failed' 'Worker shutdown remains unconfirmed.'
     printf 'LATE_GUI_CAPTURE\n' >"${TEMP_DIR}/late-monitor.stderr"
@@ -2363,19 +2370,25 @@ with open(sys.argv[1], "a", encoding="utf-8") as live_log:
     live_log.flush()
     print("ready", flush=True)
     for command in sys.stdin:
-        if command.strip() == "stop":
+        if command.startswith("stop "):
+            print("stopped " + command[5:], end="", flush=True)
             break
+        if command != "append\n":
+            raise SystemExit(64)
         live_log.write("LATE_PRODUCER_DIAGNOSTIC\n")
         live_log.flush()
         print("appended", flush=True)
 '''
 
 
-def expect_producer_ack(producer, expected):
+def expect_producer_ack(child, expected):
+    """Read one bounded acknowledgement without consuming the next one."""
     # This producer publishes one ASCII token and LF per command. Leave any
     # following line for the next acknowledgement and bound the whole record.
     remaining = (expected + "\n").encode("ascii")
-    descriptor = producer.stdout.fileno()
+    if child.stdout is None:
+        raise AssertionError("Live diagnostic producer has no acknowledgement channel")
+    descriptor = child.stdout.fileno()
     deadline = time.monotonic() + 5
     reason = "deadline expired"
     while remaining:
@@ -2397,6 +2410,35 @@ def expect_producer_ack(producer, expected):
         raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}: {reason}")
 
 
+def finish_live_session(child, script, case_root, private_session):
+    # A queued acknowledgement cannot answer a fresh stop command.
+    """Require the producer to acknowledge stop and collect it before confirmed cleanup."""
+    problems = []
+    try:
+        try:
+            token = os.urandom(16).hex().encode("ascii")
+            output, errors = child.communicate(input=b"stop " + token + b"\n", timeout=5)
+            if child.returncode != 0 or output != b"stopped " + token + b"\n" or errors:
+                problems.append(f"unexpected producer shutdown (status {child.returncode})")
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            problems.append(f"forced producer shutdown after {type(failure).__name__}")
+            child.kill()
+            child.communicate(timeout=5)
+        cleanup_result = subprocess.run(
+            ["bash", "-c", fixture, "bash", str(script), str(case_root), "confirmed"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        if cleanup_result.returncode != 0 or os.path.lexists(private_session):
+            problems.append("confirmed GUI shutdown did not clean its private session")
+    except (OSError, subprocess.SubprocessError) as failure:
+        problems.append(f"cleanup incomplete ({type(failure).__name__})")
+    if problems:
+        raise AssertionError(", ".join(problems))
+
+
 with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as directory:
     root = pathlib.Path(directory)
     functions = root / "functions.sh"
@@ -2413,7 +2455,6 @@ with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as dir
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
     try:
         expect_producer_ack(producer, "ready")
@@ -2422,68 +2463,68 @@ with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as dir
              "unconfirmed", str(producer.pid)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             timeout=10,
             check=False,
         )
         if result.returncode != 7:
-            raise AssertionError(
-                f"Unconfirmed GUI cleanup returned {result.returncode}: {result.stderr}"
-            )
-        if "preserving active private GUI temporary files" not in result.stderr:
+            raise AssertionError(f"Unconfirmed GUI cleanup returned {result.returncode}")
+        if b"preserving active private GUI temporary files" not in result.stderr:
             raise AssertionError("GUI cleanup did not report unconfirmed shutdown")
-        retained = pathlib.Path(result.stdout.strip())
-        if retained.parent != state or retained == live_log:
-            raise AssertionError(f"GUI diagnostic did not use a retained snapshot: {retained}")
+        path_bytes, separator, events = result.stdout.partition(b"\0")
+        if not separator or events != b"worker\n":
+            raise AssertionError("GUI diagnostic path or shutdown receipt was missing or malformed")
+        retained = pathlib.Path(os.fsdecode(path_bytes))
+        if retained.parent != state or retained == live_log or os.fsencode(retained) != path_bytes:
+            raise AssertionError("GUI diagnostic did not use a retained snapshot")
         metadata = retained.lstat()
         if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
             raise AssertionError("Retained diagnostic snapshot is not a private regular file")
         if metadata.st_uid != os.geteuid():
             raise AssertionError("Retained diagnostic snapshot has an unexpected owner")
-        payload = retained.read_text(encoding="utf-8")
-        if "INITIAL_DIAGNOSTIC" not in payload or "[REDACTED_URL]" not in payload:
-            raise AssertionError("Retained snapshot lost its useful sanitized diagnostic")
-        if "secret.example" in payload or "LIVE_SECRET" in payload:
+        payload = retained.read_bytes()
+        if b"secret.example" in payload or b"LIVE_SECRET" in payload:
             raise AssertionError("Retained snapshot exposed a live diagnostic secret")
+        rule = b"=" * 60
+        expected_snapshot = b"\n".join((
+            b"INITIAL_DIAGNOSTIC [REDACTED_URL]", b"", rule, b"Diagnostic log information", rule,
+            b"Log file name: " + os.fsencode(retained.name),
+            b"Log full path: " + path_bytes, rule, b"",
+        ))
+        if payload != expected_snapshot:
+            raise AssertionError("Snapshot did not isolate the initial sanitized diagnostic")
         if not session.is_dir() or producer.poll() is not None:
             raise AssertionError("Unconfirmed cleanup did not preserve the active session")
-        producer.stdin.write("append\n")
+        if producer.stdin is None:
+            raise AssertionError("Live diagnostic producer has no command channel")
+        producer.stdin.write(b"append\n")
         producer.stdin.flush()
         expect_producer_ack(producer, "appended")
-        if not live_log.is_file():
+        if live_log.is_symlink() or not live_log.is_file():
             raise AssertionError(
                 "Retention unlinked the live GUI log while its producer was still alive; "
                 "the later diagnostic is no longer recoverable by its session path"
             )
         if (live_log.stat().st_dev, live_log.stat().st_ino) != live_identity:
             raise AssertionError("Retention replaced the active diagnostic inode")
-        live_payload = live_log.read_text(encoding="utf-8")
-        if "LATE_PRODUCER_DIAGNOSTIC" not in live_payload:
-            raise AssertionError("The preserved live log lost the producer's later diagnostic")
-        if "LATE_GUI_CAPTURE" not in live_payload:
-            raise AssertionError("The preserved live log lost a later GUI diagnostic capture")
-        if retained.read_text(encoding="utf-8") != payload:
+        expected_live = (
+            b"INITIAL_DIAGNOSTIC https://secret.example/video?token=LIVE_SECRET\n"
+            b"\nLate monitor diagnostic\nLATE_GUI_CAPTURE\n\nLATE_PRODUCER_DIAGNOSTIC\n"
+        )
+        if live_log.read_bytes() != expected_live:
+            raise AssertionError("The live log lost or reordered a diagnostic")
+        if retained.read_bytes() != payload:
             raise AssertionError("The live producer changed the retained point-in-time snapshot")
     finally:
+        primary = sys.exception()
         try:
-            producer.communicate(input="stop\n" if producer.poll() is None else None, timeout=5)
-        except subprocess.TimeoutExpired:
-            producer.kill()
-            producer.communicate(timeout=5)
-        cleanup_result = subprocess.run(
-            ["bash", "-c", fixture, "bash", str(functions), str(root), "confirmed"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if cleanup_result.returncode != 0 or session.exists():
-            raise AssertionError(
-                "Confirmed GUI shutdown did not clean its private session: "
-                + cleanup_result.stderr
-            )
-    if not retained.is_file() or retained.read_text(encoding="utf-8") != payload:
+            finish_live_session(producer, functions, root, session)
+        except (OSError, subprocess.SubprocessError, AssertionError) as failure:
+            if primary is None:
+                raise
+            # Keep the first verdict and avoid disclosing captured output or the command.
+            detail = str(failure) if isinstance(failure, AssertionError) else type(failure).__name__
+            primary.add_note(f"Secondary live-log cleanup failure: {detail}")
+    if retained.is_symlink() or not retained.is_file() or retained.read_bytes() != payload:
         raise AssertionError("Normal GUI cleanup removed or changed the retained snapshot")
 PY_LIVE_LOG_RETENTION
 }
