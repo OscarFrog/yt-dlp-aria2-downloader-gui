@@ -1146,7 +1146,7 @@ shopt -u nocasematch
 if (($# != 1)) || [[ $1 != --version ]]; then
     exit 64
 fi
-[[ ${LC_ALL:-} == C ]] || { printf 'salida Deno localizada\n'; exit 65; }
+[[ ${LC_ALL:-} == C ]] || { (printf 'salida Deno localizada\n') || :; exit 65; }
 printf 'deno %s (stable, release, x86_64-unknown-linux-gnu)\n' \
     "${MOCK_DENO_VERSION:-2.3.0}"
 printf 'v8 0.0.0\n'
@@ -1179,17 +1179,17 @@ if [[ ${MOCK_LONG_FFMPEG:-0} == 1 ]]; then
     done
 fi
 if [[ ${MOCK_FFMPEG_EXIT_STATUS:-0} != 0 ]]; then
-    printf 'Simulated FFmpeg remux failure.\n' >&2
+    (printf 'Simulated FFmpeg remux failure.\n' >&2) || :
     exit "${MOCK_FFMPEG_EXIT_STATUS}"
 fi
 output_path=${!#}
 if [[ -z ${output_path} || ${output_path} != /* || ${output_path} == -* ]]; then
-    printf 'Invalid FFmpeg mock output path: %s\n' "${output_path}" >&2
+    (printf 'Invalid FFmpeg mock output path: %s\n' "${output_path}" >&2) || :
     exit 64
 fi
 output_parent=${output_path%/*}
 [[ -d ${output_parent} ]] || {
-    printf 'FFmpeg mock output directory is absent: %s\n' "${output_parent}" >&2
+    (printf 'FFmpeg mock output directory is absent: %s\n' "${output_parent}" >&2) || :
     exit 64
 }
 printf '%s\n' 'mock remuxed media payload' >"${output_path}"

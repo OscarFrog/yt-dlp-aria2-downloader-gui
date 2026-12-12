@@ -526,12 +526,17 @@ class CatalogueTests(unittest.TestCase):
     def test_exact_uri_with_different_headers_does_not_prove_alias(self):
         item = copy.deepcopy(self.plan["subtitles"]["fr"][0])
         item.update(language="fr", http_headers={"X-Test-Scope": "other"})
+        expected_url = item["url"]
         # The raw-only branch preserves both requests and their credentials.
         for source in self.plan["formats"]:
             source.pop("manifest_url", None)
         self.plan["subtitles"] = {"fr": [self.plan["subtitles"]["fr"][0], item]}
         catalogue = self.catalogue()
-        self.assertEqual(len(catalogue["subtitles"]), 2)
+        sources = [catalogue["_private"]["subtitles"][row["id"]]["source"] for row in catalogue["subtitles"]]
+        requests = [(source["url"], source["http_headers"]) for source in sources]
+        self.assertEqual(len(requests), 2)
+        self.assertTrue((expected_url, {}) in requests and (expected_url, {"X-Test-Scope": "other"}) in requests,
+                        "Expected both subtitle requests with their original header scopes")
         self.assertEqual(self.fetch.calls, [])
 
     def test_quarantine_cli_diagnostic_is_bounded_and_does_not_expose_sources(self):
@@ -1208,10 +1213,14 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(len(catalogue["_private"]["excluded"]), 2)
 
     def test_ambiguous_ordinary_audio_mixes_remain_distinct(self):
+        original = next(item["format_id"] for item in self.plan["formats"] if item.get("language") == "fr")
         self.add_audio("français (mix cinéma)", "tv.arte.audio.version.vf-fra", "cinema")
         catalogue = self.catalogue()
         french = [item for item in catalogue["audio"] if item["language"] == "fr"]
         self.assertEqual(len(french), 2)
+        formats = {catalogue["_private"]["audio"][row["id"]]["source"]["format_id"] for row in french}
+        self.assertTrue(formats == {original, "VF-audio-cinema"}, "Expected a distinct choice for each French mix")
+        self.assertEqual(len({item["label"] for item in french}), 2, "French mixes need distinct visible labels")
         self.assertTrue(all("variant" in item["label"] for item in french))
 
     def test_explicit_hearing_role_metadata(self):

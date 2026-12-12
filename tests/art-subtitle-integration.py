@@ -316,7 +316,8 @@ class ParserTests(unittest.TestCase):
         second = copy.deepcopy(first)
         first["cues"][0]["id"] = "speaker-one"
         second["cues"][0]["id"] = "speaker-two"
-        self.assertEqual(len(SUBS.normalize_fragments([first, second])[0]), 2)
+        cues, _timeline = SUBS.normalize_fragments([first, second])
+        self.assertCountEqual([cue["id"] for cue in cues], ["speaker-one", "speaker-two"])
 
     def test_boundary_dedup_preserves_occurrence_multiplicity(self):
         first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000"))

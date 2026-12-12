@@ -8,6 +8,7 @@ No argument or environment contents are retained in evidence or diagnostics.
 
 import ctypes
 from contextlib import contextmanager
+import errno
 import importlib.util
 import json
 import os
@@ -373,7 +374,19 @@ class CancellationWitness:
             raise AssertionError('HLS cancellation did not preserve status 143')
         success_message = b'Download completed successfully.'
         try:
-            quiet = self.quiescent()
+            # One bound consumer that has not exited already disproves completion.
+            # Rescue still takes the full census, including adopted descendants.
+            descriptor = self.descriptors.get(self.consumer)
+            consumer_pending = False
+            if descriptor is not None:
+                poller = select.poll()
+                poller.register(descriptor, select.POLLIN)
+                events = poller.poll(0)
+                if events and events not in ([(descriptor, select.POLLIN)],
+                                             [(descriptor, select.POLLIN | select.POLLHUP)]):
+                    raise observer.ObservationError(errno.EIO, origin='consumer-pidfd')
+                consumer_pending = not events
+            quiet = not consumer_pending and self.quiescent()
         except observer.ObservationError as first:
             # communicate already delivered both streams. Retain the native refusal
             # while reporting only whether either captured stream contained the marker.

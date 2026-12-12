@@ -455,8 +455,8 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                     ('post-processing progress', ('--skip-download',), b'YTDLP_POSTPROCESS|', '.postprocess-ready'))
         self.check_mock_marker_timeouts('YTDLP', branches)
 
-    def test_mock_aria2_preserves_explicit_refusals_when_reporting_fails(self):
-        command = self.mock_downloader_command('ARIA2')
+    def test_mock_tools_preserve_explicit_refusals_when_reporting_fails(self):
+        commands = {name: self.mock_downloader_command(name) for name in ('ARIA2', 'DENO', 'FFMPEG')}
         plan = self.tmp / 'aria2.input'
         plan.touch()
         cookie = self.tmp / 'cookies.txt'
@@ -464,29 +464,35 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         plan_arg, cookie_arg = f'--input-file={plan}', f'--load-cookies={cookie}'
         # Each control reaches a distinct explicit refusal before the broken-stream variants.
         cases = (
-            ('version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
-            ('help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
-            ('injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
-            ('input', ['--fixture'], 64, 'stderr', b'Unexpected aria2c mock invocation: missing input file.'),
-            ('cookie', [plan_arg], 69, 'stderr', b'Missing or unsafe private aria2 cookie file.'),
-            ('mode', [plan_arg, cookie_arg], 69, 'stderr', b'Unsafe private aria2 cookie-file mode: 644'),
-            ('dir', [plan_arg, cookie_arg], 64, 'stderr', b'Unexpected aria2c mock invocation: missing download directory.'),
-            ('pin', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot hold the private aria2 replacement.'),
-            ('record', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot record the private aria2 replacement identity.'),
+            ('ARIA2', 'version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
+            ('ARIA2', 'help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
+            ('ARIA2', 'injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
+            ('ARIA2', 'input', ['--fixture'], 64, 'stderr', b'Unexpected aria2c mock invocation: missing input file.'),
+            ('ARIA2', 'cookie', [plan_arg], 69, 'stderr', b'Missing or unsafe private aria2 cookie file.'),
+            ('ARIA2', 'mode', [plan_arg, cookie_arg], 69, 'stderr', b'Unsafe private aria2 cookie-file mode: 644'),
+            ('ARIA2', 'dir', [plan_arg, cookie_arg], 64, 'stderr', b'Unexpected aria2c mock invocation: missing download directory.'),
+            ('ARIA2', 'pin', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot hold the private aria2 replacement.'),
+            ('ARIA2', 'record', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot record the private aria2 replacement identity.'),
+            ('DENO', 'locale', ['--version'], 65, 'stdout', b'salida Deno localizada'),
+            ('FFMPEG', 'injected', ['--fixture'], 29, 'stderr', b'Simulated FFmpeg remux failure.'),
+            ('FFMPEG', 'relative', ['relative.mkv'], 64, 'stderr', b'Invalid FFmpeg mock output path: relative.mkv'),
+            ('FFMPEG', 'parent', [str(self.tmp / 'absent/out.mkv')], 64, 'stderr',
+             b'FFmpeg mock output directory is absent: ' + os.fsencode(self.tmp / 'absent')),
         )
         reader, writer = os.pipe()
         self.addCleanup(os.close, writer)
         os.close(reader)
         with open('/dev/full', 'wb', buffering=0) as full:
-            for case, args, expected, stream, message in cases:
+            for tool, case, args, expected, stream, message in cases:
+                command = commands[tool]
                 cookie.chmod(0o644 if case == 'mode' else 0o600)
                 env = dict(PATH=os.defpath, LC_ALL='C.UTF-8' if stream == 'stdout' else 'C',
                            MOCK_ARIA2_ARG_LOG=str(self.tmp / 'args'))
                 if case == 'injected':
-                    env['MOCK_ARIA2_EXIT_STATUS'] = str(expected)
+                    env[f'MOCK_{tool}_EXIT_STATUS'] = str(expected)
                 nominal = None
                 for sink, handle in (('normal', subprocess.PIPE), ('full', full), ('broken', writer)):
-                    with self.subTest(case=case, sink=sink), tempfile.TemporaryFile(dir=self.tmp) as trace:
+                    with self.subTest(tool=tool, case=case, sink=sink), tempfile.TemporaryFile(dir=self.tmp) as trace:
                         if case in ('pin', 'record'):
                             identity = self.tmp / f'{case}-{sink}'
                             held = identity.with_suffix('.aria2.input')
@@ -506,7 +512,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                                 pass_fds=(trace.fileno(),))
                         trace.seek(0)
                         reached = [line.lstrip(b'+') for line in trace if line.lstrip(b'+').startswith(b' printf ')]
-                        self.assertTrue(reached, 'aria2 mock did not attempt to report its refusal')
+                        self.assertTrue(reached, 'tool mock did not attempt to report its refusal')
                         # Only the record case includes a runtime inode in the preceding printf.
                         compared = reached[-1:] if case == 'record' else reached
                         self.assertEqual(result.returncode, expected)
@@ -518,17 +524,20 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                         elif case == 'record':
                             self.assertTrue(plan.samefile(held))
                             self.assertEqual(plan.read_bytes(), b'foreign aria2 input replacement\n')
+                        if tool == 'FFMPEG':
+                            self.assertFalse((self.tmp / 'relative.mkv').exists())
+                            self.assertFalse((self.tmp / 'absent').exists())
                         intact = result.stderr if stream == 'stdout' else result.stdout
-                        self.assertFalse(message in intact, 'aria2 mock leaked its refusal to the other stream')
+                        self.assertFalse(message in intact, 'tool mock leaked its refusal to the other stream')
                         if sink == 'normal':
                             self.assertTrue(getattr(result, stream) == message + b'\n',
-                                            'aria2 mock did not report the expected refusal')
+                                            'tool mock did not report the expected refusal')
                             if case not in ('pin', 'record'):
-                                self.assertTrue(intact == b'', 'aria2 mock reported data on the wrong stream')
+                                self.assertTrue(intact == b'', 'tool mock reported data on the wrong stream')
                             nominal = compared
                         else:
                             self.assertTrue(nominal is not None and compared == nominal,
-                                            'aria2 mock took a different diagnostic path')
+                                            'tool mock took a different diagnostic path')
 
     def test_mock_aria2_timeout_preserves_its_status_when_stderr_fails(self):
         plan = self.tmp / 'aria2.input'

@@ -506,6 +506,7 @@ class ObservationFailureTests(unittest.TestCase):
                 witness.completed = False
                 witness.consumer = (72, 4)
                 witness.descendants_at_signal = (witness.consumer,)
+                witness.descriptors = {}
                 witness.quiescent = mock.Mock(return_value=True)
                 witness.result = root / 'result'
                 witness.output = root / 'output'
@@ -866,6 +867,78 @@ class ObservationFailureTests(unittest.TestCase):
         snapshot.assert_called_once_with()
         self.assertFalse(getattr(unrelated, '__notes__', []))
 
+    def test_hls_completion_checks_only_the_bound_consumer_before_the_census(self):
+        module = ProcessTests.hls_witness_module()
+        self.addCleanup(module.observer.close_utilities)
+        witness = object.__new__(module.CancellationWitness)
+        witness.completed = False
+        fault = module.observer.ObservationError(errno.EIO, origin='native')
+        witness.sample = mock.Mock(side_effect=fault)
+        engine = SimpleNamespace(returncode=143)
+        script = "import sys; sys.exit(sys.stdin.buffer.read(1) != b'X')"
+        with subprocess.Popen([sys.executable, '-I', '-c', script], stdin=subprocess.PIPE) as child:
+            row = module.identity(child.pid)
+            self.assertIsNotNone(row)
+            consumer = child.pid, row['start']
+            witness.descendants_at_signal = (consumer,)
+            descriptor = os.pidfd_open(child.pid)
+            self.addCleanup(os.close, descriptor)
+            witness.descriptors = {consumer: descriptor}
+            witness.consumer = child.pid, row['start'] + 1
+            with self.assertRaises(module.observer.ObservationError) as first:
+                witness.verify_completed(engine, b'', b'')
+            self.assertIs(first.exception, fault)
+            witness.sample.assert_called_once_with()
+            witness.sample.reset_mock()
+            witness.consumer = consumer
+            with self.assertRaisesRegex(AssertionError, '^HLS cancellation left an active or uncertain consumer$'):
+                witness.verify_completed(engine, b'', b'')
+            witness.sample.assert_not_called()
+            self.assertIsNone(child.poll())
+            self.assertFalse(witness.completed)
+            # Rescue must still discover other descendants even while this one is alive.
+            with self.assertRaises(module.observer.ObservationError) as rescue:
+                witness.quiescent()
+            self.assertIs(rescue.exception, fault)
+            witness.sample.assert_called_once_with()
+            witness.sample.reset_mock()
+            child.communicate(input=b'X', timeout=3)
+            self.assertEqual(child.returncode, 0)
+            with self.assertRaises(module.observer.ObservationError) as terminal:
+                witness.verify_completed(engine, b'', b'')
+            self.assertIs(terminal.exception, fault)
+            witness.sample.assert_called_once_with()
+            self.assertFalse(witness.completed)
+
+    def test_hls_invalid_consumer_poll_cannot_be_replaced_by_a_later_exit(self):
+        module = ProcessTests.hls_witness_module()
+        self.addCleanup(module.observer.close_utilities)
+        descriptor = 18
+        engine = SimpleNamespace(returncode=143)
+        with tempfile.TemporaryDirectory() as directory:
+            for event in ((descriptor, select.POLLNVAL), (descriptor, select.POLLHUP),
+                          (descriptor, select.POLLERR | select.POLLIN), (descriptor + 1, select.POLLIN)):
+                with (self.subTest(event=event), mock.patch.object(module.select, 'poll') as poll,
+                      mock.patch.object(module, 'identity', return_value=None)):
+                    witness = object.__new__(module.CancellationWitness)
+                    witness.completed = False
+                    witness.consumer = (321, 87)
+                    witness.descendants_at_signal = (witness.consumer,)
+                    witness.descriptors = {witness.consumer: descriptor}
+                    witness.output = Path(directory)
+                    witness.result = witness.output / 'result'
+                    witness.records = {witness.consumer: {}}
+                    witness.sample = mock.Mock(return_value={})
+                    poll.return_value.poll.side_effect = [[event], [(descriptor, select.POLLIN)]]
+                    with self.assertRaises(module.observer.ObservationError) as caught:
+                        witness.verify_completed(engine, b'', b'')
+                    self.assertEqual(caught.exception.errno, errno.EIO)
+                    self.assertEqual(caught.exception.origin, 'consumer-pidfd')
+                    poll.return_value.register.assert_called_once_with(descriptor, select.POLLIN)
+                    poll.return_value.poll.assert_called_once_with(0)
+                    witness.sample.assert_not_called()
+                    self.assertFalse(witness.completed)
+
     def test_hls_final_descendant_verdict_requires_an_observed_identity(self):
         module = ProcessTests.hls_witness_module()
         pid, start, descriptor = 321, 87, 18
@@ -908,7 +981,8 @@ class ObservationFailureTests(unittest.TestCase):
                 witness.descriptors = {witness.consumer: descriptor}
                 witness.sample = mock.Mock(side_effect=[{}, {}])
                 poller = mock.Mock()
-                poller.poll.return_value = [(descriptor, select.POLLIN)]
+                terminal_mask = select.POLLIN | select.POLLHUP if case == 'absent' else select.POLLIN
+                poller.poll.return_value = [(descriptor, terminal_mask)]
                 thread_error = OSError(errno.EIO, 'fixture thread observation failed')
                 failed = case not in ('absent', 'reused', 'quiescent')
                 with (mock.patch.object(module.select, 'poll', return_value=poller),
@@ -926,8 +1000,8 @@ class ObservationFailureTests(unittest.TestCase):
                     else:
                         witness.verify_completed(engine, b'', b'')
                 self.assertEqual(witness.sample.call_count, 2)
-                poller.register.assert_called_once_with(descriptor, select.POLLIN)
-                poller.poll.assert_called_once_with(0)
+                self.assertEqual(poller.register.call_args_list, [mock.call(descriptor, select.POLLIN)] * 2)
+                self.assertEqual(poller.poll.call_args_list, [mock.call(0)] * 2)
                 read.assert_called_once_with(Path(f'/proc/{pid}/stat'))
                 if case in ('quiescent', 'survived', 'zombie-live-thread', 'thread-error'):
                     quiet.assert_called_once_with(pid, reply)
@@ -5733,7 +5807,7 @@ while True: signal.pause()
                 fault = module.observer.ObservationError(errno.EIO, origin='native')
                 fault.add_note('original observation')
                 census = mock.Mock(side_effect=fault)
-                witness = SimpleNamespace(consumer=(17, 1), descendants_at_signal=((17, 1),),
+                witness = SimpleNamespace(consumer=(17, 1), descendants_at_signal=((17, 1),), descriptors={},
                                           completed=False, quiescent=census, output=output,
                                           result=output / 'result')
                 with self.assertRaises(module.observer.ObservationError) as first:
