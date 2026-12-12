@@ -57,6 +57,13 @@ evidence. For a small edit the diff and its focused check usually suffice.
   review, argument binding, behavior and observed execution distinct.
 - Work in bounded batches. Within the assigned scope, prioritize shared
   functions with many open callers and failures that affect test verdicts.
+  Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)
+  when a verified register is available. Start with compact counts, then
+  retrieve the IDs for the selected groups. Reconcile each spelling with
+  its actual targets. Keep auxiliary records and unresolved evidence in
+  the review. On a fresh checkout, use the source scan before assigning
+  priorities. Keep detailed exports and logs private and share only relevant
+  excerpts, source identities and evidence references with other agents.
   At each checkpoint, record the candidate, decisions, remaining IDs and next
   step so another session can resume directly.
 - Give parallel agents distinct open items and a concrete deliverable. Use
@@ -70,7 +77,8 @@ evidence. For a small edit the diff and its focused check usually suffice.
   failures and state what a retry will establish.
 - Group related, reviewed changes before expensive qualification and an
   authorized push. Follow CI by run ID using completion notifications or spaced
-  checks. Required stress repetitions, independent review, graphical campaign
+  checks. Check the first failing dependency of an aggregate before retrying
+  its workers. Required stress repetitions, independent review, graphical campaign
   evidence and protected PR checks remain part of the task. Record any gap.
 
 ## Project map and sources of truth

@@ -232,6 +232,49 @@ Explicit returns, raises and yields have positions. Implicit exits, exceptions
 from callees, dynamic dispatch, shell fragments in strings and runtime values
 require separate evidence.
 
+### Prioritize pending call sites
+
+The tracked collectors run on a fresh checkout. Start with the
+[incremental source review](#incremental-source-review) when no local register
+is available. A scan describes syntax. The audit's frozen SQLite register
+and reviewed decisions are separate private inputs. Obtain their trusted
+digests from the reviewer before continuing another agent's batch.
+
+Use the [register query](#query-a-local-contract-register) with `--queue N`
+to rank ordinary sites by language and textual spelling. Choose 1 to 256
+groups. For example, with a register covering both selected files, run
+
+```bash
+python3 -IB scripts/review-contracts.py query --register "$register" --sha256 "$digest" \
+    --commit "$commit" --tree "$tree" --queue 10 -- \
+    tests/fixture-safety-integration.py tests/hls-cancellation-witness.py
+```
+
+By default all selected ordinary sites are pending. Add `--details` to this
+queue to include the pending IDs for the displayed groups. Use `query --details`
+without a queue once per batch to look up full records locally. Totals cover
+the selection even when the display is limited. Ties use language and spelling
+in Unicode code point order. Auxiliary sites remain in the file counts and
+need separate review. Check receiver, scope, dispatch and injection before
+sharing any evidence across a group.
+
+To resume, add both `--decisions "$ledger"` and
+`--decisions-sha256 "$ledger_digest"` before `--`. The UTF-8 JSON object
+contains exactly `schema` (integer 1), `commit`, `tree`, `register_sha256`
+from this query and `sites`. Each key in `sites` is a selected ordinary site ID.
+Its value contains exactly the three booleans `target`, `binding`, `behavior`
+and a nonempty string `evidence` locating the reviewed proof. Supply only
+decisions whose dependencies and error paths still match. Set an unresolved
+axis to false. Omit a disputed decision to keep the site pending. Combine
+axes only when the evidence covers the same site and contract together.
+
+Only three true flags remove an ID from the queue. The reader validates the
+ledger identity and structure. The reviewer verifies the cited evidence.
+Keep execution observations, closed declarations and unresolved risks in the
+register. A digest mismatch, duplicate key, malformed decision or ID outside
+the selected ordinary sites rejects the entire query. Review changes newer
+than the register separately before carrying any credit to a new tree.
+
 ### Incremental source review
 
 Run the reviewed tool from the checkout containing the sources to inspect.
@@ -475,6 +518,10 @@ full suite therefore does not imply a Ruff pass. Record the native runtime and p
 ### Python quality audit
 
 For everyday changes, select checks for the contracts and callers affected.
+On Fedora, verify the selected environment includes both pure Python and
+platform-specific packages (`lib` and `lib64`). Check the tool's actual
+result and diagnostics. A missing dependency can interrupt analysis after
+the tool has already reported findings.
 For a full Python quality audit, run the nine tools below on Fedora 45 x86_64
 with native Python 3.15. Start from the tracked `PYTHON_FILES` inventory in
 `tests/lib/project-files.sh` and reconcile it with the tracked paths reported

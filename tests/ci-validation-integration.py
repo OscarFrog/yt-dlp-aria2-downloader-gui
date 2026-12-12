@@ -3995,13 +3995,87 @@ class ContractRegisterTests(unittest.TestCase):
             db.commit()
         self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
 
-    def invoke(self, *files, digest=None, tree=TREE, details=False):
+    def invoke(self, *files, digest=None, tree=TREE, details=False, options=()):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
                    "--register", str(self.database), "--sha256", digest or self.digest,
                    "--commit", HEAD, "--tree", tree]
         if details:
             command.append("--details")
-        return subprocess.run([*command, "--", *files], capture_output=True, timeout=10)
+        return subprocess.run([*command, *options, "--", *files], capture_output=True, timeout=10)
+
+    def test_queue_ranks_distinct_ordinary_sites_and_keeps_partial_decisions(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("t.py", "extra", "t.py-d", "Python", "call", 3, 1, "same",
+                        '[]', None, None, 0, 1))
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        names = ("é.rs", "t.sh", "t.py")
+        initial = self.invoke(*names, options=("--queue", "1"))
+        self.assertEqual((initial.returncode, initial.stderr), (0, b""))
+        report = json.loads(initial.stdout)
+        self.assertIsNone(report["decisions_sha256"])
+        self.assertEqual(report["queue"], {
+            "ordinary_sites": 4, "reported_reviewed": 0, "remaining": 4, "group_count": 3,
+            "groups": [{"language": "Python", "spelling": "same", "remaining": 2,
+                        "first": {"id": "t.py-s", "file": "t.py", "line": 2, "column": 1}}],
+        })
+        ledger = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:42")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": complete, "extra": dict(complete, behavior=False)},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke(*reversed(names), details=True,
+                             options=("--queue", "3", "--decisions", str(ledger), "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["decisions_sha256"], digest)
+        queue = report["queue"]
+        self.assertEqual((queue["reported_reviewed"], queue["remaining"]), (1, 3))
+        self.assertEqual([(group["language"], group["ids"]) for group in queue["groups"]],
+                         [("Bash", ["t.sh-s"]), ("Python", ["extra"]), ("Rust", ["é.rs-s"])])
+        self.assertEqual(report["files"]["t.py"], {"ordinary_sites": 2, "auxiliary_sites": 1,
+                                                  "indexed_declarations": 1, "additional_declarations": 0})
+        self.assertNotIn(b"needle", result.stdout)
+
+    def test_queue_refuses_unbound_or_ambiguous_decisions_without_output(self):
+        path = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:1")
+        ledger = dict(schema=1, commit=HEAD, tree=TREE, register_sha256=self.digest, sites={"t.py-s": complete})
+        for change, reason in (
+            (dict(commit=OTHER), b"decision identity mismatch"),
+            (dict(tree=OTHER), b"decision identity mismatch"),
+            (dict(register_sha256="b" * 64), b"decision identity mismatch"),
+            (dict(schema=True), b"decision identity mismatch"),
+            (dict(sites={"t.sh-s": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"helper": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"t.py-s": dict(complete, target=1)}), b"invalid site decision"),
+            (dict(sites={"t.py-s": dict(complete, evidence=" ")}), b"invalid site decision"),
+        ):
+            with self.subTest(change=change):
+                path.write_bytes(json.dumps({**ledger, **change}).encode())
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(path),
+                                                      "--decisions-sha256", digest))
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
+        path.write_bytes(b'{"sites":{},"sites":{}}')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        for options, reason in (
+            (("--queue", "0"), b"queue size"),
+            (("--queue", "257"), b"queue size"),
+            (("--decisions", str(path)), b"decisions require a queue"),
+            (("--queue", "1", "--decisions", str(path)), b"supply decisions"),
+            (("--queue", "1", "--decisions-sha256", digest), b"supply decisions"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", "0" * 64), b"decision digest"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", digest), b"duplicate key"),
+        ):
+            with self.subTest(options=options):
+                result = self.invoke("t.py", options=options)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
 
     def test_batch_keeps_sites_separate_and_excludes_retired_rows(self):
         names = ("t.py", "é.rs", "t.sh")
@@ -4025,6 +4099,22 @@ class ContractRegisterTests(unittest.TestCase):
                                                             ["needle"], "return", None))
         self.assertEqual([x["compte"] for x in report["files"]["é.rs"]["declarations"]], [1, 0])
         self.assertEqual([x["auxiliaire"] for x in report["files"]["t.py"]["sites"]], [0, 1])
+
+    def test_queue_rejects_an_id_also_used_outside_the_selected_files(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE sites SET id = 't.py-s' WHERE id = 't.sh-s'")
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        ledger = self.database.with_name("decisions.json")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": dict(target=True, binding=True, behavior=True, evidence="t.sh:2")},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(ledger),
+                                              "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        self.assertIn(b"ambiguous decision ID", result.stderr)
 
     def test_numeric_flags_require_integer_storage(self):
         with contextlib.closing(sqlite3.connect(self.database)) as db:
