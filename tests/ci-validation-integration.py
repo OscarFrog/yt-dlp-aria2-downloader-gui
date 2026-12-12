@@ -872,21 +872,34 @@ class ScheduledProofTests(unittest.TestCase):
         script = "\n".join(functions) + r'''
 PROJECT_DIR=/fixture
 GH_TOKEN=fixture-token
-real_result=unpublished
-shfmt_result=unpublished
-retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'; }
+real_tools_run=unpublished
+shfmt_run=unpublished
+retry_qualification_capture() {
+    case "${7-} ${8-}" in
+        '--workflow real-tools.yml') printf '{"databaseId":600,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}' ;;
+        '--workflow shfmt-update.yml') printf '{"databaseId":601,"headSha":"cccccccccccccccccccccccccccccccccccccccc"}' ;;
+        *) return 64 ;;
+    esac
+}
 select_latest_successful_schedule() { printf '%s' "$1"; }
 assert_schedule_fresh() { return 0; }
 python3() {
     printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
-    printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
+    printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}' || return 99
     return "${CHECK_STATUS}"
 }
-if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_result shfmt_result; then
-    [[ ${CHECK_STATUS} == 0 && $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
+if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_tools_run shfmt_run; then
+    [[ ${CHECK_STATUS} == 0 ]] || exit 1
+    jq -se 'length == 1 and .[0] == {
+        databaseId:600, headSha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        qualification:{run_attempt:2, source_commit:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                       source_tree:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+    }' <<<"${real_tools_run}" >/dev/null || exit 1
+    jq -se 'length == 1 and .[0] == {databaseId:601, headSha:"cccccccccccccccccccccccccccccccccccccccc"}' \
+        <<<"${shfmt_run}" >/dev/null
 else
     status=$?
-    [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_result} == unpublished && ${shfmt_result} == unpublished ]]
+    [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_tools_run} == unpublished && ${shfmt_run} == unpublished ]]
 fi
 '''
         for status in (0, 17):
@@ -2443,14 +2456,18 @@ printf '%s\n' "$op" >> "$FIXTURE/calls"
         source = (PROJECT / "scripts/ci-fedora-media.sh").read_text()
         body, entry = source.rsplit('main "$@"', 1)
         self.assertFalse(entry.strip())
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="media tools ") as tmp:
             root = Path(tmp)
             for tool in ("ffmpeg", "ffprobe"):
                 target = root / tool
-                target.write_text('#!/bin/sh\nprintf "%s version %s\\n" "$0" "${VERSION}-1.fc45"\n')
+                target.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = -version ] || exit 64\n'
+                                  'printf "%s\\n" "${0##*/}" >>"$CHECK_TOOLS" || exit 74\n'
+                                  'printf "%s version %s\\n" "${0##*/}" "${VERSION}-1.fc45"\n', encoding="ascii")
                 target.chmod(0o755)
             fixture = """
 rpm() {
+  [[ $# == 5 && $1 == -qf && $2 == --qf && $4 == -- &&
+     ( $5 == "$CHECK_BIN/ffmpeg" || $5 == "$CHECK_BIN/ffprobe" ) ]] || return 83
   case $3 in
     '%{NAME}') printf '%s' "$PKG" ;;
     '%{NEVRA}') printf 'ffmpeg-10.2-1.fc45.x86_64' ;;
@@ -2458,22 +2475,33 @@ rpm() {
     *) return 83 ;;
   esac
 }
-dnf() { printf '%s' "$ORIGIN"; }
+dnf() {
+  [[ $# == 5 && $1 == repoquery && $2 == --installed && $3 == --queryformat &&
+     $4 == '%{from_repo}' && $5 == ffmpeg-10.2-1.fc45.x86_64 ]] || return 83
+  printf '%s' "$ORIGIN"
+}
 verify_media
 """
-            for pkg, origin, version, status in (("ffmpeg", "rpmfusion-free", "10.2", 0),
-                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0),
-                    ("ffmpeg-free", "updates", "10.2", 65),
-                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65),
-                    ("ffmpeg", "rpmfusion-free", "10.20", 65)):
+            for pkg, origin, version, status, probes in (
+                    ("ffmpeg", "rpmfusion-free", "10.2", 0, b"ffmpeg\nffprobe\n"),
+                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0, b"ffmpeg\nffprobe\n"),
+                    ("ffmpeg-free", "updates", "10.2", 65, b""),
+                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65, b""),
+                    ("ffmpeg", "rpmfusion-free", "10.20", 65, b"ffmpeg\n")):
                 with self.subTest(pkg=pkg, origin=origin, version=version):
-                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version,
-                               PATH=str(root) + os.pathsep + os.defpath)
+                    journal = root / "probes"
+                    journal.write_bytes(b"")
+                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version, CHECK_BIN=str(root),
+                               PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
                     result = subprocess.run(["bash", "-c", body + fixture], env=env, timeout=5,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(journal.read_bytes(), probes)
                     if status == 0:
-                        self.assertIn("ffprobe: 10.2-1.fc45", result.stdout)
+                        self.assertEqual(result.stdout.splitlines(), [
+                            f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
+                            for tool in ("ffmpeg", "ffprobe")
+                        ])
 
     def test_pinned_engine_installation_preserves_hashes_and_pip_failure(self):
         lock = "scripts/dev-tools/yt-dlp-requirements.txt"
@@ -2647,19 +2675,25 @@ verify_media
         record = self.step("real-tools.yml", "Record resolved current-stable tool versions")
         run = self.step("real-tools.yml", "Run current-stable shared-destination GUI and CLI qualification")
         fixture = r'''
-deno() { printf 'deno 2.9.4\n'; }
-aria2c() { printf 'aria2 fixture\n'; }
-ffmpeg() { printf 'ffmpeg fixture\n'; }
-ffprobe() { printf 'ffprobe fixture\n'; }
-timeout() { printf invoked >"${CHECK_RUN}"; }
+deno() { [[ $# == 1 && $1 == --version ]] && printf 'deno 2.9.4\n'; }
+aria2c() { [[ $# == 1 && $1 == --version ]] && printf 'aria2 fixture\n'; }
+ffmpeg() { [[ $# == 2 && $1 == -hide_banner && $2 == -version ]] && printf 'ffmpeg fixture\n'; }
+ffprobe() { [[ $# == 2 && $1 == -hide_banner && $2 == -version ]] && printf 'ffprobe fixture\n'; }
+timeout() {
+    /bin/bash -c 'printf "%s\0" "${YTDLP_REAL_BINARY:?}" "$@" >>"${CHECK_RUN}"' bash "$@"
+}
 '''
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / "yt-dlp-venv/bin"
             binary.mkdir(parents=True)
-            for name, body in (("yt-dlp", 'printf "%s\\n" "${CHECK_VERSION}"'),
-                               ("python", 'printf "%s\\n" "${CHECK_PACKAGE_VERSION}"'),
-                               ("pip", 'printf "fixture==1\\n"')):
+            for name, body in (
+                    ("yt-dlp", '[[ $# == 3 && $1 == --ignore-config && $2 == --no-plugin-dirs && $3 == --version ]]'
+                     ' || exit 64\nprintf "%s\\n" "${CHECK_VERSION}"'),
+                    ("python", """[[ $# == 2 && $1 == -c && $2 == *'version("yt-dlp")'* ]] || exit 64"""
+                     '\nprintf "%s\\n" "${CHECK_PACKAGE_VERSION}"'),
+                    ("pip", '[[ $# == 4 && $1 == --isolated && $2 == --no-cache-dir && $3 == list && $4 == --format=freeze ]]'
+                     ' || exit 64\nprintf "fixture==1\\n"')):
                 path = binary / name
                 path.write_text("#!/bin/bash\n" + body + "\n")
                 path.chmod(0o755)
@@ -2669,6 +2703,7 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
             env = dict(os.environ, RUNNER_TEMP=str(root), GITHUB_ENV=str(root / "env"),
                        TMPDIR=str(root / "evidence"), CHECK_RUN=str(root / "invoked"),
                        CURRENT_STABLE_YTDLP_PACKAGE_VERSION="2026.8.19", CHECK_PACKAGE_VERSION="2026.8.19")
+            env.pop("YTDLP_REAL_BINARY", None)
             for version, expected in (("2026.08.19\nFORGED=value", 1), ("2026.08.19", 0)):
                 with self.subTest(version=version):
                     result = subprocess.run(["bash", "-c", fixture + record],
@@ -2676,7 +2711,11 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
                                             timeout=10, check=False)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual((root / "env").exists(), not expected)
+                    self.assertEqual((evidence / "tool-versions.log").exists(), not expected)
             self.assertEqual((root / "env").read_text(), "CURRENT_STABLE_YTDLP_VERSION=2026.08.19\n")
+            self.assertEqual((evidence / "tool-versions.log").read_bytes(),
+                             b'{"package_version":"2026.8.19"}\nyt-dlp: 2026.08.19\n'
+                             b'deno 2.9.4\naria2 fixture\nffmpeg fixture\nffprobe fixture\nfixture==1\n')
             for selected, expected in (("2026.07.04", 1), ("2026.08.19", 0)):
                 with self.subTest(selected=selected):
                     result = subprocess.run(["bash", "-c", fixture + run],
@@ -2684,6 +2723,12 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
                                             capture_output=True, timeout=10, check=False)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual((root / "invoked").exists(), not expected)
+            self.assertEqual((root / "invoked").read_bytes().split(b"\0"), [
+                os.fsencode(binary / "yt-dlp"), b"--signal=TERM", b"--kill-after=10s", b"8m",
+                b"bash", b"./tests/repeat-qualification.sh", b"--runs", b"1", b"--jobs", b"1",
+                b"--label", b"Shared-destination real tools", b"--",
+                b"python3", b"-B", b"./tests/multi-instance-real.py", b"",
+            ])
 
     def test_current_stable_deno_metadata_policy_fails_closed(self):
         import contextlib
