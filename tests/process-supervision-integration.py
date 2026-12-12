@@ -6519,8 +6519,12 @@ exit "$status"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(reuse).lower()])
         consumer = int(self.wait_file('ready', p))
-        self.sample_consumers()
+        row = self.sample_consumers()['live'][str(consumer)]
+        descriptor = os.pidfd_open(consumer)
+        self.addCleanup(os.close, descriptor)
+        self.assertTrue(observer.same_process(consumer, row))
         self.release_engine_producer(p, consumer)
+        self.assertFalse(self.timeout_pidfd_terminal(descriptor))
         self.assertIsNone(p.poll(), 'wrapper exit incorrectly authorized engine cleanup')
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
@@ -6530,10 +6534,16 @@ exit "$status"
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Leave adopted zombies untouched until AFTER the production verdict.
         # Their kernel group still exists, but they cannot hold files or FDs.
-        p.communicate(timeout=8)
-        self.assertEqual(p.returncode, 143)
-        self.assertFalse((self.root / 'early-cleanup').exists())
-        self.assertTrue((self.root / 'last-access').exists())
+        # A surviving consumer can keep the pipes open past a premature engine exit.
+        self.assertEqual(p.wait(timeout=8), 143)
+        self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'engine returned before consumer exit')
+        p.communicate(timeout=5)
+        with self.assertRaises(FileNotFoundError):
+            (self.root / 'early-cleanup').lstat()
+        self.assertTrue((self.root / 'last-access').read_bytes().isdigit())
+        self.assertTrue((self.root / 'cleaned').read_bytes() == b'143\n', 'unexpected cleanup receipt')
+        with self.assertRaises(FileNotFoundError, msg='resource still present after engine cleanup'):
+            (self.root / 'resource').lstat()
         self.assertFalse(self.sample_consumers()['live'])
 
     def probe_case(self, gui):
