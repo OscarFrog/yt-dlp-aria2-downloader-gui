@@ -6489,6 +6489,7 @@ exit "$?"
         return pid
 
     def engine_case(self, reuse):
+        """Check cancellation and cleanup after the supervised producer exits."""
         self.child(slow=True)
         source = self.root / 'engine-functions.sh'
         source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
@@ -6536,17 +6537,20 @@ exit "$status"
         # Their kernel group still exists, but they cannot hold files or FDs.
         # A surviving consumer can keep the pipes open past a premature engine exit.
         self.assertEqual(p.wait(timeout=8), 143)
-        self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'engine returned before consumer exit')
+        self.assertTrue(self.timeout_pidfd_terminal(descriptor),
+                        'engine returned before consumer exit')
         p.communicate(timeout=5)
         with self.assertRaises(FileNotFoundError):
             (self.root / 'early-cleanup').lstat()
         self.assertTrue((self.root / 'last-access').read_bytes().isdigit())
-        self.assertTrue((self.root / 'cleaned').read_bytes() == b'143\n', 'unexpected cleanup receipt')
-        with self.assertRaises(FileNotFoundError, msg='resource still present after engine cleanup'):
+        self.assertTrue((self.root / 'cleaned').read_bytes() == b'143\n',
+                        'unexpected cleanup receipt')
+        with self.assertRaises(FileNotFoundError, msg='resource still present after cleanup'):
             (self.root / 'resource').lstat()
         self.assertFalse(self.sample_consumers()['live'])
 
     def probe_case(self, gui):
+        """Observe timed probe cancellation and GUI delegation before rescue."""
         import stat
 
         self.child(resistant=True, new_group=True)
@@ -6570,6 +6574,10 @@ exit 23
         cont_traps = [line.strip() for line in engine_code.splitlines()
                       if line.strip().startswith('trap ') and line.endswith(' CONT')]
         self.assertEqual(len(cont_traps), 1)
+        # A KILL from a later timeout or cleanup must not stand in for CONT.
+        self.assertEqual(cont_traps[0].count('signal_download_worker KILL;'), 1)
+        cont_trap = cont_traps[0].replace('signal_download_worker KILL;',
+                                          'observed_cont_force KILL;')
         engine = self.root / 'engine.sh'
         engine.write_text('''#!/bin/bash
 source "$1"
@@ -6592,19 +6600,30 @@ finish_probe() {
 }
 trap finish_probe EXIT
 trap 'request_shutdown TERM 143' TERM
-@CONT_TRAP@
-eval "$(declare -f signal_download_worker | sed '1s/signal_download_worker/observed_signal_download_worker/')"
-signal_download_worker() {
-    if [[ $1 == KILL ]]; then printf force >"${OUTPUT_LOCK_ROOT}/engine-force"; fi
-    observed_signal_download_worker "$@"
+observed_cont_force() {
+    signal_download_worker "$@"
+    local status=$?
+    ((status == 0)) || return "${status}"
+    printf force >"${OUTPUT_LOCK_ROOT}/engine-force" || exit 125
 }
+@CONT_TRAP@
 capture_media_probe -v error -of json unused-media
 exit "$?"
-'''.replace('@CONT_TRAP@', cont_traps[0]))
-        arguments = ['bash', str(engine), str(engine_source), str(self.root), str(PROJECT), str(gui).lower()]
+'''.replace('@CONT_TRAP@', cont_trap))
+        arguments = ['bash', str(engine), str(engine_source), str(self.root),
+                     str(PROJECT), str(gui).lower()]
         if gui:
             source = self.root / 'gui-functions.sh'
-            source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
+            # Rename only the definitions. The original callers must reach the
+            # fixture wrappers, without evaluating output from a shell pipeline.
+            gui_code = self.source_without_main('download-video-gui.sh')
+            for name in ('wait_for_worker_exit', 'signal_owned_process'):
+                header = f'\n{name}() {{\n'
+                observed = f'\nobserved_{name}() {{\n'
+                self.assertEqual(gui_code.count(header), 1, name)
+                self.assertEqual(gui_code.count(observed), 0, name)
+                gui_code = gui_code.replace(header, observed)
+            source.write_text(gui_code, encoding='utf-8')
             wrapper = self.root / 'gui.sh'
             wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -6613,18 +6632,24 @@ shift 2
 WORKER_IDENTITY_TOKEN=probe-fixture-token
 WORKER_ENGINE_SUPERVISION=true
 # Reach real GUI escalation before the timed helper's own grace expires.
-eval "$(declare -f wait_for_worker_exit | sed '1s/wait_for_worker_exit/observed_wait_for_worker_exit/')"
 wait_for_worker_exit() { observed_wait_for_worker_exit 1; }
-eval "$(declare -f signal_owned_process | sed '1s/signal_owned_process/observed_signal_owned_process/')"
 signal_owned_process() {
     observed_signal_owned_process "$@" || return "$?"
     if [[ $4 == CONT && $1 == "${WORKER_PGID}" ]]; then
         printf delegated >"${FIXTURE_ROOT}/gui-force"
     fi
 }
+GUI_ESCALATION_ATTEMPTED=false
 escalate_owned_process() {
+    # The caller tolerates failure, including a failed marker redirection.
+    GUI_ESCALATION_ATTEMPTED=true
     printf unexpected >"${FIXTURE_ROOT}/gui-froze-consumer"
     return 1
+}
+finish_gui() {
+    stop_worker || exit 125
+    printf '%s\\n' "${WAITED_WORKER_STATUS}" "${GUI_ESCALATION_ATTEMPTED}" >"${FIXTURE_ROOT}/gui-stop" || exit 125
+    exit 143
 }
 YTDLP_ARIA2_GUI_WORKER_TOKEN=$WORKER_IDENTITY_TOKEN setsid --wait "$@" &
 WORKER_PID=$!
@@ -6633,7 +6658,7 @@ while ! recover_worker_pgid "$WORKER_PID"; do
     process_is_running "$WORKER_PID" || exit 125
     sleep .01
 done
-trap 'stop_worker || exit 125; exit 143' TERM
+trap finish_gui TERM
 printf ready >"$FIXTURE_ROOT/gui-term-ready"
 wait "$WORKER_PID"
 ''')
@@ -6665,7 +6690,8 @@ wait "$WORKER_PID"
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
         self.wait_file('probe-stopped', p)
-        self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'probe cleanup preceded consumer exit')
+        self.assertTrue(self.timeout_pidfd_terminal(descriptor),
+                        'probe cleanup preceded consumer exit')
         try:
             retained = capture.lstat()
         except FileNotFoundError:
@@ -6675,13 +6701,22 @@ wait "$WORKER_PID"
         p.communicate(timeout=8)
         self.assertEqual(p.returncode, 143)
         self.assertTrue((self.root / 'term').exists())
-        self.assertFalse(self.sample_consumers()['live'], 'timed FFprobe survived announced closure')
+        self.assertFalse(self.sample_consumers()['live'],
+                         'timed FFprobe survived announced closure')
         with self.assertRaises(FileNotFoundError):
             capture.lstat()
         if gui:
-            self.assertTrue((self.root / 'gui-force').exists(), 'GUI did not delegate escalation')
-            self.assertTrue((self.root / 'engine-force').exists(), 'engine CONT trap did not escalate')
-            self.assertFalse((self.root / 'gui-froze-consumer').exists())
+            status, separator, attempted = (self.root / 'gui-stop').read_bytes().partition(b'\n')
+            self.assertTrue(status + separator == b'143\n',
+                            'unexpected engine status collected by GUI')
+            self.assertTrue(attempted in (b'true\n', b'false\n'), 'invalid GUI escalation receipt')
+            self.assertTrue(attempted == b'false\n', 'GUI attempted direct escalation')
+            self.assertTrue((self.root / 'gui-force').read_bytes() == b'delegated',
+                            'GUI did not delegate escalation')
+            self.assertTrue((self.root / 'engine-force').read_bytes() == b'force',
+                            'engine CONT trap did not escalate')
+            with self.assertRaises(FileNotFoundError):
+                (self.root / 'gui-froze-consumer').lstat()
 
     def test_gui_closes_during_engine_timed_ffprobe(self):
         self.probe_case(True)
