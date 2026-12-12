@@ -2661,7 +2661,10 @@ with tempfile.TemporaryDirectory(prefix="cifs-qualification-gate-") as directory
                     value.st_ctime_ns, sentinel.read_bytes(), sorted(target.iterdir()))
 
         before = snapshot()
-        arguments = [str(target) if value == 'TARGET' else value for value in arguments]
+        alias = target.parent / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        paths = {"TARGET": str(target), "ALIAS": str(alias) + "/"}
+        arguments = [paths.get(value, value) for value in arguments]
         result = subprocess.run(["bash", "-s", "--", *arguments],
                                 input=prefix + actual + '\nparse_qualification_arguments "$@"\n',
                                 capture_output=True, text=True, timeout=5)
@@ -2677,6 +2680,18 @@ with tempfile.TemporaryDirectory(prefix="cifs-qualification-gate-") as directory
             raise AssertionError("rejected local directory was announced as qualified")
 
     assert_local_refusal(*run_parser(implementation, "local", ['--network-destination', 'TARGET']))
+
+    for label, args, reason in (
+        ("empty", ["--network-destination", ""], "requires one nonempty test directory"),
+        ("mixed-empty", ["--simulate-network", "--network-destination", ""],
+         "requires one nonempty test directory"),
+        ("repeated", ["--network-destination", "TARGET", "--network-destination", "TARGET"],
+         "requires one nonempty test directory"),
+        ("link-slash", ["--network-destination", "ALIAS"], "must be absolute and physical"),
+    ):
+        result, before, after = run_parser(implementation, label, args)
+        if result.returncode != 64 or result.stdout or reason not in result.stderr or before != after:
+            raise AssertionError((label, result.returncode, result.stderr))
 
     # Removing the check must fail this same externally observable oracle. This
     # models the former parser, which accepted a local path and allocated there.

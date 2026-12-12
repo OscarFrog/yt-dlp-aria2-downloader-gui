@@ -12,10 +12,11 @@ umask 077
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 
-for command_name in aria2c bash cp ffmpeg ffprobe grep mktemp python3 realpath sed sleep yt-dlp; do
+# Isolate refusal diagnostics so a failed write cannot replace the selected status.
+for command_name in aria2c bash cmp cp ffmpeg ffprobe grep mktemp python3 realpath sed sleep yt-dlp; do
     command -v "${command_name}" >/dev/null 2>&1 || {
-        printf 'Error: required command is absent: %s\n' "${command_name}" >&2
-        printf '%s\n' 'CIFS qualification: NOT EXECUTED (required tools unavailable).' >&2
+        (printf 'Error: required command is absent: %s\n' "${command_name}" >&2) || :
+        (printf '%s\n' 'CIFS qualification: NOT EXECUTED (required tools unavailable).' >&2) || :
         exit 77
     }
 done
@@ -43,8 +44,8 @@ cleanup() {
         wait "${SERVER_PID}" 2>/dev/null || true
     fi
     if [[ -e ${TEST_ROOT}/preserve-active-engine ]]; then
-        printf 'Warning: preserving real-tool fixtures after unconfirmed engine shutdown: %s\n' \
-            "${TEST_ROOT}" >&2
+        (printf 'Warning: preserving real-tool fixtures after unconfirmed engine shutdown: %s\n' \
+            "${TEST_ROOT}" >&2) || :
         return
     fi
     rm -rf -- "${TEST_ROOT}" || true
@@ -59,13 +60,13 @@ assert_media_streams() {
         ffprobe -v error -select_streams V:0 \
             -show_entries stream=index -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect content video stream: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect content video stream: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ ${video_index} =~ ^[0-9]+$ ]] || {
-        printf 'FAIL: media has no content video stream: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: media has no content video stream: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
 
@@ -73,13 +74,13 @@ assert_media_streams() {
         ffprobe -v error -select_streams a:0 \
             -show_entries stream=index -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect audio stream: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect audio stream: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ ${audio_index} =~ ^[0-9]+$ ]] || {
-        printf 'FAIL: media has no audio stream: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: media has no audio stream: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
 
@@ -87,8 +88,8 @@ assert_media_streams() {
         -i "${media_path}" \
         -map 0:V:0 -map 0:a:0 -t 0.5 -f null - \
         >/dev/null 2>&1 || {
-        printf 'FAIL: media streams are present but not decodable: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: media streams are present but not decodable: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
 }
@@ -103,24 +104,24 @@ assert_audio_only_codec() {
         ffprobe -v error -select_streams a:0 \
             -show_entries stream=codec_name -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect audio codec: %s\n' "${media_path}" >&2
+        (printf 'FAIL: unable to inspect audio codec: %s\n' "${media_path}" >&2) || :
         return 65
     }
-    [[ ${actual_codec} == "${expected_codec}" ]] || {
-        printf 'FAIL: audio codec changed from %s to %s.\n' \
-            "${expected_codec}" "${actual_codec}" >&2
+    [[ -n ${expected_codec} && ${actual_codec} == "${expected_codec}" ]] || {
+        (printf 'FAIL: audio codec changed from %s to %s.\n' \
+            "${expected_codec}" "${actual_codec}" >&2) || :
         return 65
     }
     video_index=$(
         ffprobe -v error -select_streams v:0 \
             -show_entries stream=index -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect audio-result video streams: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect audio-result video streams: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ -z ${video_index} ]] || {
-        printf 'FAIL: audio result unexpectedly retained a video stream.\n' >&2
+        (printf 'FAIL: audio result unexpectedly retained a video stream.\n' >&2) || :
         return 65
     }
 }
@@ -137,13 +138,13 @@ assert_audio_cover_codec() {
         ffprobe -v error -select_streams a:0 \
             -show_entries stream=codec_name -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect cover-art audio codec: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect cover-art audio codec: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
-    [[ ${actual_codec} == "${expected_codec}" ]] || {
-        printf 'FAIL: cover-art audio codec changed from %s to %s.\n' \
-            "${expected_codec}" "${actual_codec}" >&2
+    [[ -n ${expected_codec} && ${actual_codec} == "${expected_codec}" ]] || {
+        (printf 'FAIL: cover-art audio codec changed from %s to %s.\n' \
+            "${expected_codec}" "${actual_codec}" >&2) || :
         return 65
     }
 
@@ -151,12 +152,12 @@ assert_audio_cover_codec() {
         ffprobe -v error -select_streams v:0 \
             -show_entries stream=index -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect cover-art video attachment: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect cover-art video attachment: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ ${cover_index} =~ ^[0-9]+$ ]] || {
-        printf 'FAIL: cover-art audio result has no video attachment.\n' >&2
+        (printf 'FAIL: cover-art audio result has no video attachment.\n' >&2) || :
         return 65
     }
 
@@ -164,12 +165,12 @@ assert_audio_cover_codec() {
         ffprobe -v error -select_streams V:0 \
             -show_entries stream=index -of csv=p=0 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect cover-art content video: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect cover-art content video: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ -z ${content_video_index} ]] || {
-        printf 'FAIL: cover-art audio result unexpectedly contains content video.\n' >&2
+        (printf 'FAIL: cover-art audio result unexpectedly contains content video.\n' >&2) || :
         return 65
     }
 
@@ -178,12 +179,12 @@ assert_audio_cover_codec() {
             -show_entries stream_disposition=attached_pic \
             -of default=noprint_wrappers=1:nokey=1 "${media_path}"
     ) || {
-        printf 'FAIL: unable to inspect cover-art disposition: %s\n' \
-            "${media_path}" >&2
+        (printf 'FAIL: unable to inspect cover-art disposition: %s\n' \
+            "${media_path}" >&2) || :
         return 65
     }
     [[ ${attached_pic} == 1 ]] || {
-        printf 'FAIL: video attachment is not marked attached_pic.\n' >&2
+        (printf 'FAIL: video attachment is not marked attached_pic.\n' >&2) || :
         return 65
     }
 }
@@ -199,6 +200,7 @@ run_engine() {
     local output_file="${TEST_ROOT}/${scenario}.stdout"
     local engine_status=0
     local temporary_path='' output_line=''
+    local workspace_seen=false
 
     RUN_FINAL_FILE=''
     mkdir -p -- "${scenario_dir}"
@@ -215,32 +217,32 @@ run_engine() {
     engine_status=$?
     set -e
     if ((engine_status != 0)); then
-        printf 'FAIL: %s engine returned status %d.\n' \
-            "${scenario}" "${engine_status}" >&2
+        (printf 'FAIL: %s engine returned status %d.\n' \
+            "${scenario}" "${engine_status}" >&2) || :
         sed -n '1,160p' -- "${output_file}" >&2 || true
         return 65
     fi
-    [[ -s ${result_file} ]] || {
-        printf 'FAIL: %s did not publish a result file.\n' "${scenario}" >&2
+    [[ -f ${result_file} && ! -L ${result_file} && -s ${result_file} ]] || {
+        (printf 'FAIL: %s did not publish a result file.\n' "${scenario}" >&2) || :
         return 65
     }
     if ! IFS= read -r RUN_FINAL_FILE <"${result_file}"; then
-        printf 'FAIL: %s published an unreadable result file.\n' "${scenario}" >&2
+        (printf 'FAIL: %s published an unreadable result file.\n' "${scenario}" >&2) || :
         return 65
     fi
-    [[ -n ${RUN_FINAL_FILE} ]] || {
-        printf 'FAIL: %s published an empty result path.\n' "${scenario}" >&2
+    if [[ -z ${RUN_FINAL_FILE} ]] || ! printf '%s\n' "${RUN_FINAL_FILE}" | cmp -s -- - "${result_file}"; then
+        (printf 'FAIL: %s did not publish exactly one nonempty result path.\n' "${scenario}" >&2) || :
         return 65
-    }
+    fi
     canonical_scenario_dir=$(realpath -e -- "${scenario_dir}") || {
-        printf 'FAIL: %s destination disappeared before final-path validation.\n' \
-            "${scenario}" >&2
+        (printf 'FAIL: %s destination disappeared before final-path validation.\n' \
+            "${scenario}" >&2) || :
         return 65
     }
     [[ ${RUN_FINAL_FILE%/*} == "${canonical_scenario_dir}" &&
-        -s ${RUN_FINAL_FILE} && ! -L ${RUN_FINAL_FILE} ]] || {
-        printf 'FAIL: %s did not publish media inside its selected destination.\n' \
-            "${scenario}" >&2
+        -f ${RUN_FINAL_FILE} && -s ${RUN_FINAL_FILE} && ! -L ${RUN_FINAL_FILE} ]] || {
+        (printf 'FAIL: %s did not publish media inside its selected destination.\n' \
+            "${scenario}" >&2) || :
         return 65
     }
     for temporary_path in \
@@ -249,8 +251,8 @@ run_engine() {
         "${scenario_dir}"/.yt-dlp-path.* \
         "${scenario_dir}"/.yt-dlp-publish.*.partial; do
         [[ ! -e ${temporary_path} && ! -L ${temporary_path} ]] || {
-            printf 'FAIL: successful %s retained a destination temporary: %s\n' \
-                "${scenario}" "${temporary_path}" >&2
+            (printf 'FAIL: successful %s retained a destination temporary: %s\n' \
+                "${scenario}" "${temporary_path}" >&2) || :
             return 65
         }
     done
@@ -258,9 +260,14 @@ run_engine() {
         case ${output_line} in
             'Local media workspace: '*)
                 temporary_path=${output_line#*: }
+                [[ ${temporary_path} == /* && ${workspace_seen} == false ]] || {
+                    (printf 'FAIL: %s reported an invalid or repeated workspace.\n' "${scenario}" >&2) || :
+                    return 65
+                }
+                workspace_seen=true
                 [[ ! -e ${temporary_path} && ! -L ${temporary_path} ]] || {
-                    printf 'FAIL: successful %s retained its local workspace: %s\n' \
-                        "${scenario}" "${temporary_path}" >&2
+                    (printf 'FAIL: successful %s retained its local workspace: %s\n' \
+                        "${scenario}" "${temporary_path}" >&2) || :
                     return 65
                 }
                 ;;
@@ -268,17 +275,50 @@ run_engine() {
         esac
     done <"${output_file}"
     if [[ ${SIMULATE_NETWORK} == true ]]; then
-        grep -Fq -- 'requires local disk staging' "${output_file}" || {
-            printf 'FAIL: %s did not exercise the local-media fallback.\n' \
-                "${scenario}" >&2
+        if [[ ${workspace_seen} != true ]] || ! grep -F -- 'requires local disk staging' "${output_file}" >/dev/null; then
+            (printf 'FAIL: %s did not exercise the local-media fallback.\n' \
+                "${scenario}" >&2) || :
             return 65
-        }
+        fi
     fi
 }
 
 assert_native_fragment_routing() {
     local engine=$1
-    grep -Fq -- "--downloader 'dash,m3u8:native'" "${engine}"
+    LC_ALL=C grep -E -- "^[[:space:]]*--downloader 'dash,m3u8:native'[[:space:]]*$" "${engine}" >/dev/null
+}
+
+# A different validation failure or an earlier EX_DATAERR must not pass a mutation.
+assert_real_media_refusal() {
+    local status=$1 result=$2 log=$3 reason=$4
+
+    if [[ ${status} != 65 || -e ${result} || -L ${result} ||
+        ! -f ${log} || -L ${log} ]]; then
+        (printf 'FAIL: expected %s with status 65 and no result, got status %s (log %s).\n' \
+            "${reason}" "${status}" "${log##*/}" >&2) || :
+        return 65
+    fi
+    python3 -I -B - "${log}" "${reason}" <<'PY_MEDIA_REFUSAL' || return 65
+from pathlib import Path
+import sys
+
+log = Path(sys.argv[1])
+expected = sys.argv[2].encode("ascii")
+prefix = b"Error: the final media file failed FFprobe validation: "
+matches = 0
+previous = b""
+with log.open("rb") as stream:
+    for line in stream:
+        if line.startswith(b"Media validation reason:"):
+            # A progress update may end with CR instead of LF.
+            if (not previous.rsplit(b"\r", 1)[-1].startswith(prefix + b"/")
+                    or line != b"Media validation reason: " + expected + b"\n"):
+                raise SystemExit(f"FAIL: {log.name} contains an unrelated validation refusal.")
+            matches += 1
+        previous = line
+if matches != 1:
+    raise SystemExit(f"FAIL: {log.name} did not confirm exactly one {sys.argv[2]} refusal.")
+PY_MEDIA_REFUSAL
 }
 
 prepare_real_tool_fixtures() {
@@ -429,7 +469,7 @@ PY_SERVER
         sleep 0.05
     done
     [[ -s ${TEST_ROOT}/port ]] || {
-        printf 'FAIL: local HTTP server did not publish its port.\n' >&2
+        (printf 'FAIL: local HTTP server did not publish its port.\n' >&2) || :
         exit 65
     }
     PORT=$(<"${TEST_ROOT}/port")
@@ -447,6 +487,7 @@ case ${1:-} in
     exec "${REAL_ARIA2:?}" "$@"
     ;;
 esac
+(($# > 0)) || exit 64
 printf '%s\0' "$@" >>"${ARIA2_INVOCATION_LOG:?}"
 exec "${REAL_ARIA2:?}" "$@"
 EOF_ARIA2_SHIM
@@ -461,7 +502,7 @@ EOF_ARIA2_SHIM
 
     # shellcheck disable=SC2310 # Predicate failure is the assertion result.
     assert_native_fragment_routing "${PROJECT_DIR}/download-video.sh" || {
-        printf 'FAIL: native DASH/HLS routing invariant is absent.\n' >&2
+        (printf 'FAIL: native DASH/HLS routing invariant is absent.\n' >&2) || :
         exit 65
     }
 }
@@ -475,12 +516,12 @@ test_real_direct_audio_scenarios() {
     run_engine video direct "http://127.0.0.1:${PORT}/av.mp4"
     REAL_DIRECT_FINAL=${RUN_FINAL_FILE}
     [[ -f ${REAL_DIRECT_FINAL} ]] || {
-        printf 'FAIL: direct HTTP result is absent.\n' >&2
+        (printf 'FAIL: direct HTTP result is absent.\n' >&2) || :
         exit 65
     }
     assert_media_streams "${REAL_DIRECT_FINAL}"
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: direct HTTP transfer did not invoke real aria2c.\n' >&2
+        (printf 'FAIL: direct HTTP transfer did not invoke real aria2c.\n' >&2) || :
         exit 65
     }
 
@@ -494,12 +535,12 @@ test_real_direct_audio_scenarios() {
     run_engine audio audio "http://127.0.0.1:${PORT}/audio.m4a"
     audio_final=${RUN_FINAL_FILE}
     [[ -f ${audio_final} ]] || {
-        printf 'FAIL: audio result is absent.\n' >&2
+        (printf 'FAIL: audio result is absent.\n' >&2) || :
         exit 65
     }
     assert_audio_only_codec "${audio_final}" "${source_audio_codec}"
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: direct audio transfer did not invoke real aria2c.\n' >&2
+        (printf 'FAIL: direct audio transfer did not invoke real aria2c.\n' >&2) || :
         exit 65
     }
 
@@ -511,19 +552,19 @@ test_real_direct_audio_scenarios() {
             "${TEST_ROOT}/web/audio-opus.webm"
     )
     [[ ${REAL_SOURCE_OPUS_CODEC} == opus ]] || {
-        printf 'FAIL: generated Opus fixture has unexpected codec: %s.\n' \
-            "${REAL_SOURCE_OPUS_CODEC}" >&2
+        (printf 'FAIL: generated Opus fixture has unexpected codec: %s.\n' \
+            "${REAL_SOURCE_OPUS_CODEC}" >&2) || :
         exit 65
     }
     run_engine audio audio-opus "http://127.0.0.1:${PORT}/audio-opus.webm"
     opus_final=${RUN_FINAL_FILE}
     [[ -f ${opus_final} ]] || {
-        printf 'FAIL: Opus audio result is absent.\n' >&2
+        (printf 'FAIL: Opus audio result is absent.\n' >&2) || :
         exit 65
     }
     assert_audio_only_codec "${opus_final}" "${REAL_SOURCE_OPUS_CODEC}"
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: direct Opus transfer did not invoke real aria2c.\n' >&2
+        (printf 'FAIL: direct Opus transfer did not invoke real aria2c.\n' >&2) || :
         exit 65
     }
 
@@ -538,12 +579,12 @@ test_real_direct_audio_scenarios() {
     run_engine audio audio-combined "http://127.0.0.1:${PORT}/av.mp4"
     combined_final=${RUN_FINAL_FILE}
     [[ -f ${combined_final} ]] || {
-        printf 'FAIL: combined-source audio result is absent.\n' >&2
+        (printf 'FAIL: combined-source audio result is absent.\n' >&2) || :
         exit 65
     }
     assert_audio_only_codec "${combined_final}" "${combined_source_codec}"
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: combined direct transfer did not invoke real aria2c.\n' >&2
+        (printf 'FAIL: combined direct transfer did not invoke real aria2c.\n' >&2) || :
         exit 65
     }
 
@@ -559,12 +600,12 @@ test_real_direct_audio_scenarios() {
     run_engine audio audio-cover "http://127.0.0.1:${PORT}/audio-cover.mp3"
     cover_final=${RUN_FINAL_FILE}
     [[ -f ${cover_final} ]] || {
-        printf 'FAIL: attached-cover audio result is absent.\n' >&2
+        (printf 'FAIL: attached-cover audio result is absent.\n' >&2) || :
         exit 65
     }
     assert_audio_cover_codec "${cover_final}" "${source_cover_codec}"
     [[ -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: attached-cover direct audio did not invoke real aria2c.\n' >&2
+        (printf 'FAIL: attached-cover direct audio did not invoke real aria2c.\n' >&2) || :
         exit 65
     }
 }
@@ -1204,6 +1245,7 @@ PY_EXISTING_ASSEMBLED
 
 test_real_media_validation_mutations() {
     local extract_audio_count mutated_cover_dir mutated_cover_engine
+    local inspection_status=0
     local mutated_cover_result mutated_cover_status mutated_no_extract_cover_dir
     local mutated_no_extract_cover_result mutated_no_extract_cover_status
     local mutated_no_extract_dir mutated_no_extract_engine mutated_no_extract_result
@@ -1239,11 +1281,11 @@ PY_VAL001_TRUNCATE
     val001_video_index=$(
         ffprobe -v error -select_streams V:0 \
             -show_entries stream=index -of csv=p=0 "${val001_truncated}" 2>/dev/null
-    ) || true
+    )
     val001_audio_index=$(
         ffprobe -v error -select_streams a:0 \
             -show_entries stream=index -of csv=p=0 "${val001_truncated}" 2>/dev/null
-    ) || true
+    )
     val001_full_packets=$(
         ffprobe -v error -select_streams V:0 -count_packets \
             -show_entries stream=nb_read_packets -of csv=p=0 "${REAL_DIRECT_FINAL}"
@@ -1252,15 +1294,15 @@ PY_VAL001_TRUNCATE
         ffprobe -v error -select_streams V:0 -count_packets \
             -show_entries stream=nb_read_packets -of csv=p=0 \
             "${val001_truncated}" 2>/dev/null
-    ) || true
+    )
 
     [[ ${val001_video_index} =~ ^[0-9]+$ &&
         ${val001_audio_index} =~ ^[0-9]+$ &&
         ${val001_full_packets} =~ ^[0-9]+$ &&
         ${val001_truncated_packets} =~ ^[0-9]+$ &&
         ${val001_truncated_packets} -lt ${val001_full_packets} ]] || {
-        printf '%s\n' \
-            'FAIL: VAL-001 clean-truncation fixture is not structurally suitable.' >&2
+        (printf '%s\n' \
+            'FAIL: VAL-001 clean-truncation fixture is not structurally suitable.' >&2) || :
         exit 65
     }
 
@@ -1302,24 +1344,8 @@ PY_VAL001_MUTATE
         "http://127.0.0.1:${PORT}/av.mp4" \
         >"${val001_log}" 2>&1 || val001_status=$?
 
-    if ((val001_status != 65)); then
-        printf 'FAIL: VAL-001 mutant returned %d instead of 65.\n' \
-            "${val001_status}" >&2
-        sed -n '1,160p' -- "${val001_log}" >&2 || true
-        exit 65
-    fi
-    [[ ! -e ${val001_result} ]] || {
-        printf '%s\n' \
-            'FAIL: VAL-001 clean truncation published a result-file.' >&2
-        exit 65
-    }
-    grep -Fq -- 'the final media file failed FFprobe validation:' \
-        "${val001_log}" || {
-        printf '%s\n' \
-            'FAIL: VAL-001 clean truncation failed for an unexpected reason.' >&2
-        sed -n '1,160p' -- "${val001_log}" >&2 || true
-        exit 65
-    }
+    assert_real_media_refusal "${val001_status}" "${val001_result}" \
+        "${val001_log}" tail-inconsistent
     printf '%s\n' \
         'Expected regression detected: metadata-parseable clean truncation was rejected.'
 
@@ -1357,15 +1383,9 @@ PY_COVER_MUTATION
         >"${TEST_ROOT}/audio-cover-mutated.stdout" 2>&1
     mutated_cover_status=$?
     set -e
-    if ((mutated_cover_status != 65)); then
-        printf 'FAIL: attached-cover summary mutation returned %d instead of 65.\n' \
-            "${mutated_cover_status}" >&2
-        exit 65
-    fi
-    [[ ! -e ${mutated_cover_result} ]] || {
-        printf 'FAIL: attached-cover summary mutation published a result-file.\n' >&2
-        exit 65
-    }
+    assert_real_media_refusal "${mutated_cover_status}" \
+        "${mutated_cover_result}" \
+        "${TEST_ROOT}/audio-cover-mutated.stdout" unexpected-content-video
     printf 'Expected mutation detected: attached cover art was treated as content video.\n'
 
     # Mutation test: remove --extract-audio from a temporary engine copy. The
@@ -1373,16 +1393,27 @@ PY_COVER_MUTATION
     # with EX_DATAERR instead of publishing an audio success result.
     mutated_no_extract_engine="${TEST_ROOT}/download-video-no-extract-mutated.sh"
     cp -- "${PROJECT_DIR}/download-video.sh" "${mutated_no_extract_engine}"
-    extract_audio_count=$(grep -Ec '^[[:space:]]*--extract-audio[[:space:]]*$' \
-        "${mutated_no_extract_engine}" || true)
-    if [[ ${extract_audio_count} != 1 ]]; then
-        printf 'FAIL: no-extract mutation expected one target; found %s.\n' \
-            "${extract_audio_count}" >&2
+    extract_audio_count=$(LC_ALL=C grep -Ec '^[[:space:]]*--extract-audio[[:space:]]*$' \
+        "${mutated_no_extract_engine}") || inspection_status=$?
+    if ((inspection_status > 1)); then
+        (printf 'FAIL: unable to inspect the audio extraction target.\n' >&2) || :
         exit 65
     fi
-    sed -i '/^[[:space:]]*--extract-audio[[:space:]]*$/d' "${mutated_no_extract_engine}"
-    if grep -Eq '^[[:space:]]*--extract-audio[[:space:]]*$' "${mutated_no_extract_engine}"; then
-        printf 'FAIL: unable to create the no-extract audio mutation.\n' >&2
+    if [[ ${extract_audio_count} != 1 ]]; then
+        (printf 'FAIL: no-extract mutation expected one target; found %s.\n' \
+            "${extract_audio_count}" >&2) || :
+        exit 65
+    fi
+    inspection_status=0
+    LC_ALL=C sed -i '/^[[:space:]]*--extract-audio[[:space:]]*$/d' "${mutated_no_extract_engine}"
+    if LC_ALL=C grep -E '^[[:space:]]*--extract-audio[[:space:]]*$' "${mutated_no_extract_engine}" >/dev/null; then
+        (printf 'FAIL: unable to create the no-extract audio mutation.\n' >&2) || :
+        exit 65
+    else
+        inspection_status=$?
+    fi
+    if ((inspection_status != 1)); then
+        (printf 'FAIL: unable to inspect the no-extract mutation.\n' >&2) || :
         exit 65
     fi
     mutated_no_extract_dir="${TEST_ROOT}/output/audio-no-extract-mutated"
@@ -1398,21 +1429,9 @@ PY_COVER_MUTATION
         >"${TEST_ROOT}/audio-no-extract-mutated.stdout" 2>&1
     mutated_no_extract_status=$?
     set -e
-    if ((mutated_no_extract_status != 65)); then
-        printf 'FAIL: unextracted A/V audio mutation returned %d instead of 65.\n' \
-            "${mutated_no_extract_status}" >&2
-        exit 65
-    fi
-    [[ ! -e ${mutated_no_extract_result} ]] || {
-        printf 'FAIL: unextracted A/V audio mutation published a result-file.\n' >&2
-        exit 65
-    }
-    grep -Fq -- 'the final media file failed FFprobe validation:' \
-        "${TEST_ROOT}/audio-no-extract-mutated.stdout" || {
-        printf 'FAIL: audio-no-extract-mutated failed for an unexpected reason.\n' >&2
-        sed -n '1,120p' -- "${TEST_ROOT}/audio-no-extract-mutated.stdout" >&2 || true
-        exit 65
-    }
+    assert_real_media_refusal "${mutated_no_extract_status}" \
+        "${mutated_no_extract_result}" \
+        "${TEST_ROOT}/audio-no-extract-mutated.stdout" unexpected-content-video
 
     # Negative control: an attached cover must not hide a real content-video
     # stream. Reuse the no-extract mutant so A/V+cover reaches final validation.
@@ -1429,39 +1448,28 @@ PY_COVER_MUTATION
         >"${TEST_ROOT}/audio-no-extract-cover-mutated.stdout" 2>&1
     mutated_no_extract_cover_status=$?
     set -e
-    if ((mutated_no_extract_cover_status != 65)); then
-        printf 'FAIL: unextracted A/V+cover mutation returned %d instead of 65.\n' \
-            "${mutated_no_extract_cover_status}" >&2
-        exit 65
-    fi
-    [[ ! -e ${mutated_no_extract_cover_result} ]] || {
-        printf 'FAIL: unextracted A/V+cover mutation published a result-file.\n' >&2
-        exit 65
-    }
-    grep -Fq -- 'the final media file failed FFprobe validation:' \
-        "${TEST_ROOT}/audio-no-extract-cover-mutated.stdout" || {
-        printf 'FAIL: audio-no-extract-cover-mutated failed for an unexpected reason.\n' >&2
-        sed -n '1,120p' -- "${TEST_ROOT}/audio-no-extract-cover-mutated.stdout" >&2 || true
-        exit 65
-    }
+    assert_real_media_refusal "${mutated_no_extract_cover_status}" \
+        "${mutated_no_extract_cover_result}" \
+        "${TEST_ROOT}/audio-no-extract-cover-mutated.stdout" unexpected-content-video
 }
 
 test_real_fragment_routing_and_mutations() {
     local dash_final hls_final mutated_audio_codec mutated_audio_engine
     local mutated_audio_final mutated_engine mutation_diagnostic mutation_status
     local video_only_status
+    local inspection_status=0
 
     # Scenario: HLS fragments stay on yt-dlp's native downloader.
     : >"${ARIA2_INVOCATION_LOG}"
     run_engine video hls "http://127.0.0.1:${PORT}/hls/stream.m3u8"
     hls_final=${RUN_FINAL_FILE}
     [[ -f ${hls_final} ]] || {
-        printf 'FAIL: HLS result is absent.\n' >&2
+        (printf 'FAIL: HLS result is absent.\n' >&2) || :
         exit 65
     }
     assert_media_streams "${hls_final}"
-    [[ ! -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: aria2c was invoked for native HLS fragments.\n' >&2
+    [[ -f ${ARIA2_INVOCATION_LOG} && ! -L ${ARIA2_INVOCATION_LOG} && ! -s ${ARIA2_INVOCATION_LOG} ]] || {
+        (printf 'FAIL: aria2c was invoked for native HLS fragments.\n' >&2) || :
         exit 65
     }
 
@@ -1470,12 +1478,12 @@ test_real_fragment_routing_and_mutations() {
     run_engine video dash "http://127.0.0.1:${PORT}/dash/stream.mpd"
     dash_final=${RUN_FINAL_FILE}
     [[ -f ${dash_final} ]] || {
-        printf 'FAIL: DASH result is absent.\n' >&2
+        (printf 'FAIL: DASH result is absent.\n' >&2) || :
         exit 65
     }
     assert_media_streams "${dash_final}"
-    [[ ! -s ${ARIA2_INVOCATION_LOG} ]] || {
-        printf 'FAIL: aria2c was invoked for native DASH fragments.\n' >&2
+    [[ -f ${ARIA2_INVOCATION_LOG} && ! -L ${ARIA2_INVOCATION_LOG} && ! -s ${ARIA2_INVOCATION_LOG} ]] || {
+        (printf 'FAIL: aria2c was invoked for native DASH fragments.\n' >&2) || :
         exit 65
     }
 
@@ -1486,18 +1494,12 @@ test_real_fragment_routing_and_mutations() {
         --mode video \
         --output-dir "${TEST_ROOT}/output" \
         --result-file "${TEST_ROOT}/video-only.result" \
-        "http://127.0.0.1:${PORT}/video-only.mp4"
+        "http://127.0.0.1:${PORT}/video-only.mp4" \
+        >"${TEST_ROOT}/video-only.stdout" 2>&1
     video_only_status=$?
     set -e
-    if ((video_only_status != 65)); then
-        printf 'FAIL: missing-audio validation returned %d instead of 65.\n' \
-            "${video_only_status}" >&2
-        exit 65
-    fi
-    [[ ! -e ${TEST_ROOT}/video-only.result ]] || {
-        printf 'FAIL: invalid video-only media published a result file.\n' >&2
-        exit 65
-    }
+    assert_real_media_refusal "${video_only_status}" "${TEST_ROOT}/video-only.result" \
+        "${TEST_ROOT}/video-only.stdout" missing-audio
 
     # Mutation test: deleting the protocol-specific override must be detected.
     mutated_engine="${TEST_ROOT}/download-video-mutated.sh"
@@ -1505,7 +1507,13 @@ test_real_fragment_routing_and_mutations() {
     sed -i "/--downloader 'dash,m3u8:native'/d" "${mutated_engine}"
     # shellcheck disable=SC2310 # Predicate success means the mutation escaped detection.
     if assert_native_fragment_routing "${mutated_engine}"; then
-        printf 'FAIL: routing mutation was not detected.\n' >&2
+        (printf 'FAIL: routing mutation was not detected.\n' >&2) || :
+        exit 65
+    else
+        inspection_status=$?
+    fi
+    if ((inspection_status != 1)); then
+        (printf 'FAIL: unable to inspect the routing mutation.\n' >&2) || :
         exit 65
     fi
 
@@ -1528,7 +1536,7 @@ if count != 1:
 path.write_text(text.replace(needle, "--audio-format mp3", 1), encoding="utf-8")
 PY_FORCE_MP3
     grep -Fq -- '--audio-format mp3' "${mutated_audio_engine}" || {
-        printf 'FAIL: unable to create the forced-MP3 audio mutation.\n' >&2
+        (printf 'FAIL: unable to create the forced-MP3 audio mutation.\n' >&2) || :
         exit 65
     }
     : >"${ARIA2_INVOCATION_LOG}"
@@ -1542,8 +1550,8 @@ PY_FORCE_MP3
         2>"${mutation_diagnostic}"
     mutation_status=$?
     set -e
-    if ((mutation_status == 0)); then
-        printf 'FAIL: forced-MP3 mutation escaped the Opus preservation test.\n' >&2
+    if ((mutation_status != 65)); then
+        (printf 'FAIL: forced-MP3 mutation returned %d instead of 65.\n' "${mutation_status}" >&2) || :
         exit 65
     fi
     mutated_audio_codec=$(
@@ -1552,12 +1560,12 @@ PY_FORCE_MP3
             "${mutated_audio_final}"
     )
     [[ ${mutated_audio_codec} == mp3 ]] || {
-        printf 'FAIL: forced-MP3 mutation did not produce MP3 as expected; got %s.\n' \
-            "${mutated_audio_codec}" >&2
+        (printf 'FAIL: forced-MP3 mutation did not produce MP3 as expected; got %s.\n' \
+            "${mutated_audio_codec}" >&2) || :
         exit 65
     }
     grep -Fq -- 'audio codec changed from opus to mp3' "${mutation_diagnostic}" || {
-        printf 'FAIL: forced-MP3 mutation failed for an unexpected reason.\n' >&2
+        (printf 'FAIL: forced-MP3 mutation failed for an unexpected reason.\n' >&2) || :
         sed -n '1,120p' -- "${mutation_diagnostic}" >&2 || true
         exit 65
     }
@@ -1615,32 +1623,36 @@ parse_qualification_arguments() {
                 SIMULATE_NETWORK=true
                 ;;
             --network-destination)
-                (($# >= 2)) || {
-                    printf 'Error: --network-destination requires an existing test directory.\n' >&2
+                [[ -n ${2:-} && -z ${NETWORK_DESTINATION} ]] || {
+                    (printf 'Error: --network-destination requires one nonempty test directory.\n' >&2) || :
                     return 64
                 }
                 NETWORK_DESTINATION=$2
+                # A trailing slash can otherwise make -L follow the final symlink.
+                while [[ ${NETWORK_DESTINATION} == */ && ${NETWORK_DESTINATION} != / ]]; do
+                    NETWORK_DESTINATION=${NETWORK_DESTINATION%/}
+                done
                 shift
                 ;;
             *)
-                printf 'Error: unknown qualification option: %s\n' "$1" >&2
+                (printf 'Error: unknown qualification option: %s\n' "$1" >&2) || :
                 return 64
                 ;;
         esac
         shift
     done
     if [[ ${SIMULATE_NETWORK} == true && -n ${NETWORK_DESTINATION} ]]; then
-        printf 'Error: --simulate-network and --network-destination are mutually exclusive.\n' >&2
+        (printf 'Error: --simulate-network and --network-destination are mutually exclusive.\n' >&2) || :
         return 64
     fi
     if [[ -n ${NETWORK_DESTINATION} ]]; then
         [[ ${NETWORK_DESTINATION} == /* && -d ${NETWORK_DESTINATION} &&
             ! -L ${NETWORK_DESTINATION} ]] || {
-            printf 'CIFS qualification: NOT EXECUTED (test directory must be absolute and physical).\n' >&2
+            (printf 'CIFS qualification: NOT EXECUTED (test directory must be absolute and physical).\n' >&2) || :
             return 64
         }
         if ! { exec {NETWORK_DESTINATION_FD}<"${NETWORK_DESTINATION}"; } 2>/dev/null; then
-            printf 'CIFS qualification: NOT EXECUTED (test directory cannot be opened).\n' >&2
+            (printf 'CIFS qualification: NOT EXECUTED (test directory cannot be opened).\n' >&2) || :
             return 77
         fi
         verify_cifs_directory "${NETWORK_DESTINATION}" "${NETWORK_DESTINATION_FD}"

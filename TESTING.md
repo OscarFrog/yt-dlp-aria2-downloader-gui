@@ -3353,10 +3353,18 @@ repetition and metadata changes must preserve hashes, inodes and
 timestamps without new GET requests; a changed native input extension must be
 refused before GET or postprocessing. Literal dollar/percent destinations cover
 both native and direct transport with defined and undefined environment names.
-Successful local
-and simulated-network cases also check for destination staging/path/publication
-residues and any retained local media workspace. It does not simulate
+The real-tool runner requires one complete LF-terminated result path, a
+nonempty source codec for codec comparisons and an intact invocation log
+when proving that HLS or DASH bypassed aria2. Simulated staging must report
+one absolute workspace path, which must be gone when the engine returns.
+Both local and simulated cases check for destination staging, path and
+publication residues. The simulation does not reproduce
 SMB caching, reconnects, Unix-extension behavior or kernel-blocked syscalls.
+For negative media cases, require status 65, no published result entry,
+the FFprobe validation diagnostic and exactly one matching validation reason.
+Truncation expects `tail-inconsistent`, a video without audio expects
+`missing-audio`, and the cover and unextracted audio mutations expect
+`unexpected-content-video`. An earlier refusal cannot qualify the case.
 Helper fault injection covers unsupported hard links/rename, copy/write errors,
 collisions, signals, identities and private-root selection; simulated failures
 must not be reported as actual network failures.
@@ -3399,7 +3407,9 @@ required merely because the implementation is Python.
 
 Status for this change: **NOT EXECUTED on a real CIFS mount**. Use a disposable
 share explicitly authorized by its owner, never a production destination.
-`--network-destination` requires an observed CIFS (`0xff534d42`) or SMB2
+`--network-destination` accepts one nonempty directory. A missing, empty
+or repeated destination or a final symlink even with a trailing slash is
+rejected with status 64. The directory requires an observed CIFS (`0xff534d42`) or SMB2
 (`0xfe534d42`) filesystem. It pins the parent directory, checks the filesystem
 before creating its unique child, and rechecks parent/child identities and
 filesystem types before reporting success. Non-CIFS or unavailable observations
