@@ -461,8 +461,9 @@ test_staging_signal_registration() {
     python3 -I -B - "${library_copy}" "${mock_bin}" "${TEST_ROOT}" <<'PY_STAGING_SIGNALS'
 from pathlib import Path
 import os
-import shutil
+import re
 import signal
+import stat
 import subprocess
 import sys
 
@@ -493,9 +494,13 @@ run_root() {
     "$@"
 }
 mktemp() {
-    local created=''
+    local created='' identity=''
     created=$(command /usr/bin/mktemp "$@") || return $?
-    printf '%s\n' "${created}" >>"${case_root}/paths"
+    if ! identity=$(LC_ALL=C stat -c '%d:%i' -- "${created}") ||
+        ! printf '%s\0%s\0' "${created}" "${identity}" >>"${case_root}/paths"; then
+        rmdir -- "${created}" || :
+        return 74
+    fi
     if [[ (${slot} == bootstrap && $* == -d) ||
         ($* == *"yt-dlp-aria2-downloader-${slot}."*) ]]; then
         if [[ ${phase} == acquisition || ${phase} == repeat ]]; then
@@ -531,6 +536,45 @@ else
 fi
 exit 99
 '''
+
+
+def remaining_stages(case, slot, phase):
+    """Only direct children of the case and the requested /tmp stage are eligible."""
+    try:
+        raw = (case/'paths').read_bytes()
+    except FileNotFoundError:
+        raw = b''
+    fields = raw.split(b'\0')
+    if fields[-1] or len(fields) % 2 != 1:
+        raise RuntimeError('truncated staging receipt')
+    pending = []
+    roles = []
+    for path_bytes, identity in zip(fields[0:-1:2], fields[1::2], strict=True):
+        path = Path(os.fsdecode(path_bytes))
+        if (os.fsencode(path) != path_bytes or not re.fullmatch(rb'[0-9]+:[0-9]+', identity)):
+            raise RuntimeError('malformed staging receipt')
+        if path.parent == case and re.fullmatch(r'tmp\.[a-zA-Z0-9]{10}', path.name):
+            roles.append('bootstrap')
+        elif slot != 'bootstrap' and path.parent == Path('/tmp') and re.fullmatch(
+                rf'yt-dlp-aria2-downloader-{slot}\.[a-zA-Z0-9]{{8}}', path.name):
+            roles.append(slot)
+        else:
+            raise RuntimeError('foreign staging receipt')
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity:
+            raise RuntimeError('replaced staging directory')
+        pending.append((path, info))
+    expected = ['bootstrap'] if slot != 'application' else []
+    if slot != 'bootstrap' and phase not in ('mktemp-error', 'unsafe-path'):
+        expected.append(slot)
+    if roles != expected:
+        raise RuntimeError(('staging acquisitions', roles, expected))
+    return pending
+
+
 for slot in ('application', 'rpmfusion', 'bootstrap'):
     phases = ('acquisition',) if slot == 'bootstrap' else ('acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
     for phase in phases:
@@ -541,27 +585,29 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
             foreign = case/'foreign'
             foreign.mkdir()
             (foreign/'keep').write_text('unowned input\n')
-            environment = dict(os.environ, PATH=f'{mock_bin}:/usr/bin:/bin',
+            environment = dict(os.environ, PATH=f'{mock_bin}:/usr/bin:/bin', TMPDIR=str(case),
                                MOCK_DNF_LOG=str(case/'dnf'), MOCK_STAGE_LOG=str(case/'stage'),
                                MOCK_ROOT_COMMAND_LOG=str(case/'root-commands'))
-            result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
-                                    env=environment, capture_output=True, text=True, timeout=10)
-            paths = (case/'paths').read_text().splitlines() if (case/'paths').exists() else []
             try:
+                result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
+                                        env=environment, capture_output=True, timeout=10, check=False)
                 expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path') else 128 + getattr(signal, 'SIG'+name)
                 if result.returncode != expected:
                     raise RuntimeError((slot, phase, name, result.returncode, expected, result.stderr))
-                if not paths and phase not in ('mktemp-error', 'unsafe-path'):
-                    raise RuntimeError((slot, phase, 'no acquisition was exercised'))
                 if (foreign/'keep').read_text() != 'unowned input\n':
                     raise RuntimeError((slot, phase, 'foreign path was changed'))
-                remaining = [path for path in paths if Path(path).exists()]
-                if remaining:
-                    raise RuntimeError((slot, phase, name, 'orphan staging', remaining))
-            finally:
-                for path in paths:
-                    if Path(path).is_dir() and not Path(path).is_symlink():
-                        shutil.rmtree(path)
+                if remaining_stages(case, slot, phase):
+                    raise RuntimeError((slot, phase, name, 'orphan staging'))
+            except BaseException as failure:
+                # The outer fixture owns the case. Never recursively remove a
+                # path derived from child output, even during timeout recovery.
+                try:
+                    for path, info in remaining_stages(case, slot, phase):
+                        if path.parent == Path('/tmp') and os.path.samestat(info, path.lstat()):
+                            path.rmdir()
+                except (OSError, RuntimeError) as secondary:
+                    failure.add_note(f'Staging recovery failed: {secondary}')
+                raise
 print('Fedora staging acquisition, registration, repeated signals and chmod failures passed.')
 PY_STAGING_SIGNALS
 }
@@ -578,7 +624,7 @@ main() {
     local quoted_rpm='' quoted_key='' imported_key=''
     local rpmfusion_originals='' source_role='' comparison=0
 
-    for command_name in bash chmod cmp ln mktemp python3 rm sed; do
+    for command_name in bash chmod cmp ln mktemp python3 rm rmdir sed stat; do
         require_test_command "${command_name}"
     done
 
