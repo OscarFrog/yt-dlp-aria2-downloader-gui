@@ -2017,10 +2017,25 @@ if [[ ${1:-} == -I && ${2:-} == -S && ${3:-} == -u && ${4:-} == -c &&
     if [[ ${MOCK_PIPELINE_REDACTOR_FAILURE:-0} == 1 ]]; then
         exit 75
     fi
+    program=$5
+    if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
+        # A second generic message produces the same category. Witness the
+        # complete synthetic extractor line, including LF, at the actual read.
+        anchor='        line = sys.stdin.buffer.readline(line_limit + 1)'
+        before=${program%%"${anchor}"*}
+        after=${program#*"${anchor}"}
+        [[ ${before} != "${program}" && ${after} != *"${anchor}"* ]] || exit 98
+        witness='
+        import hashlib
+        if hashlib.sha256(line).hexdigest() == "2b18d5a1b44b272b2aac73b06109e4fc82b82570a748e67ad09f665a43993776":
+            sys.stdout.buffer.write(b"[MOCK_PLAN_DIAGNOSTIC_READ]\n")'
+        program="${before}${anchor}${witness}${after}"
+    fi
     if [[ ${MOCK_YTDLP_DIAGNOSTIC_DROP:-0} == 1 ]]; then
-        program=$5
         [[ ${program} == *'sys.stdout.buffer.write(message)'* ]] || exit 98
         program=${program//sys.stdout.buffer.write(message)/pass}
+    fi
+    if [[ ${program} != "$5" ]]; then
         exec /usr/bin/python3 -I -S -u -c "${program}"
     fi
 fi

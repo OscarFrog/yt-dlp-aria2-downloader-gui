@@ -1511,6 +1511,10 @@ The automated suite checks, among other things:
   including consumers that closed all inherited lock descriptors;
 - aria2 diagnostic filters drain the producer's final cancellation message
   before closing, while unexpected redaction failures remain fatal;
+- the mock plan failure requires the exact private extractor line at the
+  yt-dlp filter input, two complete withheld diagnostics, the planning context
+  and status 1. The test-only filter emits a constant receipt immediately
+  after reading that line. Never print captured data on a failed assertion;
 - trimming of leading and trailing whitespace entered in the GUI;
 - exact GUI YouTube-host classification and false-domain rejection, with exactly
   HLS/Firefox video plus audio for YouTube and complete video plus audio for

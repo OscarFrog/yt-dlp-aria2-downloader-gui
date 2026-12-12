@@ -102,27 +102,39 @@ test_mock_runtime_version_formats() {
 }
 
 test_mock_runtime_worker_failure() {
-    local escalated_timeout_probe_result forbidden_source_name=''
-    local invalid_probe_result timeout_probe_result
+    local escalated_timeout_probe_result invalid_probe_result timeout_probe_result
 
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
     prepare_argument_log 'forbidden-external-diagnostic-redaction'
-    assert_status 1 'forbidden external diagnostic is redacted' \
-        env MOCK_PLAN_EXIT_STATUS=1 MOCK_FORBIDDEN_EXTERNAL_ERROR=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+    # Never include captured bytes in an assertion, even on a wrong exit status.
+    python3 -I -B - "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=redacted-external-diagnostic'
-    assert_text_not_contains "${ASSERT_OUTPUT}" "${forbidden_source_name}" \
-        'forbidden external source label is absent from engine diagnostics'
-    assert_text_contains "${ASSERT_OUTPUT}" '[YTDLP_DIAGNOSTIC]' \
-        'external diagnostic is replaced by a controlled privacy category'
-    assert_text_contains "${ASSERT_OUTPUT}" '[ENGINE_PLAN] Format planning failed.' \
-        'planning failure identifies its operation'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'does not distinguish access, network or format-selection problems' \
-        'planning status is not treated as a specific external cause'
-    assert_text_contains "${ASSERT_OUTPUT}" 'Review the diagnostic output before retrying.' \
-        'planning failure requests inspection before another attempt'
+        -- 'https://example.com/watch?v=redacted-external-diagnostic' <<'PY_PLAN_REDACTION'
+import os
+import subprocess
+import sys
+
+result = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True,
+                        env=dict(os.environ, MOCK_PLAN_EXIT_STATUS='1', MOCK_FORBIDDEN_EXTERNAL_ERROR='1'))
+label = bytes.fromhex('7868616d73746572')
+if label in result.stdout.lower() or label in result.stderr.lower():
+    raise SystemExit('FAIL: private diagnostic output escaped the filter')
+if result.returncode != 1:
+    raise SystemExit('FAIL: unexpected planning status')
+receipt = b'[MOCK_PLAN_DIAGNOSTIC_READ]\n'
+diagnostic = b'[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.\n'
+records = b'\n' + result.stderr
+if result.stderr.count(receipt) != 1 or b'\n' + receipt not in records:
+    raise SystemExit('FAIL: missing or repeated diagnostic filter input')
+if result.stderr.count(diagnostic) != 2 or receipt + diagnostic * 2 not in result.stderr:
+    raise SystemExit('FAIL: expected two controlled diagnostics after the private input')
+prefix = b'[ENGINE_PLAN] Format planning failed.'
+lines = result.stderr.split(b'\n')
+context = [line for line in lines if line.startswith(prefix)]
+if (len(context) != 1 or lines[-1].startswith(prefix)
+        or b'does not distinguish access, network or format-selection problems' not in context[0]
+        or b'Review the diagnostic output before retrying.' not in context[0]):
+    raise SystemExit('FAIL: missing planning context')
+PY_PLAN_REDACTION
 
     prepare_argument_log 'immediate-worker-failure'
     assert_status 23 'an immediate yt-dlp failure preserves its real status' \
