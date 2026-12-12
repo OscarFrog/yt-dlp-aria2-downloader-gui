@@ -3930,7 +3930,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                             return live[0] / 'stat'
 
                         sibling_stat = live_pipe()
-                        source = (PROJECT / filename).read_text()
+                        source = (PROJECT / filename).read_text(encoding='utf-8')
                         start = source.index('process_threads_are_quiescent() {')
                         name = ('download_group_has_live_member' if filename == 'download-video.sh'
                                 else 'worker_group_has_live_member')
@@ -4099,10 +4099,12 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 real_read = Path.read_text
                 real_send = signal.pidfd_send_signal
                 sent = []
+                refusal = PermissionError('task observation revoked after STOP')
+                deny_task = mock.Mock(side_effect=refusal)
 
                 def read(path, *args, **kwargs):
                     if str(path).startswith(f'/proc/{process.pid}/task/'):
-                        raise PermissionError('task observation revoked after STOP')
+                        deny_task(tuple(sent))
                     return real_read(path, *args, **kwargs)
 
                 def send(descriptor, number, *args):
@@ -4115,6 +4117,9 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     with self.assertRaises(SystemExit) as result:
                         exec(compile(code, filename, 'exec'), {})
                 self.assertEqual(result.exception.code, 1)
+                self.assertEqual(deny_task.call_args_list, [mock.call((signal.SIGSTOP,))],
+                                 'task read refusal was not reached between STOP and CONT')
+                self.assertIs(result.exception.__context__, refusal)
                 self.assertEqual(sent, [signal.SIGSTOP, signal.SIGCONT])
                 deadline = time.monotonic() + 1
                 while Path(f'/proc/{process.pid}/stat').read_text().rsplit(') ', 1)[1].split()[0] in ('T', 't'):
@@ -4496,26 +4501,42 @@ thread.join()
     def test_waitid_failure_after_admission_keeps_consumer_supervised(self):
         child = self.child(slow=True)
         wrapper = self.root / 'waitid-denied.py'
-        wrapper.write_text('''import importlib.util, os, sys
+        wrapper.write_text('''import errno, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location('supervisor', sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 real_check = module.check_capabilities
+first = []
+def denied(kind, pid, options):
+    error = PermissionError(errno.EACCES, 'waitid revoked after admission')
+    if not first:
+        first.append((kind, pid, options, error))
+    raise error
 def check():
     real_check()
-    def denied(*args): raise PermissionError('waitid revoked after admission')
     os.waitid = denied
 module.check_capabilities = check
-sys.exit(module.supervise([sys.executable, sys.argv[2]], 5, 1))
+status = module.supervise([sys.executable, sys.argv[2]], 5, 1)
+# A silent None and a caught waitid error can leave the same supervision state.
+if first:
+    kind, pid, options, error = first[0]
+    trace = error.__traceback__
+    if (kind == os.P_PID and options == (os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            and error.errno == errno.EACCES and trace is not None
+            and trace.tb_frame.f_code is module.supervise.__code__):
+        print(pid)
+sys.exit(status)
 ''')
         process = self.launch([sys.executable, '-I', '-B', str(wrapper),
                                str(PROJECT / 'private-process-supervisor.py'), str(child)])
-        self.wait_file('ready', process)
+        consumer = int(self.wait_file('ready', process))
         process.send_signal(signal.SIGTERM)
         self.wait_file('term', process)
         self.assertIsNone(process.poll())
         out, err = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 143, (out, err))
+        self.assertEqual(out, f'{consumer}\n'.encode('ascii'),
+                         'post-admission waitid denial not witnessed for the admitted consumer')
         self.assertTrue((self.root / 'last-access').exists())
         self.assertFalse((self.root / 'early-cleanup').exists())
         self.assertFalse(self.sample_consumers()['live'])
@@ -4640,7 +4661,7 @@ os._exit(0)
 
         for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
                                  ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT')):
-            source = (PROJECT / filename).read_text()
+            source = (PROJECT / filename).read_text(encoding='utf-8')
             opening = "<<'" + marker + "'\n"
             self.assertEqual(source.count(opening), 1)
             code = source.split(opening, 1)[1].split('\n' + marker, 1)[0]
@@ -4814,8 +4835,8 @@ esac
             root.mkdir()
             (root / 'producer.py').write_text(producer)
             (root / 'probe.sh').write_text(wrapper)
-            (root / 'definitions.sh').write_text('' if mode == 'sentinel' else code)
-            (root / 'sentinel.sh').write_text(code if mode == 'sentinel' else '')
+            (root / 'definitions.sh').write_text('' if mode == 'sentinel' else code, encoding='utf-8')
+            (root / 'sentinel.sh').write_text(code if mode == 'sentinel' else '', encoding='utf-8')
             process = None
 
             def collect_process():
@@ -4917,8 +4938,8 @@ esac
     def test_shell_quiescence_rechecks_complete_inventory(self):
         # Exercise the actual Bash predicates against a private procfs model.
         # No live process is created or signaled by the modeled state change.
-        engine = (PROJECT / 'download-video.sh').read_text()
-        gui = (PROJECT / 'download-video-gui.sh').read_text()
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         engine_probe = engine[engine.index('process_threads_are_quiescent() {'):
                               engine.index('download_group_is_absent() {')]
         engine_wait = engine[engine.index('wait_for_download_exit() {'):
@@ -5002,8 +5023,8 @@ printf '%s\n' "$status"
                                      'unexpected quiescence observation for this inventory')
 
     def source_without_main(self, name):
-        source = (PROJECT / name).read_text().removesuffix('main "$@"\n')
-        return source + (PROJECT / 'private-process-signals.sh').read_text()
+        source = (PROJECT / name).read_text(encoding='utf-8').removesuffix('main "$@"\n')
+        return source + (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
 
     def loaded_signal_functions(self, filename, *, omit=False):
         # Observe the shell definitions in the real entry point before it can
@@ -5016,9 +5037,10 @@ printf '%s\n' "$status"
             shutil.copy2(PROJECT / filename, entry)
             probe = '\n    declare -f signal_owned_process escalate_owned_process || exit 43\n    exit 42'
             source, count = re.subn(r'^    source "[^"]+/private-process-signals[.]sh" [|][|] exit 66$',
-                                    lambda match: ('' if omit else match[0]) + probe, entry.read_text(), flags=re.M)
+                                    lambda match: ('' if omit else match[0]) + probe,
+                                    entry.read_text(encoding='utf-8'), flags=re.M)
             self.assertEqual(count, 1)
-            entry.write_text(source)
+            entry.write_text(source, encoding='utf-8')
             launcher = root / 'launcher'
             launcher.symlink_to(entry)
             library = PROJECT / 'private-process-signals.sh'
@@ -5034,7 +5056,7 @@ printf '%s\n' "$status"
             args = ['--mode', 'video', '--url-file', str(request)] if filename == 'download-video.sh' else []
             result = subprocess.run([launcher, *args], cwd=root, stdin=subprocess.DEVNULL,
                                     env=dict(PATH=str(root) + os.pathsep + os.defpath, HOME=str(root),
-                                             LC_ALL='C.UTF-8'), capture_output=True, text=True, timeout=10)
+                                             LC_ALL='C.UTF-8'), capture_output=True, encoding='utf-8', timeout=10)
             self.assertFalse((root / 'media-command-invoked').exists(), 'A presence-only media command was invoked')
             if omit:
                 self.assertEqual(result.returncode, 43, result.stderr)
@@ -5289,7 +5311,7 @@ child = subprocess.Popen([sys.executable, str(root / 'consumer.py')], start_new_
 child.wait()
 ''')
         source = self.root / 'gui-functions.sh'
-        source.write_text(self.source_without_main('download-video-gui.sh'))
+        source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
         wrapper = self.root / 'gui.sh'
         wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -5983,9 +6005,11 @@ subprocess.Popen([sys.executable, sys.argv[1], 'https://synthetic.invalid/observ
 while not Path(sys.argv[1]).with_name('ready').exists(): time.sleep(.01)
 ''')
         p = self.launch([sys.executable, str(launcher), str(child)])
-        self.wait_file('ready', p)
-        p.wait(timeout=5)
+        consumer = int(self.wait_file('ready', p))
+        self.assertEqual(p.wait(timeout=5), 0)
         state = self.sample_consumers()
+        row = state['live'][str(consumer)]
+        self.assertEqual(row['session'], consumer, 'orphan did not start a new session')
         # Exercise the actual Zenity harness verdict, before any rescue. A
         # surviving new-session worker must turn the qualification red itself.
         (self.root / 'processes-current.json').write_text(json.dumps(state))
@@ -5998,10 +6022,11 @@ assert_no_residual_processes "$2" "$2/stop"
 ''', 'bash', str(harness), str(self.root)], capture_output=True)
         self.assertEqual(verdict.returncode, 65, 'Zenity harness accepted a surviving new-session worker before rescue')
         self.assertIn(b'surviving qualification descendants', verdict.stderr)
-        self.assertTrue(state['live'], 'new-session orphan escaped observation before rescue')
-        self.assertTrue(state['url_in_argv'], 'synthetic URL escaped the independent observer')
+        self.assertIn((consumer, row['start']), state['url_in_argv'],
+                      'synthetic URL escaped the independent observer')
         self.assertNotIn(str(os.getpid()), state['live'])
-        self.assertTrue(self.sample_consumers()['live'], 'harness rescued the witness before its verdict')
+        self.assertEqual(self.sample_consumers()['live'][str(consumer)]['start'], row['start'],
+                         'harness did not retain the same witness through its verdict')
 
     def timeout_pidfd_terminal(self, descriptor):
         readiness = select.poll()
@@ -6180,10 +6205,15 @@ if os.read(int(sys.argv[2]), 1) != b'R': raise SystemExit(70)
     def test_observer_intentionally_opened_external_application(self):
         child = self.child()
         p = self.launch(['env', 'YTDLP_QUALIFICATION_EXTERNAL=1', sys.executable, str(child)])
-        self.wait_file('ready', p)
+        self.assertEqual(int(self.wait_file('ready', p)), p.pid)
         self.observer.claim(p.pid)
         self.assertFalse(self.sample_consumers()['live'])
         self.assertIsNone(p.poll(), 'observation must not signal the opened application')
+        row = self.observer.stat(p.pid)
+        self.assertIsNotNone(row)
+        self.assertIn((p.pid, row['start']), self.observer.external)
+        self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
+        self.assertFalse((self.root / 'term').exists())
 
     def test_runtime_probe_keeps_its_temporary_and_update_lock(self):
         child = self.child(slow=True, new_group=True)
@@ -6254,11 +6284,12 @@ exit "$?"
             raise
         else:
             os.close(descriptor)
+        return pid
 
     def engine_case(self, reuse):
         self.child(slow=True)
         source = self.root / 'engine-functions.sh'
-        source.write_text(self.source_without_main('download-video.sh'))
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
         wrapper = self.root / 'engine.sh'
         wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -6304,17 +6335,26 @@ exit "$status"
         self.assertFalse(self.sample_consumers()['live'])
 
     def probe_case(self, gui):
+        import stat
+
         self.child(resistant=True, new_group=True)
         binary = self.root / 'ffprobe'
         binary.write_text('''#!/bin/bash
-python3 "${0%/*}/consumer.py" &
-while [[ ! -s ${0%/*}/ready ]]; do sleep .01; done
+root=${0%/*}
+printf "%s" "$BASHPID" >"$root/producer.tmp" && mv -T -- "$root/producer.tmp" "$root/producer" || exit 125
+python3 "$root/consumer.py" &
+deadline=$((SECONDS + 15))
+while [[ ! -e $root/release-producer ]]; do
+    ((SECONDS < deadline)) || exit 125
+    sleep .01
+done
+printf released >"$root/producer-released" || exit 125
 exit 23
 ''')
         binary.chmod(0o700)
         engine_source = self.root / 'engine-functions.sh'
         engine_code = self.source_without_main('download-video.sh')
-        engine_source.write_text(engine_code)
+        engine_source.write_text(engine_code, encoding='utf-8')
         cont_traps = [line.strip() for line in engine_code.splitlines()
                       if line.strip().startswith('trap ') and line.endswith(' CONT')]
         self.assertEqual(len(cont_traps), 1)
@@ -6326,7 +6366,19 @@ PRIVATE_ARIA2_METADATA=$2
 PROCESS_SUPERVISOR=$3/private-process-supervisor.py
 REUSE_CURRENT_SESSION=$4
 export PATH="$2:$PATH"
-trap 'status=$?; stop_download_worker || exit 125; rm -f -- "$PRIVATE_ARIA2_METADATA/probe.json"; exit "$status"' EXIT
+finish_probe() {
+    local status=$? deadline
+    stop_download_worker || exit 125
+    printf stopped >"$OUTPUT_LOCK_ROOT/probe-stopped" || exit 125
+    deadline=$((SECONDS + 10))
+    while [[ ! -e $OUTPUT_LOCK_ROOT/allow-removal ]]; do
+        ((SECONDS < deadline)) || exit 125
+        sleep .01
+    done
+    rm -- "$PRIVATE_ARIA2_METADATA/probe.json" || exit 125
+    exit "$status"
+}
+trap finish_probe EXIT
 trap 'request_shutdown TERM 143' TERM
 @CONT_TRAP@
 eval "$(declare -f signal_download_worker | sed '1s/signal_download_worker/observed_signal_download_worker/')"
@@ -6340,7 +6392,7 @@ exit "$?"
         arguments = ['bash', str(engine), str(engine_source), str(self.root), str(PROJECT), str(gui).lower()]
         if gui:
             source = self.root / 'gui-functions.sh'
-            source.write_text(self.source_without_main('download-video-gui.sh'))
+            source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
             wrapper = self.root / 'gui.sh'
             wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -6375,18 +6427,45 @@ wait "$WORKER_PID"
 ''')
             arguments = ['bash', str(wrapper), str(source), str(self.root), *arguments]
         p = self.launch(arguments)
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
         if gui:
             # The probe consumer can start before the GUI wrapper installs its trap.
             self.wait_file('gui-term-ready', p)
-        self.assertTrue((self.root / 'probe.json').exists())
+        capture = self.root / 'probe.json'
+        # Pin the directory entry without following a replacement symlink or
+        # keeping the producer's output stream open.
+        original_fd = os.open(capture, os.O_PATH | os.O_NOFOLLOW)
+        self.addCleanup(os.close, original_fd)
+        original = os.fstat(original_fd)
+        self.assertTrue(stat.S_ISREG(original.st_mode))
+        row = self.observer.stat(consumer)
+        self.assertIsNotNone(row)
+        descriptor = os.pidfd_open(consumer)
+        self.addCleanup(os.close, descriptor)
+        self.assertTrue(observer.same_process(consumer, row))
+        producer = self.release_engine_producer(p, consumer)
+        self.assertEqual((row['group'], row['session']), (consumer, producer))
+        # WNOWAIT keeps the FFprobe leader pinned until the consumer exits.
+        fields = Path(f'/proc/{producer}/stat').read_bytes().rsplit(b') ', 1)[1].split()
+        self.assertEqual((fields[0], int(fields[49])), (b'Z', 23 << 8),
+                         'FFprobe did not retire normally with status 23')
+        self.assertFalse(self.timeout_pidfd_terminal(descriptor))
         self.sample_consumers()
         p.send_signal(signal.SIGTERM)
+        self.wait_file('probe-stopped', p)
+        self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'probe cleanup preceded consumer exit')
+        try:
+            retained = capture.lstat()
+        except FileNotFoundError:
+            self.fail('probe capture was removed before shutdown')
+        self.assertTrue(os.path.samestat(original, retained), 'probe capture was replaced')
+        (self.root / 'allow-removal').touch(exist_ok=False)
         p.communicate(timeout=8)
         self.assertEqual(p.returncode, 143)
         self.assertTrue((self.root / 'term').exists())
         self.assertFalse(self.sample_consumers()['live'], 'timed FFprobe survived announced closure')
-        self.assertFalse((self.root / 'probe.json').exists())
+        with self.assertRaises(FileNotFoundError):
+            capture.lstat()
         if gui:
             self.assertTrue((self.root / 'gui-force').exists(), 'GUI did not delegate escalation')
             self.assertTrue((self.root / 'engine-force').exists(), 'engine CONT trap did not escalate')
@@ -6410,7 +6489,7 @@ wait "$WORKER_PID"
             "fd = os.open", "os.closerange(3, 1024)\nfd = os.open"
         ).replace('while True:', "while not (root / 'release').exists():"))
         source = self.root / 'engine-functions.sh'
-        source.write_text(self.source_without_main('download-video.sh'))
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
         # Only checkpoint serialization is inert; real stop, retention, locks
         # and descriptor-bound cleanup operate on a real live consumer.
         (self.root / 'checkpoint.py').write_text('pass\n')
@@ -6483,7 +6562,7 @@ exit "$DOWNLOAD_STATUS"
     def test_cli_escalates_subgroup_before_retiring_sentinel(self):
         self.child(resistant=True)
         source = self.root / 'engine-functions.sh'
-        source.write_text(self.source_without_main('download-video.sh'))
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
         wrapper = self.root / 'engine.sh'
         wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -6550,7 +6629,7 @@ finally:
     def test_gui_stops_timeout_subgroup_after_leader_exit(self):
         self.child(resistant=True)
         source = self.root / 'gui-functions.sh'
-        source.write_text(self.source_without_main('download-video-gui.sh'))
+        source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
         wrapper = self.root / 'gui.sh'
         wrapper.write_text('''#!/bin/bash
 source "$1"
@@ -6567,28 +6646,45 @@ WORKER_PID=$!
 process_is_direct_child_of "$WORKER_PID" "$BASHPID" WORKER_PID_START_TIME true
 while [[ ! -s $2/ready ]]; do sleep .01; done
 recover_worker_pgid "$WORKER_PID"
+deadline=$((SECONDS + 10))
+while [[ ! -e $2/admitted ]]; do
+    ((SECONDS < deadline)) || exit 125
+    sleep .01
+done
 : >"$2/release"
 wait "$WORKER_PID"
 stop_worker
 printf stopped >"$2/stopped"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root)])
-        self.wait_file('ready', p)
+        consumer = int(self.wait_file('ready', p))
         status = self.wait_file('timeout.stat', p)
         pid, _, fields = status.rpartition(') ')
-        self.adoptees.add((int(pid.split(' (', 1)[0]), int(fields.split()[19])))
+        timeout_pid = int(pid.split(' (', 1)[0])
+        self.adoptees.add((timeout_pid, int(fields.split()[19])))
+        release = self.root / 'admitted'
         try:
-            self.sample_consumers()
-        except observer.ObservationError as primary:
-            # The owner releases its own barrier, stops the timeout subgroup and
-            # waits without further input. Let it finish before teardown intervenes.
+            state = self.sample_consumers()
+            row = state['live'][str(consumer)]
+            self.assertEqual(row['parent'], timeout_pid)
+            descriptor = os.pidfd_open(consumer)
+            self.addCleanup(os.close, descriptor)
+            self.assertTrue(observer.same_process(consumer, row))
+            self.assertFalse(self.timeout_pidfd_terminal(descriptor))
+        except BaseException as primary:
+            # Unblock the owner for cleanup without converting a refusal to success.
             try:
+                release.touch(exist_ok=False)
                 self.finish(p, 10)
             except (OSError, subprocess.TimeoutExpired):
                 primary.add_note('Timeout fixture owner collection incomplete')
             raise
-        out, err = self.finish(p, 10)
-        self.assertEqual(p.returncode, 0, (out, err))
+        release.touch(exist_ok=False)
+        # Inherited pipes can outlive the wrapper and hide a premature return.
+        self.assertEqual(p.wait(timeout=10), 0)
+        self.assertTrue(self.timeout_pidfd_terminal(descriptor),
+                        'GUI returned before the timed consumer stopped')
+        p.communicate(timeout=5)
         self.assertFalse(self.sample_consumers()['live'], 'GUI claimed complete closure with a live timed probe')
         self.assertTrue((self.root / 'term').exists())
 
