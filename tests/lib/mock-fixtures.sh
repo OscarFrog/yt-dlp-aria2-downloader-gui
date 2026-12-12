@@ -812,7 +812,12 @@ elif [[ ${MOCK_LATE_PROGRESS:-0} == 1 ]]; then
 fi
 
 if [[ ${MOCK_LATE_PROGRESS:-0} == 1 ]]; then
-    printf 'YTDLP_PROGRESS|downloading| 12.0%%|512.00KiB/s|00:09\n'
+    late_event_record=/dev/null
+    if [[ -n ${MOCK_PROGRESS_CAPTURE:-} ]]; then
+        late_event_record="${MOCK_PROGRESS_CAPTURE}.late-event"
+    fi
+    printf 'YTDLP_PROGRESS|downloading| 12.0%%|512.00KiB/s|00:09\n' \
+        | tee -- "${late_event_record}"
     sleep 0.05
 elif [[ -z ${postprocess_ready_marker} ]]; then
     sleep 0.05

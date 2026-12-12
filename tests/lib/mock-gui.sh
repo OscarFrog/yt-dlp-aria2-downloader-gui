@@ -320,29 +320,53 @@ test_mock_gui_progress_completion() {
     local renamed_gui
     local -a completion_error_logs=() completion_timeout_logs=()
 
-    # Regression guard: post-processing progress must never regress.
+    # The mock waits for the extraction label before replaying a download
+    # sample. Check the replay itself and the entire visible interval to 100.
+    require_test_command tee
     prepare_argument_log 'gui-late-progress'
     late_progress_capture="${TEST_ROOT}/gui-progress-late.txt"
+    rm -f -- "${late_progress_capture}" "${late_progress_capture}.late-event"
     MOCK_LATE_PROGRESS=1 \
         MOCK_PROGRESS_CAPTURE="${late_progress_capture}" \
         "${GUI_UNDER_TEST}"
-    progress_check_status=0
-    awk '
-        $0 == "99" { finalizing_seen = 1; next }
-        finalizing_seen && $0 ~ /^[0-9]+$/ && ($0 + 0) < 99 {
-            regression_seen = 1
+    assert_readable_file "${late_progress_capture}.late-event" 'late event capture'
+    cmp -s -- "${late_progress_capture}.late-event" - \
+        <<<'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' || {
+        progress_check_status=$?
+        if ((progress_check_status == 1)); then
+            fail 'Unexpected or incomplete late event.'
+        fi
+        test_error "Cannot inspect the late event (cmp status ${progress_check_status})."
+    }
+    progress_check_status=$(LC_ALL=C awk '
+        /^(0|[1-9][0-9]?|100)$/ {
+            if (started && $0 + 0 < previous) regressed = 1
+            previous = $0 + 0
+            if (started && previous == 99) verified = 1
+            next
         }
+        $0 == "# Extracting the native audio track..." {
+            if (previous >= 92 && previous <= 98) started = 1
+            else invalid_start = 1
+        }
+        !/^# / { malformed = 1 }
         END {
-            if (!finalizing_seen) exit 2
-            if (regression_seen) exit 1
-            exit 0
+            if (malformed) print "malformed"
+            else if (!started || invalid_start) print "missing"
+            else if (regressed) print "regressed"
+            else if (!verified) print "unverified"
+            else if (previous != 100) print "incomplete"
+            else print "complete"
         }
-    ' "${late_progress_capture}" || progress_check_status=$?
+    ' "${late_progress_capture}") || test_error 'Cannot read the GUI progress capture.'
     case ${progress_check_status} in
-        0) ;;
-        1) fail 'Progress regressed after post-processing started.' ;;
-        2) fail 'Post-processing progress value 99 was never emitted.' ;;
-        *) fail "Unexpected progress-check status: ${progress_check_status}" ;;
+        complete) ;;
+        malformed) fail 'GUI progress contains a malformed sample.' ;;
+        missing) fail 'Missing or misplaced post-processing marker.' ;;
+        regressed) fail 'Progress regressed after post-processing started.' ;;
+        unverified) fail 'Post-processing progress value 99 was never emitted.' ;;
+        incomplete) fail 'GUI progress did not finish at 100.' ;;
+        *) test_error 'Unexpected progress-check response.' ;;
     esac
 
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
