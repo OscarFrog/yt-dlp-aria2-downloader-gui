@@ -1718,6 +1718,16 @@ The automated suite checks, among other things:
 - refusal of pre-existing direct-transfer destinations before aria2 starts,
   with a second no-overwrite check at commit; duplicate staging sources and
   foreign-owner private state are rejected before publication;
+- private plan fixtures compare the complete component bytes for each role,
+  including localized format IDs, and check that staging names disappear
+  after commit. Failure cases check the specific diagnostic on stderr and
+  the preserved source or destination. Counts are text on stdout. The frozen
+  engine replay checks every argument and the final NUL as bytes;
+- cancellation at the two activation barriers records the GUI status and
+  visible consumers before rescue. A failed trial rescues workers with the
+  exact private marker even after GUI exit, rechecking it after pidfd binding.
+  Inspection of readable process environments is a snapshot. Missing evidence
+  and secondary cleanup errors cannot convert the first failure into success;
 - descriptor-bound workspace cleanup rejects directory mount boundaries even
   when `st_dev` is unchanged, including a mounted workspace root. Deterministic
   fdinfo fixtures verify no descent or deletion through such boundaries and
