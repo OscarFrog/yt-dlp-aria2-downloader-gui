@@ -103,8 +103,15 @@ evidence. For a small edit the diff and its focused check usually suffice.
   rules. Before starting an expensive run, check for a matching run already
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
-- Group related, reviewed changes before expensive qualification and an
-  authorized push. Follow CI by run ID using completion notifications or spaced
+- Keep related changes in separate, reviewable local commits. For ongoing
+  audits, aim for four such commits per authorized push, up to five when the
+  batch remains easy to review. Publish a smaller batch at a delivery boundary
+  or when an urgent fix or a required remote check cannot wait. Never split
+  changes to reach a count or mix unrelated work to fill a batch. Run focused
+  checks as you go. Reserve expensive qualification for the combined candidate
+  and record the exact HEAD, tree and run IDs. A check on
+  the tip does not qualify every intermediate commit.
+  Follow CI by run ID using completion notifications or spaced
   checks. Check the first failing dependency of an aggregate before retrying
   its workers. Required stress repetitions, independent review, graphical campaign
   evidence and protected PR checks remain part of the task. Record any gap.
