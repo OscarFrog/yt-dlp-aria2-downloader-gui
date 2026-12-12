@@ -148,6 +148,50 @@ class DisplayReadinessTests(unittest.TestCase):
 class ObservationFailureTests(unittest.TestCase):
     """The consumer must propagate native refusals even when rescue succeeds."""
 
+    def test_wait_file_reports_exit_without_draining_inherited_pipes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ProcessTests()
+            fixture.root = Path(directory)
+            for status in (0, -signal.SIGKILL):
+                with self.subTest(status=status):
+                    process = mock.Mock(spec=subprocess.Popen)
+                    process.poll.return_value = status
+                    if status:
+                        process.communicate.side_effect = subprocess.TimeoutExpired('fixture', 5)
+                    else:
+                        process.communicate.return_value = (b'private output', b'private diagnostic')
+                    with self.assertRaises(self.failureException) as caught:
+                        fixture.wait_file('ready', process)
+                    process.poll.assert_called_once_with()
+                    process.communicate.assert_not_called()
+                    self.assertEqual(str(caught.exception), f'fixture exited before ready (status {status})')
+
+    def test_wait_file_checks_the_marker_at_exit_and_preserves_read_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = ProcessTests()
+            fixture.root = Path(directory)
+            process = mock.Mock(spec=subprocess.Popen)
+            marker = fixture.root / 'timeout.stat'
+            payload = b'123 (name-\xff) S 1\n'
+
+            def publish_and_exit():
+                marker.write_bytes(payload)
+                return 0
+
+            process.poll.side_effect = publish_and_exit
+            value = fixture.wait_file('timeout.stat', process)
+            process.poll.assert_called_once_with()
+            self.assertEqual(value.encode('utf-8', 'surrogateescape'), payload)
+            process.poll.side_effect = None
+            process.poll.return_value = 23
+            failure = OSError(errno.EIO, 'synthetic read failure')
+            with mock.patch.object(Path, 'read_bytes', side_effect=failure) as read:
+                with self.assertRaises(OSError) as caught:
+                    fixture.wait_file('timeout.stat', process)
+            read.assert_called_once_with()
+            self.assertIs(caught.exception, failure)
+            process.communicate.assert_not_called()
+
     def test_subreaper_refusal_stops_process_fixture_admission(self):
         for number in (errno.EPERM, errno.EINVAL):
             with (self.subTest(number=number),
@@ -3139,13 +3183,21 @@ fi
         path = self.root / name
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            if path.exists() and path.stat().st_size:
-                value = path.read_text()
+            # Check the marker after poll so publication just before exit wins.
+            status = process.poll()
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                data = b''
+            if data:
+                # timeout.stat may contain a non-UTF-8 kernel task name.
+                value = data.decode('utf-8', 'surrogateescape')
                 if name == 'ready' and getattr(self, 'consumer_reports_pid', False):
                     self.observer.claim(int(value))
                 return value
-            if process.poll() is not None:
-                self.fail(f'fixture exited before {name}: {process.communicate()}')
+            if status is not None:
+                # Descendants can still hold the pipes. Leave private output to teardown.
+                self.fail(f'fixture exited before {name} (status {status})')
             time.sleep(.01)
         self.fail(f'fixture did not publish {name}')
 
@@ -3205,7 +3257,9 @@ def stop(number, frame):
     (root / 'last-access').write_text(str(time.monotonic_ns()))
     raise SystemExit(0)
 ''' if slow else ('' if resistant else '    raise SystemExit(0)\n')) + '''signal.signal(signal.SIGTERM, stop)
-(root / 'ready').write_text(str(os.getpid()))
+pending = root / '.ready.tmp'
+pending.write_text(str(os.getpid()), encoding='ascii')
+pending.replace(root / 'ready')
 while True:
     time.sleep(.02)
 ''')
