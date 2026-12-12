@@ -1473,6 +1473,19 @@ class ObservationFailureTests(unittest.TestCase):
                     observer.copy_identity_export(dict(expected, group='g1', task=None))
 
     def test_failed_gui_identity_and_hls_snapshot_collect_owned_children(self):
+        def release(primary, operation, *args):
+            try:
+                # unittest returns a boolean. tearDown and os.close return None.
+                if operation(*args) is False:
+                    self.fail('Owned-child fixture cleanup was unsuccessful')
+            except BaseException:
+                if primary is None:
+                    raise
+                try:
+                    primary.add_note('Owned-child fixture cleanup also failed.')
+                except Exception:
+                    pass
+
         gui = 'test_gui_kill_before_pgid_registration_preserves_child_owner'
         scenarios = (
             (gui, ('ready', 'owner'), 'owner'),
@@ -1483,20 +1496,29 @@ class ObservationFailureTests(unittest.TestCase):
             with self.subTest(method=method, target=target), ExitStack() as resources:
                 case = ProcessTests(method)
                 case.setUp()
-                resources.callback(case.doCleanups)
+                resources.push(lambda _type, primary, _tb: release(primary, case.doCleanups))
                 client = observer
                 snapshot_refusal_due = True
+                stage = 'gui'
                 if target is None:
                     module = case.hls_witness_module()
                     client = module.observer
                     resources.enter_context(mock.patch.object(case, 'hls_witness_module', return_value=module))
                     snapshot_refusal_due = False
+                    stage = 'before-terminal'
                     verify_completed = module.CancellationWitness.verify_completed
 
                     def refuse_terminal_snapshot(witness, process, stdout, stderr):
-                        nonlocal snapshot_refusal_due
+                        nonlocal snapshot_refusal_due, stage
+                        stage = 'terminal'
                         snapshot_refusal_due = True
-                        return verify_completed(witness, process, stdout, stderr)
+                        try:
+                            result = verify_completed(witness, process, stdout, stderr)
+                        finally:
+                            # A real refusal before the census must not inject a fault during rescue.
+                            snapshot_refusal_due = False
+                        stage = 'after-terminal'
+                        return result
 
                     resources.enter_context(mock.patch.object(
                         module.CancellationWitness, 'verify_completed', new=refuse_terminal_snapshot))
@@ -1520,7 +1542,8 @@ class ObservationFailureTests(unittest.TestCase):
                         for pid in pids:
                             descriptor = os.pidfd_open(pid)
                             descriptors.append(descriptor)
-                            resources.callback(os.close, descriptor)
+                            resources.push(lambda _type, primary, _tb, fd=descriptor:
+                                           release(primary, os.close, fd))
                     if relevant and snapshot_refusal_due:
                         snapshot_refusal_due = False
                         refused.append(command)
@@ -1528,10 +1551,25 @@ class ObservationFailureTests(unittest.TestCase):
                     return original(connection, command)
 
                 try:
-                    with mock.patch.object(client._Connection, 'request', new=refuse_once):
-                        with self.assertRaises(client.ObservationError) as raised:
+                    try:
+                        with mock.patch.object(client._Connection, 'request', new=refuse_once):
                             getattr(case, method)()
-                    self.assertIs(raised.exception, first)
+                    except client.ObservationError as error:
+                        if error is not first:
+                            # Keep the unexpected traceback and the observer's public notes.
+                            # Never render a request, identity, raw packet or fixture value.
+                            try:
+                                origin = error.origin
+                                if type(origin) is not str or origin not in (
+                                        'native', 'transport', 'protocol', 'consumer-pidfd'):
+                                    origin = 'unknown'
+                                error.add_note(f'Unexpected observation: stage={stage}, '
+                                               f'injected={bool(refused)}, origin={origin}')
+                            except Exception:
+                                pass
+                            raise
+                    else:
+                        self.fail('Owned-child observation did not propagate the injected refusal')
                     if target is None:
                         self.assertEqual(refused, ['SNAPSHOT'])
 
@@ -1552,7 +1590,7 @@ class ObservationFailureTests(unittest.TestCase):
                         self.assertEqual(case.processes[0].returncode, 0,
                                          'GUI launcher must collect its child after the refused observation')
                 finally:
-                    case.tearDown()
+                    release(sys.exception(), case.tearDown)
                 self.assertEqual(len(descriptors), 3)
                 for descriptor in descriptors:
                     self.assertTrue(select.select([descriptor], [], [], 0)[0], 'owned process still active')
