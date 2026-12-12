@@ -2486,6 +2486,7 @@ verify_media
                     ("ffmpeg", "rpmfusion-free", "10.2", 0, b"ffmpeg\nffprobe\n"),
                     ("ffmpeg", "rpmfusion-free-updates", "10.2", 0, b"ffmpeg\nffprobe\n"),
                     ("ffmpeg-free", "updates", "10.2", 65, b""),
+                    ("ffmpeg-free", "rpmfusion-free", "10.2", 65, b""),
                     ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65, b""),
                     ("ffmpeg", "rpmfusion-free", "10.20", 65, b"ffmpeg\n")):
                 with self.subTest(pkg=pkg, origin=origin, version=version):
