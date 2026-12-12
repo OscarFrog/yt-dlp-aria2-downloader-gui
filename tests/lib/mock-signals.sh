@@ -1148,7 +1148,8 @@ test_mock_signal_cli_leader_exit_descendant() {
     cli_engine_pid=$!
     wait_for_file "${descendant_started_marker}" 10 \
         'leader-exit descendant startup'
-    IFS= read -r descendant_pid <"${descendant_started_marker}"
+    IFS= read -r descendant_pid <"${descendant_started_marker}" \
+        || fail 'Cannot read a complete leader-exit descendant PID record.'
     [[ ${descendant_pid} =~ ^[1-9][0-9]*$ ]] \
         || fail "Invalid leader-exit descendant PID: ${descendant_pid}"
     sleep 0.2
@@ -1189,7 +1190,8 @@ test_mock_signal_cli_leader_exit_descendant() {
     cli_engine_pid=$!
     wait_for_file "${descendant_started_marker}" 10 \
         'leader-exit resistant descendant startup'
-    IFS= read -r descendant_pid <"${descendant_started_marker}"
+    IFS= read -r descendant_pid <"${descendant_started_marker}" \
+        || fail 'Cannot read a complete resistant descendant PID record.'
     [[ ${descendant_pid} =~ ^[1-9][0-9]*$ ]] \
         || fail "Invalid resistant descendant PID: ${descendant_pid}"
     # shellcheck disable=SC2310 # Failure is converted to a fixture diagnostic.

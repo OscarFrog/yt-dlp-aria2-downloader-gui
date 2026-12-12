@@ -1156,6 +1156,12 @@ relative-XDG probe creates no directories in the source checkout. This does not
 claim an atomic delete against arbitrary hostile writers sharing the same UID;
 the final empty-root removal retains a documented name check/use window.
 
+In both CLI leader-exit scenarios the mock descendant installs its signal
+handlers before publishing its PID. It closes the complete newline-terminated
+record before renaming it into place in the private root. The first sighting
+of the file allows an immediate read. It does not prove that the parent has
+exited or that a subsequent signal reached the descendant.
+
 Mock process observation uses an exact inherited fixture token plus observed
 ancestry, including exec/new-session orphans without path arguments. Known
 identities with unreadable procfs attributes remain indeterminate and fail the

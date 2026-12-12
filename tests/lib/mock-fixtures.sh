@@ -771,7 +771,12 @@ def observe_term(_signal_number, _frame):
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, observe_term if resist_term else terminate)
-write_marker(started_marker, f"{os.getpid()}\n")
+# The reader treats existence as readiness. Publish only the closed PID record
+# in the private fixture directory, which also owns any interrupted write.
+pending = started_marker + ".pending"
+with open(pending, "x", encoding="ascii") as stream:
+    stream.write(f"{os.getpid()}\n")
+os.replace(pending, started_marker)
 while True:
     signal.pause()
 ' "${MOCK_DESCENDANT_STARTED_MARKER:?}" \
