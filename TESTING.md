@@ -3080,6 +3080,15 @@ five bounded five-minute iterations and ten-second termination grace periods.
 A failed iteration stops its shard. The other shards finish independently,
 and the aggregate requires every shard to succeed.
 
+Every iteration runs the rescue tests. Seven negative cases deliberately
+leave one private child alive. Only in those cases, the fixture advances its
+local deadline clock once non-consuming pidfd observations show that the
+intended child alone survives. They check the injection, deadline check,
+terminal `EBUSY`, independent rescue and cleanup. They exercise an expired
+deadline without measuring the physical grace period. Real signals, kernel
+observations and the owner's final collection still run. Other cases and the
+application retain their real clocks and deadlines.
+
 The FULL and every stress iteration use the same diagnostic policy in
 `ProcessTests`. Observations of real fixture consumers use
 `sample_consumers()`. This includes the GUI and CLI engine-wrapper and timed

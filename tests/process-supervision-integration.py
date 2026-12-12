@@ -2072,7 +2072,7 @@ class TeardownRescueTests(unittest.TestCase):
               open_errors=None, identity_errors=None, replaced=(), signal_errors=None,
               close_errors=None, reuse=(), communicate_errors=None,
               terminal_error=None, terminal_live=False, initial_live=True,
-              popen_fallback=False, disappear_at=None):
+              popen_fallback=False, disappear_at=None, expected_survivor=None):
         """Inject at local boundaries, leaving observer/kernel global APIs alone."""
         open_errors, identity_errors = open_errors or {}, identity_errors or {}
         signal_errors, close_errors = signal_errors or {}, close_errors or {}
@@ -2100,7 +2100,9 @@ class TeardownRescueTests(unittest.TestCase):
                 process = fixture.children[index]
                 process.kill()
                 process.communicate(timeout=3)
-                raise ProcessLookupError(errno.ESRCH, 'injected after confirmed child exit')
+                error = ProcessLookupError(errno.ESRCH, 'injected after confirmed child exit')
+                events.append(('disappeared', phase, index, process.returncode, error))
+                raise error
 
         def opener(pid):
             nonlocal generation
@@ -2121,7 +2123,10 @@ class TeardownRescueTests(unittest.TestCase):
             if index in identity_errors:
                 raise identity_errors[index]
             row = fixture.rows[str(pid)]
-            return dict(row, start=row['start'] + 1) if index in replaced else row
+            if index in replaced:
+                events.append(('replaced', index))
+                return dict(row, start=row['start'] + 1)
+            return row
 
         def send(descriptor, number):
             index, _generation = fixture.active[descriptor]
@@ -2186,9 +2191,20 @@ class TeardownRescueTests(unittest.TestCase):
                     return process.communicate(timeout=timeout)
                 case.processes.append(SimpleNamespace(pid=process.pid, poll=poll, kill=kill, communicate=communicate))
 
+        real_time = time
+        deadline_advanced = False
+
+        def fixture_now():
+            if deadline_advanced:
+                events.append(('survivor-deadline',))
+                return real_time.monotonic() + 2
+            return real_time.monotonic()
+
         def pending_fixture_children(known):
             # The outer fixture owns these Popen statuses. Observe its pinned
             # children without consuming a status or injecting a wait result.
+            nonlocal deadline_advanced
+            pending = set()
             for pid, start in known:
                 index = by_pid[pid]
                 self.assertEqual(start, fixture.rows[str(pid)]['start'])
@@ -2196,8 +2212,14 @@ class TeardownRescueTests(unittest.TestCase):
                     status = real_os.waitid(real_os.P_PIDFD, fixture.witnesses[index],
                                             real_os.WEXITED | real_os.WNOHANG | real_os.WNOWAIT)
                     if status is None:
-                        return True
-            return False
+                        pending.add(index)
+            # Only the deliberate survivor remains. Exercise the real deadline
+            # branch without spending two wall seconds waiting for the owner.
+            if expected_survivor is not None and pending == {expected_survivor}:
+                self.assertEqual(len(known), fixture.count)
+                self.assertFalse(self.exited(fixture, expected_survivor))
+                deadline_advanced = True
+            return bool(pending)
 
         fake_os = SimpleNamespace(
             pidfd_open=opener, close=closer,
@@ -2206,7 +2228,8 @@ class TeardownRescueTests(unittest.TestCase):
         fake_observer = SimpleNamespace(snapshot=snapshot, current_process=current, close_utilities=lambda: None,
                                         Observer=lambda _token: terminal,
                                         ObservationError=fixture.real_observer.ObservationError)
-        with mock.patch.dict(globals(), os=fake_os, signal=fake_signal, observer=fake_observer), \
+        clock = real_time if expected_survivor is None else SimpleNamespace(monotonic=fixture_now, sleep=real_time.sleep)
+        with mock.patch.dict(globals(), os=fake_os, signal=fake_signal, observer=fake_observer, time=clock), \
                 mock.patch.object(case, 'sample_consumers', new=sample), \
                 mock.patch.object(case, 'adopted_rows', new=snapshot), \
                 mock.patch.object(case, 'reap_adopted', new=pending_fixture_children), \
@@ -2215,6 +2238,8 @@ class TeardownRescueTests(unittest.TestCase):
                 case.tearDown()
             except BaseException as error:
                 fixture.outcome = error
+        if expected_survivor is not None:
+            self.assertIn(('survivor-deadline',), events, 'The deadline of the isolated survivor was not checked')
         fixture.terminal = terminal
         return fixture.outcome
 
@@ -2290,8 +2315,10 @@ class TeardownRescueTests(unittest.TestCase):
 
     def test_replaced_identity_is_not_signaled_or_declared_terminal(self):
         with self.fixture() as fixture:
-            result = self.drive(fixture, replaced=(0,))
+            result = self.drive(fixture, replaced=(0,), expected_survivor=0)
+            self.assertIn(('replaced', 0), fixture.events, 'Rescue missed the replacement injection')
             self.assertIsInstance(result, fixture.real_observer.ObservationError)
+            self.assertEqual(result.errno, errno.EBUSY)
             self.assertNotIn(('signal', 0, fixture.real_signal.SIGKILL), fixture.events)
             self.assertFalse(self.exited(fixture, 0))
             self.assertTrue(self.exited(fixture, 1))
@@ -2311,9 +2338,13 @@ class TeardownRescueTests(unittest.TestCase):
         for phase in ('open', 'identity', 'signal'):
             for number in (errno.ESRCH, errno.ENOENT):
                 with self.subTest(phase=phase, errno=number), self.fixture() as fixture:
-                    arguments = {phase + '_errors': {0: OSError(number, 'injected disappearance')}}
-                    result = self.drive(fixture, **arguments)
+                    injected = OSError(number, 'injected disappearance')
+                    arguments = {phase + '_errors': {0: injected}}
+                    result = self.drive(fixture, expected_survivor=0, **arguments)
+                    self.assertIn((phase, 0), [event[:2] for event in fixture.events])
+                    self.assertIsNotNone(injected.__traceback__, 'Disappearance error was not raised')
                     self.assertIsInstance(result, fixture.real_observer.ObservationError)
+                    self.assertEqual(result.errno, errno.EBUSY)
                     self.assertFalse(self.exited(fixture, 0), 'injection unexpectedly terminated its witness')
                     self.assertTrue(self.exited(fixture, 1), 'independent rescue was skipped')
                     self.assertIn(('terminal',), fixture.events)
@@ -2324,6 +2355,11 @@ class TeardownRescueTests(unittest.TestCase):
         for phase in ('open', 'identity', 'signal'):
             with self.subTest(phase=phase), self.fixture() as fixture:
                 self.assertIsNone(self.drive(fixture, disappear_at=phase))
+                exits = [event for event in fixture.events if event[0] == 'disappeared']
+                self.assertEqual(len(exits), 1, 'Confirmed disappearance injection missing')
+                _, boundary, index, status, error = exits[0]
+                self.assertEqual((boundary, index, status, error.errno), (phase, 0, -signal.SIGKILL, errno.ESRCH))
+                self.assertIsNotNone(error.__traceback__, 'Confirmed disappearance error was not raised')
                 self.assert_rescued(fixture)
                 self.assertFalse(fixture.case.root.exists())
 
@@ -5413,8 +5449,6 @@ while True: signal.pause()
 
         module.direct_children = engine_children
         (self.root / 'output').mkdir(mode=0o700)
-        witness = module.CancellationWitness(
-            self.root, '/hls/missing.ts', str(native), os.getpid(), token=self.token)
         stopping = threading.Event()
         server_errors = []
 
@@ -5438,14 +5472,15 @@ while True: signal.pause()
                 server_errors.append(type(error).__name__)
 
         server = threading.Thread(target=barrier)
-        server.start()
-        source = (PROJECT / 'tests/real-tools-integration.sh').read_text()
+        # Parse and compile the capture helper before acquiring the listener or starting a thread.
+        source = (PROJECT / 'tests/real-tools-integration.sh').read_text(encoding='utf-8')
         body = source.split("<<'PY_EXISTING_ASSEMBLED'\n", 1)[1].split('\nPY_EXISTING_ASSEMBLED', 1)[0]
         function = next(node for node in ast.parse(body).body
                         if isinstance(node, ast.FunctionDef) and node.name == 'capture_engine')
         process_holder = []
 
         placeholder_seen = False
+        orphan_identities = []
 
         def launch(*arguments, **keywords):
             nonlocal placeholder_seen
@@ -5466,7 +5501,11 @@ while True: signal.pause()
             elif row is not None:
                 self.observer.claim(consumer)
             if mode == 'detached':
-                self.observer.claim(int(self.wait_file('orphan', process)))
+                orphan = int(self.wait_file('orphan', process))
+                row = self.observer.stat(orphan)
+                self.assertIsNotNone(row, 'Detached consumer disappeared before admission')
+                self.assertTrue(self.observer.register(orphan, row['start']), 'Detached consumer not authenticated')
+                orphan_identities.append((str(orphan), row['start']))
             return process
 
         controlled = types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
@@ -5474,6 +5513,10 @@ while True: signal.pause()
                                            CompletedProcess=subprocess.CompletedProcess)
         namespace = dict(signal=signal, subprocess=controlled, root=self.root, sys=sys, time=time)
         exec(compile(ast.Module(body=[function], type_ignores=[]), 'real-hls-capture', 'exec'), namespace)
+        witness = module.CancellationWitness(
+            self.root, '/hls/missing.ts', str(native), os.getpid(), token=self.token)
+        # The idempotent fallback also covers failures while preparing the injections.
+        self.addCleanup(witness.close)
         observed, failure, result = [], None, None
         original_children = module.direct_children
         original_signal = witness.before_signal
@@ -5533,10 +5576,13 @@ while True: signal.pause()
 
         witness.before_signal = corrupt_signal
         private_refusal = None
+        active_refusal = mode in ('unforwarded', 'survivor', 'detached') and not late_inventory
+        terminal_code = witness.verify_completed.__code__
         try:
+            server.start()
             with ExitStack() as patches:
                 terminal = None
-                if mode in ('published', 'success-message', 'unforwarded'):
+                if mode in ('published', 'success-message') or active_refusal:
                     terminal = patches.enter_context(mock.patch.object(
                         witness, 'verify_completed', wraps=witness.verify_completed))
                 if late_inventory:
@@ -5550,26 +5596,29 @@ while True: signal.pause()
                         timeout=.5 if mode == 'pipe' else 3, grace=.1,
                         cancellation=witness, cancel_observed=observed)
                 except (AssertionError, PermissionError, subprocess.TimeoutExpired) as error:
+                    origin_code = None
+                    origin = error.__traceback__
+                    while origin is not None:
+                        origin_code = origin.tb_frame.f_code
+                        origin = origin.tb_next
                     if admission is not None:
                         # Only the admission method itself may issue the expected refusal.
-                        origin = error.__traceback__
-                        while origin.tb_next is not None:
-                            origin = origin.tb_next
                         if (type(error) is not AssertionError or error.args != (admission[1],)
-                                or origin.tb_frame.f_code is not admission_code or len(process_holder) != 1
+                                or origin_code is not admission_code or len(process_holder) != 1
                                 or witness.engine is None or witness.engine[0] != process_holder[0].pid or observed
                                 or (mode == 'absent' and not placeholder_seen)
                                 or (corruption == 'identity' and not changed_engine)
                                 or (corruption == 'peer' and not peer_seen)):
                             private_refusal = error
                             raise
-                    if mode == 'pipe' and type(error) is not subprocess.TimeoutExpired:
+                    if late_inventory or (mode == 'pipe' and type(error) is not subprocess.TimeoutExpired):
                         private_refusal = error
                         raise
-                    if mode == 'unforwarded' and (
+                    if active_refusal and (
                         terminal is None or terminal.call_count != 1
                         or type(error) is not AssertionError
                         or error.args != ('HLS cancellation left an active or uncertain consumer',)
+                        or origin_code is not terminal_code
                     ):
                         private_refusal = error
                         raise
@@ -5580,9 +5629,15 @@ while True: signal.pause()
             alive = self.sample_consumers()['live']
             preservation = (self.root / 'preserve-active-engine').exists()
             # Verdicts precede witness close, rescue, harvesting or fixture removal.
+            if mode == 'detached':
+                self.assertEqual(len(orphan_identities), 1, 'Expected one orphan admission')
+                pid, start = orphan_identities[0]
+                self.assertEqual(alive.get(pid, {}).get('start'), start, 'The authenticated orphan did not survive')
             if mode == 'normal' and corruption is None:
                 if failure is not None:
                     self.fail(hls_witness_refusal(failure))
+                if result is None:
+                    self.fail('HLS capture returned no result')
                 self.assertEqual(result.returncode, 143)
                 self.assertTrue(observed)
                 self.assertTrue(witness.completed)
@@ -5592,8 +5647,12 @@ while True: signal.pause()
                 # Removing adopted-child discovery makes the actual oracle
                 # accept a persistent new-session consumer. This counterexample
                 # must be rejected by the independent assertion below.
-                self.assertIsNone(failure)
-                self.assertTrue(alive)
+                if result is None:
+                    self.fail('Late inventory returned no capture result')
+                self.assertEqual(result.returncode, 143)
+                self.assertTrue(observed)
+                self.assertTrue(witness.completed, 'Late inventory did not pass terminal verification')
+                self.assertFalse(preservation)
                 with self.assertRaisesRegex(self.failureException, 'orphan escaped'):
                     self.assertFalse(alive, 'orphan escaped the late-inventory mutant')
             else:
@@ -5610,7 +5669,11 @@ while True: signal.pause()
                     self.assertEqual(engine_process.returncode, 143)
                     self.assertTrue(observed)
                     self.assertIs(type(failure), AssertionError)
-                    if mode == 'unforwarded':
+                    if mode == 'survivor':
+                        pid, start = witness.consumer
+                        self.assertEqual(alive.get(str(pid), {}).get('start'), start,
+                                         'The authenticated native consumer did not survive')
+                    elif mode == 'unforwarded':
                         self.assertEqual(stdout.splitlines().count(b'HLS fixture withheld consumer TERM'), 1,
                                          'HLS fixture did not withhold consumer TERM exactly once')
                     elif mode == 'published':
@@ -5619,7 +5682,7 @@ while True: signal.pause()
                         self.assertTrue(witness.result.is_file(), 'HLS fixture result was not published')
                         self.assertTrue(witness.result.read_bytes() == b'unexpected successful publication',
                                         'Unexpected HLS publication payload')
-                    else:
+                    elif mode == 'success-message':
                         self.assertTrue(str(failure) == 'HLS cancellation reported a successful download',
                                         'Unexpected HLS terminal refusal')
                         self.assertTrue(b'Download completed successfully.' in stdout.splitlines(),
@@ -5659,7 +5722,7 @@ while True: signal.pause()
                 self.assertTrue(preservation, 'uncertain identity lost fixture preservation')
             if mode in ('unforwarded', 'pipe'):
                 self.assertFalse((self.root / 'consumer-term').exists())
-            if mode == 'survivor':
+            if mode in ('survivor', 'detached'):
                 self.assertTrue((self.root / 'consumer-term').exists())
             def assert_preserved():
                 self.assertTrue((self.root / 'saved-fragment').exists(),
@@ -5679,7 +5742,8 @@ while True: signal.pause()
             with module.cleanup_steps(prior) as attempt:
                 attempt('barrier stop', stopping.set)
                 attempt('witness close', lambda: witness.close(primary=prior))
-                attempt('barrier join', server.join, 3)
+                if server.ident is not None:
+                    attempt('barrier join', server.join, 3)
                 attempt('barrier completion', lambda: self.assertFalse(server.is_alive(), 'retry barrier did not close'))
                 attempt('barrier errors', self.assertEqual, server_errors, [])
             if private_refusal is not None and prior is private_refusal:
