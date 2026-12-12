@@ -1555,6 +1555,7 @@ PY_GUI_URL_CASES
 test_mock_gui_state_initialization() {
     local blocked_state_home home_error_capture home_question_log
     local home_text_info_log hostile_error_capture hostile_old_log
+    local hostile_fd hostile_mtime hostile_after hostile_count
     local hostile_question_log hostile_state_home hostile_state_target
     local hostile_text_info_log logs_after logs_before mktemp_probe_bin
     local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd tmpdir_mtime
@@ -1784,6 +1785,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     printf '%s\n' 'preserve hostile-state target' >"${hostile_old_log}"
     chmod 600 -- "${hostile_old_log}"
     LC_ALL=C touch -d '16 days ago' -- "${hostile_old_log}"
+    hostile_mtime=$(LC_ALL=C stat -c '%Y' -- "${hostile_old_log}") \
+        || test_error 'Cannot record the hostile-state log timestamp.'
+    [[ ${hostile_mtime} =~ ^[0-9]+$ ]] || test_error 'Invalid hostile-state log timestamp.'
+    exec {hostile_fd}<"${hostile_old_log}" || test_error 'Cannot hold the hostile-state log.'
     ln -s -- "${hostile_state_target}" \
         "${hostile_state_home}/yt-dlp-aria2-downloader"
     rm -f -- "${hostile_error_capture}" "${hostile_question_log}" \
@@ -1794,13 +1799,24 @@ EOF_RELATIVE_TMPDIR_MKTEMP
         MOCK_ERROR_CAPTURE="${hostile_error_capture}" \
         MOCK_QUESTION_ARGS_LOG="${hostile_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${hostile_text_info_log}" \
-        "${GUI_UNDER_TEST}"
+        "${GUI_UNDER_TEST}" {hostile_fd}<&-
     assert_file_contains "${hostile_error_capture}" \
         'The application state path must not be a symbolic link.' \
         'hostile state-directory diagnostic'
-    [[ -f ${hostile_old_log} ]] \
-        || fail 'Hostile state-directory target was pruned before validation.'
-    [[ ! -s ${hostile_question_log} && ! -s ${hostile_text_info_log} ]] \
+    assert_link_target "${hostile_state_home}/yt-dlp-aria2-downloader" "${hostile_state_target}" \
+        'hostile state-directory link'
+    assert_mock_preserved_media "${hostile_old_log}" "${hostile_fd}" 'preserve hostile-state target' \
+        'hostile state-directory log'
+    exec {hostile_fd}<&- || test_error 'Cannot close the hostile-state log.'
+    assert_path_mode "${hostile_old_log}" 600 'hostile state-directory log permissions'
+    hostile_after=$(LC_ALL=C stat -c '%Y' -- "${hostile_old_log}") \
+        || test_error 'Cannot inspect the hostile-state log timestamp.'
+    assert_equals "${hostile_mtime}" "${hostile_after}" 'hostile state-directory log timestamp'
+    hostile_count=$(count_retained_log_entries "${hostile_state_target}" published) \
+        || test_error 'Cannot inspect the hostile-state log directory.'
+    assert_equals 1 "${hostile_count}" 'hostile state-directory published log count'
+    [[ ! -e ${hostile_question_log} && ! -L ${hostile_question_log} &&
+        ! -e ${hostile_text_info_log} && ! -L ${hostile_text_info_log} ]] \
         || fail 'Hostile state-directory rejection exposed a diagnostic-log action.'
     assert_no_retained_log_staging "${hostile_state_target}" \
         'hostile state-directory rejection'
