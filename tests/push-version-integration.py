@@ -391,6 +391,26 @@ class PushAttestationTests(unittest.TestCase):
         (self.repo / ".git").rename(self.root / "fixture-metadata")
         self.assert_refusal()
 
+    def test_audit_action_requires_its_own_branch_destination_and_hook(self):
+        action = "attest-test-audit"
+        branch = "audit/tests-apres-fusion"
+        mismatch = b"Error: Candidate checkout or branch does not match the assigned push.\n"
+        for other in (self.branch, "fix/test-oracle-verdicts", "main"):
+            with self.subTest(branch=other):
+                if other != self.branch:
+                    self.git("switch", "-c", other)
+                self.assert_refusal(action=action, reason=mismatch)
+        self.git("switch", "-c", branch)
+        self.assert_receipt(action=action, branch=branch)
+        for other_action in ("attest-push", "attest-test-oracles"):
+            self.assert_refusal(action=other_action, reason=mismatch)
+        self.assert_refusal(self.sentinel, action=action, reason=b"Usage:", status=2)
+        self.git("remote", "set-url", "origin", self.other)
+        self.assert_refusal(action=action, reason=b"Error: A unique canonical GitHub HTTPS destination is required.\n")
+        self.git("remote", "set-url", "origin", self.canonical)
+        self.hook.chmod(0o600)
+        self.assert_refusal(action=action, reason=b"Error: The unique executable tracked pre-push hook must be active.\n")
+
     def test_oracle_action_requires_its_fixed_branch(self):
         action = "attest-test-oracles"
         branch = "fix/test-oracle-verdicts"

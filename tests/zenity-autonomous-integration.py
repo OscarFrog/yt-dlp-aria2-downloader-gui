@@ -1049,22 +1049,26 @@ class EvidenceTests(unittest.TestCase):
                 self.reject(missing, reason)
 
     def test_terminal_observer_refuses_live_process_windows_and_privacy(self):
-        witnesses = {
-            'observer_error': True,
-            'terminal_populated': True,
-            'final_live': {'456': {'start': 12345, 'state': 'S'}},
-            'final_windows': [{'window': 101, 'title': 'qualification:success:progress'}],
-            'url_in_argv': [{'pid': 456, 'url': 'https://secret.invalid/private-token'}],
-            'diagnostics_clean': False,
-            'state_clean': False,
-        }
-        for key, value in witnesses.items():
+        privacy_refusal = 'Potential URL exposure in GUI diagnostics or retained state'
+        witnesses = (
+            ('observer_error', True, 'Process observation failed'),
+            ('terminal_populated', True, 'Missing empty native application scope'),
+            ('final_live', {'456': {'start': 12345, 'state': 'S'}}, 'Live process residue'),
+            ('final_windows', [{'window': 101, 'title': 'qualification:success:progress'}], 'Mapped window residue'),
+            ('url_in_argv', [{'pid': 456, 'url': 'https://secret.invalid/private-token'}], 'URL argument exposure'),
+            ('diagnostics_clean', False, privacy_refusal),
+            ('state_clean', False, privacy_refusal),
+        )
+        for key, value, reason in witnesses:
             with self.subTest(observation=key):
                 row = evidence()
                 row[key] = value
                 with self.assertRaises(ValueError) as failure:
                     CHECK.validate_scenario(row)
-                self.assertNotIn('private-token', str(failure.exception))
+                diagnostic = str(failure.exception)
+                exposed = 'private-token' in diagnostic
+                self.assertFalse(exposed, 'Terminal refusal included the private marker')
+                self.assertTrue(diagnostic == reason, 'Unexpected terminal evidence refusal')
 
     def test_missing_observation_cannot_look_like_an_empty_inventory(self):
         for key, reason in (
@@ -1535,15 +1539,22 @@ class EvidenceTests(unittest.TestCase):
 spec = importlib.util.spec_from_file_location("qualification", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+if sys.flags.optimize != 1:
+    sys.exit("Expected Python optimization level 1")
 try:
     module.validate_evidence({"schema": 1, "scenarios": []})
-except ValueError:
-    sys.exit(0)
-sys.exit(1)
+except ValueError as exc:
+    if str(exc) != "All eight ordinary cases and ten races are required":
+        sys.exit("Unexpected refusal of the empty scenario matrix")
+else:
+    sys.exit("Empty scenario matrix was accepted")
+print("Observed the expected empty scenario matrix refusal")
 '''
         completed = subprocess.run([sys.executable, '-I', '-B', '-O', '-c', code, str(DRIVER)],
-                                   capture_output=True, text=True, timeout=10)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+                                   capture_output=True, timeout=10)
+        self.assertEqual(completed.returncode, 0, 'Optimized validation child failed')
+        self.assertTrue(completed.stdout == b'Observed the expected empty scenario matrix refusal\n',
+                        'Missing or unexpected optimized validation receipt')
 
 
 class AdapterFailureTests(unittest.TestCase):
@@ -2362,26 +2373,31 @@ class AdapterFailureTests(unittest.TestCase):
 
     def test_expected_wrapper_term_reaches_and_reaps_the_real_dialog_child(self):
         # A wrapper must not change the production single-Zenity-PID contract.
-        # The live child acknowledges TERM; the test rescues it only on failure.
+        # The live child acknowledges TERM and observes loss of its wrapper through its pipe.
         script = '''import importlib.util, os, pathlib, signal, subprocess, sys, time
 spec = importlib.util.spec_from_file_location("adapter", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 root = pathlib.Path(sys.argv[2])
 real_popen = subprocess.Popen
-child_code = """import pathlib, signal, sys
+started = []
+child_code = """import pathlib, select, signal, sys
 root = pathlib.Path(sys.argv[1])
 def received(number, _frame):
     (root / 'child-signal').write_text(str(number))
     sys.exit(128 + number)
 signal.signal(signal.SIGTERM, received)
 (root / 'child-ready').write_text('ready')
-while True:
-    signal.pause()
+# The wrapper owns the pipe's only reader, including before pidfd admission.
+owner = select.poll()
+owner.register(sys.stdout.fileno(), select.POLLERR)
+owner.poll()
+sys.exit(70)
 """
 def start(*_args, **_kwargs):
     process = real_popen([sys.executable, '-I', '-B', '-c', child_code, str(root)],
                          stdout=subprocess.PIPE)
+    started.append(process)
     (root / 'child-pid').write_text(str(process.pid))
     return process
 class Display:
@@ -2398,42 +2414,55 @@ class Display:
         pass
 module.subprocess.Popen = start
 module.Display = Display
-sys.exit(module.autonomous_dialog(['--entry']))
+status = module.autonomous_dialog(['--entry'])
+dialog, = started
+# Only this parent can distinguish its own reaped child from a live child or a zombie.
+try:
+    state = os.waitid(os.P_PID, dialog.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+except ChildProcessError:
+    with (root / 'child-reaped').open('xb') as receipt:
+        receipt.write(str(dialog.pid).encode('ascii'))
+else:
+    raise RuntimeError('dialog child still live at wrapper return' if state is None
+                       else 'dialog child still waitable at wrapper return')
+sys.exit(status)
 '''
+        def reap_wrapper():
+            try:
+                wrapper.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                wrapper.kill()
+                wrapper.communicate(timeout=5)
+
         environment = dict(os.environ, FIXTURE_LABEL='signal-entry', FIXTURE_SCENARIO='signal-entry')
         wrapper = subprocess.Popen([sys.executable, '-I', '-B', '-c', script,
                                     str(PROJECT / 'tests/zenity-x11-events.py'), str(self.root)],
                                    env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        handle = None
-        child_pid = None
-        try:
-            deadline = time.monotonic() + 5
-            while True:
-                self.assertIsNone(wrapper.poll(), 'adapter exited before its mapped-window witness')
-                if self.record.exists() and any(row['event'] == 'window-mapped' for row in self.events()):
-                    break
-                self.assertLess(time.monotonic(), deadline, 'adapter did not reach a mapped window')
-                time.sleep(.01)
-            child_pid = int((self.root / 'child-pid').read_text())
-            handle = os.pidfd_open(child_pid)
-            wrapper.send_signal(signal.SIGTERM)
-            stdout, stderr = wrapper.communicate(timeout=5)
-            self.assertEqual(wrapper.returncode, 143, stderr.decode(errors='replace'))
-            self.assertEqual(stdout, b'')
-            self.assertEqual((self.root / 'child-signal').read_text(), str(int(signal.SIGTERM)))
-            self.assertFalse(Path(f'/proc/{child_pid}').exists(), 'dialog child was not reaped before wrapper exit')
-            self.assertFalse(any(row['event'] == 'adapter-failed-before-rescue' for row in self.events()))
-        finally:
-            if handle is not None:
-                try:
-                    signal.pidfd_send_signal(handle, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(handle)
-            if wrapper.poll() is None:
-                wrapper.kill()
-            wrapper.communicate(timeout=5)
+        # unittest retains the original error and attempts each owned cleanup in LIFO order.
+        self.addCleanup(reap_wrapper)
+        self.addCleanup(wrapper.terminate)
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertIsNone(wrapper.poll(), 'adapter exited before its mapped-window witness')
+            if self.record.exists() and any(row['event'] == 'window-mapped' for row in self.events()):
+                break
+            self.assertLess(time.monotonic(), deadline, 'adapter did not reach a mapped window')
+            time.sleep(.01)
+        child_pid = int((self.root / 'child-pid').read_text())
+        handle = os.pidfd_open(child_pid)
+        self.addCleanup(os.close, handle)
+        wrapper.send_signal(signal.SIGTERM)
+        stdout, stderr = wrapper.communicate(timeout=5)
+        self.assertEqual(wrapper.returncode, 143, stderr.decode(errors='replace'))
+        self.assertEqual(stdout, b'')
+        self.assertEqual((self.root / 'child-signal').read_text(), str(int(signal.SIGTERM)))
+        receipt = self.root / 'child-reaped'
+        self.assertTrue(receipt.is_file(), 'wrapper returned without recording its reaped child')
+        self.assertEqual(receipt.read_bytes(), str(child_pid).encode('ascii'), 'wrapper recorded a different child')
+        observed = select.poll()
+        observed.register(handle, select.POLLIN)
+        self.assertTrue(any(flags & select.POLLIN for _, flags in observed.poll(0)), 'dialog child is still live')
+        self.assertFalse(any(row['event'] == 'adapter-failed-before-rescue' for row in self.events()))
 
 
 class EvidenceStreamTests(unittest.TestCase):

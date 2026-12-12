@@ -416,7 +416,7 @@ class CoordinationTests(unittest.TestCase):
             self.assertLessEqual(time.monotonic(), deadline, f'fixture barrier absent: {prefix}')
         line = raw.decode()
         actor['lines'].append(line)
-        self.assertTrue(line.startswith(prefix), (line, actor['diagnostic'].read_text()))
+        self.assertTrue(line.startswith(prefix), 'Unexpected coordination fixture barrier prefix')
         return line.rstrip('\n')
 
     def admitted(self, actor):
@@ -430,7 +430,7 @@ class CoordinationTests(unittest.TestCase):
         output, _ = actor['process'].communicate(data, timeout=10)
         if expected:
             self.assertNotIn(b'ADMITTED|', output)
-        self.assertEqual(actor['process'].returncode, expected, actor['diagnostic'].read_text())
+        self.assertEqual(actor['process'].returncode, expected, 'Unexpected coordination actor exit status')
         return output
 
     def checkpoints(self, family=None):
@@ -518,8 +518,9 @@ class CoordinationTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, 'fixture barrier ended before newline: ACTIVATED'):
                             self.line(actor, 'ACTIVATED|')
                     elif case == 'wrong-prefix':
-                        with self.assertRaisesRegex(AssertionError, 'WRONG'):
+                        with self.assertRaisesRegex(AssertionError, 'Unexpected coordination fixture barrier prefix'):
                             self.line(actor, 'ACTIVATED|')
+                        self.assertTrue(actor['lines'] == ['WRONG|7\n'], 'The rejected barrier record was not retained')
                     else:
                         self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
                 selector.register.assert_called_once_with(reader, selectors.EVENT_READ)
@@ -536,7 +537,7 @@ class CoordinationTests(unittest.TestCase):
             writer.write(b'ACTIVATED|7\nADMITTED|ok\n')
             writer.flush()
             diagnostic = self.root / 'actual-pipe.stderr'
-            diagnostic.touch()
+            diagnostic.write_bytes(b'\xff')
             actor = {'process': mock.Mock(stdout=source), 'lines': [], 'diagnostic': diagnostic}
             self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
             self.assertEqual(self.line(actor, 'ADMITTED|'), 'ADMITTED|ok')
@@ -562,7 +563,8 @@ class CoordinationTests(unittest.TestCase):
                 for failed_root in ('primary', 'fallback'):
                     rejected = self.launch(probe=failed_root, alias=True)
                     self.finish(rejected, 73)
-                    self.assertIn('INJECTED_PROBE_ENOSPC', rejected['diagnostic'].read_text())
+                    self.assertTrue(b'INJECTED_PROBE_ENOSPC' in rejected['diagnostic'].read_bytes().splitlines(),
+                                    'The rejected client did not report the injected probe ENOSPC')
                     self.assertIsNone(owner['process'].poll())
                     records = self.checkpoints('same-media')
                     self.assertEqual(sum(row['active'] for row in records.values()), 1)
@@ -665,7 +667,13 @@ class CoordinationTests(unittest.TestCase):
         partial = self.output / 'same-media.mp4.part'
         partial.write_bytes(b'owned synthetic partial')
         self.finish(owner, release=True)
-        self.assertEqual(len(self.checkpoints()), 1)
+        self.assertTrue(b'INJECTED_PROBE_ENOSPC' in owner['diagnostic'].read_bytes().splitlines(),
+                        'The historical primary probe did not inject ENOSPC')
+        records = self.checkpoints()
+        self.assertEqual(len(records), 1)
+        path, record = next(iter(records.items()))
+        self.assertTrue(path.is_relative_to(self.registries[1]), 'Expected the checkpoint in the fallback registry')
+        self.assertIs(record['active'], False)
         resumed = self.admitted(self.launch())
         self.assertIn(partial.name, resumed['state']['owned'])
         self.assertEqual(len(self.checkpoints()), 2)

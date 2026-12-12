@@ -190,6 +190,45 @@ cleanup after rescue separately whenever they affect the verdict.
 | Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
 | Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
 
+### Verify review improvements
+
+Apply the [continuous improvement rule](AGENTS.md#continuous-improvement-on-every-task)
+when changing how a procedure or tool collects, maps, queries or evaluates
+evidence. Compare the sites and categories whose coverage or verdict could
+change. Reuse verified results for the rest. Adding a decision under an
+unchanged method requires only the normal review of that decision and its
+dependencies.
+
+1. **Establish the baseline.** Identify the repeated work or missed case,
+   candidate commit and tree, local changes, selected paths, tool versions
+   and trusted evidence digests. Choose a measurable cost such as files
+   reparsed, repeated suite runs or bytes read by the reviewer. Report the
+   unit measured. Export size alone cannot establish token or time savings.
+2. **Check coverage in both directions.** For the same inputs compare the
+   exact sets of declarations, incoming and outgoing call sites and recorded
+   exits. Check each site's owner, operands, bindings, result use, error and
+   resource paths against the underlying evidence. Keep auxiliary records,
+   unresolved targets and missing observations visible. Across source changes,
+   account for additions, removals, moves and rewrites separately. Revisit
+   affected dependencies before carrying a decision forward.
+3. **Check the verdict.** Preserve failures, skips, cleanup evidence and all
+   required checks. When changing how evidence is collected or reused, use a
+   focused negative control such as a stale digest or a substituted site with
+   unchanged totals. Verify the expected refusal. On a mismatch, retain both
+   results, reopen the affected decisions and use the established path.
+4. **Leave a reproducible handoff.** Record the change, observed gain or
+   unmeasured cost, limitations, open IDs and next action in the existing
+   review record. Put the reusable procedure here or in its owning guide.
+
+For example, keep one private [detailed register export](#query-a-local-contract-register)
+per verified selection. Use the [pending queue](#prioritize-pending-call-sites)
+with `--details` to select IDs, then look up just those records in the export.
+Match commit, tree, register digest and file selection first. Check that
+each requested ID resolves once in the expected language and spelling.
+Retain the full records for lookup and the decision digest for replay.
+A smaller view must never replace the inventory or imply that omitted
+sites were reviewed.
+
 ### Query a local contract register
 
 For changes covered by an existing audit register, query the affected files
@@ -231,6 +270,49 @@ Decorators, defaults and class bodies have their own execution semantics.
 Explicit returns, raises and yields have positions. Implicit exits, exceptions
 from callees, dynamic dispatch, shell fragments in strings and runtime values
 require separate evidence.
+
+### Prioritize pending call sites
+
+The tracked collectors run on a fresh checkout. Start with the
+[incremental source review](#incremental-source-review) when no local register
+is available. A scan describes syntax. The audit's frozen SQLite register
+and reviewed decisions are separate private inputs. Obtain their trusted
+digests from the reviewer before continuing another agent's batch.
+
+Use the [register query](#query-a-local-contract-register) with `--queue N`
+to rank ordinary sites by language and textual spelling. Choose 1 to 256
+groups. For example, with a register covering both selected files, run
+
+```bash
+python3 -IB scripts/review-contracts.py query --register "$register" --sha256 "$digest" \
+    --commit "$commit" --tree "$tree" --queue 10 -- \
+    tests/fixture-safety-integration.py tests/hls-cancellation-witness.py
+```
+
+By default all selected ordinary sites are pending. Add `--details` to this
+queue to include the pending IDs for the displayed groups. Use `query --details`
+without a queue once per batch to look up full records locally. Totals cover
+the selection even when the display is limited. Ties use language and spelling
+in Unicode code point order. Auxiliary sites remain in the file counts and
+need separate review. Check receiver, scope, dispatch and injection before
+sharing any evidence across a group.
+
+To resume, add both `--decisions "$ledger"` and
+`--decisions-sha256 "$ledger_digest"` before `--`. The UTF-8 JSON object
+contains exactly `schema` (integer 1), `commit`, `tree`, `register_sha256`
+from this query and `sites`. Each key in `sites` is a selected ordinary site ID.
+Its value contains exactly the three booleans `target`, `binding`, `behavior`
+and a nonempty string `evidence` locating the reviewed proof. Supply only
+decisions whose dependencies and error paths still match. Set an unresolved
+axis to false. Omit a disputed decision to keep the site pending. Combine
+axes only when the evidence covers the same site and contract together.
+
+Only three true flags remove an ID from the queue. The reader validates the
+ledger identity and structure. The reviewer verifies the cited evidence.
+Keep execution observations, closed declarations and unresolved risks in the
+register. A digest mismatch, duplicate key, malformed decision or ID outside
+the selected ordinary sites rejects the entire query. Review changes newer
+than the register separately before carrying any credit to a new tree.
 
 ### Incremental source review
 
@@ -475,6 +557,10 @@ full suite therefore does not imply a Ruff pass. Record the native runtime and p
 ### Python quality audit
 
 For everyday changes, select checks for the contracts and callers affected.
+On Fedora, verify the selected environment includes both pure Python and
+platform-specific packages (`lib` and `lib64`). Check the tool's actual
+result and diagnostics. A missing dependency can interrupt analysis after
+the tool has already reported findings.
 For a full Python quality audit, run the nine tools below on Fedora 45 x86_64
 with native Python 3.15. Start from the tracked `PYTHON_FILES` inventory in
 `tests/lib/project-files.sh` and reconcile it with the tracked paths reported
@@ -512,6 +598,38 @@ the affected regression tests and `./tests/run-all.sh --full --jobs 4` on
 Fedora 45. Record the pinned Ruff result separately and check the diff with
 `./scripts/git-inspect.sh diff-check`. Changes to required CI checks follow
 their own review and approval process.
+
+### Python complexity
+
+Use the isolated development interpreter that already contains reviewed
+Radon (verified with 6.0.1). Set `radon_python` to its absolute Python path.
+Ordinary scans, automated suites, installation and the runtime do not
+require Radon. With the private directory and baseline procedure from
+[incremental source review](#incremental-source-review), run
+
+```bash
+"$radon_python" -IB scripts/review-contracts.py scan --python-complexity --details -- \
+    tests/process-supervision-integration.py tests/coordination-integration.py > "$evidence/scored.json"
+```
+
+In mixed maintenance sessions, pass the exact argument vector through the
+managed credential filter. Record the interpreter, Radon version, tool and
+source identities. Use `--baseline` and its independently recorded digest on
+the next scan with the same option. Changing the option or the Radon visitor
+invalidates the Python cache. A missing tool or incomplete set of cached
+scores must fail the requested scan. Keep the affected functions open.
+
+The compact `python_complexity` summary gives the number measured, first
+highest-scoring declaration ID and maximum per Python file. With `--details`,
+each named synchronous or asynchronous function has a positive integer
+`cyclomatic` score. The visitor measures the individual syntax nodes, including
+methods of local classes that a module report can omit. Classes, lambdas and
+code in strings need separate review. Reconcile IDs by path, source digest
+and declaration location. Check the actual receiver before counting incoming
+calls. Among similarly frequent targets, use the score to identify branches
+needing explicit failure or ownership checks. Keep unresolved targets and
+unmeasured functions in the queue. Continue to measure file maintainability
+separately with `radon mi`.
 
 ### Human-readable diagnostic regressions
 
@@ -687,6 +805,7 @@ use the fixed maintenance action for the exact branch.
 | --- | --- |
 | `fix/function-contracts` | `./scripts/git-inspect.sh attest-push` |
 | `fix/test-oracle-verdicts` | `./scripts/git-inspect.sh attest-test-oracles` |
+| `audit/tests-apres-fusion` | `./scripts/git-inspect.sh attest-test-audit` |
 
 Submit each action for explicit review before its first use on a real checkout.
 After approval, invoke it without additional arguments from the physical root
@@ -791,6 +910,11 @@ metadata is present. External HTTPS remains optional when an exact verified
 shfmt binary is already cached; otherwise both a provisionable cache target
 and successful HTTPS probe are required for formatter readiness. Any failed
 required capability makes the command exit with status `69`.
+
+The doctor integration checks require private signal receipts from the
+synthetic aria2 version probe. The unbounded writer must encounter a closed
+pipe and the stalled producer must receive TERM. An immediate tool failure can
+also yield `unavailable`, so that report alone cannot prove either limit.
 
 For automation, request the versioned JSON schema:
 
@@ -898,12 +1022,20 @@ If both the completion record and the fallback clock are unavailable, the
 completion event uses `monotonic_ms=unavailable`. The runner reports the
 clock status separately, replays the child log, and continues collecting
 the remaining tasks. A child failure takes precedence over a reporting
-error. Detailed suite logs retain their canonical order. The manifest then
+error. A lost progress or report reader must not interrupt child collection
+or cleanup. A failed write fails an otherwise successful phase. If a
+diagnostic cannot be written, the original rejection or cleanup status
+still applies. Detailed suite logs retain their canonical order. The manifest then
 staggers CPU-heavy mocks with wait-heavy suites.
 The scheduler immediately reuses a slot when any suite finishes; a short suite
 therefore cannot leave a worker idle while an unrelated long suite is still
 running. Reports and the first nonzero status remain selected in manifest order
 rather than completion order.
+
+The manifest fixtures exercise this rule with two distinct failures per case.
+The first task in manifest order waits for its peer's completion record in
+the current invocation. Check both statuses exactly once and use the recorded
+monotonic milliseconds to prove inverse completion, regardless of report order.
 
 The Python version, source-archive, CI-proof, automation-handoff, formatter
 bootstrap and autonomous Zenity evidence suites are explicit timed tasks in
@@ -964,6 +1096,21 @@ handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner fixtures observe an incomplete identity record before releasing its
+writer and check the final start tick after the writer exits. A stopped
+launcher must be observed in state T before TERM. At the two monitor handoff
+barriers, the observed supervisor must match its registered generation and
+the group predicate must refuse with status 1 after a positive control.
+Ordinary-exit cancellation waits for adoption by the session leader. The
+separate FFmpeg fixture checks the initial caller group, mock executable PID
+and wait status 143. Startup cases require exact status and cleanup records
+and an empty, unchanged private log parent. Failure to write a record must
+still allow cleanup and preserve a prior failure or signal.
+The ordinary-exit and startup controllers each own one workload at a time.
+They require an otherwise childless subreaper and retain the original error
+through pipe closure and bounded descendant rescue. Reaching quiescence
+through rescue cannot make either case pass. Reaping an already exited
+child after a group-wide KILL requires no rescue signal.
 The runner reports a failed removal of its log directory and retains the
 path for inspection or retry. It checks the device and inode of the parent
 and scratch leaf before removal, then verifies the leaf is absent under the
@@ -1075,6 +1222,29 @@ symlink/replacement cases, injected I/O errors and owner signal handling. The
 relative-XDG probe creates no directories in the source checkout. This does not
 claim an atomic delete against arbitrary hostile writers sharing the same UID;
 the final empty-root removal retains a documented name check/use window.
+
+In both CLI leader-exit scenarios the mock descendant installs its signal
+handlers before publishing its PID. It closes the complete newline-terminated
+record before renaming it into place in the private root. The first sighting
+of the file allows an immediate read. It does not prove that the parent has
+exited or that a subsequent signal reached the descendant.
+
+The foreground-group tests also read a PID as soon as the marker appears.
+The delayed mv fixture publishes its own PID with a same-directory rename
+before waiting for the release marker or delay. The worker's actual PGID
+publication stays blocked during that wait.
+
+For the blocked FFmpeg, delayed mv and Zenity TERM cases the receipt must
+contain exactly the four ASCII bytes of the signal name. The FFmpeg and mv
+doubles record INT separately and exit 130 for INT or 143 for TERM. A missing
+or empty receipt cannot establish delivery. Check their actual traps with
+the fixture safety suite. A failed write of a refusal diagnostic to stderr
+must preserve the selected exit status in the command doubles and GUI
+timeout wrapper. Required test data on stdout, including injected URLs
+and log-boundary payloads, must still be written successfully.
+For FFprobe tail packets use the selected stream's explicit DTS, then a
+generic DTS, then that stream's effective PTS. Empty overrides select the
+next fallback. These are decimal strings in seconds.
 
 Mock process observation uses an exact inherited fixture token plus observed
 ancestry, including exec/new-session orphans without path arguments. Known
@@ -1226,7 +1396,8 @@ Independent stability repetitions use the same bounded process supervision:
 
 Each repetition receives an isolated log and its output is replayed in numeric
 order. The first child failure is preserved after every active child has been
-reaped. `YTDLP_ARIA2_REPEAT_JOBS` can lower the default concurrency on a small
+reaped, even if a report reader closes its pipe. A reporting error alone
+must still fail the run. `YTDLP_ARIA2_REPEAT_JOBS` can lower the default concurrency on a small
 machine. Use this helper only when repetitions own separate temporary state;
 tests that intentionally share one server, lock, or accounting log remain
 sequential internally.
@@ -1400,7 +1571,12 @@ The automated suite checks, among other things:
   groups while worker PGID publication is blocked, with runtime proof that the
   directly supervised worker has identical PID, PGID, and SID and leaves no
   detached descendant; repeated pre-publication requests retain the first
-  status while escalating immediately;
+  status while escalating immediately. The CLI repeat case waits for the
+  deferred HUP handler to return before TERM, checks the engine's escalation
+  trace while registration is active and requires exit in under five seconds
+  from the second request. The mock never receives permission to publish
+  the PGID. Its polling loop fails closed if the worker survives. The separate
+  seven-second polling budget does not bound an individual observer call;
 - independent progress-monitor and Zenity statuses across the private
   owner-only FIFO, plus 64 KiB accepted-stdout and in-memory stderr bounds for
   captured dialogs;
@@ -1418,6 +1594,8 @@ The automated suite checks, among other things:
   supervised shutdown, without a guarantee after external SIGKILL removes the
   historical lock holders;
 - explicit no-overwrite options and refusal of known final-video/native-audio collisions,
+  checking the retained file identity and exact bytes in the mock collision
+  cases and keeping a reference to the initially empty transfer log,
   while preserving authenticated native resumes bound to the full media ID and
   extractor identity; filename truncation, changed extractors and missing
   identity cannot authorize adoption, while signed transfer URLs may refresh;
@@ -1426,6 +1604,12 @@ The automated suite checks, among other things:
 - complete staging-inventory admission, including empty/error, partial/error,
   unknown files and a file introduced after acquisition; the last file must
   survive because deletion never rescans for new entries;
+- active staging replacement with a structurally eligible file so that the
+  directory identity check determines preservation. For metadata mutations,
+  require one complete PLAN receipt and matching NUL-framed PLAN and aria2
+  arguments under the fixture runtime. Leave these directories to the
+  descriptor-anchored cleanup of the private test root. Publish the native
+  child reaping receipt by rename before the parent requests cancellation;
 - disabling of inherited yt-dlp plugins and personal configuration;
 - forwarding of HUP, INT, and TERM sent only to the CLI wrapper PID;
 - signal-safe CLI child registration before `$!` is published, plus bounded
@@ -1452,8 +1636,13 @@ The automated suite checks, among other things:
 - fallback from relative XDG configuration and state paths;
 - retention of process-group tracking until quiescence, distinct from permission
   to signal it: a real vanished-leader/live-descendant fixture verifies refusal
-  to claim shutdown, preservation of private state and the inherited lock, no
-  signal without authority, and cleanup after the descendant actually exits;
+  to claim shutdown (both bounded waits return 1, with matching intermediate
+  and final receipts), preservation of private state and the inherited lock,
+  no signal attempt through Bash or either pidfd helper, and cleanup after the
+  descendant actually exits. An unresolved shutdown must also reject the next
+  command with status 125 and the specific tracking refusal. The cleanup
+  fixture compares the complete active files and ownership marker byte for
+  byte. A dangling symlink does not establish removal;
 - positive zombie-only quiescence without requiring an external reaper: after
   lost leader authority, two complete matching PGID/SID inventories and final
   PID/start/state revalidation are required; live members, changed inventories
@@ -1537,6 +1726,16 @@ The automated suite checks, among other things:
 - refusal of pre-existing direct-transfer destinations before aria2 starts,
   with a second no-overwrite check at commit; duplicate staging sources and
   foreign-owner private state are rejected before publication;
+- private plan fixtures compare the complete component bytes for each role,
+  including localized format IDs, and check that staging names disappear
+  after commit. Failure cases check the specific diagnostic on stderr and
+  the preserved source or destination. Counts are text on stdout. The frozen
+  engine replay checks every argument and the final NUL as bytes;
+- cancellation at the two activation barriers records the GUI status and
+  visible consumers before rescue. A failed trial rescues workers with the
+  exact private marker even after GUI exit, rechecking it after pidfd binding.
+  Inspection of readable process environments is a snapshot. Missing evidence
+  and secondary cleanup errors cannot convert the first failure into success;
 - descriptor-bound workspace cleanup rejects directory mount boundaries even
   when `st_dev` is unchanged, including a mounted workspace root. Deterministic
   fdinfo fixtures verify no descent or deletion through such boundaries and
@@ -1599,8 +1798,23 @@ The automated suite checks, among other things:
 - controlled real aria2 Range/no-Range/redirect/error behavior plus
   cancellation and clean restart, with explicit server active-request state
   around the restart/accounting boundary, no premature result-file/global 100%,
-  removal of private aria2 staging/partials, and FFprobe-valid finals; native
+  removal of private aria2 staging/partials, and FFprobe-valid finals. Read
+  exactly one result path inside the expected scenario. Record its output
+  directory device and inode before launch. Require the same non-symlink
+  directory after monitored runs, around the cancellation inventory and
+  when checking a result. These are point-in-time checks. On HTTP 404 and
+  cancellation, require the expected engine status (1 and 143 respectively),
+  no result entry and complete progress records below 100. Cancellation
+  requires a complete partial response of the declared length. After restart,
+  merge the intervals actually flushed by the local server, including only
+  the written prefix of a disconnected response. Require fresh Range data and
+  full coverage without gaps. Server observations do not prove which client
+  received each byte. Native
   yt-dlp `.part` resumption remains available when supported upstream;
+- simulated FFmpeg progress uses a private pipe to confirm worker readiness
+  before publication. The worker accepts a finish request and sends TERM to
+  itself. Require status 143 and collect the bounded monitor separately.
+  The monitor must not inherit the pipe used to request shutdown;
 - managed-runtime operation with Deno outside PATH, bounded lock/network waits,
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
@@ -2487,16 +2701,17 @@ controlled consumers; real-media cycles are qualified separately:
 
 | Cases | Required observation before rescue |
 | --- | --- |
-| Orphan observer and intentional external viewer | The actual Zenity harness rejects a marked orphan in another SID and detects a synthetic URL in argv; the explicitly opened external viewer remains alive and excluded without being signaled |
+| Process fixture readiness | A consumer PID becomes visible only after a complete write. Check for the marker after polling the owner. An exit without a marker reports the signed status without draining or exposing inherited pipes. The fixture owner collects streams during bounded cleanup. Propagate marker I/O errors other than absence. |
+| Orphan observer and intentional external viewer | The actual Zenity harness rejects a marked orphan in another SID. Match the synthetic argv URL and both live samples to that orphan's generation. The explicitly opened viewer must remain alive and excluded without being signaled. Verify its external identity, running state and absence of a TERM marker before fixture cleanup. |
 | Timed command with early leader exit | A resistant descendant in another process group retains its pipe/resource until the helper signals the pinned private SID and returns 137 after KILL |
 | Runtime timed probe | The actual runtime capture path retains the original manager's update lock and registered temporary through the child's last access, then cleans up and returns 124 |
 | Engine wrapper exit, GUI and CLI modes | The engine retains resources and locks after the command wrapper exits, delivers cancellation, and waits for last access; adopted zombies remain unreaped by the test until after the production verdict |
-| Engine FFprobe cancellation, GUI and CLI paths | The actual `capture_media_probe` path runs a controlled FFprobe executable with an early leader exit and resistant subgroup; cancellation returns 143 with no live marked consumer and removes the probe capture only after shutdown |
+| Engine FFprobe cancellation, GUI and CLI paths | Authenticate the controlled FFprobe leader in the actual `capture_media_probe` path and verify its exit at 23 before TERM. Keep the original capture until the resistant consumer's pidfd is terminal. Only then allow fixture removal. Require 143, no surviving marked consumer and no remaining capture. |
 | Uncertain stop with closed consumer lock FDs | With KILL failure injected only for that consumer, the admitted engine remains alive, preserves its resource and denies an old-style exclusive lock; an independent lock remains available and release occurs only after the consumer stops |
 | CLI escalation before sentinel retirement | Explicit escalation reaches the helper's private command session while its leader is pinned, before the outer sentinel can be retired |
-| GUI shutdown after worker leader exit | A token-bearing GNU-timeout subgroup remains observable and is stopped before the GUI reports completion |
+| GUI shutdown after worker leader exit | A token-bearing GNU-timeout subgroup remains observable. Verify that the admitted consumer's pidfd is terminal immediately after waiting for the GUI wrapper, before draining inherited pipes. |
 | Zombie leader with surviving threads | Real orphan and direct-child witnesses retain a pipe after pthread_exit; observer, GUI/CLI predicates and timed supervisor must still detect and stop the live thread before return. A revalidated consumer pidfd must be readable immediately after helper wait, before pipe draining; a premature-return mutant fails this assertion before rescue |
-| Capability admission and degraded observation | Actual private-child pidfd/WNOWAIT probe, refusals injected before launch and waitid/procfs failures after admission; errors never become absence or cleanup authority |
+| Capability admission and degraded observation | Exercise the real private-child pidfd/WNOWAIT probe and pre-launch refusals. Witness denial of the non-consuming waitid for the admitted child and the task read failure between STOP and CONT. An unrelated error cannot substitute for either injection. Errors never authorize cleanup. |
 | Observer procfs failure | The real Zenity harness rejects an incomplete observation, including when an older success file exists. Native tests exercise identity binding, permission and I/O errors, and distinct thread and group readiness. |
 | Bash quiescence decisions | A private procfs model changes an enumerated parent to a zombie and adds a live child before its stat is read; GUI session reuse, GUI observation and the CLI sentinel retain supervision. Removing the second inventory fails each oracle without creating or signaling the modeled processes |
 
@@ -2625,6 +2840,17 @@ two-second limit and verifies that a startup loop cannot recreate a child betwee
 escalation attempts. Its private readiness marker is published from the registration
 loop after the first signal handler returns, so a second INT tests escalation
 instead of signal coalescing while an instrumented handler is still active.
+The pre-env observer returns one LF-terminated launch identity or elapsed
+time for operations that publish data. Reap, harvest and signal requests
+return status only. Validate the record before opening the launch gate or
+using a duration in arithmetic. Reject embedded NUL bytes even when Bash
+command substitution would discard them. A lost status diagnostic fails
+the observation without replacing a prior error or the child's wait status.
+The descriptor probe checks each reader's executable and FIFO on standard
+input, then collects both readers before reporting success. An empty table
+or missing metadata for a descriptor still present in procfs cannot prove
+isolation. A descriptor that has closed since enumeration may be skipped.
+
 Uncertain-stop fixtures publish their first escalation
 observation once, so retries cannot truncate a witness while it is being read.
 The runtime contention fixture holds the update lock in a foreground subshell.
@@ -2999,6 +3225,15 @@ five bounded five-minute iterations and ten-second termination grace periods.
 A failed iteration stops its shard. The other shards finish independently,
 and the aggregate requires every shard to succeed.
 
+Every iteration runs the rescue tests. Seven negative cases deliberately
+leave one private child alive. Only in those cases, the fixture advances its
+local deadline clock once non-consuming pidfd observations show that the
+intended child alone survives. They check the injection, deadline check,
+terminal `EBUSY`, independent rescue and cleanup. They exercise an expired
+deadline without measuring the physical grace period. Real signals, kernel
+observations and the owner's final collection still run. Other cases and the
+application retain their real clocks and deadlines.
+
 The FULL and every stress iteration use the same diagnostic policy in
 `ProcessTests`. Observations of real fixture consumers use
 `sample_consumers()`. This includes the GUI and CLI engine-wrapper and timed
@@ -3038,11 +3273,18 @@ available as bytes, the private controller may attach a public
 either stream contained the complete fixed success message. The note contains
 only that boolean. The failed census and the final scenario verdict remain open.
 
-An HLS capture-loop census refusal can carry a separate `hls_capture_loop`
+After a successful census, the per-group `QUIESCENT` request can still fail.
+A native refusal can carry a `quiescent_failure` note with the same six
+validated public fields as `snapshot_failure`. Require the query scope,
+the original errno and the requested leader identity on both coordinates
+before projecting the diagnostic. No PID, start tick or command is included. The refusal
+remains fatal even if the note cannot be recorded.
+
+An HLS capture-loop census or group check refusal can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
 according to whether the nominal SIGTERM call has returned at that iteration.
 This note identifies the controller step only. The original observation error
-and its six-field snapshot diagnostic remain authoritative. Other census sites
+and its available native diagnostic remain authoritative. Other sampling sites
 do not have this note.
 During SAMPLE or SAMPLE_RESULT, binding a new member of the trial cgroup uses
 the same original stat bytes and expected leader PID to distinguish a missing,
@@ -3147,6 +3389,12 @@ with a mode-`0755` marker must survive. Local audio/video success cases require
 active staging removal; identity replacements and active directory/marker mode
 changes must instead preserve ambiguous state with an explicit diagnostic.
 
+For network cancellation, the competing mock engine must return 75 with the
+media reservation conflict line. Other temporary failures cannot qualify the
+case. The original engine must still be running before signal delivery and
+return the requested status. Neither the network supervisor nor the GUI
+orphan fixture may replace an initial failure with a cleanup exception.
+
 The real-tool simulation serves tiny generated media over loopback and makes
 only its disposable output directories permissive. It exercises real direct,
 audio, HLS and DASH processing followed by destination copy. Native M4A/MP3
@@ -3154,10 +3402,18 @@ repetition and metadata changes must preserve hashes, inodes and
 timestamps without new GET requests; a changed native input extension must be
 refused before GET or postprocessing. Literal dollar/percent destinations cover
 both native and direct transport with defined and undefined environment names.
-Successful local
-and simulated-network cases also check for destination staging/path/publication
-residues and any retained local media workspace. It does not simulate
+The real-tool runner requires one complete LF-terminated result path, a
+nonempty source codec for codec comparisons and an intact invocation log
+when proving that HLS or DASH bypassed aria2. Simulated staging must report
+one absolute workspace path, which must be gone when the engine returns.
+Both local and simulated cases check for destination staging, path and
+publication residues. The simulation does not reproduce
 SMB caching, reconnects, Unix-extension behavior or kernel-blocked syscalls.
+For negative media cases, require status 65, no published result entry,
+the FFprobe validation diagnostic and exactly one matching validation reason.
+Truncation expects `tail-inconsistent`, a video without audio expects
+`missing-audio`, and the cover and unextracted audio mutations expect
+`unexpected-content-video`. An earlier refusal cannot qualify the case.
 Helper fault injection covers unsupported hard links/rename, copy/write errors,
 collisions, signals, identities and private-root selection; simulated failures
 must not be reported as actual network failures.
@@ -3200,7 +3456,9 @@ required merely because the implementation is Python.
 
 Status for this change: **NOT EXECUTED on a real CIFS mount**. Use a disposable
 share explicitly authorized by its owner, never a production destination.
-`--network-destination` requires an observed CIFS (`0xff534d42`) or SMB2
+`--network-destination` accepts one nonempty directory. A missing, empty
+or repeated destination or a final symlink even with a trailing slash is
+rejected with status 64. The directory requires an observed CIFS (`0xff534d42`) or SMB2
 (`0xfe534d42`) filesystem. It pins the parent directory, checks the filesystem
 before creating its unique child, and rechecks parent/child identities and
 filesystem types before reporting success. Non-CIFS or unavailable observations

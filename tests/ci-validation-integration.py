@@ -2888,6 +2888,31 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    @staticmethod
+    @contextlib.contextmanager
+    def close_log_resource(close, *arguments):
+        """Close a test-owned resource once and keep any assertion or setup failure primary."""
+        try:
+            yield
+        except BaseException as primary:
+            try:
+                close(*arguments)
+            except BaseException as secondary:
+                number = secondary.errno if isinstance(secondary, OSError) else None
+                primary.add_note(f"Log fixture cleanup also failed ({type(secondary).__name__}, errno {number}).")
+            raise
+        else:
+            close(*arguments)
+
+    @contextlib.contextmanager
+    def open_log_reader(self, diagnostics):
+        """Give each subtest its own reader and directory, releasing both before the next."""
+        directory = self.helper.private_directory(str(diagnostics))
+        with self.close_log_resource(os.close, directory):
+            reader = self.helper.LogReader(directory)
+            with self.close_log_resource(reader.close):
+                yield reader
+
     def test_directory_close_failure_preserves_primary_and_releases_child(self):
         with tempfile.TemporaryDirectory() as temporary:
             for cleanup_failure in (False, True):
@@ -2931,23 +2956,35 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
             directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            real_close = os.close
-            try:
-                reader.attach()
-                owned = {record["fd"] for record in reader.logs.values()}
-                self.assertEqual(len(owned), 2)
-                attempts = []
-                first = OSError(errno.EIO, "private first close")
-                second = OSError(errno.ENOSPC, "private second close")
+            with self.close_log_resource(os.close, directory):
+                reader = helper.LogReader(directory)
+                real_close = os.close
+                checking_close = False
 
-                def refuse_after_close(handle):
-                    self.assertIn(handle, owned)
-                    attempts.append(handle)
-                    real_close(handle)
-                    raise first if len(attempts) == 1 else second
+                def release_logs():
+                    if not checking_close:
+                        reader.close()
+                        return
+                    # Once the close under test has taken ownership, rescue only unvisited logs.
+                    with contextlib.ExitStack() as remaining:
+                        for handle in owned - set(attempts):
+                            remaining.enter_context(self.close_log_resource(real_close, handle))
 
-                try:
+                with self.close_log_resource(release_logs):
+                    reader.attach()
+                    owned = {record["fd"] for record in reader.logs.values()}
+                    self.assertEqual(len(owned), 2)
+                    attempts = []
+                    first = OSError(errno.EIO, "private first close")
+                    second = OSError(errno.ENOSPC, "private second close")
+
+                    def refuse_after_close(handle):
+                        self.assertIn(handle, owned)
+                        attempts.append(handle)
+                        real_close(handle)
+                        raise first if len(attempts) == 1 else second
+
+                    checking_close = True
                     with patch.object(os, "close", side_effect=refuse_after_close):
                         with self.assertRaises(OSError) as failure:
                             reader.close()
@@ -2962,11 +2999,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         with self.assertRaises(OSError) as released:
                             os.fstat(handle)
                         self.assertEqual(released.exception.errno, errno.EBADF)
-                finally:
-                    for handle in owned - set(attempts):
-                        real_close(handle)
-            finally:
-                real_close(directory)
 
     def test_passive_sample_error_survives_two_log_and_directory_close_errors(self):
         helper = self.helper
@@ -3057,21 +3089,19 @@ class PassiveDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            first, second = helper.LOG_NAMES
-            record = logs / second
-            record.chmod(0o644)
-            admitted = []
-            open_file = helper.private_file
+            with self.open_log_reader(diagnostics) as reader:
+                first, second = helper.LOG_NAMES
+                record = logs / second
+                record.chmod(0o644)
+                admitted = []
+                open_file = helper.private_file
 
-            def record_open(parent, name, **kwargs):
-                handle = open_file(parent, name, **kwargs)
-                if name == first:
-                    admitted.append(handle)
-                return handle
+                def record_open(parent, name, **kwargs):
+                    handle = open_file(parent, name, **kwargs)
+                    if name == first:
+                        admitted.append(handle)
+                    return handle
 
-            try:
                 with patch.object(helper, "private_file", side_effect=record_open):
                     with self.assertRaisesRegex(ValueError, "^file is not private, regular and owned$"):
                         reader.attach()
@@ -3084,27 +3114,22 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 record.chmod(0o600)
                 self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
                 self.assertTrue(reader.attached)
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_failed_private_file_stat_is_never_a_missing_rendezvous(self):
         helper = self.helper
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            first = FileNotFoundError(errno.ENOENT, "private stat failure")
-            real_close = os.close
-            attempts = []
+            with self.open_log_reader(diagnostics) as reader:
+                first = FileNotFoundError(errno.ENOENT, "private stat failure")
+                real_close = os.close
+                attempts = []
 
-            def refuse_after_close(handle):
-                attempts.append(handle)
-                real_close(handle)
-                raise OSError(errno.EIO, "private close failure")
+                def refuse_after_close(handle):
+                    attempts.append(handle)
+                    real_close(handle)
+                    raise OSError(errno.EIO, "private close failure")
 
-            reader = helper.LogReader(directory)
-            try:
                 with (patch.object(os, "fstat", side_effect=first),
                       patch.object(os, "close", side_effect=refuse_after_close)):
                     with self.assertRaises(FileNotFoundError) as failure:
@@ -3117,9 +3142,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(released.exception.errno, errno.EBADF)
                 self.assertFalse(reader.attached)
                 self.assertFalse(reader.logs)
-            finally:
-                reader.close()
-                real_close(directory)
 
     def test_publish_requires_complete_progress_before_linking_rendezvous(self):
         helper = self.helper
@@ -3183,19 +3205,17 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 if trailing:
                     with record.open("ab") as stream:
                         stream.write(b"unexpected")
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                real_read = os.read
-                counts = []
+                with self.open_log_reader(diagnostics) as reader:
+                    real_read = os.read
+                    counts = []
 
-                def short_read(handle, limit):
-                    if os.fstat(handle).st_ino != record.stat().st_ino:
-                        self.fail("unexpected descriptor while reading rendezvous")
-                    chunk = real_read(handle, min(limit, original_size if trailing else 7))
-                    counts.append(len(chunk))
-                    return chunk
+                    def short_read(handle, limit):
+                        if os.fstat(handle).st_ino != record.stat().st_ino:
+                            self.fail("unexpected descriptor while reading rendezvous")
+                        chunk = real_read(handle, min(limit, original_size if trailing else 7))
+                        counts.append(len(chunk))
+                        return chunk
 
-                try:
                     with patch.object(os, "read", side_effect=short_read):
                         if trailing:
                             with self.assertRaisesRegex(json.JSONDecodeError, "Extra data"):
@@ -3209,9 +3229,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertGreater(len(counts), 1)
                     self.assertEqual(sum(counts), record.stat().st_size)
                     self.assertEqual(counts[-1], 0)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
@@ -3233,26 +3250,24 @@ class PassiveDiagnosticsTests(unittest.TestCase):
 
     def test_open_log_descriptors_preserve_late_data_after_unlink(self):
         helper = self.helper
-        with tempfile.TemporaryDirectory() as temporary:
-            diagnostics, logs = self.directories(Path(temporary))
-            helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
-                self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
-                with (logs / "mock-gui-state.log").open("ab") as producer:
-                    for name in helper.LOG_NAMES:
-                        (logs / name).unlink()
-                    logs.rmdir()
-                    producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
-                    producer.flush()
-                    sample = reader.sample()["mock-gui-state.log"]
-                    self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
-                                                        "failure-diagnostic-present"])
-                    self.assertNotIn("secret-token", json.dumps(sample))
-            finally:
-                reader.close()
-                os.close(directory)
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        diagnostics, logs = self.directories(Path(temporary))
+        helper.publish(str(diagnostics), str(logs))
+        directory = helper.private_directory(str(diagnostics))
+        self.addCleanup(os.close, directory)
+        reader = helper.LogReader(directory)
+        self.addCleanup(reader.close)
+        self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
+        with (logs / "mock-gui-state.log").open("ab") as producer:
+            for name in helper.LOG_NAMES:
+                (logs / name).unlink()
+            logs.rmdir()
+            producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
+            producer.flush()
+            sample = reader.sample()["mock-gui-state.log"]
+            self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
+                                                "failure-diagnostic-present"])
+            self.assertNotIn("secret-token", json.dumps(sample))
 
     def test_refuses_unsafe_paths_rendezvous_and_log_files_without_blocking(self):
         helper = self.helper
@@ -3299,9 +3314,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         (logs / helper.LOG_NAMES[0]).symlink_to(record)
                     else:
                         os.mkfifo(logs / helper.LOG_NAMES[0], 0o600)
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                try:
+                with self.open_log_reader(diagnostics) as reader:
                     if variant in ("record-link", "log-link"):
                         with self.assertRaises(OSError) as failure:
                             reader.sample()
@@ -3314,9 +3327,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                             reader.sample()
                     self.assertFalse(reader.attached)
                     self.assertFalse(reader.logs)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_unknown_and_oversized_lines_and_total_read_bound(self):
         helper = self.helper
@@ -3326,9 +3336,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             path = logs / helper.LOG_NAMES[0]
             path.write_bytes(b"x" * (helper.MAX_LINE + 1) + b"Mock scenario: config-crlf\n"
                              b"Mock scenario: secret-token\nMock scenario: config-crlf\n")
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
+            with self.open_log_reader(diagnostics) as reader:
                 sample = reader.sample()[helper.LOG_NAMES[0]]
                 self.assertEqual(sample["events"], ["Mock scenario: config-crlf"])
                 with patch.object(helper, "MAX_LOG_BYTES", sample["bytes_read"] + 7):
@@ -3338,9 +3346,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertTrue(bounded["size_bound"])
                     self.assertEqual(bounded["bytes_read"], sample["bytes_read"] + 7)
                     self.assertEqual(reader.sample()[helper.LOG_NAMES[0]]["events"], [])
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_observer_real_counters_stop_and_finite_bound(self):
         import contextlib
@@ -3990,13 +3995,87 @@ class ContractRegisterTests(unittest.TestCase):
             db.commit()
         self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
 
-    def invoke(self, *files, digest=None, tree=TREE, details=False):
+    def invoke(self, *files, digest=None, tree=TREE, details=False, options=()):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
                    "--register", str(self.database), "--sha256", digest or self.digest,
                    "--commit", HEAD, "--tree", tree]
         if details:
             command.append("--details")
-        return subprocess.run([*command, "--", *files], capture_output=True, timeout=10)
+        return subprocess.run([*command, *options, "--", *files], capture_output=True, timeout=10)
+
+    def test_queue_ranks_distinct_ordinary_sites_and_keeps_partial_decisions(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("t.py", "extra", "t.py-d", "Python", "call", 3, 1, "same",
+                        '[]', None, None, 0, 1))
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        names = ("é.rs", "t.sh", "t.py")
+        initial = self.invoke(*names, options=("--queue", "1"))
+        self.assertEqual((initial.returncode, initial.stderr), (0, b""))
+        report = json.loads(initial.stdout)
+        self.assertIsNone(report["decisions_sha256"])
+        self.assertEqual(report["queue"], {
+            "ordinary_sites": 4, "reported_reviewed": 0, "remaining": 4, "group_count": 3,
+            "groups": [{"language": "Python", "spelling": "same", "remaining": 2,
+                        "first": {"id": "t.py-s", "file": "t.py", "line": 2, "column": 1}}],
+        })
+        ledger = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:42")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": complete, "extra": dict(complete, behavior=False)},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke(*reversed(names), details=True,
+                             options=("--queue", "3", "--decisions", str(ledger), "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["decisions_sha256"], digest)
+        queue = report["queue"]
+        self.assertEqual((queue["reported_reviewed"], queue["remaining"]), (1, 3))
+        self.assertEqual([(group["language"], group["ids"]) for group in queue["groups"]],
+                         [("Bash", ["t.sh-s"]), ("Python", ["extra"]), ("Rust", ["é.rs-s"])])
+        self.assertEqual(report["files"]["t.py"], {"ordinary_sites": 2, "auxiliary_sites": 1,
+                                                  "indexed_declarations": 1, "additional_declarations": 0})
+        self.assertNotIn(b"needle", result.stdout)
+
+    def test_queue_refuses_unbound_or_ambiguous_decisions_without_output(self):
+        path = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:1")
+        ledger = dict(schema=1, commit=HEAD, tree=TREE, register_sha256=self.digest, sites={"t.py-s": complete})
+        for change, reason in (
+            (dict(commit=OTHER), b"decision identity mismatch"),
+            (dict(tree=OTHER), b"decision identity mismatch"),
+            (dict(register_sha256="b" * 64), b"decision identity mismatch"),
+            (dict(schema=True), b"decision identity mismatch"),
+            (dict(sites={"t.sh-s": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"helper": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"t.py-s": dict(complete, target=1)}), b"invalid site decision"),
+            (dict(sites={"t.py-s": dict(complete, evidence=" ")}), b"invalid site decision"),
+        ):
+            with self.subTest(change=change):
+                path.write_bytes(json.dumps({**ledger, **change}).encode())
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(path),
+                                                      "--decisions-sha256", digest))
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
+        path.write_bytes(b'{"sites":{},"sites":{}}')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        for options, reason in (
+            (("--queue", "0"), b"queue size"),
+            (("--queue", "257"), b"queue size"),
+            (("--decisions", str(path)), b"decisions require a queue"),
+            (("--queue", "1", "--decisions", str(path)), b"supply decisions"),
+            (("--queue", "1", "--decisions-sha256", digest), b"supply decisions"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", "0" * 64), b"decision digest"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", digest), b"duplicate key"),
+        ):
+            with self.subTest(options=options):
+                result = self.invoke("t.py", options=options)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
 
     def test_batch_keeps_sites_separate_and_excludes_retired_rows(self):
         names = ("t.py", "é.rs", "t.sh")
@@ -4020,6 +4099,22 @@ class ContractRegisterTests(unittest.TestCase):
                                                             ["needle"], "return", None))
         self.assertEqual([x["compte"] for x in report["files"]["é.rs"]["declarations"]], [1, 0])
         self.assertEqual([x["auxiliaire"] for x in report["files"]["t.py"]["sites"]], [0, 1])
+
+    def test_queue_rejects_an_id_also_used_outside_the_selected_files(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE sites SET id = 't.py-s' WHERE id = 't.sh-s'")
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        ledger = self.database.with_name("decisions.json")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": dict(target=True, binding=True, behavior=True, evidence="t.sh:2")},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(ledger),
+                                              "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        self.assertIn(b"ambiguous decision ID", result.stderr)
 
     def test_numeric_flags_require_integer_storage(self):
         with contextlib.closing(sqlite3.connect(self.database)) as db:
@@ -4264,6 +4359,73 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.root = Path(private.name)
         self.baseline = self.root / "previous.json"
 
+    def test_complexity_requires_the_optional_isolated_tool(self):
+        source = self.root / "radon.py"
+        source.write_bytes(b"raise RuntimeError('source was executed')\n")
+        # Both errors return 65. Keep the environment and import path restricted
+        # even in the control where the isolated interpreter flag is absent.
+        for flags, reason in (("-EPSB", b"isolated Python (-I)"), ("-ISB", b"a compatible Radon environment")):
+            with self.subTest(flags=flags):
+                command = [sys.executable, flags, str(PROJECT / "scripts/review-contracts.py"), "scan",
+                           "--python-complexity", "--", source.name]
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertEqual(result.stderr, b"Error: Python complexity requires " + reason + b".\n")
+
+    def test_complexity_covers_nested_methods_and_invalidates_only_matching_scores(self):
+        from types import SimpleNamespace
+
+        spec = importlib.util.spec_from_file_location("review_contracts", PROJECT / "scripts/review-contracts.py")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        source = self.root / "case.py"
+        source.write_bytes(b"def outer():\n    class Local:\n        async def run(self): pass\n"
+                           b"    return lambda: Local\nraise RuntimeError('never import')\n")
+        args = SimpleNamespace(files=[source.name], python_complexity=True, details=True,
+                               baseline=None, baseline_sha256=None)
+        measured = []
+
+        def score(node):
+            measured.append(node.name)
+            return {"outer": 2, "run": 5}[node.name]
+
+        with contextlib.chdir(self.root), patch.object(reader, "radon_backend", return_value=(["v1"], score)):
+            first = reader.scan_selection(args)
+            self.assertEqual(measured, ["outer", "run"])
+            self.assertEqual(first["python_complexity"][source.name],
+                             {"measured": 2, "peak": "run@3:8", "maximum": 5})
+            entries = first["files"][source.name]["records"]["declarations"]
+            self.assertEqual([d.get("cyclomatic") for d in entries], [2, None, 5, None])
+            self.baseline.write_bytes(json.dumps(first).encode("ascii"))
+            args.baseline = self.baseline
+            args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+            measured.clear()
+            warm = reader.scan_selection(args)
+            self.assertEqual((warm["reused"], warm["files"], measured), (1, first["files"], []))
+            with patch.object(reader, "radon_backend", return_value=(["v2"], score)):
+                self.assertEqual(reader.scan_selection(args)["reused"], 0)
+            self.assertEqual(measured, ["outer", "run"])
+            args.python_complexity = False
+            plain = reader.scan_selection(args)
+            self.assertEqual(plain["reused"], 0)
+            self.assertNotIn("python_complexity", plain)
+            self.assertFalse(any("cyclomatic" in d for d in plain["files"][source.name]["records"]["declarations"]))
+            args.python_complexity = True
+            for value in (True, 0, None):
+                with self.subTest(score=value):
+                    damaged = copy.deepcopy(first)
+                    row = damaged["files"][source.name]
+                    method = row["records"]["declarations"][2]
+                    if value is None:
+                        del method["cyclomatic"]
+                    else:
+                        method["cyclomatic"] = value
+                    row["records_sha256"] = reader.syntax_digest(source.name, row)
+                    self.baseline.write_bytes(json.dumps(damaged).encode("ascii"))
+                    args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+                    with self.assertRaisesRegex(reader.RegisterError, "Python complexity"):
+                        reader.scan_selection(args)
+
     def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
         if baseline:
@@ -4475,6 +4637,7 @@ class RustSyntaxTests(unittest.TestCase):
         self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
         records = files["probe.rs"]["records"]
         names = {row["name"]: row for row in records["declarations"]}
+        self.assertEqual(len(records["declarations"]), len(names), "duplicate declaration name in the Rust fixture")
         self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
         self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
         self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
@@ -4485,6 +4648,7 @@ class RustSyntaxTests(unittest.TestCase):
             return source.splitlines(keepends=True)[line - 1][col:stop].decode("utf-8")
 
         calls = {token(s["callee"]): s for s in records["sites"]}
+        self.assertEqual(len(records["sites"]), len(calls), "duplicate callee in the Rust fixture")
         self.assertCountEqual(calls, ("café", "tâche", "log", "work"))
         self.assertEqual(calls["café"]["owner"], names["<closure>"]["id"])
         self.assertEqual(calls["work"]["owner"], names["<async>"]["id"])

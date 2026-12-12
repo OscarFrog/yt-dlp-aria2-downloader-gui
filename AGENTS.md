@@ -34,6 +34,28 @@ instructions and enforced permissions, use this order:
 A mismatch between documented policy and mechanical validation is a repository
 defect. Resolve both surfaces together.
 
+## Continuous improvement on every task
+
+Every agent must improve how work is done whenever a safe, useful opportunity
+arises within the assigned scope. This applies to review methods, tools and
+the mapping of declarations, callers, arguments, results and error paths.
+Preserve correctness, complete coverage of the agreed scope and the strength
+of each verdict. Minimize repeated reading, agent quota, elapsed time and CI
+minutes within those constraints.
+
+At each checkpoint, look for duplicated work, missing evidence and recurring
+manual steps. Apply the smallest justified improvement and
+[verify the gain and coverage](TESTING.md#verify-review-improvements).
+Keep the existing method if equivalence is uncertain. Record unresolved
+gaps and out-of-scope ideas for the next review. Avoid extra runs solely to
+produce a metric.
+
+Make reusable improvements available to other agents in the repository.
+Update the relevant procedure and existing tool or tests together as needed.
+Document prerequisites, invocation, expected results, limits and recovery
+without requiring a particular assistant, private conversation or local path.
+Keep candidate-specific evidence private.
+
 ## Conserve agent quota and CI minutes on every task
 
 At the start of every task, check the candidate, the requested outcome and the
@@ -57,8 +79,21 @@ evidence. For a small edit the diff and its focused check usually suffice.
   review, argument binding, behavior and observed execution distinct.
 - Work in bounded batches. Within the assigned scope, prioritize shared
   functions with many open callers and failures that affect test verdicts.
+  Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)
+  when a verified register is available. Start with compact counts, then
+  retrieve the IDs for the selected groups. Reconcile each spelling with
+  its actual targets. For comparable numbers of open callers, prioritize
+  complex branches and ownership of processes, streams or sensitive data.
+  Use the [optional Python complexity scan](TESTING.md#python-complexity)
+  when the reviewed Radon environment is available. Keep unmeasured units
+  visible. A score grants no review credit. Keep auxiliary records and unresolved evidence in
+  the review. On a fresh checkout, use the source scan before assigning
+  priorities. Keep detailed exports and logs private and share only relevant
+  excerpts, source identities and evidence references with other agents.
   At each checkpoint, record the candidate, decisions, remaining IDs and next
-  step so another session can resume directly.
+  step so another session can resume directly. Compare sets of site IDs
+  when reconciling changes, including every caller of a renamed function and
+  every outgoing call in a changed body. Equal totals can hide substitutions.
 - Give parallel agents distinct open items and a concrete deliverable. Use
   independent review for sensitive changes, oracles and conclusions. Batch
   related searches, read relevant excerpts and keep full logs in the evidence
@@ -70,7 +105,8 @@ evidence. For a small edit the diff and its focused check usually suffice.
   failures and state what a retry will establish.
 - Group related, reviewed changes before expensive qualification and an
   authorized push. Follow CI by run ID using completion notifications or spaced
-  checks. Required stress repetitions, independent review, graphical campaign
+  checks. Check the first failing dependency of an aggregate before retrying
+  its workers. Required stress repetitions, independent review, graphical campaign
   evidence and protected PR checks remain part of the task. Record any gap.
 
 ## Project map and sources of truth
@@ -337,11 +373,11 @@ and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
 `allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. The fixed `attest-push` and
-`attest-test-oracles` actions report local push evidence from the maintenance
-checkout for `fix/function-contracts` and `fix/test-oracle-verdicts`,
-respectively. Each action requires its own explicit review. `TESTING.md`
-describes their effective-environment checks. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. Each fixed push attestation
+reports local evidence from the maintenance checkout for its assigned branch
+and requires its own explicit review. The branch/action pairs and their
+effective-environment checks are documented in [TESTING.md](TESTING.md#version-coherence-and-release-preparation).
+Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

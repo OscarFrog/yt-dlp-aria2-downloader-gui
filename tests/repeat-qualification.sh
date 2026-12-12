@@ -17,8 +17,8 @@ readonly TEST_RUNNER_LIBRARY="${PROJECT_DIR}/tests/lib/test-runner.sh"
 
 if [[ ! -f ${TEST_RUNNER_LIBRARY} || -L ${TEST_RUNNER_LIBRARY} ||
     ! -r ${TEST_RUNNER_LIBRARY} ]]; then
-    printf 'Error: test-runner library is not a readable regular file: %s\n' \
-        "${TEST_RUNNER_LIBRARY}" >&2
+    (printf 'Error: test-runner library is not a readable regular file: %s\n' \
+        "${TEST_RUNNER_LIBRARY}" >&2) || :
     exit 66
 fi
 
@@ -65,14 +65,14 @@ normalize_count() {
     local normalized_value
 
     if [[ ! ${raw_value} =~ ^0*([0123456789]{1,3})$ ]]; then
-        printf 'Error: %s must be an integer from 1 through %d: %s\n' \
-            "${label}" "${maximum}" "${raw_value}" >&2
+        (printf 'Error: %s must be an integer from 1 through %d: %s\n' \
+            "${label}" "${maximum}" "${raw_value}" >&2) || :
         return 2
     fi
     normalized_value=$((10#${BASH_REMATCH[1]}))
     if ((normalized_value < 1 || normalized_value > maximum)); then
-        printf 'Error: %s must be an integer from 1 through %d: %s\n' \
-            "${label}" "${maximum}" "${raw_value}" >&2
+        (printf 'Error: %s must be an integer from 1 through %d: %s\n' \
+            "${label}" "${maximum}" "${raw_value}" >&2) || :
         return 2
     fi
     printf -v "${output_name}" '%d' "${normalized_value}"
@@ -86,7 +86,7 @@ parse_arguments() {
         case $1 in
             --label)
                 (($# >= 2)) || {
-                    printf 'Error: --label requires one argument.\n' >&2
+                    (printf 'Error: --label requires one argument.\n' >&2) || :
                     return 2
                 }
                 LABEL=$2
@@ -97,7 +97,7 @@ parse_arguments() {
                 ;;
             --runs)
                 (($# >= 2)) || {
-                    printf 'Error: --runs requires one argument.\n' >&2
+                    (printf 'Error: --runs requires one argument.\n' >&2) || :
                     return 2
                 }
                 raw_runs=$2
@@ -108,7 +108,7 @@ parse_arguments() {
                 ;;
             --jobs)
                 (($# >= 2)) || {
-                    printf 'Error: --jobs requires one argument.\n' >&2
+                    (printf 'Error: --jobs requires one argument.\n' >&2) || :
                     return 2
                 }
                 raw_jobs=$2
@@ -127,7 +127,7 @@ parse_arguments() {
                 break
                 ;;
             *)
-                printf 'Error: unknown repeat-qualification option: %s\n' "$1" >&2
+                (printf 'Error: unknown repeat-qualification option: %s\n' "$1" >&2) || :
                 return 2
                 ;;
         esac
@@ -141,11 +141,11 @@ parse_arguments() {
     local LC_ALL=C.UTF-8
     if [[ -z ${LABEL} || ${LABEL} == *$'\n'* || ${LABEL} == *$'\r'* ||
         ${#LABEL} -gt 160 ]]; then
-        printf 'Error: --label must be one non-empty line of at most 160 characters.\n' >&2
+        (printf 'Error: --label must be one non-empty line of at most 160 characters.\n' >&2) || :
         return 2
     fi
     if ((${#REPEAT_COMMAND[@]} == 0)); then
-        printf 'Error: no qualification command was provided after --.\n' >&2
+        (printf 'Error: no qualification command was provided after --.\n' >&2) || :
         return 2
     fi
 }
@@ -250,8 +250,8 @@ main() {
     parse_arguments "$@"
     for command_name in cat env mktemp python3 rm sleep; do
         command -v "${command_name}" >/dev/null 2>&1 || {
-            printf 'Error: required repeat-runner command is absent: %s\n' \
-                "${command_name}" >&2
+            (printf 'Error: required repeat-runner command is absent: %s\n' \
+                "${command_name}" >&2) || :
             return 127
         }
     done

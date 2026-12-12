@@ -8,6 +8,7 @@ No argument or environment contents are retained in evidence or diagnostics.
 
 import ctypes
 from contextlib import contextmanager
+import errno
 import importlib.util
 import json
 import os
@@ -38,6 +39,16 @@ def identity(pid):
             return observer.process_row(path)
         except FileNotFoundError:
             return None
+
+
+def note_capture_stage(first, capture_after_term):
+    """Only recurring capture samples have a known order against the nominal send."""
+    if type(capture_after_term) is bool:
+        try:
+            stage = 'after-nominal-term-return' if capture_after_term else 'before-nominal-term-return'
+            first.add_note('{"hls_capture_loop":"' + stage + '"}')
+        except BaseException:
+            pass
 
 
 def direct_children():
@@ -204,13 +215,7 @@ class CancellationWitness:
         try:
             rows = observer.snapshot()
         except observer.ObservationError as first:
-            # Only the recurring capture census has a known ordering against the nominal send.
-            if type(capture_after_term) is bool:
-                try:
-                    first.add_note('{"hls_capture_loop":"after-nominal-term-return"}' if capture_after_term else
-                                   '{"hls_capture_loop":"before-nominal-term-return"}')
-                except BaseException:
-                    pass
+            note_capture_stage(first, capture_after_term)
             raise
         # A detached worker that outlives its parent is adopted here, even if
         # its marker is unreadable or was removed before our first sample.
@@ -240,7 +245,12 @@ class CancellationWitness:
                 continue
             if current['start'] != row['start']:
                 raise AssertionError('HLS attributed process identity is uncertain')
-            if not observer.threads_are_quiescent(pid, current):
+            try:
+                quiet = observer.threads_are_quiescent(pid, current)
+            except observer.ObservationError as first:
+                note_capture_stage(first, capture_after_term)
+                raise
+            if not quiet:
                 live[pid] = current
         return live
 
@@ -373,7 +383,19 @@ class CancellationWitness:
             raise AssertionError('HLS cancellation did not preserve status 143')
         success_message = b'Download completed successfully.'
         try:
-            quiet = self.quiescent()
+            # One bound consumer that has not exited already disproves completion.
+            # Rescue still takes the full census, including adopted descendants.
+            descriptor = self.descriptors.get(self.consumer)
+            consumer_pending = False
+            if descriptor is not None:
+                poller = select.poll()
+                poller.register(descriptor, select.POLLIN)
+                events = poller.poll(0)
+                if events and events not in ([(descriptor, select.POLLIN)],
+                                             [(descriptor, select.POLLIN | select.POLLHUP)]):
+                    raise observer.ObservationError(errno.EIO, origin='consumer-pidfd')
+                consumer_pending = not events
+            quiet = not consumer_pending and self.quiescent()
         except observer.ObservationError as first:
             # communicate already delivered both streams. Retain the native refusal
             # while reporting only whether either captured stream contained the marker.

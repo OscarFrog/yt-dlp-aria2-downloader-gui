@@ -25,19 +25,21 @@ TEST_RUNNER_DEFERRED_SIGNAL=''
 TEST_RUNNER_DEFERRED_STATUS=''
 TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=${YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS:-50}
 
+# Keep diagnostic writes in subshells so SIGPIPE cannot replace the original
+# status. Leave signal handling unchanged for supervised children.
 # Validate the bounded grace-period override used by the runner's own signal
 # integration test. Ordinary callers retain fifty 100 ms polls (five seconds).
 test_runner_validate_termination_poll_attempts() {
     if [[ ! ${TEST_RUNNER_TERMINATION_POLL_ATTEMPTS} =~ ^[0123456789]{1,3}$ ]]; then
-        printf '%s\n' \
-            'Error: test-runner termination poll attempts must be an integer from 1 through 600.' >&2
+        (printf '%s\n' \
+            'Error: test-runner termination poll attempts must be an integer from 1 through 600.' >&2) || :
         return 64
     fi
     TEST_RUNNER_TERMINATION_POLL_ATTEMPTS=$((10#${TEST_RUNNER_TERMINATION_POLL_ATTEMPTS}))
     if ((TEST_RUNNER_TERMINATION_POLL_ATTEMPTS < 1 || \
         TEST_RUNNER_TERMINATION_POLL_ATTEMPTS > 600)); then
-        printf '%s\n' \
-            'Error: test-runner termination poll attempts must be an integer from 1 through 600.' >&2
+        (printf '%s\n' \
+            'Error: test-runner termination poll attempts must be an integer from 1 through 600.' >&2) || :
         return 64
     fi
 }
@@ -62,6 +64,7 @@ test_runner_format_duration() {
 
 # Replay a reaped child's result and keep its failure separate from reporting errors.
 # An unavailable end time carries its observation status separately from the child.
+# Isolate each builtin write just like the external log replay.
 test_runner_report_result() {
     (($# == 7 || $# == 8)) || return 2
     local label=$1 child_status=$2 elapsed_ms=$3 log_file=$4 completed_file=$5
@@ -76,20 +79,20 @@ test_runner_report_result() {
     if ((duration_status == 0)); then
         test_runner_format_duration "${elapsed_ms}" duration || duration_status=$?
     fi
-    printf '\n=== %s ===\n' "${label}" || heading_status=$?
+    (printf '\n=== %s ===\n' "${label}") || heading_status=$?
     cat -- "${log_file}" || replay_status=$?
     if ((child_status == 0)); then
-        printf '%s: PASS (%s)\n' "${label}" "${duration}" || summary_status=$?
+        (printf '%s: PASS (%s)\n' "${label}" "${duration}") || summary_status=$?
     else
-        printf '%s: FAIL (status %d, %s)\n' \
-            "${label}" "${child_status}" "${duration}" >&2 || summary_status=$?
+        (printf '%s: FAIL (status %d, %s)\n' \
+            "${label}" "${child_status}" "${duration}" >&2) || summary_status=$?
     fi
     rm -f -- "${log_file}" "${completed_file}" || remove_status=$?
     for error_status in "${duration_status}" "${heading_status}" "${replay_status}" "${summary_status}" "${remove_status}"; do
         if ((error_status != 0)); then
             ((first_report_status != 0)) || first_report_status=${error_status}
-            printf 'Error: incomplete report for %s (duration %d, heading %d, replay %d, summary %d, removal %d).\n' \
-                "${label}" "${duration_status}" "${heading_status}" "${replay_status}" "${summary_status}" "${remove_status}" >&2 || :
+            (printf 'Error: incomplete report for %s (duration %d, heading %d, replay %d, summary %d, removal %d).\n' \
+                "${label}" "${duration_status}" "${heading_status}" "${replay_status}" "${summary_status}" "${remove_status}" >&2) || :
             break
         fi
     done
@@ -149,7 +152,7 @@ test_runner_initialize() {
     local log_leaf
 
     if ! command -v cmp >/dev/null 2>&1; then
-        printf '%s\n' 'Error: required test-runner command is absent: cmp' >&2
+        (printf '%s\n' 'Error: required test-runner command is absent: cmp' >&2) || :
         return 127
     fi
     ((${#TEST_RUNNER_CHILD_PIDS[@]} == 0)) || return 70
@@ -171,10 +174,10 @@ test_runner_initialize() {
         # GNU mktemp supplies this opaque basename. Do not print unchecked
         # environment paths or remove a directory whose identity is unknown.
         if [[ ${log_leaf} =~ ^tmp\.[a-zA-Z0-9]{10}$ ]]; then
-            printf 'Error: runner log admission failed; inspect %s under the selected temporary directory.\n' \
-                "${log_leaf}" >&2
+            (printf 'Error: runner log admission failed; inspect %s under the selected temporary directory.\n' \
+                "${log_leaf}" >&2) || :
         else
-            printf '%s\n' 'Error: runner log admission failed; its unverified path is retained.' >&2
+            (printf '%s\n' 'Error: runner log admission failed; its unverified path is retained.' >&2) || :
         fi
         return 70
     fi
@@ -959,25 +962,25 @@ test_runner_cleanup() {
         test_runner_terminate_children "${signal_name}" || true
     fi
     if ((${#TEST_RUNNER_CHILD_PIDS[@]} > 0)); then
-        printf '%s\n' 'Warning: preserving runner logs while child-group shutdown remains unconfirmed.' >&2
+        (printf '%s\n' 'Warning: preserving runner logs while child-group shutdown remains unconfirmed.' >&2) || :
         return 0
     fi
 
     if [[ -n ${TEST_RUNNER_LOG_DIR} ]]; then
         if [[ -z ${TEST_RUNNER_LOG_IDENTITY} ]]; then
-            printf '%s\n' 'Error: runner log directory identity is unavailable.' >&2
+            (printf '%s\n' 'Error: runner log directory identity is unavailable.' >&2) || :
             return 70
         fi
         state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
         if [[ ${state} != absent ]]; then
             rm -rf -- "${TEST_RUNNER_LOG_DIR}" || removal_status=$?
             if ((removal_status != 0)); then
-                printf 'Error: unable to remove runner log directory (rm status %d).\n' "${removal_status}" >&2
+                (printf 'Error: unable to remove runner log directory (rm status %d).\n' "${removal_status}" >&2) || :
                 return 70
             fi
             state=$(_test_runner_log_state "${TEST_RUNNER_LOG_DIR}" "${TEST_RUNNER_LOG_IDENTITY}") || return 70
             if [[ ${state} != absent ]]; then
-                printf '%s\n' 'Error: runner log directory remains after cleanup.' >&2
+                (printf '%s\n' 'Error: runner log directory remains after cleanup.' >&2) || :
                 return 70
             fi
         fi

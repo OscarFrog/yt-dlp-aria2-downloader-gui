@@ -1007,8 +1007,8 @@ test_fresh_runtime_bootstrap() {
     local fresh_runtime_root="${fresh_data_home}/yt-dlp-aria2-downloader/runtime"
     local fresh_ytdlp_root="${fresh_runtime_root}/yt-dlp"
     local fresh_deno_root="${fresh_runtime_root}/deno"
-    local attestation=''
-    local expected_attestation=''
+    local attestation="${TEST_ROOT}/fresh-bootstrap.stdout"
+    local expected_attestation="${TEST_ROOT}/fresh-bootstrap.expected"
 
     # A completely empty managed-runtime tree must bootstrap both components.
     # This exercises the bootstrap paths, not only already-installed updates.
@@ -1018,17 +1018,18 @@ test_fresh_runtime_bootstrap() {
     : >"${YTDLP_EXEC_PATH_LOG}"
     rm -f -- "${FD_LEAK_MARKER}" "${NETWORK_MARKER}" "${YTDLP_NETWORK_MARKER}"
 
-    attestation=$(
-        "${runtime_env[@]}" \
-            XDG_DATA_HOME="${fresh_data_home}" \
-            "${RUNTIME_MANAGER}" prepare update
-    )
-    printf -v expected_attestation \
-        'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
+    "${runtime_env[@]}" XDG_DATA_HOME="${fresh_data_home}" \
+        "${RUNTIME_MANAGER}" prepare update >"${attestation}"
+    printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5\n' \
         "${fresh_ytdlp_root}/2026.07.04/${YTDLP_ASSET}" \
-        "${fresh_deno_root}/2.9.5/deno"
-    assert_equals "${expected_attestation}" "${attestation}" \
-        'fresh bootstrap emits only the engine runtime attestation on stdout'
+        "${fresh_deno_root}/2.9.5/deno" >"${expected_attestation}" \
+        || test_error 'Cannot prepare the expected fresh bootstrap attestation.'
+    cmp -s -- "${expected_attestation}" "${attestation}" || {
+        case $? in
+            1) fail 'fresh bootstrap runtime attestation differs from the five expected records' ;;
+            *) test_error 'Cannot compare the fresh bootstrap runtime attestation.' ;;
+        esac
+    }
 
     assert_link_target \
         "${fresh_ytdlp_root}/current" \

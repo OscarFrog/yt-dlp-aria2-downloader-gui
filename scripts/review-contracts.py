@@ -61,7 +61,8 @@ def span(node):
 class PythonSites(ast.NodeVisitor):
     """Record lexical owners and source coordinates without importing the module."""
 
-    def __init__(self):
+    def __init__(self, measure=None):
+        self.measure = measure
         self.owner = None
         self.declarations = []
         self.sites = []
@@ -75,6 +76,9 @@ class PythonSites(ast.NodeVisitor):
                "name": name, "span": location}
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             row["parameters"] = ast.unparse(node.args)
+        if self.measure is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A whole-module report can omit methods of classes local to a test.
+            row["cyclomatic"] = self.measure(node)
         self.declarations.append(row)
         previous = self.owner
         self.owner = identifier
@@ -99,10 +103,10 @@ class PythonSites(ast.NodeVisitor):
     visit_Return = visit_Raise = visit_Yield = visit_YieldFrom = exit_site
 
 
-def python_records(source):
+def python_records(source, *, measure=None):
     """Keep lexical syntax apart from possible inter-file import dependencies."""
     module = ast.parse(source)
-    visitor = PythonSites()
+    visitor = PythonSites(measure)
     visitor.visit(module)
     imports = []
     boundaries = []
@@ -154,7 +158,7 @@ def check_paths(files):
 LANGUAGES = {".py": "python", ".sh": "bash", ".bash": "bash", ".rs": "rust"}
 SECTIONS = ("declarations", "sites", "exits", "boundaries")
 RECORD_FIELDS = {
-    "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span"},
+    "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span", "cyclomatic"},
     "sites": {"kind", "owner", "span", "callee", "operands", "command", "receiver"},
     "exits": {"owner", "kind", "span"},
     "boundaries": {"owner", "kind", "span", "scope", "inline_source", "body", "delimiter", "destination", "input"},
@@ -230,6 +234,11 @@ def validate_syntax_row(name, row):
                 or not isinstance(identifier, str) or not identifier or identifier in owners
                 or parent is not None and (not isinstance(parent, str) or parent not in owners)):
             raise RegisterError("invalid syntax declaration owner or identity")
+        if "cyclomatic" in declaration:
+            score = declaration["cyclomatic"]
+            if (language != "python" or declaration["kind"] not in ("FunctionDef", "AsyncFunctionDef")
+                    or type(score) is not int or score < 1):
+                raise RegisterError("invalid Python complexity score")
         owners.add(identifier)
     for site in records["sites"]:
         owner = site.get("owner")
@@ -328,6 +337,30 @@ def verify_rust_build(fd, inputs):
                 child.kill()
 
 
+def radon_backend():
+    """Load the optional development tool only from an isolated interpreter."""
+    if not sys.flags.isolated:
+        raise RegisterError("Python complexity requires isolated Python (-I)")
+    try:
+        radon = importlib.import_module("radon")
+        visitors = importlib.import_module("radon.visitors")
+        visit = visitors.ComplexityVisitor.from_ast
+        identity = [radon.__version__, digest_bytes(read_regular(visitors.__file__, 1024 * 1024))]
+    except (ImportError, AttributeError, TypeError) as error:
+        raise RegisterError("Python complexity requires a compatible Radon environment") from error
+
+    def measure(node):
+        try:
+            block, = visit(node).functions
+            if (block.name, block.lineno, block.col_offset) != (node.name, node.lineno, node.col_offset):
+                raise RegisterError("Radon returned another declaration")
+            return block.complexity
+        except (AttributeError, TypeError, IndexError) as error:
+            raise RegisterError("incompatible Radon result") from error
+
+    return identity, measure
+
+
 def collectors(args, languages, stack):
     """Fingerprint the reviewed collectors and the parser used for each language."""
     driver = digest_bytes(read_regular(__file__, 1024 * 1024))
@@ -336,6 +369,10 @@ def collectors(args, languages, stack):
         identity = [driver, sys.implementation.name, sys.version]
         if language == "python":
             collect = python_records
+            if args.python_complexity:
+                tool, measure = radon_backend()
+                identity.extend(["radon", *tool])
+                collect = partial(python_records, measure=measure)
         else:
             backend = SCRIPTS / f"review-{language}.py"
             code = read_regular(backend, 1024 * 1024)
@@ -408,12 +445,34 @@ def impact_summary(files, changed, removed):
             "other_dependency_effects": "open", "semantic_credit": "none"}
 
 
+def complexity_summary(files, enabled):
+    """Report the highest score per Python file and check every cached score is present."""
+    result = {}
+    for path, row in files.items():
+        if row["language"] != "python":
+            continue
+        scores = {}
+        for item in row["records"]["declarations"]:
+            if item["kind"] not in ("FunctionDef", "AsyncFunctionDef"):
+                continue
+            if ("cyclomatic" in item) != enabled:
+                raise RegisterError("inconsistent Python complexity coverage")
+            if enabled:
+                scores[item["id"]] = item["cyclomatic"]
+        if enabled:
+            peak = max(scores, key=scores.__getitem__, default=None)
+            result[path] = {"measured": len(scores), "peak": peak, "maximum": scores.get(peak)}
+    return result
+
+
 def scan_selection(args):
     """Reuse complete lexical indexes only for the same path, source and collector."""
     check_paths(args.files)
     languages = {source_language(name) for name in args.files}
     if None in languages:
         raise RegisterError("unsupported source suffix")
+    if args.python_complexity and "python" not in languages:
+        raise RegisterError("Python complexity requires Python source")
     baseline = baseline_records(args.baseline, args.baseline_sha256)
     files = {}
     reparsed = []
@@ -439,12 +498,16 @@ def scan_selection(args):
             validate_syntax_row(name, files[name])
             reparsed.append(name)
     impact = impact_summary(files, reparsed, set(baseline) - files.keys())
+    complexity = complexity_summary(files, args.python_complexity)
     if not args.details:
         for row in files.values():
             del row["records"]
-    return {"schema": 2, "evidence": "selected-source-syntax", "detailed": args.details,
-            "files": files, "parsed": len(reparsed), "reused": len(files) - len(reparsed),
-            "review": impact}
+    report = {"schema": 2, "evidence": "selected-source-syntax", "detailed": args.details,
+              "files": files, "parsed": len(reparsed), "reused": len(files) - len(reparsed),
+              "review": impact}
+    if args.python_complexity:
+        report["python_complexity"] = complexity
+    return report
 
 
 def finite_number(token):
@@ -480,7 +543,84 @@ def validate_record(entry, identifiers, text_fields, flags):
         raise RegisterError("invalid counting flag")
 
 
-def read_register(database, digest, commit, tree, files, details=False):
+def review_decisions(path, expected, identity):
+    """Accept an independently reviewed ledger only for this exact register."""
+    if path is None and expected is None:
+        return {}
+    if path is None or not re.fullmatch(r"[0-9a-f]{64}", expected or ""):
+        raise RegisterError("supply decisions and their SHA-256 together")
+    data = read_regular(path, 32 * 1024 * 1024)
+    if digest_bytes(data) != expected:
+        raise RegisterError("decision digest mismatch")
+    ledger = json.loads(data.decode("utf-8"), object_pairs_hook=distinct_keys)
+    if (not isinstance(ledger, dict) or set(ledger) != {*identity, "sites"}
+            or type(ledger["schema"]) is not int or not isinstance(ledger["sites"], dict)
+            or any(ledger[key] != value for key, value in identity.items())):
+        raise RegisterError("decision identity mismatch")
+    axes = ("target", "binding", "behavior")
+    decisions = {}
+    for site, row in ledger["sites"].items():
+        if not site or not isinstance(row, dict) or set(row) != {*axes, "evidence"}:
+            raise RegisterError("invalid site decision")
+        if (not isinstance(row["evidence"], str) or not row["evidence"].strip()
+                or any(not isinstance(row[key], bool) for key in axes)):
+            raise RegisterError("invalid site decision")
+        decisions[site] = all(row[key] for key in axes)
+    return decisions
+
+
+class ReviewQueue:
+    """Rank ordinary sites by language and spelling during the validated read."""
+
+    def __init__(self, limit, details, decisions):
+        if not 1 <= limit <= 256:
+            raise RegisterError("queue size must be between 1 and 256")
+        self.limit = limit
+        self.details = details
+        self.unmatched = decisions
+        self.reviewed = sum(decisions.values())
+        self.ordinary = 0
+        self.groups = {}
+
+    def check_identity(self, db):
+        """A decision names a site in the entire register, even for a one-file query."""
+        if self.unmatched:
+            duplicates = db.execute(
+                "SELECT id FROM sites WHERE id IS NOT NULL GROUP BY id COLLATE BINARY HAVING count(*) > 1"
+            )
+            if any(row[0] in self.unmatched for row in duplicates):
+                raise RegisterError("ambiguous decision ID in register")
+
+    def add(self, path, entry):
+        """Consume each decision once, after checking site identity and operands."""
+        if entry["auxiliaire"]:
+            return
+        self.ordinary += 1
+        site = entry["id"]
+        if self.unmatched.pop(site, False):
+            return
+        key = (entry["langue"], entry["cible_textuelle"])
+        if key not in self.groups:
+            self.groups[key] = {
+                "language": key[0], "spelling": key[1], "remaining": 0,
+                "first": {"id": site, "file": path, "line": entry["ligne"], "column": entry["colonne"]},
+            }
+        group = self.groups[key]
+        group["remaining"] += 1
+        if self.details:
+            group.setdefault("ids", []).append(site)
+
+    def report(self):
+        """Require complete decision coverage even for a truncated ranking."""
+        if self.unmatched:
+            raise RegisterError("decision outside selected ordinary sites")
+        order = sorted(self.groups, key=lambda key: (-self.groups[key]["remaining"], key))
+        return {"ordinary_sites": self.ordinary, "reported_reviewed": self.reviewed,
+                "remaining": self.ordinary - self.reviewed, "group_count": len(self.groups),
+                "groups": [self.groups[key] for key in order[:self.limit]]}
+
+
+def read_register(database, digest, commit, tree, files, details=False, *, queue=None):
     """Return records from the exact standalone SQLite image identified by the caller."""
     if not (re.fullmatch(r"[0-9a-f]{64}", digest)
             and all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree))):
@@ -501,6 +641,8 @@ def read_register(database, digest, commit, tree, files, details=False):
         ).fetchall()
         if metadata != [("arbre", tree), ("commit", commit)]:
             raise RegisterError("register commit or tree mismatch")
+        if queue is not None:
+            queue.check_identity(db)
 
         result = {name: {"indexed_declarations": 0, "additional_declarations": 0,
                          "ordinary_sites": 0, "auxiliary_sites": 0} for name in files}
@@ -546,6 +688,8 @@ def read_register(database, digest, commit, tree, files, details=False):
             entry["operandes"] = operands
             entry["flux"] = json_field(entry["flux"], dict)
             result[name]["auxiliary_sites" if entry["auxiliaire"] else "ordinary_sites"] += 1
+            if queue is not None:
+                queue.add(name, entry)
             if details:
                 records[name]["sites"].append(entry)
 
@@ -557,6 +701,23 @@ def read_register(database, digest, commit, tree, files, details=False):
             "evidence": "recorded-syntax", "files": files_report}
 
 
+def query_register(args):
+    """Keep full syntax export and compact scheduling on the same validated rows."""
+    queue = None
+    if args.queue is not None:
+        identity = {"schema": 1, "commit": args.commit, "tree": args.tree, "register_sha256": args.sha256}
+        decisions = review_decisions(args.decisions, args.decisions_sha256, identity)
+        queue = ReviewQueue(args.queue, args.details, decisions)
+    elif args.decisions is not None or args.decisions_sha256 is not None:
+        raise RegisterError("decisions require a queue")
+    report = read_register(args.register, args.sha256, args.commit, args.tree, args.files,
+                           args.details and queue is None, queue=queue)
+    if queue is not None:
+        report["queue"] = queue.report()
+        report["decisions_sha256"] = args.decisions_sha256
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -565,6 +726,9 @@ def main(argv=None):
     query.add_argument("--sha256", required=True, help="trusted digest of the closed register")
     query.add_argument("--commit", required=True, help="full commit ID of the reviewed checkout")
     query.add_argument("--tree", required=True, help="full tree ID of the reviewed checkout")
+    query.add_argument("--queue", type=int, metavar="N", help="show the N most frequent pending call spellings")
+    query.add_argument("--decisions", type=Path, help="reviewed site decisions for this batch")
+    query.add_argument("--decisions-sha256", help="trusted digest of the decision file")
     scan = commands.add_parser("scan-python", help="parse selected Python sources in the current checkout")
     selection = commands.add_parser("scan", help="collect or reuse selected Bash, Python and Rust syntax")
     selection.add_argument("--baseline", type=Path, help="previous detailed scan for this selection")
@@ -573,8 +737,11 @@ def main(argv=None):
     selection.add_argument("--rust-parser", type=Path, help="reviewed frozen build of review-rust")
     selection.add_argument("--rust-parser-sha256", help="trusted executable digest from that build")
     selection.add_argument("--metrics", action="store_true", help="measure the scan before JSON serialization")
+    selection.add_argument("--python-complexity", action="store_true",
+                           help="measure each named Python function using optional Radon under -I")
     for subcommand in (query, scan, selection):
-        subcommand.add_argument("--details", action="store_true", help="include individual source records")
+        subcommand.add_argument("--details", action="store_true",
+                                help="include source records or, with --queue, pending IDs in displayed groups")
         subcommand.add_argument("files", nargs="+", help="exact repository-relative paths")
     args = parser.parse_args(argv)
     try:
@@ -594,7 +761,7 @@ def main(argv=None):
         elif args.action == "scan-python":
             result = scan_python(args.files, args.details)
         else:
-            result = read_register(args.register, args.sha256, args.commit, args.tree, args.files, args.details)
+            result = query_register(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))

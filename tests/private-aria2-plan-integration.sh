@@ -260,6 +260,27 @@ assert_private_file() {
     assert_path_mode "${path}" 600 "${label} permissions"
 }
 
+# The private fixtures write one ASCII marker line per role. Check its
+# complete bytes, including the final LF, without reading through a symlink.
+assert_plan_component() {
+    local path=$1 marker=$2 status=0
+    [[ -f ${path} && ! -L ${path} ]] || fail "Invalid component file: ${path##*/}"
+    cmp -s -- "${path}" - <<<"${marker}" || status=$?
+    case ${status} in
+        0) ;;
+        1) fail "Incorrect component bytes: ${path##*/}" ;;
+        *) test_error "Cannot compare ${path##*/} (cmp status ${status})." ;;
+    esac
+}
+
+# The helper reports a stable identifier and reason on its first stderr
+# line, followed by recovery advice. Check the command status separately.
+assert_plan_refusal() {
+    local reason=$1
+    assert_equals '' "${ASSERT_STDOUT}" 'No publication result on refusal'
+    assert_equals "Error: ${reason}" "${ASSERT_STDERR%%$'\n'*}" 'Private plan refusal reason'
+}
+
 test_private_hls_live_admission() {
     new_case 'private-hls-admission'
     python3 -I -B - "${HELPER}" "${CASE_ROOT}" <<'PY_HLS_ADMISSION'
@@ -450,19 +471,10 @@ test_private_plan_classification() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 0 'single-stream classification' run_classify
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transport=direct' \
-        'single-stream direct classification'
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transfer_count=1' \
-        'single-stream classified transfer count'
-
-    assert_status 0 'single-stream plan build' run_build
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transfer_count=1' \
-        'single-stream transfer count'
-
+    assert_status_split 0 'single-stream classification' run_classify
+    assert_equals $'transport=direct\ntransfer_count=1' "${ASSERT_STDOUT}" 'single-stream classification result'
+    assert_status_split 0 'single-stream plan build' run_build
+    assert_equals 'transfer_count=1' "${ASSERT_STDOUT}" 'single-stream transfer count'
     assert_private_file "${ARIA2_INPUT}" 'single-stream aria2 input'
     assert_private_file "${MANIFEST}" 'single-stream manifest'
 
@@ -478,14 +490,10 @@ test_private_plan_classification() {
     printf '%s\n' 'downloaded-media' \
         >"${STAGING_DIR}/item-000.download"
 
-    assert_status 0 'single-stream commit' run_commit
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'published_count=1' \
-        'single-stream published count'
-
-    [[ -f ${OUTPUT_DIR}/final.mp4 ]] \
-        || fail 'Single-stream destination was not published.'
-    [[ ! -e ${STAGING_DIR}/item-000.download ]] \
+    assert_status_split 0 'single-stream commit' run_commit
+    assert_equals 'published_count=1' "${ASSERT_STDOUT}" 'single-stream published count'
+    assert_plan_component "${OUTPUT_DIR}/final.mp4" downloaded-media
+    [[ ! -e ${STAGING_DIR}/item-000.download && ! -L ${STAGING_DIR}/item-000.download ]] \
         || fail 'Single-stream staging file remained after commit.'
 
     # Two selected formats.
@@ -493,19 +501,10 @@ test_private_plan_classification() {
     new_case 'two-stream'
     write_double_plan
 
-    assert_status 0 'two-stream classification' run_classify
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transport=direct' \
-        'two-stream direct classification'
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transfer_count=2' \
-        'two-stream classified transfer count'
-
-    assert_status 0 'two-stream plan build' run_build
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'transfer_count=2' \
-        'two-stream transfer count'
-
+    assert_status_split 0 'two-stream classification' run_classify
+    assert_equals $'transport=direct\ntransfer_count=2' "${ASSERT_STDOUT}" 'two-stream classification result'
+    assert_status_split 0 'two-stream plan build' run_build
+    assert_equals 'transfer_count=2' "${ASSERT_STDOUT}" 'two-stream transfer count'
     assert_private_file "${ARIA2_INPUT}" 'two-stream aria2 input'
     assert_private_file "${MANIFEST}" 'two-stream manifest'
 
@@ -538,15 +537,13 @@ PY
     printf '%s\n' 'audio-component' \
         >"${STAGING_DIR}/item-001.download"
 
-    assert_status 0 'two-stream commit' run_commit
-    assert_text_contains \
-        "${ASSERT_OUTPUT}" 'published_count=2' \
-        'two-stream published count'
-
-    [[ -f ${OUTPUT_DIR}/merged.fv1.mp4 ]] \
-        || fail 'Video component was not published.'
-    [[ -f ${OUTPUT_DIR}/merged.fa1.m4a ]] \
-        || fail 'Audio component was not published.'
+    assert_status_split 0 'two-stream commit' run_commit
+    assert_equals 'published_count=2' "${ASSERT_STDOUT}" 'two-stream published count'
+    assert_plan_component "${OUTPUT_DIR}/merged.fv1.mp4" video-component
+    assert_plan_component "${OUTPUT_DIR}/merged.fa1.m4a" audio-component
+    [[ ! -e ${STAGING_DIR}/item-000.download && ! -L ${STAGING_DIR}/item-000.download &&
+        ! -e ${STAGING_DIR}/item-001.download && ! -L ${STAGING_DIR}/item-001.download ]] \
+        || fail 'Two-stream commit retained a staged component.'
 
     new_case 'localized-format-identifiers'
     write_double_plan
@@ -562,15 +559,19 @@ formats[0]['format_id'] = 'vidéo:1080'
 formats[1]['format_id'] = 'audio:日本語'
 path.write_text(json.dumps(plan))
 PY_LOCALIZED
-    assert_status 0 'localized format classification' run_classify
-    assert_text_contains "${ASSERT_OUTPUT}" 'transport=direct' 'localized direct formats'
-    assert_status 0 'localized format build' run_build
+    assert_status_split 0 'localized format classification' run_classify
+    assert_equals $'transport=direct\ntransfer_count=2' "${ASSERT_STDOUT}" 'localized classification result'
+    assert_status_split 0 'localized format build' run_build
+    assert_equals 'transfer_count=2' "${ASSERT_STDOUT}" 'localized transfer count'
     printf '%s\n' 'video-component' >"${STAGING_DIR}/item-000.download"
     printf '%s\n' 'audio-component' >"${STAGING_DIR}/item-001.download"
-    assert_status 0 'localized format publication' run_commit
-    [[ -f ${OUTPUT_DIR}/merged.fvidéo:1080.mp4 &&
-        -f ${OUTPUT_DIR}/merged.faudio:日本語.m4a ]] \
-        || fail 'Localized format component names were not preserved.'
+    assert_status_split 0 'localized format publication' run_commit
+    assert_equals 'published_count=2' "${ASSERT_STDOUT}" 'localized published count'
+    assert_plan_component "${OUTPUT_DIR}/merged.fvidéo:1080.mp4" video-component
+    assert_plan_component "${OUTPUT_DIR}/merged.faudio:日本語.m4a" audio-component
+    [[ ! -e ${STAGING_DIR}/item-000.download && ! -L ${STAGING_DIR}/item-000.download &&
+        ! -e ${STAGING_DIR}/item-001.download && ! -L ${STAGING_DIR}/item-001.download ]] \
+        || fail 'Localized commit retained a staged component.'
 
     # Replay-safe HTTP transfers whose component metadata cannot be represented
     # by the private direct builder must fall back to native yt-dlp.
@@ -647,7 +648,8 @@ test_private_plan_input_validation() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 65 'URL TAB injection is rejected' run_build
+    assert_status_split 65 'URL TAB injection is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] URL contains an unsafe control/whitespace character'
     assert_no_transfer_artifacts 'TAB rejection left private plan artifacts.'
 
     # URL LF injection.
@@ -658,7 +660,8 @@ test_private_plan_input_validation() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 65 'URL LF injection is rejected' run_build
+    assert_status_split 65 'URL LF injection is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] URL contains an unsafe control/whitespace character'
     assert_no_transfer_artifacts 'LF rejection left private plan artifacts.'
 
     # URL CR injection.
@@ -669,7 +672,8 @@ test_private_plan_input_validation() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 65 'URL CR injection is rejected' run_build
+    assert_status_split 65 'URL CR injection is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] URL contains an unsafe control/whitespace character'
     assert_no_transfer_artifacts 'CR rejection left private plan artifacts.'
 
     # URL parser failures must be converted into a controlled validation error.
@@ -680,8 +684,9 @@ test_private_plan_input_validation() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 65 'malformed URL is rejected without a traceback' run_build
-    assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
+    assert_status_split 65 'malformed URL is rejected without a traceback' run_build
+    assert_plan_refusal '[PLAN_INVALID] requested format has an invalid URL'
+    assert_text_not_contains "${ASSERT_STDERR}" 'Traceback (most recent call last)' \
         'malformed URL controlled diagnostic'
 
     new_case 'invalid-authority'
@@ -758,8 +763,9 @@ payload = {
 path.write_text(json.dumps(payload, ensure_ascii=True) + "\n", encoding="utf-8")
 os.chmod(path, 0o600)
 PY_SURROGATE
-    assert_status 65 'isolated Unicode surrogate is rejected cleanly' run_build
-    assert_text_not_contains "${ASSERT_OUTPUT}" 'Traceback (most recent call last)' \
+    assert_status_split 65 'isolated Unicode surrogate is rejected cleanly' run_build
+    assert_plan_refusal '[PLAN_INVALID] yt-dlp requested filename contains an unsafe control/whitespace character'
+    assert_text_not_contains "${ASSERT_STDERR}" 'Traceback (most recent call last)' \
         'isolated surrogate does not produce a traceback'
     assert_no_transfer_artifacts 'Isolated surrogate rejection left private artifacts.'
 
@@ -801,7 +807,8 @@ PY_HEADER_TYPE
         "${OUTPUT_DIR}/final.mp4" \
         $'qualification-agent\n  out=escape'
 
-    assert_status 65 'HTTP header line injection is rejected' run_build
+    assert_status_split 65 'HTTP header line injection is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] HTTP header value contains an unsafe control/whitespace character'
     assert_no_transfer_artifacts 'Header rejection left private plan artifacts.'
 
     # Destination traversal.
@@ -812,8 +819,10 @@ PY_HEADER_TYPE
         "${OUTPUT_DIR}/../escape.mp4" \
         'qualification-agent'
 
-    assert_status 65 'destination traversal is rejected' run_build
-    [[ ! -e ${CASE_ROOT}/escape.mp4 ]] \
+    assert_status_split 65 'destination traversal is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] yt-dlp requested filename escapes the output directory'
+    assert_no_transfer_artifacts 'Traversal rejection left private artifacts.'
+    [[ ! -e ${CASE_ROOT}/escape.mp4 && ! -L ${CASE_ROOT}/escape.mp4 ]] \
         || fail 'Path traversal created an outside destination.'
 
     # A final destination symlink must be treated as an existing destination,
@@ -831,13 +840,12 @@ PY_HEADER_TYPE
     printf '%s\n' 'downloaded-media' \
         >"${STAGING_DIR}/item-000.download"
 
-    assert_status 1 'destination symlink is rejected as an existing path' run_commit
-    [[ -L ${OUTPUT_DIR}/final.mp4 ]] \
-        || fail 'Destination symlink was removed or replaced.'
-    [[ ! -e ${OUTPUT_DIR}/redirected.mp4 ]] \
+    assert_status_split 1 'destination symlink is rejected as an existing path' run_commit
+    assert_plan_refusal '[DESTINATION_EXISTS] destination already exists'
+    assert_link_target "${OUTPUT_DIR}/final.mp4" 'redirected.mp4' 'Preserved destination symlink'
+    [[ ! -e ${OUTPUT_DIR}/redirected.mp4 && ! -L ${OUTPUT_DIR}/redirected.mp4 ]] \
         || fail 'Destination symlink target was unexpectedly published.'
-    [[ -f ${STAGING_DIR}/item-000.download ]] \
-        || fail 'Destination symlink refusal removed the staging source.'
+    assert_plan_component "${STAGING_DIR}/item-000.download" downloaded-media
 }
 
 test_private_plan_existing_destinations() {
@@ -861,16 +869,15 @@ test_private_plan_existing_destinations() {
             printf 'existing destination bytes\n' >"${destination}"
         fi
 
-        assert_status 1 "${collision_kind} collision is rejected before transfer" run_build
-        assert_text_contains "${ASSERT_OUTPUT}" 'destination already exists' \
-            "${collision_kind} early collision diagnostic"
+        assert_status_split 1 "${collision_kind} collision is rejected before transfer" run_build
+        assert_plan_refusal '[DESTINATION_EXISTS] destination already exists'
         assert_no_transfer_artifacts "${collision_kind} early collision created transfer artifacts."
         if [[ ${collision_kind} == symlink ]]; then
-            [[ -L ${destination} && ! -e ${OUTPUT_DIR}/absent-target.mp4 ]] \
+            assert_link_target "${destination}" 'absent-target.mp4' 'Preserved pre-existing symlink'
+            [[ ! -e ${OUTPUT_DIR}/absent-target.mp4 && ! -L ${OUTPUT_DIR}/absent-target.mp4 ]] \
                 || fail 'Early collision followed or replaced the destination symlink.'
         else
-            assert_file_has_line "${destination}" 'existing destination bytes' \
-                "${collision_kind} collision preserves existing data"
+            assert_plan_component "${destination}" 'existing destination bytes'
         fi
     done
 
@@ -879,10 +886,10 @@ test_private_plan_existing_destinations() {
     new_case 'preexisting-assembled-output'
     write_double_plan
     printf 'existing assembled bytes\n' >"${OUTPUT_DIR}/merged.mkv"
-    assert_status 1 'existing assembled output is rejected before its components' run_build
+    assert_status_split 1 'existing assembled output is rejected before its components' run_build
+    assert_plan_refusal '[DESTINATION_EXISTS] destination already exists'
     assert_no_transfer_artifacts 'Existing assembled output caused transfer artifacts.'
-    assert_file_has_line "${OUTPUT_DIR}/merged.mkv" 'existing assembled bytes' \
-        'building component transfers preserves the assembled output'
+    assert_plan_component "${OUTPUT_DIR}/merged.mkv" 'existing assembled bytes'
 }
 
 test_private_plan_final_destination_preflight() {
@@ -912,23 +919,26 @@ test_private_plan_final_destination_preflight() {
                 ;;
             *) fail "Unknown final-preflight scenario: ${scenario}" ;;
         esac
-        assert_status "${expected_status}" "actual final destination preflight: ${scenario}" \
+        assert_status_split "${expected_status}" "actual final destination preflight: ${scenario}" \
             python3 "${HELPER}" build --allow-https-direct \
             --plan "${PLAN_FILE}" --output-dir "${OUTPUT_DIR}" \
             --staging-dir "${STAGING_DIR}" --private-dir "${PRIVATE_DIR}" \
             --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
             --final-output-dir "${final_dir}" --final-output-identity "${final_identity}" \
             --final-extension mkv
+        if ((expected_status == 1)); then
+            assert_plan_refusal '[DESTINATION_EXISTS] final media destination already exists'
+        fi
         if ((expected_status != 0)); then
             assert_no_transfer_artifacts "${scenario} final collision created transfer artifacts."
         fi
         case ${scenario} in
             regular)
-                assert_file_has_line "${final_dir}/merged.mkv" 'existing final media' \
-                    'preflight preserves a final file outside the processing directory'
+                assert_plan_component "${final_dir}/merged.mkv" 'existing final media'
                 ;;
             symlink)
-                [[ -L ${final_dir}/merged.mkv && ! -e ${final_dir}/absent-target ]] \
+                assert_link_target "${final_dir}/merged.mkv" absent-target 'Preserved final symlink'
+                [[ ! -e ${final_dir}/absent-target && ! -L ${final_dir}/absent-target ]] \
                     || fail 'Final preflight followed a destination symlink.'
                 ;;
             *) ;;
@@ -940,16 +950,16 @@ test_private_plan_final_destination_preflight() {
         "${OUTPUT_DIR}/final.mp4" 'qualification-agent'
     printf 'existing remux\n' >"${OUTPUT_DIR}/final.mkv"
     final_identity=$(stat -c '%d:%i' -- "${OUTPUT_DIR}")
-    assert_status 1 'single-stream remux checks its MKV result before transfer' \
+    assert_status_split 1 'single-stream remux checks its MKV result before transfer' \
         python3 "${HELPER}" build --allow-https-direct \
         --plan "${PLAN_FILE}" --output-dir "${OUTPUT_DIR}" \
         --staging-dir "${STAGING_DIR}" --private-dir "${PRIVATE_DIR}" \
         --aria2-input "${ARIA2_INPUT}" --manifest "${MANIFEST}" \
         --final-output-dir "${OUTPUT_DIR}" --final-output-identity "${final_identity}" \
         --final-extension mkv
+    assert_plan_refusal '[DESTINATION_EXISTS] final media destination already exists'
     assert_no_transfer_artifacts 'Existing remux caused transfer artifacts.'
-    assert_file_has_line "${OUTPUT_DIR}/final.mkv" 'existing remux' \
-        'single-stream final remux remains unchanged'
+    assert_plan_component "${OUTPUT_DIR}/final.mkv" 'existing remux'
 
     new_case incomplete-final-preflight
     write_double_plan
@@ -1000,18 +1010,21 @@ test_native_final_destination_preflight() {
         fi
         write_single_plan 'https://example.invalid/native.mp4' \
             "${filename}" 'qualification-native'
-        assert_status "${expected_status}" "native final destination preflight: ${scenario}" \
+        assert_status_split "${expected_status}" "native final destination preflight: ${scenario}" \
             python3 "${HELPER}" check-native-final \
             --output-dir "${OUTPUT_DIR}" --plan "${PLAN_FILE}" \
             --final-output-dir "${final_dir}" --final-output-identity "${final_identity}"
+        if ((expected_status == 1)); then
+            assert_plan_refusal '[DESTINATION_EXISTS] final media destination already exists'
+        fi
         if [[ ${scenario} == regular ]]; then
             after=$(stat -c '%d:%i:%s:%y:%z' -- "${final_dir}/native.mkv")
             assert_equals "${before}" "${after}" \
                 'native preflight preserves final metadata and identity'
-            assert_file_has_line "${final_dir}/native.mkv" 'existing final media' \
-                'native preflight preserves final bytes'
+            assert_plan_component "${final_dir}/native.mkv" 'existing final media'
         elif [[ ${scenario} == symlink ]]; then
-            [[ -L ${final_dir}/native.mkv && ! -e ${final_dir}/absent-target ]] \
+            assert_link_target "${final_dir}/native.mkv" absent-target 'Preserved final symlink'
+            [[ ! -e ${final_dir}/absent-target && ! -L ${final_dir}/absent-target ]] \
                 || fail 'Native preflight followed a destination symlink.'
         fi
     done
@@ -1106,6 +1119,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 helper_path = Path(sys.argv[1])
 manifest_path = Path(sys.argv[2])
@@ -1123,25 +1137,29 @@ def unexpected_publication(*_args):
     raise SystemExit("duplicate staging source reached publication")
 
 
-module.publish_without_overwrite = unexpected_publication
-try:
-    module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
-except module.PlanError as exc:
-    assert "duplicate staging filenames" in str(exc), exc
-else:
-    raise SystemExit("duplicate staging source was accepted")
+with patch.object(module, "publish_without_overwrite", unexpected_publication):
+    try:
+        module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
+    except module.PlanError as exc:
+        assert "duplicate staging filenames" in str(exc), exc
+    else:
+        raise SystemExit("duplicate staging source was accepted")
 
 for item in manifest["items"]:
-    assert not Path(item["destination"]).exists()
+    try:
+        Path(item["destination"]).lstat()
+    except FileNotFoundError:
+        continue
+    raise AssertionError("duplicate staging source created a destination")
 staging = Path(manifest["staging_dir"])
-assert (staging / "item-000.download").read_text() == "first component\n"
-assert (staging / "item-001.download").read_text() == "second component\n"
+assert not (staging / "item-000.download").is_symlink()
+assert (staging / "item-000.download").read_bytes() == b"first component\n"
+assert not (staging / "item-001.download").is_symlink()
+assert (staging / "item-001.download").read_bytes() == b"second component\n"
 PY_DUPLICATE_STAGING
 }
 
 test_private_plan_publication_safety() {
-    local existing_content
-
     # Plan must itself be private.
     printf '%s\n' 'Private aria2 plan scenario: plan permissions'
     new_case 'plan-permissions'
@@ -1151,7 +1169,8 @@ test_private_plan_publication_safety() {
         'qualification-agent'
     chmod 0644 -- "${PLAN_FILE}"
 
-    assert_status 65 'world-readable plan is rejected' run_build
+    assert_status_split 65 'world-readable plan is rejected' run_build
+    assert_plan_refusal '[PLAN_INVALID] yt-dlp plan must not be accessible by group or other users'
     assert_no_transfer_artifacts 'Unsafe-plan rejection left private artifacts.'
 
     # Symlink staging entries must never be published.
@@ -1162,14 +1181,18 @@ test_private_plan_publication_safety() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 0 'symlink scenario plan build' run_build
+    assert_status_split 0 'symlink scenario plan build' run_build
     printf '%s\n' 'outside-data' >"${CASE_ROOT}/outside"
     ln -s -- "${CASE_ROOT}/outside" \
         "${STAGING_DIR}/item-000.download"
 
-    assert_status 65 'staging symlink is rejected' run_commit
-    [[ ! -e ${OUTPUT_DIR}/final.mp4 ]] \
+    assert_status_split 65 'staging symlink is rejected' run_commit
+    assert_plan_refusal '[PLAN_INVALID] downloaded staging entry is unsafe: item-000.download'
+    [[ ! -e ${OUTPUT_DIR}/final.mp4 && ! -L ${OUTPUT_DIR}/final.mp4 ]] \
         || fail 'Symlink staging entry was published.'
+    [[ -L ${STAGING_DIR}/item-000.download && ${STAGING_DIR}/item-000.download -ef ${CASE_ROOT}/outside ]] \
+        || fail 'Staging symlink was replaced or removed.'
+    assert_plan_component "${CASE_ROOT}/outside" outside-data
 
     # Presence of aria2 control file means the transfer is incomplete.
     printf '%s\n' 'Private aria2 plan scenario: incomplete transfer rejection'
@@ -1179,14 +1202,18 @@ test_private_plan_publication_safety() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 0 'incomplete scenario plan build' run_build
+    assert_status_split 0 'incomplete scenario plan build' run_build
     printf '%s\n' 'partial-data' \
         >"${STAGING_DIR}/item-000.download"
     : >"${STAGING_DIR}/item-000.download.aria2"
 
-    assert_status 65 'aria2 incomplete transfer is rejected' run_commit
-    [[ ! -e ${OUTPUT_DIR}/final.mp4 ]] \
+    assert_status_split 65 'aria2 incomplete transfer is rejected' run_commit
+    assert_plan_refusal '[PLAN_INVALID] aria2 transfer is incomplete: item-000.download'
+    [[ ! -e ${OUTPUT_DIR}/final.mp4 && ! -L ${OUTPUT_DIR}/final.mp4 ]] \
         || fail 'Incomplete aria2 transfer was published.'
+    assert_plan_component "${STAGING_DIR}/item-000.download" partial-data
+    [[ -f ${STAGING_DIR}/item-000.download.aria2 && ! -L ${STAGING_DIR}/item-000.download.aria2 &&
+        ! -s ${STAGING_DIR}/item-000.download.aria2 ]] || fail 'Incomplete transfer lost its control file.'
 
     # Existing destinations must be preserved.
     printf '%s\n' 'Private aria2 plan scenario: overwrite refusal'
@@ -1196,21 +1223,16 @@ test_private_plan_publication_safety() {
         "${OUTPUT_DIR}/final.mp4" \
         'qualification-agent'
 
-    assert_status 0 'overwrite scenario plan build' run_build
+    assert_status_split 0 'overwrite scenario plan build' run_build
     printf '%s\n' 'new-data' \
         >"${STAGING_DIR}/item-000.download"
     printf '%s\n' 'existing-data' \
         >"${OUTPUT_DIR}/final.mp4"
 
-    assert_status 1 'existing destination is rejected' run_commit
-
-    existing_content=$(<"${OUTPUT_DIR}/final.mp4")
-    assert_equals \
-        'existing-data' "${existing_content}" \
-        'existing destination preservation'
-
-    [[ -f ${STAGING_DIR}/item-000.download ]] \
-        || fail 'Overwrite refusal removed the staging source.'
+    assert_status_split 1 'existing destination is rejected' run_commit
+    assert_plan_refusal '[DESTINATION_EXISTS] destination already exists'
+    assert_plan_component "${OUTPUT_DIR}/final.mp4" existing-data
+    assert_plan_component "${STAGING_DIR}/item-000.download" new-data
 }
 
 test_network_media_permissions() {
@@ -1241,9 +1263,9 @@ test_network_media_permissions() {
         --source-identity "${source_identity}" \
         --output-dir "${CASE_ROOT}/network destination é" \
         --output-identity "${output_identity}"
-    assert_file_has_line "${CASE_ROOT}/network destination é/final.mp4" 'downloaded media' \
-        'permissive destination receives final media'
-    file_count=$(find "${CASE_ROOT}/network destination é" -type f | wc -l)
+    assert_plan_component "${CASE_ROOT}/network destination é/final.mp4" 'downloaded media'
+    file_count=$(find "${CASE_ROOT}/network destination é" -mindepth 1 -maxdepth 1 -printf . | wc -c) \
+        || test_error 'Cannot enumerate the media destination.'
     [[ ${file_count} == 1 ]] \
         || fail 'Private metadata was created in the media destination.'
     # Restore the published component so only the directory mode prevents the next commit.
@@ -1348,7 +1370,13 @@ main "$@"
 ''')
         result = subprocess.run(['bash', str(engine)], env={**os.environ, 'FIXTURE_CAPACITY': str(available)},
                                 text=True, capture_output=True, timeout=10)
-        phases = events.read_text().splitlines() if events.exists() else []
+        try:
+            events.lstat()
+        except FileNotFoundError:
+            phases = []
+        else:
+            assert events.is_file() and not events.is_symlink(), 'invalid transfer record'
+            phases = events.read_text(encoding='ascii').splitlines()
         workspace_files, final_files = list(output.iterdir()), list(final.iterdir())
         assert result.returncode == expected, (label, result.returncode, expected, phases,
                                                workspace_files, final_files, result.stderr)
@@ -3940,6 +3968,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -3947,6 +3976,7 @@ import sys
 
 project, case = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('helper', project / 'private-aria2-plan.py')
+assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 output = case / 'output'
@@ -3998,12 +4028,17 @@ acquire_output_lock "${{OUTPUT_DIR}}"
 acquire_resource_reservations
 printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
 ''')
-    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True)
-    options = result.stdout.decode().rstrip('\0').split('\0')
-    template = options[-1]
-    planned = plan['requested_downloads'][0]['filename']
+    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30)
+    downloads = plan['requested_downloads']
+    assert isinstance(downloads, list) and len(downloads) == 1
+    planned = downloads[0]['filename']
+    assert isinstance(planned, str)
     expected = str(Path(planned).with_suffix('')).replace('%', '%%').replace('$', '%(id&$|$)s') + '.%(ext)s'
-    assert options[-2] == '--output' and template == expected, 'engine replay did not freeze its admitted basename'
+    # Keep empty arguments and the terminal NUL, including for non-ASCII paths.
+    options = result.stdout.split(b'\0')
+    assert options == [b'--output', os.fsencode(original_template), b'--output', os.fsencode(expected), b''], \
+        'engine replay did not freeze its admitted basename and exact output arguments'
+    template = os.fsdecode(options[3])
     frozen = json.loads((root / 'private/transfer-plan.json').read_text())
     assert 'webpage_url' not in frozen
     assert all('webpage_url' not in f and 'original_url' not in f for f in frozen['formats'])
@@ -4083,6 +4118,43 @@ project, root = map(Path, sys.argv[1:])
 engine_source = (project / 'download-video.sh').read_text().rsplit('main "$@"', 1)[0]
 gui_source = (project / 'download-video-gui.sh').read_text().rsplit('main "$@"', 1)[0]
 events = []
+
+
+def marked_workers(marker, failure=None):
+    """Observe readable environments only. Unrelated processes may be private."""
+    for name in os.listdir('/proc'):
+        if not name.isdecimal():
+            continue
+        entry = Path('/proc') / name
+        try:
+            matches = marker in (entry / 'environ').read_bytes().split(b'\0')
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        except OSError as error:
+            if failure is None:
+                raise
+            failure.add_note(f'worker {entry.name} inspection failed: {error}')
+            continue
+        if matches:
+            yield entry
+
+
+def rescue_workers(marker, failure):
+    """Recheck the private marker after binding the signal to the process."""
+    for entry in marked_workers(marker, failure):
+        try:
+            descriptor = os.pidfd_open(int(entry.name))
+            try:
+                if marker in (entry / 'environ').read_bytes().split(b'\0'):
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            finally:
+                os.close(descriptor)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as error:
+            failure.add_note(f'worker {entry.name} rescue failed: {error}')
+
+
 for phase in ('before-activation', 'after-activation'):
     case = root / phase
     case.mkdir(mode=0o700)
@@ -4161,35 +4233,28 @@ status=0
 wait "${{WORKER_PID}}" || status=$?
 exit "${{status}}"
 ''')
+    marker = ('YTDLP_ARIA2_GUI_WORKER_TOKEN=' + token).encode('ascii')
     process = subprocess.Popen(['bash', str(gui)], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    before = {'status': None, 'live': None, 'records': None}
     try:
         deadline = time.monotonic() + 5
         while not (case / 'ready').exists():
-            assert process.poll() is None, ('GUI exited before admission barrier', process.communicate())
+            assert process.poll() is None, ('GUI exited before admission barrier', process.returncode)
             assert time.monotonic() < deadline, 'activation barrier was not reached'
             time.sleep(.01)
         events.append((time.monotonic_ns(), phase, 'activation-barrier'))
         events.append((time.monotonic_ns(), phase, 'gui-cancel-request'))
         stdout, stderr = process.communicate(b'cancel\n', timeout=8)
-        events.append((time.monotonic_ns(), phase, 'gui-and-worker-exited'))
+        events.append((time.monotonic_ns(), phase, 'gui-exited'))
+        before['status'] = process.returncode
+        live = [entry.name for entry in marked_workers(marker)]
+        before['live'] = live
         assert process.returncode == 143, (phase, process.returncode, stdout, stderr)
-        live = []
-        for entry in Path('/proc').glob('[0-9]*'):
-            try:
-                fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
-                if (fields[0] not in ('Z', 'X') and
-                        ('YTDLP_ARIA2_GUI_WORKER_TOKEN=' + token).encode() in
-                        (entry / 'environ').read_bytes().split(b'\0')):
-                    live.append(entry.name)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError:
-                continue
         assert not live, ('live admission consumers before rescue', live)
         records = [json.loads(p.read_text()) for p in (case / 'registry').glob('resources-*/*.resume.json')]
-        (case / 'before-rescue.json').write_text(json.dumps({'status': process.returncode,
-                                                         'live': live, 'records': records}))
+        before['records'] = records
+        (case / 'before-rescue.json').write_text(json.dumps(before))
         assert all(not item['active'] for item in records), 'GUI cancellation left an active admission checkpoint'
         assert not list(output.iterdir()), 'admission unexpectedly modified media'
         # Exercise actual new admission, not merely absence of a live process.
@@ -4210,29 +4275,56 @@ exit "${{status}}"
         subprocess.run([*common, 'resource-state', '--action', 'save', '--state', str(state),
                         '--registry', str(case / 'registry')], check=True)
         events.append((time.monotonic_ns(), phase, 'new-admission-succeeded'))
-    finally:
-        (root / 'events.json').write_text(json.dumps(events))
-        # Record/assert first. Rescue only this fixture's direct GUI process and
-        # its published, still-authenticated group; rescue never creates PASS.
-        if process.poll() is None:
-            for entry in Path('/proc').glob('[0-9]*'):
-                try:
-                    if ('YTDLP_ARIA2_GUI_WORKER_TOKEN=' + token).encode() not in (entry / 'environ').read_bytes().split(b'\0'):
-                        continue
-                    descriptor = os.pidfd_open(int(entry.name))
-                    try:
-                        if ('YTDLP_ARIA2_GUI_WORKER_TOKEN=' + token).encode() in (entry / 'environ').read_bytes().split(b'\0'):
-                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-                    finally:
-                        os.close(descriptor)
-                except (FileNotFoundError, ProcessLookupError, PermissionError):
-                    continue
-            process.terminate()
+    except BaseException as failure:
+        # A reaped GUI can leave its worker alive. Journal errors must not
+        # prevent rescue, nor can a successful rescue change the verdict.
+        try:
+            before['status'] = process.poll()
+            if before['live'] is None:
+                before['live'] = [entry.name for entry in marked_workers(marker)]
+            (case / 'before-rescue.json').write_text(json.dumps(before))
+        except OSError as error:
+            failure.add_note(f'before-rescue observation failed: {error}')
+        try:
+            if process.poll() is None:
+                process.terminate()
             try:
                 process.communicate(timeout=2)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate(timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failure.add_note(f'GUI rescue failed: {error}')
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is None:
+                failure.add_note('a requested GUI pipe was not created')
+                continue
+            try:
+                stream.close()
+            except OSError as error:
+                failure.add_note(f'GUI pipe close failed: {error}')
+        try:
+            rescue_workers(marker, failure)
+        except OSError as error:
+            failure.add_note(f'worker rescue failed: {error}')
+        remaining = None
+        try:
+            deadline = time.monotonic() + 2
+            while remaining := [entry.name for entry in marked_workers(marker)]:
+                if time.monotonic() >= deadline:
+                    failure.add_note(f'live admission consumers after rescue: {remaining}')
+                    break
+                time.sleep(.01)
+        except OSError as error:
+            remaining = None
+            failure.add_note(f'after-rescue observation failed: {error}')
+        try:
+            events.append((time.monotonic_ns(), phase, 'after-rescue', process.poll(), remaining))
+            (root / 'events.json').write_text(json.dumps(events))
+        except OSError as error:
+            failure.add_note(f'event recording failed: {error}')
+        raise
+    (root / 'events.json').write_text(json.dumps(events))
 print('GUI admission signal handoff before/after activation passed.')
 PY_RESOURCE_SIGNAL
 }
@@ -5061,6 +5153,7 @@ PY_LATE_COMMIT_SIGNAL
 }
 
 main() {
+    require_test_command cmp
     require_test_command python3
     require_test_command stat
 

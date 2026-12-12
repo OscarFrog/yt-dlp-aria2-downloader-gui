@@ -26,14 +26,14 @@ normalize_bounded_uint() {
     local normalized=0
 
     [[ ${raw} =~ ^[0123456789]{1,6}$ ]] || {
-        printf 'Error: %s must be a decimal integer between %d and %d.\n' \
-            "${name}" "${minimum}" "${maximum}" >&2
+        (printf 'Error: %s must be a decimal integer between %d and %d.\n' \
+            "${name}" "${minimum}" "${maximum}" >&2) || :
         exit 64
     }
     normalized=$((10#${raw}))
     ((normalized >= minimum && normalized <= maximum)) || {
-        printf 'Error: %s must be between %d and %d; found %s.\n' \
-            "${name}" "${minimum}" "${maximum}" "${raw}" >&2
+        (printf 'Error: %s must be between %d and %d; found %s.\n' \
+            "${name}" "${minimum}" "${maximum}" "${raw}" >&2) || :
         exit 64
     }
     printf -v "${output_name}" '%d' "${normalized}"
@@ -51,14 +51,14 @@ normalize_bounded_uint ARIA2_BEHAVIOR_WAIT_SECONDS \
     "${WAIT_SECONDS}" 1 120 WAIT_SECONDS
 readonly BASIC_RUNS CANCEL_RESTART_RUNS QUIESCENCE_RUNS WAIT_SECONDS
 
-for command_name in aria2c awk bash ffmpeg ffprobe find grep mktemp python3 realpath sed sleep stat tail wc; do
+for command_name in aria2c awk bash cmp ffmpeg ffprobe find grep mktemp python3 realpath sed sleep stat tail wc; do
     command -v "${command_name}" >/dev/null 2>&1 || {
-        printf 'Error: required command is absent: %s\n' "${command_name}" >&2
+        (printf 'Error: required command is absent: %s\n' "${command_name}" >&2) || :
         exit 77
     }
 done
 command -v yt-dlp >/dev/null 2>&1 || {
-    printf 'Error: required command is absent: yt-dlp\n' >&2
+    (printf 'Error: required command is absent: yt-dlp\n' >&2) || :
     exit 77
 }
 
@@ -73,6 +73,7 @@ SERVER_STATE=''
 PORT=''
 ARIA2_INVOCATION_LOG=''
 RUN_FINAL_FILE=''
+RUN_DIRECTORY_ID=''
 RUN_STATUS=0
 
 cleanup() {
@@ -139,6 +140,70 @@ assert_av_media() {
     }
 }
 
+# Record the new directory before launch. Comparing two paths resolved
+# after a replacement would silently admit the same substitute twice.
+check_behavior_directory() {
+    local directory=$1 phase=$2 identity
+    if ! identity=$(LC_ALL=C stat -c '%d:%i' -- "${directory}") \
+        || [[ ! ${identity} =~ ^[0123456789]+:[0123456789]+$ ]]; then
+        (printf 'FAIL: unable to inspect scenario directory identity.\n' >&2) || :
+        return 70
+    fi
+    if [[ -d ${directory} && ! -L ${directory} ]]; then
+        case ${phase} in
+            record)
+                RUN_DIRECTORY_ID=${identity}
+                return 0
+                ;;
+            verify)
+                if [[ ${identity} == "${RUN_DIRECTORY_ID}" ]]; then return 0; fi
+                ;;
+            *) return 64 ;;
+        esac
+    fi
+    (printf 'FAIL: scenario directory was replaced or is not a directory.\n' >&2) || :
+    return 65
+}
+
+# Accept the single LF-terminated record produced by the engine. A path
+# from another scenario or a second record is not proof of this transfer.
+read_behavior_result() {
+    local scenario_dir=$1 result_file=$2
+    local expected_dir='' compare_status=0
+    RUN_FINAL_FILE=''
+    if [[ ! -f ${result_file} || -L ${result_file} || ! -s ${result_file} ]] \
+        || ! IFS= read -r RUN_FINAL_FILE <"${result_file}" \
+        || [[ -z ${RUN_FINAL_FILE} ]]; then
+        (printf 'FAIL: expected one complete result path.\n' >&2) || :
+        return 65
+    fi
+    printf '%s\n' "${RUN_FINAL_FILE}" | cmp -s -- - "${result_file}" || compare_status=$?
+    if ((compare_status != 0)); then
+        (printf 'FAIL: result record comparison failed (status %d).\n' "${compare_status}" >&2) || :
+        ((compare_status == 1)) || return 70
+        return 65
+    fi
+    check_behavior_directory "${scenario_dir}" verify
+    expected_dir=$(realpath -e -- "${scenario_dir}") || return 70
+    [[ ${RUN_FINAL_FILE%/*} == "${expected_dir}" &&
+        -f ${RUN_FINAL_FILE} && ! -L ${RUN_FINAL_FILE} && -s ${RUN_FINAL_FILE} ]] || {
+        (printf 'FAIL: result is not regular media in the selected destination.\n' >&2) || :
+        return 65
+    }
+}
+
+# Keep the reader status separate from arithmetic and consume only decimal
+# counts emitted by wc. The server appends one line per observation.
+server_log_cursor() {
+    local count
+    if ! count=$(LC_ALL=C wc -l <"${SERVER_LOG}") \
+        || [[ ! ${count} =~ ^[0123456789]{1,18}$ ]]; then
+        (printf 'FAIL: cannot obtain the server log position.\n' >&2) || :
+        return 70
+    fi
+    printf '%d\n' "$((10#${count} + 1))"
+}
+
 run_engine() {
     local scenario=$1
     local url=$2
@@ -150,6 +215,7 @@ run_engine() {
     RUN_STATUS=0
     rm -rf -- "${scenario_dir}"
     mkdir -p -- "${scenario_dir}"
+    check_behavior_directory "${scenario_dir}" record
     rm -f -- "${result_file}" "${stdout_file}"
     set +e
     bash "${PROJECT_DIR}/download-video.sh" \
@@ -160,20 +226,7 @@ run_engine() {
     RUN_STATUS=$?
     set -e
     if ((RUN_STATUS == 0)); then
-        [[ -s ${result_file} ]] || {
-            printf 'FAIL: %s succeeded without publishing a result-file.\n' "${scenario}" >&2
-            return 65
-        }
-        if ! IFS= read -r RUN_FINAL_FILE <"${result_file}"; then
-            printf 'FAIL: %s published an unreadable result-file.\n' \
-                "${scenario}" >&2
-            return 65
-        fi
-        if [[ -z ${RUN_FINAL_FILE} ]]; then
-            printf 'FAIL: %s published an empty final result path.\n' \
-                "${scenario}" >&2
-            return 65
-        fi
+        read_behavior_result "${scenario_dir}" "${result_file}"
     fi
 }
 
@@ -255,22 +308,47 @@ PY_ARIA2_INVOCATIONS
 
 wait_for_completed_partial_range() {
     local start_line=$1
-    local deadline=$((SECONDS + WAIT_SECONDS))
 
-    while ((SECONDS < deadline)); do
-        if awk -F'|' \
-            -v first="${start_line}" \
-            -v minimum="${MIN_COMPLETED_RANGE_BYTES}" \
-            -v media_size="${MEDIA_SIZE}" \
-            'NR >= first && $1 == "END" && $2 == "/range/media.mp4" &&
-             $3 ~ /^bytes=/ && $4 == 206 && $5 >= minimum &&
-             $5 < media_size && $6 == 1 { found=1 }
-             END { exit !found }' "${SERVER_LOG}"; then
-            return 0
-        fi
-        sleep 0.05
-    done
-    return 1
+    # One reader keeps its cursor while the server appends. A torn record
+    # cannot release the cancellation barrier.
+    python3 -IB - "${SERVER_LOG}" "${start_line}" "${MIN_COMPLETED_RANGE_BYTES}" \
+        "${MEDIA_SIZE}" "${WAIT_SECONDS}" <<'PY_PARTIAL_RANGE'
+import re
+import sys
+import time
+
+first, minimum, size, seconds = map(int, sys.argv[2:])
+deadline = time.monotonic() + seconds
+pending = b""
+number = 0
+try:
+    with open(sys.argv[1], "rb") as log:
+        while time.monotonic() < deadline:
+            chunk = log.readline(4097)
+            if not chunk:
+                time.sleep(.05)
+                continue
+            pending += chunk
+            if len(pending) > 4096:
+                raise SystemExit(70)
+            if not pending.endswith(b"\n"):
+                continue
+            line, pending = pending, b""
+            number += 1
+            if number < first or not line.startswith(b"END|/range/media.mp4|"):
+                continue
+            match = re.fullmatch(rb"END\|/range/media\.mp4\|bytes=([0-9]{1,18})-([0-9]{0,18})\|206\|([0-9]{1,18})\|1\n", line)
+            if not match:
+                continue
+            start = int(match[1])
+            end = min(int(match[2]) if match[2] else size - 1, size - 1)
+            sent = int(match[3])
+            if minimum <= sent < size and sent == end - start + 1:
+                raise SystemExit(0)
+except OSError:
+    raise SystemExit(70)
+raise SystemExit(70 if pending else 1)
+PY_PARTIAL_RANGE
 }
 
 server_is_active() {
@@ -337,12 +415,16 @@ run_engine_with_monitor() {
     local monitor_status=0
     local server_start_line
     local wait_status=0
+    local trace_status=0
 
     rm -rf -- "${scenario_dir}"
     mkdir -p -- "${scenario_dir}"
+    check_behavior_directory "${scenario_dir}" record
     rm -f -- "${result_file}" "${log_file}" "${progress_file}"
     : >"${log_file}"
-    server_start_line=$(($(wc -l <"${SERVER_LOG}") + 1))
+    if [[ ${cancel_after_partial_range} == true ]]; then
+        server_start_line=$(server_log_cursor)
+    fi
 
     bash "${PROJECT_DIR}/download-video.sh" \
         --mode video \
@@ -358,45 +440,65 @@ run_engine_with_monitor() {
     monitor_pid=$!
 
     if [[ ${cancel_after_partial_range} == true ]]; then
+        # The children are ours even when the observation or signal fails.
         set +e
         wait_for_completed_partial_range "${server_start_line}"
         wait_status=$?
         set -e
         if ((wait_status != 0)); then
-            printf 'FAIL: resume setup never completed an observable partial Range response.\n' >&2
-            kill -TERM -- "${engine_pid}" 2>/dev/null || true
-            wait "${engine_pid}" 2>/dev/null || true
-            wait "${monitor_pid}" 2>/dev/null || true
-            return 65
+            (printf 'FAIL: partial Range observation failed (status %d).\n' "${wait_status}" >&2) || :
+            if ((wait_status == 1)); then wait_status=65; fi
+        elif [[ -e ${result_file} || -L ${result_file} ]]; then
+            (printf 'FAIL: a result was published before cancellation.\n' >&2) || :
+            wait_status=65
         fi
-        [[ ! -e ${result_file} ]] || {
-            printf 'FAIL: resume setup published a result-file before cancellation.\n' >&2
-            kill -TERM -- "${engine_pid}" 2>/dev/null || true
-            wait "${engine_pid}" 2>/dev/null || true
-            wait "${monitor_pid}" 2>/dev/null || true
-            return 65
-        }
-        kill -TERM -- "${engine_pid}"
+        if ! kill -TERM -- "${engine_pid}" 2>/dev/null; then
+            (printf 'FAIL: unable to request cancellation.\n' >&2) || :
+            if ((wait_status == 0)); then wait_status=70; fi
+        fi
     fi
 
-    set +e
-    wait "${engine_pid}"
-    engine_status=$?
-    wait "${monitor_pid}"
-    monitor_status=$?
-    set -e
-
+    wait "${engine_pid}" || engine_status=$?
+    wait "${monitor_pid}" || monitor_status=$?
     RUN_STATUS=${engine_status}
-    if grep -Fqx '100' "${progress_file}" && [[ ! -s ${result_file} ]]; then
-        printf 'FAIL: %s emitted global 100 without a published result-file.\n' "${scenario}" >&2
-        return 65
-    fi
     if ((monitor_status != 0)); then
-        printf 'FAIL: progress monitor returned %d for %s.\n' \
-            "${monitor_status}" "${scenario}" >&2
-        return 65
+        (printf 'FAIL: progress monitor returned %d for %s.\n' \
+            "${monitor_status}" "${scenario}" >&2) || :
+        if ((wait_status == 0)); then wait_status=65; fi
     fi
-    return 0
+
+    # Both callers expect an unsuccessful engine run. Its monitor must
+    # actually publish progress, without a completion or any result entry.
+    python3 -IB - "${progress_file}" "${result_file}" <<'PY_FAILED_PROGRESS' || trace_status=$?
+import re
+import sys
+from pathlib import Path
+
+progress, result = map(Path, sys.argv[1:])
+try:
+    try:
+        result.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        print("FAIL: unexpected result entry after an unsuccessful transfer.", file=sys.stderr)
+        raise SystemExit(65)
+    if progress.is_symlink() or not progress.is_file():
+        raise OSError("missing progress")
+    data = progress.read_bytes()
+except OSError:
+    print("FAIL: unable to inspect progress or result.", file=sys.stderr)
+    raise SystemExit(70)
+if b'100' in data.split(b'\n'):
+    print("FAIL: progress reached 100 without a successful transfer.", file=sys.stderr)
+    raise SystemExit(65)
+if not re.fullmatch(rb'(?:(?:0|[1-9][0-9]?)\n# [^\0\r\n]+\n)+', data):
+    print("FAIL: missing or malformed progress records.", file=sys.stderr)
+    raise SystemExit(70)
+PY_FAILED_PROGRESS
+    ((wait_status == 0)) || return "${wait_status}"
+    ((trace_status == 0)) || return "${trace_status}"
+    check_behavior_directory "${scenario_dir}" verify
 }
 
 prepare_aria2_behavior_fixtures() {
@@ -789,7 +891,7 @@ PY_QUIESCENCE_CLIENT
             sleep 0.01
         done
         if [[ ${activity_seen} != true ]]; then
-            printf 'FAIL: silent-active control never became observable.\n' >&2
+            (printf 'FAIL: silent-active control never became observable.\n' >&2) || :
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
             ((activity_status == 1)) || exit "${activity_status}"
@@ -801,7 +903,7 @@ PY_QUIESCENCE_CLIENT
         quiescence_status=$?
         set -e
         if ((quiescence_status != 0)); then
-            printf 'FAIL: unable to establish explicit quiescence (status %d).\n' "${quiescence_status}" >&2
+            (printf 'FAIL: unable to establish explicit quiescence (status %d).\n' "${quiescence_status}" >&2) || :
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
             ((quiescence_status == 1)) || exit "${quiescence_status}"
@@ -812,7 +914,7 @@ PY_QUIESCENCE_CLIENT
         activity_status=$?
         set -e
         if ((activity_status != 1)); then
-            printf 'FAIL: quiescence did not confirm an idle silent response (status %d).\n' "${activity_status}" >&2
+            (printf 'FAIL: quiescence did not confirm an idle silent response (status %d).\n' "${activity_status}" >&2) || :
             kill -TERM -- "${control_pid}" 2>/dev/null || true
             wait "${control_pid}" 2>/dev/null || true
             ((activity_status == 0)) || exit "${activity_status}"
@@ -843,7 +945,7 @@ test_aria2_transport_behavior() {
             "${iteration}" "${BASIC_RUNS}"
 
         : >"${ARIA2_INVOCATION_LOG}"
-        start_line=$(($(wc -l <"${SERVER_LOG}") + 1))
+        start_line=$(server_log_cursor)
         run_engine "range-${iteration}" \
             "http://127.0.0.1:${PORT}/range/media.mp4"
         ((RUN_STATUS == 0)) || {
@@ -858,13 +960,13 @@ test_aria2_transport_behavior() {
         assert_aria2_used
         assert_private_aria2_invocation
         tail -n +"${start_line}" "${SERVER_LOG}" \
-            | awk -F'|' '$1 == "REQ" && $2 == "/range/media.mp4" && $3 ~ /^bytes=/ { found=1 } END { exit !found }' || {
+            | awk -F'|' '$1 == "REQ" && $2 == "/range/media.mp4" && $3 ~ /^bytes=/ && $4 == "206" { found=1 } END { exit !found }' || {
             printf 'FAIL: Range endpoint did not observe a Range request.\n' >&2
             exit 65
         }
 
         : >"${ARIA2_INVOCATION_LOG}"
-        start_line=$(($(wc -l <"${SERVER_LOG}") + 1))
+        start_line=$(server_log_cursor)
         run_engine "no-range-${iteration}" \
             "http://127.0.0.1:${PORT}/no-range/media.mp4"
         ((RUN_STATUS == 0)) || {
@@ -885,7 +987,7 @@ test_aria2_transport_behavior() {
         }
 
         : >"${ARIA2_INVOCATION_LOG}"
-        start_line=$(($(wc -l <"${SERVER_LOG}") + 1))
+        start_line=$(server_log_cursor)
         run_engine "redirect-${iteration}" \
             "http://127.0.0.1:${PORT}/source/redirect.html"
         ((RUN_STATUS == 0)) || {
@@ -910,29 +1012,111 @@ test_aria2_transport_behavior() {
         }
 
         : >"${ARIA2_INVOCATION_LOG}"
-        start_line=$(($(wc -l <"${SERVER_LOG}") + 1))
+        start_line=$(server_log_cursor)
         run_engine_with_monitor "error-${iteration}" \
             "http://127.0.0.1:${PORT}/source/error.html" false
-        ((RUN_STATUS != 0)) || {
-            printf 'FAIL: HTTP error scenario unexpectedly succeeded.\n' >&2
+        ((RUN_STATUS == 1)) || {
+            printf 'FAIL: HTTP error scenario returned %d instead of 1.\n' "${RUN_STATUS}" >&2
             exit 65
         }
-        [[ ! -e ${TEST_ROOT}/error-${iteration}.result ]] || {
+        [[ ! -e ${TEST_ROOT}/error-${iteration}.result && ! -L ${TEST_ROOT}/error-${iteration}.result ]] || {
             printf 'FAIL: HTTP error scenario published a result-file.\n' >&2
             exit 65
         }
         # Page-derived Referer is intentionally non-replay-safe.
         assert_aria2_not_used
         tail -n +"${start_line}" "${SERVER_LOG}" \
-            | grep -Fq 'REQ|/error/media.mp4|' || {
+            | awk -F'|' '$1 == "REQ" && $2 == "/error/media.mp4" && $4 == "404" { found=1 } END { exit !found }' || {
             printf 'FAIL: deterministic HTTP error endpoint was never reached.\n' >&2
             exit 65
         }
     done
 }
 
+# Account for the union of flushed byte intervals after the restart marker.
+# A retried or overlapping range cannot fill a hole elsewhere in the media.
+assert_restart_coverage() {
+    local marker=$1
+    python3 -IB - "${SERVER_LOG}" "${marker}" "${MEDIA_SIZE}" <<'PY_RESTART'
+from collections import Counter
+import re
+import sys
+from typing import NoReturn
+
+def reject(reason: str) -> NoReturn:
+    print(f"FAIL: clean restart {reason}.", file=sys.stderr)
+    raise SystemExit(65)
+
+
+marker = sys.argv[2].encode("ascii") + b"\n"
+size = int(sys.argv[3])
+requests = Counter()
+intervals = []
+seen = ranged = False
+try:
+    with open(sys.argv[1], "rb") as log:
+        for record in log:
+            if record == marker:
+                if seen:
+                    reject("has a duplicate marker")
+                seen = True
+                continue
+            if not seen:
+                continue
+            if not record.endswith(b"\n"):
+                reject("has a truncated record")
+            fields = record[:-1].split(b"|")
+            if len(fields) not in (4, 6) or fields[1] != b"/range/media.mp4":
+                reject("has an unexpected record")
+            kind, _, header, status = fields[:4]
+            key = header, status
+            if kind == b"REQ" and len(fields) == 4:
+                requests[key] += 1
+                continue
+            if kind != b"END" or len(fields) != 6 or not requests[key]:
+                reject("has an unmatched response")
+            requests[key] -= 1
+            if status == b"200" and header == b"-":
+                start, end = 0, size - 1
+            elif status == b"206":
+                match = re.fullmatch(rb"bytes=([0-9]{1,18})-([0-9]{0,18})", header)
+                if not match:
+                    reject("has a malformed range")
+                start = int(match[1])
+                end = min(int(match[2]) if match[2] else size - 1, size - 1)
+            else:
+                reject("has an invalid response status")
+            if not re.fullmatch(rb"[0-9]{1,18}", fields[4]) or fields[5] not in (b"0", b"1"):
+                reject("has invalid transfer counts")
+            sent = int(fields[4])
+            if not (0 <= start <= end < size) or sent > end - start + 1:
+                reject("exceeds the declared range")
+            if sent == 0:
+                continue  # HEAD or a disconnected client proves no payload.
+            if (fields[5] == b"1") != (sent == end - start + 1):
+                reject("has an inconsistent completion flag")
+            # aria2 can split an open-ended response after receiving a prefix.
+            # Only bytes actually flushed by the server contribute.
+            intervals.append((start, start + sent))
+            ranged |= status == b"206"
+except OSError:
+    print("FAIL: unable to inspect the restart log.", file=sys.stderr)
+    raise SystemExit(70)
+
+if not seen or not ranged:
+    reject("lacks a fresh Range payload")
+covered = 0
+for start, stop in sorted(intervals):
+    if start > covered:
+        reject("left a gap in the served media")
+    covered = max(covered, stop)
+if covered != size:
+    reject("did not serve the whole media")
+PY_RESTART
+}
+
 test_aria2_cancel_clean_restart() {
-    local cancellation_leftovers iteration marker post_restart_bytes
+    local cancellation_leftovers iteration marker
     local quiescence_status result_file scenario scenario_dir
 
     # Scenario: cancel after a substantial partial 206 response, prove that the
@@ -949,11 +1133,11 @@ test_aria2_cancel_clean_restart() {
         : >"${ARIA2_INVOCATION_LOG}"
         run_engine_with_monitor "${scenario}" \
             "http://127.0.0.1:${PORT}/range/media.mp4?resume=1" true
-        ((RUN_STATUS != 0)) || {
-            printf 'FAIL: canceled resume setup unexpectedly returned success.\n' >&2
+        ((RUN_STATUS == 143)) || {
+            printf 'FAIL: canceled resume setup returned %d instead of 143.\n' "${RUN_STATUS}" >&2
             exit 65
         }
-        [[ ! -e ${result_file} ]] || {
+        [[ ! -e ${result_file} && ! -L ${result_file} ]] || {
             printf 'FAIL: canceled resume setup published a result-file.\n' >&2
             exit 65
         }
@@ -976,6 +1160,7 @@ test_aria2_cancel_clean_restart() {
 
         # The private aria2 staging area, partial payload, control file, input
         # file, manifest, and cookie jar must not survive ordinary cancellation.
+        check_behavior_directory "${scenario_dir}" verify
         cancellation_leftovers=''
         cancellation_leftovers=$(
             find "${scenario_dir}" -mindepth 1 -maxdepth 1 -print
@@ -992,6 +1177,7 @@ test_aria2_cancel_clean_restart() {
             exit 65
         fi
 
+        check_behavior_directory "${scenario_dir}" verify
         marker="MARK|restart|${iteration}"
         printf '%s\n' "${marker}" >>"${SERVER_LOG}"
 
@@ -1013,17 +1199,7 @@ test_aria2_cancel_clean_restart() {
                 "${RUN_STATUS}" >&2
             exit 65
         }
-        [[ -s ${result_file} ]] || {
-            printf 'FAIL: clean restart did not publish a result-file.\n' >&2
-            exit 65
-        }
-
-        IFS= read -r RUN_FINAL_FILE <"${result_file}"
-        [[ -f ${RUN_FINAL_FILE} ]] || {
-            printf 'FAIL: clean-restart final media is absent.\n' >&2
-            exit 65
-        }
-
+        read_behavior_result "${scenario_dir}" "${result_file}"
         assert_av_media "${RUN_FINAL_FILE}"
         assert_aria2_used
         assert_private_aria2_invocation
@@ -1038,33 +1214,7 @@ test_aria2_cancel_clean_restart() {
             exit 65
         fi
 
-        post_restart_bytes=$(
-            awk -F'|' -v marker="${marker}" '
-                $0 == marker { seen=1; next }
-                seen && $1 == "END" && $2 == "/range/media.mp4" &&
-                    ($4 == 200 || $4 == 206) {
-                    total += $5
-                }
-                END { print total + 0 }
-            ' "${SERVER_LOG}"
-        )
-
-        if ((post_restart_bytes < MEDIA_SIZE)); then
-            printf 'FAIL: clean restart served only %d of %d media bytes; stale partial state appears to have been reused.\n' \
-                "${post_restart_bytes}" "${MEDIA_SIZE}" >&2
-            exit 65
-        fi
-
-        awk -F'|' -v marker="${marker}" '
-            $0 == marker { seen=1; next }
-            seen && $1 == "REQ" && $2 == "/range/media.mp4" && $3 ~ /^bytes=/ {
-                found=1
-            }
-            END { exit !found }
-        ' "${SERVER_LOG}" || {
-            printf 'FAIL: clean restart did not exercise real aria2 Range requests.\n' >&2
-            exit 65
-        }
+        assert_restart_coverage "${marker}"
     done
 }
 
