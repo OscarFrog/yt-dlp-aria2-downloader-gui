@@ -445,10 +445,12 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                             capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, status)
                     self.assertEqual(getattr(result, stream), diagnostic)
-                    streams = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, stream: full}
                     result = subprocess.run([*command, *args], env=env, cwd=self.checkout,
-                                            **streams, timeout=5)
+                                            stdout=full if stream == 'stdout' else subprocess.PIPE,
+                                            stderr=full if stream == 'stderr' else subprocess.PIPE,
+                                            timeout=5, check=False)
                     self.assertEqual(result.returncode, status)
+                    self.assertIsNone(getattr(result, stream))
 
     def test_mock_ytdlp_timeout_preserves_its_status_when_stderr_fails(self):
         branches = (('initial progress', (), b'YTDLP_PROGRESS|', '.progress-ready'),
@@ -1091,6 +1093,119 @@ assert_directory_empty "${TARGET}" probe
                     self.assertEqual(result.stderr, "")
         self.assert_foreign_preserved()
 
+    def broken_pipe_writer(self):
+        """Keep only the write end so even the first write sees a lost reader."""
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.close(reader)
+        return writer
+
+    def test_runner_rejections_survive_diagnostic_failure(self):
+        """A missing diagnostic sink must not change CLI or startup refusals."""
+        writer = self.broken_pipe_writer()
+        repeat = SOURCE_ROOT / "tests/repeat-qualification.sh"
+        child = ["--", "bash", "-c", 'printf started >"$OBSERVED_ROOT"']
+        cases = (
+            ([SOURCE_ROOT / "tests/run-all.sh", "--jobs=0"], {}, 2, b"test concurrency"),
+            ([repeat, "--jobs=1", "--runs=0", *child], {}, 2, b"repetition count"),
+            ([repeat, "--jobs=1", "--runs=1", *child],
+             {"YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS": "0"},
+             64, b"termination poll attempts"),
+        )
+        with open("/dev/full", "wb", buffering=0) as full:
+            for argv, override, status, reason in cases:
+                for sink in (subprocess.PIPE, full, writer):
+                    with self.subTest(reason=reason, sink=sink):
+                        result = subprocess.run(
+                            ["bash", *argv], env=self.environment | override, cwd=self.checkout,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sink,
+                            timeout=10, check=False,
+                        )
+                        self.assertFalse(self.observed.exists())
+                        self.assertEqual(list(self.tmp.iterdir()), [])
+                        self.assertEqual(result.returncode, status)
+                        if sink == subprocess.PIPE:
+                            self.assertIn(reason, result.stderr)
+
+    def test_runner_child_status_survives_broken_report_streams(self):
+        """A report failure is primary only when the child succeeded."""
+        writer = self.broken_pipe_writer()
+        cases = ((37, "none"), (37, "stdout"), (37, "stderr"), (37, "both"), (0, "stdout"))
+        environment = dict(self.environment, YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS="50")
+        for code, broken in cases:
+            with self.subTest(code=code, broken=broken):
+                marker = self.base / f"child-{code}-{broken}"
+                result = subprocess.run(
+                    ["bash", SOURCE_ROOT / "tests/repeat-qualification.sh", "--label", "Pipe",
+                     "--jobs=1", "--runs=1", "--", "bash", "-c",
+                     'printf "%s" "$2" >"$1" || exit 99; exit "$2"', "child", marker, str(code)],
+                    env=environment,
+                    cwd=self.checkout, stdin=subprocess.DEVNULL,
+                    stdout=writer if broken in ("stdout", "both") else subprocess.PIPE,
+                    stderr=writer if broken in ("stderr", "both") else subprocess.PIPE,
+                    timeout=10, check=False,
+                )
+                self.assertEqual(marker.read_bytes(), str(code).encode("ascii"))
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(result.returncode, code or 128 + int(signal.SIGPIPE))
+                if broken == "stdout":
+                    self.assertIn(b"Error: incomplete report for Pipe 1/1", result.stderr)
+                if broken == "none":
+                    self.assertIn(b"Pipe 1/1: FAIL (status 37,", result.stderr)
+                    self.assertNotIn(b"incomplete report", result.stderr)
+
+    def test_runner_lost_progress_keeps_child_and_report_distinct(self):
+        """Break one progress write so later replay cannot mask a lost event."""
+        tests = self.checkout / "tests"
+        (tests / "lib").mkdir(parents=True)
+        for library in ("project-files.sh", "test-runner.sh"):
+            original = SOURCE_ROOT / "tests/lib" / library
+            (tests / "lib" / library).write_bytes(original.read_bytes())
+        (tests / "mock-integration.sh").write_text(
+            'printf "%s\\0" "$@" >"$OBSERVED_ROOT" || exit 99\nexit "$OUTCOME"\n', encoding="ascii",
+        )
+        source = (SOURCE_ROOT / "tests/run-all.sh").read_text(encoding="utf-8")
+        entry = 'main "$@"\n'
+        self.assertTrue(source.endswith(entry))
+        runner = tests / "run-all.sh"
+        runner.write_text(source.removesuffix(entry) + r"""
+trap test_runner_exit_cleanup EXIT
+test_runner_initialize
+initialize_integration_schedule
+INTEGRATION_SUITE_IDS=(mock-signals)
+if [[ $2 == start ]]; then
+    start_integration_suite 0 0 >&"$1"
+    collect_completed_integration_suite
+else
+    start_integration_suite 0 0
+    collect_completed_integration_suite >&"$1"
+fi
+report_integration_suites
+""", encoding="utf-8")
+        writer = self.broken_pipe_writer()
+        environment = dict(self.environment, YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS="50")
+        for lost, outcome in (("start", 37), ("start", 0), ("complete", 37), ("complete", 0)):
+            with self.subTest(lost=lost, outcome=outcome):
+                self.observed.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", runner, str(writer), lost], cwd=self.checkout, pass_fds=(writer,),
+                    env=environment | {"OUTCOME": str(outcome)}, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(self.observed.read_bytes(), b"--group\0signals\0")
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                other = b"complete" if lost == "start" else b"start"
+                self.assertIn(b"task=mock-signals event=" + other, result.stdout)
+                self.assertNotIn(b"task=mock-signals event=" + lost.encode("ascii"), result.stdout)
+                failure = 128 + int(signal.SIGPIPE)
+                self.assertEqual(result.returncode, outcome or failure)
+                if outcome:
+                    self.assertIn(b"FAIL (status 37,", result.stderr)
+                else:
+                    self.assertIn(b": PASS (", result.stdout)
+                diagnostic = f"Error: incomplete runner progress (status {failure}).\n"
+                self.assertEqual(result.stderr.count(diagnostic.encode("ascii")), 1)
+
     def test_runner_completion_failure_preserves_observed_child_outcome(self):
         command = r"""
 source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
@@ -1114,7 +1229,7 @@ cat -- "${log}"
 exit "${status}"
 """
         outcomes = (("0", 0, "exited with status 0"), ("23", 23, "exited with status 23"),
-                    ("signal", 143, f"terminated by signal {signal.SIGTERM.value}"))
+                    ("signal", 143, f"terminated by signal {int(signal.SIGTERM)}"))
         for outcome, natural, detail in outcomes:
             for receipt in ("available", "collision"):
                 with self.subTest(outcome=outcome, receipt=receipt):

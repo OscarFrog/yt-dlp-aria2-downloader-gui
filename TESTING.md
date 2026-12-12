@@ -1017,7 +1017,10 @@ If both the completion record and the fallback clock are unavailable, the
 completion event uses `monotonic_ms=unavailable`. The runner reports the
 clock status separately, replays the child log, and continues collecting
 the remaining tasks. A child failure takes precedence over a reporting
-error. Detailed suite logs retain their canonical order. The manifest then
+error. A lost progress or report reader must not interrupt child collection
+or cleanup. A failed write fails an otherwise successful phase. If a
+diagnostic cannot be written, the original rejection or cleanup status
+still applies. Detailed suite logs retain their canonical order. The manifest then
 staggers CPU-heavy mocks with wait-heavy suites.
 The scheduler immediately reuses a slot when any suite finishes; a short suite
 therefore cannot leave a worker idle while an unrelated long suite is still
@@ -1356,7 +1359,8 @@ Independent stability repetitions use the same bounded process supervision:
 
 Each repetition receives an isolated log and its output is replayed in numeric
 order. The first child failure is preserved after every active child has been
-reaped. `YTDLP_ARIA2_REPEAT_JOBS` can lower the default concurrency on a small
+reaped, even if a report reader closes its pipe. A reporting error alone
+must still fail the run. `YTDLP_ARIA2_REPEAT_JOBS` can lower the default concurrency on a small
 machine. Use this helper only when repetitions own separate temporary state;
 tests that intentionally share one server, lock, or accounting log remain
 sequential internally.
