@@ -560,6 +560,38 @@ Fedora 45. Record the pinned Ruff result separately and check the diff with
 `./scripts/git-inspect.sh diff-check`. Changes to required CI checks follow
 their own review and approval process.
 
+### Python complexity
+
+Use the isolated development interpreter that already contains reviewed
+Radon (verified with 6.0.1). Set `radon_python` to its absolute Python path.
+Ordinary scans, automated suites, installation and the runtime do not
+require Radon. With the private directory and baseline procedure from
+[incremental source review](#incremental-source-review), run
+
+```bash
+"$radon_python" -IB scripts/review-contracts.py scan --python-complexity --details -- \
+    tests/process-supervision-integration.py tests/coordination-integration.py > "$evidence/scored.json"
+```
+
+In mixed maintenance sessions, pass the exact argument vector through the
+managed credential filter. Record the interpreter, Radon version, tool and
+source identities. Use `--baseline` and its independently recorded digest on
+the next scan with the same option. Changing the option or the Radon visitor
+invalidates the Python cache. A missing tool or incomplete set of cached
+scores must fail the requested scan. Keep the affected functions open.
+
+The compact `python_complexity` summary gives the number measured, first
+highest-scoring declaration ID and maximum per Python file. With `--details`,
+each named synchronous or asynchronous function has a positive integer
+`cyclomatic` score. The visitor measures the individual syntax nodes, including
+methods of local classes that a module report can omit. Classes, lambdas and
+code in strings need separate review. Reconcile IDs by path, source digest
+and declaration location. Check the actual receiver before counting incoming
+calls. Among similarly frequent targets, use the score to identify branches
+needing explicit failure or ownership checks. Keep unresolved targets and
+unmeasured functions in the queue. Continue to measure file maintainability
+separately with `radon mi`.
+
 ### Human-readable diagnostic regressions
 
 Diagnostics are qualified through the existing private-plan, engine, runtime
@@ -2535,6 +2567,7 @@ controlled consumers; real-media cycles are qualified separately:
 
 | Cases | Required observation before rescue |
 | --- | --- |
+| Process fixture readiness | A consumer PID becomes visible only after a complete write. Check for the marker after polling the owner. An exit without a marker reports the signed status without draining or exposing inherited pipes. The fixture owner collects streams during bounded cleanup. Propagate marker I/O errors other than absence. |
 | Orphan observer and intentional external viewer | The actual Zenity harness rejects a marked orphan in another SID and detects a synthetic URL in argv; the explicitly opened external viewer remains alive and excluded without being signaled |
 | Timed command with early leader exit | A resistant descendant in another process group retains its pipe/resource until the helper signals the pinned private SID and returns 137 after KILL |
 | Runtime timed probe | The actual runtime capture path retains the original manager's update lock and registered temporary through the child's last access, then cleans up and returns 124 |

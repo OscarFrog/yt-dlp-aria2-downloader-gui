@@ -60,12 +60,18 @@ evidence. For a small edit the diff and its focused check usually suffice.
   Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)
   when a verified register is available. Start with compact counts, then
   retrieve the IDs for the selected groups. Reconcile each spelling with
-  its actual targets. Keep auxiliary records and unresolved evidence in
+  its actual targets. For comparable numbers of open callers, prioritize
+  complex branches and ownership of processes, streams or sensitive data.
+  Use the [optional Python complexity scan](TESTING.md#python-complexity)
+  when the reviewed Radon environment is available. Keep unmeasured units
+  visible. A score grants no review credit. Keep auxiliary records and unresolved evidence in
   the review. On a fresh checkout, use the source scan before assigning
   priorities. Keep detailed exports and logs private and share only relevant
   excerpts, source identities and evidence references with other agents.
   At each checkpoint, record the candidate, decisions, remaining IDs and next
-  step so another session can resume directly.
+  step so another session can resume directly. Compare sets of site IDs
+  when reconciling changes, including every caller of a renamed function and
+  every outgoing call in a changed body. Equal totals can hide substitutions.
 - Give parallel agents distinct open items and a concrete deliverable. Use
   independent review for sensitive changes, oracles and conclusions. Batch
   related searches, read relevant excerpts and keep full logs in the evidence

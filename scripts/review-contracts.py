@@ -61,7 +61,8 @@ def span(node):
 class PythonSites(ast.NodeVisitor):
     """Record lexical owners and source coordinates without importing the module."""
 
-    def __init__(self):
+    def __init__(self, measure=None):
+        self.measure = measure
         self.owner = None
         self.declarations = []
         self.sites = []
@@ -75,6 +76,9 @@ class PythonSites(ast.NodeVisitor):
                "name": name, "span": location}
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             row["parameters"] = ast.unparse(node.args)
+        if self.measure is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A whole-module report can omit methods of classes local to a test.
+            row["cyclomatic"] = self.measure(node)
         self.declarations.append(row)
         previous = self.owner
         self.owner = identifier
@@ -99,10 +103,10 @@ class PythonSites(ast.NodeVisitor):
     visit_Return = visit_Raise = visit_Yield = visit_YieldFrom = exit_site
 
 
-def python_records(source):
+def python_records(source, *, measure=None):
     """Keep lexical syntax apart from possible inter-file import dependencies."""
     module = ast.parse(source)
-    visitor = PythonSites()
+    visitor = PythonSites(measure)
     visitor.visit(module)
     imports = []
     boundaries = []
@@ -154,7 +158,7 @@ def check_paths(files):
 LANGUAGES = {".py": "python", ".sh": "bash", ".bash": "bash", ".rs": "rust"}
 SECTIONS = ("declarations", "sites", "exits", "boundaries")
 RECORD_FIELDS = {
-    "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span"},
+    "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span", "cyclomatic"},
     "sites": {"kind", "owner", "span", "callee", "operands", "command", "receiver"},
     "exits": {"owner", "kind", "span"},
     "boundaries": {"owner", "kind", "span", "scope", "inline_source", "body", "delimiter", "destination", "input"},
@@ -230,6 +234,11 @@ def validate_syntax_row(name, row):
                 or not isinstance(identifier, str) or not identifier or identifier in owners
                 or parent is not None and (not isinstance(parent, str) or parent not in owners)):
             raise RegisterError("invalid syntax declaration owner or identity")
+        if "cyclomatic" in declaration:
+            score = declaration["cyclomatic"]
+            if (language != "python" or declaration["kind"] not in ("FunctionDef", "AsyncFunctionDef")
+                    or type(score) is not int or score < 1):
+                raise RegisterError("invalid Python complexity score")
         owners.add(identifier)
     for site in records["sites"]:
         owner = site.get("owner")
@@ -328,6 +337,30 @@ def verify_rust_build(fd, inputs):
                 child.kill()
 
 
+def radon_backend():
+    """Load the optional development tool only from an isolated interpreter."""
+    if not sys.flags.isolated:
+        raise RegisterError("Python complexity requires isolated Python (-I)")
+    try:
+        radon = importlib.import_module("radon")
+        visitors = importlib.import_module("radon.visitors")
+        visit = visitors.ComplexityVisitor.from_ast
+        identity = [radon.__version__, digest_bytes(read_regular(visitors.__file__, 1024 * 1024))]
+    except (ImportError, AttributeError, TypeError) as error:
+        raise RegisterError("Python complexity requires a compatible Radon environment") from error
+
+    def measure(node):
+        try:
+            block, = visit(node).functions
+            if (block.name, block.lineno, block.col_offset) != (node.name, node.lineno, node.col_offset):
+                raise RegisterError("Radon returned another declaration")
+            return block.complexity
+        except (AttributeError, TypeError, IndexError) as error:
+            raise RegisterError("incompatible Radon result") from error
+
+    return identity, measure
+
+
 def collectors(args, languages, stack):
     """Fingerprint the reviewed collectors and the parser used for each language."""
     driver = digest_bytes(read_regular(__file__, 1024 * 1024))
@@ -336,6 +369,10 @@ def collectors(args, languages, stack):
         identity = [driver, sys.implementation.name, sys.version]
         if language == "python":
             collect = python_records
+            if args.python_complexity:
+                tool, measure = radon_backend()
+                identity.extend(["radon", *tool])
+                collect = partial(python_records, measure=measure)
         else:
             backend = SCRIPTS / f"review-{language}.py"
             code = read_regular(backend, 1024 * 1024)
@@ -408,12 +445,34 @@ def impact_summary(files, changed, removed):
             "other_dependency_effects": "open", "semantic_credit": "none"}
 
 
+def complexity_summary(files, enabled):
+    """Report the highest score per Python file and check every cached score is present."""
+    result = {}
+    for path, row in files.items():
+        if row["language"] != "python":
+            continue
+        scores = {}
+        for item in row["records"]["declarations"]:
+            if item["kind"] not in ("FunctionDef", "AsyncFunctionDef"):
+                continue
+            if ("cyclomatic" in item) != enabled:
+                raise RegisterError("inconsistent Python complexity coverage")
+            if enabled:
+                scores[item["id"]] = item["cyclomatic"]
+        if enabled:
+            peak = max(scores, key=scores.__getitem__, default=None)
+            result[path] = {"measured": len(scores), "peak": peak, "maximum": scores.get(peak)}
+    return result
+
+
 def scan_selection(args):
     """Reuse complete lexical indexes only for the same path, source and collector."""
     check_paths(args.files)
     languages = {source_language(name) for name in args.files}
     if None in languages:
         raise RegisterError("unsupported source suffix")
+    if args.python_complexity and "python" not in languages:
+        raise RegisterError("Python complexity requires Python source")
     baseline = baseline_records(args.baseline, args.baseline_sha256)
     files = {}
     reparsed = []
@@ -439,12 +498,16 @@ def scan_selection(args):
             validate_syntax_row(name, files[name])
             reparsed.append(name)
     impact = impact_summary(files, reparsed, set(baseline) - files.keys())
+    complexity = complexity_summary(files, args.python_complexity)
     if not args.details:
         for row in files.values():
             del row["records"]
-    return {"schema": 2, "evidence": "selected-source-syntax", "detailed": args.details,
-            "files": files, "parsed": len(reparsed), "reused": len(files) - len(reparsed),
-            "review": impact}
+    report = {"schema": 2, "evidence": "selected-source-syntax", "detailed": args.details,
+              "files": files, "parsed": len(reparsed), "reused": len(files) - len(reparsed),
+              "review": impact}
+    if args.python_complexity:
+        report["python_complexity"] = complexity
+    return report
 
 
 def finite_number(token):
@@ -674,6 +737,8 @@ def main(argv=None):
     selection.add_argument("--rust-parser", type=Path, help="reviewed frozen build of review-rust")
     selection.add_argument("--rust-parser-sha256", help="trusted executable digest from that build")
     selection.add_argument("--metrics", action="store_true", help="measure the scan before JSON serialization")
+    selection.add_argument("--python-complexity", action="store_true",
+                           help="measure each named Python function using optional Radon under -I")
     for subcommand in (query, scan, selection):
         subcommand.add_argument("--details", action="store_true",
                                 help="include source records or, with --queue, pending IDs in displayed groups")

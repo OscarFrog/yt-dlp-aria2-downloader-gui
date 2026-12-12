@@ -4359,6 +4359,73 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.root = Path(private.name)
         self.baseline = self.root / "previous.json"
 
+    def test_complexity_requires_the_optional_isolated_tool(self):
+        source = self.root / "radon.py"
+        source.write_bytes(b"raise RuntimeError('source was executed')\n")
+        # Both errors return 65. Keep the environment and import path restricted
+        # even in the control where the isolated interpreter flag is absent.
+        for flags, reason in (("-EPSB", b"isolated Python (-I)"), ("-ISB", b"a compatible Radon environment")):
+            with self.subTest(flags=flags):
+                command = [sys.executable, flags, str(PROJECT / "scripts/review-contracts.py"), "scan",
+                           "--python-complexity", "--", source.name]
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertEqual(result.stderr, b"Error: Python complexity requires " + reason + b".\n")
+
+    def test_complexity_covers_nested_methods_and_invalidates_only_matching_scores(self):
+        from types import SimpleNamespace
+
+        spec = importlib.util.spec_from_file_location("review_contracts", PROJECT / "scripts/review-contracts.py")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        source = self.root / "case.py"
+        source.write_bytes(b"def outer():\n    class Local:\n        async def run(self): pass\n"
+                           b"    return lambda: Local\nraise RuntimeError('never import')\n")
+        args = SimpleNamespace(files=[source.name], python_complexity=True, details=True,
+                               baseline=None, baseline_sha256=None)
+        measured = []
+
+        def score(node):
+            measured.append(node.name)
+            return {"outer": 2, "run": 5}[node.name]
+
+        with contextlib.chdir(self.root), patch.object(reader, "radon_backend", return_value=(["v1"], score)):
+            first = reader.scan_selection(args)
+            self.assertEqual(measured, ["outer", "run"])
+            self.assertEqual(first["python_complexity"][source.name],
+                             {"measured": 2, "peak": "run@3:8", "maximum": 5})
+            entries = first["files"][source.name]["records"]["declarations"]
+            self.assertEqual([d.get("cyclomatic") for d in entries], [2, None, 5, None])
+            self.baseline.write_bytes(json.dumps(first).encode("ascii"))
+            args.baseline = self.baseline
+            args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+            measured.clear()
+            warm = reader.scan_selection(args)
+            self.assertEqual((warm["reused"], warm["files"], measured), (1, first["files"], []))
+            with patch.object(reader, "radon_backend", return_value=(["v2"], score)):
+                self.assertEqual(reader.scan_selection(args)["reused"], 0)
+            self.assertEqual(measured, ["outer", "run"])
+            args.python_complexity = False
+            plain = reader.scan_selection(args)
+            self.assertEqual(plain["reused"], 0)
+            self.assertNotIn("python_complexity", plain)
+            self.assertFalse(any("cyclomatic" in d for d in plain["files"][source.name]["records"]["declarations"]))
+            args.python_complexity = True
+            for value in (True, 0, None):
+                with self.subTest(score=value):
+                    damaged = copy.deepcopy(first)
+                    row = damaged["files"][source.name]
+                    method = row["records"]["declarations"][2]
+                    if value is None:
+                        del method["cyclomatic"]
+                    else:
+                        method["cyclomatic"] = value
+                    row["records_sha256"] = reader.syntax_digest(source.name, row)
+                    self.baseline.write_bytes(json.dumps(damaged).encode("ascii"))
+                    args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+                    with self.assertRaisesRegex(reader.RegisterError, "Python complexity"):
+                        reader.scan_selection(args)
+
     def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
         if baseline:
