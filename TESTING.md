@@ -1594,6 +1594,8 @@ The automated suite checks, among other things:
   supervised shutdown, without a guarantee after external SIGKILL removes the
   historical lock holders;
 - explicit no-overwrite options and refusal of known final-video/native-audio collisions,
+  checking the retained file identity and exact bytes in the mock collision
+  cases and keeping a reference to the initially empty transfer log,
   while preserving authenticated native resumes bound to the full media ID and
   extractor identity; filename truncation, changed extractors and missing
   identity cannot authorize adoption, while signed transfer URLs may refresh;
@@ -1602,6 +1604,12 @@ The automated suite checks, among other things:
 - complete staging-inventory admission, including empty/error, partial/error,
   unknown files and a file introduced after acquisition; the last file must
   survive because deletion never rescans for new entries;
+- active staging replacement with a structurally eligible file so that the
+  directory identity check determines preservation. For metadata mutations,
+  require one complete PLAN receipt and matching NUL-framed PLAN and aria2
+  arguments under the fixture runtime. Leave these directories to the
+  descriptor-anchored cleanup of the private test root. Publish the native
+  child reaping receipt by rename before the parent requests cancellation;
 - disabling of inherited yt-dlp plugins and personal configuration;
 - forwarding of HUP, INT, and TERM sent only to the CLI wrapper PID;
 - signal-safe CLI child registration before `$!` is published, plus bounded

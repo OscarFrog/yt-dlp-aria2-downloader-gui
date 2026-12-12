@@ -470,6 +470,10 @@ test_mock_engine_audio_downloads() {
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- $'https://example.com/\177private-control-token'
+    assert_text_contains "${ASSERT_OUTPUT}" 'the URL must not contain control characters.' \
+        'DEL rejection identifies the control byte'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'private-control-token' \
+        'DEL rejection does not echo private input'
 
     printf '%s\n' $'https://example.com/\033private-control-token' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw ESC control byte' \
@@ -478,6 +482,8 @@ test_mock_engine_audio_downloads() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the URL must not contain control characters.' \
         'private URL file control-character diagnostic'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'private-control-token' \
+        'ESC rejection does not echo private input'
 
     printf 'https://example.com/\0private-control-token\n' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw NUL control byte' \
@@ -492,18 +498,32 @@ test_mock_engine_audio_downloads() {
     # Reject raw control bytes without narrowing valid Unicode or encoded URL data.
     printf '%s\n' 'https://exemple.fr/été?q=東京&encoded=%07' >"${url_file}"
     prepare_argument_log 'unicode-private-url-file'
-    assert_status 0 'Unicode and percent-encoded URL bytes remain accepted' \
-        env MOCK_URL_SEEN_LOG="${url_seen_log}" \
+    assert_audio_input_reaches_ytdlp 'Unicode and percent-encoded URL bytes remain accepted' \
+        'https://exemple.fr/été?q=東京&encoded=%07' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
-    assert_file_has_line "${url_seen_log}" \
-        'https://exemple.fr/été?q=東京&encoded=%07' \
-        'private URL batch preserves Unicode and percent encoding'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The launcher owns the descriptor and keeps it out of the engine. A matching
+# line in another file, or among additional bytes, cannot prove preservation.
+assert_mock_preserved_media() {
+    (($# == 4)) || test_error 'assert_mock_preserved_media requires a file, descriptor, line and label.'
+    local file=$1 descriptor=$2 expected=$3 label=$4 comparison=0
+    [[ -f ${file} && ! -L ${file} && ${file} -ef /proc/self/fd/${descriptor} ]] \
+        || fail "${label}: the original file was removed or replaced."
+    {
+        cmp -s -- "${file}" - || comparison=$?
+    } <<<"${expected}" || test_error 'Cannot supply the expected media bytes.'
+    case ${comparison} in
+        0) ;;
+        1) fail "${label}: the original bytes changed." ;;
+        *) test_error "${label}: cannot compare the original media." ;;
+    esac
+}
+
 test_mock_engine_video_downloads() {
-    local enabled_readout existing_audio_path
+    local activity_logs argument enabled_readout existing_audio_fd existing_audio_path
     local -a arguments video_aria2_arguments
 
     # Scenario: video mode.
@@ -535,8 +555,10 @@ test_mock_engine_video_downloads() {
         assert_array_not_contains video_aria2_arguments "${enabled_readout}" \
             'ordinary CLI explicitly enables aria2 machine readout'
     done
-    assert_text_not_contains "$(printf '%s\n' "${arguments[@]}")" \
-        '--show-console-readout=true' 'machine progress disabled in ordinary CLI mode'
+    for argument in "${arguments[@]}"; do
+        assert_text_not_contains "${argument}" '--show-console-readout=true' \
+            'machine progress disabled in ordinary CLI mode'
+    done
 
     # video-engine succeeds immediately before this validation scenario
     # and leaves its committed direct-transfer artifact in the shared mock
@@ -577,14 +599,17 @@ test_mock_engine_video_downloads() {
 
     existing_audio_path="${OUTPUT_DIR}/Mock media [abc123].webm"
     printf '%s\n' 'preserve existing audio result' >"${existing_audio_path}"
+    exec {existing_audio_fd}<"${existing_audio_path}"
     prepare_argument_log 'existing-media-no-overwrite'
+    activity_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 1 'engine refuses to overwrite an existing final media file' \
         env MOCK_ENFORCE_NO_OVERWRITE=1 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=existing-media'
-    assert_file_has_line "${existing_audio_path}" 'preserve existing audio result' \
+        -- 'https://example.com/watch?v=existing-media' {existing_audio_fd}<&-
+    assert_mock_preserved_media "${existing_audio_path}" "${existing_audio_fd}" 'preserve existing audio result' \
         'existing final media is preserved'
+    exec {existing_audio_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" \
         '[DESTINATION_EXISTS]' \
         'existing media collision helper diagnostic identifier'
@@ -593,8 +618,8 @@ test_mock_engine_video_downloads() {
         'existing media collision controlled reason'
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Mock media [abc123].webm' \
         'existing collision diagnostics exclude the private media basename'
-    [[ ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'Existing media collision started an unnecessary aria2 transfer.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'Existing media collision started an unnecessary aria2 transfer.' "${MOCK_ARIA2_ARG_LOG}"
     rm -f -- "${existing_audio_path}"
 }
 
@@ -746,7 +771,7 @@ PY_RETAINED_REMUX
 }
 
 test_mock_engine_youtube_hls() {
-    local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
+    local hls_collision_result hls_existing_fd hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
@@ -859,6 +884,7 @@ test_mock_engine_youtube_hls() {
 
     hls_existing_target="${OUTPUT_DIR}/Mock media [abc123].mkv"
     printf 'preserve existing MKV\n' >"${hls_existing_target}"
+    exec {hls_existing_fd}<"${hls_existing_target}"
     hls_collision_result="${TEST_ROOT}/youtube-hls-collision-result.txt"
     prepare_argument_log 'youtube-hls-existing-target'
     activity_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}") || exit "$?"
@@ -867,9 +893,10 @@ test_mock_engine_youtube_hls() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_collision_result}" \
-        -- 'https://www.youtube.com/watch?v=youtube-hls-collision' {hls_output_fd}<&-
-    assert_file_has_line "${hls_existing_target}" 'preserve existing MKV' \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-collision' {hls_output_fd}<&- {hls_existing_fd}<&-
+    assert_mock_preserved_media "${hls_existing_target}" "${hls_existing_fd}" 'preserve existing MKV' \
         'existing YouTube HLS MKV is preserved'
+    exec {hls_existing_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media destination already exists; refusing to overwrite it' \
         'existing YouTube HLS MKV diagnostic'
@@ -1444,25 +1471,62 @@ test_mock_engine_failure_paths() {
     exec {held_lock_fd}>&-
 }
 
+# All three callers have observed worker startup or the completed mutation.
+# The PLAN and transfer vectors must already be complete and agree. Only the
+# fixture's own runtime is eligible for test mutation or cleanup.
 mock_private_metadata_directory() {
-    local argument previous=''
-    local -a arguments=()
-    mapfile -d '' -t arguments <"${MOCK_PLAN_ARG_LOG}"
-    for argument in "${arguments[@]}"; do
-        if [[ ${previous} == --cookies ]]; then
-            printf '%s\n' "${argument%/*}"
-            return 0
-        fi
+    local LC_ALL=C
+    local argument parent cookie='' directory path
+    local cookies=0 inputs=0 jars=0
+    local -a plan_arguments=() transfer_arguments=()
+    for path in "${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"; do
+        [[ -f ${path} && ! -L ${path} ]] || test_error 'Missing or indirect metadata receipt.'
+    done
+    cmp -s -- "${MOCK_PLAN_CALL_LOG}" - <<<'call' \
+        || test_error 'Expected one complete PLAN invocation.'
+    read_arguments "${MOCK_PLAN_ARG_LOG}" plan_arguments
+    read_arguments "${MOCK_ARIA2_ARG_LOG}" transfer_arguments
+
+    local previous=''
+    for argument in "${plan_arguments[@]}"; do
+        if [[ ${previous} == --cookies ]]; then cookie=${argument}; fi
+        case ${argument} in
+            --cookies) ((cookies += 1)) ;;
+            --cookies=*) test_error 'Unexpected inline PLAN cookie option.' ;;
+            *) ;;
+        esac
         previous=${argument}
     done
-    return 1
+    parent="${TEST_ROOT}/runtime/yt-dlp-aria2-downloader-${EUID}"
+    directory=${cookie%/*}
+    [[ ${cookies} == 1 && ${cookie} == "${directory}/cookies.txt" &&
+        ${directory%/*} == "${parent}" && ${directory##*/} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] \
+        || test_error 'Unexpected PLAN metadata location.'
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'The mock root changed before metadata inspection.'
+    for path in "${TEST_ROOT}/runtime" "${parent}" "${directory}"; do
+        [[ ! -L ${path} && -d ${path} && -O ${path} ]] \
+            || test_error 'Unsafe mock metadata directory.'
+    done
+    for argument in "${transfer_arguments[@]}"; do
+        case ${argument} in
+            "--input-file=${directory}/aria2.input") ((inputs += 1)) ;;
+            "--load-cookies=${cookie}") ((jars += 1)) ;;
+            --input-file | --input-file=* | --load-cookies | --load-cookies=*)
+                test_error 'PLAN and aria2 metadata receipts disagree.'
+                ;;
+            *) ;;
+        esac
+    done
+    ((inputs == 1 && jars == 1)) || test_error 'Missing or duplicate aria2 metadata options.'
+    printf '%s\n' "${directory}"
 }
 
 test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
     local active_file_status active_file_termination_marker
-    local ambiguous_marked attempt crash_log crash_pid crash_result crash_metadata crash_output
+    local ambiguous_marked attempt crash_log crash_pid crash_result crash_output
     local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
@@ -1555,12 +1619,16 @@ test_mock_engine_private_staging() {
 
     printf '%s\n' 'yt-dlp-aria2-private-staging-v1' \
         >"${replacement_staging}/.yt-dlp-aria2-owner-v1"
+    # Use an eligible basename so only the directory identity bars removal.
     printf '%s\n' 'foreign replacement must survive active cleanup' \
-        >"${replacement_staging}/foreign-sentinel"
+        >"${replacement_staging}/item-000.download"
 
     chmod 600 -- \
         "${replacement_staging}/.yt-dlp-aria2-owner-v1" \
-        "${replacement_staging}/foreign-sentinel"
+        "${replacement_staging}/item-000.download"
+
+    local replacement_fd
+    exec {replacement_fd}<"${replacement_staging}/item-000.download"
 
     # TERM drives the real engine shutdown/EXIT cleanup path. The worker was
     # synchronized above; no timing window or arbitrary production sleep is
@@ -1578,8 +1646,9 @@ test_mock_engine_private_staging() {
     assert_no_test_processes \
         'private staging replacement left worker processes'
 
-    [[ -f ${replacement_staging}/foreign-sentinel ]] \
-        || fail 'Active cleanup deleted the foreign replacement staging directory.'
+    assert_mock_preserved_media "${replacement_staging}/item-000.download" "${replacement_fd}" \
+        'foreign replacement must survive active cleanup' 'replacement staging'
+    exec {replacement_fd}<&-
     [[ -d ${replacement_original} ]] \
         || fail 'Active cleanup unexpectedly followed the moved original staging.'
 
@@ -1624,12 +1693,7 @@ test_mock_engine_private_staging() {
 
     wait_for_file "${active_file_started}" 10 \
         'private staging sensitive-file replacement worker startup'
-    active_file_staging=''
-    for ((attempt = 0; attempt < 100; attempt++)); do
-        active_file_staging=$(mock_private_metadata_directory)
-        [[ -n ${active_file_staging} ]] && break
-        sleep 0.05
-    done
+    active_file_staging=$(mock_private_metadata_directory) || exit "$?"
     [[ -n ${active_file_staging} && -d ${active_file_staging} ]] \
         || fail 'Sensitive-file replacement staging was not created.'
     active_file_plan="${active_file_staging}/plan.json"
@@ -1641,6 +1705,8 @@ test_mock_engine_private_staging() {
     printf '%s\n' 'foreign allowlisted-name replacement must survive cleanup' \
         >"${active_file_replacement}"
     chmod 600 -- "${active_file_replacement}"
+    local active_plan_fd
+    exec {active_plan_fd}<"${active_file_replacement}"
     mv -Tf -- "${active_file_replacement}" "${active_file_plan}"
     kill -TERM -- "${active_file_pid}" 2>/dev/null \
         || fail 'Unable to terminate sensitive-file replacement worker.'
@@ -1651,19 +1717,22 @@ test_mock_engine_private_staging() {
         'private staging sensitive-file replacement TERM exit status'
     wait_for_file "${active_file_termination_marker}" 10 \
         'private staging sensitive-file replacement receives TERM'
-    assert_file_contains "${active_file_plan}" \
+    assert_mock_preserved_media "${active_file_plan}" "${active_plan_fd}" \
         'foreign allowlisted-name replacement must survive cleanup' \
         'identity-changed private plan replacement'
-    [[ ! -e ${active_file_staging}/cookies.txt &&
-        ! -e ${active_file_staging}/aria2.input &&
-        ! -e ${active_file_staging}/manifest.json ]] \
-        || fail 'Sensitive-file replacement cleanup retained transaction secrets.'
+    exec {active_plan_fd}<&-
+    local removed_metadata
+    for removed_metadata in cookies.txt aria2.input manifest.json; do
+        [[ ! -e ${active_file_staging}/${removed_metadata} && ! -L ${active_file_staging}/${removed_metadata} ]] \
+            || fail 'Sensitive-file replacement cleanup retained transaction secrets.'
+    done
     assert_file_contains "${active_file_log}" \
         'preserving ambiguous private aria2 authentication metadata' \
         'sensitive-file replacement preservation diagnostic'
     assert_no_test_processes \
         'private staging sensitive-file replacement left worker processes'
-    rm -rf -- "${active_file_staging}"
+    # Leave all three metadata cases to the descriptor-anchored root cleanup.
+    # Never recursively remove a path derived from recorded arguments.
     rm -f -- \
         "${active_file_started}" \
         "${active_file_result}" \
@@ -1703,7 +1772,7 @@ test_mock_engine_private_staging() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             "${successful_mutation_diagnostic}" \
             "replaced aria2 ${successful_mutation_name} removal diagnostic"
-        successful_mutation_staging=$(mock_private_metadata_directory)
+        successful_mutation_staging=$(mock_private_metadata_directory) || exit "$?"
         [[ -n ${successful_mutation_staging} ]] || test_error 'Cannot locate the private aria2 staging directory.'
         replacement_status_code=0
         python3 -IB - "${replacement_identities}" "${successful_mutation_staging}" \
@@ -1774,7 +1843,6 @@ PY_REPLACEMENT_IDENTITY
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving ambiguous private aria2 authentication metadata' \
             "replaced aria2 ${successful_mutation_name} preservation diagnostic"
-        rm -rf -- "${successful_mutation_staging}"
         rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm" "${replacement_identities}" \
             "${replacement_identities}.${successful_mutation_file}"
     done
@@ -1858,7 +1926,7 @@ PY_REPLACEMENT_IDENTITY
     [[ -f ${crash_staging}/.yt-dlp-aria2-owner-v1 ]] \
         || fail 'Crash staging ownership marker is missing.'
 
-    crash_metadata=$(mock_private_metadata_directory)
+    mock_private_metadata_directory >/dev/null
     wait_for_worker_registration_cleanup 5 \
         'Crash worker readiness cleanup'
 
@@ -2029,7 +2097,6 @@ PY_OWNED_STAGING_CRASH
 
     rm -rf -- \
         "${crash_staging}" \
-        "${crash_metadata}" \
         "${legacy_exact}" \
         "${ambiguous_marked}" \
         "${invalid_mode}" \
@@ -2331,7 +2398,8 @@ wait_for_download_exit() {
         # The parent delivers TERM after the real native child was reaped,
         # while the caller still has not armed its pending-validation flag.
         [[ ${ARTE_MEDIA_VALIDATION_PENDING} == false && ${ARTE_AV_TRANSFER_ACTIVE} == true ]] || exit 92
-        printf 'reaped\n' >"${fixture_root}/reaped"
+        printf 'reaped\n' >"${fixture_root}/reaped.tmp" || exit 93
+        mv -T -- "${fixture_root}/reaped.tmp" "${fixture_root}/reaped" || exit 93
         while :; do sleep 0.01; done
     fi
     return "${status}"
@@ -2416,13 +2484,15 @@ for name, status in cases.items():
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         try:
+            if process.stdin is None:
+                raise RuntimeError("native signal barrier needs a private input pipe")
             process.stdin.write(source + program)
             process.stdin.close()
             process.stdin = None
             deadline = time.monotonic() + 5
             while not (case / 'reaped').exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert (case / 'reaped').read_text() == 'reaped\n', 'native child did not reach the post-reap signal barrier'
+            assert (case / 'reaped').read_bytes() == b'reaped\n', 'native child did not reach the post-reap signal barrier'
             process.terminate()
             stdout, stderr = process.communicate(timeout=10)
             result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
