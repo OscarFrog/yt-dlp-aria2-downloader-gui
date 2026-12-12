@@ -1790,8 +1790,23 @@ The automated suite checks, among other things:
 - controlled real aria2 Range/no-Range/redirect/error behavior plus
   cancellation and clean restart, with explicit server active-request state
   around the restart/accounting boundary, no premature result-file/global 100%,
-  removal of private aria2 staging/partials, and FFprobe-valid finals; native
+  removal of private aria2 staging/partials, and FFprobe-valid finals. Read
+  exactly one result path inside the expected scenario. Record its output
+  directory device and inode before launch. Require the same non-symlink
+  directory after monitored runs, around the cancellation inventory and
+  when checking a result. These are point-in-time checks. On HTTP 404 and
+  cancellation, require the expected engine status (1 and 143 respectively),
+  no result entry and complete progress records below 100. Cancellation
+  requires a complete partial response of the declared length. After restart,
+  merge the intervals actually flushed by the local server, including only
+  the written prefix of a disconnected response. Require fresh Range data and
+  full coverage without gaps. Server observations do not prove which client
+  received each byte. Native
   yt-dlp `.part` resumption remains available when supported upstream;
+- simulated FFmpeg progress uses a private pipe to confirm worker readiness
+  before publication. The worker accepts a finish request and sends TERM to
+  itself. Require status 143 and collect the bounded monitor separately.
+  The monitor must not inherit the pipe used to request shutdown;
 - managed-runtime operation with Deno outside PATH, bounded lock/network waits,
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact

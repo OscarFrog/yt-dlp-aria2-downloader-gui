@@ -1119,6 +1119,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 helper_path = Path(sys.argv[1])
 manifest_path = Path(sys.argv[2])
@@ -1136,13 +1137,13 @@ def unexpected_publication(*_args):
     raise SystemExit("duplicate staging source reached publication")
 
 
-module.publish_without_overwrite = unexpected_publication
-try:
-    module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
-except module.PlanError as exc:
-    assert "duplicate staging filenames" in str(exc), exc
-else:
-    raise SystemExit("duplicate staging source was accepted")
+with patch.object(module, "publish_without_overwrite", unexpected_publication):
+    try:
+        module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
+    except module.PlanError as exc:
+        assert "duplicate staging filenames" in str(exc), exc
+    else:
+        raise SystemExit("duplicate staging source was accepted")
 
 for item in manifest["items"]:
     try:
@@ -3975,6 +3976,7 @@ import sys
 
 project, case = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('helper', project / 'private-aria2-plan.py')
+assert spec is not None and spec.loader is not None
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 output = case / 'output'
@@ -4027,7 +4029,10 @@ acquire_resource_reservations
 printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
 ''')
     result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30)
-    planned = plan['requested_downloads'][0]['filename']
+    downloads = plan['requested_downloads']
+    assert isinstance(downloads, list) and len(downloads) == 1
+    planned = downloads[0]['filename']
+    assert isinstance(planned, str)
     expected = str(Path(planned).with_suffix('')).replace('%', '%%').replace('$', '%(id&$|$)s') + '.%(ext)s'
     # Keep empty arguments and the terminal NUL, including for non-ASCII paths.
     options = result.stdout.split(b'\0')
@@ -4291,6 +4296,9 @@ exit "${{status}}"
         except (OSError, subprocess.TimeoutExpired) as error:
             failure.add_note(f'GUI rescue failed: {error}')
         for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is None:
+                failure.add_note('a requested GUI pipe was not created')
+                continue
             try:
                 stream.close()
             except OSError as error:
