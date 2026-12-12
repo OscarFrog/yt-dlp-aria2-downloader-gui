@@ -458,7 +458,8 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         self.check_mock_marker_timeouts('YTDLP', branches)
 
     def test_mock_tools_preserve_explicit_refusals_when_reporting_fails(self):
-        commands = {name: self.mock_downloader_command(name) for name in ('ARIA2', 'DENO', 'FFMPEG')}
+        commands = {name: self.mock_downloader_command(name)
+                    for name in ('ARIA2', 'DENO', 'FFMPEG', 'GUI_TIMEOUT', 'YTDLP')}
         plan = self.tmp / 'aria2.input'
         plan.touch()
         cookie = self.tmp / 'cookies.txt'
@@ -476,6 +477,12 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             ('ARIA2', 'pin', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot hold the private aria2 replacement.'),
             ('ARIA2', 'record', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot record the private aria2 replacement identity.'),
             ('DENO', 'locale', ['--version'], 65, 'stdout', b'salida Deno localizada'),
+            ('GUI_TIMEOUT', 'returned-timeout', ['-c', 'exit 124'], 124, 'stderr',
+             b'FAIL: bounded GUI scenario timed out after 5s (status 124).'),
+            ('YTDLP', 'invalid-ext', [], 64, 'stderr',
+             b'Invalid mock YouTube HLS source extension: invalid'),
+            ('YTDLP', 'plan', ['--dump-single-json'], 23, 'stderr',
+             b'Simulated yt-dlp planning failure.'),
             ('FFMPEG', 'injected', ['--fixture'], 29, 'stderr', b'Simulated FFmpeg remux failure.'),
             ('FFMPEG', 'relative', ['relative.mkv'], 64, 'stderr', b'Invalid FFmpeg mock output path: relative.mkv'),
             ('FFMPEG', 'parent', [str(self.tmp / 'absent/out.mkv')], 64, 'stderr',
@@ -492,6 +499,18 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                            MOCK_ARIA2_ARG_LOG=str(self.tmp / 'args'))
                 if case == 'injected':
                     env[f'MOCK_{tool}_EXIT_STATUS'] = str(expected)
+                elif tool == 'GUI_TIMEOUT':
+                    env.update(MOCK_GUI_REAL='/bin/bash', MOCK_GUI_SCENARIO_TIMEOUT_SECONDS='5')
+                elif tool == 'YTDLP':
+                    env.update(YTDLP_NO_PLUGINS='1', MOCK_OUTPUT_DIR=str(self.output),
+                               MOCK_ARG_LOG=str(self.tmp / 'post.args'),
+                               MOCK_POST_CALL_LOG=str(self.tmp / 'post.calls'),
+                               MOCK_PLAN_ARG_LOG=str(self.tmp / 'plan.args'),
+                               MOCK_PLAN_CALL_LOG=str(self.tmp / 'plan.calls'))
+                    if case == 'invalid-ext':
+                        env['MOCK_YOUTUBE_HLS_SOURCE_EXT'] = 'invalid'
+                    else:
+                        env['MOCK_PLAN_EXIT_STATUS'] = '23'
                 nominal = None
                 for sink, handle in (('normal', subprocess.PIPE), ('full', full), ('broken', writer)):
                     with self.subTest(tool=tool, case=case, sink=sink), tempfile.TemporaryFile(dir=self.tmp) as trace:
@@ -756,6 +775,19 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(media.read_bytes(), b'owned media probe fixture')
 
         command = ['bash', '-c', body, 'mock-ffprobe']
+        for selector, pts, override in (('V:0', '12.5', 'MOCK_FFPROBE_VIDEO_TAIL_DTS'),
+                                        ('a:0', '14.5', 'MOCK_FFPROBE_AUDIO_TAIL_DTS')):
+            for specific, expected_dts in (('', '10.25'), ('11.75', '11.75')):
+                with self.subTest(selector=selector, specific=specific):
+                    result = subprocess.run(
+                        [*command, *intervals, '-select_streams', selector, *packets, str(media)],
+                        cwd=self.checkout, capture_output=True, timeout=5, check=False,
+                        env=dict(settings, MOCK_FFPROBE_TAIL_DTS='10.25', **{override: specific}),
+                    )
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual(json.loads(result.stdout), {'packets': [
+                        {'pts_time': pts, 'dts_time': expected_dts, 'duration_time': '0.500000'},
+                    ]})
         for option, status in (('-version', 0), ('--version', 64), ('-VERSION', 64)):
             with self.subTest(version=option):
                 result = subprocess.run([*command, option], cwd=self.checkout,
@@ -1476,30 +1508,55 @@ python3() {
                                  f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
                 self.assertEqual(result.returncode, 2)
 
+    def test_mock_workers_distinguish_int_from_term(self):
+        """Check each worker's exact receipt and exit status under both signals."""
+        # Interrupt the first sleep after the actual traps have been installed.
+        interrupt = 'sleep() { kill -s "$REQUESTED" "$BASHPID"; exit 91; }\n'
+        for tool in ('FFMPEG', 'MV'):
+            bash, option, script, name = self.mock_downloader_command(tool)
+            for requested, status in (('INT', 130), ('TERM', 143)):
+                with self.subTest(tool=tool, signal=requested):
+                    receipt = self.tmp / f'{tool}-{requested}'
+                    env = {'PATH': os.defpath, 'LC_ALL': 'C', 'REQUESTED': requested}
+                    if tool == 'FFMPEG':
+                        env.update(MOCK_LONG_FFMPEG='1',
+                                   MOCK_FFMPEG_TERMINATION_MARKER=str(receipt))
+                    else:
+                        env.update(MOCK_DELAY_PGID_PUBLISH='1',
+                                   MOCK_PGID_DELAY_TERMINATION_MARKER=str(receipt))
+                    result = subprocess.run(
+                        ['/usr/bin/env', '--default-signal=INT', '--default-signal=TERM',
+                         bash, option, interrupt + script, name, 'source', str(self.tmp / 'pgid')],
+                        env=env, cwd=self.checkout, capture_output=True, timeout=5, check=False,
+                    )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (status, b'', b''))
+                    self.assertEqual(receipt.read_bytes(), requested.encode('ascii'))
+
     def test_blocked_zenity_receipt_requires_exact_signal_bytes(self):
         load = (
             'source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
             'source "${SOURCE_ROOT}/tests/lib/mock-signals.sh"\n'
         )
-        check = 'assert_zenity_term_receipt "${OBSERVED_ROOT}" "blocked dialog"'
+        check = 'assert_mock_term_receipt "${OBSERVED_ROOT}" "blocked dialog"'
         for content in (b"TERM", b"HUP", b"INT", b"", b"NOTERM", b"TERM-corrupt", b"TERMTERM", b"TERM\n", b"INT\x00TERM"):
             with self.subTest(content=content):
                 self.observed.write_bytes(content)
                 result = self.shell(load + check)
                 self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
                 self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect mock termination receipt.\n")
         dash = self.checkout / "-"
         for content in (b"TERM", b"INT"):
             with self.subTest(relative_dash=content):
                 dash.write_bytes(content)
-                result = self.shell(load + 'assert_zenity_term_receipt - "blocked dialog"')
+                result = self.shell(load + 'assert_mock_term_receipt - "blocked dialog"')
                 self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
-                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect mock termination receipt.\n")
         self.observed.unlink()
         result = self.shell(load + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: no regular Zenity termination receipt.\n"))
+                         (2, "", "TEST ERROR: blocked dialog: no regular mock termination receipt.\n"))
         self.observed.write_bytes(b"TERM")
         result = self.shell(load + """
 cmp() {
@@ -1509,7 +1566,7 @@ cmp() {
 }
 """ + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 0, cmp 37).\n"))
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare mock termination receipt (printf 0, cmp 37).\n"))
         self.observed.write_bytes(b"")
         result = self.shell(load + """
 set +o pipefail
@@ -1521,7 +1578,7 @@ printf() {
 }
 """ + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 38, cmp 0).\n"))
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare mock termination receipt (printf 38, cmp 0).\n"))
 
     def literal_assertion(self, setting, name, *arguments):
         command = r"""

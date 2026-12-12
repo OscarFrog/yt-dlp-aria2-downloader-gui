@@ -4165,6 +4165,7 @@ test_mock_signal_cli_ffmpeg() {
     assert_equals '143' "${ffmpeg_engine_status}" 'CLI FFmpeg TERM exit status'
     wait_for_file "${ffmpeg_termination_marker}" 10 'CLI FFmpeg receives TERM'
     assert_no_test_processes 'CLI FFmpeg signal forwarding left worker processes'
+    assert_mock_term_receipt "${ffmpeg_termination_marker}" 'CLI FFmpeg worker'
 }
 
 test_mock_signal_gui_session() {
@@ -4183,9 +4184,9 @@ test_mock_signal_gui_session() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
-# The blocked Zenity fixture writes one signal name without a line terminator.
-assert_zenity_term_receipt() {
-    (($# == 2)) || test_error "assert_zenity_term_receipt requires 2 arguments; got $#."
+# Blocking doubles emit one signal name without a line terminator.
+assert_mock_term_receipt() {
+    (($# == 2)) || test_error "assert_mock_term_receipt requires 2 arguments; got $#."
     local receipt=$1 label=$2
     local -a stage_status=()
     local -
@@ -4193,16 +4194,16 @@ assert_zenity_term_receipt() {
 
     # A bare dash is a filename here, while cmp reserves it for its stream.
     [[ ${receipt} != - ]] || receipt=./-
-    [[ -f ${receipt} ]] || test_error "${label}: no regular Zenity termination receipt."
+    [[ -f ${receipt} ]] || test_error "${label}: no regular mock termination receipt."
     if printf '%s' TERM | cmp -s -- - "${receipt}"; then
         return 0
     else
         stage_status=("${PIPESTATUS[@]}")
     fi
     if ((stage_status[0] != 0 || stage_status[1] != 1)); then
-        test_error "${label}: unable to compare Zenity termination receipt (printf ${stage_status[0]}, cmp ${stage_status[1]})."
+        test_error "${label}: unable to compare mock termination receipt (printf ${stage_status[0]}, cmp ${stage_status[1]})."
     fi
-    fail "${label}: incorrect Zenity termination receipt."
+    fail "${label}: incorrect mock termination receipt."
 }
 
 test_mock_signal_gui_blocked_entry() {
@@ -4247,7 +4248,7 @@ test_mock_signal_gui_blocked_entry() {
         || fail "Blocked-entry TERM handling took ${elapsed_milliseconds}ms."
     wait_for_file "${zenity_termination_marker}" 5 \
         'blocked-entry Zenity receives TERM'
-    assert_zenity_term_receipt "${zenity_termination_marker}" \
+    assert_mock_term_receipt "${zenity_termination_marker}" \
         'blocked-entry Zenity termination signal'
     assert_directory_empty "${signal_tmpdir}" \
         'blocked-entry cleanup left private temporary state'
@@ -4301,7 +4302,7 @@ test_mock_signal_gui_zenity_diagnostic_cleanup() {
             "Zenity diagnostic ${diagnostic_mode} TERM status"
         wait_for_file "${zenity_termination_marker}" 5 \
             "Zenity diagnostic ${diagnostic_mode} receives TERM"
-        assert_zenity_term_receipt "${zenity_termination_marker}" \
+        assert_mock_term_receipt "${zenity_termination_marker}" \
             "Zenity diagnostic ${diagnostic_mode} termination signal"
         assert_directory_empty "${signal_tmpdir}" \
             "Zenity diagnostic ${diagnostic_mode} cleanup left temporary state"
@@ -4723,7 +4724,7 @@ test_mock_signal_gui_blocked_progress() {
             "blocked-progress ${signal_name} worker receives TERM"
         wait_for_file "${zenity_termination_marker}" 5 \
             "blocked-progress ${signal_name} Zenity receives TERM"
-        assert_zenity_term_receipt "${zenity_termination_marker}" \
+        assert_mock_term_receipt "${zenity_termination_marker}" \
             "blocked-progress ${signal_name} Zenity termination signal"
         assert_directory_empty "${signal_tmpdir}" \
             "blocked-progress ${signal_name} cleanup left temporary state"
@@ -4878,6 +4879,7 @@ EOF_CANCEL_SIGPIPE_MONITOR
             "${GUI_UNDER_TEST}"
         wait_for_file "${pgid_delay_marker}" 10 'delayed PGID worker receives TERM'
         assert_no_test_processes 'delayed-PGID cancellation left worker processes'
+        assert_mock_term_receipt "${pgid_delay_marker}" 'delayed PGID worker'
     else
         printf '%s\n' 'Mock scenario: delayed-pgid-publication (skipped: procfs child visibility unavailable)'
     fi

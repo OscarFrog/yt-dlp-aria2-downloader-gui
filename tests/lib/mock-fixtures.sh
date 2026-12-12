@@ -154,8 +154,8 @@ timeout --foreground --signal=TERM --kill-after=2s \
 
 case ${status} in
     124 | 137)
-        printf 'FAIL: bounded GUI scenario timed out after %ss (status %d).\n' \
-            "${MOCK_GUI_SCENARIO_TIMEOUT_SECONDS}" "${status}" >&2
+        (printf 'FAIL: bounded GUI scenario timed out after %ss (status %d).\n' \
+            "${MOCK_GUI_SCENARIO_TIMEOUT_SECONDS}" "${status}" >&2) || :
         ;;
     *) ;;
 esac
@@ -551,8 +551,8 @@ youtube_hls_source_ext=${MOCK_YOUTUBE_HLS_SOURCE_EXT:-mp4}
 case ${youtube_hls_source_ext} in
     mp4 | mkv) ;;
     *)
-        printf 'Invalid mock YouTube HLS source extension: %s\n' \
-            "${youtube_hls_source_ext}" >&2
+        (printf 'Invalid mock YouTube HLS source extension: %s\n' \
+            "${youtube_hls_source_ext}" >&2) || :
         exit 64
         ;;
 esac
@@ -574,10 +574,10 @@ if [[ ${dump_single_json} == true ]]; then
     if [[ ${MOCK_PLAN_EXIT_STATUS:-0} != 0 ]]; then
         if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
             forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
-            printf 'Simulated %s extractor failure.\n' \
-                "${forbidden_source_name}" >&2
+            (printf 'Simulated %s extractor failure.\n' \
+                "${forbidden_source_name}" >&2) || :
         fi
-        printf 'Simulated yt-dlp planning failure.\n' >&2
+        (printf 'Simulated yt-dlp planning failure.\n' >&2) || :
         exit "${MOCK_PLAN_EXIT_STATUS}"
     fi
 
@@ -847,22 +847,22 @@ if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} != 0 ]]; then
             'https://example.invalid/private?token=UNSANITIZED_DIAGNOSTIC_SECRET'
     fi
     if [[ ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
-        printf '%s\n' \
+        (printf '%s\n' \
             'ERROR: [generic] GUI_PRIVATE_GENERIC: unexpected diagnostic' \
             'ERROR: Unsupported URL: https://example.invalid/?token=GUI_PRIVATE_URL&key=GUI_PRIVATE_KEY' \
-            'ERROR: HTTP Error 403: GUI_PRIVATE_REASON' >&2
+            'ERROR: HTTP Error 403: GUI_PRIVATE_REASON' >&2) || :
     fi
-    printf 'Simulated yt-dlp failure.\n' >&2
+    (printf 'Simulated yt-dlp failure.\n' >&2) || :
     exit "${MOCK_YTDLP_EXIT_STATUS}"
 fi
 
 if [[ ${MOCK_ENFORCE_NO_OVERWRITE:-0} == 1 && -e ${output_path} ]]; then
     if [[ ${no_overwrites} != true || ${no_post_overwrites} != true ]]; then
-        printf 'The wrapper omitted an explicit no-overwrite policy.\n' >&2
+        (printf 'The wrapper omitted an explicit no-overwrite policy.\n' >&2) || :
         : >"${output_path}"
         exit 68
     fi
-    printf 'Simulated refusal to overwrite an existing final media file.\n' >&2
+    (printf 'Simulated refusal to overwrite an existing final media file.\n' >&2) || :
     exit 1
 fi
 if [[ ${MOCK_RESULT_TARGET_MISSING:-0} == 1 ]]; then
@@ -886,8 +886,8 @@ if [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
         result_record_path=$(readlink -- "${result_file}")
         if [[ ${result_record_path##*/} != .yt-dlp-result.* &&
             ${result_record_path##*/} != .yt-dlp-path.* ]]; then
-            printf 'Unexpected private result-record target: %s\n' \
-                "${result_record_path}" >&2
+            (printf 'Unexpected private result-record target: %s\n' \
+                "${result_record_path}" >&2) || :
             exit 70
         fi
         result_record_backup="${result_record_path}.authenticated-backup"
@@ -1174,7 +1174,8 @@ if [[ -n ${MOCK_FFMPEG_ARG_LOG:-} ]]; then
     printf '%s\0' "$@" >"${MOCK_FFMPEG_ARG_LOG}"
 fi
 if [[ ${MOCK_LONG_FFMPEG:-0} == 1 ]]; then
-    trap 'printf terminated >"${MOCK_FFMPEG_TERMINATION_MARKER:?}"; exit 143' TERM INT
+    trap 'printf TERM >"${MOCK_FFMPEG_TERMINATION_MARKER:?}" || :; exit 143' TERM
+    trap 'printf INT >"${MOCK_FFMPEG_TERMINATION_MARKER:?}" || :; exit 130' INT
     sleep "${MOCK_FFMPEG_START_JITTER_SECONDS:-0}"
     if [[ -n ${MOCK_FFMPEG_STARTED_MARKER:-} ]]; then
         printf started >"${MOCK_FFMPEG_STARTED_MARKER}"
@@ -1445,25 +1446,25 @@ if [[ ${tail_probe} == true ]]; then
         exit 0
     fi
     tail_pts=${MOCK_FFPROBE_TAIL_PTS:-119.500000}
-    tail_dts=${MOCK_FFPROBE_TAIL_DTS:-${tail_pts}}
+    tail_dts=${MOCK_FFPROBE_TAIL_DTS:-}
     tail_duration=${MOCK_FFPROBE_TAIL_DURATION:-0.500000}
 
     case ${selector} in
         V:0)
             tail_pts=${MOCK_FFPROBE_VIDEO_TAIL_PTS:-${tail_pts}}
-            tail_dts=${MOCK_FFPROBE_VIDEO_TAIL_DTS:-${tail_pts}}
+            tail_dts=${MOCK_FFPROBE_VIDEO_TAIL_DTS:-${tail_dts}}
             tail_duration=${MOCK_FFPROBE_VIDEO_TAIL_DURATION:-${tail_duration}}
             ;;
         a:0)
             tail_pts=${MOCK_FFPROBE_AUDIO_TAIL_PTS:-${tail_pts}}
-            tail_dts=${MOCK_FFPROBE_AUDIO_TAIL_DTS:-${tail_pts}}
+            tail_dts=${MOCK_FFPROBE_AUDIO_TAIL_DTS:-${tail_dts}}
             tail_duration=${MOCK_FFPROBE_AUDIO_TAIL_DURATION:-${tail_duration}}
             ;;
         *) ;;
     esac
 
     printf '{"packets":[{"pts_time":"%s","dts_time":"%s","duration_time":"%s"}]}\n' \
-        "${tail_pts}" "${tail_dts}" "${tail_duration}"
+        "${tail_pts}" "${tail_dts:-${tail_pts}}" "${tail_duration}"
     exit 0
 fi
 if [[ ${duration_probe} == true ]]; then
@@ -1592,7 +1593,8 @@ destination=${!#}
 source_path=${@: -2:1}
 if [[ (${destination} == */pgid || ${destination##*/} == .worker-pgid.*) &&
     ${MOCK_DELAY_PGID_PUBLISH:-0} == 1 ]]; then
-    trap 'printf terminated >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}"; exit 143' TERM INT
+    trap 'printf TERM >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}" || :; exit 143' TERM
+    trap 'printf INT >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}" || :; exit 130' INT
     if [[ -n ${MOCK_PGID_DELAY_STARTED_MARKER:-} ]]; then
         # Both foreground-group readers consume the PID on first sight.
         # Bypass this double only for the private readiness record.

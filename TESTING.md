@@ -1234,6 +1234,18 @@ The delayed mv fixture publishes its own PID with a same-directory rename
 before waiting for the release marker or delay. The worker's actual PGID
 publication stays blocked during that wait.
 
+For the blocked FFmpeg, delayed mv and Zenity TERM cases the receipt must
+contain exactly the four ASCII bytes of the signal name. The FFmpeg and mv
+doubles record INT separately and exit 130 for INT or 143 for TERM. A missing
+or empty receipt cannot establish delivery. Check their actual traps with
+the fixture safety suite. A failed write of a refusal diagnostic to stderr
+must preserve the selected exit status in the command doubles and GUI
+timeout wrapper. Required test data on stdout, including injected URLs
+and log-boundary payloads, must still be written successfully.
+For FFprobe tail packets use the selected stream's explicit DTS, then a
+generic DTS, then that stream's effective PTS. Empty overrides select the
+next fallback. These are decimal strings in seconds.
+
 Mock process observation uses an exact inherited fixture token plus observed
 ancestry, including exec/new-session orphans without path arguments. Known
 identities with unreadable procfs attributes remain indeterminate and fail the
