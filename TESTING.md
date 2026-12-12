@@ -1162,6 +1162,11 @@ record before renaming it into place in the private root. The first sighting
 of the file allows an immediate read. It does not prove that the parent has
 exited or that a subsequent signal reached the descendant.
 
+The foreground-group tests also read a PID as soon as the marker appears.
+The delayed mv fixture publishes its own PID with a same-directory rename
+before waiting for the release marker or delay. The worker's actual PGID
+publication stays blocked during that wait.
+
 Mock process observation uses an exact inherited fixture token plus observed
 ancestry, including exec/new-session orphans without path arguments. Known
 identities with unreadable procfs attributes remain indeterminate and fail the

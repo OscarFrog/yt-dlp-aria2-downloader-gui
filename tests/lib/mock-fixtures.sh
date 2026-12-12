@@ -1594,7 +1594,11 @@ if [[ (${destination} == */pgid || ${destination##*/} == .worker-pgid.*) &&
     ${MOCK_DELAY_PGID_PUBLISH:-0} == 1 ]]; then
     trap 'printf terminated >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}"; exit 143' TERM INT
     if [[ -n ${MOCK_PGID_DELAY_STARTED_MARKER:-} ]]; then
-        printf '%s\n' "$$" >"${MOCK_PGID_DELAY_STARTED_MARKER}"
+        # Both foreground-group readers consume the PID on first sight.
+        # Bypass this double only for the private readiness record.
+        pending_marker=$(mktemp -- "${MOCK_PGID_DELAY_STARTED_MARKER}.XXXXXXXX")
+        printf '%s\n' "$$" >"${pending_marker}"
+        "${REAL_MV:?}" -T -- "${pending_marker}" "${MOCK_PGID_DELAY_STARTED_MARKER}"
     fi
     if [[ -n ${MOCK_PGID_DELAY_CONTINUE_MARKER:-} ]]; then
         for ((attempt = 0; attempt < 100; attempt++)); do

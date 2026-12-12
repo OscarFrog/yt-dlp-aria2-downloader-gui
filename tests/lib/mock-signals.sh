@@ -4002,7 +4002,8 @@ test_mock_signal_cli_foreground_group_registration() {
         engine_pid=$!
         wait_for_file "${started_marker}" 10 \
             "foreground-group ${signal_name} registration barrier"
-        IFS= read -r marker_pid <"${started_marker}"
+        IFS= read -r marker_pid <"${started_marker}" \
+            || fail "Cannot read the foreground-group ${signal_name} marker PID."
         [[ ${marker_pid} =~ ^[1-9][0-9]*$ ]] \
             || fail "Invalid foreground-group marker PID: ${marker_pid}"
         process_fields=$(ps -o pgid=,sid= -p "${marker_pid}") \
@@ -4556,7 +4557,8 @@ test_mock_signal_gui_foreground_group_registration() {
             "GUI foreground-group ${signal_name} PID publication"
         wait_for_file "${started_marker}" 10 \
             "GUI foreground-group ${signal_name} worker barrier"
-        IFS= read -r marker_pid <"${started_marker}"
+        IFS= read -r marker_pid <"${started_marker}" \
+            || fail "Cannot read the GUI foreground-group ${signal_name} marker PID."
         [[ ${marker_pid} =~ ^[1-9][0-9]*$ ]] \
             || fail "Invalid GUI foreground-group marker PID: ${marker_pid}"
         process_fields=$(ps -o pgid=,sid= -p "${marker_pid}") \
