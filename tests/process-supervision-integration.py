@@ -1821,6 +1821,11 @@ if [[ $# == 5 && $1 == -I && $2 == -B && $3 == - && ${4%/*} == "$TMPDIR" ]]; the
             initial-missing) /usr/bin/rmdir -- "$4"; printf '%s\\n' removed-before-inspection >>"$EVENTS" ;;
             invalid-admission) printf '%s\\n' injected-absence >>"$EVENTS"; printf '%s\\n' absent; exit 0 ;;
         esac
+    elif [[ $phase == before ]]; then
+        printf '%s' "$5" >"$ROOT_PATH.identity"
+    else
+        # A simulated final refusal must not conceal a different observation request.
+        [[ -n $5 && $4 == "$(<"$ROOT_PATH.initial")" && $5 == "$(<"$ROOT_PATH.identity")" ]] || exit 94
     fi
     if [[ $phase == after && $REMOVAL == unobservable ]]; then
         printf '%s\\n' 'controlled directory observation refusal' >&2
@@ -1862,15 +1867,17 @@ esac
                            'EVENTS': str(events), 'ROOT_PATH': str(receipt),
                            'BODY_STATUS': str(result), 'REMOVAL': mode}
                     answer = subprocess.run(['/usr/bin/bash', str(script)], env=env, capture_output=True, timeout=5)
-                    target = Path(os.fsdecode((root / 'root-path.initial').read_bytes()))
+                    initial = (root / 'root-path.initial').read_bytes()
+                    target = Path(os.fsdecode(initial))
+                    self.assertEqual(os.fsencode(target), initial)
                     refused_admission = {'initial-missing': 'removed-before-inspection', 'invalid-admission': 'injected-absence'}
                     if mode in refused_admission:
                         expected_events = ['admit', refused_admission[mode]]
-                        self.assertFalse(receipt.exists())
+                        self.assertNotIn(receipt, root.iterdir())
                     else:
                         expected_events = ['admit', 'worker', 'before', 'remove'] + ([] if mode == 'refused' else ['after'])
-                        self.assertEqual(os.fsdecode(receipt.read_bytes()), str(target))
-                    self.assertEqual(events.read_text(encoding='ascii').splitlines(), expected_events)
+                        self.assertEqual(receipt.read_bytes(), initial)
+                    self.assertEqual(events.read_bytes(), ('\n'.join(expected_events) + '\n').encode('ascii'))
                     self.assertEqual(target.parent, scratch)
                     self.assertEqual(list(scratch.iterdir()), [] if mode in ('clean', 'initial-missing') else [target])
                     self.assertEqual(answer.returncode, result if result else 0 if mode == 'clean' else 70)
