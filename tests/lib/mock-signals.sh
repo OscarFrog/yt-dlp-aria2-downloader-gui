@@ -226,8 +226,8 @@ EOF_CLEANUP_QUIESCENCE
 test_mock_signal_unbound_directory_registration() {
     local source_copy="${TEST_ROOT}/download-video-unbound-directory-source.sh"
     local harness_path="${TEST_ROOT}/download-video-unbound-directory-harness.sh"
-    local resource case_root expected_status created_path
-    local -a deleted_replacements=()
+    local resource case_root expected_status expected_error parent prefix receipt_status
+    local -a changed_replacements=() matches=()
 
     write_mock_signal_functions download-video.sh >"${source_copy}"
     cat >"${harness_path}" <<'EOF_UNBOUND_DIRECTORY_HARNESS'
@@ -308,23 +308,61 @@ EOF_UNBOUND_DIRECTORY_HARNESS
         case_root="${TEST_ROOT}/unbound-directory-${resource}"
         mkdir -m 0700 -- "${case_root}"
         expected_status=73
-        [[ ${resource} != staging ]] || expected_status=13
+        prefix=.yt-dlp-aria2
+        case ${resource} in
+            metadata)
+                parent="${case_root}/lock"
+                expected_error='unable to authenticate the local private metadata directory.'
+                ;;
+            workspace)
+                parent="${case_root}/media-root"
+                prefix=.media-work
+                expected_error='unable to authenticate the local media workspace.'
+                ;;
+            staging)
+                parent="${case_root}/output"
+                expected_status=13
+                expected_error='unable to identify the private aria2 staging directory.'
+                ;;
+            *) test_error 'Unexpected unbound directory resource.' ;;
+        esac
         printf 'Mock scenario: unbound-directory-%s\n' "${resource}"
         assert_status "${expected_status}" \
             "${resource} acquisition rejects mismatched descriptor and pathname" \
             timeout 10 bash "${harness_path}" "${source_copy}" "${case_root}" \
             "${resource}" "${PROJECT_DIR}/private-aria2-plan.py"
-        IFS= read -r created_path <"${case_root}/created-path"
-        if [[ ! -f ${created_path}/plan.json ]] \
-            || [[ $(<"${created_path}/plan.json") != 'foreign replacement must survive' ]]; then
-            printf 'Observed deletion of unbound %s replacement during cleanup.\n' "${resource}" >&2
-            deleted_replacements+=("${resource}")
+        assert_text_contains $'\n'"${ASSERT_OUTPUT}"$'\n' $'\n'"Error: ${expected_error}"$'\n' \
+            "${resource} acquisition reported its identity mismatch"
+        [[ -d ${case_root} && ! -L ${case_root} ]] || fail "Missing or redirected ${resource} case root."
+        [[ -d ${case_root}/original-directory && ! -L ${case_root}/original-directory ]] \
+            || fail "The original ${resource} descriptor's directory was removed or redirected."
+
+        # Discover the replacement under the fixture parent before trusting the
+        # injection receipt. Keep collecting content failures across resources.
+        [[ -d ${parent} && ! -L ${parent} ]] || fail "Missing or redirected ${resource} parent."
+        matches=("${parent}"/"${prefix}".????????)
+        receipt_status=1
+        if [[ ${#matches[@]} == 1 && -d ${matches[0]} && ! -L ${matches[0]} ]]; then
+            assert_mock_receipt "${case_root}/created-path" "${matches[0]}" \
+                "${resource} created path"
+            if [[ -f ${matches[0]}/plan.json && ! -L ${matches[0]}/plan.json ]]; then
+                receipt_status=0
+                # shellcheck disable=SC2310 # Capture the assertion's explicit verdict for aggregation.
+                (assert_mock_receipt "${matches[0]}/plan.json" 'foreign replacement must survive' \
+                    "${resource} replacement contents") || receipt_status=$?
+            fi
         fi
-        [[ -d ${case_root}/original-directory ]] \
-            || fail "The original ${resource} descriptor's directory was removed."
+        case ${receipt_status} in
+            0) ;;
+            1)
+                (printf 'FAIL: Missing or changed unbound %s replacement.\n' "${resource}") >&2 || :
+                changed_replacements+=("${resource}")
+                ;;
+            *) exit "${receipt_status}" ;;
+        esac
     done
-    ((${#deleted_replacements[@]} == 0)) \
-        || fail "Failed acquisition deleted unbound replacement directories: ${deleted_replacements[*]}"
+    ((${#changed_replacements[@]} == 0)) \
+        || fail "Missing or changed unbound replacement directories: ${changed_replacements[*]}"
 }
 
 test_mock_signal_private_media_registration() {

@@ -1963,7 +1963,12 @@ The automated suite checks, among other things:
   and marker registration, with authenticated cleanup before transport starts
   and conservative preservation after acquisition failures or replacement;
   directory replacement between descriptor open and path-identity capture must
-  not grant deletion authority for metadata, media workspaces or aria2 staging;
+  not grant deletion authority for metadata, media workspaces or aria2 staging.
+  Require the specific identity error and status, a non-symlink directory
+  at the original-directory path, exactly one matching replacement under
+  the expected parent and an exact created-path receipt. Its regular,
+  non-symlink plan must retain the original bytes, including the final LF.
+  Report a missing or changed replacement before the next case can fail;
 - preservation of active temporary files and the original requested exit status
   when bounded worker shutdown cannot be confirmed; after admission the engine
   stays alive holding historical and fine reservation FDs until consumers stop,
