@@ -19,6 +19,24 @@ declare -g \
 # share its PROJECT_DIR, private TEST_ROOT paths, command doubles and assertions;
 # invocation remains under the entry point's options, traps and group dispatch.
 
+# Require exactly one comparison on the current producer invocation. A
+# missing observer, an unreadable input and a mismatch all fail closed.
+assert_result_input_observed() {
+    local receipt="${MOCK_POST_CALL_LOG}.comparison"
+    local -a comparison
+    [[ -f ${receipt} && ! -L ${receipt} ]] || test_error 'Missing initial result record receipt.'
+    if printf '0\n' | cmp -s -- - "${receipt}"; then
+        return 0
+    else
+        comparison=("${PIPESTATUS[@]}")
+    fi
+    # Only a clean inequality permits another read to classify the mismatch.
+    if ((comparison[0] == 0 && comparison[1] == 1)) && printf '1\n' | cmp -s -- - "${receipt}"; then
+        fail 'Mismatched initial result record.'
+    fi
+    test_error 'Cannot verify initial result record receipt.'
+}
+
 # The engine publishes exactly its normalized filesystem path and one LF.
 # The audio scenario also supplies the private receipt from its structural probe.
 assert_mock_result_path() {
@@ -401,12 +419,16 @@ test_mock_engine_audio_downloads() {
 
     prepare_argument_log 'result-path-normalization'
     normalized_result_file="${TEST_ROOT}/normalized-result.txt"
+    printf '%s\n' "${OUTPUT_DIR}/stale-result.webm" "${OUTPUT_DIR}/Mock media [abc123].webm" \
+        >"${MOCK_POST_CALL_LOG}.expected"
+    : >"${MOCK_POST_CALL_LOG}.comparison"
     assert_status 0 'result path record is normalized to one valid line' \
         env MOCK_PREPEND_STALE_RESULT=1 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${normalized_result_file}" \
         -- 'https://example.com/watch?v=result-normalization'
+    assert_result_input_observed
     assert_mock_result_path "${normalized_result_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" 'normalized result path content'
 
@@ -1368,6 +1390,8 @@ test_mock_engine_failure_paths() {
 
     atomic_result_file="${TEST_ROOT}/atomic-result.txt"
     prepare_argument_log 'atomic-result-failure'
+    printf '%s\n' "${OUTPUT_DIR}/Mock media [abc123].webm" >"${MOCK_POST_CALL_LOG}.expected"
+    : >"${MOCK_POST_CALL_LOG}.comparison"
     assert_status 7 'failed engine run does not publish a result path' \
         env MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=7 \
@@ -1376,7 +1400,8 @@ test_mock_engine_failure_paths() {
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${atomic_result_file}" \
         -- 'https://example.com/watch?v=atomic-result'
-    [[ ! -e ${atomic_result_file} ]] \
+    assert_result_input_observed
+    [[ ! -e ${atomic_result_file} && ! -L ${atomic_result_file} ]] \
         || fail 'A failed engine run published a stale or partial result file.'
 
     result_hardlink_fallback_file="${TEST_ROOT}/result-hardlink-fallback.txt"

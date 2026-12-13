@@ -478,6 +478,16 @@ fi
 : "${MOCK_POST_CALL_LOG:?}"
 : "${MOCK_PLAN_CALL_LOG:?}"
 
+# Observe the producer's actual record before the engine can normalize or
+# discard it. Never copy a path supplied by the engine into a diagnostic.
+witness_result_input() {
+    local status=0
+    cmp -s -- "${MOCK_POST_CALL_LOG}.expected" "$1" || status=$?
+    # The parent requires the receipt even for a failed download. An observer
+    # error must not replace the producer's intended exit status.
+    printf '%s\n' "${status}" >>"${MOCK_POST_CALL_LOG}.comparison" || :
+}
+
 if [[ -n ${MOCK_OUTPUT_DIR:-} ]]; then
     output_previous=''
     for output_argument in "$@"; do
@@ -835,6 +845,7 @@ fi
 if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} != 0 ]]; then
     if [[ ${MOCK_WRITE_RESULT_BEFORE_FAILURE:-0} == 1 && -n ${result_file} ]]; then
         printf '%s\n' "${output_path}" >> "${result_file}"
+        witness_result_input "${result_file}"
     fi
     if [[ ${MOCK_BOUNDARY_LOG:-0} == 1 ]]; then
         boundary_padding=$(head -c 65536 -- /dev/zero | tr '\0' X)
@@ -959,6 +970,9 @@ elif [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
         printf '%s\n' "${MOCK_OUTPUT_DIR}/stale-result.webm" >>"${result_file}"
     fi
     printf '%s\n' "${output_path}" >>"${result_file}"
+    if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then
+        witness_result_input "${result_file}"
+    fi
 fi
 EOF_YTDLP
     chmod +x "${MOCK_BIN}/yt-dlp"

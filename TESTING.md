@@ -1516,6 +1516,9 @@ The automated suite checks, among other things:
   including consumers that closed all inherited lock descriptors;
 - aria2 diagnostic filters drain the producer's final cancellation message
   before closing, while unexpected redaction failures remain fatal;
+- the result normalization and failed-transfer mocks compare the original
+  record byte for byte before the engine can rewrite or discard it. Require
+  one successful comparison as well as the final path or its absence;
 - the mock plan failure requires the exact private extractor line at the
   yt-dlp filter input, two complete withheld diagnostics, the planning context
   and status 1. The test-only filter emits a constant receipt immediately
