@@ -1886,19 +1886,34 @@ test_mock_gui_input_validation() {
 test_mock_gui_arte_selection() {
     python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_ARTE_SELECTION'
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+from typing import TypedDict
 
 project = Path(sys.argv[1])
 source = (project / 'download-video-gui.sh').read_text(encoding='utf-8')
 entrypoint = 'main "$@"\n'
 if not source.endswith(entrypoint):
     raise AssertionError('GUI entrypoint changed')
-catalogue = {
+
+
+class FixtureCatalogue(TypedDict):
+    """Public test data, including the deliberately invalid integer subtitle ID."""
+
+    version: int
+    id: str
+    policy: str
+    audio: list[dict[str, str | bool]]
+    subtitles: list[dict[str, str | bool | int]]
+
+
+catalogue: FixtureCatalogue = {
     'version': 1, 'id': 'a' * 64, 'policy': 'arte-no-hearing-impaired-v1',
     'audio': [
         {'id': 'ja', 'label': 'Japanese — original', 'language': 'ja', 'role': 'main', 'original': True},
@@ -1918,9 +1933,9 @@ from pathlib import Path
 import sys
 
 root = Path(os.environ['ARTE_GUI_CASE'])
-config = json.loads((root / 'case.json').read_text())
+config = json.loads((root / 'case.json').read_text(encoding='utf-8'))
 args = sys.argv[1:]
-with (root / 'dialogs.jsonl').open('a') as output:
+with (root / 'dialogs.jsonl').open('a', encoding='utf-8') as output:
     output.write(json.dumps(args) + '\n')
 text = next((x[7:] for x in args if x.startswith('--text=')), '')
 if '--progress' in args:
@@ -1945,16 +1960,19 @@ if '--radiolist' in args or '--question' in args or any(x.startswith('--extra-bu
 if '--ok-label=Continue' not in args or '--cancel-label=Cancel' not in args:
     raise AssertionError('track checklist controls changed')
 target = Path(os.environ.get('ARTE_GUI_ACTIVE_SELECTION', str(root / 'session' / 'selection.json')))
-if target.exists():
+try:
+    target.lstat()
+except FileNotFoundError:
+    pass
+else:
     raise AssertionError('engine released before the second checklist was accepted')
 state = root / 'session' / 'arte-selection-confirmation.json'
-with (root / 'states.jsonl').open('a') as output:
-    output.write(json.dumps({'stage': stage, 'selection': json.loads(state.read_text())}) + '\n')
+selection = json.loads(state.read_bytes())
 counts_path = root / 'counts.json'
-counts = json.loads(counts_path.read_text()) if counts_path.exists() else {}
+counts = json.loads(counts_path.read_bytes()) if counts_path.exists() else {}
 occurrence = counts.get(stage, 0)
 counts[stage] = occurrence + 1
-counts_path.write_text(json.dumps(counts))
+counts_path.write_text(json.dumps(counts), encoding='utf-8')
 # GTK's highlighted row does not belong to the checkbox result. Only TRUE
 # rows are checked; a highlight-only control must preserve this exact output.
 selected = [args[index + 1] for index, value in enumerate(args[:-2]) if value == 'TRUE']
@@ -1963,14 +1981,21 @@ if isinstance(answer, list):
     answer = answer[min(occurrence, len(answer) - 1)]
 cancel = config.get('cancel')
 if cancel == stage or cancel == {'stage': stage, 'occurrence': occurrence + 1}:
-    sys.exit(1)
-print(answer)
-status = config.get('statuses', {}).get(stage, 0)
-if isinstance(status, list):
-    status = status[min(occurrence, len(status) - 1)]
+    answer, status = None, 1
+else:
+    print(answer, flush=True)
+    status = config.get('statuses', {}).get(stage, 0)
+    if isinstance(status, list):
+        status = status[min(occurrence, len(status) - 1)]
+# An unhandled exception also exits with 1. Only a completed action can
+# establish cancellation, including a retry after a conflicting choice.
+with (root / 'states.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps({'stage': stage, 'selection': selection, 'occurrence': occurrence + 1,
+                             'answer': answer, 'status': status}) + '\n')
 sys.exit(status)
 '''
 fixture = r'''
+# shellcheck source=download-video-gui.sh
 source "$1"
 TEMP_DIR="$2/session"
 RUNTIME_TMPDIR="$2"
@@ -1980,6 +2005,8 @@ ARTE_SELECTION_FILE="${TEMP_DIR}/selection.json"
 LOG_FILE="${TEMP_DIR}/live.log"
 export ARTE_GUI_ACTIVE_SELECTION="${ARTE_SELECTION_FILE}"
 wait_for_arte_catalogue() { :; }
+# A mock traceback after recording the action must not look like Cancel.
+trap 'if [[ -n ${ZENITY_ERROR:-} ]]; then echo "Unexpected Zenity diagnostic" >&2; fi' EXIT
 show_error() { printf '%s\n' "$1" >&2; }
 show_error_with_log() { printf '%s\n' "$1" "$2" >&2; }
 select_arte_tracks
@@ -1993,6 +2020,16 @@ fi
 with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as temporary:
     root = Path(temporary)
     functions = root / 'functions.sh'
+    # The validator reports the same error on failed input and on invalid IDs.
+    # Observe the bytes only after its own read succeeds in this private copy.
+    READ_CHOICE = '        answer = read_private(sys.argv[5])\n'
+    if source.count(READ_CHOICE) != 1:
+        raise AssertionError('track choice read changed')
+    source = source.replace(READ_CHOICE, READ_CHOICE + '''
+        if kind == os.environ.get('ARTE_GUI_PROBE'):
+            import hashlib
+            print('Choice read:', hashlib.sha256(answer.encode('utf-8')).hexdigest(), file=sys.stderr)
+''')
     functions.write_text(source[:-len(entrypoint)], encoding='utf-8')
     binary = root / 'bin'
     binary.mkdir()
@@ -2006,7 +2043,72 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         return {args[index + 1]: (value == 'TRUE', args[index + 2])
                 for index, value in enumerate(args[:-2]) if value in ('TRUE', 'FALSE')}
 
+    def verify_actions(case_id, settings, requests, receipts, exit_code):
+        """Check completed actions independently of dialog creation and Bash status."""
+        count = len(requests)
+        stages = {0: (), 1: ('audio',), 2: ('audio', 'subtitles'),
+                  3: ('audio', 'subtitles', 'subtitles'), 4: ('audio', 'subtitles') * 2}[count]
+        if len(receipts) != count:
+            raise AssertionError(case_id + ': missing action or unexpected receipt')
+        for index, (stage, args, action) in enumerate(zip(stages, requests, receipts, strict=True)):
+            occurrence = stages[:index + 1].count(stage)
+            status = {130: 1, 1: 5}.get(exit_code, 0) if index + 1 == count else 0
+            if (action['stage'], action['occurrence'], action['status']) != (
+                    stage, occurrence, status):
+                raise AssertionError(case_id + ': wrong dialog verdict')
+            response = settings.get(stage)
+            if isinstance(response, list):
+                response = response[occurrence - 1]
+            if status == 1 and 'cancel' in settings:
+                response = None
+            elif response is None:
+                rows = checklist(args)
+                response = '|'.join(key for key, (checked, _) in rows.items() if checked)
+            if action['answer'] != response:
+                raise AssertionError(case_id + ': wrong dialog response')
+
+    def verify_refusal(case_id, exit_code, stderr, directory, choice):
+        """Distinguish a deliberate refusal from another failure with the same exit code."""
+        lines = []
+        if exit_code == 1:
+            lines = ['The track selection dialog failed.']
+        elif exit_code == 65:
+            if case_id == 'empty-audio':
+                lines = ['Select at least one audio track.']
+            elif case_id.startswith('invalid-public-'):
+                reason = ('Hearing-impaired tracks are excluded; analyse and select again'
+                          if case_id.startswith('invalid-public-role-')
+                          else 'Catalogue has invalid track identifiers')
+                diagnostic = f'[TRACK_SELECTION] {reason}\n'.encode('utf-8')
+                if (directory / 'live.log').read_bytes() != diagnostic:
+                    raise AssertionError(case_id + ': wrong private catalogue refusal')
+                lines = ['Track selection failed',
+                         'A requested track is unavailable or the selection is no longer '
+                         'valid. Analyze the programme again and choose available tracks.']
+            else:
+                kind = 'audio' if case_id.startswith('invalid-audio-') else 'subtitle'
+                digest = hashlib.sha256(choice.encode('utf-8')).hexdigest()
+                if not stderr.startswith(f'Choice read: {digest}\n'):
+                    raise AssertionError(case_id + ': missing or invalid validation evidence')
+                stderr = stderr.split('\n', 1)[1]
+                lines = ['Error: invalid track catalogue or selection; analyze the programme again.',
+                         f'Choose available {kind} tracks without duplicate entries.']
+        if stderr.splitlines() != lines:
+            raise AssertionError(case_id + ': unexpected refusal diagnostic')
+
+    def verify_handoff(case_id, path, exit_code):
+        """Only success may leave a regular handoff in this private, quiescent directory."""
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if exit_code == 0:
+                raise AssertionError(case_id + ': missing selection path') from None
+        else:
+            if exit_code != 0 or not stat.S_ISREG(mode):
+                raise AssertionError(case_id + ': unexpected selection path')
+
     def run(name, config, expected, data=None, second_data=None, count=2):
+        """Drive one private catalogue case and return its verified selection and dialogs."""
         case = root / name
         case.mkdir(mode=0o700)
         session = case / 'session'
@@ -2016,25 +2118,34 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         payload.chmod(0o600)
         if second_data is not None:
             second = case / 'second-catalogue.json'
-            second.write_text(json.dumps(second_data))
+            second.write_text(json.dumps(second_data), encoding='utf-8')
             second.chmod(0o600)
-        (case / 'case.json').write_text(json.dumps(config))
-        environment = os.environ.copy()
-        environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
-        result = subprocess.run(['bash', '-c', fixture, 'bash', str(functions), str(case), str(project)],
-                                env=environment, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=20, check=False)
-        if result.returncode != expected:
-            detail = (session / 'live.log').read_text() if (session / 'live.log').exists() else ''
-            raise AssertionError(f'{name}: expected {expected}, got {result.returncode}: {result.stderr}; {detail}')
-        confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
-        if expected != 0 and confirmed.exists():
-            raise AssertionError(name + ': failed/canceled dialog released the engine')
+        (case / 'case.json').write_text(json.dumps(config), encoding='utf-8')
         dialogs_path = case / 'dialogs.jsonl'
-        dialogs = [json.loads(x) for x in dialogs_path.read_text().splitlines()] if dialogs_path.exists() else []
         states_path = case / 'states.jsonl'
-        states = [json.loads(x) for x in states_path.read_text().splitlines()] if states_path.exists() else []
-        assert len(dialogs) == count, (name, 'unexpected track dialog count', len(dialogs), count)
+        for path in (dialogs_path, states_path):
+            path.touch(mode=0o600, exist_ok=False)
+        environment = os.environ.copy()
+        probe = 'audio' if name.startswith('invalid-audio-') else (
+            'subtitles' if name.startswith('invalid-subtitles-') else '')
+        environment['ARTE_GUI_PROBE'] = probe
+        environment.update(PATH=str(binary) + os.pathsep + environment['PATH'],
+                           ARTE_GUI_CASE=str(case))
+        result = subprocess.run(
+            ['bash', '-c', fixture, 'bash', str(functions), str(case), str(project)],
+            env=environment, encoding='utf-8', stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=20, check=False)
+        if result.returncode != expected:
+            raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
+        confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
+        verify_handoff(name, confirmed, expected)
+        dialogs = [json.loads(x) for x in dialogs_path.read_bytes().splitlines()]
+        states = [json.loads(x) for x in states_path.read_bytes().splitlines()]
+        if len(dialogs) != count:
+            raise AssertionError((name, 'unexpected track dialog count', len(dialogs), count))
+        verify_actions(name, config, dialogs, states, expected)
+        if expected != 0:
+            verify_refusal(name, expected, result.stderr, session, config.get(probe))
         for args in dialogs:
             assert '--checklist' in args and '--radiolist' not in args and '--question' not in args, name
             assert not any(x.startswith('--extra-button') for x in args), name
@@ -2046,7 +2157,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         for args in subtitle_dialogs:
             keys = list(checklist(args))
             assert keys[0] == none_id and checklist(args)[none_id][1] == 'No subtitles', name
-        selected = json.loads(confirmed.read_text()) if confirmed.exists() else None
+        selected = json.loads(confirmed.read_bytes()) if expected == 0 else None
         if selected is not None:
             assert none_id not in selected['subtitles'], name
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name

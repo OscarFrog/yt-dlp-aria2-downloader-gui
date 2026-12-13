@@ -1945,6 +1945,13 @@ multiple defaults and unknown or `mul` language), coherent checked/default
 labels, explicit overrides, empty choices, and conflicts redisplayed with an
 error and unchanged checks before any handoff. Both cancellation points, all
 audio by checking every row and a fresh catalogue for a new URL are covered.
+For each simulated action the test requires a completed receipt with the
+stage, occurrence, answer and status. An interrupted mock cannot prove a
+cancel. The private fixture rejects mock diagnostics on cancellation.
+For malformed choices it checks a digest of the response actually read by
+the validator, then checks the specific refusal. Public catalogue failures
+must carry the helper's expected reason. A failed or canceled
+selection must leave no handoff entry, even a dangling symbolic link.
 Public-document
 assertions in `test-static.sh` check the equivalent generic English/French
 guidance without restricting technical fixtures or historical release records.
