@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import sys
@@ -390,8 +391,51 @@ def compare_scans(args):
             "review": review}
 
 
+AUDIT_TOOLS = (
+    "python3", "ruff", "ty", "pylint", "bandit", "vulture",
+    "radon", "pytest", "coverage", "pip-audit",
+    "bash", "shfmt", "shellcheck", "actionlint", "jq",
+    "cargo", "rustc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "review-rust",
+)
+
+
+def tool_inventory(expected):
+    """Fingerprint resolved executables without launching them or exporting paths."""
+    search = os.environ.get("PATH", "")
+    if not all(os.path.isabs(entry) for entry in search.split(os.pathsep)):
+        raise contracts.RegisterError("audit tools require an absolute search path")
+    if expected is not None and not re.fullmatch("[0-9a-f]{64}", expected):
+        raise contracts.RegisterError("invalid tool inventory digest")
+    identity = hashlib.sha256()
+    unavailable = []
+    for name in AUDIT_TOOLS:
+        found = shutil.which(name, path=search)
+        if found is None:
+            unavailable.append(name)
+            continue
+        try:
+            target = Path(found).resolve(strict=True)
+            if not target.is_file():
+                unavailable.append(name)
+                continue
+            data = contracts.read_regular(target, 128 * 1024 * 1024)
+        except (OSError, contracts.RegisterError):
+            unavailable.append(name)
+            continue
+        # Names and path bytes cannot contain NUL. Keep the selected spelling
+        # as well as the resolved target, since argv[0] may select a mode.
+        identity.update(os.fsencode(name) + b"\0")
+        identity.update(os.fsencode(found) + b"\0" + os.fsencode(target) + b"\0")
+        identity.update(hashlib.sha256(data).digest())
+    digest = None if unavailable else identity.hexdigest()
+    return {"schema": 1, "total": len(AUDIT_TOOLS), "unavailable": unavailable,
+            "sha256": digest, "matches": None if expected is None else digest == expected}
+
+
 def add_index_commands(commands):
     """Compare scans directly or bind both index operations to one context."""
+    tools = commands.add_parser("tools", help="locate audit executables without running them")
+    tools.add_argument("--expect", metavar="SHA256", help="compare executable inventories")
     changes = commands.add_parser("changes", help="compare two complete, digest-bound scans")
     for option in ("--before", "--after"):
         changes.add_argument(option, required=True, nargs=2, metavar=("SCAN", "SHA256"))
@@ -416,6 +460,10 @@ def main(argv=None):
     add_index_commands(commands)
     args = parser.parse_args(argv)
     try:
+        if args.action == "tools":
+            inventory = tool_inventory(args.expect)
+            print(json.dumps(inventory, separators=(",", ":")))
+            return 65 if inventory["unavailable"] or inventory["matches"] is False else 0
         if args.action == "index":
             if sys.stdout.isatty():
                 raise contracts.RegisterError("redirect the private index to a new file")

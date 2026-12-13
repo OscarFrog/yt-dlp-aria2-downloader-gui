@@ -62,6 +62,10 @@ At the start of every task, check the candidate, the requested outcome and the
 work already recorded. Choose the smallest next step that adds the missing
 evidence. For a small edit the diff and its focused check usually suffice.
 
+- Before a multi-tool audit, check [tool availability](TESTING.md#audit-tool-availability)
+  once in each actual execution context. Reuse an approved private toolset
+  and its verified receipts. Investigate changes before relying on old results.
+  Keep command discovery, functional probes and live service access separate.
 - Resume audits from the existing register. Use stable IDs and the caller/callee
   index to find affected sites. For a registered candidate, use the
   [batch register reader](TESTING.md#query-a-local-contract-register) for the
@@ -77,6 +81,8 @@ evidence. For a small edit the diff and its focused check usually suffice.
   to each site it covers. For repeated calls, review the common contract once
   and record each site's arguments, result handling and exceptions. Keep body
   review, argument binding, behavior and observed execution distinct.
+  [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
+  contract and path. Split exceptions and reconcile the distinct site IDs.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,
@@ -115,6 +121,11 @@ evidence. For a small edit the diff and its focused check usually suffice.
   rules. Before starting an expensive run, check for a matching run already
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
+  Use measured durations and CPU, memory, process and I/O limits to schedule
+  independent work. Serialize shared fixtures. Prefer bounded observation
+  of readiness to fixed delays. Measure repeated I/O, conversions and external
+  calls before optimizing application code. Preserve failure paths, locale
+  boundaries, privacy, cancellation and cleanup in any comparison.
 - Keep related changes in separate, reviewable local commits. For ongoing
   audits, aim for four such commits per authorized push, up to five when the
   batch remains easy to review. Publish a smaller batch at a delivery boundary
@@ -123,8 +134,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
   checks as you go. Reserve expensive qualification for the combined candidate
   and record the exact HEAD, tree and run IDs. A check on
   the tip does not qualify every intermediate commit.
-  Follow CI by run ID using completion notifications or spaced
-  checks. Check the first failing dependency of an aggregate before retrying
+  Use [compact GitHub monitoring](TESTING.md#compact-github-monitoring)
+  by run ID with completion notifications or spaced checks. Check the first
+  failing dependency of an aggregate before retrying
   its workers. Required stress repetitions, independent review, graphical campaign
   evidence and protected PR checks remain part of the task. Record any gap.
 

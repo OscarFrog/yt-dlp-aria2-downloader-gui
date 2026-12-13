@@ -4593,6 +4593,68 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.root = Path(private.name)
         self.baseline = self.root / "previous.json"
 
+    def test_tool_inventory_detects_missing_or_changed_commands_without_running_them(self):
+        """Check command identity and discovery independently of any installed tools."""
+        names = (
+            "python3", "ruff", "ty", "pylint", "bandit", "vulture", "radon", "pytest",
+            "coverage", "pip-audit", "bash", "shfmt", "shellcheck", "actionlint", "jq",
+            "cargo", "rustc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "review-rust",
+        )
+        directory = self.root / "private-path-canary"
+        directory.mkdir()
+        for name in names:
+            path = directory / name
+            path.write_bytes(b"#!/bin/sh\n: > invoked\n")
+            path.chmod(0o700)
+
+        def probe(*args, expected=0, search=str(directory)):
+            reader = PROJECT / "scripts/review-index.py"
+            command = [sys.executable, "-IB", str(reader), "tools", *args]
+            result = subprocess.run(command, cwd=self.root, env=dict(os.environ, PATH=search),
+                                    capture_output=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, expected)
+            self.assertFalse((self.root / "invoked").exists())
+            self.assertNotIn(b"private-path-canary", result.stdout + result.stderr)
+            return result
+
+        first = probe()
+        self.assertEqual(first.stderr, b"")
+        report = json.loads(first.stdout)
+        digest = report["sha256"]
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(report, {"schema": 1, "total": len(names), "unavailable": [],
+                                  "sha256": digest, "matches": None})
+        self.assertEqual(json.loads(probe("--expect", digest).stdout), dict(report, matches=True))
+
+        def expect_drift():
+            changed = json.loads(probe("--expect", digest, expected=65).stdout)
+            self.assertIs(changed["matches"], False)
+            self.assertRegex(changed["sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotEqual(changed["sha256"], digest)
+            self.assertEqual(changed["unavailable"], [])
+
+        original = directory / "ty"
+        original.rename(directory / "copy")
+        original.symlink_to("copy")
+        expect_drift()
+        original.unlink()
+        (directory / "copy").rename(original)
+        original.write_bytes(b"#!/bin/sh\n: > invoked\n# replacement\n")
+        expect_drift()
+        (directory / "pylint").unlink()
+        (directory / "shfmt").chmod(0o600)
+        missing = dict(report, unavailable=["pylint", "shfmt"], sha256=None)
+        self.assertEqual(json.loads(probe(expected=65).stdout), missing)
+        self.assertEqual(json.loads(probe("--expect", digest, expected=65).stdout),
+                         dict(missing, matches=False))
+        invalid = probe("--expect", "z" * 64, expected=65)
+        self.assertEqual((invalid.stdout, invalid.stderr),
+                         (b"", b"Error: invalid tool inventory digest.\n"))
+        for search in ("", ".:" + str(directory), str(directory) + ":"):
+            refused = probe(expected=65, search=search)
+            self.assertEqual((refused.stdout, refused.stderr),
+                             (b"", b"Error: audit tools require an absolute search path.\n"))
+
     def test_complexity_requires_the_optional_isolated_tool(self):
         source = self.root / "radon.py"
         source.write_bytes(b"raise RuntimeError('source was executed')\n")

@@ -120,6 +120,27 @@ Task-specific constraints: ... (or none)
 Delivery: standing delegation, or a narrower limit such as local-only or stop at PR.
 ```
 
+### Compact GitHub monitoring
+
+Use the approved maintenance context for live GitHub access. Keep it separate
+from project tests. Choose one monitor per repository, PR and head SHA. Read
+only the fields needed for each decision. During a run, select the exact SHA,
+retain run ID, event, attempt, status and conclusion, and report changes only.
+Use completion notifications or space polls according to observed duration.
+Fetch the first failed step and its relevant log excerpt before downloading
+large artifacts. Keep raw evidence privately once per attempt. A failed
+request, an incomplete page or an empty result leaves the decision open.
+
+Collect all applicable events. A pull-request-only filter can omit dynamic
+CodeQL runs. At completion check pagination, required names, latest attempts,
+the exact job groups, allowed skips and source identities. Refresh the live
+head, base and test merge with its parents and tree. Never cache authorization,
+protections or push admission across a publication boundary. Revalidate each
+on the actual checkout and destination. Before an authorized PR update,
+read the head and existing text, preserve unrelated edits, skip identical
+updates and verify the resulting text and head. Check the outcome of an
+ambiguous write before considering a retry.
+
 ### Verifying a delegated squash merge
 
 Inspect the final diff and all review threads on the canonical PR. Paginate
@@ -189,6 +210,21 @@ cleanup after rescue separately whenever they affect the verdict.
 | Bash | Count arguments after `shift`, quoting, array expansion and `"$@"`, including empty values. Trace output variables, namerefs and shared globals. Follow stdout, stderr and status through pipelines, substitutions and contexts that suppress `errexit`. Check trap order, signals, child collection and the final status. |
 | Python | Check bound receivers, positional-only and keyword-only parameters, callbacks, defaults and unpacking via `*args` and `**kwargs`. Follow actual parser output into nested fields, including missing values and non-finite numbers. Trace return paths, exceptions and their CLI or protocol translation, and who closes each resource. Annotations describe intended types. Ruff checks the configured lint rules. |
 | Rust and FFI | Run the compiler, Clippy and the relevant tests. Review units, narrowing conversions, partial reads, deadlines, OS errors and `Result` handling. Verify file and process identity at the point of use. For FFI, check both declarations against the target ABI, including widths, alignment, lifetimes and ownership on success and failure. See [Rust style](RUST_STYLE.md) and [Rust qualification](#rust-qualification). |
+
+### Group equivalent calls
+
+Start with the exact pending IDs for the selected function. Group only sites
+with the same resolved target or documented set of targets, argument binding
+rules, admissible value domain, path conditions, result consumption, failure
+handling and ownership obligations. Explain why the common evidence covers
+each member. Store the common proof once and link each site to its own
+operands, defaults, caller, exceptions, source identity and observation state.
+For example, split a command whose exit code is tested from one used in a
+pipeline with a different status contract. Keep unresolved callbacks and
+language boundaries open. Compare the union of grouped and remaining IDs
+with the selection, rejecting duplicates and omissions. Revisit affected
+groups when callers, dependencies, fixtures or assumptions change. A shared
+proof never makes an unobserved site count as executed.
 
 ### Verify review improvements
 
@@ -687,6 +723,41 @@ new requirement. Do not add a missing-step exception for those runs.
 `tests/run-all.sh`, `test-static.sh`, package builds and source-archive replays
 retain their existing offline contract and do not download Ruff. A successful
 full suite therefore does not imply a Ruff pass. Record the native runtime and pinned static analysis results separately.
+
+### Audit tool availability
+
+For a complete development audit, run this optional inventory through the
+same filtered context as the checks. It is independent of the application
+doctor and adds no dependency to FULL, packaging or CI.
+
+```bash
+python3 -IB scripts/review-index.py tools
+python3 -IB scripts/review-index.py tools --expect "$verified_tool_digest"
+```
+
+Use the first form for discovery. Use the second on subsequent sessions
+with the digest recorded after validating the approved setup. The reader
+checks the nine Python audit commands below, python3, bash, shfmt, shellcheck,
+actionlint, jq, cargo, rustc, rustfmt, cargo-fmt, cargo-clippy, clippy-driver
+and review-rust. It follows the first executable on the absolute PATH,
+reads regular files up to 128 MiB each and fingerprints the selected path,
+resolved target and bytes without executing them. Keep the compact JSON.
+An unavailable tool or changed digest returns 65. An invalid digest or an
+empty or relative search-path component also returns 65 with a diagnostic.
+Only a complete inventory can supply a digest. A missing optional tool
+affects its own coverage. Continue independent checks.
+
+Use only a previously admitted private tool directory and system directories
+in the test process. Keep a private receipt with the absolute tool root,
+executable inventory, pinned dependencies, formatter root, reviewed parser
+digest, interpreter versions and writable private cache. Never source a file
+from the candidate to set PATH or change the maintenance PATH. On a new
+machine, verify the packages, Python environments and parser build before
+recording a baseline. Repeat the affected version and functional probes
+when the context or a dependency changes. Include a known diagnostic for
+an analyzer and a known valid input. The digest cannot attest imported code,
+shared libraries, credentials or services. A dry run of pip-audit establishes
+no vulnerability verdict. Use a separate live read to verify GitHub access.
 
 ### Python quality audit
 
