@@ -112,8 +112,10 @@ evidence. For a small edit the diff and its focused check usually suffice.
   to separate guards and status consumers before checking equivalence.
   When refreshing an existing scan, start with the
   [compact comparison](TESTING.md#compare-detailed-scans) of both verified
-  receipts. Supply [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies)
-  and reconcile all declaration ranges. Keep missing mappings open. Require
+  receipts. Include [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies)
+  in that same invocation and reconcile all declaration ranges. Reuse a digest
+  only for the same immutable bytes within a verification pass. Reopen and
+  rehash independently at the next boundary. Keep missing mappings open. Require
   the builder's site lookup checks and review possible importers even at
   equal counts. Resolve pointers against the original records before crediting a
   contract. Check homonyms, dynamic calls, exits, unowned records and

@@ -5416,7 +5416,12 @@ class IncrementalSyntaxTests(unittest.TestCase):
             with self.subTest(dependency_present=keep):
                 files = [k for k in scan["files"] if keep or k != helper.name]
                 new = self.scan(self.root, *files)
-                report = self.compare_dependencies(new, notes)["declaration_impact"]
+                comparison = self.compare_dependencies(new, notes)
+                self.assertEqual(set(comparison["changes"]), {"helper.py"})
+                self.assertEqual(comparison["changes"]["helper.py"]["reopen"],
+                                 ["source_sha256" if keep else "removed"])
+                self.assertEqual(comparison["review"]["possible_static_importers"], [])
+                report = comparison["declaration_impact"]
                 self.assertEqual(report["by_file"], {
                     "a.py": {"reopen": [[0, 1]], "same_recorded_inputs": [[1, 2]],
                              "unmapped": [[2, 3]]},
@@ -5505,16 +5510,18 @@ class IncrementalSyntaxTests(unittest.TestCase):
         data = json.dumps(current).encode("utf-8")
         after.write_bytes(data)
         previous = self.baseline.read_bytes()
+        before_digest = hashlib.sha256(previous).hexdigest()
+        after_digest = hashlib.sha256(data).hexdigest()
         result = self.index_command(
-            "changes", "--before", str(self.baseline), hashlib.sha256(previous).hexdigest(),
-            "--after", str(after), override or hashlib.sha256(data).hexdigest(),
+            "changes", "--before", str(self.baseline), before_digest,
+            "--after", str(after), override or after_digest,
             *options, error=error,
         )
         if error is not None:
             return None
         report = json.loads(result)
-        self.assertEqual(report["before"], hashlib.sha256(previous).hexdigest())
-        self.assertEqual(report["after"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(report["before"], before_digest)
+        self.assertEqual(report["after"], after_digest)
         self.assertEqual(report["files_before"], len(json.loads(previous)["files"]))
         self.assertEqual(report["files_after"], len(current["files"]))
         return report

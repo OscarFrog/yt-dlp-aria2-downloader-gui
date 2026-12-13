@@ -316,6 +316,14 @@ dependencies.
    any unmeasured costs, limitations, open IDs and next action in the existing
    review record. Put the reusable procedure here or in its owning guide.
 
+For private evidence, hash each immutable byte sequence once per verification
+pass. Compare the digest with its independent receipt before reusing the result
+for links or summary checks. For large files, stream the hash and keep only
+the verified record. Do not treat a path, size or timestamp as proof that a
+new read has the same contents. Fail on missing, replaced or changing inputs.
+Start a fresh pass on reopening, at a trust boundary or after a change. Retain
+independent validation by the consumer, including deliberate digest mismatches.
+
 For example, keep one private [detailed register export](#query-a-local-contract-register)
 per verified selection. Use the [pending queue](#prioritize-pending-call-sites)
 with `--details` to select IDs, then look up just those records in the export.
@@ -374,6 +382,11 @@ When resuming a review, keep both successful
 SHA-256 digests. Start with this compact report in the private review session.
 Use the reviewed reader and its adjacent collector. The comparison reads the
 two saved receipts without importing or rescanning the selected code.
+When declaration notes are available, use the
+[combined invocation](#check-recorded-declaration-dependencies) below instead
+of running both commands. The same report includes the source changes, static
+importers and declaration impact. Keep the two kinds of importer lists
+separate. A failed dependency check invalidates the combined report.
 
 ```bash
 python3 -IB scripts/review-index.py changes \
