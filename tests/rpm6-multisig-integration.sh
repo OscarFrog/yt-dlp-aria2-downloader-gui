@@ -363,11 +363,68 @@ test_rpm_v4_v6_multisig() {
     rpmkeys_fs "${keyring_both}" --checksig "${v4_v6_multi}"
 }
 
+# The two negative cases share status 1 with unrelated inspection errors.
+# Match the isolated verifier's complete C-locale report for this package.
+assert_rpm6_signature_refusal() {
+    (($# == 3)) || fail 'expected a keyring, package and RPM refusal kind'
+    local ring=$1 package=$2 kind=$3
+    local report="${root}/${kind}.verification" status
+    local -
+
+    # Capture the expected nonzero status, keeping option changes local.
+    set +e
+    LC_ALL=C rpmkeys_fs "${ring}" --checksig --verbose "${package}" >"${report}" 2>&1
+    status=$?
+    set -e
+    ((status == 1)) || fail "unexpected rpmkeys status for ${kind}: ${status}"
+    status=0
+    python3 -IB - "${report}" "${package}" "${kind}" "${fingerprint_a}" "${fingerprint_b}" <<'PY_RPM_REFUSAL' || status=$?
+"""Bind one negative RPM verdict to its expected test signers and intact digests."""
+
+import os
+import re
+import sys
+from pathlib import Path
+
+report, package, kind, signer_a, signer_b = sys.argv[1:]
+lines = Path(report).read_bytes().split(b"\n")
+if lines[0] != os.fsencode(package) + b":" or lines[-1]:
+    raise SystemExit(3)
+digests = set()
+signatures = []
+for line in lines[1:-1]:
+    if match := re.fullmatch(rb"    (Header|Payload) [A-Z0-9-]+ digest: OK", line):
+        digests.add(match[1])
+    elif match := re.fullmatch(
+        rb"    Header OpenPGP V[46] RSA/SHA[0-9]+ signature, "
+        rb"key (ID|fingerprint:) ([0-9A-Fa-f]+): (OK|BAD|NOKEY)",
+        line,
+    ):
+        signatures.append((match[1], match[2].upper(), match[3]))
+    else:
+        raise SystemExit(3)
+
+a, b = signer_a.encode("ascii"), signer_b.encode("ascii")
+if digests != {b"Header", b"Payload"}:
+    raise SystemExit(3)
+if kind == "missing-key":
+    if signatures != [(b"ID", b[-16:], b"NOKEY")] or a[-16:] == b[-16:]:
+        raise SystemExit(3)
+elif kind == "corrupt-signature":
+    if sorted(signatures) != sorted(
+        [(b"fingerprint:", a, b"BAD"), (b"fingerprint:", b, b"OK")]
+    ):
+        raise SystemExit(3)
+else:
+    raise SystemExit(2)
+PY_RPM_REFUSAL
+    ((status == 0)) || fail "unexpected RPM signature evidence for ${kind}"
+}
+
 test_rpm_v6_multisig_semantics() {
     local v6_rpm v6_format v6_state
     local a_only b_only a_then_b b_then_a corrupt_then_b signature_a
     local a_only_count b_only_count a_then_b_count b_then_a_count corrupt_count
-    local wrong_key_status corrupt_status
 
     # Scenario: build a package-format v6 fixture and qualify multi-signature
     # semantics independently of the production RPM v4 format.
@@ -394,6 +451,8 @@ test_rpm_v6_multisig_semantics() {
     sign_rpm_v6 "${home_a}" "${fingerprint_a}" "${pass_a}" "${a_only}"
     sign_rpm_v6 "${home_b}" "${fingerprint_b}" "${pass_b}" "${b_only}"
     sign_rpm_v6 "${home_a}" "${fingerprint_a}" "${pass_a}" "${a_then_b}"
+    # Capture A before the second signer can change the packet order.
+    signature_a=$(first_signature "${a_then_b}")
     sign_rpm_v6 "${home_b}" "${fingerprint_b}" "${pass_b}" "${a_then_b}"
     sign_rpm_v6 "${home_b}" "${fingerprint_b}" "${pass_b}" "${b_then_a}"
     sign_rpm_v6 "${home_a}" "${fingerprint_a}" "${pass_a}" "${b_then_a}"
@@ -412,30 +471,19 @@ test_rpm_v6_multisig_semantics() {
     rpmkeys_fs "${keyring_both}" --checksig "${a_then_b}"
     rpmkeys_fs "${keyring_both}" --checksig "${b_then_a}"
 
-    set +e
-    rpmkeys_fs "${keyring_a}" --checksig "${b_only}" >/dev/null 2>&1
-    wrong_key_status=$?
-    set -e
-    ((wrong_key_status != 0)) \
-        || fail 'RPM v6 signed only by B unexpectedly verified in the A-only keyring'
+    assert_rpm6_signature_refusal "${keyring_a}" "${b_only}" missing-key
 
     # Negative control: corrupt one known v6 signature while retaining another
     # valid signature. RPM 6 requires every known/enabled signature to validate.
     corrupt_then_b="${root}/v6-corrupt-a-then-valid-b.rpm"
     cp -- "${a_then_b}" "${corrupt_then_b}"
-    signature_a=$(first_signature "${corrupt_then_b}")
     corrupt_signature_bytes "${corrupt_then_b}" "${signature_a}"
 
     corrupt_count=$(signature_count "${corrupt_then_b}")
     [[ ${corrupt_count} == 2 ]] \
         || fail 'corrupt-A-then-B RPM v6 fixture does not contain two signatures'
 
-    set +e
-    rpmkeys_fs "${keyring_both}" --checksig "${corrupt_then_b}" >/dev/null 2>&1
-    corrupt_status=$?
-    set -e
-    ((corrupt_status != 0)) \
-        || fail 'RPM 6 accepted one corrupt known signature alongside one valid signature'
+    assert_rpm6_signature_refusal "${keyring_both}" "${corrupt_then_b}" corrupt-signature
 }
 
 test_rpm_payload_extraction() {

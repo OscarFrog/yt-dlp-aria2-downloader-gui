@@ -2629,7 +2629,12 @@ synthetic authorized, unsigned, foreign-signed, corrupt and wrong-identity
 packages, including mutations of each guard. Its DNF stand-in checks the
 transaction arguments without installing anything on the host.
 PR CI qualifies RPM-v4/v6 signature semantics once; the fixture also covers
-multiple signers, signature ordering and corruption. Release CI reuses that
+multiple signers, signature ordering and corruption. For the two negative
+v6 checks, require status 1 and a complete C-locale verifier report with
+intact header and payload digests. The A-only keyring must report B's key
+ID as missing. With both keys, the packet recorded before adding B must
+fail for A while B still verifies, identified by their full fingerprints.
+An unrelated verifier error cannot satisfy either check. Release CI reuses that
 source qualification, builds the RPM once, explicitly requires RPM package
 format v4, then signs those exact bytes once in the
 isolated `rpm-signing` GitHub Environment. The signer has no
