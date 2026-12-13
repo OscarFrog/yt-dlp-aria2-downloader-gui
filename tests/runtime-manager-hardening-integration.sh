@@ -14,6 +14,8 @@ readonly PROJECT_DIR
 readonly RUNTIME_MANAGER="${PROJECT_DIR}/runtime-manager.sh"
 # shellcheck disable=SC1090 # Resolve the shared library from the repository root.
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck disable=SC1090 # Compare registry records with the shared byte-exact receipt assertion.
+source "${PROJECT_DIR}/tests/lib/mock-common.sh"
 
 TEST_ROOT=''
 HOLDER_PID=''
@@ -660,7 +662,7 @@ EOF_CHMOD_RACE
 test_xdg_data_home_hardening() {
     local canonical_data_home="${TEST_ROOT}/canonical-data"
     local dotdot_parent="${TEST_ROOT}/dotdot-parent"
-    local recorded_data_home=''
+    local registry_marker="${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1"
     local shared_data_home="${TEST_ROOT}/shared-data"
     local symlink_data_home="${TEST_ROOT}/symlink-xdg"
     local symlink_target="${TEST_ROOT}/symlink-xdg-target"
@@ -671,11 +673,7 @@ test_xdg_data_home_hardening() {
         XDG_DATA_HOME="${dotdot_parent}/../canonical-data" \
         "${RUNTIME_MANAGER}" path yt-dlp >/dev/null 2>&1 || status=$?
     [[ ${status} == 1 ]] || fail "canonical dotdot path returned ${status}, expected 1"
-    IFS= read -r recorded_data_home \
-        <"${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1" \
-        || fail 'canonical XDG data-home marker is missing'
-    assert_equals "${canonical_data_home}" "${recorded_data_home}" \
-        'dotdot XDG data home was not recorded canonically'
+    assert_mock_receipt "${registry_marker}" "${canonical_data_home}" 'dotdot XDG registry marker'
 
     mkdir -p -- "${shared_data_home}"
     chmod 0777 -- "${shared_data_home}"
@@ -696,11 +694,7 @@ test_xdg_data_home_hardening() {
         || fail "canonical symlinked XDG data home returned ${status}, expected 1"
     [[ -d ${symlink_target}/yt-dlp-aria2-downloader/runtime ]] \
         || fail 'symlinked XDG data home was not anchored at its physical target'
-    IFS= read -r recorded_data_home \
-        <"${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1" \
-        || fail 'physical XDG data-home marker is missing'
-    assert_equals "${symlink_target}" "${recorded_data_home}" \
-        'symlinked XDG data home was not recorded by its physical path'
+    assert_mock_receipt "${registry_marker}" "${symlink_target}" 'symlinked XDG registry marker'
 }
 
 # These fixtures emit ASCII. Count the complete stream, including its trailing newlines.

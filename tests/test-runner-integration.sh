@@ -3745,6 +3745,7 @@ with tempfile.TemporaryDirectory(prefix="hardening-dispatch-") as directory:
     project = root / "project"
     (project / "tests/lib").mkdir(parents=True)
     shutil.copyfile(tests / "lib/assert.sh", project / "tests/lib/assert.sh")
+    shutil.copyfile(tests / "lib/mock-common.sh", project / "tests/lib/mock-common.sh")
     specimen = project / "tests/runtime-manager-hardening-integration.sh"
     specimen.write_text(source[:-len('main "$@"\n')] + record + stubs + 'main "$@"\n')
     bash = shutil.which("bash")
