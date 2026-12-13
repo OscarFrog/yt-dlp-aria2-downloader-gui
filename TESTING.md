@@ -2004,6 +2004,9 @@ The automated suite checks, among other things:
   exercise stable numbering and weighting;
 - verification that a local transfer reaching 100% does not complete the global
   operation and that global 100% appears only after final-result publication.
+  Live gauge snapshots compare decimal readings in 0..100. Leading zeros
+  change neither the maximum nor the number of distinct readings. An empty
+  gauge has no maximum. A malformed reading invalidates the snapshot.
   The progress-monitor test pins the monitor's append-only capture and records
   byte counts on either side of publication before stopping its worker. A
   completion record between those counts has indeterminate order. The terminal
