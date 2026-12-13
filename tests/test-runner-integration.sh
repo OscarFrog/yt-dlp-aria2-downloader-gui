@@ -3266,6 +3266,7 @@ test_mock_process_scan_contract() {
     python3 -I -B - "${SCRIPT_DIR}/lib/mock-common.sh" <<'PY_PROCESS_SCAN'
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -3306,18 +3307,34 @@ with tempfile.TemporaryDirectory(prefix="mock-process-scan-") as directory:
     (fake_project / "tests").mkdir(parents=True)
     # Inject a native observer refusal at the adapter boundary. Kernel and
     # attribution behavior are exercised separately with the real helper.
-    (fake_project / "tests/process-observer.py").write_text("""import os
+    observer_file = str(project / 'tests/process-observer.py')
+    (fake_project / "tests/process-observer.py").write_text(f"path = {observer_file!a}\n" + """import importlib.util
+import os
 import sys
+
+spec = importlib.util.spec_from_file_location('observer', path)
+observer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(observer)
+copy_diagnostic = observer.copy_diagnostic
 
 class Observer:
     def __init__(self, *args, **kwargs):
         self.samples = 0
         self.refusal = None
+        self.fault = os.environ['MOCK_OBSERVATION_FAULT']
     def stat(self, pid): return {'start': 1}
     def register_root(self, pid, start): return True
     def sample(self):
         self.samples += 1
-        self.refusal = OSError(int(os.environ['MOCK_OBSERVATION_FAULT']), 'fixture refusal')
+        if self.fault in ('native', 'malformed'):
+            detail = dict(schema=3, complete=True, errno=3, operation='inventory',
+                          phase='attribution', source='registered', pid=9876, tid=9876,
+                          start=4321, task_start=4321)
+            if self.fault == 'malformed':
+                detail['operation'] = 'private fixture value'
+            self.refusal = observer.ObservationError(3, detail, origin='native')
+        else:
+            self.refusal = OSError(int(self.fault), 'fixture refusal')
         raise self.refusal
     def close(self):
         # Record the very exception the adapter handled on its way to exit 70.
@@ -3328,13 +3345,24 @@ class Observer:
                 print(self.samples, type(caught).__name__, caught.errno, file=proof)
             else:
                 print('unrelated refusal', file=proof)
+        if self.fault == 'native':
+            raise OSError(5, 'private secondary error')
 """, encoding='utf-8')
     receipt = fake_project / 'tests/process-observer.py.samples'
     expected_samples = []
-    for number, name in ((errno.EACCES, 'PermissionError'), (errno.EIO, 'OSError')):
-        refused = scan(token, fake_project, check=False, fault=str(number))
-        if (refused.returncode != 70 or refused.stdout
-                or refused.stderr != 'FAIL: mock process observation is incomplete.\n'):
+    for fault, number, name in ((str(errno.EACCES), errno.EACCES, 'PermissionError'),
+                                (str(errno.EIO), errno.EIO, 'OSError'),
+                                ('native', errno.ESRCH, 'ObservationError'),
+                                ('malformed', errno.ESRCH, 'ObservationError')):
+        refused = scan(token, fake_project, check=False, fault=fault)
+        report = {'stage': 'sample', 'errno': number}
+        suffix = 'FAIL: mock process observation is incomplete.\n'
+        if fault == 'native':
+            report['diagnostic'] = dict(schema=3, complete=True, errno=errno.ESRCH, operation='inventory',
+                                        phase='attribution', source='registered')
+            suffix += 'FAIL: mock process observer shutdown also failed.\n'
+        packet = json.dumps({'mock_scan_failure': report}, separators=(',', ':'))
+        if refused.returncode != 70 or refused.stdout or refused.stderr != packet + '\n' + suffix:
             raise AssertionError("unexpected status or diagnostic for the mocked scanner refusal")
         expected_samples.append(f'1 {name} {number}')
         if not receipt.is_file() or receipt.read_text(encoding='ascii').splitlines() != expected_samples:

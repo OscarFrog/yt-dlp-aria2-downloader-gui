@@ -658,6 +658,7 @@ find_test_processes() {
             "${TEST_OWNER_BASHPID:-$$}" "${BASHPID}" \
             "${previous_identities[@]}" -- "${TEST_ANNOUNCED_CONSUMERS[@]:-}" <<'PY_MOCK_OBSERVATION'
 import importlib.util
+import json
 import os
 import sys
 
@@ -667,6 +668,7 @@ spec = importlib.util.spec_from_file_location('mock_process_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 observed = module.Observer(token, marker_name='YTDLP_ARIA2_MOCK_PROCESS_TOKEN', allow_external=False)
+stage = 'owner'
 try:
     excluded = {int(owner), int(caller), os.getpid()}
     for pid in excluded:
@@ -674,12 +676,14 @@ try:
         if row is None or not observed.register_root(pid, row['start']):
             raise ValueError('Unable to authenticate fixture owner')
     detached = {}
+    stage = 'announced'
     divider = previous.index('--')
     for value in filter(None, previous[divider + 1:]):
         pid = int(value)
         row = observed.stat(pid)
         if row:
             observed.register(pid, row['start'])
+    stage = 'retained'
     for identity in filter(None, previous[:divider]):
         pid, start = map(int, identity.split(':'))
         if not observed.register(pid, start):
@@ -688,15 +692,39 @@ try:
             row = observed.stat(pid)
             if row and row['start'] == start and not observed.quiescent(pid, start):
                 detached[pid] = start
+    stage = 'sample'
     live = {int(pid): row['start'] for pid, row in observed.sample()['live'].items()}
+    stage = 'publication'
     for pid, start in (detached | live).items():
         if pid not in excluded:
             print(pid, start)
-except (OSError, ValueError, IndexError):
+except (OSError, ValueError, IndexError) as error:
+    # Never print exception text, process coordinates or marker data. A
+    # refused sample cannot be replaced by a subsequent successful census.
+    report = {'stage': stage}
+    if isinstance(error, OSError) and type(error.errno) is int and 1 <= error.errno <= 4095:
+        report['errno'] = error.errno
+        if getattr(error, 'origin', None) == 'native' and isinstance(getattr(error, 'detail', None), dict):
+            try:
+                public = module.copy_diagnostic({k: error.detail[k] for k in
+                                                 ('schema', 'complete', 'errno', 'operation', 'phase', 'source')})
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                if public['complete'] and public['errno'] == error.errno:
+                    report['diagnostic'] = public
+    print(json.dumps({'mock_scan_failure': report}, separators=(',', ':')), file=sys.stderr)
     print('FAIL: mock process observation is incomplete.', file=sys.stderr)
     sys.exit(70)
 finally:
-    observed.close()
+    failed = sys.exception() is not None
+    try:
+        observed.close()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if failed else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
+        if not failed:
+            sys.exit(70)
 PY_MOCK_OBSERVATION
     ); then
         return 70

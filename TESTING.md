@@ -3582,6 +3582,15 @@ error. A traceback may therefore report the same refusal again. Read the
 packet alongside the method name and the runner's iteration header. The
 diagnostic path also accepts synthetic errors in closed test fixtures.
 
+The Bash mock scanner reports a refused observation on stderr as
+`mock_scan_failure`. Its stage identifies owner authentication, announced
+consumers, retained identities, sampling or output. A valid errno can
+accompany the stage. Only a matching, validated native refusal adds the six
+public diagnostic fields described below. Keep the first refusal and any
+shutdown failure separate. Status 70 leaves the previous registry unchanged.
+An incomplete observation establishes neither a surviving child nor an empty
+process set. It cannot authorize a signal or a fresh sample to claim success.
+
 A refused native `SNAPSHOT` adds a `snapshot_failure` note to the original
 exception when the observer supplied validated detail. Its public fields are
 `schema`, `complete`, `errno`, `operation`, `phase` and `source`.
