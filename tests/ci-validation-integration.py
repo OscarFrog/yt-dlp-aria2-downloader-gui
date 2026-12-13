@@ -863,9 +863,11 @@ class ScheduledProofTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_release_collector_propagates_refusal_and_binds_selected_schedule(self):
+        """Check both freshness gates and the verifier receipt before accepting a result."""
         text = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "verify_scheduled_real_tools", "collect_scheduled_runs"):
+        for name in ("fail_qualification", "select_latest_successful_schedule",
+                     "verify_scheduled_real_tools", "collect_scheduled_runs"):
             start = text.index(name + "() {\n")
             end = text.index("\n}\n", start) + 3
             functions.append(text[start:end])
@@ -875,48 +877,81 @@ GH_TOKEN=fixture-token
 real_tools_run=unpublished
 shfmt_run=unpublished
 retry_qualification_capture() {
-    case "${7-} ${8-}" in
-        '--workflow real-tools.yml') printf '{"databaseId":600,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}' ;;
-        '--workflow shfmt-update.yml') printf '{"databaseId":601,"headSha":"cccccccccccccccccccccccccccccccccccccccc"}' ;;
+    [[ $# == 14 && $2 == gh && $3 == run && $4 == list && $5 == -R &&
+       $6 == OscarFrog/yt-dlp-aria2-downloader-gui && $7 == --workflow &&
+       ${9} == --event && ${10} == schedule && ${11} == --limit && ${12} == 20 &&
+       ${13} == --json && ${14} == databaseId,workflowName,event,status,conclusion,headSha,createdAt,url ]] || return 99
+    case "$8" in
+        real-tools.yml) local id=600 sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+        shfmt-update.yml) local id=601 sha=cccccccccccccccccccccccccccccccccccccccc ;;
         *) return 64 ;;
     esac
+    printf '[{"databaseId":%s,"headSha":"%s","event":"schedule","status":"completed","conclusion":"success"}]' "$id" "$sha"
 }
-select_latest_successful_schedule() { printf '%s' "$1"; }
-assert_schedule_fresh() { return 0; }
+assert_schedule_fresh() {
+    [[ $# == 3 && $3 == 14 ]] || return 99
+    case "$2" in
+        real-tools.yml) local expected=600 ;;
+        shfmt-update.yml) local expected=601 ;;
+        *) return 99 ;;
+    esac
+    jq -se --argjson id "$expected" 'length == 1 and .[0].databaseId == $id' <<<"$1" >/dev/null || return 99
+    if [[ $2 == "$REFUSE_WORKFLOW" ]]; then
+        printf 'refused %s\n' "$2" >&2 || return 99
+        return 65
+    fi
+}
 python3() {
     printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
     printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}' || return 99
+    printf '%s\0' "${CHECK_STATUS}" >>"${CHECK_ARGV}" || return 99
     return "${CHECK_STATUS}"
 }
 if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_tools_run shfmt_run; then
-    [[ ${CHECK_STATUS} == 0 ]] || exit 1
+    [[ ${CHECK_STATUS} == 0 && -z ${REFUSE_WORKFLOW} ]] || exit 1
     jq -se 'length == 1 and .[0] == {
         databaseId:600, headSha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        event:"schedule", status:"completed", conclusion:"success",
         qualification:{run_attempt:2, source_commit:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                        source_tree:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
     }' <<<"${real_tools_run}" >/dev/null || exit 1
-    jq -se 'length == 1 and .[0] == {databaseId:601, headSha:"cccccccccccccccccccccccccccccccccccccccc"}' \
-        <<<"${shfmt_run}" >/dev/null
+    jq -se 'length == 1 and .[0] == {
+        databaseId:601, headSha:"cccccccccccccccccccccccccccccccccccccccc",
+        event:"schedule", status:"completed", conclusion:"success"
+    }' <<<"${shfmt_run}" >/dev/null
 else
     status=$?
-    [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_tools_run} == unpublished && ${shfmt_run} == unpublished ]]
+    [[ ${CHECK_STATUS} != 0 || -n ${REFUSE_WORKFLOW} ]] || exit 1
+    [[ ${status} == 65 && ${real_tools_run} == unpublished && ${shfmt_run} == unpublished ]]
 fi
 '''
-        for status in (0, 17):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+        for status, refusal in ((0, ""), (17, ""), (0, "real-tools.yml"), (0, "shfmt-update.yml")):
+            with (self.subTest(status=status, refusal=refusal),
+                  tempfile.TemporaryDirectory() as temporary):
                 journal = Path(temporary) / "python-argv"
-                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status),
-                                                                         CHECK_ARGV=str(journal)),
+                environment = dict(os.environ, CHECK_STATUS=str(status), CHECK_ARGV=str(journal),
+                                   REFUSE_WORKFLOW=refusal)
+                result = subprocess.run(["bash", "-c", script], env=environment,
                                         capture_output=True, timeout=10, check=False)
-                self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
-                self.assertEqual(journal.read_bytes().split(b"\0"),
-                                 [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
-                                  b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
-                                 "Wrong scheduled verifier argv")
+                if refusal == "real-tools.yml":
+                    self.assertFalse(os.path.lexists(journal))
+                else:
+                    self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                    self.assertEqual(
+                        journal.read_bytes().split(b"\0"),
+                        [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                         b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600",
+                         str(status).encode("ascii"), b""],
+                        "Incomplete verifier receipt",
+                    )
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
                 if status:
-                    self.assertIn(b"scheduled current-stable qualification was refused", result.stderr)
+                    self.assertEqual(result.stderr,
+                                     b"FAIL: scheduled current-stable qualification was refused.\n")
+                else:
+                    expected_error = f"refused {refusal}\n".encode("ascii") if refusal else b""
+                    self.assertEqual(result.stderr, expected_error)
 
 
 class ScheduleDateTests(unittest.TestCase):
@@ -941,21 +976,27 @@ class ScheduleDateTests(unittest.TestCase):
         record.update(changes)
         return record
 
-    def check_records(self, records, zone="UTC", reference=None, source=None):
+    def check_records(self, records, zone="UTC", reference=None, *, clock_status=None, max_days=14):
+        """Evaluate the conditional caller with a fixed, optionally failing reference clock."""
         # Only the reference clock is replaced. GNU date still performs every
         # candidate conversion; no production clock override is introduced.
-        script = "set -Eeuo pipefail\n" + (self.functions if source is None else source) + r'''
+        script = "set -Eeuo pipefail\n" + self.functions + r'''
 REFERENCE_EPOCH=$2
+CLOCK_STATUS=$3
 date() {
     if [[ $# == 1 && $1 == +%s ]]; then
-        printf '%s\n' "${REFERENCE_EPOCH}"
+        printf '%s\n' "${REFERENCE_EPOCH}" || return 99
+        if [[ -n ${CLOCK_STATUS} ]]; then
+            printf 'clock reached\n' >&2 || return 99
+            return "${CLOCK_STATUS}"
+        fi
     else
         command date "$@"
     fi
 }
 selected=$(select_latest_successful_schedule "$1")
 # The conditional also proves refusals do not depend on caller errexit.
-if assert_schedule_fresh "${selected}" shfmt-update.yml 14; then
+if assert_schedule_fresh "${selected}" shfmt-update.yml "$4"; then
     printf '%s\n' "${selected}"
 else
     exit "$?"
@@ -965,23 +1006,26 @@ fi
         environment.pop("BASH_ENV", None)
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-c", script, "schedule-date-fixture",
-             json.dumps(records), str(self.REFERENCE_EPOCH if reference is None else reference)],
+             json.dumps(records), str(self.REFERENCE_EPOCH if reference is None else reference),
+             "" if clock_status is None else str(clock_status), str(max_days)],
             capture_output=True, text=True, timeout=5, check=False, env=environment,
         )
 
-    def assert_invalid_timestamp(self, record, **options):
-        result = self.check_records([record], **options)
-        self.assertEqual(result.returncode, 65, "invalid timestamp was accepted: " + result.stdout)
+    def assert_invalid_timestamp(self, result):
+        """Check the same completed process for the expected refusal and no publication."""
+        self.assertNotEqual(result.returncode, 0, "invalid timestamp was accepted")
+        self.assertEqual(result.returncode, 65, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("invalid createdAt timestamp", result.stderr)
 
     def test_missing_empty_and_non_string_dates_are_rejected(self):
         missing = self.run_record()
         del missing["createdAt"]
-        self.assert_invalid_timestamp(missing)
+        self.assert_invalid_timestamp(self.check_records([missing]))
         for value in (None, "", " ", "\t\n", False, True, 0, 1790856000, [], {}):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_relative_partial_and_unzoned_dates_are_rejected(self):
         for value in (
@@ -994,7 +1038,8 @@ fi
             "2026-09-30T12:00:00Zjunk", "junk2026-09-30T12:00:00Z",
         ):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_impossible_calendar_clock_and_offsets_are_rejected(self):
         for value in (
@@ -1005,7 +1050,8 @@ fi
             "2026-09-30T12:00:00+00:60", "2026-09-30T12:00:00-99:00",
         ):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_absolute_timezone_and_fraction_variants_are_accepted(self):
         for value in (
@@ -1016,17 +1062,21 @@ fi
             "2026-09-30T17:30:00.123456789+05:30",
         ):
             with self.subTest(value=value):
-                result = self.check_records([self.run_record(createdAt=value)])
+                record = self.run_record(createdAt=value)
+                result = self.check_records([record])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout)["createdAt"], value)
+                self.assertEqual(json.loads(result.stdout), record, "Wrong selected schedule")
 
     def test_leap_day_is_valid_in_a_leap_year(self):
         reference = int(datetime(2024, 3, 1, 12, tzinfo=timezone.utc).timestamp())
-        result = self.check_records([self.run_record(createdAt="2024-02-29T12:00:00Z")],
-                                    reference=reference)
+        record = self.run_record(createdAt="2024-02-29T12:00:00Z")
+        result = self.check_records([record], reference=reference)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout, "Missing selected schedule")
+        self.assertEqual(json.loads(result.stdout), record)
 
     def test_exact_freshness_boundaries_are_timezone_independent(self):
+        """Require the original selected record or a precise refusal in every timezone."""
         # POSIX TZ rules do not silently fall back to UTC when tzdata is absent.
         for zone, offset in (("UTC0", "+0000"), ("HST10", "-1000"), ("JST-9", "+0900")):
             actual = subprocess.run(
@@ -1052,15 +1102,48 @@ fi
                 ("2026-10-01T12:00:00.999999999Z", 0),
             ):
                 with self.subTest(zone=zone, value=value):
-                    result = self.check_records([self.run_record(createdAt=value)], zone=zone)
+                    record = self.run_record(createdAt=value)
+                    result = self.check_records([record], zone=zone)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     if expected:
+                        self.assertEqual(result.stdout, "")
                         self.assertIn("older than 14 days", result.stderr)
+                    else:
+                        self.assertEqual(json.loads(result.stdout), record,
+                                         "Wrong selected schedule")
+
+    def test_reference_clock_refuses_invalid_seconds_and_late_errors(self):
+        """A usable number followed by failure is not a trusted observation."""
+        for clock, status in (
+            (self.REFERENCE_EPOCH, 70), ("", 0), ("1790856000+0", 0),
+            ("01790856000", 0), (self.REFERENCE_EPOCH + 2**64, 0),
+        ):
+            with self.subTest(clock=clock, status=status):
+                result = self.check_records(
+                    [self.run_record()], reference=clock, clock_status=status,
+                )
+                self.assertEqual(result.returncode, 65)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "clock reached\n"
+                                 "FAIL: unable to read the reference clock for shfmt-update.yml.\n")
+
+    def test_large_day_limit_cannot_wrap_or_admit_a_future_record(self):
+        """Very large positive limits still preserve the direction of time."""
+        record = self.run_record(createdAt="2026-08-01T12:00:00Z")
+        result = self.check_records([record], max_days=2**64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), record)
+        future = self.run_record(createdAt="2026-10-01T12:00:01Z")
+        result = self.check_records([future], max_days=2**64)
+        self.assertEqual(result.returncode, 65)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("older than", result.stderr)
 
     def test_rerun_metadata_does_not_refresh_original_creation(self):
         result = self.check_records([self.run_record(
             createdAt="2026-09-17T11:59:59Z", updatedAt="2026-10-01T12:00:00Z", runAttempt=2)])
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertIn("older than 14 days", result.stderr)
 
     def test_schedule_selection_policy_is_preserved(self):
@@ -1068,16 +1151,17 @@ fi
                     self.run_record(conclusion="failure"), self.run_record(status="in_progress")]
         result = self.check_records(excluded)
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertIn("no successful scheduled run", result.stderr)
         earlier = self.run_record(databaseId=122, createdAt="2026-09-20T12:00:00Z")
-        result = self.check_records(excluded + [earlier])
+        result = self.check_records(excluded + [earlier, self.run_record()])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["databaseId"], 122)
+        self.assertEqual(json.loads(result.stdout), earlier)
         # Selection still uses the first successful schedule in API order; an
         # invalid selected timestamp must not fall back to an older success.
-        self.assert_invalid_timestamp(self.run_record(createdAt="yesterday"))
+        self.assert_invalid_timestamp(self.check_records([self.run_record(createdAt="yesterday")]))
         result = self.check_records([self.run_record(createdAt="yesterday"), earlier])
-        self.assertEqual(result.returncode, 65, result.stderr)
+        self.assert_invalid_timestamp(result)
 
     def test_removing_json_date_guard_is_detected_by_negative_witness(self):
         start = self.functions.index('    if ! created_at=$(jq -er --arg pattern ')
@@ -1085,11 +1169,13 @@ fi
         mutant = (self.functions[:start] +
                   '    created_at=$(jq -r ".createdAt" <<<"${run_json}")\n' + self.functions[end:])
         witness = self.run_record(createdAt="2026-10-01T12:00:00Z yesterday")
-        self.assert_invalid_timestamp(witness)
-        result = self.check_records([witness], source=mutant)
+        self.assert_invalid_timestamp(self.check_records([witness]))
+        with patch.object(self, "functions", mutant):
+            result = self.check_records([witness])
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), witness)
         with self.assertRaisesRegex(AssertionError, "invalid timestamp was accepted"):
-            self.assert_invalid_timestamp(witness, source=mutant)
+            self.assert_invalid_timestamp(result)
 
 
 class PreflightTests(unittest.TestCase):

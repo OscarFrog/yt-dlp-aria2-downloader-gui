@@ -3237,6 +3237,12 @@ It validates the JSON value before shell extraction can discard trailing LF or
 NUL bytes. Empty, relative, malformed and partially recognized dates fail with
 65. The existing whole-second comparison rejects future dates and ages greater
 than fourteen days; the exact fourteen-day boundary remains admissible.
+Both date conversions must succeed and produce canonical signed decimal
+seconds with at most 18 digits. A failed clock probe is a refusal even if
+it printed a plausible time. The comparison handles large positive day
+limits without multiplying a value that could overflow. A collection
+failure must stop before either schedule is handed to the report writer,
+including when the caller tests the function in a conditional.
 `ScheduleDateTests` in `tests/ci-validation-integration.py` exercises these
 boundaries with an independent fixed clock, timezone variants and a mutation
 that removes the JSON date guard. The test clock does not change the host clock
