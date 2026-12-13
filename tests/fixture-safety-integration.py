@@ -1033,6 +1033,68 @@ printf 'accepted %s\n' "$LC_ALL"
                 self.assertEqual(result.stdout, b'' if diagnostic else b'accepted C.UTF-8\n')
                 self.assertEqual(result.stderr, diagnostic)
 
+    def test_network_cleanup_needs_complete_records_and_absent_names(self):
+        script = """
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-engine.sh"
+assert_mock_network_records "${SCENARIO}" "${PHASES}"
+printf 'checked\\n'
+"""
+        log = self.base / 'phases'
+        metadata = self.base / '.yt-dlp-aria2.ABCDef12'
+        entries = [metadata / item for item in
+                   ('cookies.txt', 'plan.json', 'cookies.txt', 'transfer-plan.json')]
+        complete = b''.join(os.fsencode(item) + b'\n' for item in entries)
+        workspace_path = self.base / '.media-work.12345678'
+        workspace = os.fsencode(workspace_path) + b'\n'
+        paths = self.base / 'phases.paths'
+        work = self.base / 'phases.workspaces'
+        for scenario, data, spaces, status, reason in (
+            ('plan', None, None, 0, b''),
+            ('plan', None, b'', 1, b'path records differ'),
+            ('aria2', b''.join(complete.splitlines(True)[:2]), workspace, 0, b''),
+            ('aria2', b''.join(complete.splitlines(True)[:2]), b'', 1, b'path records differ'),
+            ('native', complete, None, 2, b'evidence unavailable'),
+            ('native', complete, workspace, 1, b'path records differ'),
+            ('native', None, workspace * 2, 2, b'evidence unavailable'),
+            ('native', b'', workspace * 2, 1, b'path records differ'),
+            ('native', complete[:-1], workspace * 2, 1, b'path records differ'),
+            ('native-hls', complete, workspace, 1, b'path records differ'),
+            ('native-hls', complete, workspace * 2, 0, b''),
+            ('native', complete, workspace * 2, 1, b'retained private metadata'),
+            ('native-hls', complete, workspace * 2, 1, b'retained private metadata'),
+        ):
+            with self.subTest(scenario=scenario, status=status, paths=data, workspaces=spaces):
+                workspace_path.unlink(missing_ok=True)
+                metadata.unlink(missing_ok=True)
+                work.unlink(missing_ok=True)
+                paths.unlink(missing_ok=True)
+                if data is not None:
+                    paths.write_bytes(data)
+                if spaces is not None:
+                    work.write_bytes(spaces)
+                if reason == b'retained private metadata':
+                    survivor = metadata if scenario == 'native' else workspace_path
+                    survivor.symlink_to(self.base / 'missing')
+                    self.assertTrue(survivor.is_symlink())
+                    self.assertFalse(survivor.exists())
+                result = self.shell(
+                    script, env={'SCENARIO': scenario, 'PHASES': str(log)}, text=False,
+                )
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stdout, b'' if status else b'checked\n')
+                if status:
+                    prefix = b'TEST ERROR: ' if status == 2 else b'FAIL: '
+                    suffix = b' (status 2)' if status == 2 else b''
+                    if reason == b'retained private metadata':
+                        suffix = b' or workspace'
+                    self.assertEqual(
+                        result.stderr,
+                        prefix + b'Network ' + scenario.encode('ascii') + b' ' + reason + suffix + b'.\n',
+                    )
+                else:
+                    self.assertEqual(result.stderr, b'')
+
     def test_mock_hls_remux_uses_the_effective_output_codec(self):
         script = """
 set -eu

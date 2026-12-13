@@ -2274,9 +2274,9 @@ PY_OWNED_STAGING_CRASH
 }
 
 test_mock_engine_network_destination() {
-    local scenario mode protocol network_output result_file phase_log final_path private_path
+    local scenario mode protocol network_output result_file phase_log final_path
     local legacy_staging legacy_identity current_legacy_identity
-    local final_entries filesystem_magic workspace_path
+    local final_entries filesystem_magic
     local scenario_url='https://example.com/watch?v=network-fixture'
     local -a profile_arguments=()
 
@@ -2346,16 +2346,9 @@ test_mock_engine_network_destination() {
         final_entries=$(find "${network_output}" -mindepth 1 -maxdepth 1 -printf '.\n' | wc -l)
         assert_equals 3 "${final_entries}" \
             'destination contains only final media and the two preexisting entries'
-        while IFS= read -r workspace_path; do
-            [[ ! -e ${workspace_path} && ! -L ${workspace_path} ]] \
-                || fail "Local media workspace survived successful ${scenario}."
-        done <"${phase_log}.workspaces"
+        assert_mock_network_records "${scenario}" "${phase_log}"
         assert_text_not_contains "${ASSERT_OUTPUT}" 'preserving ambiguous' \
             'normal network completion does not refuse active staging cleanup'
-        while IFS= read -r private_path; do
-            [[ ! -e ${private_path} ]] \
-                || fail "Private metadata survived controlled completion for ${scenario}."
-        done <"${phase_log}.paths"
 
         assert_file_has_line "${phase_log}" 'plan:private' \
             "private metadata during ${scenario} extraction"
@@ -2428,7 +2421,7 @@ assert_retained_mock_transfer() {
 
 test_mock_engine_network_failures() {
     local scenario output result phases variable expected protocol workspace cache
-    local private_path failure_value repaired_media
+    local failure_value repaired_media
     local -a profile=()
     local -a remux_temps=()
 
@@ -2489,12 +2482,7 @@ test_mock_engine_network_failures() {
             "Network ${scenario} published a failed result."
         assert_directory_empty "${output}" \
             "network ${scenario} leaves destination untouched on failure"
-        if [[ -f ${phases}.paths ]]; then
-            while IFS= read -r private_path; do
-                [[ ! -e ${private_path} ]] \
-                    || fail "Network ${scenario} retained private metadata."
-            done <"${phases}.paths"
-        fi
+        assert_mock_network_records "${scenario}" "${phases}"
         if [[ ${scenario} == remux || ${scenario} == source-swap || ${scenario} == remux-swap ]]; then
             read_retained_mock_workspace workspace "${cache}" .media-work
             assert_retained_mock_transfer "${phases}" "${workspace}" "${protocol}" "${ASSERT_OUTPUT}"
@@ -2804,7 +2792,7 @@ PY_PUBLICATION_RECOVERY
 }
 
 test_mock_engine_network_signals() {
-    local scenario output result phases marker termination protocol observation_status
+    local scenario output result phases marker termination protocol
     local dialog_receipt
     local state_home log_dir
     local -a invocation=()
@@ -2878,8 +2866,17 @@ test_mock_engine_network_signals() {
             "network ${scenario} private metadata during cancellation"
         # A stopped process alone cannot prove signal delivery or the phases
         # reached by the original transfer and the competing CLI plan.
-        observation_status=0
-        python3 -IB - "${scenario}" "${phases}" "${termination}" <<'PY_NETWORK_CANCEL' || observation_status=$?
+        assert_mock_network_records "${scenario}" "${phases}" "${termination}"
+        assert_no_test_processes "network ${scenario} left descendants"
+    done
+}
+
+# The mocks have exited. Bind complete path records to the phases actually
+# expected, including failures before any observer can publish a path.
+assert_mock_network_records() {
+    (($# == 2 || $# == 3)) || test_error 'Expected a network scenario, log and optional signal receipt.'
+    local scenario=$1 observation_status=0
+    python3 -IB - "$@" <<'PY_NETWORK_RECORDS' || observation_status=$?
 """Check the closed network logs after the worker and any competitor exit."""
 
 import os
@@ -2908,13 +2905,13 @@ def paths(path: str, count: int) -> list[bytes]:
     return entries
 
 
-def require_removed(path: bytes) -> None:
+def require_removed(path: bytes, *, status: int = 5) -> None:
     """Only ENOENT proves absence. A dangling symlink is still an entry."""
     try:
         os.lstat(path)
     except FileNotFoundError:
         return
-    raise SystemExit(5)
+    raise SystemExit(status)
 
 
 def verify_cleanup(phases: str, gui: bool, direct: bool) -> None:
@@ -2964,21 +2961,61 @@ def verify(scenario: str, phases: str, termination: str) -> None:
     verify_cleanup(phases, gui, direct)
 
 
+def verify_transfer(scenario: str, phases: str) -> None:
+    """Check cleanup without treating retained recovery media as a leak."""
+    if scenario == "plan":
+        # The planning mock fails before calling network-check.py.
+        for suffix in (".paths", ".workspaces"):
+            require_removed(os.fsencode(phases + suffix), status=4)
+        return
+    direct = scenario in ("direct-video", "direct-audio", "source-swap")
+    completed = scenario in ("direct-video", "direct-audio", "native-hls", "native-dash", "youtube-hls")
+    if not completed and scenario not in ("aria2", "native", "remux", "source-swap", "remux-swap"):
+        raise SystemExit(2)
+    names = [b"cookies.txt", b"plan.json"]
+    if direct:
+        names.extend((b"cookies.txt", b"aria2.input"))
+    if scenario != "aria2":
+        # The aria2 failure is injected before its observer and native replay.
+        names.extend((b"cookies.txt", b"transfer-plan.json"))
+    records = paths(phases + ".paths", len(names))
+    parent = os.path.dirname(records[0])
+    if not re.fullmatch(rb"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", os.path.basename(parent)):
+        raise SystemExit(4)
+    if records != [parent + b"/" + name for name in names]:
+        raise SystemExit(4)
+    for entry in dict.fromkeys(records):
+        require_removed(entry)
+    require_removed(parent)
+    # Later failures have separate assertions for retained recovery media.
+    if completed or scenario in ("aria2", "native"):
+        count = 1 if scenario == "aria2" else 3 if direct else 2
+        work = paths(phases + ".workspaces", count)
+        if len(set(work)) != 1 or not re.fullmatch(
+            rb"\.media-work\.[A-Za-z0-9]{8}", os.path.basename(work[0])
+        ):
+            raise SystemExit(4)
+        require_removed(work[0])
+
+
 try:
-    verify(sys.argv[1], sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 3:
+        verify_transfer(sys.argv[1], sys.argv[2])
+    elif sys.argv[1] in ("HUP", "INT", "TERM", "gui-direct", "gui-hls"):
+        verify(sys.argv[1], sys.argv[2], sys.argv[3])
+    else:
+        raise SystemExit(2)
 except OSError:
     raise SystemExit(2) from None
-PY_NETWORK_CANCEL
-        case ${observation_status} in
-            0) ;;
-            3) fail "Network ${scenario} cancellation phase sequence differs." ;;
-            4) fail "Network ${scenario} cancellation path records differ." ;;
-            5) fail "Network ${scenario} retained private metadata or workspace." ;;
-            6) fail "Network ${scenario} worker received the wrong signal." ;;
-            *) test_error "Network ${scenario} cancellation evidence unavailable (status ${observation_status})." ;;
-        esac
-        assert_no_test_processes "network ${scenario} left descendants"
-    done
+PY_NETWORK_RECORDS
+    case ${observation_status} in
+        0) ;;
+        3) fail "Network ${scenario} cancellation phase sequence differs." ;;
+        4) fail "Network ${scenario} path records differ." ;;
+        5) fail "Network ${scenario} retained private metadata or workspace." ;;
+        6) fail "Network ${scenario} worker received the wrong signal." ;;
+        *) test_error "Network ${scenario} evidence unavailable (status ${observation_status})." ;;
+    esac
 }
 
 mock_engine_internal_record_cleanup() {

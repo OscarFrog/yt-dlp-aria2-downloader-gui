@@ -4120,6 +4120,18 @@ with a mode-`0755` marker must survive. Local audio/video success cases require
 active staging removal; identity replacements and active directory/marker mode
 changes must instead preserve ambiguous state with an explicit diagnostic.
 
+The network mocks require complete, regular, non-link path receipts. Each
+planned transfer records cookies and the plan. A completed aria2 phase adds
+cookies and its input, and native replay adds cookies and the replay plan.
+Both receipts must be absent for the injected planning failure, which
+precedes the observer. This case cannot establish the names of unobserved
+paths. An injected aria2 failure leaves only the planning records. Verify
+one workspace entry per observed phase. After success or an incomplete
+transfer, that workspace must be gone. Check the recorded metadata and
+its parent with `lstat`. A dangling link is a surviving entry. Retain the
+separate recovery checks for remux and publication failures and the phase
+and signal evidence for cancellation.
+
 For network cancellation, the competing mock engine must return 75 with the
 media reservation conflict line. Other temporary failures cannot qualify the
 case. The original engine must still be running before signal delivery and
