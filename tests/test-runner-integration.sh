@@ -3299,7 +3299,8 @@ fi
     result = subprocess.run(["bash", "-c", command, "scan-fixture", str(fixture_project), *map(str, announced)],
                             env=dict(os.environ, MOCK_OBSERVATION_FAULT=fault, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token),
                             capture_output=True, text=True, timeout=10, check=check)
-    return set(result.stdout.splitlines()) if check else result
+    # Rescue visits each published identity. Preserve duplicate rows for the caller to reject.
+    return result.stdout.splitlines() if check else result
 
 
 with tempfile.TemporaryDirectory(prefix="mock-process-scan-") as directory:
@@ -3407,8 +3408,8 @@ printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]
         announced = tuple(p.pid for p in children)
         if scan(token + 'foreign', announced=announced):
             raise AssertionError("foreign process was selected")
-        if scan(token, announced=announced) != {str(child.pid)}:
-            raise AssertionError("argv-free live witness missing or unrelated process selected")
+        if scan(token, announced=announced) != [str(child.pid)]:
+            raise AssertionError("expected exactly one PID for the argv-free live witness")
         if child.poll() is not None or foreign.poll() is not None:
             raise AssertionError("the observation-only scanner signaled a witness")
     finally:
@@ -3444,8 +3445,8 @@ print(child.pid, flush=True)
                 raise AssertionError("orphan did not create its own session")
             if not Path(f"/proc/{orphan}/exe").samefile("/usr/bin/sleep"):
                 raise AssertionError("orphan did not execute sleep")
-            if scan(token, announced=(orphan,)) != {str(orphan)}:
-                raise AssertionError("token scanner lost an exec/new-session orphan")
+            if scan(token, announced=(orphan,)) != [str(orphan)]:
+                raise AssertionError("expected exactly one PID for the exec/new-session orphan")
 
             handle = os.pidfd_open(orphan)
             try:

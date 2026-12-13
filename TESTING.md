@@ -1559,7 +1559,10 @@ supplies test-only token predicates to runner cancellation fixtures; production
 supervision does not import this test module. A never-observed orphan that has
 removed its token remains outside this attribution guarantee.
 
-The mock scanner fixture starts with a childless subreaper. Before the
+The live worker and orphan checks each require exactly one matching PID
+line. Preserve duplicate lines when comparing results because rescue visits
+each published identity. Foreign and reaped witnesses must yield no lines.
+The orphan fixture starts with a childless subreaper. Before the
 scan it must collect the launcher and establish live adoption, a new session
 and the actual sleep executable independently of the PID announcement.
 After the scan it requires the child's TERM status. Bound cleanup, including
