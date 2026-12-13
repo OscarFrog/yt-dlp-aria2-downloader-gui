@@ -1013,16 +1013,18 @@ qualify_gui_ytdlp_failure_diagnostics() {
 }
 
 test_mock_gui_diagnostic_logs() {
-    local boundary_log_found boundary_question_log boundary_text_info_log
+    local boundary_question_log boundary_text_info_log viewer_filenames=0
+    local comparison_status dialog_reference gui_status
+    local snapshot_dir snapshot_output snapshot_receipt snapshot_state
     local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
-    local inconsistent_question_log inconsistent_text_info_log log_dir log_mode
+    local inconsistent_question_log inconsistent_text_info_log log_dir
     local inside_case inside_media inside_resolved option
     local -a inside_dialog=() inside_texts=()
     local inconsistent_state log_size logs_after logs_before outside_question_log
     local postprocess_status=0
     local outside_case outside_fd outside_result_path
-    local retained_log runtime_question_log
+    local runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
     local single_line_error_capture
@@ -1091,19 +1093,38 @@ test_mock_gui_diagnostic_logs() {
 
     qualify_gui_ytdlp_failure_diagnostics
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-boundary-redaction'
-    boundary_question_log="${TEST_ROOT}/boundary-question.bin"
-    boundary_text_info_log="${TEST_ROOT}/boundary-text-info.bin"
-    rm -f -- "${boundary_question_log}" "${boundary_text_info_log}"
-    assert_status 7 'boundary-crossing failed GUI download status is propagated' \
-        env MOCK_PLAN_PROTOCOL='m3u8_native' \
-        MOCK_BOUNDARY_LOG=1 \
+    snapshot_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'boundary-state.XXXXXXXX') \
+        || test_error 'Cannot isolate the boundary snapshot.'
+    snapshot_dir="${snapshot_state}/yt-dlp-aria2-downloader"
+    snapshot_receipt="${snapshot_state}/input"
+    snapshot_output="${snapshot_state}/output"
+    boundary_question_log="${snapshot_state}/question.bin"
+    boundary_text_info_log="${snapshot_state}/viewer.bin"
+    gui_status=0
+    env XDG_STATE_HOME="${snapshot_state}" MOCK_PLAN_PROTOCOL='m3u8_native' \
+        MOCK_BOUNDARY_LOG=1 MOCK_SNAPSHOT_RECEIPT="${snapshot_receipt}" \
         MOCK_YTDLP_EXIT_STATUS=7 \
         MOCK_QUESTION_ARGS_LOG="${boundary_question_log}" \
         MOCK_QUESTION_STATUS=0 \
         MOCK_TEXT_INFO_ARGS_LOG="${boundary_text_info_log}" \
-        "${GUI_UNDER_TEST}"
+        MOCK_TEXT_INFO_CONTENT_CAPTURE="${snapshot_state}/viewed" \
+        "${GUI_UNDER_TEST}" >"${snapshot_output}" 2>&1 || gui_status=$?
+    assert_equals 7 "${gui_status}" 'boundary-crossing failed GUI download status is propagated'
+    # Inspect before an assertion can include the received dialog text in a failure.
+    search_status=0
+    LC_ALL=C grep -aF -f - -- "${snapshot_state}/viewed" "${snapshot_output}" \
+        "${boundary_question_log}" "${boundary_text_info_log}" \
+        <<<$'BOUNDARY_SECRET\nCOMPLETE_SECRET' >/dev/null || search_status=$?
+    case ${search_status} in
+        0) fail 'A partial URL or complete URL escaped boundary redaction.' ;;
+        1) ;;
+        *) test_error 'Cannot inspect boundary redaction outputs.' ;;
+    esac
+    if [[ ! -f ${snapshot_receipt} || -L ${snapshot_receipt} ]] \
+        || ! cmp -s -- "${snapshot_receipt}" - <<<'0'; then
+        test_error 'Missing or invalid boundary snapshot receipt.'
+    fi
     assert_diagnostic_question "${boundary_question_log}" \
         'The download failed with status 7.' \
         'boundary-redaction diagnostic'
@@ -1115,58 +1136,40 @@ test_mock_gui_diagnostic_logs() {
     assert_array_contains viewed_log_arguments '--ok-label=Close' \
         'diagnostic viewer Close action'
     viewed_log=''
-    for retained_log in "${viewed_log_arguments[@]}"; do
-        case ${retained_log} in
-            --filename=*) viewed_log=${retained_log#--filename=} ;;
+    for option in "${viewed_log_arguments[@]}"; do
+        case ${option} in
+            --filename=*)
+                ((viewer_filenames += 1))
+                viewed_log=${option#--filename=}
+                ;;
             *) ;;
         esac
     done
-    [[ -n ${viewed_log} ]] \
-        || fail 'The diagnostic viewer did not receive a retained-log filename.'
-    [[ ${viewed_log} == "${log_dir}"/download-*.log ]] \
-        || fail "The diagnostic viewer escaped the private state directory: ${viewed_log}"
-    [[ -f ${viewed_log} && ! -L ${viewed_log} ]] \
-        || fail "The diagnostic viewer did not receive a regular retained log: ${viewed_log}"
-    assert_path_mode "${viewed_log}" 600 \
-        'diagnostic viewer retained-log mode'
+    assert_equals 1 "${viewer_filenames}" 'diagnostic viewer receives exactly one filename'
+    shopt -s nullglob
+    failed_logs=("${snapshot_dir}"/download-*.log)
+    shopt -u nullglob
+    assert_equals 1 "${#failed_logs[@]}" 'a boundary-crossing failure retains one new log'
+    [[ -f ${failed_logs[0]} && ! -L ${failed_logs[0]} ]] \
+        && builtin test "${viewed_log}" = "${failed_logs[0]}" \
+        || fail 'The diagnostic viewer did not receive the current retained log.'
+    assert_path_mode "${viewed_log}" 600 'diagnostic viewer retained-log mode'
+    comparison_status=0
+    cmp -s -- "${viewed_log}" "${snapshot_state}/viewed" || comparison_status=$?
+    case ${comparison_status} in
+        0) ;;
+        1) fail 'The diagnostic viewer received different log bytes.' ;;
+        *) test_error 'Cannot compare the diagnostic viewer capture.' ;;
+    esac
     assert_file_contains "${viewed_log}" 'FINAL_MARKER' \
         'diagnostic viewer opens the current failure log'
     assert_file_contains "${viewed_log}" '[REDACTED_URL]' \
         'diagnostic viewer opens a sanitized log'
-    assert_file_not_contains "${viewed_log}" 'COMPLETE_SECRET' \
-        'diagnostic viewer never opens the raw failure log'
-    assert_retained_log_identity_footer "${viewed_log}" \
-        'truncated retained diagnostic'
-    logs_after=$(count_logs)
-    assert_equals "$((logs_before + 1))" "${logs_after}" \
-        'a boundary-crossing failure retains one new log'
-    shopt -s nullglob
-    failed_logs=("${log_dir}"/download-*.log)
-    shopt -u nullglob
-    boundary_log_found=false
-    for retained_log in "${failed_logs[@]}"; do
-        search_status=0
-        grep -Fq -- 'FINAL_MARKER' "${retained_log}" 2>/dev/null || search_status=$?
-        case ${search_status} in
-            0) ;;
-            1) continue ;;
-            *) test_error 'Cannot inspect a retained log for the boundary-redaction marker.' ;;
-        esac
-        boundary_log_found=true
-        assert_file_not_contains "${retained_log}" 'BOUNDARY_SECRET' \
-            'partial URL at the retained boundary is discarded'
-        assert_file_not_contains "${retained_log}" 'COMPLETE_SECRET' \
-            'complete URL in retained diagnostics is redacted'
-        assert_file_contains "${retained_log}" '[REDACTED_URL]' \
-            'retained boundary fixture contains a URL redaction marker'
-        log_size=$(stat -c '%s' -- "${retained_log}")
-        ((log_size <= 8388608)) \
-            || fail "Retained log exceeds 8 MiB: ${log_size} bytes."
-        log_mode=$(stat -c '%a' -- "${retained_log}")
-        assert_equals '600' "${log_mode}" 'retained boundary log mode'
-    done
-    [[ ${boundary_log_found} == true ]] \
-        || fail 'No retained boundary-redaction log contains the final marker.'
+    assert_retained_log_identity_footer "${viewed_log}" 'truncated retained diagnostic'
+    log_size=$(stat -c '%s' -- "${viewed_log}") || test_error 'Cannot measure retained log.'
+    [[ ${log_size} =~ ^[0123456789]+$ ]] || test_error 'Invalid retained log size.'
+    ((log_size <= 8388608)) || fail 'Retained log exceeds 8 MiB.'
+    assert_no_retained_log_staging "${snapshot_dir}" 'boundary-redaction diagnostic'
 
     single_line_bundle="${TEST_ROOT}/single-line-diagnostic-bundle"
     mkdir -p -- "${single_line_bundle}"
@@ -1435,43 +1438,54 @@ EOF_MISSING_FINAL_ENGINE
         'The download failed with status 1.' \
         'runtime-preparation diagnostic'
 
-    logs_before=$(count_logs)
     prepare_argument_log 'gui-sanitization-failure'
-    sanitization_error_capture="${TEST_ROOT}/sanitization-failure-error.txt"
-    sanitization_question_log="${TEST_ROOT}/sanitization-failure-question.bin"
-    sanitization_text_info_log="${TEST_ROOT}/sanitization-failure-text-info.bin"
-    rm -f -- "${sanitization_error_capture}" \
-        "${sanitization_question_log}" "${sanitization_text_info_log}"
-    assert_status 7 'failed log sanitization never exposes the live diagnostic' \
-        env MOCK_PLAN_PROTOCOL='m3u8_native' \
+    snapshot_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'sanitization-state.XXXXXXXX') \
+        || test_error 'Cannot isolate the failed sanitization.'
+    snapshot_dir="${snapshot_state}/yt-dlp-aria2-downloader"
+    snapshot_receipt="${snapshot_state}/input"
+    snapshot_output="${snapshot_state}/output"
+    sanitization_error_capture="${snapshot_state}/error.txt"
+    sanitization_question_log="${snapshot_state}/question.bin"
+    sanitization_text_info_log="${snapshot_state}/viewer.bin"
+    : >"${sanitization_question_log}"
+    : >"${sanitization_text_info_log}"
+    dialog_reference=$(capture_empty_mock_logs "${sanitization_question_log}" "${sanitization_text_info_log}") \
+        || test_error 'Cannot prepare sanitization dialog observations.'
+    gui_status=0
+    env XDG_STATE_HOME="${snapshot_state}" MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=7 \
         MOCK_FAILURE_DIAGNOSTIC_URL=1 \
-        MOCK_SANITIZATION_FAILURE=1 \
+        MOCK_SANITIZATION_FAILURE=1 MOCK_SNAPSHOT_RECEIPT="${snapshot_receipt}" \
         MOCK_ERROR_CAPTURE="${sanitization_error_capture}" \
         MOCK_QUESTION_ARGS_LOG="${sanitization_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${sanitization_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'failed sanitization publishes no retained diagnostic log'
+        "${GUI_UNDER_TEST}" >"${snapshot_output}" 2>&1 || gui_status=$?
+    assert_equals 7 "${gui_status}" 'failed sanitization preserves the worker status'
+    if [[ ! -f ${snapshot_receipt} || -L ${snapshot_receipt} ]] \
+        || ! cmp -s -- "${snapshot_receipt}" - <<<'0:75'; then
+        test_error 'Missing or invalid sanitizer input or failure status.'
+    fi
+    assert_file_has_line "${snapshot_output}" 'Warning: unable to sanitize the diagnostic log.' \
+        'the GUI handles the failed sanitizer'
+    logs_after=$(count_retained_log_entries "${snapshot_dir}" published) \
+        || test_error 'Cannot inspect retained logs after failed sanitization.'
+    assert_equals 0 "${logs_after}" 'failed sanitization publishes no retained diagnostic log'
+    assert_no_retained_log_staging "${snapshot_dir}" 'failed sanitization'
     assert_file_contains "${sanitization_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
+        $'The download failed with status 7.\n\nA safe diagnostic log could not be prepared.' \
         'failed-sanitization safe fallback'
     assert_file_not_contains "${sanitization_error_capture}" 'Select View log' \
         'failed sanitization never recommends an unavailable diagnostic action'
-    assert_file_not_contains "${sanitization_error_capture}" \
-        'UNSANITIZED_DIAGNOSTIC_SECRET' \
-        'failed-sanitization fallback hides the raw diagnostic URL'
-    [[ ! -s ${sanitization_question_log} ]] \
-        || fail 'Failed sanitization still offered an unsafe View log action.'
-    [[ ! -s ${sanitization_text_info_log} ]] \
-        || fail 'Failed sanitization opened an unsafe diagnostic viewer.'
+    assert_mock_logs_stayed_empty "${dialog_reference}" \
+        'Failed sanitization offered a question or opened a diagnostic viewer.' \
+        "${sanitization_question_log}" "${sanitization_text_info_log}"
     search_status=0
-    grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}" 2>/dev/null || search_status=$?
+    LC_ALL=C grep -RaF -f - -- "${snapshot_dir}" "${snapshot_output}" "${sanitization_error_capture}" \
+        <<<'UNSANITIZED_DIAGNOSTIC_SECRET' >/dev/null 2>&1 || search_status=$?
     case ${search_status} in
-        0) fail 'A raw diagnostic URL escaped into the retained state directory.' ;;
+        0) fail 'A raw URL escaped failed sanitization.' ;;
         1) ;;
-        *) test_error 'Cannot inspect the retained state directory for a raw diagnostic URL.' ;;
+        *) test_error 'Cannot inspect the failed sanitization outputs.' ;;
     esac
 }
 

@@ -1697,23 +1697,70 @@ EOF_MV
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ${MOCK_SANITIZATION_FAILURE:-0} == 1 ]]; then
-    for argument in "$@"; do
-        case ${argument} in
-            */log-snapshot.* | */log-truncated.*)
-                printf '%s\n' 'Simulated diagnostic sanitization failure.' >&2
-                exit 75
-                ;;
-            *) ;;
-        esac
-    done
+if [[ -n ${MOCK_SNAPSHOT_RECEIPT:-} && $# == 7 && ${LC_ALL:-} == C &&
+    $1 == -E && $2 == -e && $3 == *'[REDACTED_URL]'* &&
+    $4 == -e && $5 == *'[REDACTED_SOURCE]'* && $6 == -- &&
+    ($7 == */log-snapshot.* || $7 == */log-truncated.*) ]]; then
+    # Inspect the private bytes at the redactor, independently of what the
+    # producer intended to write. Never copy their contents into the receipt.
+    input_status=0
+    python3 -IB - "$7" <<'PY_SNAPSHOT' || input_status=$?
+"""Witness the private diagnostic input before the real or failing sed."""
+from pathlib import Path
+import os
+import sys
+
+source = Path(sys.argv[1])
+LIMIT = 8 * 1024 * 1024
+
+
+def snapshot(path: Path) -> bytes:
+    """Read at most one byte past the permitted private window."""
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(2)
+    with path.open("rb") as stream:
+        data = stream.read(LIMIT + 2)
+    if len(data) > LIMIT + 1:
+        raise SystemExit(2)
+    return data
+
+
+if os.environ.get("MOCK_SANITIZATION_FAILURE") == "1":
+    URL = b"https://example.invalid/private?token=UNSANITIZED_DIAGNOSTIC_SECRET"
+    valid = (
+        source.name.startswith("log-snapshot.")
+        and snapshot(source).split(b"\n")[:-1].count(URL) == 1
+    )
+else:
+    # The first line must straddle the cut, not just exist somewhere in a
+    # small log. The complete URL and marker must still reach redaction.
+    (raw,) = source.parent.glob("log-snapshot.*")
+    window = snapshot(raw)
+    prefix, _, rest = window.partition(b"\n")
+    TRAILER = b"https://example.invalid/private?token=COMPLETE_SECRET\nFINAL_MARKER\n"
+    valid = (
+        source.name.startswith("log-truncated.")
+        and len(window) == LIMIT + 1
+        and prefix.startswith(b"XX")
+        and prefix.lstrip(b"X") == b"BOUNDARY_SECRET"
+        and TRAILER in rest
+        and snapshot(source) == rest
+    )
+raise SystemExit(0 if valid else 1)
+PY_SNAPSHOT
+    if [[ ${MOCK_SANITIZATION_FAILURE:-0} == 1 ]]; then
+        trap '(printf "%s:%s\n" "${input_status}" "$?" >>"${MOCK_SNAPSHOT_RECEIPT}") || :' EXIT
+        (printf '%s\n' 'Simulated diagnostic sanitization failure.' >&2) || :
+        exit 75
+    fi
+    (printf '%s\n' "${input_status}" >>"${MOCK_SNAPSHOT_RECEIPT}") || :
 fi
 
 if [[ ${MOCK_PIPELINE_REDACTOR_FAILURE:-0} == 1 ]]; then
     for argument in "$@"; do
         case ${argument} in
             *'[REDACTED_SOURCE]'* | *'[REDACTED_URL]'*)
-                printf '%s\n' 'Simulated pipeline redactor failure.' >&2
+                (printf '%s\n' 'Simulated pipeline redactor failure.' >&2) || :
                 exit 75
                 ;;
             *) ;;
