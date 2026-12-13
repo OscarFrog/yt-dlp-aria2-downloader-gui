@@ -933,6 +933,7 @@ qualify_gui_ytdlp_failure_diagnostics() {
         info_log="${TEST_ROOT}/ytdlp-${action}-info.bin"
         progress_capture="${TEST_ROOT}/ytdlp-${action}-progress.txt"
         prepare_argument_log "failed-download-${action}"
+        rm -f -- "${info_log}" "${viewer_log}" "${viewer_capture}"
         receipt="${TEST_ROOT}/ytdlp-${action}-input"
         command_output="${TEST_ROOT}/ytdlp-${action}-output"
         [[ ! -e ${receipt} && ! -L ${receipt} ]] || test_error 'Stale GUI diagnostic receipt.'
@@ -951,7 +952,8 @@ qualify_gui_ytdlp_failure_diagnostics() {
         assert_equals 7 "${gui_status}" "failed GUI download status survives ${action}"
         assert_file_not_contains "${question_log}" 'The download is complete.' \
             'failed GUI download never offers successful completion'
-        [[ ! -s ${info_log} ]] || fail 'Failed download displayed a success info dialog.'
+        assert_mock_result_absent "${info_log}" \
+            'Failed download displayed a success info dialog.'
         assert_file_not_contains "${progress_capture}" '# Completed' \
             'failed GUI download never reports completed progress'
         shopt -s nullglob
@@ -1005,8 +1007,10 @@ qualify_gui_ytdlp_failure_diagnostics() {
                 *) test_error 'Cannot compare the viewed contents with the retained failure log.' ;;
             esac
         else
-            [[ ! -s ${viewer_log} && ! -e ${viewer_capture} ]] \
-                || fail 'Close unexpectedly opened the failure log.'
+            assert_mock_result_absent "${viewer_log}" \
+                'Close unexpectedly opened the failure log.'
+            assert_mock_result_absent "${viewer_capture}" \
+                'Close unexpectedly opened the failure log.'
         fi
     done
 }

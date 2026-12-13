@@ -1734,11 +1734,13 @@ an observation error. For valid A/V tail skew, require the exact result
 path and one LF in a regular record, plus nonempty regular media at that
 path. Neither name may be a symlink.
 
-When a mock Zenity question or text viewer must not open, remove its
-capture before the action and check that its name stays absent under the
-retained test root. Even an empty capture can indicate that redirection
+When a mock Zenity question, information dialog or text viewer must not
+open, remove its captures before the action and check that each name stays
+absent under the retained test root. Include the viewer content copy.
+Even an empty capture can indicate that redirection
 succeeded before the writer failed. Keep this separate from controls that
 intentionally pre-create an empty log and check its identity.
+
 Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.
