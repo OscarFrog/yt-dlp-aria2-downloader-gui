@@ -1567,7 +1567,10 @@ record INT separately and exit 130 for INT or 143 for TERM. A missing or
 empty receipt cannot establish delivery. Check their actual traps with
 the fixture safety suite. A failed write of a refusal diagnostic to stderr
 must preserve the selected exit status in the command doubles and GUI
-timeout wrapper. Required test data on stdout, including injected URLs
+timeout wrapper. The same fixture checks that the RPM signature harness
+keeps refusal status 65 for invalid arguments and a missing input, including
+a full diagnostic sink and a pipe without readers. Neither case prepares
+signers or packages. Required test data on stdout, including injected URLs
 and log-boundary payloads, must still be written successfully.
 In `gui-state`, the sed double checks the raw snapshot before redaction.
 Require one complete synthetic URL line and the injected sanitizer exit 75

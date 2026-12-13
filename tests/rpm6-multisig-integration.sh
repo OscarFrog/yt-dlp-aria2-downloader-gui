@@ -38,7 +38,8 @@ project_format=''
 V6_RPM=''
 
 fail() {
-    printf 'FAIL: %s\n' "$*" >&2
+    # A failed diagnostic, including SIGPIPE, must not replace the refusal.
+    (printf 'FAIL: %s\n' "$*") >&2 || :
     exit 65
 }
 

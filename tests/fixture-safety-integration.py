@@ -461,6 +461,8 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         """Require the exact diagnostic and the same refusal path on two broken sinks."""
         commands = {name: self.mock_downloader_command(name)
                     for name in ('ARIA2', 'DENO', 'FFMPEG', 'GUI_TIMEOUT', 'YTDLP')}
+        # The RPM harness rejects both invocations before creating keys or workspaces.
+        commands['RPM6'] = ['bash', str(SOURCE_ROOT / 'tests/rpm6-multisig-integration.sh')]
         plan = self.tmp / 'aria2.input'
         plan.touch()
         cookie = self.tmp / 'cookies.txt'
@@ -468,6 +470,10 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         plan_arg, cookie_arg = f'--input-file={plan}', f'--load-cookies={cookie}'
         # Each control reaches a distinct explicit refusal before the broken-stream variants.
         cases = (
+            ('RPM6', 'usage', [], 65, 'stderr',
+             b'FAIL: usage: rpm6-multisig-integration.sh UNSIGNED_PROJECT.rpm'),
+            ('RPM6', 'missing', ['missing-package.rpm'], 65, 'stderr',
+             b'FAIL: project RPM is not a regular file: missing-package.rpm'),
             ('ARIA2', 'version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
             ('ARIA2', 'help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
             ('ARIA2', 'injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
