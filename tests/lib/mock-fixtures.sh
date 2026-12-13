@@ -1123,6 +1123,8 @@ case ${1:-} in
         # its handlers. A Bash trap at the head of a pipeline can otherwise
         # exit from an interrupted child without running the trap body.
         exec python3 -c '
+"""Record delivery to the blocking aria2 double after handler installation."""
+
 import signal
 import sys
 import time
@@ -1133,27 +1135,32 @@ signal_diagnostic = sys.argv[3] == "1"
 
 
 def terminate(signal_number, _frame):
+    """Preserve the diagnostic handoff and identify the received signal."""
     if signal_diagnostic:
         # Let an unprotected filter receive the group signal before writing.
         # A successful marker proves that the diagnostic pipe stayed open.
         time.sleep(0.1)
-        sys.stdout.buffer.write(b"Final aria2 diagnostic: https://secret.example/cancel-token\n")
+        sys.stdout.buffer.write(
+            b"Final aria2 diagnostic: https://secret.example/cancel-token\n"
+        )
         sys.stdout.buffer.flush()
     if termination_marker:
-        with open(termination_marker, "w", encoding="utf-8") as marker:
-            marker.write(signal.Signals(signal_number).name.removeprefix("SIG"))
+        with open(termination_marker, "w", encoding="utf-8") as receipt:
+            receipt.write(signal.Signals(signal_number).name.removeprefix("SIG"))
     raise SystemExit(128 + signal_number)
 
 
 signal.signal(signal.SIGTERM, terminate)
 signal.signal(signal.SIGINT, terminate)
+if sys.argv[4] == "1":
+    signal.signal(signal.SIGHUP, terminate)
 if started_marker:
     with open(started_marker, "w", encoding="utf-8") as marker:
         marker.write("started")
 while True:
     signal.pause()
 ' "${MOCK_TERMINATION_MARKER:-}" "${MOCK_STARTED_MARKER:-}" \
-            "${MOCK_ARIA2_SIGNAL_DIAGNOSTIC:-0}"
+            "${MOCK_ARIA2_SIGNAL_DIAGNOSTIC:-0}" "${MOCK_NETWORK_PERMISSIONS:-0}"
     fi
 
     while IFS= read -r input_line || [[ -n ${input_line} ]]; do
@@ -2351,8 +2358,23 @@ for proc in Path("/proc").glob("[0-9]*/cmdline"):
     except (FileNotFoundError, PermissionError, ProcessLookupError):
         continue
     leaked |= any(token in data for token in tokens)
+# In the cancellation cases identify the planned protocol and the one
+# actually handed to native yt-dlp. Never log arbitrary plan content.
+label = phase
+if os.environ.get("MOCK_NETWORK_CANCEL") == "1" and phase in {"plan", "native"}:
+    if phase == "plan":
+        observed = arguments[2]
+    elif sum(arg.partition("=")[0] == "--load-info-json" for arg in arguments) != 1:
+        observed = "ambiguous"
+    else:
+        replay = json.loads(Path(option_value("--load-info-json")).read_bytes())
+        (selected,) = replay["formats"]
+        observed = selected.get("protocol")
+    if observed not in ("http", "m3u8_native", "http_dash_segments"):
+        observed = "invalid"
+    label += ":" + observed
 with open(os.environ["MOCK_NETWORK_PHASE_LOG"], "a", encoding="utf-8") as log:
-    log.write(phase + (":leaked\n" if leaked else ":private\n"))
+    log.write(label + (":leaked\n" if leaked else ":private\n"))
 if private_paths:
     with open(os.environ["MOCK_NETWORK_PHASE_LOG"] + ".paths", "a", encoding="utf-8") as log:
         for path in private_paths:

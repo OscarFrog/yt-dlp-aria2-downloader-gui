@@ -2757,7 +2757,7 @@ PY_PUBLICATION_RECOVERY
 }
 
 test_mock_engine_network_signals() {
-    local scenario output result phases marker termination protocol private_path
+    local scenario output result phases marker termination protocol observation_status
     local dialog_receipt
     local state_home log_dir
     local -a invocation=()
@@ -2779,7 +2779,7 @@ test_mock_engine_network_signals() {
         invocation=(
             env MOCK_NETWORK_PERMISSIONS=1
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py"
-            MOCK_NETWORK_PHASE_LOG="${phases}"
+            MOCK_NETWORK_CANCEL=1 MOCK_NETWORK_FS_MAGIC=0xfe534d42 MOCK_NETWORK_PHASE_LOG="${phases}"
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}"
             MOCK_PLAN_PROTOCOL="${protocol}" MOCK_LONG_DOWNLOAD=1
             MOCK_STARTED_MARKER="${marker}"
@@ -2829,10 +2829,107 @@ test_mock_engine_network_signals() {
             "network ${scenario} leaves no remote partial media"
         assert_file_not_contains "${phases}" 'leaked' \
             "network ${scenario} private metadata during cancellation"
-        while IFS= read -r private_path; do
-            [[ ! -e ${private_path} ]] \
-                || fail "Network ${scenario} retained private metadata."
-        done <"${phases}.paths"
+        # A stopped process alone cannot prove signal delivery or the phases
+        # reached by the original transfer and the competing CLI plan.
+        observation_status=0
+        python3 -IB - "${scenario}" "${phases}" "${termination}" <<'PY_NETWORK_CANCEL' || observation_status=$?
+"""Check the closed network logs after the worker and any competitor exit."""
+
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+
+def receipt(path: str) -> bytes:
+    """Only complete reads of regular non-link evidence are admissible."""
+    source = Path(path)
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise SystemExit(2)
+    return source.read_bytes()
+
+
+def paths(path: str, count: int) -> list[bytes]:
+    """The fixture writes one absolute name per LF-terminated record."""
+    *entries, tail = receipt(path).split(b"\n")
+    if tail or len(entries) != count:
+        raise SystemExit(4)
+    for entry in entries:
+        if not entry.startswith(b"/") or b"\0" in entry or b".." in entry.split(b"/"):
+            raise SystemExit(4)
+    return entries
+
+
+def require_removed(path: bytes) -> None:
+    """Only ENOENT proves absence. A dangling symlink is still an entry."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    raise SystemExit(5)
+
+
+def verify_cleanup(phases: str, gui: bool, direct: bool) -> None:
+    """Check one workspace per engine and report any surviving entry."""
+    work = paths(phases + ".workspaces", 2 if gui else 3)
+    metadata = paths(phases + ".paths", 4 if gui else 6)
+    first, last = os.path.dirname(metadata[0]), os.path.dirname(metadata[-1])
+    if work[0] != work[1] or (not gui and (work[0] == work[2] or first == last)):
+        raise SystemExit(4)
+    expected = [first + b"/cookies.txt", first + b"/plan.json", first + b"/cookies.txt"]
+    expected.append(first + (b"/aria2.input" if direct else b"/transfer-plan.json"))
+    if not gui:
+        expected.extend([last + b"/cookies.txt", last + b"/plan.json"])
+    if metadata != expected:
+        raise SystemExit(4)
+    for workspace in work:
+        if not re.fullmatch(
+            rb"\.media-work\.[A-Za-z0-9]{8}", os.path.basename(workspace)
+        ):
+            raise SystemExit(4)
+    for parent in (first, last):
+        if not re.fullmatch(
+            rb"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", os.path.basename(parent)
+        ):
+            raise SystemExit(4)
+    for entry in dict.fromkeys((*work, *metadata, first, last)):
+        require_removed(entry)
+
+
+def verify(scenario: str, phases: str, termination: str) -> None:
+    """Bind the simulated filesystem, plan, replay and signal to each case."""
+    protocol, signum = {
+        "HUP": (b"http", b"HUP"),
+        "INT": (b"m3u8_native", b"INT"),
+        "TERM": (b"http_dash_segments", b"TERM"),
+        "gui-direct": (b"http", b"TERM"),
+        "gui-hls": (b"m3u8_native", b"TERM"),
+    }[scenario]
+    gui = scenario.startswith("gui-")
+    direct = protocol == b"http"
+    plan = b"filesystem:0xfe534d42\nplan:" + protocol + b":private\n"
+    transfer = b"aria2:private\n" if direct else b"native:" + protocol + b":private\n"
+    if receipt(phases) != plan + transfer + (b"" if gui else plan):
+        raise SystemExit(3)
+    if receipt(termination) != signum:
+        raise SystemExit(6)
+    verify_cleanup(phases, gui, direct)
+
+
+try:
+    verify(sys.argv[1], sys.argv[2], sys.argv[3])
+except OSError:
+    raise SystemExit(2) from None
+PY_NETWORK_CANCEL
+        case ${observation_status} in
+            0) ;;
+            3) fail "Network ${scenario} cancellation phase sequence differs." ;;
+            4) fail "Network ${scenario} cancellation path records differ." ;;
+            5) fail "Network ${scenario} retained private metadata or workspace." ;;
+            6) fail "Network ${scenario} worker received the wrong signal." ;;
+            *) test_error "Network ${scenario} cancellation evidence unavailable (status ${observation_status})." ;;
+        esac
         assert_no_test_processes "network ${scenario} left descendants"
     done
 }

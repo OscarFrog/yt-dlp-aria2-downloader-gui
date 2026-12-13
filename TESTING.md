@@ -3849,6 +3849,16 @@ cannot establish absence. The parent separately checks session removal.
 This observation covers the dialog instant only. The CLI cases use their
 own explicit result targets.
 
+All five cases require the actual worker signal before cleanup can pass.
+CLI HUP, INT and TERM must reach the blocking double unchanged. Both GUI
+cases request TERM. Require the exact sequence of simulated filesystem,
+plan and transfer observations. Direct HTTP uses aria2. Native HLS and DASH
+must replay the protocol selected for the case from one unambiguous input.
+Only the CLI competitor adds a second plan, in separate private storage.
+Check complete metadata and workspace records and require all recorded
+entries to be gone, including dangling links. These mocks observe the
+specified phases on local storage. They do not qualify a real SMB mount.
+
 The real-tool simulation serves tiny generated media over loopback and makes
 only its disposable output directories permissive. It exercises real direct,
 audio, HLS and DASH processing followed by destination copy. Native M4A/MP3
