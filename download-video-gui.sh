@@ -488,12 +488,19 @@ resolve_script_dir() {
         if [[ -e ./${script_source} ]]; then
             script_source="./${script_source}"
         else
-            script_source=$(type -P -- "${script_source}") || return 1
+            script_source=$(type -P -- "${script_source}" && printf '.') || return 1
+            [[ ${script_source} == *$'\n.' ]] || return 1
+            script_source=${script_source%$'\n.'}
         fi
     fi
 
-    script_path=$(realpath -e -- "${script_source}") || return 1
-    script_dir=$(dirname -- "${script_path}") || return 1
+    # Keep terminal newlines in both the resolved filename and its parent.
+    script_path=$(realpath -e -- "${script_source}" && printf '.') || return 1
+    [[ ${script_path} == *$'\n.' ]] || return 1
+    script_path=${script_path%$'\n.'}
+    [[ ${script_path} == /* ]] || return 1
+    script_dir=${script_path%/*}
+    script_dir=${script_dir:-/}
     printf -v "${directory_output_variable}" '%s' "${script_dir}" || return 1
     printf -v "${path_output_variable}" '%s' "${script_path}" || return 1
     return 0
@@ -2534,7 +2541,7 @@ initialize_gui_environment() {
     # Establish the minimal capture stack first. Once it is available, later
     # startup failures remain visible from a desktop launcher without creating
     # an artificial diagnostic log.
-    for command_name in dirname mktemp python3 realpath rm stat tail zenity env locale; do
+    for command_name in mktemp python3 realpath rm stat tail zenity env locale; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             printf 'Error: required command "%s" was not found.\n' \
                 "${command_name}" >&2
@@ -2582,7 +2589,7 @@ initialize_gui_environment() {
 
     initialize_gui_paths
 
-    for command_name in bash chmod date dirname grep mkdir mkfifo mv python3 realpath sed setsid sleep; do
+    for command_name in bash chmod date grep mkdir mkfifo mv python3 realpath sed setsid sleep; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             show_error "Required command '${command_name}' was not found."
             exit 127

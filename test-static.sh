@@ -3603,6 +3603,7 @@ test_static_shell_interface_contracts() {
     for installer_test_phase in \
         test_installer_initial_installation \
         test_installer_reinstallation \
+        test_installer_source_directory_bytes \
         test_installer_failure_modes \
         test_installer_uninstall_symlink_boundaries \
         test_installer_uninstall_anchor_race \

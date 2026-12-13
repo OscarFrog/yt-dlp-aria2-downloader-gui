@@ -195,8 +195,7 @@ test_installer_initial_installation() {
 
 test_installer_reinstallation() {
     local VALIDATION_MOCK_BIN
-    local launcher_snapshot launcher_target_after_failed_validation
-    local launcher_target_before
+    local launcher_snapshot
 
     # A normal reinstall must remain deterministic and leave no temporary files.
     launcher_snapshot="${TEST_ROOT}/launcher-before-reinstall.desktop"
@@ -219,7 +218,10 @@ printf 'MOCK_VALIDATE_INVOKED:%s\n' "${*: -1}" >&2
 exit 9
 EOF_VALIDATE
     chmod +x -- "${VALIDATION_MOCK_BIN}/desktop-file-validate"
-    launcher_target_before=$(readlink -- "${LAUNCHER_LINK}")
+    assert_link_target \
+        "${LAUNCHER_LINK}" \
+        "${COPIED_PROJECT}/download-video-gui.sh" \
+        'reinstall preserves the stable launcher link'
     assert_status 1 'failed validation is normalized' \
         env PATH="${VALIDATION_MOCK_BIN}:${PATH}" XDG_DATA_HOME="${DATA_HOME}" \
         bash "${COPIED_PROJECT}/install-gui.sh" install
@@ -231,14 +233,46 @@ EOF_VALIDATE
         'failed validation preservation diagnostic'
     cmp -s -- "${launcher_snapshot}" "${DESKTOP_FILE}" \
         || fail 'Failed validation replaced the existing desktop entry.'
-    launcher_target_after_failed_validation=$(
-        readlink -- "${LAUNCHER_LINK}"
-    )
-    assert_equals \
-        "${launcher_target_before}" \
-        "${launcher_target_after_failed_validation}" \
+    assert_link_target \
+        "${LAUNCHER_LINK}" \
+        "${COPIED_PROJECT}/download-video-gui.sh" \
         'failed validation preserves the stable launcher link'
     assert_no_install_temporary_files 'temporary cleanup after failed validation'
+}
+
+# The adjacent installed copy without the final LF is a valid but wrong source.
+test_installer_source_directory_bytes() {
+    local project="${COPIED_PROJECT}"$'\n'
+    local data_home="${TEST_ROOT}/line-break-source-data"
+    local link="${data_home}/yt-dlp-aria2-downloader/launch"
+    local bin="${TEST_ROOT}/line-break-source-bin"
+
+    mkdir -- "${project}" "${bin}"
+    cp -- "${PROJECT_DIR}/install-gui.sh" \
+        "${PROJECT_DIR}/private-launcher-manager.py" \
+        "${PROJECT_DIR}/download-video-gui.sh" "${project}/"
+    # Stop at the first sibling import, before opening any dialog.
+    printf '%s\n' '#!/usr/bin/env bash' 'exit 99' >"${bin}/zenity"
+    chmod 700 -- "${bin}/zenity"
+    cat >"${project}/private-process-signals.sh" <<'EOF_GUI_SOURCE'
+builtin test "${SCRIPT_DIR}" = "${EXPECTED_PROJECT}" || exit 74
+builtin test "${SCRIPT_PATH}" = "${EXPECTED_PROJECT}/download-video-gui.sh" || exit 75
+printf '%s\n' 'GUI source verified'
+exit 73
+EOF_GUI_SOURCE
+
+    assert_status 0 'install from a source directory ending in LF' \
+        env XDG_DATA_HOME="${data_home}" bash "${project}/install-gui.sh" install
+    assert_link_target "${link}" "${project}/download-video-gui.sh" \
+        'installer retained the exact source directory'
+    assert_status 73 'GUI loads its own signal library through the stable link' \
+        env PATH="${bin}:${PATH}" EXPECTED_PROJECT="${project}" bash "${link}"
+    assert_equals 'GUI source verified' "${ASSERT_OUTPUT}" 'GUI source probe'
+    assert_status 0 'remove the launcher from the LF source' \
+        env XDG_DATA_HOME="${data_home}" bash "${project}/install-gui.sh" uninstall
+    assert_no_launcher_leaves_at "${data_home}" 'LF source uninstall'
+    assert_no_install_temporary_files_at "${data_home}" 'LF source cleanup'
+    printf '%s\n' 'Installer and GUI preserved the source directory ending in LF.'
 }
 
 test_installer_failure_modes() {
@@ -3062,6 +3096,7 @@ main() {
     test_installer_directory_descriptor_ownership
     test_installer_initial_installation
     test_installer_reinstallation
+    test_installer_source_directory_bytes
     test_installer_failure_modes
     test_installer_ancestor_directory_policy
     test_installer_uninstall_symlink_boundaries

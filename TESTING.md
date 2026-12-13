@@ -2107,7 +2107,12 @@ The automated suite checks, among other things:
   An out-of-range value fails before the GIO launch.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
-  removal, including refusal to mutate through a symbolic-link XDG root,
+  removal. Compare every byte of the stable link target after reinstall
+  and failed validation. An adjacent source directory that differs only
+  by a trailing LF must never supply the launcher or the GUI's private
+  helpers. The fixture checks the installed link and stops at the first
+  GUI import before any dialog. Restrictions on the XDG desktop Exec
+  path still apply. Verify refusal to mutate through a symbolic-link XDG root,
   parent, terminal, intermediate, or shared-writable directory plus
   ancestor ownership/mode policy before child creation and before publication
   or removal: root/current-user ancestors and sticky shared ancestors are
