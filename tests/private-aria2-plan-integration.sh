@@ -265,7 +265,7 @@ assert_private_file() {
 assert_plan_component() {
     local path=$1 marker=$2 status=0
     [[ -f ${path} && ! -L ${path} ]] || fail "Invalid component file: ${path##*/}"
-    cmp -s -- "${path}" - <<<"${marker}" || status=$?
+    compare_file_text_lf "${path}" "${marker}" || status=$?
     case ${status} in
         0) ;;
         1) fail "Incorrect component bytes: ${path##*/}" ;;
@@ -2954,8 +2954,8 @@ PY_SIGNAL_ROLLBACK
             for index in "${!components[@]}"; do
                 component=${components[index]}
                 comparison_status=0
-                cmp -s -- "${STAGING_DIR}/item-00${index}.download" - \
-                    <<<"${component} component" || comparison_status=$?
+                compare_file_text_lf "${STAGING_DIR}/item-00${index}.download" \
+                    "${component} component" || comparison_status=$?
                 case ${comparison_status} in
                     0) ;;
                     1) fail "Interrupted publication changed the ${component} source bytes." ;;

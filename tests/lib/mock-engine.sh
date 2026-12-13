@@ -2227,7 +2227,7 @@ PY_OWNED_STAGING_CRASH
         || test_error 'Cannot read the preserved staging symlink.'
     builtin test "${symlink_text}" = "${staging_symlink_target}." \
         || fail 'Staging symlink target changed.'
-    cmp -s -- "${staging_symlink_target}/sentinel" - 2>/dev/null <<<'target must survive' || sentinel_status=$?
+    compare_file_text_lf "${staging_symlink_target}/sentinel" 'target must survive' || sentinel_status=$?
     case ${sentinel_status} in
         0) ;;
         1) fail 'Staging symlink target sentinel contents changed.' ;;

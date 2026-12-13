@@ -255,6 +255,17 @@ _text_contains_literal() {
     esac
 }
 
+# Compare every byte, including one LF added after the expected text.
+# Only cmp itself may report a mismatch (1). Bash also uses 1 when it
+# cannot open a redirection, so prepare the input on the enclosing group.
+compare_file_text_lf() {
+    (($# == 2)) || return 2
+    local file=$1 status=0
+    [[ ${file} != - ]] || file=./-
+    { cmp -s -- "${file}" - || status=$?; } <<<"$2" 2>/dev/null || return 2
+    return "${status}"
+}
+
 # Require a string to contain a non-empty literal fragment.
 assert_text_contains() {
     (($# == 3)) || test_error "assert_text_contains requires 3 arguments; got $#."

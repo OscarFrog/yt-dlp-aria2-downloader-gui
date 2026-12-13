@@ -1756,6 +1756,16 @@ isolated comparison and an explicit result. Failed setup, an interrupted
 comparison or a missing result is a harness error (exit 2). Keep diagnostics
 free of the compared text on those paths.
 
+For exact file comparisons and GUI privacy checks, only the reader may
+report a difference or absence (1). Bash also returns 1 when a redirection
+fails before the reader starts. Set up the streams on an enclosing group,
+record the reader status inside it and return 2 on setup failure.
+`compare_file_text_lf` compares the supplied text plus one final LF.
+`search_mock_diagnostics` reads fixed patterns on stdin without printing
+matching data. The gui-state fixture checks matches, differences, missing
+inputs and descriptor exhaustion in an isolated Bash child. Check that the
+reader starts on missing input and never starts on redirection failure.
+
 The mock root is an owned mode-0700 directory held open from allocation to
 cleanup. Cleanup requires matching device/inode, owner and mode, traverses from
 the retained descriptor, and refuses replaced or unreadable roots. It first

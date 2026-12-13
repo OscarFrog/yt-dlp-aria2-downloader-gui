@@ -181,7 +181,7 @@ EOF_CLEANUP_QUIESCENCE
                 [[ -f ${case_root}/${relative_path} && ! -L ${case_root}/${relative_path} ]] \
                     || fail "Unconfirmed stop lost active file: ${relative_path}"
                 compare_status=0
-                cmp -s -- "${case_root}/${relative_path}" - <<<"${expected}" || compare_status=$?
+                compare_file_text_lf "${case_root}/${relative_path}" "${expected}" || compare_status=$?
                 case ${compare_status} in
                     0) ;;
                     1) fail "Unconfirmed stop changed active file: ${relative_path}" ;;

@@ -108,7 +108,7 @@ PY_GUI_FAILURE
         'GUI aria2 progress remains on stdout'
 
     # The mock stores the last POST argv. Its receipt must be exactly one complete record.
-    cmp -s -- "${MOCK_POST_CALL_LOG}" - <<<'call' || {
+    compare_file_text_lf "${MOCK_POST_CALL_LOG}" 'call' || {
         status=$?
         if ((status == 1)); then
             fail 'GUI records one yt-dlp POST invocation'
@@ -329,8 +329,8 @@ test_mock_gui_progress_completion() {
         MOCK_PROGRESS_CAPTURE="${late_progress_capture}" \
         "${GUI_UNDER_TEST}"
     assert_readable_file "${late_progress_capture}.late-event" 'late event capture'
-    cmp -s -- "${late_progress_capture}.late-event" - \
-        <<<'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' || {
+    compare_file_text_lf "${late_progress_capture}.late-event" \
+        'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' || {
         progress_check_status=$?
         if ((progress_check_status == 1)); then
             fail 'Unexpected or incomplete late event.'
@@ -512,8 +512,8 @@ assert_gui_config_choice() {
     # The input may already contain the expected profile even if saving failed.
     [[ -f ${config_file} && ! -L ${config_file} ]] \
         || fail "${scenario}: saved settings are not a regular file."
-    cmp -s -- "${config_file}" - \
-        <<<"output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" || status=$?
+    compare_file_text_lf "${config_file}" \
+        "output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" || status=$?
     case ${status} in
         0) ;;
         1) fail "${scenario}: saved settings do not match the selected folder and profile." ;;
@@ -1071,6 +1071,23 @@ assert_mock_rejected_payload() {
     assert_no_retained_log_staging "${log_dir}" "${kind} diagnostic"
 }
 
+# Keep patterns off the command line. Only a completed grep may establish
+# absence (1). A failure setting up its input or output is inconclusive (2).
+search_mock_diagnostics() {
+    (($# >= 3)) && [[ -n $2 ]] || return 2
+    local patterns=$2 status=0
+    local -a options=(-aF)
+    case $1 in
+        files) ;;
+        tree) options+=(-R) ;;
+        *) return 2 ;;
+    esac
+    shift 2
+    { LC_ALL=C grep "${options[@]}" -f - -- "$@" || status=$?; } \
+        <<<"${patterns}" >/dev/null 2>/dev/null || return 2
+    return "${status}"
+}
+
 test_mock_gui_diagnostic_logs() {
     local boundary_question_log boundary_text_info_log viewer_filenames=0
     local comparison_status dialog_reference gui_status
@@ -1167,9 +1184,9 @@ test_mock_gui_diagnostic_logs() {
     assert_equals 7 "${gui_status}" 'boundary-crossing failed GUI download status is propagated'
     # Inspect before an assertion can include the received dialog text in a failure.
     search_status=0
-    LC_ALL=C grep -aF -f - -- "${snapshot_state}/viewed" "${snapshot_output}" \
-        "${boundary_question_log}" "${boundary_text_info_log}" \
-        <<<$'BOUNDARY_SECRET\nCOMPLETE_SECRET' >/dev/null || search_status=$?
+    search_mock_diagnostics files $'BOUNDARY_SECRET\nCOMPLETE_SECRET' \
+        "${snapshot_state}/viewed" "${snapshot_output}" \
+        "${boundary_question_log}" "${boundary_text_info_log}" || search_status=$?
     case ${search_status} in
         0) fail 'A partial URL or complete URL escaped boundary redaction.' ;;
         1) ;;
@@ -1487,8 +1504,8 @@ EOF_MISSING_FINAL_ENGINE
         'Failed sanitization offered a question or opened a diagnostic viewer.' \
         "${sanitization_question_log}" "${sanitization_text_info_log}"
     search_status=0
-    LC_ALL=C grep -RaF -f - -- "${snapshot_dir}" "${snapshot_output}" "${sanitization_error_capture}" \
-        <<<'UNSANITIZED_DIAGNOSTIC_SECRET' >/dev/null 2>&1 || search_status=$?
+    search_mock_diagnostics tree 'UNSANITIZED_DIAGNOSTIC_SECRET' \
+        "${snapshot_dir}" "${snapshot_output}" "${sanitization_error_capture}" || search_status=$?
     case ${search_status} in
         0) fail 'A raw URL escaped failed sanitization.' ;;
         1) ;;
