@@ -1768,6 +1768,12 @@ matching data. The gui-state fixture checks matches, differences, missing
 inputs and descriptor exhaustion in an isolated Bash child. Check that the
 reader starts on missing input and never starts on redirection failure.
 
+Apply the same distinction to the retained diagnostic, its terminal footer
+and the installed RPM Fusion refusal. The footer reader reserves internal
+status 3 for a byte mismatch. A Python exit of 1 provides no such evidence.
+The enclosing assertion reports 1 for a mismatch and 2 for resolution,
+setup or reader failure, without printing the inspected bytes.
+
 The mock root is an owned mode-0700 directory held open from allocation to
 cleanup. Cleanup requires matching device/inode, owner and mode, traverses from
 the retained descriptor, and refuses replaced or unreadable roots. It first

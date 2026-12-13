@@ -373,6 +373,25 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "TEST ERROR: observed fixture: unable to read retained-log footer (status 2).\n")
 
+        logfile.write_bytes(footer)
+        stopped = "python3() { printf 'reader started\\n'; return 1; }\n"
+        result = self.shell(stopped + body, env={"LOGFILE": str(alias)})
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "reader started\n")
+        self.assertEqual(
+            result.stderr,
+            "TEST ERROR: observed fixture: unable to read retained-log footer (status 1).\n",
+        )
+
+        unresolved = "realpath() { printf 'resolver reached\\n' >&2; return 72; }\n"
+        result = self.shell(unresolved + stopped + body, env={"LOGFILE": str(alias)})
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr,
+            "resolver reached\nTEST ERROR: observed fixture: unable to resolve retained log.\n",
+        )
+
     def test_mock_log_observation_requires_an_inspectable_directory(self):
         state = self.base / "state"
         state.mkdir()

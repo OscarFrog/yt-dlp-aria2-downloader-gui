@@ -1119,7 +1119,8 @@ test_mock_gui_diagnostic_logs() {
     shopt -u nullglob
     ((${#inconsistent_logs[@]} == 1)) \
         || test_error 'Cannot identify the retained log for the missing-final-path diagnostic.'
-    grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" 2>/dev/null || postprocess_status=$?
+    { LC_ALL=C grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" || postprocess_status=$?; } 2>/dev/null \
+        || test_error 'Cannot start the retained diagnostic reader.'
     case ${postprocess_status} in
         0) ;;
         1) fail 'The retained missing-final-path diagnostic lacks the post-processing record.' ;;

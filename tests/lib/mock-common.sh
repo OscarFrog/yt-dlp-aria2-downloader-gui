@@ -237,7 +237,7 @@ assert_retained_log_identity_footer() {
     local status=0
 
     resolved_log=$(realpath -e -- "${retained_log}") \
-        || fail "${label}: unable to resolve retained log: ${retained_log}"
+        || test_error "${label}: unable to resolve retained log."
     retained_name=${resolved_log##*/}
     printf -v expected_footer '\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         '============================================================' \
@@ -247,7 +247,8 @@ assert_retained_log_identity_footer() {
         "Log full path: ${resolved_log}" \
         '============================================================'
     # Keep every byte of the observed suffix, including NUL and the final LF.
-    python3 -IB - "${resolved_log}" "${expected_footer}" <<'PY_FOOTER' || status=$?
+    # Only an explicit mismatch may become a failed content assertion.
+    { python3 -IB - "${resolved_log}" "${expected_footer}" || status=$?; } <<'PY_FOOTER' || test_error "${label}: cannot start retained-log footer reader."
 import os
 import sys
 
@@ -259,11 +260,11 @@ try:
         actual = stream.read(len(expected) + 1)
 except OSError:
     raise SystemExit(2) from None
-raise SystemExit(0 if actual == expected else 1)
+raise SystemExit(0 if actual == expected else 3)
 PY_FOOTER
     case ${status} in
         0) ;;
-        1) fail "${label}: retained-log terminal identity footer differs." ;;
+        3) fail "${label}: retained-log terminal identity footer differs." ;;
         *) test_error "${label}: unable to read retained-log footer (status ${status})." ;;
     esac
     assert_file_not_contains "${retained_log}" 'live-download-log.' \
