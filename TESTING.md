@@ -1697,7 +1697,9 @@ The helper builds from the checkout or extracted source ZIP. Cargo uses the
 tracked lockfile, offline mode and the distribution toolchain. There are no
 third-party crates. The executable lives in a per-user private temporary
 cache keyed by Rust sources and toolchain identity. Fixture sessions reuse
-it across private HOME directories. The check also runs rustfmt, Clippy and
+it across private HOME directories. Cargo and its children use umask 077
+even when the caller uses 002. Keep the executable admission checks on
+both cold and cached builds. The check also runs rustfmt, Clippy and
 release-mode Cargo tests. Clippy checks all targets with warnings denied. The
 manifest sets the supported compiler floor and the unsafe-code lints. Record
 the Fedora package and compiler versions when qualifying a floor change.

@@ -691,10 +691,36 @@ class ObservationFailureTests(unittest.TestCase):
                     if not block_record:
                         self.assertEqual(json.loads(record.read_text()), state)
 
-    def test_observer_build_directory_close_preserves_the_build_verdict(self):
-        module_spec = importlib.util.spec_from_file_location('observer_build_case', PROJECT / 'tests/observer_build.py')
+    @staticmethod
+    def _observer_build_module():
+        """Load a fresh instance so one case cannot reuse another's cached binary."""
+        module_spec = importlib.util.spec_from_file_location(
+            'observer_build_case', PROJECT / 'tests/observer_build.py'
+        )
+        if module_spec is None or module_spec.loader is None:
+            raise ImportError('Missing observer build module loader')
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
+        return module
+
+    def test_observer_cargo_requests_private_outputs(self):
+        """Check the child mask and offline Cargo launch arguments."""
+        module = self._observer_build_module()
+        target = PROJECT / 'tests'
+        with mock.patch.object(module, 'build_directory', return_value=target), \
+                mock.patch.object(module.subprocess, 'run', autospec=True) as launch:
+            module.cargo('build', '--frozen', '--release')
+        launch.assert_called_once()
+        expected = ['/usr/bin/cargo', 'build', '--frozen', '--release']
+        self.assertEqual(launch.call_args.args, (expected,))
+        options = launch.call_args.kwargs
+        self.assertEqual(options['env']['CARGO_TARGET_DIR'], str(target))
+        self.assertEqual(options['env']['CARGO_NET_OFFLINE'], 'true')
+        self.assertIs(options['check'], True)
+        self.assertEqual(options.get('umask'), 0o077)
+
+    def test_observer_build_directory_close_preserves_the_build_verdict(self):
+        module = self._observer_build_module()
         for case in ('cached', 'open', 'lock', 'lock-close', 'cargo', 'cargo-close', 'close'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as private:
                 module.observer_binary.cache_clear()

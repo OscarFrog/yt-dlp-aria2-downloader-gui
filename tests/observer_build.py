@@ -46,7 +46,10 @@ def cargo(*args):
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(target), 'LC_ALL': 'C.UTF-8',
            'CARGO_HOME': str(target / 'cargo-home'), 'CARGO_TARGET_DIR': str(target),
            'CARGO_NET_OFFLINE': 'true', 'CARGO_INCREMENTAL': '0'}
-    subprocess.run(['/usr/bin/cargo', *args], cwd='/', env=env, check=True, stdin=subprocess.DEVNULL)
+    # A cold build must satisfy the same write restrictions as a cache hit.
+    # Limit the mask to the Cargo child, including its compiler and linker.
+    subprocess.run(['/usr/bin/cargo', *args], cwd='/', env=env, check=True,
+                   stdin=subprocess.DEVNULL, umask=0o077)
 
 
 @cache
