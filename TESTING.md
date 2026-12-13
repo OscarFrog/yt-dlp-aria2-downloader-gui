@@ -1570,8 +1570,11 @@ must preserve the selected exit status in the command doubles and GUI
 timeout wrapper. The same fixture checks that the RPM signature harness
 keeps refusal status 65 for invalid arguments and a missing input, including
 a full diagnostic sink and a pipe without readers. Neither case prepares
-signers or packages. Required test data on stdout, including injected URLs
-and log-boundary payloads, must still be written successfully.
+signers or packages. After each FFmpeg refusal, require a successful listing
+of the private directory. Neither the rejected relative output nor the missing
+parent may exist, even as a dangling link. Required test data on stdout,
+including injected URLs and log-boundary payloads, must still be written
+successfully.
 In `gui-state`, the sed double checks the raw snapshot before redaction.
 Require one complete synthetic URL line and the injected sanitizer exit 75
 before accepting the safe fallback with worker status 7. For the 8 MiB case,

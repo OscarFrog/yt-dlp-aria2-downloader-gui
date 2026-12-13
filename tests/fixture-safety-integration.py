@@ -565,8 +565,9 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                             self.assertTrue(plan.samefile(held))
                             self.assertEqual(plan.read_bytes(), b'foreign aria2 input replacement\n')
                         if tool == 'FFMPEG':
-                            self.assertFalse((self.tmp / 'relative.mkv').exists())
-                            self.assertFalse((self.tmp / 'absent').exists())
+                            # An unreadable directory or a dangling link cannot prove absence.
+                            self.assertFalse({'relative.mkv', 'absent'} &
+                                             {entry.name for entry in self.tmp.iterdir()})
                         intact = result.stderr if stream == 'stdout' else result.stdout
                         self.assertFalse(message in intact, 'tool mock leaked its refusal to the other stream')
                         if sink == 'normal':
