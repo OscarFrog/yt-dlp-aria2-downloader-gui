@@ -2299,7 +2299,9 @@ The automated suite checks, among other things:
   invalid-`prepare` diagnostics,
   lock-descriptor isolation, repeated contention/double-rollback coverage
   (three cycles in ordinary validation and ten per dedicated stress run),
-  interrupted-activation journal recovery, explicit/automatic rollback, and
+  interrupted-activation recovery with a regular journal retained on interruption
+  and no journal entry (even a dangling symlink) after direct replay or public
+  recovery, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial

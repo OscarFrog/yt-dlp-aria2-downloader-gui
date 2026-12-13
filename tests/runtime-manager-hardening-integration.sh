@@ -1367,6 +1367,14 @@ test_rollback_candidate_admission() {
     done
 }
 
+assert_activation_journal_cleared() {
+    (($# == 2)) || test_error 'Expected a runtime component root and a journal assertion label.'
+    local root=$1 label=$2
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] \
+        || test_error 'Cannot inspect the runtime component root for an activation journal.'
+    [[ ! -e ${root}/.activation-journal && ! -L ${root}/.activation-journal ]] || fail "${label}"
+}
+
 test_structurally_missing_active_recovery() {
     local component scenario previous_state data_home root asset current previous
     local expected before after
@@ -1413,7 +1421,7 @@ test_structurally_missing_active_recovery() {
                 assert_link_target "${root}/current" "${expected}" 'structural recovery did not activate a usable runtime'
                 MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                     "${RUNTIME_MANAGER}" prepare require >/dev/null
-                [[ ! -e ${root}/.activation-journal ]] || fail 'structural recovery left an activation journal'
+                assert_activation_journal_cleared "${root}" 'structural recovery left an activation journal'
                 after=$(sha256sum -- "${root}/${previous}/${asset}")
                 assert_equals "${before}" "${after}" 'structural recovery changed the previous executable'
             done
@@ -1474,11 +1482,13 @@ activate_version "${root}" "${version}" || exit 1
 exit 99
 SH_ACTIVATION_SIGNAL
                 assert_equals 143 "${status}" "${component} activation interrupted ${phase}"
-                [[ -f ${root}/.activation-journal ]] || fail 'interrupted activation did not retain its journal'
+                [[ -f ${root}/.activation-journal && ! -L ${root}/.activation-journal ]] \
+                    || fail 'interrupted activation did not retain its journal'
                 # Replay the existing three-field journal without probing or
                 # network access, then exercise the public recovery entrypoint.
                 bash -c 'source "$1"; recover_activation_transaction "$2"' \
                     bash "${source_copy}" "${root}"
+                assert_activation_journal_cleared "${root}" 'direct activation replay retained its journal'
                 if [[ ${previous_state} == valid ]]; then
                     assert_link_target "${root}/previous" "${previous}" 'journal lost the usable previous target'
                     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
@@ -1491,7 +1501,7 @@ SH_ACTIVATION_SIGNAL
                 fi
                 MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                     "${RUNTIME_MANAGER}" prepare require >/dev/null
-                [[ ! -e ${root}/.activation-journal ]] || fail 'activation recovery retained its completed journal'
+                assert_activation_journal_cleared "${root}" 'activation recovery retained its completed journal'
             done
         done
     done
@@ -1754,7 +1764,7 @@ test_activation_journal_recovery() {
     ln -s 2026.03.17 "${ytdlp_root}/previous"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null
     assert_link_target "${ytdlp_root}/previous" 2026.08.20.123456 'committed journal recovery failed'
-    [[ ! -e ${ytdlp_root}/.activation-journal ]] || fail 'committed journal was not cleared'
+    assert_activation_journal_cleared "${ytdlp_root}" 'committed journal was not cleared'
 
     rm -f -- "${ytdlp_root}/current" "${ytdlp_root}/previous"
     ln -s 2026.08.20.123456 "${ytdlp_root}/current"
@@ -1762,6 +1772,7 @@ test_activation_journal_recovery() {
     printf 'old=2026.08.20.123456\nprevious=2026.03.17\nnew=2026.07.04\n' >"${ytdlp_root}/.activation-journal"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null
     assert_link_target "${ytdlp_root}/previous" 2026.03.17 'aborted journal recovery failed'
+    assert_activation_journal_cleared "${ytdlp_root}" 'aborted journal was not cleared'
 }
 
 test_runtime_lock_hardening() {
