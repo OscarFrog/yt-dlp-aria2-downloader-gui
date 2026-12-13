@@ -407,6 +407,45 @@ Use the [grouped lookup](#look-up-functions-and-calls) for the affected
 names and their callers. A failed comparison never authorizes reuse of an
 older decision.
 
+### Check recorded declaration dependencies
+
+For each reviewed declaration keep a private [note](#look-up-functions-and-calls)
+with `unit` equal to its exact declaration ID in the older detailed scan,
+`line` equal to the declaration's first line, and `dependencies` mapping
+each relevant selected path to its SHA-256 from the same scan. Include
+callers, fixtures and injected scripts where relevant. An explicit empty
+object records no additional selected dependencies. Keep external versions,
+modes, execution context and unresolved edges in the review register.
+They still need independent continuity checks.
+
+Supply only those declaration notes to the comparison. Use the independently
+recorded digests and Git identities of the previous review.
+
+```bash
+python3 -IB scripts/review-index.py changes \
+    --before "$before" "$before_sha256" --after "$after" "$after_sha256" \
+    --dependencies "$notes" "$notes_digest" \
+    --base-commit "$previous_commit" --base-tree "$previous_tree"
+```
+
+Repeat `--dependencies` for separate ledgers. Invalid or duplicate evidence
+refuses the whole comparison. The Git labels bind notes to the supplied
+base. Verify both checkouts separately. The reader never runs Git.
+
+Use `declaration_impact.by_file` to reconcile both selections.
+
+- Changed, reparsed, added or removed files report counts `retire_before`
+  and `inspect_after`. Review new ordinals from scratch or establish a
+  separate correspondence. Retirement grants no credit.
+- Unchanged files with declarations use half-open ordinal ranges.
+  `unmapped` keeps units without a dependency note open, including all
+  units when no ledger was supplied. `reopen` covers recorded dependencies
+  affected by changes or removal and possible static importers. Follow
+  both kinds of edge transitively, conservatively at file boundaries.
+  `same_recorded_inputs` says only that recorded inputs still match.
+  Check newly introduced callers, dynamic dispatch and inputs outside the
+  selection before carrying forward a decision. A name match is insufficient.
+
 ### Look up functions and calls
 
 For repeated queries, use one disposable SQLite index per reviewed selection.
@@ -442,6 +481,13 @@ so the file creation settings apply only to the review.
         check_records assert_invalid_timestamp @indirect @unowned
 )
 ```
+
+Before emitting the image, the builder runs file lookups against the scan's
+ordered site records, including repeated calls on one line. It queries owners
+and emitted target labels in batches and verifies the returned pointers.
+An omission, duplicate or wrong ordinal stops export. This checks retrieval
+of recorded occurrences. It cannot establish parser coverage, the actual
+runtime target or which branch ran.
 
 Save that digest with the build receipt. Reuse it for later calls instead of
 trusting a new hash of the file just before reading it. Keep the same source

@@ -5,6 +5,7 @@ Exercise source promotion, signing preflight and local audit-register evidence.
 Fixtures replace authenticated API reads; this suite never contacts GitHub.
 """
 
+from argparse import Namespace
 import copy
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -5252,6 +5253,52 @@ class IncrementalSyntaxTests(unittest.TestCase):
         spec.loader.exec_module(reader)
         return reader
 
+    def test_index_build_refuses_lost_or_aliased_site_lookups(self):
+        """A missing duplicate must fail even when both calls occupy the same source line."""
+        source = self.root / "a.py"
+        source.write_bytes(b"def f(): g(); g()\n")
+        scan = self.scan(self.root, source.name)
+        data = json.dumps(scan).encode("ascii")
+        self.baseline.write_bytes(data)
+        reader = self.load_reader()
+        digest = hashlib.sha256(data).hexdigest()
+        args = Namespace(baseline=self.baseline, baseline_sha256=digest,
+                         commit=HEAD, tree=TREE, notes=[])
+        lookup = reader.lookup_groups
+        with contextlib.chdir(self.root):
+            self.assertTrue(reader.build_index(args))
+            for label, role, reason in (
+                ("a.py", "file", "incomplete file site lookup"),
+                ("a.py", "alias", "misdirected file site lookup"),
+                ("f", "owned", "inconsistent site label lookup"),
+                ("g", "possible_target", "inconsistent site label lookup"),
+            ):
+                with self.subTest(role=role):
+                    self.check_missing_site(reader, args, lookup, (label, role, reason))
+
+    def check_missing_site(self, reader, args, lookup, case):
+        """Corrupt one real lookup result and require that exact observation to be rejected."""
+        label, role, reason = case
+        hits = []
+
+        def damage(*params):
+            groups, refs = lookup(*params)
+            if label in groups:
+                group = groups[label]["file" if role == "alias" else role]
+                calls = [key for key in group if refs[key][1] == "sites"]
+                self.assertEqual(len(calls), 2)
+                if role == "alias":
+                    group[group.index(calls[1])] = calls[0]
+                else:
+                    group.remove(calls[1])
+                hits.append(label)
+            return groups, refs
+
+        with (patch.object(reader, "lookup_groups", side_effect=damage),
+              self.assertRaises(reader.contracts.RegisterError) as caught):
+            reader.build_index(args)
+        self.assertEqual((hits, str(caught.exception)), ([label], reason))
+
     def test_lookup_respects_shell_paths_and_rust_generic_calls(self):
         """A shell path has no method suffix. A Rust type argument can hide a callee."""
         reader = self.load_reader()
@@ -5321,6 +5368,84 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual((after.returncode, after.stdout), (1, b""))
         self.assertEqual(after.stderr, b"Error: cannot load the reviewed contract driver.\n")
 
+    def dependency_case(self):
+        """Bind two homonyms, a caller and an unrecorded unit to separate ordinals."""
+        files = {
+            "a.py": b"def f(): helper()\ndef sibling(): pass\ndef pending(): pass\n",
+            "b.py": b"def f(): invoke()\n",
+            "c.py": b"import b\ndef consumer(): b.f()\n",
+            "helper.py": b"def helper(): return 1\n",
+        }
+        for name, content in files.items():
+            (self.root / name).write_bytes(content)
+        scan = self.scan(self.root, *files)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+
+        def note(name, ordinal, line, *dependencies):
+            item = scan["files"][name]["records"]["declarations"][ordinal]
+            self.assertEqual(item["span"][0], line)
+            return {"id": name + str(ordinal), "file": name, "line": line,
+                    "commit": HEAD, "tree": TREE, "unit": item["id"],
+                    "sha256": hashlib.sha256(files[name]).hexdigest(),
+                    "dependencies": {k: hashlib.sha256(files[k]).hexdigest() for k in dependencies}}
+
+        notes = [note("a.py", 0, 1, "helper.py"), note("a.py", 1, 2),
+                 note("b.py", 0, 1, "a.py"), note("c.py", 0, 2)]
+        return scan, notes
+
+    def compare_dependencies(self, current, notes, *, error=None):
+        """Supply independently hashed baseline notes to the actual reader."""
+        data = b"".join(json.dumps(item).encode("ascii") + b"\n" for item in notes)
+        ledger = self.root / "deps.jsonl"
+        ledger.write_bytes(data)
+        options = ("--dependencies", str(ledger), hashlib.sha256(data).hexdigest(),
+                   "--base-commit", HEAD, "--base-tree", TREE)
+        return self.compare_receipts(current, options=options, error=error)
+
+    def test_dependency_maps_reopen_changes_removals_and_mixed_edges(self):
+        """An injected helper affects only its recorded caller and downstream dependencies."""
+        scan, notes = self.dependency_case()
+        clean = self.compare_dependencies(scan, notes)["declaration_impact"]
+        self.assertEqual(clean["by_file"]["a.py"], {
+            "same_recorded_inputs": [[0, 2]], "unmapped": [[2, 3]],
+        })
+        self.assertEqual(clean["semantic_credit"], "none")
+        helper = self.root / "helper.py"
+        helper.write_bytes(b"def helper(): return 2\n")
+        for keep in (True, False):
+            with self.subTest(dependency_present=keep):
+                files = [k for k in scan["files"] if keep or k != helper.name]
+                new = self.scan(self.root, *files)
+                report = self.compare_dependencies(new, notes)["declaration_impact"]
+                self.assertEqual(report["by_file"], {
+                    "a.py": {"reopen": [[0, 1]], "same_recorded_inputs": [[1, 2]],
+                             "unmapped": [[2, 3]]},
+                    "b.py": {"reopen": [[0, 1]]}, "c.py": {"reopen": [[0, 1]]},
+                    "helper.py": {"retire_before": 1, "inspect_after": int(keep)},
+                })
+                self.assertEqual(report["possible_importers"], ["c.py"])
+        (self.root / "c.py").write_bytes(b"import b\ndef renamed(): b.f()\n")
+        changed = self.scan(self.root, *scan["files"])
+        report = self.compare_dependencies(changed, notes)["declaration_impact"]
+        self.assertEqual(report["possible_importers"], [])
+        self.assertEqual(report["by_file"]["c.py"], {"retire_before": 1, "inspect_after": 1})
+
+    def test_dependency_notes_reject_stale_or_ambiguous_evidence(self):
+        """An invalid final unit must invalidate the entire result."""
+        scan, notes = self.dependency_case()
+        for fields, reason in (
+                ({"unit": "unknown"}, b"dependency unit"),
+                ({"owner": ""}, b"invalid note label"),
+                ({"line": 2}, b"dependency unit"),
+                ({"commit": BASE}, b"note source identity"),
+                ({"dependencies": None}, b"dependency source identity"),
+                ({"dependencies": {"helper.py": "0" * 64}}, b"dependency source identity"),
+                ({"dependencies": {"absent": None}}, b"dependency source identity")):
+            with self.subTest(fields=fields):
+                self.compare_dependencies(scan, [*notes[1:], {**notes[0], **fields}], error=reason)
+        self.compare_dependencies(scan, [*notes, {**notes[0], "id": "copy"}],
+                                  error=b"duplicate dependency unit")
+
     def test_change_ranges_count_duplicates_and_keep_reordering_visible(self):
         """Replacements must not cancel an independent change of order."""
         reader = self.load_reader()
@@ -5374,7 +5499,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         updated["files"]["z.py"] = {}
         self.compare_receipts(updated, error=b"invalid snapshot language")
 
-    def compare_receipts(self, current, *, override=None, error=None):
+    def compare_receipts(self, current, *, options=(), override=None, error=None):
         """Preserve both scan inputs until the disposable checkout is cleaned up."""
         after = self.root / "current.json"
         data = json.dumps(current).encode("utf-8")
@@ -5382,7 +5507,8 @@ class IncrementalSyntaxTests(unittest.TestCase):
         previous = self.baseline.read_bytes()
         result = self.index_command(
             "changes", "--before", str(self.baseline), hashlib.sha256(previous).hexdigest(),
-            "--after", str(after), override or hashlib.sha256(data).hexdigest(), error=error,
+            "--after", str(after), override or hashlib.sha256(data).hexdigest(),
+            *options, error=error,
         )
         if error is not None:
             return None

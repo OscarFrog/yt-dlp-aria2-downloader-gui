@@ -33,6 +33,7 @@ class ContractReader(NamedTuple):
     distinct_keys: Callable[[list[tuple]], dict]
     finite_number: Callable[[str], float]
     impact_summary: Callable[[dict, set, set], dict]
+    import_candidates: Callable[[str, list], set]
     read_regular: Callable[[Path, int], bytes]
     source_language: Callable[[str], str | None]
 
@@ -166,8 +167,8 @@ def note_labels(item, identifier):
     return {"note": labels}
 
 
-def note_references(data, identity, seen, lengths):
-    """Treat JSONL as references only. Never copy or award review decisions."""
+def note_items(data, identity, seen):
+    """Admit note identity once for indexing and for comparison of frozen scans."""
     for ordinal, line in enumerate(data.removesuffix(b"\n").split(b"\n")):
         item = json.loads(line.decode("utf-8"), object_pairs_hook=contracts.distinct_keys,
                           parse_constant=contracts.finite_number,
@@ -179,13 +180,21 @@ def note_references(data, identity, seen, lengths):
                 or item.get("sha256") != identity["files"][path]
                 or any(item.get(key) != identity[key] for key in ("commit", "tree"))):
             raise contracts.RegisterError("note source identity mismatch")
-        if (not isinstance(number, int) or isinstance(number, bool)
-                or not 1 <= number <= lengths[path]):
+        if not isinstance(number, int) or isinstance(number, bool) or number < 1:
             raise contracts.RegisterError("invalid note source line")
         if not isinstance(identifier, str) or not identifier.strip() or identifier in seen:
             raise contracts.RegisterError("invalid or duplicate note identity")
         seen.add(identifier)
-        yield path, ordinal, number, note_labels(item, identifier)
+        yield ordinal, item, note_labels(item, identifier)
+
+
+def note_references(data, identity, seen, lengths):
+    """Check line bounds against the same source bytes used for indexing."""
+    for ordinal, item, labels in note_items(data, identity, seen):
+        path, number = item["file"], item["line"]
+        if number > lengths[path]:
+            raise contracts.RegisterError("invalid note source line")
+        yield path, ordinal, number, labels
 
 
 def index_identity(args):
@@ -252,6 +261,7 @@ def build_index(args):
                    "line INTEGER, flow TEXT)")
         db.execute("CREATE TABLE labels(label TEXT, ref INTEGER, role TEXT, "
                    "PRIMARY KEY(label,ref,role)) WITHOUT ROWID")
+        targets = {}
         positions = {path: position for position, path in enumerate(sorted(files))}
         for name, section, ordinal, line, labels in index_records(files, identity, args):
             flow = bash_group(files[name], section, ordinal)
@@ -261,7 +271,10 @@ def build_index(args):
                 (key, cursor.lastrowid, role)
                 for role, keys in labels.items() for key in sorted(keys)
             ))
+            if section == "sites":
+                targets[cursor.lastrowid] = labels.get("possible_target")
         db.execute("CREATE INDEX refs_by_file ON refs(file)")
+        verify_site_lookups(db, files, targets)
         db.commit()
         image = db.serialize()
         if len(image) > 128 * 1024 * 1024:
@@ -288,6 +301,55 @@ def lookup_groups(db, paths, names, *, bash_groups=False):
             if bash_groups and role == "possible_target" and flow is not None:
                 groups.setdefault(flow, []).append(ref)
     return matches, references
+
+
+def file_sites(db, paths, position, row):
+    """Check actual file lookups against raw scan ordinals, including same-line calls."""
+    name = paths[position]
+    matches, refs = lookup_groups(db, paths, [name])
+    numbers = [key for key in matches[name].get("file", []) if refs[key][1] == "sites"]
+    sites = row["records"]["sites"]
+    if len(numbers) != len(sites):
+        raise contracts.RegisterError("incomplete file site lookup")
+    for ordinal, (key, site) in enumerate(zip(numbers, sites, strict=True)):
+        if refs[key] != [position, "sites", ordinal, site["span"][0]]:
+            raise contracts.RegisterError("misdirected file site lookup")
+        yield key, site, refs[key]
+
+
+def site_queries(db, paths, files, targets):
+    """Derive lexical owners from scan records and retain emitted target hints."""
+    queries = {}
+    for position, name in enumerate(paths):
+        row = files[name]
+        owners = {item["id"]: item["name"] for item in row["records"]["declarations"]}
+        for key, site, record in file_sites(db, paths, position, row):
+            if not targets.get(key):
+                raise contracts.RegisterError("site without target hint")
+            owner = site["owner"]
+            for label in ({owner, owners[owner]} if owner else {"@unowned"}):
+                queries.setdefault(label, {}).setdefault("owned", []).append((key, record))
+            for label in targets[key]:
+                roles = queries.setdefault(label, {})
+                roles.setdefault("possible_target", []).append((key, record))
+    return queries
+
+
+def verify_site_lookups(db, files, targets):
+    """Round-trip every site by file, owner and emitted target hints before export."""
+    paths = sorted(files)
+    queries = site_queries(db, paths, files, targets)
+    # Bound transient lookup results even for very large selections.
+    labels = list(queries)
+    for start in range(0, len(labels), 256):
+        batch = labels[start:start + 256]
+        matches, refs = lookup_groups(db, paths, batch)
+        for label in batch:
+            for role in ("owned", "possible_target"):
+                actual = [(key, refs[key]) for key in matches[label].get(role, [])
+                          if refs[key][1] == "sites"]
+                if actual != queries[label].get(role, []):
+                    raise contracts.RegisterError("inconsistent site label lookup")
 
 
 def lookup_index(args):
@@ -385,6 +447,87 @@ def changed_sections(before, after):
     return result
 
 
+def check_dependency(item, lines, explicit, digests):
+    """Refuse ambiguity or stale digests, including references outside the selection."""
+    key = (item["file"], item.get("unit"))
+    if not isinstance(key[1], str) or lines.get(key) != item["line"] or key in explicit:
+        raise contracts.RegisterError("invalid or duplicate dependency unit")
+    deps = item.get("dependencies")
+    if not isinstance(deps, dict) or any(
+            name not in digests or digests[name] != digest for name, digest in deps.items()):
+        raise contracts.RegisterError("invalid dependency source identity")
+    explicit[key] = set(deps)
+
+
+def dependency_notes(args, before):
+    """Match each explicit dependency map to one declaration in the older receipt."""
+    if not args.notes and args.base_commit is None and args.base_tree is None:
+        return {}
+    if not args.notes or not all(re.fullmatch(r"[a-f0-9]{40}", value or "")
+                                 for value in (args.base_commit, args.base_tree)):
+        raise contracts.RegisterError("expected dependency notes and both base Git identities")
+    digests = {name: row["source_sha256"] for name, row in before.items()}
+    identity = {"files": digests, "commit": args.base_commit, "tree": args.base_tree}
+    lines = {(name, item["id"]): item["span"][0] for name, row in before.items()
+             for item in row["records"]["declarations"]}
+    seen = set()
+    explicit = {}
+    for data in index_notes(args):
+        for _, item, _ in note_items(data, identity, seen):
+            check_dependency(item, lines, explicit, digests)
+    return explicit
+
+
+def affected_sources(after, changed, explicit):
+    """Propagate mixed import and declared edges once, including cycles and removals."""
+    static, declared = {}, {}
+    candidates = after.keys() | changed.keys()
+    for path, row in after.items():
+        for dep in contracts.import_candidates(path, row["records"]["imports"]) & candidates:
+            static.setdefault(dep, set()).add(path)
+    for (path, _), deps in explicit.items():
+        for dep in deps:
+            declared.setdefault(dep, set()).add(path)
+    reached = set(changed)
+    pending = list(reached)
+    importers = set()
+    while pending:
+        path = pending.pop()
+        callers = static.get(path, set())
+        importers.update(callers)
+        additional = (callers | declared.get(path, set())) - reached
+        pending.extend(additional)
+        reached.update(additional)
+    return reached, importers - changed.keys()
+
+
+def declaration_impact(before, after, changed, explicit):
+    """Use old ordinals only for identical files. Keep replacements on separate axes."""
+    reached, importers = affected_sources(after, changed, explicit) if explicit else (set(), set())
+    impact = {}
+    for path in sorted(before.keys() | after.keys()):
+        if path in changed:
+            impact[path] = {
+                side: len(files[path]["records"]["declarations"]) if path in files else 0
+                for side, files in (("retire_before", before), ("inspect_after", after))
+            }
+            continue
+        groups = {}
+        for pos, item in enumerate(before[path]["records"]["declarations"]):
+            deps = explicit.get((path, item["id"]))
+            if deps is None:
+                state = "unmapped"
+            elif path in importers or not deps.isdisjoint(reached):
+                state = "reopen"
+            else:
+                state = "same_recorded_inputs"
+            groups.setdefault(state, []).append(pos)
+        if groups:
+            impact[path] = {state: ordinal_runs(values) for state, values in groups.items()}
+    return {"by_file": impact, "possible_importers": sorted(importers),
+            "semantic_credit": "none"}
+
+
 def compare_scans(args):
     """Describe syntax changes only. Source edits can preserve every recorded span."""
     before = contracts.baseline_records(Path(args.before[0]), args.before[1])
@@ -403,10 +546,17 @@ def compare_scans(args):
         changed[name] = {"reopen": reasons, "sections": changed_sections(old, new)}
     removed = before.keys() - after.keys()
     review = contracts.impact_summary(after, changed.keys() - removed, removed)
+    explicit = dependency_notes(args, before)
+    impact = declaration_impact(before, after, changed, explicit)
+    if args.notes:
+        impact.update(base_commit=args.base_commit, base_tree=args.base_tree,
+                      notes=[digest for _, digest in args.notes])
+    else:
+        impact["possible_importers"] = review["possible_static_importers"]
     return {"schema": 1, "evidence": "syntax-delta-only", "before": args.before[1],
             "after": args.after[1], "files_before": len(before), "files_after": len(after),
             "identical_inputs": len(after.keys() - changed.keys()), "changes": changed,
-            "review": review}
+            "review": review, "declaration_impact": impact}
 
 
 AUDIT_TOOLS = (
@@ -487,6 +637,10 @@ def add_index_commands(commands):
     changes = commands.add_parser("changes", help="compare two complete, digest-bound scans")
     for option in ("--before", "--after"):
         changes.add_argument(option, required=True, nargs=2, metavar=("SCAN", "SHA256"))
+    changes.add_argument("--dependencies", dest="notes", nargs=2, action="append", default=[],
+                         metavar=("JSONL", "SHA256"), help="declaration notes for --before")
+    changes.add_argument("--base-commit", help="commit of dependency notes")
+    changes.add_argument("--base-tree", help="tree of dependency notes")
     index = commands.add_parser("index", help="write a private SQLite lookup image to stdout")
     index.add_argument("--baseline", type=Path, required=True)
     lookup = commands.add_parser("lookup", help="find lexical records and private notes by label")
