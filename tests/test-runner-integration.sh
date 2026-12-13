@@ -3479,6 +3479,10 @@ import subprocess
 import sys
 import tempfile
 
+if (bash_path := shutil.which("bash")) is None:
+    print("TEST ERROR: Bash is unavailable for mock group dispatch.", file=sys.stderr)
+    raise SystemExit(2)
+bash = bash_path
 tests = Path(sys.argv[1])
 source = (tests / "mock-integration.sh").read_text(encoding="utf-8")
 libraries = ["fixtures", "common", "engine", "gui", "signals", "runtime"]
@@ -3571,7 +3575,6 @@ with tempfile.TemporaryDirectory(prefix="mock-dispatch-") as directory:
         'import os\nwith open(os.environ["MOCK_DISPATCH_LOG"], "a") as log:\n'
         '    log.write("fixture-safety\\n")\n')
     assert not (project / ".git").exists()
-    bash = shutil.which("bash")
     # Library loading itself must leave the caller's process-wide state alone.
     load = r'''
 set -euo pipefail
@@ -3613,7 +3616,7 @@ load_mock_libraries "$@"
         log = case / "phases"
         environment = dict(os.environ, TMPDIR=str(case), MOCK_DISPATCH_LOG=str(log), **extra)
         result = subprocess.run([bash, str(specimen), *arguments], env=environment,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, check=False, timeout=10)
         actual = log.read_text().splitlines() if log.exists() else []
         if result.returncode != status or actual != expected:
             raise AssertionError((arguments, result.returncode, status, actual, expected, result.stderr))
@@ -3677,6 +3680,10 @@ import subprocess
 import sys
 import tempfile
 
+if (bash_path := shutil.which("bash")) is None:
+    print("TEST ERROR: Bash is unavailable for runtime group dispatch.", file=sys.stderr)
+    raise SystemExit(2)
+bash = bash_path
 tests = Path(sys.argv[1])
 source = (tests / "runtime-manager-hardening-integration.sh").read_text()
 initial = [
@@ -3748,7 +3755,6 @@ with tempfile.TemporaryDirectory(prefix="hardening-dispatch-") as directory:
     shutil.copyfile(tests / "lib/mock-common.sh", project / "tests/lib/mock-common.sh")
     specimen = project / "tests/runtime-manager-hardening-integration.sh"
     specimen.write_text(source[:-len('main "$@"\n')] + record + stubs + 'main "$@"\n')
-    bash = shutil.which("bash")
     sequence = 0
 
     def run(arguments, expected, status=0, **extra):
@@ -3759,7 +3765,7 @@ with tempfile.TemporaryDirectory(prefix="hardening-dispatch-") as directory:
         log = case / "phases"
         environment = dict(os.environ, TMPDIR=str(case), HARDENING_DISPATCH_LOG=str(log), **extra)
         result = subprocess.run([bash, str(specimen), *arguments], env=environment,
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, check=False, timeout=8)
         actual = log.read_text().splitlines() if log.exists() else []
         if result.returncode != status or actual != expected:
             raise AssertionError((arguments, result.returncode, status, actual, expected, result.stderr))
@@ -3825,7 +3831,7 @@ esac
                            HARDENING_DISPATCH_LOG=str(log), HARDENING_WORKFLOW_MODE=mode, HARDENING_DISPATCH_USER="",
                            RUNTIME_HARDENING_ROLLBACK_RUNS="10", RUNTIME_HARDENING_CONTENTION_RUNS="10")
         result = subprocess.run([bash, str(workflow_script)], env=environment,
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, check=False, timeout=8)
         if result.returncode != expected_status or log.read_text().splitlines() != list(groups):
             raise AssertionError((mode, result.returncode, result.stdout, result.stderr))
 print("Hardening groups: exact all/partition, private fixtures, hostile config, statuses and stress bounds passed.")
