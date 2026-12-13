@@ -1188,7 +1188,18 @@ class PreflightTests(unittest.TestCase):
             "deployment_branch_policy": {"custom_branch_policies": True},
         }
 
-    def check_environment(self, metadata, *, api_failure=False, policy="v*\ttag", repeats=1):
+    # Keep argument boundaries, including empty arguments, across the shell calls.
+    endpoint = "repos/fixture/project/environments/rpm-signing"
+    headers = b"api\0-H\0Accept: application/vnd.github+json\0-H\0X-GitHub-Api-Version: fixture\0"
+    request = b"6\0" + headers + endpoint.encode() + b"\0"
+    snapshot = request + b"0\0"
+    identity = snapshot + b"8\0" + headers + b"user\0--jq\0.login\0" + b"0\0"
+    full_policy = (identity + b"9\0" + headers + endpoint.encode()
+                   + b"/deployment-branch-policies\0--paginate\0--jq\0.branch_policies[]? | [.name,.type] | @tsv\0"
+                   + b"0\0")
+    snapshot_error = b"Error: unable to obtain a bounded rpm-signing policy snapshot.\n"
+
+    def check_environment(self, metadata, *, api_failure=False, policy="v*\ttag", repeats=1, second=None):
         text = (PROJECT / "scripts/release-preflight.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail", "api_capture", "verify_signing_environment"):
@@ -1200,11 +1211,21 @@ set -Eeuo pipefail
 API_VERSION=fixture
 SIGNING_ENVIRONMENT=rpm-signing
 gh() {
+    local status=0
+    printf '%s\0' "$#" "$@" >>"${CHECK_CALLS}" || return 99
+    fixture_response "$@" || status=$?
+    printf '%s\0' "${status}" >>"${CHECK_CALLS}" || return 99
+    return "${status}"
+}
+fixture_response() {
     local endpoint=${6}
-    printf '%s\n' "${endpoint}" >>"${CHECK_CALLS}"
     case ${endpoint} in
         repos/fixture/project/environments/rpm-signing)
-            command cat -- "${CHECK_METADATA}"
+            if ((iteration == 1)) && [[ -n ${CHECK_SECOND} ]]; then
+                command cat -- "${CHECK_SECOND}" || return 99
+            else
+                command cat -- "${CHECK_METADATA}" || return 99
+            fi
             [[ ${CHECK_API_FAILURE} == false ]] || return 17
             ;;
         user) printf 'fixture-maintainer\n' ;;
@@ -1222,20 +1243,30 @@ done
             root = Path(temporary)
             path = root / "metadata.json"
             path.write_bytes(metadata if isinstance(metadata, bytes) else json.dumps(metadata).encode())
+            following = root / "second.json"
+            if second is not None:
+                following.write_bytes(json.dumps(second).encode())
             trace = root / "calls"
             environment = dict(os.environ, CHECK_METADATA=str(path), CHECK_CALLS=str(trace),
+                               CHECK_SECOND=str(following) if second is not None else "",
                                CHECK_API_FAILURE=str(api_failure).lower(), CHECK_POLICY=policy,
                                CHECK_REPEATS=str(repeats))
             result = subprocess.run(["bash", "-c", script], env=environment,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-            return result, trace.read_text().splitlines()
+            return result, trace.read_bytes()
 
     def test_six_environment_fields_share_one_snapshot_and_a_new_call_reads_again(self):
         result, calls = self.check_environment(self.metadata(), repeats=2)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
-        self.assertEqual(calls, ["repos/fixture/project/environments/rpm-signing", "user",
-                                "repos/fixture/project/environments/rpm-signing/deployment-branch-policies"] * 2)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(calls, self.full_policy * 2)
+        result, calls = self.check_environment(self.metadata(), repeats=2,
+                                               second=dict(self.metadata(), protection_rules=[]))
+        self.assertEqual(calls, self.full_policy + self.snapshot)
+        self.assertEqual(result.returncode, 65)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"Error: rpm-signing must have exactly one required-reviewers rule; found 0.\n")
 
     def test_environment_snapshot_preserves_every_policy_refusal(self):
         changes = (
@@ -1248,21 +1279,45 @@ done
             lambda data: data.update(can_admins_bypass=True),
             lambda data: data["deployment_branch_policy"].update(custom_branch_policies=False),
         )
-        for index, change in enumerate(changes):
+        reasons = (
+            (self.snapshot, b"rpm-signing must have exactly one required-reviewers rule; found 0."),
+            (self.snapshot, b"rpm-signing must have exactly one required-reviewers rule; found 2."),
+            (self.snapshot, b"single-maintainer rpm-signing must have exactly one reviewer; found 0."),
+            (self.snapshot, b"single-maintainer rpm-signing must have exactly one reviewer; found 2."),
+            (self.identity, b"sole rpm-signing reviewer must match the authenticated maintainer: "
+                            b"reviewer=another authenticated=fixture-maintainer"),
+            (self.identity, b"single-maintainer rpm-signing must allow self-review."),
+            (self.identity, b"rpm-signing must disable administrator protection-rule bypass."),
+            (self.identity, b"rpm-signing must use selected custom deployment branch/tag policies."),
+        )
+        for change, (expected, reason) in zip(changes, reasons, strict=True):
             metadata = self.metadata()
             change(metadata)
-            result, calls = self.check_environment(metadata)
-            with self.subTest(policy=index):
+            with self.subTest(policy=reason):
+                result, calls = self.check_environment(metadata)
                 self.assertEqual(result.returncode, 65, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
-                self.assertEqual(calls.count("repos/fixture/project/environments/rpm-signing"), 1)
-        for policy in ("v*\tbranch", "main\ttag", "v*\ttag\nmain\tbranch", ""):
+                self.assertEqual(calls, expected)
+                self.assertEqual(result.stderr, b"Error: " + reason + b"\n")
+        for policy, reason in (
+            ("v*\tbranch", b"rpm-signing v* deployment policy must be a tag policy; found branch."),
+            ("main\ttag", b"rpm-signing deployment policy must be exactly v*; found main."),
+            ("v*\ttag\nmain\tbranch", b"rpm-signing must have exactly one deployment policy."),
+            ("", b"rpm-signing has no selected deployment branch/tag policy."),
+        ):
             with self.subTest(deployment_policy=policy):
-                result, _ = self.check_environment(self.metadata(), policy=policy)
+                result, calls = self.check_environment(self.metadata(), policy=policy)
                 self.assertEqual(result.returncode, 65)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(calls, self.full_policy)
+                self.assertEqual(result.stderr, b"Error: " + reason + b"\n")
 
     def test_bounded_snapshot_refuses_malformed_types_and_failed_api_with_valid_output(self):
-        variants = [b"{", b" " * 65537, b"[" * 2000 + b"]" * 2000,
+        document = json.dumps(self.metadata()).encode().ljust(65536)
+        result, calls = self.check_environment(document)
+        self.assertEqual(calls, self.full_policy)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        variants = [b"{", document + b" ", b"[" * 2000 + b"]" * 2000,
                     dict(self.metadata(), protection_rules="invalid"),
                     dict(self.metadata(), can_admins_bypass=0),
                     dict(self.metadata(), deployment_branch_policy=[])]
@@ -1276,14 +1331,18 @@ done
             variants.append(metadata)
         for index, metadata in enumerate(variants):
             with self.subTest(metadata=index):
-                result, _ = self.check_environment(metadata)
+                result, calls = self.check_environment(metadata)
+                self.assertEqual(calls, self.snapshot)
                 self.assertEqual(result.returncode, 65)
                 self.assertEqual(result.stdout, b"")
-                self.assertIn(b"snapshot", result.stderr)
-                self.assertNotIn(b"Traceback", result.stderr)
-        result, _ = self.check_environment(self.metadata(), api_failure=True)
+                self.assertEqual(result.stderr, b"Error: malformed or oversized rpm-signing environment metadata.\n"
+                                 + self.snapshot_error)
+        result, calls = self.check_environment(self.metadata(), api_failure=True)
+        self.assertEqual(calls, self.request + b"17\0")
         self.assertEqual(result.returncode, 65)
         self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr,
+                         b"Error: unable to query rpm-signing environment metadata.\n" + self.snapshot_error)
 
 
 class SigningSecretReplayTests(unittest.TestCase):
