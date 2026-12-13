@@ -556,6 +556,53 @@ register. A digest mismatch, duplicate key, malformed decision or ID outside
 the selected ordinary sites rejects the entire query. Review changes newer
 than the register separately before carrying any credit to a new tree.
 
+### Resume a full source selection
+
+Save a fresh successful `./scripts/git-inspect.sh inventory` outside the
+checkout, along with its SHA-256, the checkout identity and worktree state.
+It includes non-ignored untracked paths. Keep the helper and all test
+invocations in their respective authorized contexts. Use private, new files.
+Before a full direct-source scan, prepare the argument list once:
+
+```bash
+python3 -IB scripts/review-index.py selection \
+    --inventory "$inventory" --inventory-sha256 "$inventory_digest" > "$selection"
+```
+
+On resumption add `--expect "$previous_selection_sha256"` using the previous
+successful receipt's `sha256`. This binds the sorted positional arguments,
+including the literal `--`, independently of inventory ordering. The digest
+covers the compact ASCII-escaped JSON array without a trailing newline.
+Reject changed names even at equal counts. On drift compare the two verified
+inventories, account for additions, removals and moves and record the
+reconciled selection before scanning. Never retry by dropping the check
+until the difference is understood.
+
+Pass the returned `argv_tail` as separate arguments after the reviewed
+`scan` options. Keep the exact non-secret argv array, status, tool versions,
+parser digests and evidence hashes with the run. Never split a rendered
+command on spaces or `--`, evaluate stored command text or reuse credentials.
+Require equality between the successful scan's file keys and the selected
+paths before reusing its records. A digest alone cannot prove that the
+producer completed. Check both exit codes and independently retain the
+receipt hashes.
+
+The reader accepts a regular UTF-8 inventory up to 1 MiB with one relative
+path per LF-terminated line. Duplicates, control bytes, Git-quoted names
+and empty or oversized source selections fail closed. For ambiguous names,
+reconcile paths explicitly with the source inventory. The selection covers
+the collector's supported extensions and the extensionless pre-push hook.
+Track other executable content, including workflows and generated fragments,
+separately. A selection carries no code review or execution credit.
+
+Keep one [indexed note](#look-up-functions-and-calls) per reviewed unit or
+site with its source ID, dependencies and their digests, including callers,
+callbacks, injected tools and relevant environment or policy inputs. Compare
+them at resume and reopen dependents of changed or missing evidence, even
+if the caller bytes match. Follow reverse static import hints and check
+dynamic edges separately. Query affected names and note IDs together in one
+lookup per bounded batch to avoid revalidating all source bytes per name.
+
 ### Incremental source review
 
 Run the reviewed tool from the checkout containing the sources to inspect.
@@ -807,6 +854,13 @@ retain their existing offline contract and do not download Ruff. A successful
 full suite therefore does not imply a Ruff pass. Record the native runtime and pinned static analysis results separately.
 
 ### Audit tool availability
+
+When a local sandbox needs its own executable admitted by exact path,
+compare the launcher's resolved executable with the approved profile before
+running project tests and after CLI updates. If they differ, stop the
+affected checks before launching them. Retain the diagnostic, have the
+specific replacement reviewed and recheck in the original filtered
+context. Never broaden profile access or change filters to make a probe pass.
 
 For a complete development audit, run this optional inventory through the
 same filtered context as the checks. It is independent of the application
@@ -1328,6 +1382,18 @@ documented below. Real Zenity permits a complete manual or autonomous route;
 `--full` alone does not claim those environments.
 
 ## Fast feedback, timing and concurrency
+
+On a new host or after a VM change, measure CPU affinity and effective
+cgroup CPU, memory and process limits inside the actual execution context.
+Use the tighter limits and current pressure to size independent work.
+Reserve headroom for child processes and time-sensitive observers. Count
+nested parallelism. Keep the canonical FULL worker count below and avoid
+overlapping timing-sensitive suites. Parallelize independent private
+checks with distinct outputs. Use the runner's paired monotonic start and
+completion events to rank slow suites. Compare individual scenarios only
+when timestamps cover those scenarios on equivalent inputs and settings.
+Missing completion leaves the duration unknown. Preserve stress repetitions,
+signal ordering, isolation and assertions when testing a scheduling change.
 
 For a shorter development loop, run the static checks and the integration
 suites marked as fast:

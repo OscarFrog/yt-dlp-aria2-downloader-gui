@@ -4907,6 +4907,69 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.root = Path(private.name)
         self.baseline = self.root / "previous.json"
 
+    def test_scan_selection_preserves_arguments_and_refuses_drift(self):
+        """Keep option-like names literal and distinguish two equal-size file sets."""
+        inventory = self.root / "inventory"
+        paths = ["z.sh", "README.md", "d/é data.rs", ".githooks/pre-push", "--help.py", "a.bash"]
+        tail = ["--", "--help.py", ".githooks/pre-push", "a.bash", "d/é data.rs", "z.sh"]
+        raw = ("\n".join(paths) + "\n").encode("utf-8")
+        inventory.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        options = ["--inventory", str(inventory), "--inventory-sha256"]
+        first = json.loads(self.index_command("selection", *options, digest))
+        expected = hashlib.sha256(
+            br'["--","--help.py",".githooks/pre-push","a.bash","d/\u00e9 data.rs","z.sh"]'
+        ).hexdigest()
+        self.assertEqual(first, {
+            "schema": 1, "evidence": "path-selection-only", "inventory_sha256": digest,
+            "argv_tail": tail, "sha256": expected,
+        })
+
+        reordered = ("\n".join(reversed(paths)) + "\n").encode("utf-8")
+        inventory.write_bytes(reordered)
+        self.index_command("selection", *options, digest, error=b"inventory digest mismatch")
+        updated = hashlib.sha256(reordered).hexdigest()
+        same = self.index_command("selection", *options, updated, "--expect", expected)
+        self.assertEqual(json.loads(same), dict(first, inventory_sha256=updated))
+
+        for content, diagnostic in (
+            (raw.replace(b"z.sh", b"x.sh"), b"scan selection changed"),
+            (raw + b"extra.py\n", b"scan selection changed"),
+            (raw.removeprefix(b"z.sh\n"), b"scan selection changed"),
+            (raw + b"z.sh\n", b"duplicate inventory path"),
+            (raw[:-1], b"incomplete or quoted inventory"),
+            (raw + b"\xff.py\n", b"cannot read or export contract inventory"),
+            (raw + b"\n", b"repository-relative paths"),
+            (b"".join(f"{n}.py\n".encode() for n in range(257)), b"distinct repository paths"),
+            (raw + b'"quoted.py"\n', b"incomplete or quoted inventory"),
+            (raw + b"bad\tname.py\n", b"incomplete or quoted inventory"),
+            (raw + b"../elsewhere.py\n", b"repository-relative paths"),
+            (b"README.md\n", b"distinct repository paths"),
+        ):
+            with self.subTest(diagnostic=diagnostic, inventory=content):
+                inventory.write_bytes(content)
+                actual = hashlib.sha256(content).hexdigest()
+                self.index_command("selection", *options, actual, "--expect", expected,
+                                   error=diagnostic)
+
+    def test_selected_paths_reach_the_real_scanner_without_resplitting(self):
+        """Limit selected sources, independently of the size of the file list."""
+        paths = ["--help.py", "d/é data.py"]
+        (self.root / "d").mkdir()
+        for name in paths:
+            (self.root / name).write_bytes(b"def f(): return 1\n")
+        inventory = self.root / "inventory"
+        raw = "".join(f"{n}.txt\n" for n in range(256)) + "\n".join(paths) + "\n"
+        data = raw.encode("utf-8")
+        inventory.write_bytes(data)
+        receipt = self.index_command("selection", "--inventory", str(inventory),
+                                     "--inventory-sha256", hashlib.sha256(data).hexdigest())
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+                   "scan", "--details", *json.loads(receipt)["argv_tail"]]
+        result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual(sorted(json.loads(result.stdout)["files"]), paths)
+
     def test_tool_inventory_detects_missing_or_changed_commands_without_running_them(self):
         """Check command identity and discovery independently of any installed tools."""
         names = (

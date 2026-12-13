@@ -91,8 +91,10 @@ evidence. For a small edit the diff and its focused check usually suffice.
   [batch register reader](TESTING.md#query-a-local-contract-register) for the
   affected files. For Bash, Python or Rust contract changes, run the
   [source scan](TESTING.md#incremental-source-review) on the changed files
-  and relevant callers. Record the selected paths, collector and source
-  identities, open boundaries and evidence that resolves them. Use a previous
+  and relevant callers. For a full direct-source review, use the
+  [verified selection](TESTING.md#resume-a-full-source-selection) before
+  scanning. Keep exact argument arrays, source and collector identities,
+  per-function dependencies, open boundaries and their evidence. Use a previous
   detailed scan with its independently recorded digest when resuming the same
   selection on another branch. If a parser or earlier evidence is unavailable,
   record the affected sites and review them directly.
@@ -143,8 +145,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
   rules. Before starting an expensive run, check for a matching run already
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
-  Use measured durations and CPU, memory, process and I/O limits to schedule
-  independent work. Serialize shared fixtures. Prefer bounded observation
+  [Size parallel work](TESTING.md#fast-feedback-timing-and-concurrency) from
+  measured durations and effective resource limits. Reserve capacity for
+  observers and signal handling. Serialize shared fixtures. Prefer bounded observation
   of readiness to fixed delays. Measure repeated I/O, conversions and external
   calls before optimizing application code. Preserve failure paths, locale
   boundaries, privacy, cancellation and cleanup in any comparison.

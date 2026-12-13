@@ -34,6 +34,7 @@ class ContractReader(NamedTuple):
     finite_number: Callable[[str], float]
     impact_summary: Callable[[dict, set, set], dict]
     read_regular: Callable[[Path, int], bytes]
+    source_language: Callable[[str], str | None]
 
 
 def load_driver():
@@ -416,6 +417,31 @@ AUDIT_TOOLS = (
 )
 
 
+def selection_receipt(inventory, inventory_sha256, expected):
+    """Build the positional tail of a scan from one complete helper inventory."""
+    raw = contracts.read_regular(inventory, 1024 * 1024)
+    if contracts.digest_bytes(raw) != inventory_sha256:
+        raise contracts.RegisterError("inventory digest mismatch")
+    # git ls-files may C-quote names. Never interpret escapes as path bytes
+    # or silently omit a quoted source whose last character is a quote.
+    if not raw.endswith(b"\n") or re.search(rb'[\x00-\x09\x0b-\x1f"\x7f]', raw):
+        raise contracts.RegisterError("incomplete or quoted inventory")
+    paths = raw[:-1].decode("utf-8").split("\n")
+    if len(set(paths)) != len(paths):
+        raise contracts.RegisterError("duplicate inventory path")
+    for path in paths:
+        contracts.check_paths([path])
+    files = sorted(path for path in paths if contracts.source_language(path))
+    contracts.check_paths(files)
+    tail = ["--", *files]
+    encoded = json.dumps(tail, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    digest = contracts.digest_bytes(encoded)
+    if expected is not None and digest != expected:
+        raise contracts.RegisterError("scan selection changed")
+    return {"schema": 1, "evidence": "path-selection-only", "inventory_sha256": inventory_sha256,
+            "argv_tail": tail, "sha256": digest}
+
+
 def tool_inventory(expected):
     """Fingerprint resolved executables without launching them or exporting paths."""
     search = os.environ.get("PATH", "")
@@ -451,6 +477,11 @@ def tool_inventory(expected):
 
 def add_index_commands(commands):
     """Compare scans directly or bind both index operations to one context."""
+    selection = commands.add_parser("selection", help="bind full scan paths to a helper inventory")
+    selection.add_argument("--inventory", type=Path, required=True)
+    selection.add_argument("--inventory-sha256", required=True)
+    selection.add_argument("--expect", metavar="SHA256",
+                           help="require the same positional scan arguments")
     tools = commands.add_parser("tools", help="locate audit executables without running them")
     tools.add_argument("--expect", metavar="SHA256", help="compare executable inventories")
     changes = commands.add_parser("changes", help="compare two complete, digest-bound scans")
@@ -489,7 +520,12 @@ def main(argv=None):
             sys.stdout.buffer.write(build_index(args))
             sys.stdout.buffer.flush()
             return 0
-        result = compare_scans(args) if args.action == "changes" else lookup_index(args)
+        if args.action == "selection":
+            result = selection_receipt(args.inventory, args.inventory_sha256, args.expect)
+        elif args.action == "changes":
+            result = compare_scans(args)
+        else:
+            result = lookup_index(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
