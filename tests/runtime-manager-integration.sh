@@ -178,6 +178,8 @@ prepare_runtime_manager_fixture() {
 set -euo pipefail
 : "${MOCK_CURL_LOG:?}"
 printf '%s\n' "$@" >>"${MOCK_CURL_LOG}"
+# Record the actual exit status and final URL argument for each invocation.
+trap 'printf "%s\n" "$?" "${@: -1}" >>"${MOCK_CURL_LOG}.result"' EXIT
 for fd_path in /proc/$$/fd/*; do
     target=$(readlink -- "${fd_path}" 2>/dev/null || true)
     if [[ ${target} == */yt-dlp-aria2-downloader/runtime/update.lock ]]; then
@@ -650,27 +652,41 @@ test_runtime_offline_and_rollback() {
 }
 
 test_runtime_bootstrap_and_architecture() {
-    local unsupported_bin empty_data
+    local unsupported_bin empty_data bootstrap_root component
+    local bootstrap_log="${TEST_ROOT}/bootstrap-curl.args"
     local status=0
 
     # First bootstrap without a network and without existing runtimes must fail
     # rather than creating or activating an unverified placeholder.
     empty_data="${TEST_ROOT}/empty-data"
-    mkdir -p -- "${empty_data}"
-    if env HOME="${HOME_DIR}" XDG_DATA_HOME="${empty_data}" \
-        PATH="${MOCK_BIN}:${PATH}" MOCK_CURL_LOG="${CURL_LOG}" \
+    bootstrap_root="${empty_data}/yt-dlp-aria2-downloader/runtime"
+    mkdir -- "${empty_data}"
+    [[ ! -e ${bootstrap_log}.result && ! -L ${bootstrap_log}.result ]] \
+        || test_error 'Stale initial bootstrap receipt.'
+    : >"${bootstrap_log}.result"
+    env HOME="${HOME_DIR}" XDG_DATA_HOME="${empty_data}" \
+        PATH="${MOCK_BIN}:${PATH}" MOCK_CURL_LOG="${bootstrap_log}" \
         MOCK_LOCK_LEAK_MARKER="${LOCK_LEAK_MARKER}" \
+        YTDLP_ARIA2_YTDLP_CHANNEL=stable \
         YTDLP_ARIA2_RUNTIME_CONNECT_TIMEOUT_SECONDS=2 \
         YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS=10 \
         YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS=10 \
-        "${RUNTIME_MANAGER}" update >/dev/null 2>&1; then
-        fail 'initial offline bootstrap unexpectedly succeeded'
-    fi
-    [[ ! -L ${empty_data}/yt-dlp-aria2-downloader/runtime/yt-dlp/current ]] \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>&1 || status=$?
+    assert_equals 1 "${status}" 'initial offline bootstrap status'
+    assert_mock_receipt "${bootstrap_log}.result" \
+        $'7\nhttps://github.com/yt-dlp/yt-dlp/releases/latest' \
+        'initial offline bootstrap must reach the failing stable yt-dlp lookup once'
+    for component in yt-dlp deno; do
+        [[ -d ${bootstrap_root}/${component} && ! -L ${bootstrap_root}/${component} &&
+            -x ${bootstrap_root}/${component} ]] \
+            || test_error "Cannot inspect the initial ${component} runtime directory."
+    done
+    [[ ! -e ${bootstrap_root}/yt-dlp/current && ! -L ${bootstrap_root}/yt-dlp/current ]] \
         || fail 'initial offline bootstrap published an unverified yt-dlp runtime'
-    [[ ! -L ${empty_data}/yt-dlp-aria2-downloader/runtime/deno/current ]] \
+    [[ ! -e ${bootstrap_root}/deno/current && ! -L ${bootstrap_root}/deno/current ]] \
         || fail 'initial offline bootstrap published an unverified Deno runtime'
 
+    status=0
     unsupported_bin="${TEST_ROOT}/unsupported-bin"
     mkdir -- "${unsupported_bin}"
     cat >"${unsupported_bin}/uname" <<'EOF_UNAME'

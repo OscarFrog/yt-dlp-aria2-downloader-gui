@@ -2290,6 +2290,8 @@ The automated suite checks, among other things:
   exact single-line registry markers without symlinks, offline preparation
   with unchanged empty curl logs and a five-record stdout attestation even
   when an unsafe optional registry triggers a warning on stderr,
+  a first offline bootstrap that reaches the stable yt-dlp lookup once
+  (curl exits 7, update returns 1 and neither current name is created),
   descriptor/path lock identity, repair of invalid active runtimes
   without a previous target, same-channel downgrade refusal, and a versioned
   engine attestation that avoids duplicate
