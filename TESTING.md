@@ -2423,6 +2423,9 @@ The automated suite checks, among other things:
   exact private marker even after GUI exit, rechecking it after pidfd binding.
   Inspection of readable process environments is a snapshot. Missing evidence
   and secondary cleanup errors cannot convert the first failure into success;
+- `WorkspaceCleanupTests` checks that a filesystem root and a final `..`
+  return 65 with `CLEANUP_PRESERVED` before any parent lookup. A valid child
+  reaches the injected parent I/O error and returns 70 with `IO_ERROR`;
 - descriptor-bound workspace cleanup rejects directory mount boundaries even
   when `st_dev` is unchanged, including a mounted workspace root. Deterministic
   fdinfo fixtures verify no descent or deletion through such boundaries and

@@ -699,7 +699,9 @@ ext2/3/4/XFS/Btrfs/ZFS allowlist; metadata also permit tmpfs. Filesystem identit
 is checked on opened descriptors, not inferred from HOME/TMPDIR or a `cifs`
 name alone. The disk-space estimate is three times known component bytes plus
 64 MiB; unknown sizes and later ENOSPC remain explicit runtime limitations.
-Cleanup authenticates a live session's root identity and snapshots its tree;
+Cleanup requires a child name under a verified physical parent. It rejects
+a filesystem root or a final `..` before opening the parent. It then
+authenticates the live session's workspace identity and snapshots its tree;
 foreign ownership, links, mount boundaries or replaced entries are preserved.
 Directory mount boundaries are checked with the opened descriptors' Linux
 `/proc/self/fdinfo` `mnt_id`, not `st_dev` alone: a same-filesystem bind mount

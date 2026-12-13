@@ -140,11 +140,36 @@ IFS= read -r action
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
-    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+    def setUp(self):
         spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
         assert spec is not None and spec.loader is not None
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+
+    def test_workspace_requires_a_child_name_before_opening_the_parent(self):
+        """A syntactically valid identity cannot supply a missing child name."""
+        for path in ('/synthetic/work', '/synthetic/work/..', '/'):
+            with self.subTest(path=path):
+                argv = [str(HELPER), 'cleanup-workspace', '--path', path, '--identity', '1:2']
+                stderr = io.StringIO()
+                fault = OSError(errno.EIO, 'synthetic directory access')
+                with (mock.patch.object(self.helper, 'directory_descriptor', side_effect=fault) as parent,
+                      mock.patch.object(sys, 'argv', argv), redirect_stderr(stderr)):
+                    status = self.helper.main()
+                headline = stderr.getvalue().partition('\n')[0]
+                if path == '/synthetic/work':
+                    parent.assert_called_once_with(Path('/synthetic'), trusted_chain=True)
+                    self.assertEqual(status, 70)
+                    self.assertEqual(headline, 'Error: [IO_ERROR] operating-system failure '
+                                               f'(errno={errno.EIO}, code=EIO)')
+                else:
+                    parent.assert_not_called()
+                    self.assertEqual(status, 65)
+                    self.assertEqual(headline, 'Error: [CLEANUP_PRESERVED] workspace must name a child directory')
+                self.assertNotIn('/synthetic', stderr.getvalue())
+
+    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+        helper = self.helper
 
         for level in ('child', 'workspace'):
             for invalid, close_error in ((False, False), (True, False), (False, True), (True, True)):
