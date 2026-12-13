@@ -5,6 +5,7 @@ Qualify the formatter bootstrap with private pinned assets and controlled cold
 cache interleavings. No upstream network or user formatter cache is modified.
 """
 
+from contextlib import suppress
 import errno
 import fcntl
 import hashlib
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 
@@ -27,12 +29,39 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BootstrapInterrupted(KeyboardInterrupt):
-    """Escape unittest's ordinary failure capture after fixture cleanup."""
+    """Unwind active test operations before draining fixture cleanups."""
+
+    cleaned = None
 
 
 class ShfmtBootstrapTests(unittest.TestCase):
+    def run(self, result=None):
+        try:
+            return super().run(result)
+        except BootstrapInterrupted as interruption:
+            # KeyboardInterrupt escapes unittest before its regular cleanups.
+            # Unwind any active Popen operation before touching that child again.
+            # CPython returns the outcome's success despite the None stub.
+            if interruption.cleaned is None:
+                interruption.cleaned = super().doCleanups() is True
+            raise
+
+    def doCleanups(self):
+        # unittest pops each callback before invoking it. A second pass
+        # cannot recover a partially stopped child from the cleanup stack.
+        self.deferring_signal = True
+        try:
+            outcome = super().doCleanups()
+        finally:
+            self.deferring_signal = False
+        if self.pending_signal and not self.interrupted:
+            interruption = BootstrapInterrupted(128 + self.pending_signal)
+            interruption.cleaned = outcome is True
+            raise interruption
+        return outcome
+
     def setUp(self):
-        self.starting_child = False
+        self.deferring_signal = False
         self.pending_signal = 0
         self.interrupted = False
         self.previous_handlers = {}
@@ -58,11 +87,13 @@ class ShfmtBootstrapTests(unittest.TestCase):
         self.calls = self.base / "downloads"
         self.bin = self.base / "bin"
         self.bin.mkdir()
+        mkdir, flock = shutil.which("mkdir"), shutil.which("flock")
+        if mkdir is None or flock is None:
+            self.fail("shfmt fixtures require mkdir and flock")
         self.env = dict(os.environ, SHFMT_TOOL_ROOT=str(self.cache),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         BOOTSTRAP_TEST_ASSET=str(self.asset), BOOTSTRAP_TEST_CALLS=str(self.calls),
-                        BOOTSTRAP_TEST_MKDIR=shutil.which("mkdir"),
-                        BOOTSTRAP_TEST_FLOCK=shutil.which("flock"))
+                        BOOTSTRAP_TEST_MKDIR=mkdir, BOOTSTRAP_TEST_FLOCK=flock)
         stub = "#!" + sys.executable + "\n" + textwrap.dedent('''
             import os
             from pathlib import Path
@@ -102,17 +133,16 @@ class ShfmtBootstrapTests(unittest.TestCase):
     def interrupt(self, number, _frame=None):
         # A new session must be registered for cleanup before interruption can
         # escape Popen. The enclosing runner cannot signal these fixture groups.
-        if self.starting_child:
+        if self.deferring_signal:
             self.pending_signal = self.pending_signal or number
             return
         self.interrupted = True
         for fatal in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             signal.signal(fatal, signal.SIG_IGN)
-        self.doCleanups()
         raise BootstrapInterrupted(128 + number)
 
     def start_process(self, arguments, extra=None, pass_fds=()):
-        self.starting_child = True
+        self.deferring_signal = True
         try:
             child = subprocess.Popen(arguments, env=dict(self.env, **(extra or {})),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -121,7 +151,7 @@ class ShfmtBootstrapTests(unittest.TestCase):
             self.addCleanup(self.stop, child)
             return child
         finally:
-            self.starting_child = False
+            self.deferring_signal = False
             if self.pending_signal:
                 self.interrupt(self.pending_signal)
 
@@ -129,7 +159,26 @@ class ShfmtBootstrapTests(unittest.TestCase):
         return self.start_process(["bash", str(self.script)], extra, pass_fds)
 
     @staticmethod
-    def stop(child):
+    def drain_interrupted(child, timeout):
+        """Collect the child only after both descriptor streams reach EOF."""
+        # A signal can interrupt communicate() before it has initialized its
+        # buffers. Require EOF from both pipes, including inherited writers.
+        deadline = time.monotonic() + timeout
+        streams = [stream for stream in (child.stdout, child.stderr)
+                   if stream is not None and not stream.closed]
+        while streams:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(child.args, timeout)
+            ready, _, _ = select.select(streams, [], [], remaining)
+            if not ready:
+                raise subprocess.TimeoutExpired(child.args, timeout)
+            for stream in ready:
+                if not os.read(stream.fileno(), 65536):
+                    streams.remove(stream)
+        child.wait(timeout=max(0, deadline - time.monotonic()))
+
+    def stop(self, child):
         # Nested test drivers own further sessions. Give their handlers a
         # bounded chance to clean those up before using a forcible fallback.
         if child.poll() is None:
@@ -137,17 +186,30 @@ class ShfmtBootstrapTests(unittest.TestCase):
                 os.killpg(child.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+
+        def collect(timeout):
+            if self.interrupted:
+                self.drain_interrupted(child, timeout)
+            else:
+                child.communicate(timeout=timeout)
+
         try:
-            child.communicate(timeout=2)
-            return
-        except subprocess.TimeoutExpired:
-            # Only an unreaped direct child authorizes this numeric group.
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        child.communicate(timeout=10)
+            try:
+                collect(timeout=2)
+                return
+            except subprocess.TimeoutExpired:
+                # Only an unreaped direct child authorizes this numeric group.
+                if child.poll() is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            collect(timeout=10)
+        finally:
+            if self.interrupted:
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None:
+                        stream.close()
 
     @staticmethod
     def fixture_identity(pid):
@@ -320,6 +382,32 @@ class ShfmtBootstrapTests(unittest.TestCase):
         self.finish(self.start())
         self.assertEqual(self.download_count(), 1)
 
+    def test_interruption_during_cleanup_finishes_current_action(self):
+        """A signal must not discard the remainder of a popped callback."""
+        events = []
+
+        class CleanupCase(ShfmtBootstrapTests):
+            """Register two callbacks with a deterministic signal boundary."""
+
+            def exercise(self):
+                """Use LIFO order to distinguish a retry from completion."""
+                self.addCleanup(events.append, "last")
+                self.addCleanup(self.interrupt_cleanup)
+
+            def interrupt_cleanup(self):
+                """Inject the handler between observable effects."""
+                events.append("entered")
+                self.interrupt(signal.SIGTERM)
+                events.append("finished")
+
+        result = unittest.TestResult()
+        with self.assertRaises(BootstrapInterrupted) as caught:
+            CleanupCase("exercise").run(result)
+        self.assertEqual(caught.exception.args, (128 + signal.SIGTERM,))
+        self.assertEqual(events, ["entered", "finished", "last"])
+        self.assertTrue(caught.exception.cleaned)
+        self.assertTrue(result.wasSuccessful())
+
     def test_interrupted_test_runner_cleans_separate_fixture_sessions(self):
         driver = textwrap.dedent('''
             import json, runpy, sys, unittest
@@ -329,29 +417,44 @@ class ShfmtBootstrapTests(unittest.TestCase):
                     super().setUp()
                     self.version_dir.mkdir(parents=True)
                     print(json.dumps(str(self.version_dir / ".shfmt.lock")), flush=True)
-                    assert sys.stdin.readline() == "locked\\n"
+                    if sys.stdin.readline() != "locked\\n":
+                        raise RuntimeError("parent did not acquire the fixture lock")
                 def start(self, *args, **kwargs):
                     child = super().start(*args, **kwargs)
                     print(json.dumps(child.pid), flush=True)
                     return child
+                def finish(self, child):
+                    self.active = child
+                    try:
+                        print(json.dumps("waiting"), flush=True)
+                        return super().finish(child)
+                    finally:
+                        self.active = None
+                def stop(self, child):
+                    if getattr(self, "active", None) is child:
+                        print("reentered active fixture", flush=True)
+                    super().stop(child)
             try:
                 result = unittest.TextTestRunner().run(
                     InterruptedCase("test_concurrent_consumers_share_one_download"))
             except module["BootstrapInterrupted"] as interruption:
+                if interruption.cleaned:
+                    print("cleaned", flush=True)
                 raise SystemExit(interruption.args[0])
             raise SystemExit(not result.wasSuccessful())
         ''')
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=number):
                 child = self.start_process([sys.executable, "-I", "-B", "-c", driver, __file__])
-                def read_message():
+
+                def read_message(stream=child.stdout):
                     # Do not mix TextIO read-ahead with descriptor readiness:
                     # another complete message may already be in its buffer.
                     message = bytearray()
                     while not message.endswith(b"\n"):
-                        self.assertTrue(select.select([child.stdout], [], [], 10)[0],
+                        self.assertTrue(select.select([stream], [], [], 10)[0],
                                         "nested fixture handshake timed out")
-                        piece = os.read(child.stdout.fileno(), 1)
+                        piece = os.read(stream.fileno(), 1)
                         self.assertTrue(piece, "nested fixture closed its handshake")
                         message.extend(piece)
                     return json.loads(message)
@@ -369,12 +472,15 @@ class ShfmtBootstrapTests(unittest.TestCase):
                         self.assertIsNotNone(identity, "fixture exited before interruption probe")
                         self.addCleanup(self.stop_observed_fixture, pid, identity)
                         fixtures.append(pid)
+                    self.assertEqual(len(set(fixtures)), 6)
+                    self.assertEqual(read_message(), "waiting")
                     os.killpg(child.pid, number)
                     stdout, stderr = child.communicate(timeout=10)
                     self.assertEqual(child.returncode, 128 + number, stdout + stderr)
                     for pid in fixtures:
-                        self.assertFalse(Path(f"/proc/{pid}").exists(),
-                                         "interrupted test leaked a separate fixture session")
+                        self.assertIsNone(self.observed_entry(Path(f"/proc/{pid}")),
+                                          "interrupted test leaked a separate fixture session")
+                    self.assertEqual(stdout, "cleaned\n", stderr)
 
     def test_wrong_version_is_rejected(self):
         probe = self.base / "version-probe"
@@ -428,4 +534,7 @@ if __name__ == "__main__":
     try:
         unittest.main()
     except BootstrapInterrupted as interruption:
+        if not interruption.cleaned:
+            with suppress(OSError):
+                print("Error: interrupted shfmt fixture cleanup failed.", file=sys.stderr)
         raise SystemExit(interruption.args[0])
