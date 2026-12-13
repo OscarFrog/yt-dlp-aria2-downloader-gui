@@ -264,6 +264,13 @@ with the selection, rejecting duplicates and omissions. Revisit affected
 groups when callers, dependencies, fixtures or assumptions change. A shared
 proof never makes an unobserved site count as executed.
 
+Calibrate Bash tracing on the paths being counted. In an `EXIT` handler,
+`BASH_COMMAND` seen by a `DEBUG` trap can still describe the preceding
+command. Check normal and explicit exits against independent effects. If
+they disagree, retain the gap and use fixed site markers in a disposable
+copy without logging arguments. Check that the original verdict and cleanup
+still hold. A marker before a call establishes entry only.
+
 ### Verify review improvements
 
 Apply the [continuous improvement rule](AGENTS.md#continuous-improvement-on-every-task)
