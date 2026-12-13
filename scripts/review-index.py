@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """yt-dlp-aria2-downloader-gui: scripts/review-index.py.
 
-Index and locate private review records without changing the scan collector.
+Compare, index and locate private review records without changing the scan collector.
 Only the reviewed sibling driver supplies syntax and receipt validation.
 """
 
@@ -31,6 +31,7 @@ class ContractReader(NamedTuple):
     digest_bytes: Callable[[bytes], str]
     distinct_keys: Callable[[list[tuple]], dict]
     finite_number: Callable[[str], float]
+    impact_summary: Callable[[dict, set, set], dict]
     read_regular: Callable[[Path, int], bytes]
 
 
@@ -299,8 +300,101 @@ def lookup_index(args):
                 "context": identity, "paths": paths, "matches": matches, "references": references}
 
 
+def ordinal_runs(positions):
+    """Compress sorted unique ordinals into zero-based half-open intervals."""
+    intervals = []
+    for pos in positions:
+        if intervals and intervals[-1][1] == pos:
+            intervals[-1][1] += 1
+        else:
+            intervals.append([pos, pos + 1])
+    return intervals
+
+
+def unmatched_ordinals(before, after):
+    """Pair equal records from the right, preserving JSON types and duplicate counts."""
+    # Keep duplicate occurrences distinct, including identical source spans.
+    previous = {}
+    for pos, entry in enumerate(before):
+        key = json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        previous.setdefault(key, []).append(pos)
+    # Match equal occurrences from the end of both lists. A backward scan
+    # must encounter decreasing old ordinals even across insertions.
+    previous_pos = len(before)
+    reordered = False
+    added = []
+    for pos in reversed(range(len(after))):
+        key = json.dumps(after[pos], sort_keys=True, separators=(",", ":"), allow_nan=False)
+        positions = previous.get(key)
+        if positions:
+            matched = positions.pop()
+            if matched > previous_pos:
+                reordered = True
+            previous_pos = matched
+        else:
+            added.append(pos)
+    removed = sorted(i for positions in previous.values() for i in positions)
+    added.reverse()
+    return removed, added, reordered
+
+
+def record_delta(before, after):
+    """Encode an empty or one-sided section without serializing individual records."""
+    if not before and not after:
+        return {}
+    if not before or not after:
+        return {"before": [[0, len(before)]] if before else [],
+                "after": [[0, len(after)]] if after else []}
+    removed, added, reordered = unmatched_ordinals(before, after)
+    result = {}
+    if added or removed:
+        result.update(before=ordinal_runs(removed), after=ordinal_runs(added))
+    if reordered:
+        result["order_changed"] = True
+    return result
+
+
+def changed_sections(before, after):
+    """Keep record order changes visible even when the multisets are identical."""
+    result = {}
+    for section in (*contracts.SECTIONS, "imports"):
+        previous = before.get("records", {}).get(section, [])
+        current = after.get("records", {}).get(section, [])
+        change = record_delta(previous, current)
+        if change:
+            result[section] = change
+    return result
+
+
+def compare_scans(args):
+    """Describe syntax changes only. Source edits can preserve every recorded span."""
+    before = contracts.baseline_records(Path(args.before[0]), args.before[1])
+    after = contracts.baseline_records(Path(args.after[0]), args.after[1])
+    changed = {}
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name, {}), after.get(name, {})
+        if not old or not new:
+            reasons = ["added" if new else "removed"]
+        else:
+            reasons = [key for key in ("source_sha256", "collector_sha256") if old[key] != new[key]]
+            if not reasons:
+                if old["records_sha256"] != new["records_sha256"]:
+                    raise contracts.RegisterError("conflicting scans for identical inputs")
+                continue
+        changed[name] = {"reopen": reasons, "sections": changed_sections(old, new)}
+    removed = before.keys() - after.keys()
+    review = contracts.impact_summary(after, changed.keys() - removed, removed)
+    return {"schema": 1, "evidence": "syntax-delta-only", "before": args.before[1],
+            "after": args.after[1], "files_before": len(before), "files_after": len(after),
+            "identical_inputs": len(after.keys() - changed.keys()), "changes": changed,
+            "review": review}
+
+
 def add_index_commands(commands):
-    """Keep source and ledger bindings identical for both operations."""
+    """Compare scans directly or bind both index operations to one context."""
+    changes = commands.add_parser("changes", help="compare two complete, digest-bound scans")
+    for option in ("--before", "--after"):
+        changes.add_argument(option, required=True, nargs=2, metavar=("SCAN", "SHA256"))
     index = commands.add_parser("index", help="write a private SQLite lookup image to stdout")
     index.add_argument("--baseline", type=Path, required=True)
     lookup = commands.add_parser("lookup", help="find lexical records and private notes by label")
@@ -328,7 +422,7 @@ def main(argv=None):
             sys.stdout.buffer.write(build_index(args))
             sys.stdout.buffer.flush()
             return 0
-        result = lookup_index(args)
+        result = compare_scans(args) if args.action == "changes" else lookup_index(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))

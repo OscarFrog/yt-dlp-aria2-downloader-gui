@@ -271,6 +271,46 @@ Explicit returns, raises and yields have positions. Implicit exits, exceptions
 from callees, dynamic dispatch, shell fragments in strings and runtime values
 require separate evidence.
 
+### Compare detailed scans
+
+When resuming a review, keep both successful
+[detailed scans](#incremental-source-review) and their independently recorded
+SHA-256 digests. Start with this compact report in the private review session.
+Use the reviewed reader and its adjacent collector. The comparison reads the
+two saved receipts without importing or rescanning the selected code.
+
+```bash
+python3 -IB scripts/review-index.py changes \
+    --before "$previous_scan" "$previous_digest" --after "$scan" "$scan_digest"
+```
+
+Check the exit status before using the report. An invalid receipt, a digest
+mismatch or conflicting records for the same path, source and collector
+produce status 65 without a report. Retain the inputs and diagnose the
+conflict. A successful comparison includes both digests. Verify the source
+and tool identities separately before applying the result to a checkout.
+
+- `changes` lists additions to and removals from the selection and changed
+  source or collector digests. Reopen each affected file even with empty
+  `sections`. Changing `f(1)` to `f(2)` can preserve every syntax coordinate.
+- For each changed section, resolve `before` and `after` ranges against that
+  file and section in the corresponding scan. Each pair includes its first
+  zero-based ordinal and excludes its last. Equal records match from the end
+  of both lists, counting duplicates separately. `order_changed` signals a
+  change in relative order under this matching rule. Removing the last
+  `a` from `a,b,a` can therefore flag order as well as removal. Inspect both
+  sequences in that case. These positions do not establish persistent site
+  identities.
+- `identical_inputs` counts paths with matching source and collector digests.
+  `review.possible_static_importers` can include such paths. Recheck these
+  callers as well. The comparison recomputes import reachability within this
+  selection, even for cold scans. Dynamic, embedded and external dependencies
+  remain open. No result grants semantic or execution credit.
+
+Use the [grouped lookup](#look-up-functions-and-calls) for the affected
+names and their callers. A failed comparison never authorizes reuse of an
+older decision.
+
 ### Look up functions and calls
 
 For repeated queries, use one disposable SQLite index per reviewed selection.

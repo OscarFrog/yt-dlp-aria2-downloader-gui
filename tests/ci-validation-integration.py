@@ -4602,9 +4602,10 @@ class IncrementalSyntaxTests(unittest.TestCase):
 
     def index_command(self, action, *options, error=None):
         """Use the real CLI and require refusal before any bytes reach stdout."""
-        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), action,
-                   "--commit", HEAD, "--tree", TREE, "--baseline-sha256",
-                   hashlib.sha256(self.baseline.read_bytes()).hexdigest()]
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), action]
+        if action in ("index", "lookup"):
+            command.extend(["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
+                            hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
         if action == "index":
             command.extend(["--baseline", str(self.baseline)])
         result = subprocess.run([*command, *options], cwd=self.root, capture_output=True,
@@ -4726,8 +4727,8 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual(len(report["matches"]["@indirect"]["possible_target"]), 1)
         self.assertEqual(report["matches"]["@unowned"], {})
 
-    def test_lookup_respects_shell_paths_and_rust_generic_calls(self):
-        """A shell path has no method suffix. A Rust type argument can hide a callee."""
+    def load_reader(self):
+        """Load the tracked reader for focused tests without modifying the search path."""
         spec = importlib.util.spec_from_file_location(
             "reader", PROJECT / "scripts/review-index.py",
         )
@@ -4735,6 +4736,11 @@ class IncrementalSyntaxTests(unittest.TestCase):
             self.fail("Cannot load the review reader")
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
+        return reader
+
+    def test_lookup_respects_shell_paths_and_rust_generic_calls(self):
+        """A shell path has no method suffix. A Rust type argument can hide a callee."""
+        reader = self.load_reader()
         for word, literal, expected in ((b"./task.sh", "./task.sh", {"./task.sh"}),
                                         (b'"$tool"', None, {"@indirect"})):
             with self.subTest(word=word):
@@ -4801,6 +4807,78 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual((after.returncode, after.stdout), (1, b""))
         self.assertEqual(after.stderr, b"Error: cannot load the reviewed contract driver.\n")
 
+    def test_change_ranges_count_duplicates_and_keep_reordering_visible(self):
+        """Replacements must not cancel an independent change of order."""
+        reader = self.load_reader()
+        for before, after, expected in (
+                ([], [], {}),
+                ([], ["a", "b"], {"before": [], "after": [[0, 2]]}),
+                (["a"], [], {"before": [[0, 1]], "after": []}),
+                (["a", "a"], ["a"], {"before": [[0, 1]], "after": []}),
+                (["a", "b"], ["b", "a"], {"order_changed": True}),
+                (["a", "b", "c"], ["b", "d", "a"],
+                 {"before": [[2, 3]], "after": [[1, 2]], "order_changed": True}),
+                (["a", "b", "c"], ["x", "b", "y"],
+                 {"before": [[0, 1], [2, 3]], "after": [[0, 1], [2, 3]]}),
+                (["a", "b", "a"], ["a", "b"],
+                 {"before": [[0, 1]], "after": [], "order_changed": True}),
+                ([{"a": 1, "b": 2}], [{"b": 2, "a": 1}], {}),
+                ([{"literal": True}], [{"literal": 1}], {"before": [[0, 1]], "after": [[0, 1]]})):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(reader.record_delta(before, after), expected)
+
+    def test_changes_reopen_even_when_spans_match_and_reject_conflicts(self):
+        """An argument can change without altering a single syntax coordinate."""
+        source = self.root / "case.py"
+        source.write_bytes(b"f(1)\n")
+        original = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(original).encode("utf-8"))
+        source.write_bytes(b"f(2)\n")
+        updated = self.scan(self.root, source.name)
+        report = self.compare_receipts(updated)
+        self.assertEqual(report["changes"],
+                         {"case.py": {"reopen": ["source_sha256"], "sections": {}}})
+        self.assertEqual(report["identical_inputs"], 0)
+
+        old = original["files"][source.name]
+        updated = copy.deepcopy(original)
+        row = updated["files"][source.name]
+        row["collector_sha256"] = "0" * 64
+        report = self.compare_receipts(updated)
+        self.assertEqual(report["changes"],
+                         {"case.py": {"reopen": ["collector_sha256"], "sections": {}}})
+
+        source.write_bytes(b"f(20)\n")
+        wider = self.scan(self.root, source.name)
+        changed = wider["files"][source.name]
+        changed["source_sha256"] = old["source_sha256"]
+        payload = (source.name, "python", old["source_sha256"], changed["records"])
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+        changed["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+        self.compare_receipts(wider, error=b"conflicting scans for identical inputs")
+        self.compare_receipts(updated, override="0" * 64, error=b"baseline digest mismatch")
+        updated["files"]["z.py"] = {}
+        self.compare_receipts(updated, error=b"invalid snapshot language")
+
+    def compare_receipts(self, current, *, override=None, error=None):
+        """Preserve both scan inputs until the disposable checkout is cleaned up."""
+        after = self.root / "current.json"
+        data = json.dumps(current).encode("utf-8")
+        after.write_bytes(data)
+        previous = self.baseline.read_bytes()
+        result = self.index_command(
+            "changes", "--before", str(self.baseline), hashlib.sha256(previous).hexdigest(),
+            "--after", str(after), override or hashlib.sha256(data).hexdigest(), error=error,
+        )
+        if error is not None:
+            return None
+        report = json.loads(result)
+        self.assertEqual(report["before"], hashlib.sha256(previous).hexdigest())
+        self.assertEqual(report["after"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(report["files_before"], len(json.loads(previous)["files"]))
+        self.assertEqual(report["files_after"], len(current["files"]))
+        return report
+
     def test_two_source_trees_incremental_matches_full_and_reopens_dependencies(self):
         first = self.root / "first"
         second = self.root / "second"
@@ -4833,6 +4911,21 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual([x["kind"] for x in delta["files"]["helper.py"]["records"]["exits"]],
                          ["Raise", "Return"])
         self.assertEqual(delta["files"]["wrapper.py"]["records"]["sites"][0]["operands"], [])
+        # A cold run has no prior review context. Recompute the transitive
+        # importers from the two receipts, independently of its review field.
+        report = self.compare_receipts(cold)
+        self.assertEqual(report["evidence"], "syntax-delta-only")
+        self.assertEqual(report["review"], delta["review"])
+        self.assertEqual(report["identical_inputs"], 2)
+        self.assertEqual(report["changes"]["old.py"]["reopen"], ["removed"])
+        self.assertEqual(report["changes"]["renamed.py"]["reopen"], ["added"])
+        exits = report["changes"]["helper.py"]["sections"]["exits"]
+        self.assertEqual(exits, {"before": [[0, 1]], "after": [[0, 2]]})
+        self.assertEqual(self.compare_receipts(warm)["changes"], {})
+        reduced = self.scan(first, "entry.py", "wrapper.py", "old.py", baseline=True)
+        report = self.compare_receipts(reduced)
+        self.assertEqual(report["review"]["removed_from_selection"], ["helper.py"])
+        self.assertEqual(report["review"]["possible_static_importers"], ["entry.py", "wrapper.py"])
 
     def test_refuses_summary_old_schema_and_incomplete_snapshots(self):
         (self.root / "empty.py").write_bytes(b"")

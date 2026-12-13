@@ -80,9 +80,12 @@ evidence. For a small edit the diff and its focused check usually suffice.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,
-  caller IDs and note IDs. Resolve
-  pointers against the original records before crediting a contract. Check
-  homonyms, dynamic calls, exits, unowned records and embedded code separately.
+  caller IDs and note IDs. When refreshing an existing scan, start with the
+  [compact comparison](TESTING.md#compare-detailed-scans) of both verified
+  receipts. Review changed inputs and possible importers even when counts
+  agree. Resolve pointers against the original records before crediting a
+  contract. Check homonyms, dynamic calls, exits, unowned records and
+  embedded code separately.
   Keep the index outside Git. If it is stale or unavailable, use the complete
   records, document the gap and rebuild before relying on indexed results.
   A missing hit never proves that an entry point or caller is absent.
