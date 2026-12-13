@@ -1896,6 +1896,11 @@ Even an empty capture can indicate that redirection
 succeeded before the writer failed. Keep this separate from controls that
 intentionally pre-create an empty log and check its identity.
 
+For the oversized file-chooser diagnostic, require a readable regular copy
+after the viewer exits. Reject symbolic links before comparing the size and
+redaction evidence. A dangling link at the original diagnostic name still
+counts as a cleanup failure.
+
 Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.

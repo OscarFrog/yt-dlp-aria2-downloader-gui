@@ -776,8 +776,11 @@ test_mock_gui_file_selection() {
             *) ;;
         esac
     done
-    [[ -n ${oversized_diagnostic} && ! -e ${oversized_diagnostic} ]] \
+    [[ -n ${oversized_diagnostic} && ! -e ${oversized_diagnostic} && ! -L ${oversized_diagnostic} ]] \
         || fail 'The oversized private Zenity diagnostic was not removed.'
+    # The viewer has finished. stat measures a link itself, but grep follows it.
+    [[ -f ${oversized_capture} && ! -L ${oversized_capture} && -r ${oversized_capture} ]] \
+        || test_error 'Oversized Zenity diagnostic: expected a regular capture.'
     oversized_size=$(stat -c '%s' -- "${oversized_capture}") \
         || fail 'Unable to inspect the bounded Zenity diagnostic.'
     ((oversized_size > 0 && oversized_size <= 65536)) \
