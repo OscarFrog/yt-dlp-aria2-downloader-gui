@@ -4940,8 +4940,8 @@ EOF_CANCEL_SIGPIPE_MONITOR
         'monitor-SIGPIPE cancellation message'
     assert_array_contains cancel_info_arguments '--ok-label=Close' \
         'monitor-SIGPIPE cancellation Close action'
-    [[ ! -s ${cancel_monitor_question_log} ]] \
-        || fail 'Monitor SIGPIPE cancellation opened a failure diagnostic.'
+    assert_mock_result_absent "${cancel_monitor_question_log}" \
+        'Monitor SIGPIPE cancellation opened a failure diagnostic.'
     assert_text_not_contains "${ASSERT_STDERR}" \
         'The progress monitor failed' \
         'monitor-SIGPIPE cancellation diagnostic'
@@ -5053,8 +5053,8 @@ test_mock_signal_gui_startup_error() {
     assert_diagnostic_question "${pgid_question_log}" \
         'The download process exited during startup with status 75.' \
         'worker-startup diagnostic'
-    [[ ! -s ${pgid_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the worker-startup diagnostic log.'
+    assert_mock_result_absent "${pgid_text_info_log}" \
+        'Close unexpectedly opened the worker-startup diagnostic log.'
 
     silent_error_capture="${TEST_ROOT}/silent-start-error.txt"
     silent_question_log="${TEST_ROOT}/silent-start-question.bin"
@@ -5076,10 +5076,10 @@ test_mock_signal_gui_startup_error() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'silent worker-start failure retains no empty log'
-    [[ ! -s ${silent_question_log} ]] \
-        || fail 'Silent worker-start failure incorrectly offered View log.'
-    [[ ! -s ${silent_text_info_log} ]] \
-        || fail 'Silent worker-start failure incorrectly opened a log viewer.'
+    assert_mock_result_absent "${silent_question_log}" \
+        'Silent worker-start failure incorrectly offered View log.'
+    assert_mock_result_absent "${silent_text_info_log}" \
+        'Silent worker-start failure incorrectly opened a log viewer.'
 }
 
 # A temporary diagnostic is observed by the viewer before GUI cleanup.
@@ -5154,8 +5154,8 @@ test_mock_signal_zenity_status() {
     assert_diagnostic_question "${oversized_question_log}" \
         'Zenity could not display the URL entry dialog.' \
         'oversized Zenity output diagnostic'
-    [[ ! -e ${oversized_text_info_log} && ! -L ${oversized_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the oversized-output diagnostic.'
+    assert_mock_result_absent "${oversized_text_info_log}" \
+        'Close unexpectedly opened the oversized-output diagnostic.'
 
     # Close cannot reveal which error occurred. Exercise View log separately.
     oversized_question_log="${TEST_ROOT}/zenity-limit-view-question.bin"

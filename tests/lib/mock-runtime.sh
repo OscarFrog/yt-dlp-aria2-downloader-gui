@@ -931,8 +931,8 @@ test_mock_runtime_progress_errors() {
     assert_diagnostic_question "${progress_timeout_question_log}" \
         'progress dialog timed out' \
         'progress-timeout diagnostic'
-    [[ ! -s ${progress_timeout_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-timeout diagnostic log.'
+    assert_mock_result_absent "${progress_timeout_text_info_log}" \
+        'Close unexpectedly opened the progress-timeout diagnostic log.'
 
     progress_error_started="${TEST_ROOT}/progress-error-started"
     progress_error_marker="${TEST_ROOT}/progress-error-terminated"
@@ -959,8 +959,8 @@ test_mock_runtime_progress_errors() {
     assert_diagnostic_question "${progress_error_question_log}" \
         'The progress dialog exited with status 42.' \
         'unexpected progress status diagnostic'
-    [[ ! -s ${progress_error_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-error diagnostic log.'
+    assert_mock_result_absent "${progress_error_text_info_log}" \
+        'Close unexpectedly opened the progress-error diagnostic log.'
 
     monitor_bundle="${TEST_ROOT}/progress-monitor-failure-bundle"
     mkdir -p -- "${monitor_bundle}"
@@ -998,8 +998,8 @@ EOF_PROGRESS_MONITOR_FAILURE
     assert_diagnostic_question "${monitor_question_log}" \
         'The progress monitor failed with status 42.' \
         'progress-monitor failure diagnostic'
-    [[ ! -s ${monitor_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-monitor diagnostic log.'
+    assert_mock_result_absent "${monitor_text_info_log}" \
+        'Close unexpectedly opened the progress-monitor diagnostic log.'
     assert_no_test_processes 'progress-monitor failure left GUI descendants'
     previous_media_final_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${previous_media}")
     previous_media_final_sha256=$(sha256sum -- "${previous_media}")

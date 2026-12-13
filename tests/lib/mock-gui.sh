@@ -1099,8 +1099,8 @@ test_mock_gui_diagnostic_logs() {
     assert_diagnostic_question "${inconsistent_question_log}" \
         'The download failed with status 1.' \
         'engine-missing-final-path diagnostic'
-    [[ ! -s ${inconsistent_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the missing-final-path diagnostic log.'
+    assert_mock_result_absent "${inconsistent_text_info_log}" \
+        'Close unexpectedly opened the missing-final-path diagnostic log.'
     logs_after=$(count_retained_log_entries "${inconsistent_state}/yt-dlp-aria2-downloader" published) \
         || return "$?"
     assert_equals '1' "${logs_after}" 'an inconsistent run retains one new log'
@@ -1360,8 +1360,8 @@ EOF_MISSING_FINAL_ENGINE
     assert_diagnostic_question "${final_result_question_log}" \
         'final media file could not be confirmed' \
         'GUI final-result validation diagnostic'
-    [[ ! -s ${final_result_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the final-result diagnostic log.'
+    assert_mock_result_absent "${final_result_text_info_log}" \
+        'Close unexpectedly opened the final-result diagnostic log.'
 
     # A missing result and a path outside the destination share a diagnostic.
     # Require the engine's exact record before crediting a containment refusal.
@@ -1614,8 +1614,10 @@ test_mock_gui_state_initialization() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'missing HOME creates no retained diagnostic'
-    [[ ! -s ${home_question_log} && ! -s ${home_text_info_log} ]] \
-        || fail 'Missing HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_question_log}" \
+        'Missing HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_text_info_log}" \
+        'Missing HOME incorrectly exposed a diagnostic-log action.'
 
     rm -f -- "${home_error_capture}" "${home_question_log}" \
         "${home_text_info_log}"
@@ -1633,8 +1635,10 @@ test_mock_gui_state_initialization() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'relative HOME creates no retained diagnostic'
-    [[ ! -s ${home_question_log} && ! -s ${home_text_info_log} ]] \
-        || fail 'Relative HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_question_log}" \
+        'Relative HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_text_info_log}" \
+        'Relative HOME incorrectly exposed a diagnostic-log action.'
 
     # TMPDIR is an inherited path input. A relative value must not redirect
     # private Zenity captures into the launcher's current working directory.
@@ -1843,9 +1847,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     hostile_count=$(count_retained_log_entries "${hostile_state_target}" published) \
         || test_error 'Cannot inspect the hostile-state log directory.'
     assert_equals 1 "${hostile_count}" 'hostile state-directory published log count'
-    [[ ! -e ${hostile_question_log} && ! -L ${hostile_question_log} &&
-        ! -e ${hostile_text_info_log} && ! -L ${hostile_text_info_log} ]] \
-        || fail 'Hostile state-directory rejection exposed a diagnostic-log action.'
+    assert_mock_result_absent "${hostile_question_log}" \
+        'Hostile state-directory rejection exposed a diagnostic-log action.'
+    assert_mock_result_absent "${hostile_text_info_log}" \
+        'Hostile state-directory rejection exposed a diagnostic-log action.'
     assert_no_retained_log_staging "${hostile_state_target}" \
         'hostile state-directory rejection'
 }
@@ -1876,10 +1881,10 @@ test_mock_gui_input_validation() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'trivial URL validation creates no retained log'
-    [[ ! -s ${question_log} ]] \
-        || fail 'Trivial URL validation incorrectly offered View log.'
-    [[ ! -s ${text_info_log} ]] \
-        || fail 'Trivial URL validation incorrectly opened a log viewer.'
+    assert_mock_result_absent "${question_log}" \
+        'Trivial URL validation incorrectly offered View log.'
+    assert_mock_result_absent "${text_info_log}" \
+        'Trivial URL validation incorrectly opened a log viewer.'
 }
 
 test_mock_gui_arte_selection() {
