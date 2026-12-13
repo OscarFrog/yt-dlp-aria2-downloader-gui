@@ -1760,7 +1760,9 @@ For exact file comparisons and GUI privacy checks, only the reader may
 report a difference or absence (1). Bash also returns 1 when a redirection
 fails before the reader starts. Set up the streams on an enclosing group,
 record the reader status inside it and return 2 on setup failure.
-`compare_file_text_lf` compares the supplied text plus one final LF.
+Invoke `assert_file_text_lf` as a simple command with the path, expected
+text (one LF is appended), mismatch message and inspection error label.
+It distinguishes a byte mismatch from an unavailable observation itself.
 `search_mock_diagnostics` reads fixed patterns on stdin without printing
 matching data. The gui-state fixture checks matches, differences, missing
 inputs and descriptor exhaustion in an isolated Bash child. Check that the
@@ -2141,6 +2143,11 @@ target GNU Bash 5.3 or newer. The Fedora checkout jobs exercise the native syste
 source ./tests/lib/project-files.sh
 shellcheck -x -o all -- "${ALL_SHELL_FILES[@]}"
 ```
+
+For a focused check before FULL, keep `-x -o all --` and narrow only the
+file list. Include the sourcing entry points of each changed library.
+Conditional callers can alter `errexit` inside a sourced function even
+when the library alone has no diagnostics.
 
 ShellCheck is intentionally taken from the Fedora 45
 environments rather than pinned by the repository. The `-o all` contract means

@@ -93,7 +93,7 @@ test_mock_signal_cleanup_requires_quiescence() {
     local source_copy="${TEST_ROOT}/download-video-cleanup-quiescence.sh"
     local fixture_script="${TEST_ROOT}/cleanup-quiescence-fixture.sh"
     local case_root diagnostic_log lock_file retained_lock_fd stop_status
-    local fixture_status relative_path lock_status expected compare_status staging
+    local fixture_status relative_path lock_status expected staging
     local -a active_paths=(
         worker.pgid worker.pgid.tmp worker.ready worker.ready.tmp
         runtime.attestation url.batch
@@ -180,13 +180,8 @@ EOF_CLEANUP_QUIESCENCE
                 fi
                 [[ -f ${case_root}/${relative_path} && ! -L ${case_root}/${relative_path} ]] \
                     || fail "Unconfirmed stop lost active file: ${relative_path}"
-                compare_status=0
-                compare_file_text_lf "${case_root}/${relative_path}" "${expected}" || compare_status=$?
-                case ${compare_status} in
-                    0) ;;
-                    1) fail "Unconfirmed stop changed active file: ${relative_path}" ;;
-                    *) test_error "Cannot compare ${relative_path} (cmp status ${compare_status})." ;;
-                esac
+                assert_file_text_lf "${case_root}/${relative_path}" "${expected}" \
+                    "Unconfirmed stop changed active file: ${relative_path}" "Cannot compare ${relative_path}"
             else
                 [[ ! -e ${case_root}/${relative_path} && ! -L ${case_root}/${relative_path} ]] \
                     || fail "Confirmed stop retained active state: ${relative_path}"

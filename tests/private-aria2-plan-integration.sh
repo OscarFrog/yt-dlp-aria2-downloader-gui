@@ -263,14 +263,10 @@ assert_private_file() {
 # The private fixtures write one ASCII marker line per role. Check its
 # complete bytes, including the final LF, without reading through a symlink.
 assert_plan_component() {
-    local path=$1 marker=$2 status=0
+    local path=$1 marker=$2
     [[ -f ${path} && ! -L ${path} ]] || fail "Invalid component file: ${path##*/}"
-    compare_file_text_lf "${path}" "${marker}" || status=$?
-    case ${status} in
-        0) ;;
-        1) fail "Incorrect component bytes: ${path##*/}" ;;
-        *) test_error "Cannot compare ${path##*/} (cmp status ${status})." ;;
-    esac
+    assert_file_text_lf "${path}" "${marker}" \
+        "Incorrect component bytes: ${path##*/}" "Cannot compare ${path##*/}"
 }
 
 # The helper reports a stable identifier and reason on its first stderr
@@ -2878,7 +2874,7 @@ PY_CLEANUP_ORACLE
 }
 
 test_private_plan_signal_rollback() {
-    local checkpoint signal_number index component comparison_status
+    local checkpoint signal_number index component
     local -a components=(video audio)
 
     for checkpoint in link rename component; do
@@ -2953,14 +2949,9 @@ PY_SIGNAL_ROLLBACK
                 || fail 'Interrupted publication left a final component.'
             for index in "${!components[@]}"; do
                 component=${components[index]}
-                comparison_status=0
-                compare_file_text_lf "${STAGING_DIR}/item-00${index}.download" \
-                    "${component} component" || comparison_status=$?
-                case ${comparison_status} in
-                    0) ;;
-                    1) fail "Interrupted publication changed the ${component} source bytes." ;;
-                    *) test_error "Cannot compare the interrupted publication ${component} source." ;;
-                esac
+                assert_file_text_lf "${STAGING_DIR}/item-00${index}.download" "${component} component" \
+                    "Interrupted publication changed the ${component} source bytes." \
+                    "Cannot compare the interrupted publication ${component} source"
             done
         done
     done

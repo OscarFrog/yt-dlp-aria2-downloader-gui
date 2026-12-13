@@ -108,13 +108,8 @@ PY_GUI_FAILURE
         'GUI aria2 progress remains on stdout'
 
     # The mock stores the last POST argv. Its receipt must be exactly one complete record.
-    compare_file_text_lf "${MOCK_POST_CALL_LOG}" 'call' || {
-        status=$?
-        if ((status == 1)); then
-            fail 'GUI records one yt-dlp POST invocation'
-        fi
-        test_error "Cannot inspect the yt-dlp POST call receipt (cmp status ${status})."
-    }
+    assert_file_text_lf "${MOCK_POST_CALL_LOG}" 'call' \
+        'GUI records one yt-dlp POST invocation' 'Cannot inspect the yt-dlp POST call receipt'
     assert_array_contains gui_arguments '--load-info-json' 'GUI records the yt-dlp POST arguments'
     for post_argument in "${gui_arguments[@]}"; do
         if _text_contains_literal "${post_argument}" "${trimmed_gui_url}"; then
@@ -329,14 +324,9 @@ test_mock_gui_progress_completion() {
         MOCK_PROGRESS_CAPTURE="${late_progress_capture}" \
         "${GUI_UNDER_TEST}"
     assert_readable_file "${late_progress_capture}.late-event" 'late event capture'
-    compare_file_text_lf "${late_progress_capture}.late-event" \
-        'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' || {
-        progress_check_status=$?
-        if ((progress_check_status == 1)); then
-            fail 'Unexpected or incomplete late event.'
-        fi
-        test_error "Cannot inspect the late event (cmp status ${progress_check_status})."
-    }
+    assert_file_text_lf "${late_progress_capture}.late-event" \
+        'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' \
+        'Unexpected or incomplete late event.' 'Cannot inspect the late event'
     progress_check_status=$(LC_ALL=C awk '
         /^(0|[1-9][0-9]?|100)$/ {
             if (started && $0 + 0 < previous) regressed = 1
@@ -493,7 +483,7 @@ assert_gui_config_choice() {
     (($# == 4)) || test_error 'Expected scenario, configuration file, initial folder and profile.'
     local scenario=$1 config_file=$2 expected_folder=$3 expected_profile=$4
     local capture="${TEST_ROOT}/${scenario}-chooser.bin"
-    local argument status=0
+    local argument
     local -a arguments=() folders=()
 
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
@@ -512,13 +502,9 @@ assert_gui_config_choice() {
     # The input may already contain the expected profile even if saving failed.
     [[ -f ${config_file} && ! -L ${config_file} ]] \
         || fail "${scenario}: saved settings are not a regular file."
-    compare_file_text_lf "${config_file}" \
-        "output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" || status=$?
-    case ${status} in
-        0) ;;
-        1) fail "${scenario}: saved settings do not match the selected folder and profile." ;;
-        *) test_error "${scenario}: cannot compare saved settings (cmp status ${status})." ;;
-    esac
+    assert_file_text_lf "${config_file}" "output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" \
+        "${scenario}: saved settings do not match the selected folder and profile." \
+        "${scenario}: cannot compare saved settings"
 }
 
 test_mock_gui_config_recovery() {

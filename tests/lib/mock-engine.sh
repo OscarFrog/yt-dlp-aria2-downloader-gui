@@ -1674,7 +1674,7 @@ test_mock_engine_private_staging() {
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
-    local staging_symlink_target symlink_candidate symlink_text sentinel_status=0
+    local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
 
     # A root- or current-user-owned sticky shared ancestor protects private
@@ -2227,12 +2227,8 @@ PY_OWNED_STAGING_CRASH
         || test_error 'Cannot read the preserved staging symlink.'
     builtin test "${symlink_text}" = "${staging_symlink_target}." \
         || fail 'Staging symlink target changed.'
-    compare_file_text_lf "${staging_symlink_target}/sentinel" 'target must survive' || sentinel_status=$?
-    case ${sentinel_status} in
-        0) ;;
-        1) fail 'Staging symlink target sentinel contents changed.' ;;
-        *) test_error "Cannot verify staging symlink target sentinel (status ${sentinel_status})." ;;
-    esac
+    assert_file_text_lf "${staging_symlink_target}/sentinel" 'target must survive' \
+        'Staging symlink target sentinel contents changed.' 'Cannot verify staging symlink target sentinel'
     [[ -d ${cross_candidate} ]] \
         || fail 'A different output directory was cleaned cross-destination.'
     final_staging=$(mock_staging_fingerprint "${staging_fixtures[@]}") \

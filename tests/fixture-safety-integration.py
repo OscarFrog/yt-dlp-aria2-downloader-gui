@@ -1514,6 +1514,7 @@ exit "$status"
 source "$SOURCE_ROOT/tests/lib/assert.sh"
 source "$SOURCE_ROOT/tests/lib/mock-gui.sh"
 entered=0
+trap 'printf "entered=%s\n" "$entered"' EXIT
 cmp() { entered=1; command cmp "$@"; }
 grep() { entered=1; command grep "$@"; }
 if [[ $MODE == limited ]]; then
@@ -1524,12 +1525,11 @@ elif [[ $MODE == missing ]]; then
 fi
 status=0
 case $READER in
-    compare) compare_file_text_lf "$OUTPUT_DIR/item" $'prefix\nPRIVATE_NEEDLE' || status=$? ;;
+    compare) assert_file_text_lf "$OUTPUT_DIR/item" $'prefix\nPRIVATE_NEEDLE' mismatch unavailable ;;
     files) search_mock_diagnostics files $'OTHER_NEEDLE\nPRIVATE_NEEDLE' "$OUTPUT_DIR/item" || status=$? ;;
     tree) search_mock_diagnostics tree PRIVATE_NEEDLE "$OUTPUT_DIR" || status=$? ;;
     *) exit 79 ;;
 esac
-printf 'entered=%s\n' "$entered"
 exit "$status"
 '''
         cases = (('present', 0), ('different', 1), ('limited', 2), ('missing', 2))
@@ -1544,9 +1544,17 @@ exit "$status"
                         self.assertEqual(result.stdout, 'limited\nentered=0\n')
                         self.assertIn('here-document', result.stderr)
                         self.assertIn('Too many open files', result.stderr)
+                        if reader == 'compare':
+                            self.assertIn(
+                                'TEST ERROR: unavailable (comparison setup failed).', result.stderr,
+                            )
                     else:
                         self.assertEqual(result.stdout, 'entered=1\n')
-                        self.assertEqual(result.stderr, '')
+                        diagnostics = {
+                            ('compare', 'different'): 'FAIL: mismatch\n',
+                            ('compare', 'missing'): 'TEST ERROR: unavailable (cmp status 2).\n',
+                        }
+                        self.assertEqual(result.stderr, diagnostics.get((reader, mode), ''))
                     self.assertNotIn('PRIVATE_NEEDLE', result.stderr)
 
     def test_file_assertions_read_the_named_dash_independently_of_stdin(self):

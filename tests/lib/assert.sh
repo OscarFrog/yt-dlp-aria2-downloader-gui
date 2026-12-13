@@ -258,12 +258,17 @@ _text_contains_literal() {
 # Compare every byte, including one LF added after the expected text.
 # Only cmp itself may report a mismatch (1). Bash also uses 1 when it
 # cannot open a redirection, so prepare the input on the enclosing group.
-compare_file_text_lf() {
-    (($# == 2)) || return 2
-    local file=$1 status=0
+assert_file_text_lf() {
+    (($# == 4)) || test_error 'assert_file_text_lf requires a path, text and two diagnostic labels.'
+    local file=$1 expected=$2 mismatch=$3 unavailable=$4 status=0
     [[ ${file} != - ]] || file=./-
-    { cmp -s -- "${file}" - || status=$?; } <<<"$2" 2>/dev/null || return 2
-    return "${status}"
+    { cmp -s -- "${file}" - || status=$?; } <<<"${expected}" 2>/dev/null \
+        || test_error "${unavailable} (comparison setup failed)."
+    case ${status} in
+        0) ;;
+        1) fail "${mismatch}" ;;
+        *) test_error "${unavailable} (cmp status ${status})." ;;
+    esac
 }
 
 # Require a string to contain a non-empty literal fragment.
