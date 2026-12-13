@@ -2434,6 +2434,11 @@ The automated suite checks, among other things:
   exact private marker even after GUI exit, rechecking it after pidfd binding.
   Inspection of readable process environments is a snapshot. Missing evidence
   and secondary cleanup errors cannot convert the first failure into success;
+- `CoordinationTests` exercises the engine EXIT trap with normal stderr,
+  `/dev/full` and a pipe without readers. The engine runs its shutdown
+  routine with signal, identity and wait doubles. Check their call order,
+  the checkpoint and workspace calls, the HLS preservation veto, descriptor
+  warnings, exact ordinary diagnostics and the original exit status;
 - `WorkspaceCleanupTests` checks that a filesystem root and a final `..`
   return 65 with `CLEANUP_PRESERVED` before any parent lookup. A valid child
   reaches the injected parent I/O error and returns 70 with `IO_ERROR`;

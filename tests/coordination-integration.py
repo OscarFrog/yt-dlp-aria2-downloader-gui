@@ -763,6 +763,73 @@ class CoordinationTests(unittest.TestCase):
         retry = self.admitted(self.launch())
         self.finish(retry, release=True)
 
+    def test_cleanup_warning_failure_preserves_wait_checkpoint_and_status(self):
+        """A lost diagnostic cannot release ownership early or interrupt EXIT."""
+        actor = r'''
+source ./engine-functions.sh
+fault=$1
+PRIVATE_ARIA2_HELPER=fixture
+RESOURCE_STATE_ACTIVE=true
+MEDIA_WORKSPACE=media
+case $fault in
+    shutdown) DOWNLOAD_WORKER_PGID=synthetic ;;
+    remux) HLS_REMUX_TMP=output/foreign ;;
+    descriptor) HLS_REMUX_FD=invalid ;;
+esac
+signal_download_worker() { printf 'signal %s\n' "$@"; }
+download_group_is_current() { printf 'identity-lost\n'; return 1; }
+wait_for_download_exit() {
+    printf 'wait %s\n' "$@"
+    [[ $1 == 10 ]]
+}
+python3() {
+    printf '%s\n' "$2"
+    [[ $2 != "$fault" ]]
+}
+trap cleanup EXIT
+exit "$2"
+'''
+        with ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            for fault, status, warning in (
+                ('shutdown', 143, b'Warning: command group leader identity was lost; shutdown is '
+                                  b'unconfirmed and group signaling is forbidden.\n'
+                                  b'Warning: command shutdown could not be confirmed; '
+                                  b'preserving active temporary files.\n'
+                                  b'Warning: retaining reservation descriptors until consumers stop.\n'),
+                ('resource-state', 75, b'Warning: resource ownership checkpoint failed; '
+                                       b'ambiguous media will not be resumed.\n'),
+                ('cleanup-workspace', 73, b'Warning: local media workspace cleanup was incomplete: media\n'),
+                ('remux', 74, b'Warning: preserving a changed temporary HLS remux: output/foreign\n'),
+                ('descriptor', 76, b'Warning: unable to close the authenticated HLS remux descriptor.\n'),
+            ):
+                expected = b'resource-state\n'
+                if fault != 'remux':
+                    expected += b'cleanup-workspace\n'
+                if fault == 'shutdown':
+                    expected = (b'signal TERM\nwait 30\nsignal KILL\nwait 20\n'
+                                b'identity-lost\nwait 10\n' + expected)
+                for sink, target in (('normal', subprocess.PIPE), ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(fault=fault, sink=sink):
+                        if fault == 'remux':
+                            foreign = self.output / 'foreign'
+                            foreign.write_bytes(b'preserve')
+                            original = foreign.lstat()
+                        result = subprocess.run(
+                            ['bash', '-c', actor, 'cleanup-actor', fault, str(status)],
+                            cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=target, timeout=10, check=False,
+                        )
+                        self.assertEqual((result.returncode, result.stdout), (status, expected))
+                        if fault == 'remux':
+                            self.assertTrue(os.path.samestat(original, foreign.lstat()))
+                            self.assertEqual(foreign.read_bytes(), b'preserve')
+                        if sink == 'normal':
+                            self.assertEqual(result.stderr, warning)
+
     def test_failed_first_save_still_attempts_the_other_owned_registry(self):
         def snapshot(path):
             info = path.stat()
