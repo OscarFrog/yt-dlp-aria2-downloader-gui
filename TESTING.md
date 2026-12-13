@@ -120,6 +120,44 @@ Task-specific constraints: ... (or none)
 Delivery: standing delegation, or a narrower limit such as local-only or stop at PR.
 ```
 
+### Root cause and recovery
+
+Apply the [failure rule](AGENTS.md#continuous-improvement-on-every-task)
+at the first unexpected result, including missing output or an observation
+failure with exit status zero. An expected negative control must reach its
+injection and match its intended cause, status and effects.
+
+1. **Preserve the first observation.** Keep a private record of the candidate,
+   operation and safe arguments, tool versions, execution context, expected
+   outcome, actual status and diagnostic, side effects and cleanup. Redact
+   secrets. Link subsequent observations to the same incident.
+2. **Isolate the cause.** Read the narrowest relevant logs and compare with
+   the last verified context. Check the invocation, syntax, resolved tools,
+   dependencies, configuration, permissions, authentication, resources,
+   transport, service response and observer as relevant. Separate confirmed
+   causes from hypotheses. Check remote state before repeating an ambiguous
+   write. If the intended effect already occurred, verify it without resending
+   the request. Reproduce destructive faults only with an authorized, isolated
+   fixture and retain the limits of that evidence.
+3. **Repair and prevent.** Correct the owning procedure, configuration or
+   code. Prefer a reusable fix and the cheapest discriminating check. Guard
+   against recurrence at the existing entry point when appropriate. Keep
+   the trigger, fix and verification in the owning guide or tool tests.
+   Link the incident to its responsible component and owner.
+4. **Verify before resuming.** Replay the original failing case in the same
+   context when safe and authorized. Verify the intended effect and cleanup,
+   and that a faulty case is still rejected. Record the evidence and remaining
+   limits. Reopen dependent claims affected by the fault. Each retry needs
+   a relevant change. A diagnostic question can justify a distinct observation.
+   Never repeat a denied request without a change in authorization.
+
+For example, distinguish a missing pip module, a read-only cache and a proxy
+denial in a dependency audit. Verify the isolated tool dependencies and
+private writable cache locally. Keep a denied advisory query open until
+approved access changes. An offline collection check covers only collection.
+For recurring work, look up the prior incident by operation, cause and
+environment before attempting another request.
+
 ### Compact GitHub monitoring
 
 Use the approved maintenance context for live GitHub access. Keep it separate
@@ -240,20 +278,26 @@ dependencies.
    and trusted evidence digests. Choose a measurable cost such as files
    reparsed, repeated suite runs or bytes read by the reviewer. Report the
    unit measured. Export size alone cannot establish token or time savings.
+   Avoid a new run solely to produce a metric. For API and execution changes,
+   compare requests, retries, data processed or elapsed time for equivalent
+   work. Check failure, interruption and recovery as well as success.
 2. **Check coverage in both directions.** For the same inputs compare the
    exact sets of declarations, incoming and outgoing call sites and recorded
    exits. Check each site's owner, operands, bindings, result use, error and
    resource paths against the underlying evidence. Keep auxiliary records,
    unresolved targets and missing observations visible. Across source changes,
    account for additions, removals, moves and rewrites separately. Revisit
-   affected dependencies before carrying a decision forward.
+   affected dependencies before carrying a decision forward. When moving a
+   register across edits, derive locations from verified source changes and
+   match each retained site to its owner and operands. Reject ambiguous spans.
+   A fixed line offset or matching line alone cannot establish continuity.
 3. **Check the verdict.** Preserve failures, skips, cleanup evidence and all
    required checks. When changing how evidence is collected or reused, use a
    focused negative control such as a stale digest or a substituted site with
    unchanged totals. Verify the expected refusal. On a mismatch, retain both
    results, reopen the affected decisions and use the established path.
-4. **Leave a reproducible handoff.** Record the change, observed gain or
-   unmeasured cost, limitations, open IDs and next action in the existing
+4. **Leave a reproducible handoff.** Record the change, demonstrated benefit,
+   any unmeasured costs, limitations, open IDs and next action in the existing
    review record. Put the reusable procedure here or in its owning guide.
 
 For example, keep one private [detailed register export](#query-a-local-contract-register)

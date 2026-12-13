@@ -36,25 +36,34 @@ defect. Resolve both surfaces together.
 
 ## Continuous improvement on every task
 
-Every agent must improve how work is done whenever a safe, useful opportunity
-arises within the assigned scope. This applies to review methods, tools and
-the mapping of declarations, callers, arguments, results and error paths.
-Preserve correctness, complete coverage of the agreed scope and the strength
-of each verdict. Minimize repeated reading, agent quota, elapsed time and CI
-minutes within those constraints.
+At equal quality and reliability, always choose the most efficient method.
+Every agent must proactively identify, implement, test and retain improvements
+within the assigned scope without waiting for another maintainer request.
+Act on a demonstrable gain only when security, correctness, maintainability,
+robustness, effective coverage and every required check are preserved, with
+no significant added risk. All approval and protection rules still apply.
 
-At each checkpoint, look for duplicated work, missing evidence and recurring
-manual steps. Apply the smallest justified improvement and
-[verify the gain and coverage](TESTING.md#verify-review-improvements).
-Keep the existing method if equivalence is uncertain. Record unresolved
-gaps and out-of-scope ideas for the next review. Avoid extra runs solely to
-produce a metric.
+At startup and each checkpoint, look for repeated work, missing evidence and
+predictable failures in reviews, call mapping, tests, execution environments
+and tools, including APIs. Reuse shared procedures. Parallelize independent
+work when justified. Minimize time, tokens, CI minutes and external calls.
+[Verify the gain and coverage](TESTING.md#verify-review-improvements)
+using existing evidence where possible. Retain the proven method if
+equivalence remains uncertain. Record open gaps and out-of-scope ideas.
 
-Make reusable improvements available to other agents in the repository.
-Update the relevant procedure and existing tool or tests together as needed.
-Document prerequisites, invocation, expected results, limits and recovery
-without requiring a particular assistant, private conversation or local path.
-Keep candidate-specific evidence private.
+Keep durable rules here. Put each validated procedure in its owning guide
+and implement recurring improvements in the shared tool, configuration or
+tests. Document prerequisites, invocation, outcomes, limits and recovery
+for any agent without relying on chat history or local paths. Keep private
+evidence outside the repository.
+
+On unexpected failure, pause the affected work, preserve the first evidence
+and prioritize [root cause and recovery](TESTING.md#root-cause-and-recovery).
+Resolve the cause at its source, prevent recurrence and verify the original
+case before resuming dependent work. If the cause remains unknown or
+authority or external access prevents resolution, record the limitation
+and resumption condition. Leave dependent claims open. Continue only
+independent work.
 
 ## Conserve agent quota and CI minutes on every task
 
@@ -347,9 +356,8 @@ For every change, run `git diff --check` and inspect both staged and unstaged
 diffs. A formatter result does not replace syntax, ShellCheck, integration,
 packaging, or behavioral validation.
 
-Diagnose a failure before rerunning it. If evidence proves an environmental or
-timing failure, report that evidence and the successful rerun; do not hide an
-unexplained failure.
+Report the evidence for environmental and timing failures alongside each
+verification result. Keep unexplained failures visible.
 
 ## Delivery and release boundary
 
