@@ -2334,7 +2334,12 @@ else:
     if phase == "aria2":
         workspace = Path(option_value("--dir")).parent
     elif phase == "native":
-        workspace = Path(option_value("--output")).parent
+        # Compare the template with the directory decoded by the yt-dlp
+        # fixture. A literal percent or dollar must survive in the receipt.
+        workspace = Path(os.environ["MOCK_OUTPUT_DIR"])
+        template = str(workspace).replace("%", "%%").replace("$", "%(id&$|$)s")
+        if Path(option_value("--output")).parent != Path(template):
+            raise SystemExit("native transfer workspace template mismatch")
 
 if workspace is not None:
     assert workspace.name.startswith(".media-work."), workspace

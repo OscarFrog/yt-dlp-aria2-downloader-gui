@@ -2375,8 +2375,59 @@ test_mock_engine_network_destination() {
     done
 }
 
+# Discover retained media from the fresh fixture, never from a diagnostic.
+# Only cleanup_test_root may remove the fixture, after process quiescence.
+read_retained_mock_workspace() {
+    (($# == 3)) || test_error 'Expected an output name, private cache and workspace prefix.'
+    local output_name=$1 cache=$2 prefix=$3
+    local parent="${cache}/yt-dlp-aria2-downloader-${EUID}"
+    local -a matches
+
+    builtin test "${cache%/*}" = "${TEST_ROOT}" \
+        || test_error 'Retained media cache must be a direct child of the mock root.'
+    [[ ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} && ! -L ${TEST_ROOT} &&
+        -d ${cache} && ! -L ${cache} && -d ${parent} && ! -L ${parent} ]] \
+        || test_error 'Cannot authenticate the retained media parent.'
+    matches=("${parent}"/"${prefix}".????????)
+    [[ ${#matches[@]} == 1 && -d ${matches[0]} && ! -L ${matches[0]} ]] \
+        || fail 'Expected exactly one private retained workspace.'
+    printf -v "${output_name}" '%s' "${matches[0]}"
+}
+
+# HTTP goes through aria2 and a native replay. HLS has no aria2 step.
+assert_retained_mock_transfer() {
+    (($# == 4)) || test_error 'Expected phase log, workspace, protocol and diagnostics.'
+    local log=$1 workspace=$2 protocol=$3 diagnostics=$4
+    local expected=$'filesystem:0xfe534d42\nplan:private' paths=${workspace}
+    local line reports=0
+
+    case ${protocol} in
+        http)
+            expected+=$'\naria2:private'
+            paths+=$'\n'"${workspace}"
+            ;;
+        m3u8_native) ;;
+        *) test_error 'Unexpected retained transfer protocol.' ;;
+    esac
+    assert_mock_receipt "${log}" "${expected}"$'\nnative:private' \
+        'retained workspace reached the expected private transfer phases'
+    assert_mock_receipt "${log}.workspaces" "${paths}"$'\n'"${workspace}" \
+        'every transfer phase used the retained workspace'
+    while IFS= read -r line; do
+        case ${line} in
+            'Local media workspace: '*)
+                builtin test "${line}" = "Local media workspace: ${workspace}" \
+                    || fail 'Engine reported another recovery workspace.'
+                ((reports += 1))
+                ;;
+            *) ;;
+        esac
+    done <<<"${diagnostics}"
+    assert_equals 1 "${reports}" 'engine reports its retained workspace once'
+}
+
 test_mock_engine_network_failures() {
-    local scenario output result phases variable expected protocol workspace line
+    local scenario output result phases variable expected protocol workspace cache
     local private_path failure_value repaired_media
     local -a profile=()
     local -a remux_temps=()
@@ -2385,7 +2436,7 @@ test_mock_engine_network_failures() {
         output="${TEST_ROOT}/network-failure-${scenario}"
         result="${TEST_ROOT}/network-failure-${scenario}.result"
         phases="${TEST_ROOT}/network-failure-${scenario}.phases"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         expected=23
         protocol=http
         profile=()
@@ -2421,9 +2472,11 @@ test_mock_engine_network_failures() {
         if [[ ${scenario} == remux-swap ]]; then
             failure_value=1
         fi
+        cache="${phases}"'.cache % $'
+        mkdir -m 0700 -- "${cache}"
         prepare_argument_log "network-failure-${scenario}"
         assert_status "${expected}" "network ${scenario} preserves failure status" \
-            env MOCK_NETWORK_PERMISSIONS=1 \
+            env XDG_CACHE_HOME="${cache}" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2443,13 +2496,8 @@ test_mock_engine_network_failures() {
             done <"${phases}.paths"
         fi
         if [[ ${scenario} == remux || ${scenario} == source-swap || ${scenario} == remux-swap ]]; then
-            workspace=''
-            while IFS= read -r line; do
-                case ${line} in
-                    'Local media workspace: '*) workspace=${line#*: } ;;
-                    *) ;;
-                esac
-            done <<<"${ASSERT_OUTPUT}"
+            read_retained_mock_workspace workspace "${cache}" .media-work
+            assert_retained_mock_transfer "${phases}" "${workspace}" "${protocol}" "${ASSERT_OUTPUT}"
             if [[ ${scenario} == remux || ${scenario} == remux-swap ]]; then
                 repaired_media="${workspace}/Mock media [abc123].mp4"
                 [[ -n ${workspace} && ! -L ${repaired_media} && -f ${repaired_media} && -s ${repaired_media} ]] \
@@ -2472,9 +2520,6 @@ test_mock_engine_network_failures() {
                     'foreign media substituted during FFprobe' \
                     'foreign replaced source is preserved after rejected publication'
             fi
-            # This private directory was created by this exact fixture run and
-            # deliberately preserved by the engine for recovery.
-            rm -rf -- "${workspace}"
         fi
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
             "network ${scenario} diagnostics contain no secrets"
@@ -2701,14 +2746,15 @@ test_mock_engine_network_publication_failures() {
         output="${TEST_ROOT}/publication é % ${scenario}"
         result="${TEST_ROOT}/publication-${scenario}.result"
         phases="${TEST_ROOT}/publication-${scenario}.phases"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         printf '%s\n' 'preexisting media' >"${output}/existing-media"
         existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
         expected=70
         [[ ${scenario} != rename-term ]] || expected=143
+        mkdir -m 0700 -- "${phases}.cache"
         prepare_argument_log "publication-${scenario}"
         assert_status "${expected}" "publication ${scenario} cannot report success" \
-            env MOCK_NETWORK_PERMISSIONS=1 \
+            env XDG_CACHE_HOME="${phases}.cache" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2727,7 +2773,9 @@ test_mock_engine_network_publication_failures() {
             'publication failure preserves preexisting inode and timestamps'
         # This independent snapshot checks actual recovery data, not a diagnostic
         # or the helper's identity predicate. No remote final is rolled back.
-        python3 -I -B - "${phases}.source" "${output}" "${scenario}" <<'PY_PUBLICATION_RECOVERY'
+        read_retained_mock_workspace workspace "${phases}.cache" .media-work
+        assert_retained_mock_transfer "${phases}" "${workspace}" http "${ASSERT_OUTPUT}"
+        python3 -I -B - "${phases}.source" "${output}" "${scenario}" "${workspace}" <<'PY_PUBLICATION_RECOVERY'
 import hashlib
 import json
 from pathlib import Path
@@ -2735,6 +2783,8 @@ import sys
 
 record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 source = Path(record["path"])
+if source.parent != Path(sys.argv[4]) or source.is_symlink() or not source.is_file():
+    raise SystemExit("publication source outside the retained fixture")
 metadata = source.stat()
 assert (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) == (
     record["device"], record["inode"], record["size"], record["mtime"]
@@ -2749,12 +2799,7 @@ if sys.argv[3] != "write-enospc":
 assert {entry.name for entry in output.iterdir()} == expected, "unexpected remote residue"
 assert {entry.name for entry in source.parent.iterdir()} == {source.name}, "unexpected private residue"
 PY_PUBLICATION_RECOVERY
-        workspace=$(python3 -I -B -c \
-            'import json, pathlib, sys; print(pathlib.Path(json.loads(pathlib.Path(sys.argv[1]).read_text())["path"]).parent)' \
-            "${phases}.source")
         assert_no_test_processes "publication ${scenario} left descendants"
-        # The fixture recorded this exact private workspace before publication.
-        rm -rf -- "${workspace}"
     done
 }
 
@@ -2771,7 +2816,7 @@ test_mock_engine_network_signals() {
         phases="${TEST_ROOT}/network-cancel-${scenario}.phases"
         marker="${TEST_ROOT}/network-cancel-${scenario}.started"
         termination="${TEST_ROOT}/network-cancel-${scenario}.terminated"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         protocol=http
         case ${scenario} in
             INT | gui-hls) protocol=m3u8_native ;;
@@ -3004,11 +3049,14 @@ exit 7
 EOF_NETWORK_CLEANUP_BOUNDARIES
     for case_name in staging-mode marker-mode staging-file repaired-source; do
         workspace_record="${TEST_ROOT}/cleanup-boundary-${case_name}.path"
+        mkdir -m 0700 -- "${workspace_record}.cache"
         prepare_argument_log "network-cleanup-boundary-${case_name}"
         assert_status 7 "parent workspace preserves refused ${case_name} replacement" \
-            bash "${harness}" "${source_copy}" \
+            env XDG_CACHE_HOME="${workspace_record}.cache" bash "${harness}" "${source_copy}" \
             "${PROJECT_DIR}/private-aria2-plan.py" "${case_name}" "${workspace_record}"
-        IFS= read -r workspace_path <"${workspace_record}"
+        read_retained_mock_workspace workspace_path "${workspace_record}.cache" .fixture-media
+        assert_mock_receipt "${workspace_record}" "${workspace_path}" \
+            'cleanup harness retained its own workspace'
         if [[ ${case_name} == staging-mode || ${case_name} == marker-mode ]]; then
             assert_file_has_line "${workspace_path}/.yt-dlp-aria2.ModeTest/.yt-dlp-aria2-owner-v1" \
                 'yt-dlp-aria2-private-staging-v1' \
@@ -3027,7 +3075,6 @@ EOF_NETWORK_CLEANUP_BOUNDARIES
             assert_file_has_line "${workspace_path}/source.mp4.before-swap" \
                 'original repaired source' 'moved original source is preserved'
         fi
-        rm -rf -- "${workspace_path}"
     done
 }
 

@@ -1577,6 +1577,17 @@ relative-XDG probe creates no directories in the source checkout. This does not
 claim an atomic delete against arbitrary hostile writers sharing the same UID;
 the final empty-root removal retains a documented name check/use window.
 
+For engine groups that retain local media after simulated network failures,
+select the local disk parent with the private-root probe using the temporary
+directory first and /var/tmp as fallback. Give each retention case a fresh
+0700 cache inside the owned root. Keep the fixture home and runtime private
+even under umask 002. Require extraction and native replay,
+plus an intervening aria2 transfer only for direct HTTP.
+Discover the workspace from that cache and compare it with the plan,
+transfer and recovery records before inspecting retained files.
+Diagnostics and recorded paths never authorize recursive deletion. Only
+the descriptor-bound mock root cleanup removes these fixtures.
+
 In both CLI leader-exit scenarios the mock descendant installs its signal
 handlers before publishing its PID. It closes the complete newline-terminated
 record before renaming it into place in the private root. The first sighting

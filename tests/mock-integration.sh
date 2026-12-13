@@ -135,7 +135,16 @@ done
 enable_mock_child_subreaping "$@"
 # shellcheck source=tests/lib/mock-common.sh
 source "${PROJECT_DIR}/tests/lib/mock-common.sh"
-create_mock_test_root
+# Retained media needs a local disk. Keep it under the same descriptor-owned
+# test root even when the ordinary temporary directory is memory-backed.
+case ${MOCK_GROUP} in
+    all | engine | engine-network)
+        mock_disk_parent=$(HOME='' XDG_CACHE_HOME="${TMPDIR:-/tmp}" \
+            python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root --disk)
+        TMPDIR="${mock_disk_parent}" create_mock_test_root
+        ;;
+    *) create_mock_test_root ;;
+esac
 readonly TEST_ROOT TEST_ROOT_FD TEST_ROOT_IDENTITY
 readonly TEST_OWNER_BASHPID=${BASHPID}
 export YTDLP_ARIA2_MOCK_PROCESS_TOKEN=${TEST_ROOT}
@@ -170,7 +179,7 @@ export MOCK_GUI_SCENARIO_TIMEOUT_SECONDS=${GUI_SCENARIO_TIMEOUT_SECONDS}
 mkdir -p -- \
     "${MOCK_BIN}" "${OUTPUT_DIR}" "${HOME_DIR}" "${RUNTIME_DIR}" \
     "${MANAGED_ENGINE_DIR}"
-chmod 700 -- "${RUNTIME_DIR}"
+chmod 700 -- "${HOME_DIR}" "${RUNTIME_DIR}"
 
 # Libraries declare caller globals and functions without initializing state.
 # Keep fixture creation in this Bash process
