@@ -151,6 +151,15 @@ injection and match its intended cause, status and effects.
    a relevant change. A diagnostic question can justify a distinct observation.
    Never repeat a denied request without a change in authorization.
 
+For nested qualifications, keep the launcher's exit, the pilot's exit and
+the individual task results separate. Keep the initial checkout identity
+separate from each task status. Require a fresh final verdict bound to the
+candidate, tool and source identities after all expected tasks, cleanup and
+the final checkout check. Verify it against the actual task records. A
+missing or inconsistent verdict blocks publication even when all tasks or
+the launcher returned zero. Exercise both an unchanged checkout and a
+failing postcondition when changing this gate.
+
 For example, distinguish a missing pip module, a read-only cache and a proxy
 denial in a dependency audit. Verify the isolated tool dependencies and
 private writable cache locally. Keep a denied advisory query open until
@@ -822,7 +831,9 @@ with native Python 3.15. Start from the tracked `PYTHON_FILES` inventory in
 `tests/lib/project-files.sh` and reconcile it with the tracked paths reported
 by `./scripts/git-inspect.sh inventory`. Identify Python embedded in Bash,
 workflows and generated fixtures separately. Record which fragments the tools
-can analyze or execute.
+can analyze or execute. Anchor patches to the enclosing function and unique
+delimiter when fragments share imports. Before testing, compare the edited
+fragment with the reviewed copy and check adjacent fragments for stray edits.
 
 Use an isolated, reproducible development environment with recorded tool and
 dependency versions. Keep the system interpreter, application dependencies and
@@ -1183,6 +1194,9 @@ The doctor integration checks require private signal receipts from the
 synthetic aria2 version probe. The unbounded writer must encounter a closed
 pipe and the stalled producer must receive TERM. An immediate tool failure can
 also yield `unavailable`, so that report alone cannot prove either limit.
+Reset and unblock the expected signal (PIPE or TERM) only for the bounded
+doctor invocation. An inherited ignore or block can prevent the mock's trap
+from recording the signal. Preserve the runner's own signal dispositions.
 
 For automation, request the versioned JSON schema:
 
@@ -1544,6 +1558,13 @@ from the verdict and uses revalidated pidfds. The independent observer also
 supplies test-only token predicates to runner cancellation fixtures; production
 supervision does not import this test module. A never-observed orphan that has
 removed its token remains outside this attribution guarantee.
+
+The mock scanner fixture starts with a childless subreaper. Before the
+scan it must collect the launcher and establish live adoption, a new session
+and the actual sleep executable independently of the PID announcement.
+After the scan it requires the child's TERM status. Bound cleanup, including
+failure before PID publication. A rescued child cannot satisfy the verdict
+and a secondary error must preserve the initial failure.
 
 CI records the generations authenticated at launch, at private consumer
 barriers and through observed child links. The terminal record's live and URL

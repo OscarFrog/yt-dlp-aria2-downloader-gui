@@ -3270,6 +3270,8 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
+import select
 import signal
 import subprocess
 import sys
@@ -3417,31 +3419,51 @@ printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]
     if scan(token):
         raise AssertionError("reaped witness remained in the scan")
 
+    # Only this childless subreaper may signal or collect the adopted witness.
+    helpers = runpy.run_path(str(project / "tests/process-observer.py"))
+    runner = helpers["isolated_runner_process"]
+    cleanup = helpers["runner_fixture_cleanup"]
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "unable to enable fixture subreaping")
-    orphan = 0
     try:
-        launcher = '''import os, time
-child = os.fork()
-if child:
-    print(child, flush=True)
-else:
-    os.close(1)
-    os.close(2)
-    os.setsid()
-    os.execlp('sleep', 'sleep', '60')
+        # Publish only after exec. The launcher must exit before checking adoption.
+        launcher = '''import subprocess
+child = subprocess.Popen(['/usr/bin/sleep', '60'], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid, flush=True)
 '''
-        result = subprocess.run([sys.executable, "-I", "-B", "-c", launcher], env=environment,
-                                capture_output=True, text=True, timeout=5, check=True)
-        orphan = int(result.stdout)
-        if scan(token, announced=(orphan,)) != {str(orphan)}:
-            raise AssertionError("token scanner lost an exec/new-session orphan")
+        with runner([sys.executable, "-I", "-B", "-c", launcher], env=environment, text=True) as parent:
+            output, diagnostic = parent.communicate(timeout=5)
+            if parent.returncode != 0 or diagnostic:
+                raise AssertionError("orphan launcher failed")
+            orphan = int(output)
+            if orphan <= 0 or os.waitid(os.P_PID, orphan, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                raise AssertionError("orphan was not adopted alive")
+            if os.getsid(orphan) != orphan:
+                raise AssertionError("orphan did not create its own session")
+            if not Path(f"/proc/{orphan}/exe").samefile("/usr/bin/sleep"):
+                raise AssertionError("orphan did not execute sleep")
+            if scan(token, announced=(orphan,)) != {str(orphan)}:
+                raise AssertionError("token scanner lost an exec/new-session orphan")
+
+            handle = os.pidfd_open(orphan)
+            try:
+                ready = select.poll()
+                ready.register(handle, select.POLLIN)
+                signal.pidfd_send_signal(handle, signal.SIGTERM)
+                if not ready.poll(2000):
+                    raise TimeoutError("orphan did not stop after TERM")
+                status = os.waitid(os.P_PIDFD, handle, os.WEXITED | os.WNOHANG)
+                if status is None or status.si_code != os.CLD_KILLED or status.si_status != signal.SIGTERM:
+                    raise AssertionError("unexpected orphan exit status")
+            finally:
+                with cleanup():
+                    os.close(handle)
     finally:
-        if orphan:
-            os.kill(orphan, signal.SIGTERM)
-            os.waitpid(orphan, 0)
-        libc.prctl(36, 0, 0, 0, 0)
+        with cleanup():
+            if libc.prctl(36, 0, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), "unable to disable fixture subreaping")
 print("Mock process scan: exact inherited token, unknown observations, disappearance, foreign processes and exec/session orphan passed.")
 PY_PROCESS_SCAN
 }
@@ -4737,9 +4759,11 @@ PY_CONTROL_JSON_DOCTOR
         if [[ ${aria2_probe_mode} == stall ]]; then
             expected_signal=TERM
         fi
+        # A non-interactive Bash cannot trap a signal ignored on entry.
+        # Unblock and reset just the signal this isolated producer must report.
         assert_status 0 "doctor bounds ${aria2_probe_mode} version output" \
             timeout --signal=TERM --kill-after=1s 8s \
-            env \
+            env --default-signal="${expected_signal}" \
             DOCTOR_BOUND_RECEIPT="${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal" \
             DOCTOR_MOCK_ARIA2_MODE="${aria2_probe_mode}" \
             DOCTOR_REAL_ARIA2="${real_aria2}" \
