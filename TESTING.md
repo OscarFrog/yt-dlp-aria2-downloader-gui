@@ -1572,9 +1572,11 @@ keeps refusal status 65 for invalid arguments and a missing input, including
 a full diagnostic sink and a pipe without readers. Neither case prepares
 signers or packages. After each FFmpeg refusal, require a successful listing
 of the private directory. Neither the rejected relative output nor the missing
-parent may exist, even as a dangling link. Required test data on stdout,
-including injected URLs and log-boundary payloads, must still be written
-successfully.
+parent may exist, even as a dangling link. With a broken stderr, require
+the same stdout bytes as for an ordinary refusal, including the first
+progress record when expected. A failed stdout probe may itself produce
+a shell diagnostic on stderr. Required test data on stdout, including
+injected URLs and log-boundary payloads, must still be written successfully.
 In `gui-state`, the sed double checks the raw snapshot before redaction.
 Require one complete synthetic URL line and the injected sanitizer exit 75
 before accepting the safe fallback with worker status 7. For the 8 MiB case,

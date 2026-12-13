@@ -549,16 +549,23 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                         env['BASH_XTRACEFD'] = str(trace.fileno())
                         result = subprocess.run([command[0], '-x', *command[1:], *args], env=env, cwd=self.tmp,
                                                 timeout=5, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                                pass_fds=(trace.fileno(),))
+                                                pass_fds=(trace.fileno(),), check=False)
                         trace.seek(0)
                         reached = [line.lstrip(b'+') for line in trace if line.lstrip(b'+').startswith(b' printf ')]
                         self.assertTrue(reached, 'tool mock did not attempt to report its refusal')
                         # Only the record case includes a runtime inode in the preceding printf.
                         compared = reached[-1:] if case == 'record' else reached
                         self.assertEqual(result.returncode, expected)
+                        intact = result.stderr if stream == 'stdout' else result.stdout
+                        self.assertFalse(message in intact,
+                                         'tool mock leaked its refusal to the other stream')
                         if case in ('pin', 'record'):
                             # Replacement is refused after the first progress record and before completion.
                             self.assertEqual(result.stdout, b'\r[#a1b2c3 4.0MiB/10.0MiB(40%) CN:8 DL:1.00MiB ETA:6s]\r')
+                        elif stream == 'stderr' or sink == 'normal':
+                            # Only a failed stdout probe may produce extra shell errors on stderr.
+                            self.assertTrue(intact == b'',
+                                            'tool mock reported data on the wrong stream')
                         if case == 'pin':
                             self.assertEqual((plan.read_bytes(), held.read_bytes()), (b'', b'existing'))
                         elif case == 'record':
@@ -568,13 +575,9 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                             # An unreadable directory or a dangling link cannot prove absence.
                             self.assertFalse({'relative.mkv', 'absent'} &
                                              {entry.name for entry in self.tmp.iterdir()})
-                        intact = result.stderr if stream == 'stdout' else result.stdout
-                        self.assertFalse(message in intact, 'tool mock leaked its refusal to the other stream')
                         if sink == 'normal':
                             self.assertTrue(getattr(result, stream) == message + b'\n',
                                             'tool mock did not report the expected refusal')
-                            if case not in ('pin', 'record'):
-                                self.assertTrue(intact == b'', 'tool mock reported data on the wrong stream')
                             nominal = compared
                         else:
                             self.assertTrue(nominal is not None and compared == nominal,
