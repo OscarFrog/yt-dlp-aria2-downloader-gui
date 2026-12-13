@@ -227,6 +227,18 @@ def index_records(files, identity, args):
             yield name, f"notes:{position}", ordinal, number, labels
 
 
+def bash_group(row, section, ordinal):
+    """Return one lexical worklist key per Bash site, including older receipts."""
+    if section != "sites" or row["language"] != "bash":
+        return None
+    site = row["records"]["sites"][ordinal]
+    scope = "module" if site["owner"] is None else "function"
+    if "flow" not in site:
+        return "bash:" + scope + ":unknown"
+    guard, _, flags = site["flow"]
+    return ":".join(("bash", scope, guard, *flags))
+
+
 def build_index(args):
     """Construct a disposable SQLite image in memory before publishing any bytes."""
     identity = index_identity(args)
@@ -235,13 +247,15 @@ def build_index(args):
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE context(value TEXT NOT NULL)")
         db.execute("INSERT INTO context VALUES (?)", (json.dumps(identity),))
-        db.execute("CREATE TABLE refs(file INTEGER, section TEXT, ordinal INTEGER, line INTEGER)")
+        db.execute("CREATE TABLE refs(file INTEGER, section TEXT, ordinal INTEGER, "
+                   "line INTEGER, flow TEXT)")
         db.execute("CREATE TABLE labels(label TEXT, ref INTEGER, role TEXT, "
                    "PRIMARY KEY(label,ref,role)) WITHOUT ROWID")
         positions = {path: position for position, path in enumerate(sorted(files))}
         for name, section, ordinal, line, labels in index_records(files, identity, args):
-            cursor = db.execute("INSERT INTO refs VALUES (?,?,?,?)",
-                                (positions[name], section, ordinal, line))
+            flow = bash_group(files[name], section, ordinal)
+            cursor = db.execute("INSERT INTO refs VALUES (?,?,?,?,?)",
+                                (positions[name], section, ordinal, line, flow))
             db.executemany("INSERT INTO labels VALUES (?,?,?)", (
                 (key, cursor.lastrowid, role)
                 for role, keys in labels.items() for key in sorted(keys)
@@ -254,21 +268,24 @@ def build_index(args):
         return image
 
 
-def lookup_groups(db, paths, names):
+def lookup_groups(db, paths, names, *, bash_groups=False):
     """One reference can have several roles, including in recursive calls."""
     matches = {label: {} for label in names}
     references = {}
     for label, groups in matches.items():
         if label in paths:
             for ref, *record in db.execute(
-                    "SELECT rowid,* FROM refs WHERE file=? ORDER BY rowid", (paths.index(label),)):
+                    "SELECT rowid,file,section,ordinal,line FROM refs WHERE file=? ORDER BY rowid",
+                    (paths.index(label),)):
                 references[ref] = record
                 groups.setdefault("file", []).append(ref)
-        for ref, role, *record in db.execute(
-                "SELECT ref,role,file,section,ordinal,line FROM labels "
+        for ref, role, flow, *record in db.execute(
+                "SELECT ref,role,flow,file,section,ordinal,line FROM labels "
                 "JOIN refs ON refs.rowid=labels.ref WHERE label=? ORDER BY ref", (label,)):
             references[ref] = record
             groups.setdefault(role, []).append(ref)
+            if bash_groups and role == "possible_target" and flow is not None:
+                groups.setdefault(flow, []).append(ref)
     return matches, references
 
 
@@ -296,7 +313,7 @@ def lookup_index(args):
         for _ in index_notes(args):
             pass
         paths = sorted(identity["files"])
-        matches, references = lookup_groups(db, paths, args.names)
+        matches, references = lookup_groups(db, paths, args.names, bash_groups=args.bash_groups)
         return {"evidence": "lookup-only", "index_sha256": args.sha256,
                 "context": identity, "paths": paths, "matches": matches, "references": references}
 
@@ -444,6 +461,8 @@ def add_index_commands(commands):
     lookup = commands.add_parser("lookup", help="find lexical records and private notes by label")
     lookup.add_argument("--index", type=Path, required=True)
     lookup.add_argument("--sha256", required=True)
+    lookup.add_argument("--bash-groups", action="store_true",
+                        help="partition Bash target hints by lexical context")
     lookup.add_argument("names", nargs="+", help="names, IDs or indexed source paths")
     for action in (index, lookup):
         action.add_argument("--commit", required=True)

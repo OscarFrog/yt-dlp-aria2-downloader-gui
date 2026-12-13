@@ -106,7 +106,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,
-  caller IDs and note IDs. When refreshing an existing scan, start with the
+  caller IDs and note IDs. For frequent Bash calls, use `lookup --bash-groups`
+  to separate guards and status consumers before checking equivalence.
+  When refreshing an existing scan, start with the
   [compact comparison](TESTING.md#compare-detailed-scans) of both verified
   receipts. Review changed inputs and possible importers even when counts
   agree. Resolve pointers against the original records before crediting a

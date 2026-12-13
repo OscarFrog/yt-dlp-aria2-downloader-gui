@@ -218,6 +218,78 @@ def command_boundary(command, operands):
     return boundary
 
 
+INITIAL_FLOW = ("direct", None, frozenset())
+
+
+def guard_shape(command):
+    """Keep assignment status separate from the status of an invoked command."""
+    kind = command.get("Type")
+    if kind == "CallExpr":
+        return "call" if command.get("Args") else "assignment"
+    return {"TestClause": "test", "ArithmCmd": "arithmetic"}.get(kind, "compound")
+
+
+def nested_flags(guard, flags):
+    """Keep operator-only and negation markers local to the nearest guard."""
+    if guard == "direct":
+        return flags
+    return (flags - {"operator-only", "negated-guard"}) | {"nested"}
+
+
+def binary_flow(view, node, edge, flow):
+    """Keep the tested status apart from the command run because of that status."""
+    offset, line, column = view.position(node.get("OpPos"))
+    op = view.raw[offset:offset + 2]
+    guard, origin, flags = flow
+    if op in (b"&&", b"||"):
+        condition = "and" if op == b"&&" else "or"
+        if edge == "X":
+            return guard, origin, flags | {"status-" + condition}
+        left = node.get("X")
+        span = view.span(left)
+        flags = nested_flags(guard, flags)
+        # A deferred heredoc can end after the right-hand command. Keep
+        # the operator as an anchor rather than inventing a contiguous guard.
+        if span[2:] > [line, column]:
+            span = [line, column, line, column + 2]
+            flags = flags | {"operator-only"}
+        if left.get("Negated"):
+            flags = flags | {"negated-guard"}
+        return condition + "-" + guard_shape(left.get("Cmd") or {}), span, flags
+    if op.startswith(b"|"):
+        return guard, origin, flags | {"pipe-left" if edge == "X" else "pipe-right"}
+    raise BashScanError("invalid Bash command operator")
+
+
+def child_flow(view, node, edge, flow):
+    """Track lexical context only. Outer callers and runtime shell options remain open."""
+    kind = node.get("Type")
+    if kind == "BinaryCmd" and edge in ("X", "Y"):
+        return binary_flow(view, node, edge, flow)
+    guard, origin, flags = flow
+    if kind in ("Subshell", "CmdSubst", "ProcSubst", "CoprocClause", "TimeClause"):
+        flags = flags | {kind}
+    if "Cmd" in node:
+        flags = flags.union(k for k in ("Background", "Negated", "Redirs") if node.get(k))
+    if kind in ("WhileClause", "ForClause"):
+        flags = flags | {"loop"}
+    # shfmt encodes an elif as a concrete Else node without a Type tag.
+    conditional = kind == "IfClause" or (kind is None and "ThenPos" in node and "Cond" in node)
+    if edge == "Cond" and (conditional or kind == "WhileClause"):
+        flags = flags | {"condition"}
+    if conditional and edge in ("Then", "Else") and node.get("Cond"):
+        parts = node["Cond"]
+        label = edge
+    elif edge == "Stmts" and node.get("Patterns"):
+        parts = node["Patterns"]
+        label = "case"
+    else:
+        return guard, origin, flags
+    if not isinstance(parts, list):
+        raise BashScanError("invalid Bash condition list")
+    return label, [*view.span(parts[0])[:2], *view.span(parts[-1])[2:]], nested_flags(guard, flags)
+
+
 def scan_bash(source: bytes, parser_fd: int) -> dict:
     """Index a UTF-8 Bash source; the caller retains ownership of parser_fd."""
     if not isinstance(source, bytes):
@@ -243,11 +315,11 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
 
     view = BashSource(source)
     declarations, sites, exits, boundaries = [], [], [], []
-    work = [(tree, None)]
+    work = [(tree, None, INITIAL_FLOW)]
     while work:
-        node, owner = work.pop()
+        node, owner, flow = work.pop()
         if isinstance(node, list):
-            work.extend((item, owner) for item in reversed(node))
+            work.extend((item, owner, flow) for item in reversed(node))
             continue
         if not isinstance(node, dict):
             continue
@@ -274,7 +346,8 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
                 raise BashScanError("invalid Bash function name")
             ident = f"{name}@{loc[0]}:{loc[1]}"
             declarations.append({"id": ident, "parent": owner, "kind": form, "name": name, "span": loc})
-            work.append((body, ident))
+            # A condition on a definition does not guard subsequent invocations.
+            work.append((body, ident, INITIAL_FLOW))
             continue
         if form == "CallExpr":
             args = node.get("Args", [])
@@ -284,7 +357,9 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
                 words = [view.word(w) for w in args]
                 target, *operands = words
                 loc = view.span(node)
-                sites.append({"owner": owner, "kind": form, "span": loc, "callee": target["span"],
+                sites.append({"owner": owner, "kind": form,
+                              "flow": [flow[0], flow[1], sorted(flow[2])],
+                              "span": loc, "callee": target["span"],
                               "command": target, "operands": operands})
                 command = target["literal"]
                 exit_word = exit_candidate(command, operands)
@@ -306,7 +381,8 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
             for arg in args:
                 pos = view.span(arg)
                 operands.append({"kind": "declaration-operand", "span": pos, "source": view.spelling(pos), "literal": None})
-            sites.append({"owner": owner, "kind": form, "span": loc, "callee": head,
+            sites.append({"owner": owner, "kind": form, "flow": [flow[0], flow[1], sorted(flow[2])],
+                          "span": loc, "callee": head,
                           "command": {"kind": "literal", "literal": command, "source": command, "span": head},
                           "operands": operands})
         if form in ("LetClause", "ArithmCmd", "TestClause", "TimeClause", "CoprocClause"):
@@ -329,6 +405,7 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
                 boundaries.append({"owner": owner, "kind": "output-redirection", "span": view.span(node),
                                    "destination": view.span(node["Word"]),
                                    "scope": "output destination; generated content not established"})
-        work.extend((value, owner) for key, value in reversed(node.items())
+        work.extend((value, owner, child_flow(view, node, key, flow))
+                    for key, value in reversed(node.items())
                     if key not in ("Pos", "End") and isinstance(value, (dict, list)))
     return {"declarations": declarations, "sites": sites, "exits": exits, "boundaries": boundaries}

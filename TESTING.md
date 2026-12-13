@@ -483,6 +483,28 @@ in the original bytes. Reference numbers are local to the image.
 Deduplicate by reference within that image and retain original IDs across
 revisions.
 
+For frequent Bash calls, add `--bash-groups` to the lookup above before
+`-- fail test_error @indirect`. Each label retains its `possible_target`
+references. Extra `bash:` roles partition just the Bash sites in that list.
+Reconcile their union with those sites by reference, including multiplicity.
+Never add their counts to the original total. A new reader requires rebuilding
+the private index. Older scans group missing flow as `unknown`. Refresh the
+scan with the pinned parser to resolve that gap.
+
+The collector records `flow` as the nearest recognized guard, its byte span
+or null, and sorted context flags in the existing parser pass. A definition
+starts a new lexical scope. For instance, `bash:function:or-test` means the
+right side of an OR following a shell test. `status-or` marks the tested
+side of an enclosing OR. A nested call can inherit this flag even if the
+outer command consumes its status. For a deferred heredoc, `operator-only`
+locates the two-byte operator when the left side overlaps the right side.
+`nested` means that only the inner guard is shown. Check the original
+condition, negation, redirects, enclosing loops,
+pipeline options, substitutions and parent status handling before grouping
+proofs. Flags describe presence, not order or depth. `direct` means no
+recognized enclosing guard. An earlier return can still prevent entry.
+These hints do not resolve a target, prove execution or close a contract.
+
 Check `@indirect` for computed, complex or oversized callees and `@unowned`
 for records without a lexical owner. For older Python scans a dynamic
 boundary can inherit the owner of a single call at the identical span.

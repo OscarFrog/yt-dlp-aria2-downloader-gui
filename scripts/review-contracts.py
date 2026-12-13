@@ -159,7 +159,7 @@ LANGUAGES = {".py": "python", ".sh": "bash", ".bash": "bash", ".rs": "rust"}
 SECTIONS = ("declarations", "sites", "exits", "boundaries")
 RECORD_FIELDS = {
     "declarations": {"id", "parent", "name", "kind", "span", "parameters", "parameter_span", "cyclomatic"},
-    "sites": {"kind", "owner", "span", "callee", "operands", "command", "receiver"},
+    "sites": {"kind", "owner", "span", "callee", "operands", "command", "receiver", "flow"},
     "exits": {"owner", "kind", "span"},
     "boundaries": {"owner", "kind", "span", "scope", "inline_source", "body", "delimiter", "destination", "input"},
 }
@@ -217,7 +217,7 @@ def validate_rust_receiver(site):
 
 
 def validate_call_ranges(language, site):
-    """Require non-overlapping lexical parts inside their own call, even on reuse."""
+    """Keep lexical parts inside the call and any guard before it, even on reuse."""
     outer = site["span"]
     callee = site["callee"]
     if not (outer[:2] <= callee[:2] and callee[2:] <= outer[2:]):
@@ -232,6 +232,48 @@ def validate_call_ranges(language, site):
         if bounds[:2] < previous or bounds[2:] > outer[2:]:
             raise RegisterError("invalid syntax operand order or range")
         previous = bounds[2:]
+    if "flow" in site:
+        validate_bash_flow(language, site)
+
+
+BASH_GUARDS = frozenset({"direct", "Then", "Else", "case"} | {
+    f"{op}-{shape}" for op in ("or", "and")
+    for shape in ("test", "call", "assignment", "arithmetic", "compound")
+})
+BASH_FLAGS = frozenset({
+    "Subshell", "CmdSubst", "ProcSubst", "CoprocClause", "TimeClause", "Background",
+    "Negated", "Redirs", "loop", "condition", "status-and", "status-or", "pipe-left",
+    "pipe-right", "negated-guard", "operator-only", "nested",
+})
+
+
+def validate_bash_flow(language, site):
+    """Validate a recorded flow without inferring one for older receipts."""
+    flow = site["flow"]
+    if language != "bash" or not isinstance(flow, list) or len(flow) != 3:
+        raise RegisterError("invalid Bash flow")
+    guard, location, flags = flow
+    if not isinstance(guard, str) or guard not in BASH_GUARDS:
+        raise RegisterError("invalid Bash flow")
+    if (not isinstance(flags, list) or len(flags) > len(BASH_FLAGS)
+            or not all(isinstance(s, str) and s in BASH_FLAGS for s in flags)
+            or flags != sorted(set(flags))):
+        raise RegisterError("invalid Bash flow")
+    validate_guard(guard, location, flags, site["span"])
+
+
+def validate_guard(guard, location, flags, bounds):
+    """A binary guard anchor can be the operator alone for a deferred heredoc."""
+    if guard == "direct":
+        if location is not None or "nested" in flags:
+            raise RegisterError("unexpected Bash guard")
+    elif not valid_span(location) or location[2:] > bounds[:2]:
+        raise RegisterError("invalid Bash guard")
+    if (("negated-guard" in flags or "operator-only" in flags)
+            and not guard.startswith(("or-", "and-"))):
+        raise RegisterError("invalid Bash operator context")
+    if "operator-only" in flags and location[2:] != [location[0], location[1] + 2]:
+        raise RegisterError("invalid Bash operator span")
 
 
 def validate_syntax_row(name, row):

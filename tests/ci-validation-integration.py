@@ -4623,24 +4623,135 @@ class BashSyntaxTests(unittest.TestCase):
         self.assertEqual((scan.returncode, scan.stderr), (0, b""))
         records = json.loads(scan.stdout)["files"][source.name]["records"]
         self.assertEqual([s["callee"] for s in records["sites"]], [[1, 0, 1, 6], [2, 0, 2, 14]])
+        report = self.bash_lookup(scan.stdout, "second_command")
+        ref, = report["matches"]["second_command"]["possible_target"]
+        self.assertEqual(report["references"][str(ref)], [0, "sites", 1, 2])
+
+    def bash_lookup(self, receipt, name, *options, error=None):
+        """Exercise both real index operations, including refusal before any output."""
         snapshot = self.root / "scan"
-        snapshot.write_bytes(scan.stdout)
+        snapshot.write_bytes(receipt)
         reader = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py")]
         context = ["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
-                   hashlib.sha256(scan.stdout).hexdigest()]
+                   hashlib.sha256(receipt).hexdigest()]
         result = subprocess.run([*reader, "index", *context, "--baseline", str(snapshot)],
                                 cwd=self.root, capture_output=True, check=False, timeout=15)
+        if error is not None:
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", error))
+            return None
         self.assertEqual(result.returncode, 0, result.stderr)
         index = self.root / "index"
         index.write_bytes(result.stdout)
         lookup = subprocess.run([*reader, "lookup", *context, "--index", str(index),
                                  "--sha256", hashlib.sha256(result.stdout).hexdigest(),
-                                 "--", "second_command"],
+                                 *options, "--", name],
                                 cwd=self.root, capture_output=True, check=False, timeout=15)
         self.assertEqual(lookup.returncode, 0, lookup.stderr)
-        report = json.loads(lookup.stdout)
-        ref, = report["matches"]["second_command"]["possible_target"]
-        self.assertEqual(report["references"][str(ref)], [0, "sites", 1, 2])
+        return json.loads(lookup.stdout)
+
+    def test_bash_groups_partition_candidates_without_changing_their_references(self):
+        """Same spelling, different failure paths. A definition is not an invocation."""
+        source = self.root / "paths.sh"
+        source.write_bytes(
+            b"if x; then f() { fail a; }; fi\n"
+            b"[[ \xc3\xa9 ]] || fail b; (probe && fail c)\n"
+            b"fail d | fail e\n"
+            b"if fail f; then fail g; else fail h; fi\n"
+            b"case x in *) fail i ;; esac\n"
+            b"result=$(fail j)\n"
+            b"fail k 2>/dev/null &\n"
+            b"fail l || recover\n"
+            b"fail m; fail m\n"
+        )
+        (self.root / "other.py").write_bytes(b"fail('m')\n")
+        scan = self.cli(source.name, "other.py", shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        sites = json.loads(scan.stdout)["files"][source.name]["records"]["sites"]
+        plain = self.bash_lookup(scan.stdout, "fail")
+        grouped = self.bash_lookup(scan.stdout, "fail", "--bash-groups")
+        self.assertEqual(plain["references"], grouped["references"])
+        roles = grouped["matches"]["fail"]
+        refs = roles.pop("possible_target")
+        self.assertEqual(plain["matches"]["fail"], {"possible_target": refs})
+        self.assertEqual(len(refs), 15)
+        self.assertEqual(len(set(refs)), len(refs))
+        self.assert_bash_partition(sites, grouped["paths"].index(source.name),
+                                   grouped["references"], refs, roles)
+        guarded, = [s for s in sites if s["command"]["literal"] == "fail"
+                    and s["operands"][0]["literal"] == "b"]
+        self.assertEqual(guarded["flow"][1], [2, 0, 2, 8])
+
+    def assert_bash_partition(self, sites, file_pos, pointers, refs, roles):
+        """Check the indexed Bash subset and its partition against the original ordinals."""
+        expected = [[file_pos, "sites", i, s["span"][0]] for i, s in enumerate(sites)
+                    if s["command"]["literal"] == "fail"]
+        selected = [i for i in refs if pointers[str(i)][0] == file_pos]
+        self.assertCountEqual([pointers[str(i)] for i in selected], expected)
+        self.assertCountEqual([i for ids in roles.values() for i in ids], selected)
+        actual = [(sites[pointers[str(i)][2]]["operands"][0]["literal"], key)
+                  for key, ids in roles.items() for i in ids]
+        categories = {
+            "a": "bash:function:direct", "b": "bash:module:or-test",
+            "c": "bash:module:and-call:Subshell", "d": "bash:module:direct:pipe-left",
+            "e": "bash:module:direct:pipe-right", "f": "bash:module:direct:condition",
+            "g": "bash:module:Then", "h": "bash:module:Else", "i": "bash:module:case",
+            "j": "bash:module:direct:CmdSubst", "k": "bash:module:direct:Background:Redirs",
+            "l": "bash:module:direct:status-or", "m": "bash:module:direct",
+        }
+        self.assertCountEqual(actual, [*categories.items(), ("m", "bash:module:direct")])
+
+    def test_bash_flow_keeps_deferred_input_out_of_an_or_guard(self):
+        """A heredoc ending on a later line does not subsume the guarded call."""
+        source = self.root / "input.sh"
+        source.write_bytes(b"cat <<EOF || fail x\nbody\nEOF\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        records = json.loads(scan.stdout)["files"][source.name]["records"]
+        self.assertEqual(records["sites"][1]["flow"],
+                         ["or-call", [1, 10, 1, 12], ["operator-only"]])
+        here, = records["boundaries"]
+        self.assertEqual((here["kind"], here["body"][0]), ("heredoc", 2))
+
+    def test_bash_flow_follows_each_elif_condition(self):
+        """Later branches must point to the nearest probe."""
+        source = self.root / "elif.sh"
+        source.write_bytes(b"if one; then fail a; elif two; then fail b; "
+                           b"elif three; then fail c; else fail d; fi\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        sites = json.loads(scan.stdout)["files"][source.name]["records"]["sites"]
+        flags = [s["flow"][2] for s in sites if s["command"]["literal"] != "fail"]
+        # Reaching the third probe requires both earlier conditions to be false.
+        self.assertEqual(flags, [["condition"], ["condition"], ["condition", "nested"]])
+        branch = [s["flow"] for s in sites if s["command"]["literal"] == "fail"]
+        self.assertEqual([row[0] for row in branch], ["Then", "Then", "Then", "Else"])
+        self.assertEqual([row[1][1] for row in branch], [3, 26, 49, 49])
+        self.assertEqual([row[2] for row in branch], [[], ["nested"], ["nested"], ["nested"]])
+
+    def test_bash_groups_distinguish_legacy_from_malformed_flow(self):
+        """An absent field allows no inference. Invalid fields invalidate the receipt."""
+        source = self.root / "legacy.sh"
+        source.write_bytes(b"check || fail\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        data = json.loads(scan.stdout)
+        row = data["files"][source.name]
+        site = row["records"]["sites"][1]
+
+        def receipt():
+            payload = (source.name, "bash", row["source_sha256"], row["records"])
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            row["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+            return json.dumps(data).encode("ascii")
+
+        del site["flow"]
+        result = self.bash_lookup(receipt(), "fail", "--bash-groups")
+        roles = result["matches"]["fail"]
+        self.assertEqual(roles["bash:module:unknown"], roles["possible_target"])
+        site["flow"] = ["or-call", site["span"], []]
+        self.bash_lookup(receipt(), "fail", error=b"Error: invalid Bash guard.\n")
+        site["flow"] = ["direct", None, ["Subshell", "Subshell"]]
+        self.bash_lookup(receipt(), "fail", error=b"Error: invalid Bash flow.\n")
 
     def test_pinned_cli_preserves_words_scopes_exits_and_boundaries(self):
         parser = self.cached_parser()
