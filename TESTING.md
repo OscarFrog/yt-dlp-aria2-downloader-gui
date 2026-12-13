@@ -1705,6 +1705,10 @@ functions without changing shell state:
 | `mock-runtime.sh` | `runtime-compat`, `runtime-validation` and the historical interleaved `runtime` aggregate |
 
 The `test_mock_*` functions retain their assertions and parameterized cases.
+For mock engine refusals and the staging crash, check an absent result name
+relative to the retained descriptor for its parent. A dangling symlink
+occupies the name. An inaccessible or replaced parent is an observation
+error.
 Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.

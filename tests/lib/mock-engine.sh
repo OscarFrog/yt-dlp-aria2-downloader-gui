@@ -348,8 +348,8 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${content_video_result}" \
         -- 'https://example.com/watch?v=audio-content-video'
-    [[ ! -e ${content_video_result} ]] \
-        || fail 'Audio mode published a result-file while content video remained.'
+    assert_mock_result_absent "${content_video_result}" \
+        'Audio mode published a result-file while content video remained.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the final media file failed FFprobe validation:' \
         'audio content-video rejection diagnostic'
@@ -436,8 +436,8 @@ test_mock_engine_audio_downloads() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'yt-dlp did not report a valid final media path inside the destination directory.' \
         'missing or outside result target diagnostic'
-    [[ ! -e ${missing_target_result} ]] \
-        || fail 'An invalid result path was published.'
+    assert_mock_result_absent "${missing_target_result}" \
+        'An invalid result path was published.'
 
     # Scenario: positional separator handling.
     prepare_argument_log 'terminal-separator'
@@ -687,8 +687,8 @@ assert_youtube_hls_remux_input() {
 
 # Observe a name directly below the admitted parent (the test root by default).
 # A broken link still occupies the name. An inspection error has its own status.
-assert_hls_race_result_absent() {
-    (($# == 2 || $# == 3)) || test_error 'assert_hls_race_result_absent requires a path, label and optional parent descriptor.'
+assert_mock_result_absent() {
+    (($# == 2 || $# == 3)) || test_error 'assert_mock_result_absent requires a path, label and optional parent descriptor.'
     local path=$1 label=$2 status=0
     python3 -IB - "${path}" "${3-${TEST_ROOT_FD}}" <<'PY_RACE_RESULT' || status=$?
 import os
@@ -710,7 +710,7 @@ PY_RACE_RESULT
     case ${status} in
         0) ;;
         3) fail "${label}" ;;
-        *) test_error 'Cannot inspect the HLS result name.' ;;
+        *) test_error 'Cannot inspect the mock result name.' ;;
     esac
 }
 
@@ -817,7 +817,7 @@ test_mock_engine_youtube_hls() {
         -- 'https://www.youtube.com/watch?v=synthetic-live' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" '[HLS_LIVE_UNSAFE]' \
         'YouTube HLS live refusal diagnostic'
-    assert_hls_race_result_absent "${youtube_hls_result}" \
+    assert_mock_result_absent "${youtube_hls_result}" \
         'Refused live HLS launched FFmpeg or published a result.'
     assert_mock_logs_stayed_empty "${activity_logs}" \
         'Refused live HLS launched FFmpeg or published a result.' "${youtube_hls_ffmpeg_args}"
@@ -860,7 +860,7 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS remux emits a finished machine record'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mkv" ]] \
         || fail 'The custom YouTube HLS remux did not create the MKV file.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'The repaired YouTube HLS MP4 intermediate was not removed.' "${hls_output_fd}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
@@ -914,9 +914,9 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media destination already exists; refusing to overwrite it' \
         'existing YouTube HLS MKV diagnostic'
-    assert_hls_race_result_absent "${hls_collision_result}" \
+    assert_mock_result_absent "${hls_collision_result}" \
         'An HLS target collision published a result file.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'An HLS target collision started a transfer before admission.' "${hls_output_fd}"
     assert_mock_logs_stayed_empty "${activity_logs}" \
         'An HLS target collision started a transfer before admission.' "${MOCK_POST_CALL_LOG}"
@@ -942,7 +942,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
         'mock remuxed media payload' \
         'transaction-owned MKV source publishes a verified remux'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Validated transaction-owned MKV source was not removed.' "${hls_output_fd}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
@@ -967,7 +967,7 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_publish_collision_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-publication-race' {hls_output_fd}<&-
-    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+    assert_mock_result_absent "${hls_publish_collision_result}" \
         'An HLS publication race published a result file.'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'preserve racing MKV destination' \
@@ -999,7 +999,7 @@ test_mock_engine_youtube_hls() {
     assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
         'The next session did not preserve the retained HLS remux.'
     rm -- "${retained_reference}" 2>/dev/null || test_error 'Cannot release the retained HLS remux reference.'
-    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+    assert_mock_result_absent "${hls_publish_collision_result}" \
         'An unrelated session created the previous HLS result file.'
     rm -f -- \
         "${hls_publish_collision_result}" \
@@ -1033,7 +1033,7 @@ test_mock_engine_youtube_hls() {
         'changed temporary HLS remux inode survives cleanup'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'Temporary remux replacement did not preserve the HLS source.'
-    assert_hls_race_result_absent "${hls_temp_replacement_result}" \
+    assert_mock_result_absent "${hls_temp_replacement_result}" \
         'Temporary remux replacement published a result file.'
     rm -f -- \
         "${hls_temp_replacement_temps[@]}" \
@@ -1065,7 +1065,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${hls_publish_replacement_temps[0]}" \
         'foreign HLS publication replacement' \
         'publication does not move or remove the injected replacement'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'Successful descriptor-bound publication retained the HLS source.' "${hls_output_fd}"
     rm -f -- \
         "${hls_publish_replacement_result}" \
@@ -1114,11 +1114,11 @@ test_mock_engine_youtube_hls() {
             1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
             *) test_error 'Cannot read the mock source-duration reply.' ;;
         esac
-        assert_hls_race_result_absent "${oversized_duration_result}" \
+        assert_mock_result_absent "${oversized_duration_result}" \
             'Oversized HLS duration published a result file.'
         assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
             'Oversized HLS duration did not retain the repaired source.' 'mock media payload' "${hls_output_fd}"
-        assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+        assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
             'Oversized HLS duration published an MKV.' "${hls_output_fd}"
         rm -- "${retained_reference}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
     done
@@ -1129,10 +1129,10 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' env MOCK_FFPROBE_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the repaired HLS source duration' 'unknown HLS source duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown HLS source duration machine error'
-    assert_hls_race_result_absent "${youtube_hls_source_duration_result}" \
+    assert_mock_result_absent "${youtube_hls_source_duration_result}" \
         'Unknown HLS source duration published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] || fail 'Unknown HLS source duration did not retain the repaired MP4.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Unknown HLS source duration published an MKV.' "${hls_output_fd}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
@@ -1142,10 +1142,10 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the remuxed MKV duration' 'unknown remuxed MKV duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown remuxed MKV duration machine error'
-    assert_hls_race_result_absent "${youtube_hls_final_duration_result}" \
+    assert_mock_result_absent "${youtube_hls_final_duration_result}" \
         'Unknown remuxed MKV duration published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] || fail 'Unknown remuxed MKV duration did not retain the repaired MP4.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Unknown remuxed MKV duration published a final MKV.' "${hls_output_fd}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
@@ -1161,7 +1161,7 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' \
         'YouTube HLS remux failure emits an error machine record'
-    assert_hls_race_result_absent "${youtube_hls_failed_result}" \
+    assert_mock_result_absent "${youtube_hls_failed_result}" \
         'A failed YouTube HLS remux published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'A failed YouTube HLS remux did not preserve the fixed MP4 intermediate.'
@@ -1174,7 +1174,7 @@ test_mock_engine_youtube_hls() {
     cli_root=$(python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root {hls_output_fd}<&-) \
         || test_error 'Cannot locate the private HLS fixture root.'
     exec {cli_root_fd}<"${cli_root}" || test_error 'Cannot open the private HLS fixture root.'
-    assert_hls_race_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
+    assert_mock_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
     cli_logs="${MOCK_POST_CALL_LOG}.hls-cli"
     mkdir -m 700 -- "${cli_logs}" || test_error 'Cannot prepare the private HLS POST log directory.'
     (umask 077 && : >"${cli_logs}/transactions.nul") || test_error 'Cannot prepare the private HLS transaction receipt.'
@@ -1198,7 +1198,7 @@ test_mock_engine_youtube_hls() {
     read_arguments "${cli_logs}/arguments.nul" youtube_hls_arguments
     assert_ytdlp_option_value youtube_hls_arguments --load-info-json "${cli_metadata}/transfer-plan.json" \
         'HLS CLI private transaction'
-    assert_hls_race_result_absent "${cli_metadata}" \
+    assert_mock_result_absent "${cli_metadata}" \
         'The HLS CLI run left its private transaction directory.' "${cli_root_fd}"
     shopt -s nullglob
     youtube_hls_path_files=("${OUTPUT_DIR}"/.yt-dlp-path.*)
@@ -2122,8 +2122,8 @@ PY_OWNED_STAGING_CRASH
 
     [[ -d ${crash_staging} ]] \
         || fail 'SIGKILL unexpectedly ran private staging cleanup.'
-    [[ ! -e ${crash_result} ]] \
-        || fail 'SIGKILL crash published a result-file.'
+    assert_mock_result_absent "${crash_result}" \
+        'SIGKILL crash published a result-file.'
 
     legacy_exact="${crash_output}/.yt-dlp-aria2.LEGACY01"
     ambiguous_marked="${crash_output}/.yt-dlp-aria2.AMBIG001"
@@ -2432,7 +2432,8 @@ test_mock_engine_network_failures() {
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             "${profile[@]}" -- 'https://www.youtube.com/watch?v=network-failure'
-        [[ ! -e ${result} ]] || fail "Network ${scenario} published a failed result."
+        assert_mock_result_absent "${result}" \
+            "Network ${scenario} published a failed result."
         assert_directory_empty "${output}" \
             "network ${scenario} leaves destination untouched on failure"
         if [[ -f ${phases}.paths ]]; then
@@ -2715,7 +2716,8 @@ test_mock_engine_network_publication_failures() {
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             -- 'https://example.com/watch?v=publication-fixture'
-        [[ ! -e ${result} ]] || fail 'Unconfirmed publication created a success record.'
+        assert_mock_result_absent "${result}" \
+            'Unconfirmed publication created a success record.'
         assert_file_has_line "${phases}.fault" "${scenario}" \
             'publication reached the injected syscall boundary'
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
