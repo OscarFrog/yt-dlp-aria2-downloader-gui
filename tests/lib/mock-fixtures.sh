@@ -1224,16 +1224,23 @@ if [[ -n ${MOCK_DENO_CONTROL_LOG:-} ]]; then
     # Managed callers must leave this log empty, including for unexpected calls.
     printf '%s\n' invoked >>"${MOCK_DENO_CONTROL_LOG}"
 fi
-if [[ ${MOCK_DENO_UNAVAILABLE:-0} == 1 ]]; then
-    exit 127
-fi
 shopt -u nocasematch
 if (($# != 1)) || [[ $1 != --version ]]; then
     exit 64
 fi
 [[ ${LC_ALL:-} == C ]] || { (printf 'salida Deno localizada\n') || :; exit 65; }
+# Only acknowledge a valid probe. Preserve the observed exit alongside
+# the version emitted, since all unsupported versions share a diagnostic.
+version=''
+if [[ -n ${MOCK_DENO_PROBE_RECEIPT:-} ]]; then
+    trap 'printf "%d:%s\n" "$?" "${version}" >>"${MOCK_DENO_PROBE_RECEIPT}" || :' EXIT
+fi
+if [[ ${MOCK_DENO_UNAVAILABLE:-0} == 1 ]]; then
+    exit 127
+fi
+version=${MOCK_DENO_VERSION:-2.3.0}
 printf 'deno %s (stable, release, x86_64-unknown-linux-gnu)\n' \
-    "${MOCK_DENO_VERSION:-2.3.0}"
+    "${version}"
 printf 'v8 0.0.0\n'
 printf 'typescript 0.0.0\n'
 EOF_DENO

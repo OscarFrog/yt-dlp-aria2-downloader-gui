@@ -1703,6 +1703,14 @@ private receipts. Each must contain exactly one line. The GUI must return
 130 for explicit cancellation and 0 with fresh, nonempty media for a late
 cancel. The simulated monitor status does not establish signal delivery.
 
+In the runtime dependency scenarios, use a private destination and verify
+each refusal diagnostic. For unavailable and unsupported Deno cases,
+also require one exact version-probe receipt with the exit status and
+version (empty on status 127). With Deno unavailable, verify that generic
+PLAN and POST receive no JavaScript runtime selection. Keep the PLAN,
+POST and aria2 logs pinned across consecutive refusals and check them
+before resetting any of them.
+
 The GUI profile double reserves status 73 for the intentional stop after
 argument validation and before PLAN. Both mode probes and both NUL-delimited
 writes must succeed, even if they emitted the expected bytes. A failure at
