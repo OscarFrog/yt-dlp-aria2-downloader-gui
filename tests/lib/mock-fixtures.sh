@@ -1728,7 +1728,26 @@ def snapshot(path: Path) -> bytes:
     return data
 
 
-if os.environ.get("MOCK_SANITIZATION_FAILURE") == "1":
+kind = os.environ.get("MOCK_SNAPSHOT_KIND")
+if kind == "whitespace":
+    valid = source.name.startswith("log-snapshot.") and snapshot(source) == b"  \n\t\n"
+elif kind == "bounded":
+    # The only non-blank byte must be lost to the final footer reservation.
+    valid = (
+        source.name.startswith("log-snapshot.")
+        and snapshot(source) == b"X" + b" " * (LIMIT - 1)
+    )
+elif kind == "oversized":
+    (raw,) = source.parent.glob("log-snapshot.*")
+    MARKER = b"OVERSIZED_SINGLE_LINE_END"
+    valid = (
+        source.name.startswith("log-truncated.")
+        and snapshot(raw) == b"Z" * (LIMIT + 1 - len(MARKER)) + MARKER
+        and snapshot(source) == b""
+    )
+elif kind is not None:
+    raise SystemExit(2)
+elif os.environ.get("MOCK_SANITIZATION_FAILURE") == "1":
     URL = b"https://example.invalid/private?token=UNSANITIZED_DIAGNOSTIC_SECRET"
     valid = (
         source.name.startswith("log-snapshot.")

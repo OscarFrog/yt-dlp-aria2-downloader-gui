@@ -1012,13 +1012,66 @@ qualify_gui_ytdlp_failure_diagnostics() {
     done
 }
 
+# The same safe fallback can result from a missing worker log or an earlier
+# I/O error. Require the exact input and the intended rejection phase.
+assert_mock_rejected_payload() {
+    (($# == 2)) || test_error 'Expected GUI bundle and diagnostic payload kind.'
+    local bundle=$1 kind=$2 proof log_dir dialogs published status=0
+    local whitespace=0 bounded=0 expected=0
+    local warning='Warning: the sanitized diagnostic payload has no useful content.'
+    case ${kind} in
+        oversized) ;;
+        whitespace)
+            whitespace=1
+            expected=$'0\nsanitized:1'
+            ;;
+        bounded)
+            bounded=1
+            expected=$'0\nsanitized:0\nbounded:1'
+            warning='Warning: the bounded diagnostic payload has no useful content.'
+            ;;
+        *) test_error 'Unknown diagnostic payload kind.' ;;
+    esac
+
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'rejected-payload.XXXXXXXX') \
+        || test_error 'Cannot isolate GUI retention state.'
+    log_dir="${proof}/yt-dlp-aria2-downloader"
+    : >"${proof}/question"
+    : >"${proof}/viewer"
+    dialogs=$(capture_empty_mock_logs "${proof}/question" "${proof}/viewer") \
+        || test_error 'Cannot prepare rejected-payload dialog logs.'
+    env PATH="${bundle}/probe:${PATH}" \
+        XDG_STATE_HOME="${proof}" MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+        MOCK_WHITESPACE_DIAGNOSTIC="${whitespace}" \
+        MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC="${bounded}" \
+        MOCK_SNAPSHOT_KIND="${kind}" MOCK_SNAPSHOT_RECEIPT="${proof}/input" \
+        MOCK_ERROR_CAPTURE="${proof}/error" \
+        MOCK_QUESTION_ARGS_LOG="${proof}/question" MOCK_TEXT_INFO_ARGS_LOG="${proof}/viewer" \
+        "${GUI_UNDER_TEST}" >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_equals 7 "${status}" "${kind} diagnostic preserves the worker failure"
+    if [[ ! -f ${proof}/input || -L ${proof}/input ]] \
+        || ! cmp -s -- "${proof}/input" - <<<"${expected}"; then
+        test_error "Missing or invalid ${kind} payload receipt or content probe."
+    fi
+    assert_file_has_line "${proof}/stderr" "${warning}" "${kind} diagnostic rejection phase"
+    published=$(count_retained_log_entries "${log_dir}" published) \
+        || test_error 'Cannot count rejected-payload logs.'
+    assert_equals 0 "${published}" "${kind} diagnostic publishes no footer-only log"
+    assert_file_contains "${proof}/error" \
+        $'The download failed with status 7.\n\nA safe diagnostic log could not be prepared.' \
+        "${kind} diagnostic safe fallback"
+    assert_mock_logs_stayed_empty "${dialogs}" "${kind} diagnostic opened an unexpected dialog." \
+        "${proof}/question" "${proof}/viewer"
+    assert_no_retained_log_staging "${log_dir}" "${kind} diagnostic"
+}
+
 test_mock_gui_diagnostic_logs() {
     local boundary_question_log boundary_text_info_log viewer_filenames=0
     local comparison_status dialog_reference gui_status
     local snapshot_dir snapshot_output snapshot_receipt snapshot_state
     local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
-    local inconsistent_question_log inconsistent_text_info_log log_dir
+    local inconsistent_question_log inconsistent_text_info_log
     local inside_case inside_media inside_resolved option
     local -a inside_dialog=() inside_texts=()
     local inconsistent_state log_size logs_after logs_before outside_question_log
@@ -1027,11 +1080,7 @@ test_mock_gui_diagnostic_logs() {
     local runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
-    local single_line_error_capture
-    local single_line_question_log single_line_text_info_log viewed_log
-    local bounded_whitespace_error_capture bounded_whitespace_question_log
-    local bounded_whitespace_text_info_log whitespace_error_capture
-    local whitespace_question_log whitespace_text_info_log
+    local viewed_log
     local -a failed_logs inconsistent_logs viewed_log_arguments
 
     # Scenario group: diagnostic log retention and cleanup.
@@ -1067,7 +1116,6 @@ test_mock_gui_diagnostic_logs() {
         1) fail 'The retained missing-final-path diagnostic lacks the post-processing record.' ;;
         *) test_error 'Cannot inspect the retained missing-final-path diagnostic.' ;;
     esac
-    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     outside_result_path="${TEST_ROOT}/outside-result.webm"
@@ -1209,6 +1257,27 @@ printf '%s' 'OVERSIZED_SINGLE_LINE_END'
 exit 7
 EOF_SINGLE_LINE_ENGINE
     chmod 0755 -- "${single_line_bundle}/download-video.sh"
+    # A missing read and a real no-match share the GUI's safe fallback.
+    # Preserve grep's actual status and record only the phase and code.
+    mkdir -- "${single_line_bundle}/probe"
+    cat >"${single_line_bundle}/probe/grep" <<'EOF_LOG_GREP'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# == 4 && $1 == -q && $2 == '[^[:space:]]' && $3 == -- && ${LC_ALL:-} == C ]]; then
+    case $4 in
+        */log-sanitized.*) phase=sanitized ;;
+        */log-final-payload.*) phase=bounded ;;
+        *) exec /usr/bin/grep "$@" ;;
+    esac
+    status=0
+    /usr/bin/grep "$@" || status=$?
+    (printf '%s:%s\n' "${phase}" "${status}" >>"${MOCK_SNAPSHOT_RECEIPT:?}") || :
+    exit "${status}"
+fi
+exec /usr/bin/grep "$@"
+EOF_LOG_GREP
+    chmod 0755 -- "${single_line_bundle}/probe/grep"
     cat >"${single_line_bundle}/progress-monitor.sh" <<'EOF_SINGLE_LINE_MONITOR'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
@@ -1224,83 +1293,15 @@ sleep 0.2
 exit 0
 EOF_SINGLE_LINE_MONITOR
     chmod 0755 -- "${single_line_bundle}/progress-monitor.sh"
-    logs_before=$(count_logs)
+
     prepare_argument_log 'retained-log-oversized-single-line'
-    single_line_error_capture="${TEST_ROOT}/single-line-error.txt"
-    single_line_question_log="${TEST_ROOT}/single-line-question.bin"
-    single_line_text_info_log="${TEST_ROOT}/single-line-text-info.bin"
-    rm -f -- "${single_line_error_capture}" \
-        "${single_line_question_log}" "${single_line_text_info_log}"
-    assert_status 7 'oversized single-line diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_ERROR_CAPTURE="${single_line_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${single_line_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${single_line_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'oversized single-line diagnostic publishes no footer-only log'
-    assert_file_contains "${single_line_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'oversized single-line safe fallback'
-    [[ ! -s ${single_line_question_log} ]] \
-        || fail 'Oversized single-line diagnostic incorrectly offered View log.'
-    [[ ! -s ${single_line_text_info_log} ]] \
-        || fail 'Oversized single-line diagnostic opened a log viewer.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'oversized single-line diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" oversized
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-whitespace-only'
-    whitespace_error_capture="${TEST_ROOT}/whitespace-error.txt"
-    whitespace_question_log="${TEST_ROOT}/whitespace-question.bin"
-    whitespace_text_info_log="${TEST_ROOT}/whitespace-text-info.bin"
-    rm -f -- "${whitespace_error_capture}" \
-        "${whitespace_question_log}" "${whitespace_text_info_log}"
-    assert_status 7 'whitespace-only diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_WHITESPACE_DIAGNOSTIC=1 \
-        MOCK_ERROR_CAPTURE="${whitespace_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${whitespace_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${whitespace_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'whitespace-only diagnostic publishes no footer-only log'
-    assert_file_contains "${whitespace_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'whitespace-only diagnostic safe fallback'
-    [[ ! -s ${whitespace_question_log} && ! -s ${whitespace_text_info_log} ]] \
-        || fail 'Whitespace-only diagnostic exposed a log-viewing action.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'whitespace-only diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" whitespace
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-bounded-whitespace-only'
-    bounded_whitespace_error_capture="${TEST_ROOT}/bounded-whitespace-error.txt"
-    bounded_whitespace_question_log="${TEST_ROOT}/bounded-whitespace-question.bin"
-    bounded_whitespace_text_info_log="${TEST_ROOT}/bounded-whitespace-text-info.bin"
-    rm -f -- "${bounded_whitespace_error_capture}" \
-        "${bounded_whitespace_question_log}" \
-        "${bounded_whitespace_text_info_log}"
-    assert_status 7 'bounded whitespace-only diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC=1 \
-        MOCK_ERROR_CAPTURE="${bounded_whitespace_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${bounded_whitespace_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${bounded_whitespace_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'bounded whitespace-only diagnostic publishes no footer-only log'
-    assert_file_contains "${bounded_whitespace_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'bounded whitespace-only diagnostic safe fallback'
-    [[ ! -s ${bounded_whitespace_question_log} &&
-        ! -s ${bounded_whitespace_text_info_log} ]] \
-        || fail 'Bounded whitespace-only diagnostic exposed a log-viewing action.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'bounded whitespace-only diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" bounded
 
     final_result_bundle="${TEST_ROOT}/missing-final-result-bundle"
     mkdir -p -- "${final_result_bundle}"

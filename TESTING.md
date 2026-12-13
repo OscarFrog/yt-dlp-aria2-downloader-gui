@@ -1254,6 +1254,14 @@ verify the cut inside the first URL and the intact second URL before checking
 the viewer bytes against the sole private publication. Each case uses fresh
 state and requires exactly one status receipt. A missing input, missing
 receipt or unobservable dialog log cannot establish confidentiality.
+For unpublishable payloads, require the exact five whitespace bytes, the
+oversized single-line suffix followed by an empty redaction input, or
+exactly 8 MiB with only the first byte nonblank. The last case must reach
+the second content check after reserving the footer. The other two must
+fail the initial content check. Check the real grep results in order.
+The empty truncated line needs no search, whitespace returns 1, and
+the payload with a leading nonblank byte returns 0 then 1. A read
+failure or skipped second search cannot substitute for a no-match.
 
 The two `engine-core` PLAN filter failures require separate EXIT receipts
 from the mocked producer (0 then 23) and diagnostic filter (75 in each
