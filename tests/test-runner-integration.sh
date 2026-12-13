@@ -4290,8 +4290,9 @@ sys.excepthook = record_error
 required: dict[str, int | float] = {"failed": 0}
 report = {"schema_version": 1, "ready": True, "required": required,
           "checks": [{"id": name, "status": "pass"} for name in
-                     ("private-temp", "loopback-bind", "external-https", "shfmt-cache",
+                     ("private-temp", "external-https", "shfmt-cache",
                       "shfmt-ready", "repository-state")]}
+report["checks"].append({"id": "loopback-bind", "level": "required", "status": "pass"})
 report["checks"].append({"id": "python-version", "level": "required", "status": "pass",
                          "detail": "3.15.0+fixture"})
 # Keep both optimization controls and vary only one JSON field per malformed report.
@@ -4319,8 +4320,9 @@ PY_DOCTOR_OPTIMIZATION
 }
 
 test_run_all_doctor_contract() {
-    # Only the two explicit version cases may activate the mock or write a receipt.
+    # Only the explicit probe cases may select an injection or write a receipt.
     local -x DOCTOR_MOCK_VERSION='' DOCTOR_VERSION_RECEIPT=''
+    local -x DOCTOR_MOCK_LOOPBACK='' DOCTOR_LOOPBACK_RECEIPT=''
     local doctor_mock_bin="${TEST_RUNNER_LOG_DIR}/doctor-bin"
     local offline_shfmt_root="${TEST_RUNNER_LOG_DIR}/offline-shfmt-cache"
     local project_dir=${SCRIPT_DIR%/*}
@@ -4481,8 +4483,44 @@ with (
     printf '%d\n' "${status}" >>"${DOCTOR_VERSION_RECEIPT:?}" || exit 74
     exit "${status}"
 fi
-if [[ $* == *'import socket;'* ]]; then
-    exit "${DOCTOR_MOCK_LOOPBACK_STATUS:-0}"
+if [[ $# == 2 && $1 == -c && $2 == *'import socket;'* ]]; then
+    [[ -n ${DOCTOR_MOCK_LOOPBACK:-} ]] || exit 0
+    # Exercise the actual probe, replacing only bind so no port is reserved.
+    status=0
+    "${DOCTOR_REAL_PYTHON:?}" -I -B -c '
+"""Observe the runner probe without binding a network port."""
+
+import errno
+import os
+import socket as fixture_socket
+from unittest.mock import patch
+
+
+def record_bind(stream: fixture_socket.socket, address: object) -> None:
+    """Record the validated call before simulating an optional denial."""
+    if (
+        stream.family != fixture_socket.AF_INET
+        or stream.type != fixture_socket.SOCK_STREAM
+    ):
+        raise ValueError("expected an IPv4 stream socket")
+    if (
+        not isinstance(address, tuple)
+        or address != ("127.0.0.1", 0)
+        or not isinstance(address[1], int)
+        or isinstance(address[1], bool)
+    ):
+        raise ValueError("unexpected loopback bind")
+    mode = os.environ["DOCTOR_MOCK_LOOPBACK"]
+    with open(os.environ["DOCTOR_LOOPBACK_RECEIPT"], "a", encoding="ascii") as receipt:
+        print(mode, file=receipt)
+    if mode == "deny":
+        raise PermissionError(errno.EACCES, "fixture denied bind")
+
+
+with patch.object(fixture_socket.socket, "bind", record_bind):
+    '"$2" || status=$?
+    printf '%d\n' "${status}" >>"${DOCTOR_LOOPBACK_RECEIPT:?}" || exit 74
+    exit "${status}"
 fi
 if [[ ${4:-} == */private-aria2-plan.py && -n ${DOCTOR_MOCK_PRIVATE_STATUS:-} ]]; then
     printf '%s\n' "${DOCTOR_MOCK_PRIVATE_RESULT:-untrusted-owner}"
@@ -4506,6 +4544,8 @@ EOF_MOCK_PYTHON
         env \
         DOCTOR_MOCK_VERSION=3.15.0 \
         DOCTOR_VERSION_RECEIPT="${TEST_RUNNER_LOG_DIR}/python-minimum.status" \
+        DOCTOR_MOCK_LOOPBACK=allow \
+        DOCTOR_LOOPBACK_RECEIPT="${TEST_RUNNER_LOG_DIR}/loopback-allow.status" \
         DOCTOR_EXPECTED_SAFE_DIRECTORY="${project_dir}" \
         DOCTOR_REAL_ARIA2="${real_aria2}" \
         DOCTOR_REAL_GIT="${real_git}" \
@@ -4515,6 +4555,8 @@ EOF_MOCK_PYTHON
         "${run_all}" --doctor --json
     assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/python-minimum.status" 0 \
         'unexpected exit from the minimum Python version probe'
+    assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/loopback-allow.status" $'allow\n0' \
+        'expected exactly one successful loopback bind and probe exit 0'
     doctor_output=${ASSERT_OUTPUT}
     if ! python3 -I -B - "${doctor_output}" <<'PY_READY_DOCTOR'
 import json
@@ -4532,7 +4574,8 @@ assert python_check["level"] == "required" and python_check["status"] == "pass"
 assert len(python_check["detail"].splitlines()) == 1
 assert "3.15.0+fixture" in python_check["detail"].split()
 assert checks["private-temp"]["status"] == "pass"
-assert checks["loopback-bind"]["status"] == "pass"
+loopback, = (item for item in report["checks"] if item["id"] == "loopback-bind")
+assert loopback["level"] == "required" and loopback["status"] == "pass"
 assert checks["external-https"]["status"] == "pass"
 assert checks["shfmt-cache"]["status"] == "pass"
 assert checks["shfmt-ready"]["status"] == "pass"
@@ -4652,24 +4695,27 @@ PY_OFFLINE_DOCTOR
 
     assert_status 69 'doctor fails closed when loopback binding is blocked' \
         env \
-        DOCTOR_MOCK_LOOPBACK_STATUS=1 \
+        DOCTOR_MOCK_LOOPBACK=deny \
+        DOCTOR_LOOPBACK_RECEIPT="${TEST_RUNNER_LOG_DIR}/loopback-deny.status" \
         DOCTOR_REAL_ARIA2="${real_aria2}" \
         DOCTOR_REAL_GIT="${real_git}" \
         DOCTOR_REAL_PYTHON="${real_python}" \
         PATH="${doctor_mock_bin}:${PATH}" \
         SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
         "${run_all}" --doctor --json
+    assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/loopback-deny.status" $'deny\n1' \
+        'expected exactly one denied loopback bind and probe exit 1'
     doctor_output=${ASSERT_OUTPUT}
     if ! python3 -I -B - "${doctor_output}" <<'PY_BLOCKED_DOCTOR'
 import json
 import sys
 
 report = json.loads(sys.argv[1])
-checks = {item["id"]: item for item in report["checks"]}
+loopback, = (item for item in report["checks"] if item["id"] == "loopback-bind")
 failed = report["required"]["failed"]
 assert report["ready"] is False
 assert type(failed) is int and failed == 1
-assert checks["loopback-bind"]["status"] == "fail"
+assert loopback["level"] == "required" and loopback["status"] == "fail"
 PY_BLOCKED_DOCTOR
     then
         fail 'doctor blocked-loopback report is invalid'

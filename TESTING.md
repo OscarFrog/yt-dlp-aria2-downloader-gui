@@ -1203,6 +1203,13 @@ A traceback after the version must fail the test. Require acceptance at the
 minimum and a single required failure below it (doctor exit 69). This tests
 the admission rule on the supported interpreter.
 
+For the ready and blocked reports, run the real loopback probe with only
+the socket bind replaced. Require one IPv4 stream bind to `127.0.0.1`
+on port zero, a private receipt of the allowed or denied call, and the
+probe's own exit code (0 or 1). Require a single mandatory loopback result
+with the corresponding verdict. These fixtures reserve no port. The
+unmocked doctor run checks the actual host capability.
+
 The doctor integration checks require private signal receipts from the
 synthetic aria2 version probe. The unbounded writer must encounter a closed
 pipe and the stalled producer must receive TERM. An immediate tool failure can
