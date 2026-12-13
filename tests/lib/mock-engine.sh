@@ -185,7 +185,7 @@ assert_audio_input_reaches_ytdlp() {
 }
 
 test_mock_engine_audio_downloads() {
-    local aria2_arguments_text aria2_option arguments_text content_video_result
+    local aria2_option content_video_result
     local expected_directory expected_output_template ffprobe_argument_log
     local ffprobe_media_identity_log forbidden_audio_format
     local injection_marker malicious_url missing_target_result
@@ -233,11 +233,7 @@ test_mock_engine_audio_downloads() {
 
     arguments=()
     read_arguments "${MOCK_ARG_LOG}" arguments
-    arguments_text=$(printf '%s\n' "${arguments[@]}")
-    assert_text_not_contains "${arguments_text}" 'http://' \
-        'yt-dlp POST argv contains no HTTP URL'
-    assert_text_not_contains "${arguments_text}" 'https://' \
-        'yt-dlp POST argv contains no HTTPS URL'
+    assert_no_http_url_in_argv "${arguments[@]}"
     assert_array_contains arguments '--ignore-config' 'yt-dlp ignores user configuration'
     assert_array_contains arguments '--no-plugin-dirs' 'yt-dlp clears plugin directories'
     assert_array_contains arguments '--no-update' 'yt-dlp cannot self-update'
@@ -263,6 +259,7 @@ test_mock_engine_audio_downloads() {
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" aria2_arguments
+    assert_no_http_url_in_argv "${aria2_arguments[@]}"
 
     assert_array_contains_prefix aria2_arguments '--input-file=' \
         'private aria2 input-file argument'
@@ -279,11 +276,6 @@ test_mock_engine_audio_downloads() {
     assert_array_contains aria2_arguments '--stderr=false' \
         'machine-progress aria2 progress remains on stdout'
 
-    aria2_arguments_text=$(printf '%s\n' "${aria2_arguments[@]}")
-    assert_text_not_contains "${aria2_arguments_text}" 'http://' \
-        'aria2 argv contains no HTTP URL'
-    assert_text_not_contains "${aria2_arguments_text}" 'https://' \
-        'aria2 argv contains no HTTPS URL'
     assert_array_not_contains arguments '--machine-progress' \
         'internal wrapper option isolation'
     for forbidden_audio_format in mp3 m4a opus; do

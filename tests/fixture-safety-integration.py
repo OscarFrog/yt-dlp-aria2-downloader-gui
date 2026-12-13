@@ -996,6 +996,33 @@ fi
                     else:
                         self.assertEqual(result.stderr, b'')
 
+    def test_mock_http_guard_checks_each_argument_without_echoing_it(self):
+        """Check argument boundaries, raw bytes and the complete refusal diagnostic."""
+        body = r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+declare -a captured=()
+read_arguments "${CAPTURE}" captured
+assert_no_http_url_in_argv "${captured[@]}"
+printf 'accepted %s\n' "$LC_ALL"
+"""
+        capture = self.base / 'http-arguments'
+        refusal = b'FAIL: HTTP(S) URL in private transfer arguments.\n'
+        for label, records, diagnostic in (
+            ('separate', b'http\0s://\0\0--http-proxy=none\0', b''),
+            ('lowercase', b'https://private.invalid/\0', refusal),
+            ('uppercase', b'--url=HTTP://private.invalid/\0', refusal),
+            ('mixed', b'\0line\n\xffhTtPs://private.invalid/\0', refusal),
+        ):
+            with self.subTest(case=label):
+                capture.write_bytes(records)
+                result = self.shell(
+                    body, env={'CAPTURE': str(capture), 'LC_ALL': 'C.UTF-8'}, text=False,
+                )
+                self.assertEqual(result.returncode, 1 if diagnostic else 0)
+                self.assertEqual(result.stdout, b'' if diagnostic else b'accepted C.UTF-8\n')
+                self.assertEqual(result.stderr, diagnostic)
+
     def test_mock_hls_remux_uses_the_effective_output_codec(self):
         script = """
 set -eu

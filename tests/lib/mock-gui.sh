@@ -20,7 +20,7 @@ declare -g \
 # invocation remains under the entry point's options, traps and group dispatch.
 
 test_mock_gui_aria_progress() {
-    local aria_unknown_capture gui_aria2_arguments_text gui_url_seen_log
+    local aria_unknown_capture gui_url_seen_log
     local trimmed_gui_url post_argument status=0
     local -a gui_arguments gui_aria2_arguments
 
@@ -94,6 +94,7 @@ PY_GUI_FAILURE
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     gui_aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" gui_aria2_arguments
+    assert_no_http_url_in_argv "${gui_aria2_arguments[@]}"
 
     assert_array_contains_prefix gui_aria2_arguments '--input-file=' \
         'GUI private aria2 input-file argument'
@@ -106,11 +107,6 @@ PY_GUI_FAILURE
     assert_array_contains gui_aria2_arguments '--stderr=false' \
         'GUI aria2 progress remains on stdout'
 
-    gui_aria2_arguments_text=$(printf '%s\n' "${gui_aria2_arguments[@]}")
-    assert_text_not_contains "${gui_aria2_arguments_text}" 'http://' \
-        'GUI aria2 argv contains no HTTP URL'
-    assert_text_not_contains "${gui_aria2_arguments_text}" 'https://' \
-        'GUI aria2 argv contains no HTTPS URL'
     # The mock stores the last POST argv. Its receipt must be exactly one complete record.
     cmp -s -- "${MOCK_POST_CALL_LOG}" - <<<'call' || {
         status=$?

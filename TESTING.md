@@ -1376,6 +1376,12 @@ any of these four steps stops the double with status 74. The caller also
 checks the argument vector, all eleven acknowledgement fields, the absence
 of transport activity and the removal of the private session.
 
+For the audio engine POST and the engine and GUI aria2 captures, check each
+recorded argument for HTTP and HTTPS prefixes anywhere in its bytes, in any
+ASCII letter case. A match fails with a fixed message that omits the argument
+vector. These checks cover the captured calls only, including the last
+recorded aria2 transfer. They do not sample every process.
+
 The yt-dlp option assertions read the NUL-delimited arguments from the capture
 selected by each scenario. The PLAN capture supplies the output template.
 The POST capture supplies the admitted replay filename. The reader accounts for option

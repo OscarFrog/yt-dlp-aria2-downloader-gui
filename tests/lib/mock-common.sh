@@ -121,6 +121,22 @@ read_arguments() {
         || fail "Incomplete argument log: ${file}"
 }
 
+# Inspect each captured word as bytes. Never echo a rejected transfer argument.
+assert_no_http_url_in_argv() {
+    (($# > 0)) || test_error 'Cannot inspect an empty transfer argument vector.'
+    local LC_ALL=C
+    local argument
+
+    for argument in "$@"; do
+        case ${argument} in
+            *[Hh][Tt][Tt][Pp]://* | *[Hh][Tt][Tt][Pp][Ss]://*)
+                fail 'HTTP(S) URL in private transfer arguments.'
+                ;;
+            *) continue ;;
+        esac
+    done
+}
+
 assert_array_contains() {
     local array_name=$1
     local expected=$2
