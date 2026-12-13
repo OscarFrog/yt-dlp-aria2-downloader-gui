@@ -823,6 +823,13 @@ RPM runtime requirements intact. Use the existing hash-pinned Ruff requirement
 and the existing Fedora ty check. Keep these official results separate from
 the broader audit.
 
+For cross-file checks such as Vulture and Pylint similarity, reuse the
+baseline file list, including unchanged consumers. A smaller selection can
+hide duplicates or make referenced attributes look unused. Compare findings
+by rule, symbol and source context after accounting for moves. If inputs or
+settings differ, label the result separately and repeat only the affected
+comparison on matching inputs. See [Verify review improvements](#verify-review-improvements).
+
 | Tool | Evidence to collect |
 | --- | --- |
 | Ruff | Run the [official pinned check](#reproducible-python-static-analysis) over the complete inventory. In a separate pass, select relevant bug, import, modernization, simplification, security and performance rules and record the selection. Use `ruff format --check` to establish the baseline. For formatting changes, run `ruff format` on the intended files, review the diff and repeat the check. Review automated fixes individually. |
