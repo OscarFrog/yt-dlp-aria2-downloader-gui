@@ -158,6 +158,7 @@ PYTHON_FILES=(
     scripts/ci-validation-diagnostics.py
     scripts/review-contracts.py
     scripts/review-index.py
+    scripts/review-evidence.py
     scripts/review-bash.py
     scripts/review-rust.py
     scripts/verify-source-archive.py

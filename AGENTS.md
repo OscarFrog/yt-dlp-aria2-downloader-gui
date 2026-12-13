@@ -146,7 +146,12 @@ evidence. For a small edit the diff and its focused check usually suffice.
   directory. Share conclusions and references in progress updates.
 - Select focused checks using the [task routing table](TESTING.md#codex-session-setup-and-task-routing).
   Reuse completed FULL groups and overlapping FAST checks under its evidence
-  rules. Before starting an expensive run, check for a matching run already
+  rules.
+  [Verify each evidence set once](TESTING.md#one-verification-pass-per-evidence-set).
+  Use the shared helpers for FULL reports and changed Bash call sites.
+  Match owners, operands and local guards, including equal-width edits.
+  Keep unresolved sites open and publish only complete results.
+  Before starting an expensive run, check for a matching run already
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
   [Size parallel work](TESTING.md#fast-feedback-timing-and-concurrency) from

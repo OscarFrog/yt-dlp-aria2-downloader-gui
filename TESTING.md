@@ -775,8 +775,8 @@ inspection refusal exits 65; discard its stdout. Confirm the selected and
 executed native parser tests independently when reviewing backend changes.
 
 Run the reader and both adapters together with `ContractRegisterTests`,
-`IncrementalSyntaxTests`, `BashSyntaxTests` and `RustSyntaxTests` in the
-same unittest entry point. Provision the pinned shfmt cache and frozen Rust
+`IncrementalSyntaxTests`, `ReviewEvidenceTests`, `BashSyntaxTests` and
+`RustSyntaxTests` in the same unittest entry point. Provision the pinned shfmt cache and frozen Rust
 build first. Set `REVIEW_RUST_PARSER` and `REVIEW_RUST_PARSER_SHA256` to the
 admitted build's path and digest for its real parser cases. Record any skip.
 For changes to the Rust collector, qualify its binary target from the same
@@ -1439,6 +1439,60 @@ most readable live output. A release additionally requires the real-tools,
 distribution packaging, external-version and real Zenity qualifications
 documented below. Real Zenity permits a complete manual or autonomous route;
 `--full` alone does not claim those environments.
+
+### One verification pass per evidence set
+
+Load `scripts/review-evidence.py` from the reviewed tools checkout in a
+trusted, isolated Python verifier. It uses only the standard library. The
+module refuses direct invocation with status 64. Never import code from
+untrusted evidence or pass credentials to the verifier.
+
+```python
+import runpy
+
+helpers = runpy.run_path(str(trusted_root / "scripts/review-evidence.py"))
+report = helpers["full_report"](
+    commit=head, tree=tree, lines=full_lines, tasks=expected_phases,
+    groups=expected_scenarios, validate=check_terminal,
+    actual=(receipt, session), controls=mutations,
+)
+```
+
+Bind the source hashes, modes, command, tool versions, environment and
+attempt first. Verify doctor, launcher status, final success, skips and
+cleanup separately. Supply the complete decoded log as lines without their
+terminators. Pin the task-to-phase mapping and ordered labels per mock group
+from the reviewed selection independently of that log. Each group needs its
+own `mock-<group>` integration task. The same label can belong to two groups.
+Reconcile selection changes before reuse. A conditional skip such as missing
+procfs child visibility for `delayed-pgid-publication` prevents a complete
+report. Retain the skip and its cause.
+
+The host's `check_terminal(*actual)` must return `None` on success and raise
+`ValueError(reason)` on refusal. Supply every planned negative control as
+`(unique_label, exact_reason, changed_arguments_tuple)`. Bind the same
+immutable, hashable session data to each check, varying only the intended
+fault. Two distinct labels cannot reuse the same mutation.
+Verify the returned control labels against the plan. Retain the summary,
+`events`, `groups` and `negative` together in one private JSON document only
+after all checks succeed. Reject a missing or partial document. Keep first
+failures, use a fresh pass on reopening and never infer a complete
+qualification from the log parser alone.
+
+For a [scan comparison](#compare-detailed-scans), also call
+`helpers["bash_pairs"](before["files"], after["files"], read_source)`
+on the two validated detailed receipts. The trusted callback receives
+`"before"` or `"after"` and the selected path. Return exact bytes from that
+snapshot. The helper loads only changed, comparable Bash pairs and releases
+each pair before the next. Pairs are zero-based site ordinals within the
+file, including distinct calls on one line. Review both open lists, added
+and removed files, dependency changes and outer conditions separately.
+An identical call can have a different guard at the same coordinates.
+A unique lexical pair helps locate a site. It grants no review credit.
+
+Run the focused checks with
+`python3 -B tests/ci-validation-integration.py ReviewEvidenceTests BashSyntaxTests`
+using the pinned shfmt cache described above.
 
 ## Fast feedback, timing and concurrency
 

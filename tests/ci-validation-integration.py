@@ -4587,6 +4587,94 @@ class ContractRegisterTests(unittest.TestCase):
                 self.assertIn(reason, refused.stderr)
 
 
+def load_review_evidence():
+    spec = importlib.util.spec_from_file_location(
+        "review_evidence", PROJECT / "scripts/review-evidence.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load the evidence verifier")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    return reader
+
+
+class ReviewEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = load_review_evidence()
+        self.log = [
+            "Runner event: phase=integration task=mock-a event=start monotonic_ms=2",
+            "Runner event: phase=integration task=mock-a event=complete monotonic_ms=4 status=0",
+            "Mock scenario: once", "Mock integration group passed: a.",
+        ]
+        self.calls = []
+
+    def validate(self, receipt):
+        self.calls.append(receipt)
+        if receipt != b"ok":
+            raise ValueError("wrong receipt")
+
+    def report(self, lines, controls=(("damaged", "wrong receipt", (b"bad",)),), *, group="a"):
+        return self.reader.full_report(
+            commit=HEAD, tree=TREE, lines=lines, tasks={"mock-a": "integration"},
+            groups={group: ["once"]}, validate=self.validate, actual=(b"ok",), controls=controls)
+
+    def test_one_iteration_keeps_all_four_views(self):
+        report = self.report(iter(self.log))
+        self.assertEqual(self.calls, [b"ok", b"bad"])
+        self.assertEqual(report, {
+            "commit": HEAD, "tree": TREE, "mock_runs": 1, "mock_labels": 1,
+            "first_to_last_ms": 2, "tasks": 1, "negative": ["damaged"],
+            "events": [{"phase": "integration", "task": "mock-a", "start": 2, "end": 4,
+                        "status": 0}],
+            "groups": [{"group": "a", "label": "once", "commit": HEAD, "index": 0}],
+        })
+
+    def test_incomplete_or_substituted_evidence_is_refused(self):
+        start, end, label, group = self.log
+        for log, reason in [
+            (["Runner event: malformed"], "malformed runner event"),
+            ([start, end, label + " (skipped: unavailable)", group], "invalid mock label"),
+            ([start, label, group], "incomplete runner tasks"),
+            ([start, start, end, label, group], "invalid task start"),
+            ([start, end, end, label, group], "invalid task completion"),
+            ([start, end[:-1] + "1", label, group], "invalid task completion"),
+            ([start, end.replace("=4 ", "=1 "), label, group], "invalid task completion"),
+            ([start, end.replace("mock-a", "mock-b"), label, group], "unexpected task or phase"),
+            ([start, end, label, label, group], "invalid mock group"),
+            ([start, end, "Mock scenario: other", group], "mock selection mismatch"),
+            ([start, end, label], "mock selection mismatch"),
+        ]:
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                self.report(log)
+        with self.assertRaisesRegex(ValueError, "^mock selection mismatch$"):
+            self.report([start, end, label, "Mock integration group passed: b."], group="b")
+        self.assertEqual(self.calls, [])
+
+    def test_control_must_change_input_and_reach_the_exact_error(self):
+        for controls, reason, expected in [
+            ([], "no negative controls", [b"ok"]),
+            ([("fake", "wrong receipt", (b"ok",))], "invalid negative control", [b"ok"]),
+            ([("first", "wrong receipt", (b"bad",)), ("second", "wrong receipt", (b"bad",))],
+             "invalid negative control", [b"ok", b"bad"]),
+            ([("other", "unrelated", (b"bad",))], "wrong receipt", [b"ok", b"bad"]),
+        ]:
+            self.calls.clear()
+            with self.subTest(controls=controls):
+                with self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                    self.report(self.log, controls)
+                self.assertEqual(self.calls, expected)
+        with patch.object(self, "validate", return_value=None) as accepted:
+            with self.assertRaisesRegex(ValueError, "^negative control accepted$"):
+                self.report(self.log)
+            self.assertEqual(accepted.call_count, 2)
+
+    def test_library_never_succeeds_as_an_obsolete_command(self):
+        result = subprocess.run(
+            [sys.executable, "-IB", self.reader.__file__, "groups"],
+            capture_output=True, check=False, timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (64, b""))
+        self.assertEqual(result.stderr, b"Import this library from the trusted evidence verifier.\n")
+
+
 class BashSyntaxTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -4615,6 +4703,53 @@ class BashSyntaxTests(unittest.TestCase):
         except FileNotFoundError:
             self.skipTest("Pinned shfmt is absent from the managed cache")
         return parser
+
+    def test_only_read_changed_bash_and_reopen_equal_width_guard_replacement(self):
+        """Check exact ordinals on the same line, repeated calls and a changed owner."""
+        parser = self.cached_parser()
+        first = (b"g() { test -f x || fail 'same'; }\n"
+                 b"f() { ping; pong; }\n"
+                 b"k() { test -r x || fail 'same'; }\n"
+                 b"h() { same; same; }\n"
+                 b"old() { run; }\n"
+                 b"p() { show old; }\n")
+        second = (first.replace(b"-f x", b"-d x").replace(b"f() {", b"# header\nf() {")
+                  .replace(b"ping; pong", b"pong; ping")
+                  .replace(b"old()", b"new()").replace(b"show old", b"show new"))
+        sources = {"before": first, "after": second}
+        (self.root / "fixed.sh").write_bytes(b"untouched\n")
+        cases = []
+        for raw in sources.values():
+            (self.root / "changed.sh").write_bytes(raw)
+            result = self.cli("changed.sh", "fixed.sh", shfmt=parser)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+            cases.append(json.loads(result.stdout)["files"])
+
+        calls = []
+
+        def read(side, name):
+            calls.append((side, name))
+            return sources[side]
+
+        reader = load_review_evidence()
+        result = reader.bash_pairs(*cases, read)
+        self.assertEqual(calls, [("before", "changed.sh"), ("after", "changed.sh")])
+        self.assertEqual(result, {"changed.sh": {
+            "pairs": [[2, 3], [3, 2], [4, 4], [5, 5]],
+            "open_before": [0, 1, 6, 7, 8, 9], "open_after": [0, 1, 6, 7, 8, 9],
+        }})
+        changed = cases[1]["changed.sh"]
+        with patch.dict(changed, collector_sha256="0" * 64):
+            reopened = reader.bash_pairs(*cases, read)["changed.sh"]
+            self.assertEqual(reopened, {
+                "pairs": [], "open_before": list(range(10)), "open_after": list(range(10)),
+            })
+        with patch.dict(cases[1]["fixed.sh"], records_sha256="0" * 64):
+            with self.assertRaisesRegex(ValueError, "^conflicting scans for identical inputs$"):
+                reader.bash_pairs(*cases, read)
+        sources["after"] = first
+        with self.assertRaisesRegex(ValueError, "^Bash source mismatch$"):
+            reader.bash_pairs(*cases, read)
 
     def test_index_keeps_a_quoted_carriage_return_on_its_shell_line(self):
         """shfmt counts newlines, even when a quoted operand contains a raw CR."""
