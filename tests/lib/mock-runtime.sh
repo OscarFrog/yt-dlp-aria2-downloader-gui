@@ -166,8 +166,8 @@ PY_PLAN_REDACTION
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${invalid_probe_result}" \
         -- 'https://example.com/watch?v=invalid-probe'
-    [[ ! -e ${invalid_probe_result} ]] \
-        || fail 'A result file was published after FFprobe validation failed.'
+    assert_mock_result_absent "${invalid_probe_result}" \
+        'A result file was published after FFprobe validation failed.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media file failed FFprobe validation' \
         'FFprobe failure diagnostic'
@@ -189,8 +189,8 @@ PY_PLAN_REDACTION
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${timeout_probe_result}" \
         -- 'https://example.com/watch?v=timeout-probe'
-    [[ ! -e ${timeout_probe_result} ]] \
-        || fail 'A result file was published after an FFprobe timeout.'
+    assert_mock_result_absent "${timeout_probe_result}" \
+        'A result file was published after an FFprobe timeout.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
         'FFprobe timeout bounded reason'
@@ -207,8 +207,8 @@ PY_PLAN_REDACTION
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${escalated_timeout_probe_result}" \
         -- 'https://example.com/watch?v=escalated-timeout-probe'
-    [[ ! -e ${escalated_timeout_probe_result} ]] \
-        || fail 'A result file was published after an escalated FFprobe timeout.'
+    assert_mock_result_absent "${escalated_timeout_probe_result}" \
+        'A result file was published after an escalated FFprobe timeout.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
         'FFprobe escalated-timeout bounded reason'
@@ -601,6 +601,7 @@ test_mock_runtime_version_overflow() {
 
 test_mock_runtime_media_validation() {
     local truncated_tail_result valid_tail_skew_result
+    local tail_media="${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'ffprobe-valid-av-tail-skew'
     valid_tail_skew_result="${TEST_ROOT}/valid-tail-skew-result.txt"
@@ -616,8 +617,12 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${valid_tail_skew_result}" \
         -- 'https://example.com/watch?v=valid-av-tail-skew'
-    [[ -s ${valid_tail_skew_result} ]] \
-        || fail 'Valid A/V tail-skew media did not publish a result file.'
+    [[ ! -L ${valid_tail_skew_result} ]] \
+        || fail 'The A/V tail-skew result record is a symbolic link.'
+    assert_mock_result_path "${valid_tail_skew_result}" \
+        "${tail_media}" 'A/V tail-skew result'
+    [[ -f ${tail_media} && ! -L ${tail_media} && -s ${tail_media} ]] \
+        || fail 'The A/V tail-skew result did not name nonempty regular media.'
     rm -f -- "${valid_tail_skew_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm"
 
@@ -633,8 +638,8 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${truncated_tail_result}" \
         -- 'https://example.com/watch?v=truncated-tail'
-    [[ ! -e ${truncated_tail_result} ]] \
-        || fail 'Tail-truncated media published a result file.'
+    assert_mock_result_absent "${truncated_tail_result}" \
+        'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media file failed FFprobe validation' \
         'tail-truncation validation diagnostic'
