@@ -271,6 +271,90 @@ Explicit returns, raises and yields have positions. Implicit exits, exceptions
 from callees, dynamic dispatch, shell fragments in strings and runtime values
 require separate evidence.
 
+### Look up functions and calls
+
+For repeated queries, use one disposable SQLite index per reviewed selection.
+Keep the original [detailed scan](#incremental-source-review), registers,
+decisions and logs private. The index stores pointers and search labels. It
+does not replace those records or establish a target, binding, execution or
+review verdict. A single lookup may be cheaper directly in the source.
+
+Work in a stable checkout using Fedora Python with SQLite serialization.
+Verify the commit and tree with the tracked Git inspection helper and record
+the working changes, tool and parser identities. Supply full IDs in
+`commit` and `tree`. They are caller assertions, not a Git inspection by the
+reader. Use an independently recorded `scan_digest` for the successful
+`scan --details` output at `scan`. Use a fresh private directory at
+`evidence` outside the checkout. Run this Bash example in a subshell
+so the file creation settings apply only to the review.
+
+```bash
+(
+    set -euo pipefail
+    set -C
+    umask 077
+    reader=scripts/review-index.py
+    index="$evidence/review.sqlite"
+    context=(--commit "$commit" --tree "$tree" --baseline-sha256 "$scan_digest")
+    # Optional, repeat in the same order on both commands:
+    # context+=(--notes "$notes" "$notes_digest")
+    python3 -IB "$reader" index "${context[@]}" --baseline "$scan" > "$index"
+    digest=$(sha256sum < "$index")
+    digest=${digest%% *}
+    printf 'Private index SHA-256 %s\n' "$digest"
+    python3 -IB "$reader" lookup "${context[@]}" --index "$index" --sha256 "$digest" -- \
+        check_records assert_invalid_timestamp @indirect @unowned
+)
+```
+
+Save that digest with the build receipt. Reuse it for later calls instead of
+trusting a new hash of the file just before reading it. Keep the same source
+selection and verified tool. The reader checks the image digest, context,
+reader and driver bytes, every selected source digest and every supplied
+ledger digest before returning results. Use a pre-reviewed, stable pair of
+scripts. The reader loads the adjacent `scripts/review-contracts.py` as
+trusted code before checking the index. It does not import from the inspected
+directory. A driver load error stops startup. A stale input rejects the
+lookup with code 65 and no result. Changing only the reader requires a fresh
+index but leaves the collector fingerprint intact. Reuse an existing scan
+only while its collector, inputs and assumptions still match. When a
+reviewed file changes, refresh the scan incrementally before rebuilding
+the index. The scan digest identifies the original receipt.
+Verify it again when opening the receipt to interpret pointers. Never accept
+an image from a failed or interrupted build. After a mismatch preserve both
+attempts, reconcile the source and dependency changes, then use a new file.
+
+Optional UTF-8 JSONL files contain one object per line. Each must have a
+nonempty string `id` unique across the ledgers, `file` from the selection,
+its source `sha256`, a one-based `line` in that file and the matching
+`commit` and `tree`. Optional `name`, `owner` and `target` strings add search
+labels. These rows remain separate from the queue decision format. Keep older
+or unresolved notes outside the index until their identity is reconciled.
+Use up to 32 files of at most 32 MiB each. The database and scan each have
+a 128 MiB limit. Split oversized selections and check cross-batch callers.
+
+Batch up to 256 distinct labels. `matches` groups reference numbers by label
+and role. `declaration` includes homonyms. `owned` includes lexical calls,
+exits and boundaries. `possible_target` is a spelling candidate. `note`
+points into a ledger. A selected path also gives its complete `file` group.
+In `references`, each number maps to
+`[path index, section, ordinal, source line]`. Use zero-based indices for
+`paths`, the section array in the original scan, or the JSONL line in
+`notes:N` (N is the zero-based ledger number). Source lines start at one.
+Python offsets follow the decoded UTF-8 representation used by the AST,
+including removal of an initial UTF-8 signature. Bash and Rust count LF
+in the original bytes. Reference numbers are local to the image.
+Deduplicate by reference within that image and retain original IDs across
+revisions.
+
+Check `@indirect` for computed, complex or oversized callees and `@unowned`
+for records without a lexical owner. For older Python scans a dynamic
+boundary can inherit the owner of a single call at the identical span.
+Search exact names and relevant paths too. Qualification, aliases, imports,
+callbacks, implicit exits, embedded code and language-specific syntax can
+defeat name matching. Check the original file inventory and follow the
+[improvement checks](#verify-review-improvements) before transferring credit.
+
 ### Prioritize pending call sites
 
 The tracked collectors run on a fresh checkout. Start with the

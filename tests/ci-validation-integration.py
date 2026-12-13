@@ -4353,6 +4353,33 @@ class BashSyntaxTests(unittest.TestCase):
             self.skipTest("Pinned shfmt is absent from the managed cache")
         return parser
 
+    def test_index_keeps_a_quoted_carriage_return_on_its_shell_line(self):
+        """shfmt counts newlines, even when a quoted operand contains a raw CR."""
+        source = self.root / "quoted.sh"
+        source.write_bytes(b"printf 'a\rb'\nsecond_command\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        records = json.loads(scan.stdout)["files"][source.name]["records"]
+        self.assertEqual([s["callee"] for s in records["sites"]], [[1, 0, 1, 6], [2, 0, 2, 14]])
+        snapshot = self.root / "scan"
+        snapshot.write_bytes(scan.stdout)
+        reader = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py")]
+        context = ["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
+                   hashlib.sha256(scan.stdout).hexdigest()]
+        result = subprocess.run([*reader, "index", *context, "--baseline", str(snapshot)],
+                                cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = self.root / "index"
+        index.write_bytes(result.stdout)
+        lookup = subprocess.run([*reader, "lookup", *context, "--index", str(index),
+                                 "--sha256", hashlib.sha256(result.stdout).hexdigest(),
+                                 "--", "second_command"],
+                                cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual(lookup.returncode, 0, lookup.stderr)
+        report = json.loads(lookup.stdout)
+        ref, = report["matches"]["second_command"]["possible_target"]
+        self.assertEqual(report["references"][str(ref)], [0, "sites", 1, 2])
+
     def test_pinned_cli_preserves_words_scopes_exits_and_boundaries(self):
         parser = self.cached_parser()
         source = (
@@ -4572,6 +4599,207 @@ class IncrementalSyntaxTests(unittest.TestCase):
             return None
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         return json.loads(result.stdout)
+
+    def index_command(self, action, *options, error=None):
+        """Use the real CLI and require refusal before any bytes reach stdout."""
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), action,
+                   "--commit", HEAD, "--tree", TREE, "--baseline-sha256",
+                   hashlib.sha256(self.baseline.read_bytes()).hexdigest()]
+        if action == "index":
+            command.extend(["--baseline", str(self.baseline)])
+        result = subprocess.run([*command, *options], cwd=self.root, capture_output=True,
+                                check=False, timeout=15)
+        if error is not None:
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+            self.assertIn(error, result.stderr)
+            return None
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        return result.stdout
+
+    def test_index_preserves_homonyms_exit_owners_and_private_note_pointers(self):
+        """Retrieve the same occurrences by file, callee and lexical owner without merging names."""
+        source = self.root / "a.py"
+        source.write_bytes("class A:\r\n    def été(self):\r\n        return (self\r\n"
+                           "                .été())\r\nA().été()\r\n".encode("utf-8"))
+        (self.root / "b.py").write_bytes("def été(): raise ValueError()\n".encode("utf-8"))
+        scan = self.scan(self.root, "b.py", "a.py")
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        note = {"file": "a.py", "line": 2, "commit": HEAD, "tree": TREE,
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "id": "prior-1", "name": "été", "comments": "never export this"}
+        data = (json.dumps(note) + "\n").encode("ascii")
+        ledger = self.root / "notes"
+        ledger.write_bytes(data)
+        notes = ("--notes", str(ledger), hashlib.sha256(data).hexdigest())
+        image = self.index_command("index", *notes)
+        path = self.root / "map"
+        path.write_bytes(image)
+        args = ("--index", str(path), "--sha256", hashlib.sha256(image).hexdigest())
+        output = self.index_command("lookup", *args, *notes, "--",
+                                    "été", "prior-1", "a.py", "b.py", "absent", "@unowned")
+        self.assertNotIn(b"never export this", output)
+        report = json.loads(output)
+        self.assertEqual(report["evidence"], "lookup-only")
+        self.assertEqual(report["paths"], ["a.py", "b.py"])
+        matches, refs = report["matches"], report["references"]
+        self.assertEqual(matches["absent"], {})
+        self.assertEqual(matches["prior-1"]["note"], matches["été"]["note"])
+        self.assertEqual(len(matches["prior-1"]["note"]), 1)
+        self.assertEqual(refs[str(matches["prior-1"]["note"][0])], [0, "notes:0", 0, 2])
+        self.assertEqual(len(matches["été"]["declaration"]), 2)
+        self.assertCountEqual([refs[str(i)][3] for i in matches["été"]["possible_target"]], [3, 5])
+        self.assertCountEqual([refs[str(i)][1] for i in matches["été"]["owned"]],
+                              ["exits", "exits", "sites", "sites"])
+        self.assertEqual(len(matches["@unowned"]["owned"]), 2)
+        self.assert_index_inventory(scan, report)
+        self.index_command("lookup", *args, "été", error=b"index context mismatch")
+        self.index_command("lookup", *args, *notes, "été", "été", error=b"distinct nonempty")
+        ledger.write_bytes(data + b"\n")
+        self.index_command("lookup", *args, *notes, "été", error=b"note digest mismatch")
+        ledger.write_bytes(data)
+        path.write_bytes(image[:-1])
+        self.index_command("lookup", *args, *notes, "été", error=b"index digest mismatch")
+        path.write_bytes(image)
+        source.write_bytes(source.read_bytes().replace(b"self", b"else"))
+        self.index_command("lookup", *args, *notes, "été", error=b"stale index source")
+        self.index_command("index", *notes, error=b"stale index source")
+
+    def assert_index_inventory(self, scan, report):
+        """Check both directions including the single note on the first source."""
+        matches, refs = report["matches"], report["references"]
+        all_refs = []
+        for pos, name in enumerate(report["paths"]):
+            expected = [[pos, part, index, row["span"][0]]
+                        for part in ("declarations", "sites", "exits", "boundaries")
+                        for index, row in enumerate(scan["files"][name]["records"][part])]
+            if pos == 0:
+                expected.append([0, "notes:0", 0, 2])
+            self.assertCountEqual([refs[str(i)] for i in matches[name]["file"]], expected)
+            all_refs.extend(matches[name]["file"])
+        self.assertCountEqual(list(map(int, refs)), all_refs)
+
+    def test_index_rejects_late_invalid_note_without_partial_image(self):
+        """One valid row must never hide a bad final ID, location or source."""
+        source = self.root / "note.py"
+        source.write_bytes(b"def f(): pass\n")
+        scan = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        ledger = self.root / "notes"
+        note = {"id": "first", "file": source.name, "line": 1, "commit": HEAD, "tree": TREE,
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        for fields, error in (
+                ({"id": "first"}, b"duplicate note identity"), ({"line": 2}, b"note source line"),
+                ({"line": True}, b"note source line"), ({"commit": BASE}, b"note source identity"),
+                ({"sha256": "0" * 64}, b"note source identity"), ({"owner": 42}, b"note label")):
+            with self.subTest(fields=fields):
+                last = {**note, "id": "last", **fields}
+                data = (json.dumps(note) + "\n" + json.dumps(last)).encode("ascii")
+                ledger.write_bytes(data)
+                digest = hashlib.sha256(data).hexdigest()
+                self.index_command("index", "--notes", str(ledger), digest, error=error)
+        for tail, error in ((b'{"id":"a","id":"b"}', b"duplicate key"),
+                            (b'{"value":NaN}', b"invalid numeric value"),
+                            (b'{"id":', b"cannot read or export")):
+            with self.subTest(tail=tail):
+                data = json.dumps(note).encode("ascii") + b"\n" + tail
+                ledger.write_bytes(data)
+                digest = hashlib.sha256(data).hexdigest()
+                self.index_command("index", "--notes", str(ledger), digest, error=error)
+
+    def test_index_keeps_python_dynamic_boundaries_with_the_lexical_caller(self):
+        """An indirect invocation and the lookup that supplies it belong to the method."""
+        path = self.root / "dispatch.py"
+        path.write_bytes("def caller(obj, key): return getattr(obj, key)()\r".encode("utf-8-sig"))
+        scan = self.scan(self.root, path.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        report = json.loads(self.index_command(
+            "lookup", "--index", str(index), "--sha256", hashlib.sha256(image).hexdigest(),
+            "--", "caller", "getattr", "@indirect", "@unowned",
+        ))
+        owned = report["matches"]["caller"]["owned"]
+        self.assertCountEqual([report["references"][str(i)][1] for i in owned],
+                              ["sites", "sites", "exits", "boundaries"])
+        self.assertEqual(len(report["matches"]["getattr"].get("possible_target", [])), 1)
+        self.assertEqual(len(report["matches"]["@indirect"]["possible_target"]), 1)
+        self.assertEqual(report["matches"]["@unowned"], {})
+
+    def test_lookup_respects_shell_paths_and_rust_generic_calls(self):
+        """A shell path has no method suffix. A Rust type argument can hide a callee."""
+        spec = importlib.util.spec_from_file_location(
+            "reader", PROJECT / "scripts/review-index.py",
+        )
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the review reader")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        for word, literal, expected in ((b"./task.sh", "./task.sh", {"./task.sh"}),
+                                        (b'"$tool"', None, {"@indirect"})):
+            with self.subTest(word=word):
+                site = {"callee": [1, 0, 1, len(word)], "command": {
+                    "kind": "literal" if literal else "unresolved", "literal": literal}}
+                self.assertEqual(reader.index_labels("bash", [word], site), expected)
+        for spelling, expected in (
+                ("module::checked::<Row>", "checked"),
+                ("confirm_leaf_member::<()>", "confirm_leaf_member"),
+                ("Vec::<T>::new", "new")):
+            with self.subTest(spelling=spelling):
+                site = {"callee": [1, 0, 1, len(spelling)]}
+                self.assertEqual(reader.index_labels("rust", [spelling.encode("ascii")], site),
+                                 {spelling, expected, "@indirect"})
+
+    def test_reader_change_reopens_index_without_reparsing_sources(self):
+        """A reader-only edit must invalidate pointers while preserving the original scan."""
+        source = self.root / "t.py"
+        source.write_bytes(b"def f(): return 1\n")
+        scan = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        tools = self.root / "tools"
+        tools.mkdir()
+        reader = tools / "review-index.py"
+        driver = tools / "review-contracts.py"
+        for path in (reader, driver):
+            shutil.copyfile(PROJECT / "scripts" / path.name, path)
+        (self.root / driver.name).write_bytes(b"raise RuntimeError('wrong driver')\n")
+        command = [sys.executable, "-IB", str(reader), "lookup", "--index", str(index),
+                   "--sha256", hashlib.sha256(image).hexdigest(), "--commit", HEAD, "--tree", TREE,
+                   "--baseline-sha256", hashlib.sha256(self.baseline.read_bytes()).hexdigest(),
+                   "--", "f"]
+        before = subprocess.run(
+            command, cwd=self.root, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(len(json.loads(before.stdout)["matches"]["f"]["declaration"]), 1)
+        with reader.open("ab") as stream:
+            stream.write(b"\n# Reader revision\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (65, b""))
+        self.assertIn(b"index context mismatch", after.stderr)
+        resumed = subprocess.run(
+            [sys.executable, "-IB", str(driver), "scan", "--details", "--baseline",
+             str(self.baseline), "--baseline-sha256",
+             hashlib.sha256(self.baseline.read_bytes()).hexdigest(), "--", source.name],
+            cwd=self.root, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        reused = json.loads(resumed.stdout)
+        self.assertEqual((reused["parsed"], reused["reused"]), (0, 1))
+        self.assertEqual(reused["files"], scan["files"])
+        shutil.copyfile(PROJECT / "scripts" / reader.name, reader)
+        with driver.open("ab") as stream:
+            stream.write(b"\n# Collector revision\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (65, b""))
+        self.assertIn(b"index context mismatch", after.stderr)
+        driver.write_bytes(b"# No collector interfaces\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (1, b""))
+        self.assertEqual(after.stderr, b"Error: cannot load the reviewed contract driver.\n")
 
     def test_two_source_trees_incremental_matches_full_and_reopens_dependencies(self):
         first = self.root / "first"

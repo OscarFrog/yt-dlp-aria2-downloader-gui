@@ -77,6 +77,15 @@ evidence. For a small edit the diff and its focused check usually suffice.
   to each site it covers. For repeated calls, review the common contract once
   and record each site's arguments, result handling and exceptions. Keep body
   review, argument binding, behavior and observed execution distinct.
+- For repeated lookups in any review, build or reuse the
+  [private contract index](TESTING.md#look-up-functions-and-calls) with
+  `scripts/review-index.py` from the verified detailed scan. Batch names,
+  caller IDs and note IDs. Resolve
+  pointers against the original records before crediting a contract. Check
+  homonyms, dynamic calls, exits, unowned records and embedded code separately.
+  Keep the index outside Git. If it is stale or unavailable, use the complete
+  records, document the gap and rebuild before relying on indexed results.
+  A missing hit never proves that an entry point or caller is absent.
 - Work in bounded batches. Within the assigned scope, prioritize shared
   functions with many open callers and failures that affect test verdicts.
   Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)

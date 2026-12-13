@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: MIT
+"""yt-dlp-aria2-downloader-gui: scripts/review-index.py.
+
+Index and locate private review records without changing the scan collector.
+Only the reviewed sibling driver supplies syntax and receipt validation.
+"""
+
+import argparse
+from collections.abc import Callable
+from contextlib import closing
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import sys
+import tokenize
+from typing import NamedTuple
+
+
+class ContractReader(NamedTuple):
+    """Only these interfaces are shared with the separately fingerprinted collector."""
+
+    RegisterError: type[ValueError]
+    SECTIONS: tuple[str, ...]
+    baseline_records: Callable[[Path, str], dict]
+    check_paths: Callable[[list[str]], None]
+    digest_bytes: Callable[[bytes], str]
+    distinct_keys: Callable[[list[tuple]], dict]
+    finite_number: Callable[[str], float]
+    read_regular: Callable[[Path, int], bytes]
+
+
+def load_driver():
+    """Load the adjacent trusted source bytes, independently of the inspected directory."""
+    path = Path(__file__).resolve().with_name("review-contracts.py")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("invalid review driver")
+        code = stream.read(1024 * 1024 + 1)
+    if len(code) > 1024 * 1024:
+        raise ValueError("oversized review driver")
+    # Execute only the reviewed sibling bytes that contribute to the receipt.
+    # Import lookup or a bytecode cache could otherwise select different code.
+    namespace: dict = {"__name__": "review_contracts", "__file__": str(path)}
+    exec(compile(code, str(path), "exec"), namespace)
+    if not all(name in namespace for name in ContractReader._fields):
+        raise ValueError("incomplete review driver")
+    api = ContractReader(**{key: namespace[key] for key in ContractReader._fields})
+    return api, hashlib.sha256(code).hexdigest()
+
+
+try:
+    contracts, DRIVER_DIGEST = load_driver()
+except (OSError, ValueError, SyntaxError):
+    sys.exit("Error: cannot load the reviewed contract driver.")
+
+
+def current_source(name, expected):
+    """Match the opened source to the reviewed bytes before using its offsets."""
+    path = Path(name)
+    if path.resolve() != Path.cwd() / path:
+        raise contracts.RegisterError("expected a regular source inside the checkout")
+    source = contracts.read_regular(path, 16 * 1024 * 1024)
+    if contracts.digest_bytes(source) != expected:
+        raise contracts.RegisterError("stale index source")
+    return source
+
+
+def index_labels(language, lines, site):
+    """Use byte offsets. A name match is only a possible incoming call."""
+    start, left, end, right = site["callee"]
+    if end > len(lines) or left > len(lines[start - 1]) or right > len(lines[end - 1]):
+        raise contracts.RegisterError("callee outside indexed source")
+    if language == "bash":
+        word = site["command"]
+        if word["kind"] == "literal" and isinstance(word["literal"], str) and word["literal"]:
+            return {word["literal"]}
+        return {"@indirect"}
+    # Keep method suffixes across physical lines. A computed receiver still
+    # needs manual dispatch review. Bound the text extracted from nested calls.
+    if end - start > 12:
+        return {"@indirect"}
+    pieces = lines[start - 1:end]
+    pieces[-1] = pieces[-1][:right]
+    pieces[0] = pieces[0][left:]
+    if sum(map(len, pieces)) > 512:
+        return {"@indirect"}
+    return qualified_labels(language, b"\n".join(pieces).decode("utf-8"))
+
+
+def qualified_labels(language, spelling):
+    """Keep the original expression and any candidate method name together."""
+    separator = "." if language == "python" else "::"
+    parts = [part.strip() for part in spelling.split(separator)]
+    labels = {spelling}
+    if parts[-1].isidentifier():
+        labels.add(parts[-1])
+    elif language == "rust":
+        # A terminal turbofish belongs to the function, whereas in
+        # Vec::<T>::new the callable is the final path segment.
+        generic = re.fullmatch(r"((?:\w+::)*\w+)\s*::\s*<.*>", spelling.strip(), re.DOTALL)
+        if generic:
+            labels.add(generic[1].rsplit("::", 1)[-1])
+    if not all(part.isidentifier() for part in parts):
+        labels.add("@indirect")
+    return labels
+
+
+def syntax_references(row, lines):
+    """Point to every lexical record by section and zero-based ordinal."""
+    records = row["records"]
+    owners = {item["id"]: item["name"] for item in records["declarations"]}
+    # Older Python scans carry ownership on the call but not its dynamic
+    # boundary. Only an exact, unique call span can supply that missing link.
+    calls = {}
+    if row["language"] == "python":
+        for site in records["sites"]:
+            key = tuple(site["span"])
+            calls[key] = site["owner"] if key not in calls else None
+    for section in contracts.SECTIONS:
+        for ordinal, item in enumerate(records[section]):
+            if section == "declarations":
+                labels = {"declaration": {item["name"], item["id"]}}
+            else:
+                owner = item.get("owner")
+                if section == "boundaries" and "owner" not in item:
+                    owner = calls.get(tuple(item["span"]))
+                labels = {"owned": {owner, owners[owner]} if owner else {"@unowned"}}
+                if section == "sites":
+                    labels["possible_target"] = index_labels(row["language"], lines, item)
+            yield section, ordinal, item["span"][0], labels
+
+
+def index_notes(args):
+    """Bind the exact ordered set of private ledgers on both build and lookup."""
+    if len(args.notes) > 32:
+        raise contracts.RegisterError("too many note files")
+    seen = set()
+    for path, digest in args.notes:
+        if digest in seen or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise contracts.RegisterError("invalid or duplicate note digest")
+        seen.add(digest)
+        data = contracts.read_regular(Path(path), 32 * 1024 * 1024)
+        if not data or contracts.digest_bytes(data) != digest:
+            raise contracts.RegisterError("note digest mismatch")
+        yield data
+
+
+def note_labels(item, identifier):
+    """Preserve note IDs even when the owner or target is still unknown."""
+    labels = {identifier}
+    for key in ("name", "owner", "target"):
+        label = item.get(key)
+        if label is not None:
+            if not isinstance(label, str) or not label.strip():
+                raise contracts.RegisterError("invalid note label")
+            labels.add(label)
+    return {"note": labels}
+
+
+def note_references(data, identity, seen, lengths):
+    """Treat JSONL as references only. Never copy or award review decisions."""
+    for ordinal, line in enumerate(data.removesuffix(b"\n").split(b"\n")):
+        item = json.loads(line.decode("utf-8"), object_pairs_hook=contracts.distinct_keys,
+                          parse_constant=contracts.finite_number,
+                          parse_float=contracts.finite_number)
+        if not isinstance(item, dict):
+            raise contracts.RegisterError("invalid note record")
+        path, identifier, number = (item.get(key) for key in ("file", "id", "line"))
+        if (not isinstance(path, str) or path not in identity["files"]
+                or item.get("sha256") != identity["files"][path]
+                or any(item.get(key) != identity[key] for key in ("commit", "tree"))):
+            raise contracts.RegisterError("note source identity mismatch")
+        if (not isinstance(number, int) or isinstance(number, bool)
+                or not 1 <= number <= lengths[path]):
+            raise contracts.RegisterError("invalid note source line")
+        if not isinstance(identifier, str) or not identifier.strip() or identifier in seen:
+            raise contracts.RegisterError("invalid or duplicate note identity")
+        seen.add(identifier)
+        yield path, ordinal, number, note_labels(item, identifier)
+
+
+def index_identity(args):
+    """Keep the supplied Git labels separate from the verified source digests."""
+    if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (args.commit, args.tree)):
+        raise contracts.RegisterError("invalid index Git identity")
+    reader = contracts.read_regular(Path(__file__), 1024 * 1024)
+    return {"schema": 1, "commit": args.commit, "tree": args.tree,
+            "baseline_sha256": args.baseline_sha256,
+            "notes": [digest for _, digest in args.notes],
+            "driver_sha256": DRIVER_DIGEST,
+            "reader_sha256": contracts.digest_bytes(reader)}
+
+
+def source_lines(source, language):
+    """Match the coordinate system of the original parser."""
+    if language != "python":
+        return source.split(b"\n")
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    try:
+        decoded = source.decode(encoding)
+    except LookupError as error:
+        raise contracts.RegisterError("unsupported Python source encoding") from error
+    return re.split(rb"\r\n?|\n", decoded.encode("utf-8"))
+
+
+def index_records(files, identity, args):
+    """Share a single source read across spelling lookup and note bounds checks."""
+    lengths = {}
+    for name in sorted(files):
+        row = files[name]
+        source = current_source(name, row["source_sha256"])
+        lines = source_lines(source, row["language"])
+        lengths[name] = len(lines) - int(not lines[-1])
+        for record in syntax_references(row, lines):
+            yield name, *record
+    seen = set()
+    for position, data in enumerate(index_notes(args)):
+        for name, ordinal, number, labels in note_references(data, identity, seen, lengths):
+            yield name, f"notes:{position}", ordinal, number, labels
+
+
+def build_index(args):
+    """Construct a disposable SQLite image in memory before publishing any bytes."""
+    identity = index_identity(args)
+    files = contracts.baseline_records(args.baseline, args.baseline_sha256)
+    identity["files"] = {name: row["source_sha256"] for name, row in files.items()}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE context(value TEXT NOT NULL)")
+        db.execute("INSERT INTO context VALUES (?)", (json.dumps(identity),))
+        db.execute("CREATE TABLE refs(file INTEGER, section TEXT, ordinal INTEGER, line INTEGER)")
+        db.execute("CREATE TABLE labels(label TEXT, ref INTEGER, role TEXT, "
+                   "PRIMARY KEY(label,ref,role)) WITHOUT ROWID")
+        positions = {path: position for position, path in enumerate(sorted(files))}
+        for name, section, ordinal, line, labels in index_records(files, identity, args):
+            cursor = db.execute("INSERT INTO refs VALUES (?,?,?,?)",
+                                (positions[name], section, ordinal, line))
+            db.executemany("INSERT INTO labels VALUES (?,?,?)", (
+                (key, cursor.lastrowid, role)
+                for role, keys in labels.items() for key in sorted(keys)
+            ))
+        db.execute("CREATE INDEX refs_by_file ON refs(file)")
+        db.commit()
+        image = db.serialize()
+        if len(image) > 128 * 1024 * 1024:
+            raise contracts.RegisterError("index image too large")
+        return image
+
+
+def lookup_groups(db, paths, names):
+    """One reference can have several roles, including in recursive calls."""
+    matches = {label: {} for label in names}
+    references = {}
+    for label, groups in matches.items():
+        if label in paths:
+            for ref, *record in db.execute(
+                    "SELECT rowid,* FROM refs WHERE file=? ORDER BY rowid", (paths.index(label),)):
+                references[ref] = record
+                groups.setdefault("file", []).append(ref)
+        for ref, role, *record in db.execute(
+                "SELECT ref,role,file,section,ordinal,line FROM labels "
+                "JOIN refs ON refs.rowid=labels.ref WHERE label=? ORDER BY ref", (label,)):
+            references[ref] = record
+            groups.setdefault(role, []).append(ref)
+    return matches, references
+
+
+def lookup_index(args):
+    """Return pointers into one frozen selection, without reading any SQL sidecars."""
+    if (not 1 <= len(args.names) <= 256 or len(set(args.names)) != len(args.names)
+            or "" in args.names):
+        raise contracts.RegisterError("select between one and 256 distinct nonempty labels")
+    expected = index_identity(args)
+    image = contracts.read_regular(args.index, 128 * 1024 * 1024)
+    if contracts.digest_bytes(image) != args.sha256:
+        raise contracts.RegisterError("index digest mismatch")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(image)
+        db.execute("PRAGMA trusted_schema = OFF")
+        db.execute("PRAGMA query_only = ON")
+        (raw,), = db.execute("SELECT value FROM context LIMIT 2")
+        identity = json.loads(raw, object_pairs_hook=contracts.distinct_keys)
+        if (not isinstance(identity, dict) or not isinstance(identity.get("files"), dict)
+                or any(identity.get(key) != value for key, value in expected.items())):
+            raise contracts.RegisterError("index context mismatch")
+        contracts.check_paths(list(identity["files"]))
+        for name, digest in identity["files"].items():
+            current_source(name, digest)
+        for _ in index_notes(args):
+            pass
+        paths = sorted(identity["files"])
+        matches, references = lookup_groups(db, paths, args.names)
+        return {"evidence": "lookup-only", "index_sha256": args.sha256,
+                "context": identity, "paths": paths, "matches": matches, "references": references}
+
+
+def add_index_commands(commands):
+    """Keep source and ledger bindings identical for both operations."""
+    index = commands.add_parser("index", help="write a private SQLite lookup image to stdout")
+    index.add_argument("--baseline", type=Path, required=True)
+    lookup = commands.add_parser("lookup", help="find lexical records and private notes by label")
+    lookup.add_argument("--index", type=Path, required=True)
+    lookup.add_argument("--sha256", required=True)
+    lookup.add_argument("names", nargs="+", help="names, IDs or indexed source paths")
+    for action in (index, lookup):
+        action.add_argument("--commit", required=True)
+        action.add_argument("--tree", required=True)
+        action.add_argument("--baseline-sha256", required=True)
+        action.add_argument("--notes", nargs=2, action="append", default=[],
+                            metavar=("JSONL", "SHA256"))
+
+
+def main(argv=None):
+    """Emit a single complete result for a bounded review operation."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    add_index_commands(commands)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "index":
+            if sys.stdout.isatty():
+                raise contracts.RegisterError("redirect the private index to a new file")
+            sys.stdout.buffer.write(build_index(args))
+            sys.stdout.buffer.flush()
+            return 0
+        result = lookup_index(args)
+        # Assemble before writing. A refusal on the last file must not publish
+        # an apparently usable partial report for preceding files.
+        print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
+    except (OSError, sqlite3.Error, ValueError, SyntaxError,
+            RecursionError, OverflowError) as error:
+        message = (str(error) if isinstance(error, contracts.RegisterError)
+                   else "cannot read or export contract inventory")
+        print(f"Error: {message}.", file=sys.stderr)
+        return 65
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
