@@ -662,6 +662,11 @@ The supervised yt-dlp stderr contract intentionally withholds free-form external
 text. Recognized errors yield constant categories attributed to yt-dlp; unknown
 text yields a controlled privacy diagnostic. GUI failure tests must therefore
 assert a useful controlled diagnostic rather than a verbatim mock sentence.
+In the failed-download fixture the filter must consume the exact three private
+lines and the fallback through EOF, including when output is suppressed.
+Close and View log require the generic, unsupported URL, HTTP 403 and fallback
+categories in order. The silent-filter control must fail specifically for
+missing diagnostics after the input, privacy, phase and status checks pass.
 They retain the exact failure status and phase, private retained-log identity,
 retention/footer checks, Close and View log behavior, correct viewer target,
 absence of private sentinels and absence of success. A mutation that removes the

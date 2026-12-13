@@ -2018,18 +2018,31 @@ if [[ ${1:-} == -I && ${2:-} == -S && ${3:-} == -u && ${4:-} == -c &&
         exit 75
     fi
     program=$5
-    if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
-        # A second generic message produces the same category. Witness the
-        # complete synthetic extractor line, including LF, at the actual read.
+    if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 || ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
+        # A second generic message produces the same category. Observe the
+        # synthetic input at the actual read, including the LF of every line.
         anchor='        line = sys.stdin.buffer.readline(line_limit + 1)'
         before=${program%%"${anchor}"*}
         after=${program#*"${anchor}"}
         [[ ${before} != "${program}" && ${after} != *"${anchor}"* ]] || exit 98
-        witness='
-        import hashlib
+        witness=''
+        if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
+            witness='
         if hashlib.sha256(line).hexdigest() == "2b18d5a1b44b272b2aac73b06109e4fc82b82570a748e67ad09f665a43993776":
             sys.stdout.buffer.write(b"[MOCK_PLAN_DIAGNOSTIC_READ]\n")'
-        program="${before}${anchor}${witness}${after}"
+        fi
+        if [[ ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
+            # The GUI control also suppresses all filter output. A private
+            # receipt at EOF proves the three private lines and final fallback.
+            witness+='
+        digest.update(line)
+        if not line and digest.hexdigest() == "7cdf8e12360bfe381c4e9b66447e595e3ca7b48eaef1def61f0552a7aab608f9":
+            with open(os.environ["MOCK_GUI_INPUT_RECEIPT"], "xb") as receipt:
+                receipt.write(b"read\n")'
+        fi
+        program="import hashlib
+digest = hashlib.sha256()
+${before}${anchor}${witness}${after}"
     fi
     if [[ ${MOCK_YTDLP_DIAGNOSTIC_DROP:-0} == 1 ]]; then
         [[ ${program} == *'sys.stdout.buffer.write(message)'* ]] || exit 98

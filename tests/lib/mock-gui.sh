@@ -885,14 +885,31 @@ EOF_PRUNE_METADATA
 # The engine may summarize external stderr, but a failed GUI run must retain
 # both that controlled diagnostic and its local phase/status context.
 assert_gui_ytdlp_failure_log() {
-    local retained_log=$1
-    assert_file_contains "${retained_log}" \
-        '[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.' \
-        'retained failure log keeps a useful controlled yt-dlp diagnostic'
-    assert_file_contains "${retained_log}" '[ENGINE_DOWNLOAD]' \
-        'retained failure log keeps the local failure phase'
-    assert_file_contains "${retained_log}" 'Download failed with exit code 7.' \
-        'retained failure log keeps the exact producer status'
+    (($# == 5)) || test_error 'Expected receipt, retained log, question, progress and command output.'
+    python3 -I -B - "$@" <<'PY_GUI_DIAGNOSTICS'
+from pathlib import Path
+import sys
+
+receipt, retained, question, progress, output = map(Path, sys.argv[1:])
+if receipt.is_symlink() or not receipt.is_file() or receipt.read_bytes() != b'read\n':
+    raise SystemExit('FAIL: missing or invalid GUI private input receipt')
+log = retained.read_bytes()
+for data in (log, question.read_bytes(), progress.read_bytes(), output.read_bytes()):
+    if b'gui_private_' in data.lower():
+        raise SystemExit('FAIL: private diagnostic output')
+lines = log.split(b'\n')
+if (not any(line.startswith(b'[ENGINE_DOWNLOAD] ') for line in lines)
+        or b'Download failed with exit code 7.' not in lines):
+    raise SystemExit('FAIL: missing GUI failure phase or status')
+generic = b'[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.'
+unsupported = b'[YTDLP_UNSUPPORTED_URL] yt-dlp reported an unsupported URL.'
+http = b'[YTDLP_HTTP_ERROR] yt-dlp reported an HTTP error (code 403).'
+records = [line for line in lines if b'[YTDLP_' in line]
+if not records:
+    raise SystemExit('FAIL: missing controlled yt-dlp diagnostic')
+if records != [generic, unsupported, http, generic]:
+    raise SystemExit('FAIL: unexpected diagnostic sequence')
+PY_GUI_DIAGNOSTICS
 }
 
 # Exercise both error-dialog choices and a filter mutation which drains its
@@ -901,8 +918,9 @@ assert_gui_ytdlp_failure_log() {
 qualify_gui_ytdlp_failure_diagnostics() {
     local action question_status drop_diagnostic state_dir log_dir retained_log
     local question_log viewer_log viewer_capture info_log progress_capture
-    local secret log_owner argument viewer_filename_count comparison_status
-    local -a retained_logs viewer_arguments
+    local log_owner argument viewer_filename_count comparison_status
+    local receipt command_output gui_status
+    local -a retained_logs viewer_arguments evidence
     for action in close view silent-filter; do
         question_status=1
         drop_diagnostic=0
@@ -916,10 +934,13 @@ qualify_gui_ytdlp_failure_diagnostics() {
         info_log="${TEST_ROOT}/ytdlp-${action}-info.bin"
         progress_capture="${TEST_ROOT}/ytdlp-${action}-progress.txt"
         prepare_argument_log "failed-download-${action}"
-        assert_status 7 "failed GUI download status survives ${action}" \
-            env XDG_STATE_HOME="${state_dir}" \
+        receipt="${TEST_ROOT}/ytdlp-${action}-input"
+        command_output="${TEST_ROOT}/ytdlp-${action}-output"
+        [[ ! -e ${receipt} && ! -L ${receipt} ]] || test_error 'Stale GUI diagnostic receipt.'
+        gui_status=0
+        env XDG_STATE_HOME="${state_dir}" \
             MOCK_PLAN_PROTOCOL='m3u8_native' MOCK_YTDLP_EXIT_STATUS=7 \
-            MOCK_PRIVATE_YTDLP_DIAGNOSTIC=1 \
+            MOCK_PRIVATE_YTDLP_DIAGNOSTIC=1 MOCK_GUI_INPUT_RECEIPT="${receipt}" \
             MOCK_YTDLP_DIAGNOSTIC_DROP="${drop_diagnostic}" \
             MOCK_QUESTION_ARGS_LOG="${question_log}" \
             MOCK_QUESTION_STATUS="${question_status}" \
@@ -927,9 +948,8 @@ qualify_gui_ytdlp_failure_diagnostics() {
             MOCK_TEXT_INFO_CONTENT_CAPTURE="${viewer_capture}" \
             MOCK_INFO_ARGS_LOG="${info_log}" \
             MOCK_PROGRESS_CAPTURE="${progress_capture}" \
-            "${GUI_UNDER_TEST}"
-        assert_diagnostic_question "${question_log}" \
-            'The download failed with status 7.' "downloader-failure ${action}"
+            "${GUI_UNDER_TEST}" >"${command_output}" 2>&1 || gui_status=$?
+        assert_equals 7 "${gui_status}" "failed GUI download status survives ${action}"
         assert_file_not_contains "${question_log}" 'The download is complete.' \
             'failed GUI download never offers successful completion'
         [[ ! -s ${info_log} ]] || fail 'Failed download displayed a success info dialog.'
@@ -953,23 +973,17 @@ qualify_gui_ytdlp_failure_diagnostics() {
         assert_file_not_contains "${retained_log}" 'Download completed successfully.' \
             'retained failure log never claims successful completion'
         assert_no_retained_log_staging "${log_dir}" "downloader-failure ${action}"
-        for secret in GUI_PRIVATE_GENERIC GUI_PRIVATE_URL GUI_PRIVATE_KEY GUI_PRIVATE_REASON; do
-            assert_file_not_contains "${retained_log}" "${secret}" \
-                'retained failure log excludes private external diagnostics'
-            assert_file_not_contains "${question_log}" "${secret}" \
-                'failure dialog excludes private external diagnostics'
-            assert_file_not_contains "${progress_capture}" "${secret}" \
-                'progress excludes private external diagnostics'
-        done
+        evidence=("${receipt}" "${retained_log}" "${question_log}" "${progress_capture}" "${command_output}")
         if [[ ${action} == silent-filter ]]; then
             assert_status 1 'silent filter mutation fails the useful diagnostic oracle' \
-                assert_gui_ytdlp_failure_log "${retained_log}"
-            assert_text_contains "${ASSERT_OUTPUT}" \
-                'retained failure log keeps a useful controlled yt-dlp diagnostic' \
+                assert_gui_ytdlp_failure_log "${evidence[@]}"
+            assert_equals 'FAIL: missing controlled yt-dlp diagnostic' "${ASSERT_OUTPUT}" \
                 'silent filter is rejected for the intended missing diagnostic'
         else
-            assert_gui_ytdlp_failure_log "${retained_log}"
+            assert_gui_ytdlp_failure_log "${evidence[@]}"
         fi
+        assert_diagnostic_question "${question_log}" \
+            'The download failed with status 7.' "downloader-failure ${action}"
         if [[ ${action} == view ]]; then
             viewer_arguments=()
             read_arguments "${viewer_log}" viewer_arguments
