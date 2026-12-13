@@ -36,7 +36,11 @@ defect. Resolve both surfaces together.
 
 ## Continuous improvement on every task
 
-At equal quality and reliability, always choose the most efficient method.
+Protect security, integrity and functional requirements first, then quality,
+reliability and complete coverage. Among equivalent methods minimize total
+agent quota before elapsed time, then other resources. Include setup,
+verification and likely rework. Adopt optimizations whose benefits justify
+their cost.
 Every agent must proactively identify, implement, test and retain improvements
 within the assigned scope without waiting for another maintainer request.
 Act on a demonstrable gain only when security, correctness, maintainability,
@@ -71,6 +75,13 @@ At the start of every task, check the candidate, the requested outcome and the
 work already recorded. Choose the smallest next step that adds the missing
 evidence. For a small edit the diff and its focused check usually suffice.
 
+- Prefer deterministic local tools for mechanical work. Batch related API
+  and MCP queries, request only needed fields and keep reusable context stable.
+  Respect explicit model, effort and speed settings. When delegated, choose
+  the least costly sufficient combination, including any subagents. Prefer
+  Standard when acceleration costs extra. Use current official guidance and
+  available usage counters. Separate measured quota from estimates, cache
+  activity, elapsed time, output size and CI minutes.
 - Before a multi-tool audit, check [tool availability](TESTING.md#audit-tool-availability)
   once in each actual execution context. Reuse an approved private toolset
   and its verified receipts. Investigate changes before relying on old results.
