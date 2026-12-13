@@ -3475,6 +3475,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3530,7 +3531,8 @@ assert source.endswith('main "$@"\n')
 # scenario bodies at its final call site, preserving every dispatch function.
 record = r'''
 mock_dispatch_record() {
-    [[ -n ${TEST_ROOT} && ${TEST_ROOT} == "${TMPDIR}/"tmp.* &&
+    [[ -n ${TEST_ROOT} && ${TEST_ROOT%/*} == "${MOCK_DISPATCH_PARENT}" &&
+       ${TEST_ROOT##*/} == tmp.* && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} &&
        ${HOME} == "${TEST_ROOT}/home" && -d ${HOME} &&
        ${TEST_OWNER_BASHPID} == "${BASHPID}" &&
        -x ${MANAGED_ENGINE_UNDER_TEST} && -x ${MOCK_BIN}/zenity &&
@@ -3548,7 +3550,20 @@ mock_dispatch_record() {
 stubs = ''.join(f'test_mock_{name}() {{ mock_dispatch_record {name}; }}\n'
                 for name in expected_all if name not in ("process-supervision", "fixture-safety"))
 stubs += f'mock_engine_internal_record_cleanup() {{ mock_dispatch_record {composition}; }}\n'
-with tempfile.TemporaryDirectory(prefix="mock-dispatch-") as directory:
+# Keep every case on admitted disk even if the outer TMPDIR is memory-backed.
+# The probe selects the fixture location. The expected child paths are fixed below.
+leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
+cache = tempfile.gettempdir()
+probe = subprocess.run(
+    [sys.executable, "-IB", str(tests.parent / "private-aria2-plan.py"), "private-root", "--disk"],
+    env=dict(os.environ, HOME="", XDG_CACHE_HOME=cache),
+    check=True, capture_output=True, timeout=10,
+)
+parent = Path(os.fsdecode(probe.stdout.removesuffix(b"\n")))
+if (probe.stdout != os.fsencode(parent) + b"\n"
+        or parent not in (Path(cache) / leaf, Path("/var/tmp") / leaf)):
+    raise AssertionError("unexpected dispatch fixture parent")
+with tempfile.TemporaryDirectory(prefix="mock-dispatch-", dir=parent) as directory:
     root = Path(directory)
     project = root / "project"
     library_root = project / "tests/lib"
@@ -3608,36 +3623,56 @@ load_mock_libraries "$@"
                    check=True, capture_output=True, timeout=5)
     sequence = 0
 
-    def run(arguments, expected, status=0, *, error=None, **extra):
+    def check_dispatch_cleanup(case, expected_parent, expected_log):
+        """Require one empty private parent only for retention-capable groups."""
+        allowed = {expected_log} if expected_log is not None else set()
+        if expected_parent != case:
+            info = expected_parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                    or info.st_uid != os.geteuid() or any(expected_parent.iterdir())):
+                raise AssertionError("invalid or nonempty private dispatch parent")
+            allowed.add(expected_parent)
+        if set(case.iterdir()) != allowed:
+            raise AssertionError("mock dispatch did not clean its private fixture")
+
+    def run(arguments, expected, status=0, *, disk=False, error=None, **extra):
         global sequence
         sequence += 1
         case = root / str(sequence)
-        case.mkdir()
+        case.mkdir(mode=0o700)
+        original = case.lstat()
         log = case / "phases"
-        environment = dict(os.environ, TMPDIR=str(case), MOCK_DISPATCH_LOG=str(log), **extra)
+        expected_parent = case / leaf if disk else case
+        environment = dict(os.environ, TMPDIR=str(case), MOCK_DISPATCH_LOG=str(log),
+                           MOCK_DISPATCH_PARENT=str(expected_parent), **extra)
         result = subprocess.run([bash, str(specimen), *arguments], env=environment,
                                 capture_output=True, text=True, check=False, timeout=10)
-        actual = log.read_text().splitlines() if log.exists() else []
+        current = case.lstat()
+        if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(original, current):
+            raise AssertionError("mock dispatch case was replaced")
+        if log.is_symlink() or (log.exists() and not log.is_file()):
+            raise AssertionError("invalid dispatch phase log")
+        actual = log.read_text(encoding="ascii").splitlines() if log.exists() else []
         if result.returncode != status or actual != expected:
             raise AssertionError((arguments, result.returncode, status, actual, expected, result.stderr))
         if error is not None and (result.stdout or result.stderr != f"TEST ERROR: {error}\n"):
             raise AssertionError((arguments, result.stdout, result.stderr))
         if status and "integration group passed" in result.stdout:
             raise AssertionError("failed mock dispatch announced success")
-        if any(path.is_dir() for path in case.iterdir()):
-            raise AssertionError("mock dispatch did not clean its private fixture")
+        check_dispatch_cleanup(case, expected_parent, log if expected else None)
         return actual
 
-    run([], expected_all)
-    run(["--group", "all"], expected_all)
+    run([], expected_all, disk=True)
+    run(["--group", "all"], expected_all, disk=True)
     union = []
     for group, phases in groups.items():
-        union.extend(run(["--group", group], phases))
+        disk_group = group == "engine-network"
+        union.extend(run(["--group", group], phases, disk=disk_group))
         failing = next(name for name in phases if name not in ("process-supervision", "fixture-safety"))
         run(["--group", group], phases[:phases.index(failing) + 1], 23,
-            MOCK_DISPATCH_FAIL_PHASE=failing)
+            disk=disk_group, MOCK_DISPATCH_FAIL_PHASE=failing)
     assert Counter(union) == Counter(expected_all + [composition])
-    run(["--group=engine"], core + hls + staging + network)
+    run(["--group=engine"], core + hls + staging + network, disk=True)
     timeout_error = "MOCK_GUI_SCENARIO_TIMEOUT_SECONDS must be an integer between 1 and 120."
     run(["--group", "locale"], [], 2, error=timeout_error, LC_ALL="C", MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="١")
     locale_command = shutil.which("locale")

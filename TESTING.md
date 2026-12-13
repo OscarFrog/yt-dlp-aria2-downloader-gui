@@ -1700,6 +1700,14 @@ transfer and recovery records before inspecting retained files.
 Diagnostics and recorded paths never authorize recursive deletion. Only
 the descriptor-bound mock root cleanup removes these fixtures.
 
+The Git-free dispatch control places its cases on admitted local disk.
+For `all`, `engine` and `engine-network` expect the fixture directly inside
+the private application directory below that case. Verify that only an
+empty, user-owned 0700 directory and the expected phase log remain.
+Other groups must create their fixture directly in the case. In both
+layouts check the open root descriptor, exact phase order, exit status
+and cleanup. Informational and rejected invocations leave no phase log.
+
 In both CLI leader-exit scenarios the mock descendant installs its signal
 handlers before publishing its PID. It closes the complete newline-terminated
 record before renaming it into place in the private root. The first sighting
