@@ -4843,7 +4843,8 @@ test_mock_signal_gui_cancellation() {
     local monitor_receipt="${TEST_ROOT}/cancel-monitor.status"
     local dialog_receipt="${TEST_ROOT}/cancel-progress.status"
     local late_receipt="${TEST_ROOT}/cancel-after-eof.status"
-    local late_media="${OUTPUT_DIR}/Mock media [abc123].webm"
+    local argument physical_dir completed_media="${OUTPUT_DIR}/Mock media [abc123].webm"
+    local -a published_texts=()
     local published_cancel_info_log published_cancel_marker
     local published_cancel_question_log
     local pgid_delay_marker termination_marker worker_start_marker
@@ -4951,7 +4952,9 @@ EOF_CANCEL_SIGPIPE_MONITOR
     # The private result record is the engine's atomic success boundary. A
     # cancel that arrives after its no-overwrite publication must not report a
     # contradiction while the confirmed media and result already exist.
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    physical_dir=$(cd -P -- "${OUTPUT_DIR}" && pwd -P) \
+        || test_error 'Cannot resolve the mock output directory.'
+    rm -f -- "${completed_media}"
     published_cancel_marker="${TEST_ROOT}/published-result-before-cancel"
     published_cancel_info_log="${TEST_ROOT}/published-result-cancel-info.bin"
     published_cancel_question_log="${TEST_ROOT}/published-result-cancel-question.bin"
@@ -4973,19 +4976,27 @@ EOF_CANCEL_SIGPIPE_MONITOR
     assert_mock_receipt "${dialog_receipt}" 1 'Published-result cancellation dialog'
     wait_for_file "${published_cancel_marker}" 10 \
         'result record is published before cancellation'
-    [[ ! -s ${published_cancel_info_log} ]] \
+    assert_mock_receipt "${published_cancel_marker}" published 'Result publication'
+    [[ ! -e ${published_cancel_info_log} && ! -L ${published_cancel_info_log} ]] \
         || fail 'A confirmed published result was reported as canceled.'
     read_arguments \
         "${published_cancel_question_log}" \
         published_cancel_question_arguments
-    assert_array_contains_prefix published_cancel_question_arguments \
-        '--text=The download is complete.' \
-        'published-result cancel race completion dialog'
-    [[ -f "${OUTPUT_DIR}/Mock media [abc123].webm" ]] \
+    for argument in "${published_cancel_question_arguments[@]}"; do
+        case ${argument} in
+            --text=*) published_texts+=("${argument}") ;;
+            *) ;;
+        esac
+    done
+    assert_equals 1 "${#published_texts[@]}" 'published-result completion text count'
+    builtin test "${published_texts[0]}" = \
+        $'--text=The download is complete.\n\nFile: '"${physical_dir}/${completed_media##*/}" \
+        || fail 'Published-result completion dialog names the wrong file.'
+    [[ -f ${completed_media} && ! -L ${completed_media} && -s ${completed_media} ]] \
         || fail 'Published-result cancel race lost the confirmed media.'
     assert_no_test_processes \
         'published-result cancel race left worker processes'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${completed_media}"
 
     # Delayed PGID-file publication must still leave the GUI in control of the
     # setsid child group through the Linux /proc fallback. Some nested container
@@ -5014,14 +5025,14 @@ EOF_CANCEL_SIGPIPE_MONITOR
     # A Cancel response received after a successful worker exit must be reported as
     # success, not as a misleading cancellation.
     prepare_argument_log 'cancel-after-worker-success'
-    rm -f -- "${late_media}"
+    rm -f -- "${completed_media}"
     : >"${late_receipt}"
     assert_status 0 'late cancellation does not hide completed download' \
         env MOCK_CANCEL_AFTER_EOF=1 MOCK_LATE_CANCEL_RECEIPT="${late_receipt}" \
         "${GUI_UNDER_TEST}"
     assert_no_test_processes 'late-cancel success left worker processes'
     assert_mock_receipt "${late_receipt}" 1 'late-cancel receipt'
-    [[ -f ${late_media} && ! -L ${late_media} && -s ${late_media} ]] \
+    [[ -f ${completed_media} && ! -L ${completed_media} && -s ${completed_media} ]] \
         || fail 'Late cancellation lost the completed media.'
 }
 

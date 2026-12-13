@@ -1705,6 +1705,9 @@ For each immediate mock cancellation, arm a dialog EXIT receipt only
 after the readiness wait and jitter succeed. Require exactly one status 1
 in a fresh private file, including for network mocks and after confirmed
 result publication. An earlier command can also fail with status 1.
+After the result link succeeds, require its publication receipt, one
+completion message naming the physical output path, a nonempty regular file
+at that path without following a symlink, and no cancellation info log.
 Check the simulated monitor exit (141)
 and the dialog exit after progress EOF (1) in separate, freshly emptied
 private receipts. Each must contain exactly one line. The GUI must return
