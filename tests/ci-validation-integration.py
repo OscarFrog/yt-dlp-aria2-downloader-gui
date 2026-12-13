@@ -1353,82 +1353,214 @@ class SigningSecretReplayTests(unittest.TestCase):
 
     @staticmethod
     def key_record(kind, *, capabilities="", secret="", fingerprint=""):
+        """Build one colon record with independent fingerprint, capability and secret fields."""
         fields = [""] * 16
         fields[0], fields[1] = kind, "u"
         fields[9], fields[11], fields[14] = fingerprint, capabilities, secret
         return ":".join(fields)
 
-    def test_only_an_offline_primary_secret_reaches_the_signer(self):
-        block = VersionBoundaryTests.step("release.yml", "Sign exact release RPM with OpenPGP")
-        tools = r'''
+    # Restrict external commands to the utilities required by the extracted step.
+    # Record only fixed labels, even on an argument mismatch in the EXIT trap.
+    TOOLS = r'''readonly fixture_src="unsigned/${TEST_FILE:?}" fixture_dst="dist/${TEST_FILE}"
+readonly primary="${RPM_SIGNING_FINGERPRINT:?}" subkey="${RPM_SIGNING_SUBKEY_FINGERPRINT:?}"
+
+invalid_call() {
+    printf 'invalid\n' >>"${SIGNER_CALL_LOG:?}"
+    return 64
+}
+
+# The actual word count separates the received argv from the expected words.
+expect_call() {
+    local event=$1 argc=$2 word
+    shift 2
+    local -a actual=("${@:1:argc}")
+    shift "${argc}"
+    if (($# != argc)); then
+        invalid_call
+        return 64
+    fi
+    for word in "${actual[@]}"; do
+        if [[ ${word} != "$1" ]]; then
+            invalid_call
+            return 64
+        fi
+        shift
+    done
+    printf '%s\n' "${event}" >>"${SIGNER_CALL_LOG}"
+}
+
 rpm() {
-    if [[ $* == *'%{NEVRA}'* ]]; then
-        printf '%s\n' "${TEST_PACKAGE_NEVRA}"
-    elif [[ $* == *'%{rpmformat}'* ]]; then
-        printf '4\n'
-    elif [[ ${@: -1} == dist/* && -f ${SIGNER_CALL_LOG} ]]; then
-        printf 'signed\n'
-    else
-        printf 'unsigned\n'
+    local path=${5:-} phase=initial
+    [[ ${LC_ALL:-} == C ]] || return 64
+    if [[ ${path} == "${fixture_dst}" ]]; then
+        phase=final
+        [[ ! -e ${passphrase_file:?} ]] || return 64
+    elif [[ ${path} != "${fixture_src}" ]]; then
+        return 64
     fi
+    case ${3:-} in
+        '%{NEVRA}')
+            expect_call identity "$#" "$@" -qp --qf '%{NEVRA}' -- "${fixture_src}" || return 64
+            printf '%s\n' "${TEST_PACKAGE_NEVRA:?}"
+            ;;
+        '%{rpmformat}\n')
+            expect_call "${phase}-format" "$#" "$@" -qp --qf '%{rpmformat}\n' -- "${path}" || return 64
+            printf '4\n'
+            ;;
+        '%|OPENPGP?{signed}:{unsigned}|\n')
+            expect_call "${phase}-signature" "$#" "$@" -qp --qf '%|OPENPGP?{signed}:{unsigned}|\n' -- "${path}" || return 64
+            if [[ ${phase} == final ]]; then
+                printf 'fixture signed\n' | cmp -s -- - "${path}" || return 64
+                printf 'signed\n'
+            else
+                printf 'unsigned\n'
+            fi
+            ;;
+        *) invalid_call ;;
+    esac
 }
+
 gpg() {
-    if [[ $* == *'--list-secret-keys'* ]]; then
-        printf '%s\n' "${SIGNER_LISTING}"
-    elif [[ $* == *'--export'* ]]; then
-        printf 'inert public key fixture\n'
-    fi
+    [[ ! -v RPM_SIGNING_PRIVATE_KEY_B64 && ! -v RPM_SIGNING_PASSPHRASE &&
+        ${GNUPGHOME:?} == "${TMPDIR}"/* && -d ${GNUPGHOME} ]] || return 64
+    case ${2:-} in
+        --import)
+            expect_call import "$#" "$@" --batch --import "${key_file:?}" || return 64
+            printf 'inert fixture' | cmp -s -- - "${key_file}"
+            ;;
+        --with-colons)
+            [[ ! -e ${key_file} ]] || return 64
+            expect_call list "$#" "$@" --batch --with-colons --list-secret-keys --fingerprint "${primary}" || return 64
+            printf '%s\n' "${SIGNER_LISTING:?}"
+            ;;
+        --armor)
+            expect_call export "$#" "$@" --batch --armor --export "${primary}" || return 64
+            printf 'inert public key fixture\n'
+            ;;
+        *) invalid_call ;;
+    esac
 }
-rpmkeys() { return 0; }
-gpgconf() { return 0; }
+
+rpmkeys() {
+    local ring="${GNUPGHOME}/rpm-keyring"
+    local -a isolated=(
+        --define '_keyring fs'
+        --define "_keyringpath ${ring}"
+        --define "_keyring_lockpath ${ring}/.keyring.lock"
+        --define "_rpmlock_path ${ring}/.rpm.lock"
+    )
+    [[ -d ${ring} ]] || return 64
+    case ${9:-} in
+        --import)
+            expect_call trust "$#" "$@" "${isolated[@]}" --import "${public_key:?}" || return 64
+            printf 'inert public key fixture\n' | cmp -s -- - "${public_key}"
+            ;;
+        --checksig) expect_call verify "$#" "$@" "${isolated[@]}" --checksig "${fixture_dst}" ;;
+        *) invalid_call ;;
+    esac
+}
+
+gpgconf() {
+    [[ -d ${GNUPGHOME:-} && ${GNUPGHOME} == "${TMPDIR}"/* ]] || return 64
+    expect_call stop "$#" "$@" --homedir "${GNUPGHOME}" --kill gpg-agent
+}
+
 rpmsign() {
-    printf '%s\n' "$*" >>"${SIGNER_CALL_LOG}"
+    expect_call sign "$#" "$@" --addsign --key-id "${subkey}" \
+        --define '_openpgp_sign gpg' --define "_gpg_path ${GNUPGHOME}" \
+        --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file ${passphrase_file}" \
+        "${fixture_dst}" || return 64
+    [[ ${GPG_TTY:-} == /dev/null && ! ${fixture_src} -ef ${fixture_dst} ]] || return 64
+    printf 'inert fixture passphrase' | cmp -s -- - "${passphrase_file}" || return 64
+    cmp -s -- "${fixture_src}" "${fixture_dst}" || return 64
+    printf 'fixture signed\n' >"${fixture_dst}"
 }
 '''
-        expected_nevra = "yt-dlp-aria2-downloader-gui-2.4.6-1.fc45.x86_64"
-        wrong_nevra = expected_nevra.replace("x86_64", "noarch")
-        cases = [(state, expected_nevra, expected_nevra) for state in
-                 ("#", "+", "D2760001240102000005000012340000", "", "malformed")]
-        wrong_epoch = expected_nevra.replace("-2.4.6-", "-1:2.4.6-")
-        cases += [("#", wrong_nevra, expected_nevra), ("#", expected_nevra, wrong_nevra),
-                  ("#", wrong_epoch, expected_nevra)]
-        for state, header, filename in cases:
-            with self.subTest(primary_secret_state=state, header=header, filename=filename), tempfile.TemporaryDirectory() as temporary:
+
+    PACKAGE = "yt-dlp-aria2-downloader-gui-2.4.6-1.fc45.x86_64"
+    UNSIGNED = b"inert package; never processed by real RPM tools\n"
+    IDENTITY = (b"Error: release RPM filename or header differs from the expected "
+                b"Fedora 45 x86_64 package.\n")
+    OFFLINE = (b"Error: primary private signing key material must remain offline; "
+               b"configure an export-secret-subkeys bundle.\n")
+    MALFORMED = b"Error: signing secret must contain exactly one primary certificate; found 0\n"
+
+    def signer_environment(self, root, filename, header, state):
+        """Keep the signing replay offline with a fresh command path and inert key records."""
+        scratch = root / "scratch"
+        scratch.mkdir()
+        binary = root / "bin"
+        binary.mkdir()
+        for utility in ("awk", "base64", "chmod", "cmp", "cp", "mkdir", "mktemp", "rm"):
+            (binary / utility).symlink_to(Path("/usr/bin") / utility)
+        listing = "\n".join((
+            self.key_record("sec", capabilities="c", secret=state),
+            self.key_record("fpr", fingerprint=self.PRIMARY),
+            self.key_record("ssb", capabilities="s", secret="+"),
+            self.key_record("fpr", fingerprint=self.SUBKEY),
+        )) if state != "malformed" else "not:a:secret:key:listing"
+        return {
+            "HOME": str(root), "PATH": str(binary), "TMPDIR": str(scratch), "TEST_FILE": filename,
+            "SIGNER_LISTING": listing, "SIGNER_CALL_LOG": str(root / "signer-calls"),
+            "TEST_PACKAGE_NEVRA": header, "RELEASE_TAG": "v2.4.6",
+            "RPM_SIGNING_FINGERPRINT": self.PRIMARY,
+            "RPM_SIGNING_SUBKEY_FINGERPRINT": self.SUBKEY,
+            "RPM_SIGNING_PRIVATE_KEY_B64": "aW5lcnQgZml4dHVyZQ==",
+            "RPM_SIGNING_PASSPHRASE": "inert fixture passphrase",
+        }
+
+    def test_only_an_offline_primary_secret_reaches_the_signer(self):
+        """Match the exact refusal or the complete signed-copy transaction and agent shutdown."""
+        block = VersionBoundaryTests.step("release.yml", "Sign exact release RPM with OpenPGP")
+        wrong_nevra = self.PACKAGE.replace("x86_64", "noarch")
+        wrong_epoch = self.PACKAGE.replace("-2.4.6-", "-1:2.4.6-")
+        cases = [
+            ("#", self.PACKAGE, self.PACKAGE, b""),
+            ("+", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("D2760001240102000005000012340000", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("malformed", self.PACKAGE, self.PACKAGE, self.MALFORMED),
+            ("#", wrong_nevra, self.PACKAGE, self.IDENTITY),
+            ("#", self.PACKAGE, wrong_nevra, self.IDENTITY),
+            ("#", wrong_epoch, self.PACKAGE, self.IDENTITY),
+        ]
+        for state, header, filename, diagnostic in cases:
+            with (
+                self.subTest(primary_secret_state=state, header=header, filename=filename),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
                 root = Path(temporary)
-                unsigned = root / "unsigned"
-                unsigned.mkdir()
-                (unsigned / f"{filename}.rpm").write_bytes(b"inert package; never processed by real RPM tools\n")
-                scratch = root / "scratch"
-                scratch.mkdir()
-                calls = root / "signer-calls"
-                listing = "\n".join((
-                    self.key_record("sec", capabilities="c", secret=state),
-                    self.key_record("fpr", fingerprint=self.PRIMARY),
-                    self.key_record("ssb", capabilities="s", secret="+"),
-                    self.key_record("fpr", fingerprint=self.SUBKEY),
-                )) if state != "malformed" else "not:a:secret:key:listing"
-                environment = dict(
-                    os.environ, TMPDIR=str(scratch), SIGNER_LISTING=listing, SIGNER_CALL_LOG=str(calls),
-                    TEST_PACKAGE_NEVRA=header, RELEASE_TAG="v2.4.6",
-                    RPM_SIGNING_FINGERPRINT=self.PRIMARY, RPM_SIGNING_SUBKEY_FINGERPRINT=self.SUBKEY,
-                    RPM_SIGNING_PRIVATE_KEY_B64="aW5lcnQgZml4dHVyZQ==",
-                    RPM_SIGNING_PASSPHRASE="inert fixture passphrase",
+                (root / "unsigned").mkdir()
+                original = root / "unsigned" / f"{filename}.rpm"
+                original.write_bytes(self.UNSIGNED)
+                result = subprocess.run(
+                    ["/usr/bin/bash", "-c", self.TOOLS + block], cwd=root,
+                    env=self.signer_environment(root, original.name, header, state),
+                    capture_output=True, timeout=15, check=False,
                 )
-                result = subprocess.run(["bash", "-c", tools + block], cwd=root, env=environment,
-                                        text=True, capture_output=True, timeout=15)
-                if state == "#" and header == filename == expected_nevra:
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(len(calls.read_text().splitlines()), 1)
-                    self.assertIn("--key-id " + self.SUBKEY, calls.read_text())
-                    self.assertEqual((root / "dist" / f"{filename}.rpm").read_bytes(),
-                                     (unsigned / f"{filename}.rpm").read_bytes())
+                # Compare bytes privately. Never echo the signer streams on failure.
+                self.assertEqual(result.returncode, 65 if diagnostic else 0, "signer exit")
+                self.assertTrue(result.stdout == b"", "unexpected stdout")
+                self.assertTrue(result.stderr == diagnostic, "wrong signer diagnostic")
+                expected = b"identity\n"
+                if diagnostic != self.IDENTITY:
+                    expected += b"initial-format\ninitial-signature\nimport\nlist\n"
+                    if not diagnostic:
+                        expected += b"export\ntrust\nsign\nfinal-format\nfinal-signature\nverify\n"
+                    expected += b"stop\n"
+                calls = root / "signer-calls"
+                self.assertTrue(calls.is_file() and calls.read_bytes() == expected,
+                                "signer call sequence")
+                self.assertTrue(original.read_bytes() == self.UNSIGNED, "unsigned input changed")
+                if diagnostic:
+                    self.assertFalse((root / "dist").exists(),
+                                     "rejected state prepared a signed publication")
                 else:
-                    self.assertFalse(calls.exists(), "refused input reached rpmsign")
-                    if header != expected_nevra or filename != expected_nevra:
-                        self.assertIn("release RPM filename or header differs", result.stderr)
-                    self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
-                    self.assertFalse((root / "dist").exists(), "rejected state prepared a signed publication")
-                self.assertEqual(list(scratch.iterdir()), [], "signing temporary state survived cleanup")
+                    self.assertTrue(
+                        (root / "dist" / original.name).read_bytes() == b"fixture signed\n",
+                        "signed output",
+                    )
+                self.assertFalse(any((root / "scratch").iterdir()), "signing cleanup")
 
 
 class WorkflowContractTests(unittest.TestCase):
