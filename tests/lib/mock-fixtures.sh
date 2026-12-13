@@ -1817,6 +1817,20 @@ fi
 if [[ -n ${MOCK_SETSID_LOG:-} ]]; then
     printf 'call\n' >>"${MOCK_SETSID_LOG}"
 fi
+if [[ -n ${MOCK_CANCEL_RESULT_LOG:-} && ${7:-} == */download-video.sh ]]; then
+    # The GUI passes the PGID file as the worker shell's first argument.
+    result_options=0
+    for argument in "$@"; do
+        case ${argument} in
+            --result-file | --result-file=*) result_options=$((result_options + 1)) ;;
+            *) ;;
+        esac
+    done
+    if ((result_options == 1)) && [[ ${6:-} == "${TMPDIR:?}"/yt-dlp-gui.????????/pgid &&
+        ${11:-} == --result-file && ${12:-} == "${6%/*}/result.txt" ]]; then
+        printf '%s\0' "${12}" >>"${MOCK_CANCEL_RESULT_LOG}"
+    fi
+fi
 sleep "${MOCK_SETSID_START_JITTER_SECONDS:-0}"
 exec "${REAL_SETSID:?}" "$@"
 EOF_SETSID
@@ -1825,6 +1839,9 @@ EOF_SETSID
     cat >"${MOCK_BIN}/zenity" <<'EOF_ZENITY'
 #!/usr/bin/env bash
 set -euo pipefail
+
+# The harness supplies these variables only to the dialogs that need them.
+declare -g MOCK_OUTPUT_DIR MOCK_LATE_CANCEL_RECEIPT MOCK_CANCEL_DIALOG_RECEIPT
 
 wait_for_mock_worker_start() {
     local attempt=0
@@ -2061,6 +2078,18 @@ case ${1:-} in
         exit "${MOCK_QUESTION_STATUS:-1}"
         ;;
     --info)
+        if [[ -n ${MOCK_CANCEL_RESULT_LOG:-} ]]; then
+            # Observe the engine's actual target while its private session
+            # still exists. A failed traversal must not attest absence.
+            [[ ${3:-} == '--text=The download was canceled.' ]] || exit 70
+            IFS= read -r -d '' result <"${MOCK_CANCEL_RESULT_LOG}"
+            session=${result%/*}
+            [[ ${result} == "${TMPDIR:?}"/yt-dlp-gui.????????/result.txt &&
+                -d ${session} && ! -L ${session} ]] || exit 70
+            unexpected=$(LC_ALL=C find "${session}" -mindepth 1 -maxdepth 1 \
+                -name result.txt -printf 'present')
+            printf 'checked%s\n' "${unexpected}" >>"${MOCK_CANCEL_RESULT_LOG}.check"
+        fi
         if [[ -n ${MOCK_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_INFO_ARGS_LOG}"
         fi

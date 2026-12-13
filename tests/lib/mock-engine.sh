@@ -2761,7 +2761,7 @@ test_mock_engine_network_signals() {
     local dialog_receipt
     local state_home log_dir
     local -a invocation=()
-    local -a retained_logs=()
+    local -a retained_logs=() result_targets=()
 
     for scenario in HUP INT TERM gui-direct gui-hls; do
         output="${TEST_ROOT}/network-cancel-${scenario}"
@@ -2796,9 +2796,15 @@ test_mock_engine_network_signals() {
             assert_status 130 "network ${scenario} cancellation" \
                 "${invocation[@]}" XDG_STATE_HOME="${state_home}" MOCK_CANCEL=1 \
                 MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
+                MOCK_CANCEL_RESULT_LOG="${result}" \
                 MOCK_USE_DEFAULT_PROFILE=1 \
                 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 "${GUI_UNDER_TEST}"
             assert_mock_receipt "${dialog_receipt}" 1 "network ${scenario} cancel dialog"
+            assert_mock_receipt "${result}.check" checked "network ${scenario} result before cleanup"
+            read_arguments "${result}" result_targets
+            assert_equals 1 "${#result_targets[@]}" "network ${scenario} engine result target"
+            [[ ! -e ${result_targets[0]%/*} && ! -L ${result_targets[0]%/*} ]] \
+                || fail "Network ${scenario} retained its GUI session."
             shopt -s nullglob
             retained_logs=("${log_dir}"/download-*.log)
             shopt -u nullglob
@@ -2817,8 +2823,8 @@ test_mock_engine_network_signals() {
                 "${invocation[@]}" python3 "${MOCK_BIN}/network-signal.py" \
                 "${scenario}" "${PROJECT_DIR}/download-video.sh" \
                 "${output}" "${result}" "${TEST_ROOT}/network-cancel-${scenario}.log"
+            [[ ! -e ${result} && ! -L ${result} ]] || fail "Network ${scenario} cancellation published a result."
         fi
-        [[ ! -e ${result} ]] || fail "Network ${scenario} cancellation published a result."
         assert_directory_empty "${output}" \
             "network ${scenario} leaves no remote partial media"
         assert_file_not_contains "${phases}" 'leaked' \

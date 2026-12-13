@@ -3841,6 +3841,14 @@ case. The original engine must still be running before signal delivery and
 return the requested status. Neither the network supervisor nor the GUI
 orphan fixture may replace an initial failure with a cleanup exception.
 
+For GUI network cancellation the setsid double records the worker's single
+result target in the private session. The confirmed cancellation dialog
+must observe that target absent before GUI cleanup. Even a dangling link
+fails the check. A missing observation or a failed directory traversal
+cannot establish absence. The parent separately checks session removal.
+This observation covers the dialog instant only. The CLI cases use their
+own explicit result targets.
+
 The real-tool simulation serves tiny generated media over loopback and makes
 only its disposable output directories permissive. It exercises real direct,
 audio, HLS and DASH processing followed by destination copy. Native M4A/MP3
