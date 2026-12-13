@@ -181,6 +181,21 @@ class BashSource:
                 "literal": "".join(values) if values is not None else None}
 
 
+def exit_candidate(command, operands):
+    """Keep the possible target of one literal dispatch, excluding lookup options."""
+    if command not in ("command", "builtin"):
+        return command
+    words = (operand["literal"] for operand in operands)
+    for word in words:
+        if word == "--":
+            return next(words, None)
+        if command == "command" and word and re.fullmatch("-p+", word):
+            continue
+        # A query (-v/-V), unknown option or expansion cannot establish an exit.
+        return word
+    return None
+
+
 def command_boundary(command, operands):
     """Return possible external or deferred input; never interpret its text."""
     if command in (".", "source", "eval", "trap"):
@@ -272,10 +287,7 @@ def scan_bash(source: bytes, parser_fd: int) -> dict:
                 sites.append({"owner": owner, "kind": form, "span": loc, "callee": target["span"],
                               "command": target, "operands": operands})
                 command = target["literal"]
-                exit_word = command
-                if command in ("command", "builtin") and operands:
-                    first = 1 if operands[0]["literal"] == "--" else 0
-                    exit_word = operands[first]["literal"] if first < len(operands) else None
+                exit_word = exit_candidate(command, operands)
                 if exit_word in ("return", "exit"):
                     exits.append({"owner": owner, "kind": exit_word, "span": loc})
                 boundary = command_boundary(command, operands)

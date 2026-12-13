@@ -201,6 +201,39 @@ def syntax_digest(name, row):
                                   separators=(",", ":"), allow_nan=False).encode("ascii"))
 
 
+def validate_rust_receiver(site):
+    """Keep cached calls consistent with the three admitted Rust protocol forms."""
+    kind = site.get("kind")
+    if (kind not in ("Call", "MethodCall", "Macro") or "receiver" not in site
+            or kind == "Macro" and site["operands"]):
+        raise RegisterError("invalid Rust syntax call form")
+    receiver = site["receiver"]
+    if kind == "MethodCall":
+        if (not valid_span(receiver) or receiver[:2] < site["span"][:2]
+                or receiver[2:] > site["callee"][:2]):
+            raise RegisterError("invalid syntax method receiver")
+    elif receiver is not None:
+        raise RegisterError("unexpected syntax receiver")
+
+
+def validate_call_ranges(language, site):
+    """Require non-overlapping lexical parts inside their own call, even on reuse."""
+    outer = site["span"]
+    callee = site["callee"]
+    if not (outer[:2] <= callee[:2] and callee[2:] <= outer[2:]):
+        raise RegisterError("callee outside syntax call")
+    if language == "rust":
+        validate_rust_receiver(site)
+    elif "receiver" in site:
+        raise RegisterError("unexpected syntax receiver")
+    previous = callee[2:]
+    for operand in site["operands"]:
+        bounds = operand["span"]
+        if bounds[:2] < previous or bounds[2:] > outer[2:]:
+            raise RegisterError("invalid syntax operand order or range")
+        previous = bounds[2:]
+
+
 def validate_syntax_row(name, row):
     language = source_language(name)
     if language is None or not isinstance(row, dict) or row.get("language") != language:
@@ -249,6 +282,7 @@ def validate_syntax_row(name, row):
                 isinstance(arg, dict) and isinstance(arg.get("kind"), str) and valid_span(arg.get("span"))
                 for arg in operands):
             raise RegisterError("invalid syntax callee or operand span")
+        validate_call_ranges(language, site)
         for arg in operands:
             if arg.keys() - {"kind", "span", "name", "source", "literal"}:
                 raise RegisterError("unexpected syntax snapshot fields")

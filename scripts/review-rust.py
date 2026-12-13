@@ -218,11 +218,12 @@ def scan_rust(source: bytes, parser_fd: int) -> dict:
                 kind == "Macro" and raw_args
             ):
                 raise ValueError("invalid Rust receiver or macro operands")
-            receiver = (
-                None
-                if raw_receiver == "-"
-                else coords.span(coords.offsets(raw_receiver, extent))
-            )
+            receiver = None
+            if raw_receiver != "-":
+                position = coords.offsets(raw_receiver, extent)
+                if position[1] > callee[0]:
+                    raise ValueError("invalid Rust receiver order")
+                receiver = coords.span(position)
             operands = []
             previous = callee[1]
             for arg in raw_args.split(",") if raw_args else ():

@@ -532,6 +532,16 @@ targets, argument bindings, behavior and execution observations separately
 in the contract register. Record the exact selection and open boundaries so
 another agent can resume the same work.
 
+The scanner checks the order and containment of each callee, optional Rust
+method receiver and operand both on collection and on reuse. A malformed
+record invalidates the entire receipt. Preserve it for diagnosis and rebuild
+from verified sources. Geometry alone cannot authenticate the original
+source or prove execution. Literal Bash `command -p` dispatch can identify
+a possible `return` or `exit`. Lookup flags and computed words still require
+separate review. Rust `safe fn` declarations inside foreign blocks retain
+their external implementation boundary. Unsupported foreign tokens appear
+as `Verbatim` and remain open for manual inspection.
+
 To check the CLI from a clean checkout, run
 `python3 -B tests/ci-validation-integration.py ContractRegisterTests IncrementalSyntaxTests`.
 The tests build local fixtures and compare a two-tree incremental scan with

@@ -4442,6 +4442,22 @@ class BashSyntaxTests(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
                          (65, b"", b"Error: cannot read or export contract inventory.\n"))
 
+    def test_command_path_option_preserves_exits_but_lookup_does_not(self):
+        """Only literal dispatch through the path option identifies an exit."""
+        source = (b"f() {\n  command -p -- return 7\n  command -pp exit 9\n"
+                  b"  command -p -p -- return 3\n  command -v return\n"
+                  b"  command -pV exit\n  command -p -- -v exit\n  command \"$mode\" exit\n}\n")
+        (self.root / "dispatch.sh").write_bytes(source)
+        result = self.cli("dispatch.sh", shfmt=self.cached_parser())
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        records = json.loads(result.stdout)["files"]["dispatch.sh"]["records"]
+        owner, = records["declarations"]
+        self.assertEqual(len(records["sites"]), 7)
+        self.assertEqual([b["kind"] for b in records["boundaries"]], ["dispatch"] * 7)
+        self.assertEqual([(e["owner"], e["kind"], e["span"][0]) for e in records["exits"]],
+                         [(owner["id"], "return", 2), (owner["id"], "exit", 3),
+                          (owner["id"], "return", 4)])
+
     def test_requires_the_pinned_executable_before_parsing(self):
         (self.root / "sample.sh").write_bytes(b":\n")
         candidate = self.root / "different-tool"
@@ -4927,6 +4943,33 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual(report["review"]["removed_from_selection"], ["helper.py"])
         self.assertEqual(report["review"]["possible_static_importers"], ["entry.py", "wrapper.py"])
 
+    def test_reuse_rejects_bad_call_geometry_even_with_consistent_digests(self):
+        """A syntactically valid range can belong to a different invocation."""
+        (self.root / "sample.py").write_bytes(b"f(x,y)\ng(z)\n")
+        scan = self.scan(self.root, "sample.py")
+        for field, reason in (
+                ("callee", b"callee outside syntax call"),
+                ("order", b"invalid syntax operand order or range"),
+                ("extent", b"invalid syntax operand order or range"),
+                ("receiver", b"unexpected syntax receiver")):
+            with self.subTest(field=field):
+                damaged = copy.deepcopy(scan)
+                row = damaged["files"]["sample.py"]
+                first, second = row["records"]["sites"]
+                if field == "callee":
+                    first["callee"] = second["callee"]
+                elif field == "order":
+                    first["operands"].reverse()
+                elif field == "extent":
+                    first["operands"][1]["span"] = second["operands"][0]["span"]
+                else:
+                    first["receiver"] = first["callee"]
+                payload = ("sample.py", "python", row["source_sha256"], row["records"])
+                encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+                row["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+                self.baseline.write_bytes(json.dumps(damaged).encode("utf-8"))
+                self.scan(self.root, "sample.py", baseline=True, expected_error=reason)
+
     def test_refuses_summary_old_schema_and_incomplete_snapshots(self):
         (self.root / "empty.py").write_bytes(b"")
         full = self.scan(self.root, "empty.py")
@@ -5063,6 +5106,52 @@ class RustSyntaxTests(unittest.TestCase):
                     invoked.assert_called_once()
                     os.fstat(fd)
 
+    def review_module(self, name):
+        """Load the selected tracked reader for direct protocol checks."""
+        spec = importlib.util.spec_from_file_location(name, PROJECT / "scripts" / (name + ".py"))
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the review tool")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        return reader
+
+    def test_receiver_must_precede_the_method_in_both_protocols(self):
+        """Use x.f() with a real, overlapping or trailing receiver."""
+        backend = self.review_module("review-rust")
+        reader = self.review_module("review-contracts")
+        for start in (0, 2, 3):
+            with self.subTest(start=start):
+                line = f"C\t-\tMethodCall\t0:5\t2:3\t{start}:{start + 1}\t"
+                with patch.object(backend, "read_report", return_value=[line]) as report:
+                    if start:
+                        with self.assertRaisesRegex(ValueError, "invalid Rust receiver order"):
+                            backend.scan_rust(b"x.f()", -1)
+                    else:
+                        call, = backend.scan_rust(b"x.f()", -1)["sites"]
+                        self.assertEqual(call["receiver"], [1, 0, 1, 1])
+                    report.assert_called_once_with(b"x.f()", -1)
+                site = {"kind": "MethodCall", "span": [1, 0, 1, 5], "callee": [1, 2, 1, 3],
+                        "receiver": [1, start, 1, start + 1], "operands": []}
+                if start:
+                    with self.assertRaisesRegex(
+                            reader.RegisterError, "invalid syntax method receiver"):
+                        reader.validate_call_ranges("rust", site)
+                else:
+                    reader.validate_call_ranges("rust", site)
+
+    def test_rust_call_forms_survive_only_with_complete_protocol_fields(self):
+        """A missing kind or receiver must not downgrade a cached method to a call."""
+        reader = self.review_module("review-contracts")
+        site = {"span": [1, 0, 1, 5], "callee": [1, 0, 1, 1], "operands": []}
+        for fields in ({"receiver": None}, {"kind": "Unknown", "receiver": None},
+                       {"kind": "Call"}, {"kind": "Macro", "receiver": None,
+                                          "operands": [{"span": [1, 2, 1, 3]}]}):
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(reader.RegisterError, "invalid Rust syntax call form"):
+                    reader.validate_call_ranges("rust", site | fields)
+        for kind in ("Call", "Macro"):
+            reader.validate_call_ranges("rust", dict(site, kind=kind, receiver=None))
+
     def test_reviewed_rust_binary_reports_utf8_scopes_operands_and_boundaries(self):
         binary = os.environ.get("REVIEW_RUST_PARSER")
         digest = os.environ.get("REVIEW_RUST_PARSER_SHA256")
@@ -5073,7 +5162,7 @@ class RustSyntaxTests(unittest.TestCase):
         source = (
             "\ufeff#!/usr/bin/env rust-script\r\n"
             "#[cfg(unix)] mod companion;\r\n"
-            "unsafe extern \"C\" { fn foreign(x: i32); }\r\n"
+            "unsafe extern \"C\" { fn foreign(x: i32); pub safe fn safe_api(x: i32); }\r\n"
             "fn été(x: R) { let cb = |n: u32| -> Result<u32, E> { return café(n)?; };\r\n"
             "x.tâche(\r\n   1, 2); log!(hidden()); let _ = async { work().await }; }\r\n"
         ).encode("utf-8")
@@ -5091,7 +5180,9 @@ class RustSyntaxTests(unittest.TestCase):
         records = files["probe.rs"]["records"]
         names = {row["name"]: row for row in records["declarations"]}
         self.assertEqual(len(records["declarations"]), len(names), "duplicate declaration name in the Rust fixture")
-        self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
+        self.assertCountEqual(names, ("été", "<closure>", "foreign", "safe_api", "<async>"))
+        self.assertEqual(names["safe_api"]["kind"], "ForeignFunction")
+        self.assertEqual(names["safe_api"]["parameters"], "(x: i32)")
         self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
         self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
 
@@ -5111,7 +5202,8 @@ class RustSyntaxTests(unittest.TestCase):
         self.assertCountEqual([(e["owner"], e["kind"]) for e in records["exits"]],
                               [(names["<closure>"]["id"], "Return"), (names["<closure>"]["id"], "Try")])
         self.assertCountEqual([b["kind"] for b in records["boundaries"]],
-                              ["ExternalModule", "Attribute", "ExternalImplementation", "UnexpandedMacro"])
+                              ["ExternalModule", "Attribute", "ExternalImplementation",
+                               "ExternalImplementation", "UnexpandedMacro"])
 
 
 if __name__ == "__main__":

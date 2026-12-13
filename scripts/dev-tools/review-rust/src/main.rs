@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::{env, fs::File, process::ExitCode};
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Expr, ForeignItemFn, ImplItemFn, Item, Macro, Signature, TraitItemFn};
@@ -108,6 +109,13 @@ impl Index {
         );
     }
 
+    fn foreign_function(&mut self, span: Span, node: &ForeignItemFn) {
+        self.function("ForeignFunction", span, &node.sig, |s| {
+            s.record(3, "ExternalImplementation", node.sig.ident.span(), &[]);
+            visit::visit_foreign_item_fn(s, node);
+        });
+    }
+
     fn call<'a>(
         &mut self,
         kind: &str,
@@ -131,6 +139,23 @@ impl Index {
         let fields = [self.location(callee), self.optional(receiver), positions];
         self.record(1, kind, span, &fields);
     }
+}
+
+/// Recover a safe foreign declaration when syn preserves it as raw tokens.
+/// Parse the full item using the original spans, without expanding attributes.
+fn safe_foreign_fn(input: ParseStream<'_>) -> syn::Result<ForeignItemFn> {
+    let attrs = input.call(syn::Attribute::parse_outer)?;
+    let vis = input.parse()?;
+    let modifier: syn::Ident = input.parse()?;
+    if modifier != "safe" || !input.peek(syn::Token![fn]) {
+        return Err(input.error("expected a safe foreign function"));
+    }
+    Ok(ForeignItemFn {
+        attrs,
+        vis,
+        sig: input.parse()?,
+        semi_token: input.parse()?,
+    })
 }
 
 impl<'ast> Visit<'ast> for Index {
@@ -197,11 +222,19 @@ impl<'ast> Visit<'ast> for Index {
         });
     }
 
+    fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
+        let syn::ForeignItem::Verbatim(tokens) = node else {
+            return visit::visit_foreign_item(self, node);
+        };
+        if let Ok(function) = safe_foreign_fn.parse2(tokens.clone()) {
+            self.foreign_function(node.span(), &function);
+        } else {
+            self.record(3, "Verbatim", node.span(), &[]);
+        }
+    }
+
     fn visit_foreign_item_fn(&mut self, node: &'ast ForeignItemFn) {
-        self.function("ForeignFunction", node.span(), &node.sig, |s| {
-            s.record(3, "ExternalImplementation", node.sig.ident.span(), &[]);
-            visit::visit_foreign_item_fn(s, node);
-        });
+        self.foreign_function(node.span(), node);
     }
 
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -371,6 +404,35 @@ mod tests {
         assert!(out.body.contains("X\t1\tTry\t"));
         assert!(out.body.contains("B\t0\tUnexpandedMacro\t"));
         assert!(collect("fn broken(").is_err());
+    }
+
+    #[test]
+    fn keeps_safe_foreign_functions_and_marks_opaque_items() {
+        let source = r#"unsafe extern "C" { #[link_name="abs"] pub safe fn magnitude(x:i32)->i32; safe static VERSION:i32; }"#;
+        let out = collect(source).unwrap();
+        let start = source.find("magnitude").unwrap();
+        let name = format!("{start}:{}", start + "magnitude".len());
+        assert_eq!(out.counts, [1, 0, 0, 3]);
+        assert!(out.body.contains(&format!("\t{name}\t")));
+        assert!(
+            out.body
+                .contains(&format!("B\t0\tExternalImplementation\t{name}\n"))
+        );
+        assert!(out.body.contains("B\t0\tAttribute\t"));
+        assert!(out.body.contains("B\t-\tVerbatim\t"));
+    }
+
+    #[test]
+    fn restores_outer_owners_after_nested_closures() {
+        let out = collect("fn f(){let c=||{let d=||g();h()};j()}").unwrap();
+        assert_eq!(out.counts, [3, 3, 0, 0]);
+        let owners: Vec<_> = out
+            .body
+            .lines()
+            .filter_map(|line| line.strip_prefix("C\t"))
+            .map(|line| line.split_once('\t').unwrap().0)
+            .collect();
+        assert_eq!(owners, ["2", "1", "0"]);
     }
 
     #[test]
