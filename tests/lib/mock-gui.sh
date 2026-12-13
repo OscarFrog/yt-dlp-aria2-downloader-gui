@@ -169,12 +169,15 @@ source "${MOCK_PROFILE_ENGINE_SOURCE:?}"
 parse_arguments "$@"
 resolve_requested_url
 validate_mode_selection
-printf '%s\0' "$@" >"${MOCK_PROFILE_ENGINE_ARGUMENTS:?}"
+# A probe or writer can emit the expected bytes and still fail, even with 73.
+printf '%s\0' "$@" >"${MOCK_PROFILE_ENGINE_ARGUMENTS:?}" || exit 74
+profile_file_mode=$(LC_ALL=C stat -c '%a' -- "${URL_FILE}") || exit 74
+profile_session_mode=$(LC_ALL=C stat -c '%a' -- "${URL_FILE%/*}") || exit 74
 printf '%s\0' "${URL}" "${IS_YOUTUBE_URL}" "${MODE}" "${OUTPUT_DIR}" \
     "${MACHINE_PROGRESS}" "${YOUTUBE_HLS_FIREFOX}" "${URL_FILE}" \
     "${RESULT_FILE}" "${YTDLP_ARIA2_SUPERVISED_SESSION:-}" \
-    "$(stat -c '%a' -- "${URL_FILE}")" "$(stat -c '%a' -- "${URL_FILE%/*}")" \
-    >"${MOCK_PROFILE_ENGINE_ACKNOWLEDGEMENT:?}"
+    "${profile_file_mode}" "${profile_session_mode}" \
+    >"${MOCK_PROFILE_ENGINE_ACKNOWLEDGEMENT:?}" || exit 74
 # A dedicated nonzero status proves the GUI reaped this deliberate pre-PLAN
 # stop without inventing a successful media publication or invoking transport.
 exit 73

@@ -1369,6 +1369,13 @@ Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.
 
+The GUI profile double reserves status 73 for the intentional stop after
+argument validation and before PLAN. Both mode probes and both NUL-delimited
+writes must succeed, even if they emitted the expected bytes. A failure at
+any of these four steps stops the double with status 74. The caller also
+checks the argument vector, all eleven acknowledgement fields, the absence
+of transport activity and the removal of the private session.
+
 The yt-dlp option assertions read the NUL-delimited arguments from the capture
 selected by each scenario. The PLAN capture supplies the output template.
 The POST capture supplies the admitted replay filename. The reader accounts for option
