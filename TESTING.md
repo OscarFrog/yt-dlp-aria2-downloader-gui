@@ -2257,6 +2257,11 @@ The automated suite checks, among other things:
   ASCII decimal without leading zeroes, with a default of 20 for an unset or
   empty value. The wait compares elapsed seconds with the requested duration.
   An out-of-range value fails before the GIO launch.
+- After installer cancellation, check the exit status and rollback separately
+  from the captured diagnostics. Require a readable regular log without a
+  symlink. An empty log is valid. A traceback in the wrapper or process-group
+  cases, or an installation announcement after early INT, fails the test.
+  A missing log or failed search is a harness error (exit 2).
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal. Compare every byte of the stable link target after reinstall

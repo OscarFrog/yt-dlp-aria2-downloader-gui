@@ -2119,6 +2119,15 @@ finally:
 PY_VALIDATOR_DESCENDANTS
 }
 
+# A cancellation status cannot establish what an unavailable log contained.
+assert_installer_signal_log() {
+    local log=$1 forbidden=$2 label=$3
+
+    [[ -f ${log} && ! -L ${log} && -r ${log} ]] \
+        || test_error "${label}: cannot verify the installer signal log."
+    assert_file_not_contains "${log}" "${forbidden}" "${label}"
+}
+
 test_installer_signal_supervision() {
     local data_home decoy_pid decoy_survived=false index installer_source_copy
     local launcher_pid launcher_status registration_status=0 signal_log signal_name
@@ -2213,10 +2222,8 @@ EOF_SIGNAL_VALIDATOR
             "installer wrapper ${signal_name} rollback"
         assert_no_install_temporary_files_at "${data_home}" \
             "installer wrapper ${signal_name} cleanup"
-        if grep -Fq 'Traceback (most recent call last)' "${signal_log}"; then
-            cat -- "${signal_log}" >&2 || true
-            fail "Installer ${signal_name} emitted a Python traceback."
-        fi
+        assert_installer_signal_log "${signal_log}" 'Traceback (most recent call last)' \
+            "Installer wrapper ${signal_name} diagnostics"
     done
 
     # Bash starts asynchronous children with SIGINT ignored. A delayed python3
@@ -2274,9 +2281,8 @@ EOF_SIGNAL_PYTHON
         'installer pre-Python INT cancellation'
     assert_no_install_temporary_files_at "${data_home}" \
         'installer pre-Python INT cleanup'
-    if grep -Fq 'Launcher installed:' "${signal_log}"; then
-        fail 'Installer completed after pre-Python INT cancellation.'
-    fi
+    assert_installer_signal_log "${signal_log}" 'Launcher installed:' \
+        'Installer pre-Python INT cancellation'
 
     # The same guarantee applies when the signal reaches the wrapper and helper
     # together through their complete foreground process group.
@@ -2317,10 +2323,8 @@ EOF_SIGNAL_PYTHON
             "installer foreground-group ${signal_name} rollback"
         assert_no_install_temporary_files_at "${data_home}" \
             "installer foreground-group ${signal_name} cleanup"
-        if grep -Fq 'Traceback (most recent call last)' "${signal_log}"; then
-            cat -- "${signal_log}" >&2 || true
-            fail "Installer foreground-group ${signal_name} emitted a Python traceback."
-        fi
+        assert_installer_signal_log "${signal_log}" 'Traceback (most recent call last)' \
+            "Installer foreground-group ${signal_name} diagnostics"
     done
 }
 
