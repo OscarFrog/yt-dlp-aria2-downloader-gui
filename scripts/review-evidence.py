@@ -16,6 +16,11 @@ _EVENT = re.compile(
     r"event=(start|complete) monotonic_ms=([0-9]{1,19})(?: status=([0-9]+))?"
 )
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
+# New collector kinds stay open until their names have a reviewed meaning.
+_NAMED_KINDS = frozenset({
+    "ClassDef", "FunctionDef", "AsyncFunctionDef", "FuncDecl",
+    "Function", "Method", "TraitMethod", "ForeignFunction", "Trait", "Impl", "Module", "MacroDefinition",
+})
 
 
 def _event(line: str, started: dict, expected: Mapping[str, str]) -> None:
@@ -136,6 +141,52 @@ def _guard_text(lines: list[bytes], location: list[int] | None,
     if bounds not in guards:
         guards[bounds] = _slice(lines, location)
     return guards[bounds]
+
+
+def _named_children(items: list) -> dict:
+    """Index a verified parent-first list. Repeated siblings are ambiguous."""
+    children = {}
+    seen = set()
+    for pos, item in enumerate(items):
+        parent = item["parent"]
+        if item["id"] in seen or (parent is not None and parent not in seen):
+            raise ValueError("invalid declaration owner or identity")
+        seen.add(item["id"])
+        if item["kind"] in _NAMED_KINDS:
+            key = parent, item["kind"], item["name"]
+            children[key] = None if key in children else pos
+    return children
+
+
+def declaration_pairs(before: dict, after: dict, path: str) -> dict:
+    """Locate unique names under paired lexical owners in two verified scans."""
+    old, new = before[path], after[path]
+    left = old["records"]["declarations"]
+    right = new["records"]["declarations"]
+    unmatched = set(range(len(right)))
+    pending = []
+    pairs = []
+    if old["language"] != new["language"] or old["collector_sha256"] != new["collector_sha256"]:
+        return {"pairs": [], "open_before": list(range(len(left))), "open_after": sorted(unmatched)}
+    if old["source_sha256"] == new["source_sha256"] and old["records_sha256"] != new["records_sha256"]:
+        raise ValueError("conflicting scans for identical inputs")
+    previous = _named_children(left)
+    current = _named_children(right)
+    owners: dict[str, str] = {}
+    for pos, item in enumerate(left):
+        parent, kind, name = item["parent"], item["kind"], item["name"]
+        if previous.get((parent, kind, name)) != pos or (parent is not None and parent not in owners):
+            pending.append(pos)
+            continue
+        mapped = owners[parent] if parent is not None else None
+        successor = current.get((mapped, kind, name))
+        if successor is None:
+            pending.append(pos)
+            continue
+        pairs.append([pos, successor])
+        owners[item["id"]] = right[successor]["id"]
+        unmatched.remove(successor)
+    return {"pairs": pairs, "open_before": pending, "open_after": sorted(unmatched)}
 
 
 def _keys(row: dict, raw: bytes) -> dict:

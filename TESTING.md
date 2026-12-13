@@ -1479,7 +1479,18 @@ after all checks succeed. Reject a missing or partial document. Keep first
 failures, use a fresh pass on reopening and never infer a complete
 qualification from the log parser alone.
 
-For a [scan comparison](#compare-detailed-scans), also call
+For a [scan comparison](#compare-detailed-scans), use
+`helpers["declaration_pairs"](before["files"], after["files"], path)`
+for each changed path in both verified scans. Each declaration pair gives
+the old and new zero-based ordinals. Match a name and kind only within a
+uniquely matched parent chain. Leave ambiguous siblings, anonymous units,
+unpaired owners and changed collectors open. Review `open_before` and
+`open_after` separately. Resolve a site's owner through the declaration
+pairs before comparing its location. A line match cannot restore an
+unmatched owner. Review changes in bodies, callers and dependencies even
+when the declaration has a unique successor.
+
+For Bash, also call
 `helpers["bash_pairs"](before["files"], after["files"], read_source)`
 on the two validated detailed receipts. The trusted callback receives
 `"before"` or `"after"` and the selected path. Return exact bytes from that

@@ -148,7 +148,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
   Reuse completed FULL groups and overlapping FAST checks under its evidence
   rules.
   [Verify each evidence set once](TESTING.md#one-verification-pass-per-evidence-set).
-  Use the shared helpers for FULL reports and changed Bash call sites.
+  Use the shared helpers for FULL reports, declarations and Bash calls.
+  Pair named declarations only under matched lexical owners. Never assign
+  an ambiguous name or a reused coordinate to a different owner.
   Match owners, operands and local guards, including equal-width edits.
   Keep unresolved sites open and publish only complete results.
   Before starting an expensive run, check for a matching run already

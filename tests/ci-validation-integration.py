@@ -4667,6 +4667,59 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.report(self.log)
             self.assertEqual(accepted.call_count, 2)
 
+    def test_declaration_matches_require_unique_lexical_owners(self):
+        """A new setUp must not steal the old setUp from a later class."""
+        def row(identifier, name, parent=None, kind="FunctionDef"):
+            return dict(id=identifier, name=name, parent=parent, kind=kind)
+
+        def scan(items, mark, collector="same"):
+            return {"f.py": dict(language="python", source_sha256=mark, records_sha256=mark,
+                                 collector_sha256=collector, records={"declarations": items})}
+
+        pair = self.reader.declaration_pairs
+        left = [row("a1", "Workspace", kind="ClassDef"),
+                row("b1", "Coordination", kind="ClassDef"), row("s1", "setUp", "b1"),
+                row("n1", "callback", "s1"), row("l1", "lambda", "s1", "Lambda")]
+        right = [row("a2", "Workspace", kind="ClassDef"), row("s2", "setUp", "a2"),
+                 row("n2", "callback", "s2"), row("b2", "Coordination", kind="ClassDef"),
+                 row("s3", "setUp", "b2"), row("n3", "callback", "s3"),
+                 row("l3", "lambda", "s3", "Lambda")]
+        old, new = scan(left, "old"), scan(right, "new")
+        self.assertEqual(pair(old, new, "f.py"), {
+            "pairs": [[0, 0], [1, 3], [2, 4], [3, 5]], "open_before": [4], "open_after": [1, 2, 6],
+        })
+        duplicate = scan([*right, row("s4", "setUp", "b2")], "more")
+        self.assertEqual(pair(old, duplicate, "f.py"), {
+            "pairs": [[0, 0], [1, 3]], "open_before": [2, 3, 4], "open_after": [1, 2, 4, 5, 6, 7],
+        })
+        self.assertEqual(pair(duplicate, old, "f.py"), {
+            "pairs": [[0, 0], [3, 1]], "open_before": [1, 2, 4, 5, 6, 7], "open_after": [2, 3, 4],
+        })
+        self.assertEqual(pair(old, scan(left, "old", "different"), "f.py"), {
+            "pairs": [], "open_before": list(range(5)), "open_after": list(range(5)),
+        })
+        for invalid in ([left[2]], left + [left[0]]):
+            with self.assertRaisesRegex(ValueError, "^invalid declaration owner or identity$"):
+                pair(old, scan(invalid, "bad"), "f.py")
+        new["f.py"]["source_sha256"] = "old"
+        with self.assertRaisesRegex(ValueError, "^conflicting scans for identical inputs$"):
+            pair(old, new, "f.py")
+
+    def test_anonymous_rust_owners_never_pair_named_descendants(self):
+        for kind, name in (("AsyncBlock", "<async>"), ("Closure", "<closure>")):
+            with self.subTest(kind=kind):
+                items = [
+                    dict(id="root", name="run", parent=None, kind="Function"),
+                    dict(id="unit", name=name, parent="root", kind=kind),
+                    dict(id="inner", name="callback", parent="unit", kind="Function"),
+                ]
+                record = dict(language="rust", collector_sha256="same", records={"declarations": items})
+                before = {"f.rs": dict(record, source_sha256="a", records_sha256="left")}
+                after = {"f.rs": dict(record, source_sha256="b", records_sha256="right")}
+                self.assertEqual(self.reader.declaration_pairs(before, after, "f.rs"), {
+                    "pairs": [[0, 0]], "open_before": [1, 2], "open_after": [1, 2],
+                })
+
     def test_library_never_succeeds_as_an_obsolete_command(self):
         result = subprocess.run(
             [sys.executable, "-IB", self.reader.__file__, "groups"],
