@@ -1753,6 +1753,12 @@ The automated suite checks, among other things:
   the requested URL absent from GUI, engine, and yt-dlp process arguments;
 - conservative preservation of abandoned private aria2 staging after SIGKILL;
   names, markers and legacy fingerprints alone do not authorize its removal.
+  Compare the exact entries, identities, modes and file bytes of the four
+  idle synthetic directories before the reservation check and after the
+  independent transfer. Keep the actual crash workspace separate because
+  its remaining users cannot be assumed quiescent. Observe mock process
+  shutdown after the crash. Require a complete warning for each abandoned
+  entry in this destination and none for the other destination's fixture.
   Symlink, unknown-entry, invalid-mode and cross-destination negative controls,
   plus active-session
   inode replacement of the plan and post-success replacement of the aria2

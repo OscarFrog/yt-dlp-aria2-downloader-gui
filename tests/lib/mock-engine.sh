@@ -1603,6 +1603,64 @@ mock_private_metadata_directory() {
     printf '%s\n' "${directory}"
 }
 
+# Only the four fixed, quiescent synthetic trees are read. The separate
+# post-crash workspace may still have live users and is not a fixture.
+mock_staging_fingerprint() {
+    (($# == 4)) || return 2
+    python3 -IB - "$@" <<'PY_STAGING_FINGERPRINT'
+"""Compare private test fixtures without echoing paths or file contents."""
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+MARKER = '.yt-dlp-aria2-owner-v1'
+LEGACY = {'plan.json', 'cookies.txt'}
+MARKED = LEGACY | {MARKER, 'aria2.input', 'manifest.json', 'foreign.txt'}
+
+
+def identity(info):
+    """Keep object identity and metadata, except access time affected by inspection."""
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def fingerprint():
+    """A missing or altered test object is distinct from an inspection error."""
+    records = []
+    for path, names, mode in zip(sys.argv[1:], (LEGACY, MARKED, {MARKER}, {MARKER}),
+                                 (0o700, 0o700, 0o755, 0o700), strict=True):
+        root = Path(path)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
+                or info.st_uid != os.geteuid() or set(os.listdir(root)) != names):
+            return 'changed'
+        records.append(identity(info))
+        for name in sorted(names):
+            entry = root / name
+            info = entry.lstat()
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.geteuid() or not 0 < info.st_size <= 256):
+                return 'changed'
+            with entry.open('rb') as stream:
+                data = stream.read(257)
+                held = os.fstat(stream.fileno())
+                if len(data) != info.st_size or identity(held) != identity(info):
+                    raise OSError('incomplete fixture observation')
+            records.append((name, identity(info), hashlib.sha256(data).hexdigest()))
+    return hashlib.sha256(repr(records).encode('ascii')).hexdigest()
+
+
+try:
+    print(fingerprint())
+except FileNotFoundError:
+    print('changed')
+except OSError:
+    sys.exit(2)
+PY_STAGING_FINGERPRINT
+}
+
 test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
@@ -1611,6 +1669,9 @@ test_mock_engine_private_staging() {
     local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
+    local initial_staging final_staging preserved_staging warning_status
+    local warning_prefix='Warning: preserving legacy staging for manual inspection: '
+    local -a staging_fixtures
     local prepared_logs=''
     local replacement_log replacement_original replacement_pid
     local replacement_result replacement_staging replacement_started
@@ -2061,7 +2122,7 @@ PY_OWNED_STAGING_CRASH
     crash_status=0
     wait "${crash_pid}" || crash_status=$?
     assert_equals 137 "${crash_status}" 'owned private-staging crash SIGKILL status'
-    sleep 0.2
+    assert_no_test_processes 'private staging crash left a live mock process'
 
     [[ -d ${crash_staging} ]] \
         || fail 'SIGKILL unexpectedly ran private staging cleanup.'
@@ -2119,6 +2180,12 @@ PY_OWNED_STAGING_CRASH
         >"${cross_candidate}/.yt-dlp-aria2-owner-v1"
     chmod 600 -- "${cross_candidate}/.yt-dlp-aria2-owner-v1"
 
+    staging_fixtures=("${legacy_exact}" "${ambiguous_marked}" "${invalid_mode}" "${cross_candidate}")
+    initial_staging=$(mock_staging_fingerprint "${staging_fixtures[@]}") \
+        || test_error 'Cannot inspect staging fixture before launch.'
+    [[ ${initial_staging} =~ ^[0123456789abcdef]{64}$ ]] \
+        || test_error 'Cannot admit initial staging fixture.'
+
     prepare_argument_log 'private-staging-crash-reservation'
     prepared_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}") \
         || exit "$?"
@@ -2172,9 +2239,32 @@ PY_OWNED_STAGING_CRASH
     esac
     [[ -d ${cross_candidate} ]] \
         || fail 'A different output directory was cleaned cross-destination.'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'preserving legacy staging for manual inspection' \
-        'ambiguous staging preservation diagnostic'
+    final_staging=$(mock_staging_fingerprint "${staging_fixtures[@]}") \
+        || test_error 'Cannot inspect staging fixture after launch.'
+    [[ ${final_staging} == changed || ${final_staging} =~ ^[0123456789abcdef]{64}$ ]] \
+        || test_error 'Cannot inspect staging fixture from a malformed receipt.'
+    [[ ${final_staging} == "${initial_staging}" ]] \
+        || fail 'An abandoned staging fixture changed.'
+    # One warning about a different directory is insufficient. Do not copy
+    # the complete engine log into the test failure diagnostic.
+    for preserved_staging in "${crash_staging}" "${legacy_exact}" "${ambiguous_marked}" \
+        "${invalid_mode}" "${symlink_candidate}" "${cross_candidate}"; do
+        warning_status=0
+        _text_contains_literal $'\n'"${ASSERT_OUTPUT}"$'\n' \
+            $'\n'"${warning_prefix}${preserved_staging##*/}"$'\n' \
+            || warning_status=$?
+        case ${warning_status} in
+            0)
+                [[ ${preserved_staging} != "${cross_candidate}" ]] \
+                    || fail 'Cross-destination staging preservation warning.'
+                ;;
+            1)
+                [[ ${preserved_staging} == "${cross_candidate}" ]] \
+                    || fail 'Missing staging preservation warning.'
+                ;;
+            *) test_error 'Cannot inspect staging preservation warning.' ;;
+        esac
+    done
 
     rm -rf -- \
         "${crash_staging}" \
