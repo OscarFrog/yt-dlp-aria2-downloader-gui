@@ -1557,10 +1557,14 @@ The delayed mv fixture publishes its own PID with a same-directory rename
 before waiting for the release marker or delay. The worker's actual PGID
 publication stays blocked during that wait.
 
-For the blocked FFmpeg, delayed mv and Zenity TERM cases the receipt must
-contain exactly the four ASCII bytes of the signal name. The FFmpeg and mv
-doubles record INT separately and exit 130 for INT or 143 for TERM. A missing
-or empty receipt cannot establish delivery. Check their actual traps with
+For the blocked FFmpeg, delayed mv, Zenity and long download TERM cases,
+require exactly the four ASCII bytes `TERM`. The yt-dlp and aria2 workers
+record the signal received by the handler. For the final aria2 diagnostic,
+record it only after flushing the pipe. Verify worker delivery independently
+of the parent status on CLI termination, staging replacement, progress
+errors, blocked dialogs and cancellation. The FFmpeg and mv doubles also
+record INT separately and exit 130 for INT or 143 for TERM. A missing or
+empty receipt cannot establish delivery. Check their actual traps with
 the fixture safety suite. A failed write of a refusal diagnostic to stderr
 must preserve the selected exit status in the command doubles and GUI
 timeout wrapper. Required test data on stdout, including injected URLs

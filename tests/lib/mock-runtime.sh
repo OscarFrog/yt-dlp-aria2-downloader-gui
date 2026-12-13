@@ -922,6 +922,7 @@ test_mock_runtime_progress_errors() {
         'progress-timeout worker started before injected timeout'
     wait_for_file "${progress_timeout_marker}" 10 \
         'progress-timeout worker receives TERM'
+    assert_mock_term_receipt "${progress_timeout_marker}" "progress-timeout worker"
     assert_diagnostic_question "${progress_timeout_question_log}" \
         'progress dialog timed out' \
         'progress-timeout diagnostic'
@@ -949,6 +950,7 @@ test_mock_runtime_progress_errors() {
         'progress-error worker started before injected error'
     wait_for_file "${progress_error_marker}" 10 \
         'progress-error worker receives TERM'
+    assert_mock_term_receipt "${progress_error_marker}" "progress-error worker"
     assert_diagnostic_question "${progress_error_question_log}" \
         'The progress dialog exited with status 42.' \
         'unexpected progress status diagnostic'

@@ -1777,6 +1777,8 @@ test_mock_engine_private_staging() {
         'private staging replacement TERM exit status'
     wait_for_file "${replacement_termination_marker}" 10 \
         'private staging replacement worker receives TERM'
+    assert_mock_term_receipt "${replacement_termination_marker}" \
+        "private staging replacement worker"
     assert_no_test_processes \
         'private staging replacement left worker processes'
 
@@ -1851,6 +1853,8 @@ test_mock_engine_private_staging() {
         'private staging sensitive-file replacement TERM exit status'
     wait_for_file "${active_file_termination_marker}" 10 \
         'private staging sensitive-file replacement receives TERM'
+    assert_mock_term_receipt "${active_file_termination_marker}" \
+        "private staging sensitive-file replacement worker"
     assert_mock_preserved_media "${active_file_plan}" "${active_plan_fd}" \
         'foreign allowlisted-name replacement must survive cleanup' \
         'identity-changed private plan replacement'

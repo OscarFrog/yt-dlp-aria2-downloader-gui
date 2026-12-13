@@ -735,7 +735,7 @@ startup_delay = float(sys.argv[3])
 def terminate(signal_number, _frame):
     if termination_marker:
         with open(termination_marker, "w", encoding="utf-8") as marker:
-            marker.write("terminated")
+            marker.write(signal.Signals(signal_number).name.removeprefix("SIG"))
     raise SystemExit(128 + signal_number)
 
 
@@ -1141,7 +1141,7 @@ def terminate(signal_number, _frame):
         sys.stdout.buffer.flush()
     if termination_marker:
         with open(termination_marker, "w", encoding="utf-8") as marker:
-            marker.write("terminated")
+            marker.write(signal.Signals(signal_number).name.removeprefix("SIG"))
     raise SystemExit(128 + signal_number)
 
 

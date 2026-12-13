@@ -52,6 +52,7 @@ test_mock_signal_cli_download() {
     wait "${cli_engine_pid}" || cli_engine_status=$?
     assert_equals '143' "${cli_engine_status}" 'CLI TERM exit status'
     wait_for_file "${cli_termination_marker}" 10 'CLI child process receives TERM'
+    assert_mock_term_receipt "${cli_termination_marker}" "CLI download"
     assert_no_test_processes 'CLI signal forwarding left worker processes'
 }
 
@@ -79,6 +80,7 @@ test_mock_signal_cli_aria2_diagnostic() {
     wait "${engine_pid}" || engine_status=$?
     assert_equals '143' "${engine_status}" 'aria2 diagnostic cancellation status'
     wait_for_file "${termination_marker}" 10 'aria2 diagnostic signal handler completion'
+    assert_mock_term_receipt "${termination_marker}" "CLI aria2 diagnostic"
     assert_file_contains "${signal_log}" \
         'Final aria2 diagnostic: [REDACTED_URL]' \
         'aria2 signal diagnostic drains through both filters'
@@ -4822,6 +4824,8 @@ test_mock_signal_gui_blocked_progress() {
             || fail "Blocked-progress ${signal_name} handling took ${elapsed_milliseconds}ms."
         wait_for_file "${worker_termination_marker}" 5 \
             "blocked-progress ${signal_name} worker receives TERM"
+        assert_mock_term_receipt "${worker_termination_marker}" \
+            "blocked-progress ${signal_name} worker"
         wait_for_file "${zenity_termination_marker}" 5 \
             "blocked-progress ${signal_name} Zenity receives TERM"
         assert_mock_term_receipt "${zenity_termination_marker}" \
@@ -4861,6 +4865,7 @@ test_mock_signal_gui_cancellation() {
         MOCK_TERMINATION_MARKER="${termination_marker}" \
         "${GUI_UNDER_TEST}"
     wait_for_file "${termination_marker}" 10 'worker group receives TERM'
+    assert_mock_term_receipt "${termination_marker}" "ordinary cancellation worker"
     assert_no_test_processes 'ordinary cancellation left worker processes'
 
     # Closing Zenity also closes the progress FIFO. A monitor terminated by the
@@ -4917,6 +4922,8 @@ EOF_CANCEL_SIGPIPE_MONITOR
         "${GUI_UNDER_TEST}"
     wait_for_file "${cancel_monitor_termination_marker}" 10 \
         'monitor-SIGPIPE cancellation reaches the worker group'
+    assert_mock_term_receipt "${cancel_monitor_termination_marker}" \
+        "monitor-SIGPIPE cancellation worker"
     read_arguments "${cancel_info_log}" cancel_info_arguments
     assert_array_contains cancel_info_arguments '--info' \
         'monitor-SIGPIPE cancellation uses an information dialog'
