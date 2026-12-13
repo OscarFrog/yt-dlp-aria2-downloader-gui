@@ -96,6 +96,23 @@ assert_mock_logs_stayed_empty() {
     [[ ${incomplete} == false ]] || test_error 'A prepared mock activity log could not be verified.'
 }
 
+# Compare the entire private receipt, including the final LF. A repeated
+# injection or an empty receipt must not satisfy a single expected event.
+assert_mock_receipt() {
+    (($# == 3)) || test_error 'assert_mock_receipt requires a path, expected text and label.'
+    local receipt=$1 expected=$2 label=$3 status=0
+
+    [[ ${receipt} == /* && -f ${receipt} && ! -L ${receipt} ]] \
+        || test_error "${label}: expected a regular private receipt."
+    { cmp -s -- "${receipt}" - || status=$?; } <<<"${expected}" \
+        || test_error "${label}: cannot supply the expected receipt."
+    case ${status} in
+        0) ;;
+        1) fail "${label}: incorrect event or exit status." ;;
+        *) test_error "${label}: cannot compare receipt (cmp status ${status})." ;;
+    esac
+}
+
 read_arguments() {
     local file=$1
     local output_array=$2

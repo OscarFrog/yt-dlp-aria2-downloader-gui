@@ -1969,6 +1969,7 @@ case ${1:-} in
         if [[ ${MOCK_CANCEL_AFTER_EOF:-0} == 1 ]]; then
             cat >/dev/null
             sleep "${MOCK_CANCEL_AFTER_EOF_JITTER_SECONDS:-0}"
+            trap 'printf "%d\n" "$?" >>"${MOCK_LATE_CANCEL_RECEIPT:?}" || :' EXIT
             exit 1
         fi
         if [[ ${MOCK_CANCEL:-0} == 1 ]]; then

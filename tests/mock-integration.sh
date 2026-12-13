@@ -126,7 +126,7 @@ except OSError as error:
 parse_mock_arguments "$@"
 
 for required_command in \
-    awk bash cat chmod date dirname env grep head install ln mkdir mkfifo mktemp mv readlink \
+    awk bash cat chmod cmp date dirname env grep head install ln mkdir mkfifo mktemp mv readlink \
     realpath rm setsid sleep stat timeout touch tr flock sha256sum wc python3 find ps; do
     require_test_command "${required_command}"
 done

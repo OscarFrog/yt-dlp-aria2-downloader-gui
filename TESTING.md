@@ -1697,6 +1697,12 @@ Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.
 
+For the mocked cancellation cases, check the simulated monitor exit (141)
+and the dialog exit after progress EOF (1) in separate, freshly emptied
+private receipts. Each must contain exactly one line. The GUI must return
+130 for explicit cancellation and 0 with fresh, nonempty media for a late
+cancel. The simulated monitor status does not establish signal delivery.
+
 The GUI profile double reserves status 73 for the intentional stop after
 argument validation and before PLAN. Both mode probes and both NUL-delimited
 writes must succeed, even if they emitted the expected bytes. A failure at

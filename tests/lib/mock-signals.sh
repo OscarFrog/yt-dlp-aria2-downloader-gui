@@ -4836,6 +4836,9 @@ test_mock_signal_gui_blocked_progress() {
 test_mock_signal_gui_cancellation() {
     local cancel_info_log cancel_monitor_bundle cancel_monitor_question_log
     local cancel_monitor_termination_marker cancel_monitor_worker_marker
+    local monitor_receipt="${TEST_ROOT}/cancel-monitor.status"
+    local late_receipt="${TEST_ROOT}/cancel-after-eof.status"
+    local late_media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local published_cancel_info_log published_cancel_marker
     local published_cancel_question_log
     local pgid_delay_marker termination_marker worker_start_marker
@@ -4885,6 +4888,7 @@ test_mock_signal_gui_cancellation() {
 set -euo pipefail
 
 printf '%s\n' '0'
+trap 'printf "%d\n" "$?" >>"${MOCK_CANCEL_MONITOR_RECEIPT:?}" || :' EXIT
 exit 141
 EOF_CANCEL_SIGPIPE_MONITOR
     chmod 0755 -- "${cancel_monitor_bundle}/progress-monitor.sh"
@@ -4898,9 +4902,11 @@ EOF_CANCEL_SIGPIPE_MONITOR
         "${cancel_monitor_termination_marker}" \
         "${cancel_monitor_worker_marker}"
     prepare_argument_log 'cancel-with-monitor-sigpipe'
+    : >"${monitor_receipt}"
     assert_status_split 130 \
         'monitor SIGPIPE does not mask an explicit cancellation' \
         env MOCK_GUI_REAL="${cancel_monitor_bundle}/download-video-gui.sh" \
+        MOCK_CANCEL_MONITOR_RECEIPT="${monitor_receipt}" \
         MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_LONG_DOWNLOAD=1 MOCK_CANCEL=1 \
         MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
@@ -4926,6 +4932,7 @@ EOF_CANCEL_SIGPIPE_MONITOR
         'monitor-SIGPIPE cancellation diagnostic'
     assert_no_test_processes \
         'monitor-SIGPIPE cancellation left worker processes'
+    assert_mock_receipt "${monitor_receipt}" 141 'cancellation monitor receipt'
 
     # The private result record is the engine's atomic success boundary. A
     # cancel that arrives after its no-overwrite publication must not report a
@@ -4987,9 +4994,15 @@ EOF_CANCEL_SIGPIPE_MONITOR
     # A Cancel response received after a successful worker exit must be reported as
     # success, not as a misleading cancellation.
     prepare_argument_log 'cancel-after-worker-success'
+    rm -f -- "${late_media}"
+    : >"${late_receipt}"
     assert_status 0 'late cancellation does not hide completed download' \
-        env MOCK_CANCEL_AFTER_EOF=1 "${GUI_UNDER_TEST}"
+        env MOCK_CANCEL_AFTER_EOF=1 MOCK_LATE_CANCEL_RECEIPT="${late_receipt}" \
+        "${GUI_UNDER_TEST}"
     assert_no_test_processes 'late-cancel success left worker processes'
+    assert_mock_receipt "${late_receipt}" 1 'late-cancel receipt'
+    [[ -f ${late_media} && ! -L ${late_media} && -s ${late_media} ]] \
+        || fail 'Late cancellation lost the completed media.'
 }
 
 test_mock_signal_gui_startup_error() {
