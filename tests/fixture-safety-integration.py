@@ -1678,6 +1678,63 @@ trap 'if shopt -q nocasematch; then printf "on\n"; else printf "off\n"; fi' EXIT
                         self.assertEqual(self.literal_assertion(setting, name, text, needle, b'probe'),
                                          (status, error))
 
+    def test_literal_search_requires_a_completed_comparison(self):
+        """Refuse an incomplete match even when a negative assertion would pass."""
+        body = r"""
+: "${SOURCE_ROOT:?}" "${OBSERVED_ROOT:?}" "${FAULT:?}" "${HELPER:?}"
+# shellcheck source=tests/lib/assert.sh
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+builtin shopt -s nocasematch
+shopt() {
+    if [[ $1 == -q && $2 == nocasematch && ${FAULT} == query ]]; then
+        printf '%s\n' "${FAULT}" >>"${OBSERVED_ROOT}"
+        return 71
+    fi
+    if [[ $1 == -u && $2 == nocasematch && ${BASH_SUBSHELL} -gt 0 ]]; then
+        printf '%s\n' "${FAULT}" >>"${OBSERVED_ROOT}"
+        case ${FAULT} in
+            setup) return 1 ;;
+            empty) exit 0 ;;
+            malformed)
+                printf 'unknown'
+                exit 0
+                ;;
+            late)
+                printf '1'
+                exit 74
+                ;;
+            interrupted) exit 143 ;;
+            *) exit 97 ;;
+        esac
+    fi
+    builtin shopt "$@"
+}
+args=(private-marker marker)
+[[ ${HELPER} == _text_contains_literal ]] || args+=(probe)
+if "${HELPER}" "${args[@]}"; then
+    printf 'accepted\n'
+else
+    printf 'rejected\n'
+fi
+"""
+        failures = {
+            "query": "inspect nocasematch (status 71)",
+            "setup": "compare literal text (status 1)",
+            "empty": "compare literal text (no verdict)",
+            "malformed": "compare literal text (no verdict)",
+            "late": "compare literal text (status 74)",
+            "interrupted": "compare literal text (status 143)",
+        }
+        helpers = ("assert_text_contains", "assert_text_not_contains", "_text_contains_literal")
+        for helper in helpers:
+            for fault, reason in failures.items():
+                with self.subTest(helper=helper, fault=fault):
+                    self.observed.unlink(missing_ok=True)
+                    result = self.shell(body, env={"HELPER": helper, "FAULT": fault})
+                    self.assertEqual(self.observed.read_bytes(), (fault + "\n").encode("ascii"))
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (2, "", f"TEST ERROR: Cannot {reason}.\n"))
+
     def test_link_assertion_preserves_case_and_shell_option(self):
         link = os.fsencode(self.base / 'case-sensitive-link')
         actual = b'A.\n\xff'

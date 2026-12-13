@@ -819,6 +819,12 @@ an analyzer and a known valid input. The digest cannot attest imported code,
 shared libraries, credentials or services. A dry run of pip-audit establishes
 no vulnerability verdict. Use a separate live read to verify GitHub access.
 
+When pytest and Coverage.py use separate environments, run the collected
+pytest node with pytest and measure the same unittest selector with
+`coverage run --branch` on its test script. Record the two results separately.
+Finding both executables on PATH does not establish that the coverage
+interpreter can import pytest.
+
 ### Python quality audit
 
 For everyday changes, select checks for the contracts and callers affected.
@@ -1243,6 +1249,21 @@ prevent qualification. Do not repeat a suite with an unchanged diagnosed
 environment failure. Reuse a diagnosis only while its execution environment is
 unchanged; another sandbox or agent execution context may have different access.
 
+Before running engine-backed mocks in a new sandbox, check both historical
+coordination parents in that same context. A private TMPDIR alone cannot
+establish that these paths are usable. Require status zero from each command
+separately before proceeding.
+
+```bash
+python3 -IB private-aria2-plan.py media-local-safe --output-dir /tmp
+python3 -IB private-aria2-plan.py media-local-safe --output-dir /var/tmp
+```
+
+These read-only probes check the parent chains and local filesystems. They
+cannot establish that the per-user directories can be created or locked.
+If either probe fails, use the authorized native qualification context and
+retain the original failure. Do not change directory permissions.
+
 Doctor's clean Git status also excludes ignored local evidence. Static source
 checks can inspect those files: keep new audit output outside the checkout,
 preserve existing evidence, and qualify the same candidate in a clean worktree
@@ -1500,6 +1521,12 @@ zombie-only inventories with identity revalidation before releasing tracked
 resources. Runner integration includes a
 non-reaping outer parent, a no-bootstrap negative control, and live-child,
 identity and exit-status checks for this fixture lifecycle.
+
+Literal text assertions distinguish presence, absence and an incomplete
+comparison. With Bash `nocasematch` enabled, require both a successful
+isolated comparison and an explicit result. Failed setup, an interrupted
+comparison or a missing result is a harness error (exit 2). Keep diagnostics
+free of the compared text on those paths.
 
 The mock root is an owned mode-0700 directory held open from allocation to
 cleanup. Cleanup requires matching device/inode, owner and mode, traverses from
