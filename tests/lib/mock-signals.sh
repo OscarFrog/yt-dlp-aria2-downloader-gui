@@ -4841,6 +4841,7 @@ test_mock_signal_gui_cancellation() {
     local cancel_info_log cancel_monitor_bundle cancel_monitor_question_log
     local cancel_monitor_termination_marker cancel_monitor_worker_marker
     local monitor_receipt="${TEST_ROOT}/cancel-monitor.status"
+    local dialog_receipt="${TEST_ROOT}/cancel-progress.status"
     local late_receipt="${TEST_ROOT}/cancel-after-eof.status"
     local late_media="${OUTPUT_DIR}/Mock media [abc123].webm"
     local published_cancel_info_log published_cancel_marker
@@ -4856,14 +4857,17 @@ test_mock_signal_gui_cancellation() {
     worker_start_marker="${TEST_ROOT}/cancel-worker-started"
     rm -f -- "${termination_marker}" "${worker_start_marker}"
     prepare_argument_log 'cancel-process-group'
+    : >"${dialog_receipt}"
     assert_status_split 130 'cancellation terminates the process group' \
         timeout --signal=TERM --kill-after=2s 15s \
         env MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_LONG_DOWNLOAD=1 MOCK_CANCEL=1 \
         MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
+        MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
         MOCK_STARTED_MARKER="${worker_start_marker}" \
         MOCK_TERMINATION_MARKER="${termination_marker}" \
         "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${dialog_receipt}" 1 'Ordinary cancellation dialog'
     wait_for_file "${termination_marker}" 10 'worker group receives TERM'
     assert_mock_term_receipt "${termination_marker}" "ordinary cancellation worker"
     assert_no_test_processes 'ordinary cancellation left worker processes'
@@ -4907,6 +4911,7 @@ EOF_CANCEL_SIGPIPE_MONITOR
         "${cancel_monitor_termination_marker}" \
         "${cancel_monitor_worker_marker}"
     prepare_argument_log 'cancel-with-monitor-sigpipe'
+    : >"${dialog_receipt}"
     : >"${monitor_receipt}"
     assert_status_split 130 \
         'monitor SIGPIPE does not mask an explicit cancellation' \
@@ -4916,10 +4921,12 @@ EOF_CANCEL_SIGPIPE_MONITOR
         MOCK_LONG_DOWNLOAD=1 MOCK_CANCEL=1 \
         MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
         MOCK_STARTED_MARKER="${cancel_monitor_worker_marker}" \
+        MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
         MOCK_TERMINATION_MARKER="${cancel_monitor_termination_marker}" \
         MOCK_INFO_ARGS_LOG="${cancel_info_log}" \
         MOCK_QUESTION_ARGS_LOG="${cancel_monitor_question_log}" \
         "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${dialog_receipt}" 1 'Monitor cancellation dialog'
     wait_for_file "${cancel_monitor_termination_marker}" 10 \
         'monitor-SIGPIPE cancellation reaches the worker group'
     assert_mock_term_receipt "${cancel_monitor_termination_marker}" \
@@ -4953,14 +4960,17 @@ EOF_CANCEL_SIGPIPE_MONITOR
         "${published_cancel_info_log}" \
         "${published_cancel_question_log}"
     prepare_argument_log 'cancel-after-result-publication'
+    : >"${dialog_receipt}"
     assert_status 0 'confirmed result publication wins the cancel race' \
         env MOCK_BLOCK_AFTER_RESULT_PUBLICATION=1 \
+        MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
         MOCK_RESULT_PUBLICATION_MARKER="${published_cancel_marker}" \
         MOCK_CANCEL=1 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 \
         MOCK_STARTED_MARKER="${published_cancel_marker}" \
         MOCK_INFO_ARGS_LOG="${published_cancel_info_log}" \
         MOCK_QUESTION_ARGS_LOG="${published_cancel_question_log}" \
         "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${dialog_receipt}" 1 'Published-result cancellation dialog'
     wait_for_file "${published_cancel_marker}" 10 \
         'result record is published before cancellation'
     [[ ! -s ${published_cancel_info_log} ]] \
@@ -4986,11 +4996,14 @@ EOF_CANCEL_SIGPIPE_MONITOR
     if proc_children_fallback_is_observable; then
         pgid_delay_marker="${TEST_ROOT}/pgid-delay-terminated"
         prepare_argument_log 'delayed-pgid-publication'
+        : >"${dialog_receipt}"
         assert_status_split 130 'cancellation works before PGID-file publication' \
             timeout --signal=TERM --kill-after=2s 15s \
             env MOCK_DELAY_PGID_PUBLISH=1 MOCK_CANCEL=1 \
+            MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
             MOCK_PGID_DELAY_TERMINATION_MARKER="${pgid_delay_marker}" \
             "${GUI_UNDER_TEST}"
+        assert_mock_receipt "${dialog_receipt}" 1 'Delayed PGID cancellation dialog'
         wait_for_file "${pgid_delay_marker}" 10 'delayed PGID worker receives TERM'
         assert_no_test_processes 'delayed-PGID cancellation left worker processes'
         assert_mock_term_receipt "${pgid_delay_marker}" 'delayed PGID worker'

@@ -1701,7 +1701,11 @@ Shared file assertions accept a relative filename of `-`. Whole-line
 assertions take one LF-free expected value, including an empty value. Only LF
 separates records in the file. A last record may end at EOF.
 
-For the mocked cancellation cases, check the simulated monitor exit (141)
+For each immediate mock cancellation, arm a dialog EXIT receipt only
+after the readiness wait and jitter succeed. Require exactly one status 1
+in a fresh private file, including for network mocks and after confirmed
+result publication. An earlier command can also fail with status 1.
+Check the simulated monitor exit (141)
 and the dialog exit after progress EOF (1) in separate, freshly emptied
 private receipts. Each must contain exactly one line. The GUI must return
 130 for explicit cancellation and 0 with fresh, nonempty media for a late

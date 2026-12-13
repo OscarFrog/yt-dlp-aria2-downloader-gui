@@ -2758,6 +2758,7 @@ PY_PUBLICATION_RECOVERY
 
 test_mock_engine_network_signals() {
     local scenario output result phases marker termination protocol private_path
+    local dialog_receipt
     local state_home log_dir
     local -a invocation=()
     local -a retained_logs=()
@@ -2790,10 +2791,14 @@ test_mock_engine_network_signals() {
             # state separate from the later successful GUI scenarios.
             state_home="${TEST_ROOT}/network-cancel-${scenario}.state"
             log_dir="${state_home}/yt-dlp-aria2-downloader"
+            dialog_receipt="${TEST_ROOT}/network-cancel-${scenario}.status"
+            : >"${dialog_receipt}"
             assert_status 130 "network ${scenario} cancellation" \
                 "${invocation[@]}" XDG_STATE_HOME="${state_home}" MOCK_CANCEL=1 \
+                MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
                 MOCK_USE_DEFAULT_PROFILE=1 \
                 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 "${GUI_UNDER_TEST}"
+            assert_mock_receipt "${dialog_receipt}" 1 "network ${scenario} cancel dialog"
             shopt -s nullglob
             retained_logs=("${log_dir}"/download-*.log)
             shopt -u nullglob

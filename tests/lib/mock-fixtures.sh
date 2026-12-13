@@ -1986,6 +1986,8 @@ case ${1:-} in
             IFS= read -r _ || true
             wait_for_mock_worker_start
             sleep "${MOCK_CANCEL_JITTER_SECONDS:-0}"
+            # A failed wait can itself exit 1. Arm only the intended action.
+            trap 'printf "%d\n" "$?" >>"${MOCK_CANCEL_DIALOG_RECEIPT:?}" || :' EXIT
             exit 1
         fi
 
