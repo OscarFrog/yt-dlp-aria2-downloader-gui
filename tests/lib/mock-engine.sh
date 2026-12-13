@@ -1276,6 +1276,41 @@ assert_mock_record_exchange() {
     exec {held}<&- || test_error 'Cannot close the mock record.'
 }
 
+# The final 75 alone does not identify which member of the PLAN pipeline
+# failed. Observe both doubles and the engine's diagnosis independently.
+assert_mock_plan_filter_failure() {
+    (($# == 3)) || test_error 'Expected producer status, URL and label.'
+    local expected=$1 url=$2 label=$3 proof post_reference status=0
+    [[ ${expected} == 0 || ${expected} == 23 ]] || test_error 'Unexpected PLAN producer status.'
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'plan-filter.XXXXXXXX') \
+        || test_error 'Cannot prepare PLAN receipts.'
+    post_reference=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}") \
+        || test_error 'Cannot prepare POST activity observations.'
+    env MOCK_PLAN_EXIT_STATUS="${expected}" MOCK_PIPELINE_REDACTOR_FAILURE=1 \
+        MOCK_PLAN_OUTCOMES="${proof}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio -- "${url}" \
+        >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_equals 75 "${status}" "${label}"
+    cmp -s -- "${MOCK_PLAN_CALL_LOG}" - <<<'call' \
+        || test_error 'Expected exactly one PLAN attempt.'
+    if [[ ! -f ${proof}/producer || -L ${proof}/producer ]] \
+        || ! cmp -s -- "${proof}/producer" - <<<"${expected}"; then
+        test_error 'Cannot confirm the PLAN producer exit.'
+    fi
+    if [[ ! -f ${proof}/filter || -L ${proof}/filter ]] \
+        || ! cmp -s -- "${proof}/filter" - <<<'75'; then
+        test_error 'Cannot confirm the diagnostic filter exit.'
+    fi
+    assert_file_has_line "${proof}/stderr" \
+        '[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics.' \
+        'PLAN filter failure diagnostic'
+    assert_file_has_line "${proof}/stderr" 'Download failed during format planning with exit code 75.' \
+        'PLAN filter status diagnostic'
+    assert_mock_logs_stayed_empty "${post_reference}" \
+        'Failed PLAN allowed unexpected POST activity.' "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}"
+}
+
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file existing_result_fd held_lock_fd
     local result_comparison=0
@@ -1468,24 +1503,12 @@ test_mock_engine_failure_paths() {
     done
 
     prepare_argument_log 'pipeline-redactor-status'
-    assert_status 75 'a successful producer does not mask redactor failure' \
-        env MOCK_PIPELINE_REDACTOR_FAILURE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=pipeline-redactor-status'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'format planning with exit code 75' \
-        'redactor failure status diagnostic'
+    assert_mock_plan_filter_failure 0 'https://example.com/watch?v=pipeline-redactor-status' \
+        'a successful producer does not mask redactor failure'
 
     prepare_argument_log 'pipeline-redactor-priority'
-    assert_status 75 'redactor failure remains fatal when the producer also fails' \
-        env MOCK_PLAN_EXIT_STATUS=23 MOCK_PIPELINE_REDACTOR_FAILURE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=pipeline-redactor-priority'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'format planning with exit code 75' \
-        'redactor failure is not masked by a producer failure'
+    assert_mock_plan_filter_failure 23 'https://example.com/watch?v=pipeline-redactor-priority' \
+        'redactor failure remains fatal when the producer also fails'
 
     # A second engine instance targeting the same canonical destination must fail
     # before yt-dlp can manipulate shared .part, merge, or remux files.

@@ -1255,6 +1255,12 @@ the viewer bytes against the sole private publication. Each case uses fresh
 state and requires exactly one status receipt. A missing input, missing
 receipt or unobservable dialog log cannot establish confidentiality.
 
+The two `engine-core` PLAN filter failures require separate EXIT receipts
+from the mocked producer (0 then 23) and diagnostic filter (75 in each
+case). Require one PLAN attempt, both failure lines on stderr, engine
+status 75 and no POST activity. These cases check failure propagation
+with a substituted filter. They do not execute its Python classifier.
+
 For FFprobe tail packets use the selected stream's explicit DTS, then a
 generic DTS, then that stream's effective PTS. Empty overrides select the
 next fallback. These are decimal strings in seconds.

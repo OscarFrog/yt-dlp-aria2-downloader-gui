@@ -513,6 +513,9 @@ done
 
 if [[ ${dump_single_json} == true ]]; then
     printf 'call\n' >>"${MOCK_PLAN_CALL_LOG}"
+    if [[ -n ${MOCK_PLAN_OUTCOMES:-} ]]; then
+        trap '(printf "%s\n" "$?" >>"${MOCK_PLAN_OUTCOMES}/producer") || :' EXIT
+    fi
     printf '%s\0' "$@" >"${MOCK_PLAN_ARG_LOG}"
 else
     printf 'call\n' >>"${MOCK_POST_CALL_LOG}"
@@ -2076,6 +2079,9 @@ set -euo pipefail
 if [[ ${1:-} == -I && ${2:-} == -S && ${3:-} == -u && ${4:-} == -c &&
     ${5:-} == *'[YTDLP_DIAGNOSTIC]'* ]]; then
     if [[ ${MOCK_PIPELINE_REDACTOR_FAILURE:-0} == 1 ]]; then
+        if [[ -n ${MOCK_PLAN_OUTCOMES:-} ]]; then
+            trap '(printf "%s\n" "$?" >>"${MOCK_PLAN_OUTCOMES}/filter") || :' EXIT
+        fi
         exit 75
     fi
     program=$5
