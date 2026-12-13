@@ -1553,7 +1553,9 @@ rpmsign() {
                                 "signer call sequence")
                 self.assertTrue(original.read_bytes() == self.UNSIGNED, "unsigned input changed")
                 if diagnostic:
-                    self.assertFalse((root / "dist").exists(),
+                    # Inspect the directory entry, including dangling links.
+                    # Failed enumeration must not count as an absent publication.
+                    self.assertFalse("dist" in os.listdir(root),
                                      "rejected state prepared a signed publication")
                 else:
                     self.assertTrue(
@@ -2768,18 +2770,35 @@ printf '%s\n' "$op" >> "$FIXTURE/calls"
                         self.assertEqual(result, "stress-signals")
 
     def test_failed_fedora_provision_never_starts_tool_installation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            deadline = root / 'timeout'
-            deadline.write_text('#!/bin/sh\nexit 71\n')
-            deadline.chmod(0o755)
-            for workflow, step_name in (('real-tools.yml', 'Install real engines'),
-                                        ('real-tools.yml', 'Install real engines and current yt-dlp stable'),
-                                        ('release.yml', 'Install current Fedora 45 engines and pinned yt-dlp')):
+        """Require one exact provisioning attempt and no subsequent venv invocation."""
+        expected = b"\0".join((b"timeout", b"--signal=TERM", b"--kill-after=10s", b"6m",
+                               b"bash", b"./scripts/ci-fedora-media.sh", b""))
+        stub = r'''#!/bin/sh
+printf '%s\0' "${0##*/}" "$@" >>"${TRACE:?}" || exit 73
+exit 71
+'''
+        for workflow, step_name in (
+            ("real-tools.yml", "Install real engines"),
+            ("real-tools.yml", "Install real engines and current yt-dlp stable"),
+            ("release.yml", "Install current Fedora 45 engines and pinned yt-dlp"),
+        ):
+            with (
+                self.subTest(workflow=workflow, step=step_name),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                trace = root / "trace"
+                for tool in ("timeout", "python3"):
+                    executable = root / tool
+                    executable.write_text(stub, encoding="ascii")
+                    executable.chmod(0o700)
                 source = self.step(workflow, step_name)
-                p = subprocess.run(['bash', '-c', source], env=dict(os.environ, PATH=tmp + ':' + os.defpath),
-                                   capture_output=True, timeout=2)
+                p = subprocess.run(["/usr/bin/bash", "-c", source], cwd=root,
+                                   env={"PATH": tmp, "TRACE": str(trace), "RUNNER_TEMP": tmp},
+                                   capture_output=True, timeout=2, check=False)
                 self.assertEqual(p.returncode, 71, step_name)
+                self.assertTrue(trace.is_file() and trace.read_bytes() == expected,
+                                "unexpected provisioning trace")
 
     def test_fedora_media_identity_tracks_installed_rpm_and_rejects_substitution(self):
         source = (PROJECT / "scripts/ci-fedora-media.sh").read_text()
