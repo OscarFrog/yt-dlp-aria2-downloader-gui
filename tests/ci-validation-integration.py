@@ -2612,12 +2612,64 @@ class VersionBoundaryTests(unittest.TestCase):
         self.assertEqual(output, b"\n".join(expected) + b"\n")
 
     @staticmethod
-    def step(workflow, name):
-        text = (PROJECT / ".github/workflows" / workflow).read_text()
-        block = text.split("      - name: " + name + "\n", 1)[1]
-        block = block.split("\n      - ", 1)[0].split("        run: |\n", 1)[1]
-        return "\n".join(line[10:] for line in block.splitlines()
-                         if line.startswith("          ")) + "\n"
+    def step(workflow, name, *, job=None):
+        """Read a unique named literal run block in the repository's validated YAML layout."""
+        text = WorkflowContractTests.workflow(workflow)
+        if job is not None:
+            if text.split("\n").count(f"  {job}:") != 1:
+                raise ValueError(f"Expected one job {job} in {workflow}")
+            text = WorkflowContractTests.jobs(text)[job]
+
+        # A step ends at the next sibling or enclosing key. A scalar ends sooner
+        # if the step has more fields. Blank lines inside a heredoc are data.
+        lines = text.split("\n")
+        marker = f"      - name: {name}"
+        if lines.count(marker) != 1:
+            raise ValueError(f"Expected one step {name} in {workflow}")
+        body = []
+        for line in lines[lines.index(marker) + 1:]:
+            if line.strip() and not line.startswith("        "):
+                break
+            body.append(line)
+        runs = [line for line in body if line.startswith("        run:")]
+        if runs != ["        run: |"]:
+            raise ValueError(f"Expected one literal run block for {name}")
+
+        script = []
+        for line in body[body.index(runs[0]) + 1:]:
+            if line.strip() and not line.startswith("          "):
+                break
+            script.append(line[10:])
+        command = "\n".join(script).rstrip("\n")
+        if not command.strip():
+            raise ValueError(f"Empty run block for {name}")
+        return command + "\n"
+
+    def test_step_preserves_literal_data_and_rejects_ambiguous_replays(self):
+        """A duplicated step name must never redirect a replay to a different job."""
+        prefix = "name: Example\njobs:\n  first:\n    steps:\n"
+        marker = "      - name: Replay\n"
+        run = marker + "        run: |\n"
+        first = run + "          exit 99\n"
+        second = run + "          cat <<'END'\n          a\n\n          b\n          END\n\n"
+        sample = (prefix + first + "  second:\n    steps:\n" + second
+                   + "        env:\n          VAR: inert\n")
+        with patch.object(WorkflowContractTests, "workflow", return_value=sample):
+            with self.assertRaisesRegex(ValueError, "Expected one step"):
+                self.step("fixture.yml", "Replay")
+            with self.assertRaisesRegex(ValueError, "Expected one job"):
+                self.step("fixture.yml", "Replay", job="missing")
+            self.assertEqual(self.step("fixture.yml", "Replay", job="second"),
+                             "cat <<'END'\na\n\nb\nEND\n")
+        for fragment, reason in (
+            (first + second, "Expected one step"),
+            (marker + "        run: exit 0\n", "Expected one literal"),
+            (run + "\n", "Empty run block"),
+        ):
+            with self.subTest(reason=reason), patch.object(
+                WorkflowContractTests, "workflow", return_value=prefix + fragment
+            ), self.assertRaisesRegex(ValueError, reason):
+                self.step("fixture.yml", "Replay", job="first")
 
     def test_previous_package_authentication_in_both_workflows(self):
         tag, commit, repo = "v2.4.6", "a" * 40, CHECK.REPOSITORY
@@ -3814,7 +3866,7 @@ run_integration_suites() { run_static_validation; }
             self.assertEqual(json.loads((diagnostics / "logs.json").read_text())["directory"], str(logs))
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
-        script = VersionBoundaryTests.step("shell.yml", "Run validation")
+        script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
         command = "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
         fixture = r'''
