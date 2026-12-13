@@ -4286,10 +4286,14 @@ def record_error(kind, error, traceback):
         print("unexpected exception", file=sys.stderr)
 sys.excepthook = record_error
 """
-report = {"schema_version": 1, "ready": True, "required": {"failed": 0},
+# Both valid counts and deliberately malformed JSON numbers reach the oracle.
+required: dict[str, int | float] = {"failed": 0}
+report = {"schema_version": 1, "ready": True, "required": required,
           "checks": [{"id": name, "status": "pass"} for name in
-                     ("python-version", "private-temp", "loopback-bind", "external-https", "shfmt-cache",
+                     ("private-temp", "loopback-bind", "external-https", "shfmt-cache",
                       "shfmt-ready", "repository-state")]}
+report["checks"].append({"id": "python-version", "level": "required", "status": "pass",
+                         "detail": "3.15.0+fixture"})
 # Keep both optimization controls and vary only one JSON field per malformed report.
 for optimize in ("1", "2"):
     for ready, version, failed, expected_error in (
@@ -4302,7 +4306,7 @@ for optimize in ("1", "2"):
     ):
         report["ready"] = ready
         report["schema_version"] = version
-        report["required"]["failed"] = failed
+        required["failed"] = failed
         result = subprocess.run([sys.executable, *flags, json.dumps(report)], input=exception_probe + match[2],
                                 text=True, capture_output=True, timeout=5,
                                 env=os.environ | {"PYTHONOPTIMIZE": optimize})
@@ -4315,6 +4319,8 @@ PY_DOCTOR_OPTIMIZATION
 }
 
 test_run_all_doctor_contract() {
+    # Only the two explicit version cases may activate the mock or write a receipt.
+    local -x DOCTOR_MOCK_VERSION='' DOCTOR_VERSION_RECEIPT=''
     local doctor_mock_bin="${TEST_RUNNER_LOG_DIR}/doctor-bin"
     local offline_shfmt_root="${TEST_RUNNER_LOG_DIR}/offline-shfmt-cache"
     local project_dir=${SCRIPT_DIR%/*}
@@ -4459,9 +4465,21 @@ exec "${DOCTOR_REAL_GIT:?}" "$@"
 EOF_MOCK_GIT
     cat >"${doctor_mock_bin}/python3" <<'EOF_MOCK_PYTHON'
 #!/usr/bin/env bash
-if [[ $* == *'platform.python_version()'* ]]; then
-    printf '3.15.2\n'
-    exit "${DOCTOR_MOCK_PYTHON_VERSION_STATUS:-0}"
+if [[ $# == 2 && $1 == -c && $2 == *'platform.python_version()'* && -n ${DOCTOR_MOCK_VERSION:-} ]]; then
+    # Run the original one-line probe with only its two version inputs replaced.
+    status=0
+    "${DOCTOR_REAL_PYTHON:?}" -I -B -c '
+import os
+from unittest.mock import patch
+
+version = os.environ["DOCTOR_MOCK_VERSION"]
+with (
+    patch("platform.python_version", return_value=version + "+fixture"),
+    patch("sys.version_info", (*map(int, version.split(".")), "final", 0)),
+):
+    '"$2" || status=$?
+    printf '%d\n' "${status}" >>"${DOCTOR_VERSION_RECEIPT:?}" || exit 74
+    exit "${status}"
 fi
 if [[ $* == *'import socket;'* ]]; then
     exit "${DOCTOR_MOCK_LOOPBACK_STATUS:-0}"
@@ -4486,6 +4504,8 @@ EOF_MOCK_PYTHON
 
     assert_status 0 'doctor emits a ready JSON report' \
         env \
+        DOCTOR_MOCK_VERSION=3.15.0 \
+        DOCTOR_VERSION_RECEIPT="${TEST_RUNNER_LOG_DIR}/python-minimum.status" \
         DOCTOR_EXPECTED_SAFE_DIRECTORY="${project_dir}" \
         DOCTOR_REAL_ARIA2="${real_aria2}" \
         DOCTOR_REAL_GIT="${real_git}" \
@@ -4493,6 +4513,8 @@ EOF_MOCK_PYTHON
         PATH="${doctor_mock_bin}:${PATH}" \
         SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
         "${run_all}" --doctor --json
+    assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/python-minimum.status" 0 \
+        'unexpected exit from the minimum Python version probe'
     doctor_output=${ASSERT_OUTPUT}
     if ! python3 -I -B - "${doctor_output}" <<'PY_READY_DOCTOR'
 import json
@@ -4505,7 +4527,10 @@ failed = report["required"]["failed"]
 assert type(version) is int and version == 1, "invalid doctor schema_version"
 assert report["ready"] is True, "invalid doctor ready"
 assert type(failed) is int and failed == 0, "invalid doctor required.failed"
-assert checks["python-version"]["status"] == "pass"
+python_check, = (item for item in report["checks"] if item["id"] == "python-version")
+assert python_check["level"] == "required" and python_check["status"] == "pass"
+assert len(python_check["detail"].splitlines()) == 1
+assert "3.15.0+fixture" in python_check["detail"].split()
 assert checks["private-temp"]["status"] == "pass"
 assert checks["loopback-bind"]["status"] == "pass"
 assert checks["external-https"]["status"] == "pass"
@@ -4515,6 +4540,34 @@ assert checks["repository-state"]["status"] == "pass"
 PY_READY_DOCTOR
     then
         fail 'doctor ready report is invalid or incomplete'
+    fi
+
+    assert_status 69 'doctor rejects Python below the minimum' \
+        env \
+        DOCTOR_MOCK_VERSION=3.14.99 \
+        DOCTOR_VERSION_RECEIPT="${TEST_RUNNER_LOG_DIR}/python-older.status" \
+        DOCTOR_REAL_ARIA2="${real_aria2}" \
+        DOCTOR_REAL_GIT="${real_git}" \
+        DOCTOR_REAL_PYTHON="${real_python}" \
+        PATH="${doctor_mock_bin}:${PATH}" \
+        SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
+        "${run_all}" --doctor --json
+    assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/python-older.status" 1 \
+        'unexpected exit from the older Python version probe'
+    if ! python3 -I -B - "${ASSERT_OUTPUT}" <<'PY_OLD_PYTHON_DOCTOR'
+import json
+import sys
+
+report = json.loads(sys.argv[1])
+failed = report["required"]["failed"]
+assert report["ready"] is False and type(failed) is int and failed == 1
+python_check, = (item for item in report["checks"] if item["id"] == "python-version")
+assert python_check["level"] == "required" and python_check["status"] == "fail"
+assert len(python_check["detail"].splitlines()) == 1
+assert "3.14.99+fixture" in python_check["detail"].split()
+PY_OLD_PYTHON_DOCTOR
+    then
+        fail 'doctor did not attribute the refusal to the older Python probe'
     fi
 
     for doctor_format in text json; do

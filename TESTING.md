@@ -1190,6 +1190,13 @@ shfmt binary is already cached; otherwise both a provisionable cache target
 and successful HTTPS probe are required for formatter readiness. Any failed
 required capability makes the command exit with status `69`.
 
+The doctor integration checks run the actual Python version expression with
+synthetic 3.15.0 and 3.14.99 inputs. Check the probe's own exit code (0 and
+1 respectively) and require a single detail line with the fixture version.
+A traceback after the version must fail the test. Require acceptance at the
+minimum and a single required failure below it (doctor exit 69). This tests
+the admission rule on the supported interpreter.
+
 The doctor integration checks require private signal receipts from the
 synthetic aria2 version probe. The unbounded writer must encounter a closed
 pipe and the stalled producer must receive TERM. An immediate tool failure can
