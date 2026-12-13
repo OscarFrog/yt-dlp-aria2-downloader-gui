@@ -1968,7 +1968,12 @@ The automated suite checks, among other things:
   seven-second polling budget does not bound an individual observer call;
 - independent progress-monitor and Zenity statuses across the private
   owner-only FIFO, plus 64 KiB accepted-stdout and in-memory stderr bounds for
-  captured dialogs;
+  captured dialogs. For the oversized entry, record the 65,537-byte
+  response in both the Close and View log cases. Close must leave no
+  viewer log. View log must display the exact size-limit diagnostic.
+  For a failed entry containing a private URL, check the entire sanitized
+  line, including the absence of the URL suffix. Both viewed diagnostics
+  must have exactly one filename and disappear after viewing.
 - process-group recovery when PGID-file publication is delayed;
 - immediate readiness-record unlinking in standalone-PGID and shared-session
   PID paths, including before an uncatchable worker crash;

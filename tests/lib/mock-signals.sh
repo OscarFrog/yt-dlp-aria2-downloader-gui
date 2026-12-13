@@ -5051,11 +5051,36 @@ test_mock_signal_gui_startup_error() {
         || fail 'Silent worker-start failure incorrectly opened a log viewer.'
 }
 
+# A temporary diagnostic is observed by the viewer before GUI cleanup.
+# Require one filename and check the exact sanitized line without echoing it.
+assert_mock_zenity_view() {
+    (($# == 4)) || test_error 'assert_mock_zenity_view expects a log, capture, line and label.'
+    local viewer_log=$1 captured=$2 expected=$3 label=$4
+    local argument diagnostic_file='' filenames=0
+    local -a text_info_arguments=()
+
+    read_arguments "${viewer_log}" text_info_arguments
+    assert_array_contains text_info_arguments '--text-info' "${label} opens the diagnostic viewer"
+    for argument in "${text_info_arguments[@]}"; do
+        case ${argument} in
+            --filename=*)
+                ((filenames += 1))
+                diagnostic_file=${argument#--filename=}
+                ;;
+            *) ;;
+        esac
+    done
+    assert_equals 1 "${filenames}" "${label} viewer filename count"
+    [[ ${diagnostic_file} == /* && ! -e ${diagnostic_file} && ! -L ${diagnostic_file} ]] \
+        || fail "${label} private diagnostic was not removed after viewing."
+    assert_mock_receipt "${captured}" "${expected}" "${label} diagnostic content"
+}
+
 test_mock_signal_zenity_status() {
-    local diagnostic_capture diagnostic_file error_capture
+    local diagnostic_capture error_capture
+    local entry_receipt="${TEST_ROOT}/zenity-limit-entry.status"
     local oversized_question_log oversized_text_info_log
     local unexpected_question_log unexpected_text_info_log
-    local -a text_info_arguments=()
 
     # Scenario group: Zenity dialog status mapping.
     error_capture="${TEST_ROOT}/zenity-errors.txt"
@@ -5081,39 +5106,45 @@ test_mock_signal_zenity_status() {
     assert_diagnostic_question "${unexpected_question_log}" \
         'Zenity could not display the URL entry dialog.' \
         'Zenity entry error diagnostic'
-    read_arguments "${unexpected_text_info_log}" text_info_arguments
-    assert_array_contains text_info_arguments '--text-info' \
-        'Zenity error opens the diagnostic viewer'
-    diagnostic_file=''
-    for argument in "${text_info_arguments[@]}"; do
-        case ${argument} in
-            --filename=*) diagnostic_file=${argument#--filename=} ;;
-            *) ;;
-        esac
-    done
-    [[ -n ${diagnostic_file} && ! -e ${diagnostic_file} ]] \
-        || fail 'The private Zenity diagnostic was not removed after viewing.'
-    assert_file_contains "${diagnostic_capture}" \
-        '[REDACTED_URL]' \
-        'Zenity viewer receives the correct private diagnostic'
-    assert_file_not_contains "${diagnostic_capture}" \
-        'secret.example' \
-        'Zenity diagnostic redacts URL-like values'
+    assert_mock_zenity_view "${unexpected_text_info_log}" "${diagnostic_capture}" \
+        'Zenity failed for [REDACTED_URL]' 'Unexpected entry error'
 
     oversized_question_log="${TEST_ROOT}/zenity-oversized-question.bin"
     oversized_text_info_log="${TEST_ROOT}/zenity-oversized-text-info.bin"
     rm -f -- "${oversized_question_log}" "${oversized_text_info_log}"
+    : >"${entry_receipt}"
     assert_status 1 'oversized Zenity entry output is rejected' \
-        env MOCK_ZENITY_ENTRY_OUTPUT_BYTES=65537 \
+        env MOCK_ZENITY_ENTRY_OUTPUT_BYTES=65537 MOCK_ENTRY_RECEIPT="${entry_receipt}" \
         MOCK_QUESTION_STATUS=1 \
         MOCK_QUESTION_ARGS_LOG="${oversized_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${oversized_text_info_log}" \
         "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${entry_receipt}" '65537' 'Oversized entry output size'
     assert_diagnostic_question "${oversized_question_log}" \
         'Zenity could not display the URL entry dialog.' \
         'oversized Zenity output diagnostic'
-    [[ ! -s ${oversized_text_info_log} ]] \
+    [[ ! -e ${oversized_text_info_log} && ! -L ${oversized_text_info_log} ]] \
         || fail 'Close unexpectedly opened the oversized-output diagnostic.'
+
+    # Close cannot reveal which error occurred. Exercise View log separately.
+    oversized_question_log="${TEST_ROOT}/zenity-limit-view-question.bin"
+    oversized_text_info_log="${TEST_ROOT}/zenity-limit-view-text-info.bin"
+    diagnostic_capture="${TEST_ROOT}/zenity-limit-view.txt"
+    rm -f -- "${oversized_question_log}" "${oversized_text_info_log}" "${diagnostic_capture}"
+    : >"${entry_receipt}"
+    assert_status 1 'oversized entry reports the capture limit' \
+        env MOCK_ZENITY_ENTRY_OUTPUT_BYTES=65537 MOCK_ENTRY_RECEIPT="${entry_receipt}" \
+        MOCK_QUESTION_STATUS=0 \
+        MOCK_QUESTION_ARGS_LOG="${oversized_question_log}" \
+        MOCK_TEXT_INFO_ARGS_LOG="${oversized_text_info_log}" \
+        MOCK_TEXT_INFO_CONTENT_CAPTURE="${diagnostic_capture}" \
+        "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${entry_receipt}" '65537' 'Oversized entry output size'
+    assert_diagnostic_question "${oversized_question_log}" \
+        'Zenity could not display the URL entry dialog.' \
+        'oversized entry View log diagnostic'
+    assert_mock_zenity_view "${oversized_text_info_log}" "${diagnostic_capture}" \
+        'Zenity output exceeded the 64 KiB capture limit.' 'Oversized entry'
 }
 
 run_mock_signal_group() {

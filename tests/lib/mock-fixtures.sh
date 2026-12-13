@@ -1906,6 +1906,9 @@ case ${1:-} in
             printf -v entry_output '%*s' \
                 "${MOCK_ZENITY_ENTRY_OUTPUT_BYTES}" ''
             printf '%s' "${entry_output// /X}"
+            if [[ -n ${MOCK_ENTRY_RECEIPT:-} ]]; then
+                printf '%d\n' "${#entry_output}" >>"${MOCK_ENTRY_RECEIPT}"
+            fi
             exit 0
         fi
         printf '%s\n' \
