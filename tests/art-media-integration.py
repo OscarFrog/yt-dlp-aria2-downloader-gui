@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 import copy
 from decimal import Decimal, localcontext
 import errno
@@ -16,6 +17,7 @@ import functools
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import io
 import json
 import math
 import os
@@ -1386,6 +1388,46 @@ def create_hls_fixture(web: Path, base: str, *, duration: int = 4, gop: int = 10
             "description": "PRIVATE EXTRACTION METADATA MUST NOT REACH MKV"}
 
 
+class EngineCancelled(SystemExit):
+    """A managed signal recorded by capture_engine, after its cleanup."""
+
+
+_media_result: ContextVar[MediaResult | None] = ContextVar("media_result", default=None)
+
+
+class MediaResult(unittest.TextTestResult):
+    cancellation: EngineCancelled | None = None
+    requested: int | None = None
+
+    def startTestRun(self):
+        self.token = _media_result.set(self)
+
+    def stopTestRun(self):
+        _media_result.reset(self.token)
+        # An expected error can consume the primary exception during rescue.
+        # Never let the shortened suite print OK in that case.
+        if self.requested and self.wasSuccessful():
+            raise EngineCancelled(128 + self.requested)
+
+    def addError(self, test, err):
+        if isinstance(err[1], EngineCancelled):
+            # Stop scheduling, but let unittest run case and class cleanups.
+            if self.wasSuccessful():
+                self.cancellation = err[1]
+            self.stop()
+        super().addError(test, err)
+
+
+class MediaRunner(unittest.TextTestRunner):
+    resultclass = MediaResult
+
+    def run(self, test):
+        result = super().run(test)
+        if result.cancellation is not None:
+            raise result.cancellation
+        return result
+
+
 def capture_engine(arguments: list[str], environment: dict[str, str], root: Path,
                    on_tick=None) -> subprocess.CompletedProcess:
     """Let the engine retire its separately supervised workers before cleanup."""
@@ -1403,7 +1445,7 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
             if not requested:
                 primary = error
                 return
-            primary = SystemExit(128 + requested)
+            primary = EngineCancelled(128 + requested)
         detail = f" (errno {error.errno})" if isinstance(error, OSError) else ""
         primary.add_note(f"ARTE engine cleanup failed during {phase}{detail}")
 
@@ -1433,14 +1475,14 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
         deadline = time.monotonic() + 90
         while True:
             if requested:
-                raise SystemExit(128 + requested)
+                raise EngineCancelled(128 + requested)
             if on_tick is not None:
                 on_tick()
             try:
                 stdout, stderr = process.communicate(timeout=0.2)
             except subprocess.TimeoutExpired:
                 if requested:
-                    raise SystemExit(128 + requested) from None
+                    raise EngineCancelled(128 + requested) from None
                 if time.monotonic() >= deadline:
                     raise AssertionError("ARTE engine qualification exceeded its deadline")
                 continue
@@ -1448,7 +1490,12 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
             completed = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
             break
     except BaseException as error:
-        primary = error
+        if requested and not isinstance(error, EngineCancelled):
+            primary = EngineCancelled(128 + requested)
+            detail = f" (errno {error.errno})" if isinstance(error, OSError) else ""
+            primary.add_note(f"ARTE engine capture failed after cancellation{detail}")
+        else:
+            primary = error
         if process is not None and not collected:
             try:
                 for _ in range(2):
@@ -1478,10 +1525,16 @@ def capture_engine(arguments: list[str], environment: dict[str, str], root: Path
                 signal.signal(number, handler)
             except BaseException as restore_error:
                 record_cleanup_failure(f"{number.name} restoration", restore_error)
+    if requested:
+        # Cancel this run even if a callback failed first or its error is expected.
+        result = _media_result.get()
+        if result is not None:
+            result.requested = result.requested or requested
+            result.stop()
     if primary is not None:
         raise primary
     if requested:
-        raise SystemExit(128 + requested)
+        raise EngineCancelled(128 + requested)
     assert completed is not None
     return completed
 
@@ -1554,11 +1607,94 @@ class EngineCaptureTests(unittest.TestCase):
                     signal.raise_signal(number)
                     return streams
 
+                events = []
+
+                class Scenario(unittest.TestCase):
+                    def capture(self):
+                        self.addClassCleanup(events.append, "class")
+                        self.addCleanup(events.append, "case")
+                        capture_engine([sys.executable, "-I", "-c", "raise SystemExit(7)"], {}, root)
+
+                    def later(self):
+                        events.append("next")
+
+                cases = unittest.TestSuite([Scenario("capture"), Scenario("later")])
                 with mock.patch.object(subprocess.Popen, "communicate", finish), self.assertRaises(SystemExit) as stopped:
-                    capture_engine([sys.executable, "-I", "-c", "raise SystemExit(7)"], {}, root)
+                    MediaRunner(stream=io.StringIO()).run(cases)
                 self.assertEqual(natural, [7])
+                self.assertEqual(events, ["case", "class"])
                 self.assertEqual(stopped.exception.code, 128 + number)
                 self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_signal_and_callback_failure_stop_in_first_fault_order(self) -> None:
+        for signal_first, expected_fault in ((True, False), (False, False), (False, True)):
+            with self.subTest(signal_first=signal_first, expected=expected_fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                events = []
+                fault = OSError(errno.ENOSPC, "injected callback failure")
+
+                def tick():
+                    events.append("callback")
+                    if signal_first:
+                        signal.raise_signal(signal.SIGTERM)
+                    raise fault
+
+                def collect(timeout):
+                    events.append(("collect", timeout))
+                    if not signal_first:
+                        signal.raise_signal(signal.SIGTERM)
+                    child.returncode = 7
+                    return b"", b""
+
+                def capture():
+                    try:
+                        capture_engine(["engine"], {}, root, tick)
+                    except BaseException as first:
+                        events.append(first)
+                        if expected_fault and first is fault:
+                            return
+                        raise
+
+                cases = unittest.TestSuite([unittest.FunctionTestCase(capture),
+                                            unittest.FunctionTestCase(lambda: events.append("next"))])
+                with mock.patch.object(subprocess, "Popen") as spawn:
+                    child = spawn.return_value
+                    child.returncode = None
+                    child.poll.return_value = None
+                    child.communicate.side_effect = collect
+                    runner = MediaRunner(stream=io.StringIO())
+                    if signal_first or expected_fault:
+                        with self.assertRaises(SystemExit) as stopped:
+                            runner.run(cases)
+                        self.assertEqual(stopped.exception.code, 143)
+                        first = fault if expected_fault else stopped.exception
+                        if signal_first:
+                            self.assertEqual(getattr(first, "__notes__", ()),
+                                             ["ARTE engine capture failed after cancellation (errno 28)"])
+                    else:
+                        result = runner.run(cases)
+                        self.assertEqual(len(result.errors), 1)
+                        first = fault
+                    child.send_signal.assert_called_once_with(signal.SIGTERM)
+                self.assertEqual(events, ["callback", ("collect", 20), first])
+                self.assertFalse((root / "preserve-active-engine").exists())
+
+    def test_unrelated_exit_remains_the_first_error(self) -> None:
+        events = []
+
+        def unrelated():
+            raise SystemExit(143)
+
+        def cancel():
+            events.append("cancel")
+            raise EngineCancelled(143)
+
+        cases = unittest.TestSuite(unittest.FunctionTestCase(action)
+                                   for action in (unrelated, cancel, lambda: events.append("next")))
+        result = MediaRunner(stream=io.StringIO()).run(cases)
+        self.assertEqual(events, ["cancel"])
+        self.assertEqual((result.testsRun, len(result.errors)), (2, 2))
+        self.assertFalse(result.wasSuccessful())
 
     def test_failed_rescue_keeps_primary_and_restores_handlers(self) -> None:
         managed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
@@ -1582,7 +1718,8 @@ class EngineCaptureTests(unittest.TestCase):
             callback.assert_called_once_with()
             self.assertEqual(child.send_signal.call_args_list, [mock.call(signal.SIGTERM)] * 2)
             self.assertEqual(child.communicate.call_args_list, [mock.call(timeout=20)] * 2)
-            self.assertEqual(primary.__notes__, ["ARTE engine cleanup failed during signal delivery (errno 13)"] * 2)
+            self.assertEqual(getattr(primary, "__notes__", ()),
+                             ["ARTE engine cleanup failed during signal delivery (errno 13)"] * 2)
             self.assertEqual(restored, previous)
             self.assertTrue((root / "preserve-active-engine").is_file())
 
@@ -1826,17 +1963,16 @@ if REAL_TOOLS:
             self.assertEqual(self.full_video_end(final), self.full_video_end(self.web / "video" / "index.m3u8"))
 
         def test_long_gop_native_engine_reaches_the_real_end(self) -> None:
-            original_seed = self.seed.read_bytes()
             long_web = self.web / "long-gop"
             long_web.mkdir(mode=0o700)
             metadata = create_hls_fixture(long_web, self.base + "/long-gop", duration=91, gop=300)
             self.web = long_web
             self.source_prefix = "/long-gop"
-            try:
-                write_json(self.seed, metadata)
-                final = self.run_scenario("long-gop", ("jpn",), ["FRENCH COMPLETE DIALOGUE"])
-            finally:
-                self.seed.write_bytes(original_seed)
+            # Keep the class fixture intact even if this case is interrupted.
+            long_seed = self.root / "long-gop.json"
+            write_json(long_seed, metadata)
+            self.environment = dict(self.environment, ARTE_FIXTURE_SEED=str(long_seed))
+            final = self.run_scenario("long-gop", ("jpn",), ["FRENCH COMPLETE DIALOGUE"])
             source = long_web / "video" / "index.m3u8"
             source_stream, source_evidence = self.video_observation(source, 91)
             final_stream, final_evidence = self.video_observation(final, 91)
@@ -2079,4 +2215,4 @@ if REAL_TOOLS:
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(testRunner=MediaRunner)

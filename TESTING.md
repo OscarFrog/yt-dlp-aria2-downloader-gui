@@ -2686,7 +2686,19 @@ duplicate cue multiplicity and exact normalized millisecond times.
 The media suite's unit tests belong to the canonical static schedule. Its
 `--real-tools` qualification additionally requires actual yt-dlp, FFmpeg and
 FFprobe and loopback sockets; the real-tools repository entry point runs it
-as well. Its synthetic HLS video/audio/WebVTT sources include excluded tracks and
+as well. If a managed signal cancels a media engine capture, the suite must
+stop before the next case, finish case and class cleanup, and return 129,
+130 or 143 for HUP, INT or TERM when cancellation was the first failure.
+An unrelated `SystemExit` remains a test error even with the same code.
+The signal witness collects an actual child before injecting each signal.
+A separate callback failure checks both orders. A signal during rescue
+still stops the suite while the earlier failure determines its verdict.
+If the case expects and catches that error, cancellation still prevents a
+successful result for the shortened suite.
+The long-GOP case supplies its own metadata through its instance environment
+so interruption cannot leave the shared seed overwritten.
+
+The synthetic HLS video/audio/WebVTT sources include excluded tracks and
 distinct audio tones/subtitle text. It exercises the production engine and
 checks one video/one Japanese audio/one full French subtitle, one video/three
 audios/four admissible subtitles, and one video/one audio/no subtitles.
