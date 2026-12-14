@@ -183,7 +183,7 @@ done
         actor = source.removesuffix('main "$@"\n') + r'''
 answer=unchanged
 set +e
-read_zenity_folder answer capture "$1"
+read_zenity_output answer capture "$1" folder
 code=$?
 set -e
 printf 'returned %s\n' "$answer"
@@ -198,6 +198,76 @@ exit "$code"
                                             cwd=work, capture_output=True, timeout=5)
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (1, b'returned unchanged\n', b''))
+
+        # Exercise the same byte boundary through the public dialog paths.
+        # Change only the measured stdout, after stat emitted the real size.
+        dialog = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+fault=$1
+exec 3>&1
+trap cleanup EXIT
+zenity() {
+    printf 'called %s\n' "$1" >&3
+    case $fault in
+        empty) ;;
+        unicode) printf 'été%%\n' ;;
+        limit) printf '%65535s\n' x ;;
+        *) printf 'abc\n\n' ;;
+    esac
+}
+stat() {
+    command stat "$@" || return 81
+    if [[ $# == 4 && $1 == -c && $2 == %s && $3 == -- && $4 == "$PWD"/zenity-capture.????????/stdout ]]; then
+        case $fault in
+            missing) command rm -- "$4" || return 82 ;;
+            short) printf 'z\n' >"$4" || return 83 ;;
+            grown) printf '%65536s' a >>"$4" || return 84 ;;
+            nul) printf 'a\0bc\n' >"$4" || return 85 ;;
+            normal | limit | empty | unicode) ;;
+            *) return 86 ;;
+        esac
+        printf 'measured %s\n' "$fault" >&3
+    fi
+}
+answer=''
+if [[ $2 == --error ]]; then
+    show_error controlled
+else
+    answer=stale
+    set +e
+    run_zenity_capture answer "$2"
+    code=$?
+    set -e
+    [[ $code == 0 ]] || exit 87
+fi
+if [[ $ZENITY_STATUS == 70 ]]; then
+    [[ $ZENITY_ERROR == 'Unable to read Zenity output safely.' ]] || exit 88
+else
+    [[ -z $ZENITY_ERROR ]] || exit 89
+fi
+printf 'result %s\n%s' "$ZENITY_STATUS" "$answer"
+exit 65
+'''
+        for option, fault, status, output in (
+            ('--file-selection', 'normal', 0, b'abc\n'), ('--entry', 'normal', 0, b'abc'),
+            ('--entry', 'empty', 0, b''), ('--entry', 'limit', 0, b' ' * 65534 + b'x'),
+            ('--entry', 'short', 70, b''), ('--entry', 'grown', 70, b''),
+            ('--entry', 'nul', 70, b''), ('--entry', 'missing', 70, b''),
+            ('--error', 'missing', 70, b''), ('--error', 'normal', 0, b''),
+            ('--entry', 'unicode', 0, 'été%'.encode('utf-8')),
+        ):
+            locales = ('C', 'C.UTF-8') if fault == 'unicode' else ('C.UTF-8',)
+            for language in locales:
+                with self.subTest(option=option, fault=fault, locale=language), tempfile.TemporaryDirectory() as work:
+                    result = subprocess.run(['bash', '-s', '--', fault, option], input=dialog.encode('utf-8'),
+                                            env=dict(os.environ, LC_ALL=language), cwd=work,
+                                            capture_output=True, timeout=10)
+                    expected = f'called {option}\nmeasured {fault}\nresult {status}\n'.encode() + output
+                    warning = b'Error: controlled\n' if option == '--error' and status == 70 else b''
+                    self.assertEqual(result.returncode, 65)
+                    self.assertEqual(result.stdout, expected)
+                    self.assertEqual(result.stderr, warning)
+                    self.assertEqual(list(Path(work).iterdir()), [])
 
     def test_folder_selection_preserves_the_path_or_rejects_line_breaks(self):
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

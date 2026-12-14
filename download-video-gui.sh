@@ -441,17 +441,32 @@ remove_zenity_capture() {
     [[ ${removed} == true ]]
 }
 
-# Zenity adds one LF. Preserve any other LF for the path validator.
-read_zenity_folder() {
+# Count bytes, not characters, and never admit a partial or NUL-delimited reply.
+read_zenity_output() {
+    (($# == 4)) || return 2
     local LC_ALL=C
     local record=''
     local read_status=0
 
-    IFS= read -r -d '' -n "$((ZENITY_CAPTURE_MAX_BYTES + 1))" record <"$2" \
-        || read_status=$?
-    # EOF after the measured bytes is expected. A NUL or a short read is not.
-    [[ ${read_status} == 1 && ${#record} == "$3" && ${record} == *$'\n' ]] || return 1
-    printf -v "$1" '%s' "${record%$'\n'}"
+    [[ -f $2 && ! -L $2 ]] || return 1
+    {
+        IFS= read -r -d '' -n "$((ZENITY_CAPTURE_MAX_BYTES + 1))" record \
+            || read_status=$?
+    } 2>/dev/null <"$2" || return 1
+    [[ ${read_status} == 1 && ${#record} == "$3" ]] || return 1
+    case $4 in
+        folder)
+            # Remove only Zenity's LF. Preserve any other LF for the path validator.
+            [[ ${record} == *$'\n' ]] || return 1
+            record=${record%$'\n'}
+            ;;
+        text)
+            # Match command substitution's trailing LF removal on validated data.
+            record=$(printf '%s' "${record}") || return 1
+            ;;
+        *) return 2 ;;
+    esac
+    printf -v "$1" '%s' "${record}"
 }
 
 run_zenity_capture() {
@@ -540,6 +555,7 @@ run_zenity_capture() {
             ZENITY_ERROR='Unable to read Zenity diagnostics safely.'
         fi
     fi
+    # shellcheck disable=SC2310 # Both reader paths explicitly check status and byte count.
     if ! capture_size=$(stat -c '%s' -- "${output_file}" 2>/dev/null) \
         || [[ ! ${capture_size} =~ ^[0-9]{1,16}$ ]]; then
         status=70
@@ -548,13 +564,13 @@ run_zenity_capture() {
         status=70
         ZENITY_ERROR='Zenity output exceeded the 64 KiB capture limit.'
     elif [[ ${1-} == --file-selection && ${status} == 0 ]]; then
-        # shellcheck disable=SC2310 # The reader checks the status and byte count.
-        if ! read_zenity_folder output "${output_file}" "${capture_size}"; then
+        if ! read_zenity_output output "${output_file}" "${capture_size}" folder; then
             status=70
             ZENITY_ERROR='Unable to read the selected folder safely.'
         fi
-    else
-        output=$(<"${output_file}")
+    elif ! read_zenity_output output "${output_file}" "${capture_size}" text; then
+        status=70
+        ZENITY_ERROR='Unable to read Zenity output safely.'
     fi
     # shellcheck disable=SC2310 # Preserve the collected dialog status.
     remove_zenity_capture || true

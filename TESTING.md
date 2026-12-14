@@ -2624,6 +2624,11 @@ The automated suite checks, among other things:
   records and mode 0600 on success.
   Exercise the real folder capture with a synthetic Zenity reply. Preserve
   Unicode, require the terminating LF, and reject NUL and size mismatches.
+  At the same capture boundary, change stdout just after measuring
+  their size. Check truncation, growth, NUL and disappearance. Require an
+  empty answer, technical status 70, error fallback, preserved caller
+  status and a removed capture. Check empty text, exactly 64 KiB, trailing
+  LFs and a multibyte response in both C and C.UTF-8.
   Check line breaks in the chosen name and resolved target in both the
   GUI and the engine before handing off to the destination lock.
   For `--result-file`, reject a resolved parent containing CR or LF before

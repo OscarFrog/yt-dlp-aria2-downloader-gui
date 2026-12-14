@@ -168,7 +168,12 @@ claiming post-return immutability.
    separately require preservation of the private live session.
 6. Run captured Zenity dialogs as registered children with 64 KiB in-memory
    ingestion bounds. Record the private capture directory's device and inode
-   before writing. If removal fails, keep that registration for the next
+   before writing. Read stdout under a byte limit even after measuring it.
+   Reject NUL, a changed byte count or a failed read without returning a
+   partial answer. Strip one terminal LF for a successful folder choice
+   and all terminal LFs for text. A capture error sets dialog status 70
+   so callers can report their own failure and preserve its exit status.
+   If removal fails, keep that registration for the next
    dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
    is uncertain. This check detects a replaced directory at inspection time
    and does not exclude a concurrent same-UID rename.
