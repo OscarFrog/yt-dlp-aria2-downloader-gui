@@ -4089,6 +4089,9 @@ left behind.
 
 Version, help, and progress output is generated under `LC_ALL=C` for stable
 parsing. Zenity windows remain in the graphical session's locale.
+The startup probe checks the capture, ARTE and progress launch sites.
+Record exactly one positive Zenity PID equal to the child's own PID.
+Capture directory updates without a child must leave that evidence intact.
 
 ## Stress validation
 
@@ -4218,12 +4221,18 @@ the consumer's open resource and both live pidfds. A refused post-signal STAT
 for either process remains the test error even if releasing the fixture then
 lets the launcher collect its child normally.
 
-After cgroup membership confirmation, sample newly discovered generations
-before revisiting known ones. Use both PID and start tick for this decision.
-Explicit registrations are already known. Each internal group is still
-sampled once per pass, in PID order within each partition. This ordering
-limits queueing for short-lived children. It cannot cover a process which
-has already released its arguments. The ancestry-only order is unchanged.
+Sample each new cgroup member immediately after its own confirmation,
+before attempting to bind the next candidate. Store one report per PID
+within this pass only. Keep the PID and start tick for generation checks.
+Recheck the bound pidfd before reporting a live group or engine candidate.
+A confirmed exit retains the privacy finding, without supplying a wait status.
+A later admission failure must preserve earlier positive URL observations
+and any earlier sampling refusal. It still prevents a successful census.
+Explicit registrations are already known. The ancestry-only order is
+unchanged. A two-child gate releases the first child during the second
+confirmation and checks both acceptance and refusal, including a malformed
+engine operand before the refusal. No read can recover arguments already
+released by a process.
 
 For a cgroup trial the observer reads the leader's arguments for privacy
 immediately after the first live pidfd check, through the procfs directory

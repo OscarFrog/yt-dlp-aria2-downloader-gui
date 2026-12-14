@@ -3263,7 +3263,10 @@ class LocaleProtocolTests(unittest.TestCase):
 cleanup() { :; }
 begin_signal_registration() { :; }
 finish_signal_registration() {
-    printf '%s\n' "${ZENITY_PID}" >"${LOCALE_TEST_ROOT}/registered.pid"
+    # Directory registration and removal have no child. Record every
+    # actual registration so a missing or duplicate launch fails.
+    [[ -n ${ZENITY_PID} ]] || return 0
+    printf '%s\n' "${ZENITY_PID}" >>"${LOCALE_TEST_ROOT}/registered.pid"
     if [[ ${LOCALE_TEST_TARGET} != capture ]]; then
         set +e
         wait "${ZENITY_PID}"
@@ -3306,7 +3309,9 @@ resolve_script_dir() {
                                        env=environment, capture_output=True, timeout=10)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual((root / 'status').read_bytes(), b'0\n' if target == 'capture' else b'1\n')
-            self.assertEqual((root / 'registered.pid').read_bytes(), (root / 'child.pid').read_bytes())
+            registered = (root / 'registered.pid').read_bytes()
+            self.assertRegex(registered, rb'\A[1-9][0-9]*\n\Z')
+            self.assertEqual(registered, (root / 'child.pid').read_bytes())
             parent = [environment[name].encode('utf-8') for name in categories]
             self.assertEqual((root / 'parent-before.env').read_bytes().split(b'\0')[:-1], parent)
             self.assertEqual((root / 'parent-after.env').read_bytes().split(b'\0')[:-1], parent)

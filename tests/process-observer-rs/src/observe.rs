@@ -943,24 +943,34 @@ impl Session {
         if let Some(e) = &self.failure {
             return Err(e.clone());
         }
-        let result = self.collect(root, engine);
+        let result = self.collect(root, engine, members);
         if let Err(e) = &result {
             self.failure = Some(e.clone());
         }
         result
     }
-    fn collect(&mut self, root: &Dir, engine: Option<EngineQuery<'_>>) -> Result<String> {
+    fn collect(
+        &mut self,
+        root: &Dir,
+        engine: Option<EngineQuery<'_>>,
+        mut census: impl FnMut(&str) -> Result<BTreeSet<u32>>,
+    ) -> Result<String> {
         let context = |mut e: Fault, pid, start, source, phase| {
             if e.pid == 0 {
                 e = e.at(pid, pid, start);
             }
             e.in_scope(phase, source)
         };
+        let mut reports = BTreeMap::new();
+        let observe = |g: &Group| {
+            g.sample_arguments(engine, self.leaf.as_deref(), || g.row())
+                .map_err(|e| context(e, g.key.0, g.key.1, g.source, "sample"))
+        };
+        let mut admission_error = None;
         // A pinned group stays in scope after reparenting. Only the kernel or
         // a private fixture barrier supplies additional candidate identities.
-        let mut pending: Vec<u32> = self.groups.keys().copied().collect();
         if let Some(label) = &self.leaf {
-            for pid in members(label).map_err(|mut read| {
+            for pid in census(label).map_err(|mut read| {
                 read.membership = Some(MembershipRead::from_fault("enumerate", &read, None));
                 read
             })? {
@@ -969,18 +979,26 @@ impl Session {
                 }
                 let candidate = Group::leaf_member(root, pid, Dir::registered_row);
                 let start = candidate.as_ref().map_or(0, |g| g.key.1);
-                if let Some(group) = confirm_leaf_member(
+                match confirm_leaf_member(
                     candidate,
-                    || Ok(members(label)?.contains(&pid)),
+                    || Ok(census(label)?.contains(&pid)),
                     Group::close,
-                )
-                .map_err(|e| context(e, pid, start, "registered", "attribution"))?
-                {
-                    self.groups.insert(pid, group);
-                    pending.push(pid);
+                ) {
+                    Ok(Some(group)) => {
+                        // The next admission may outlive this child. Observe
+                        // only after confirmation, once in this pass.
+                        reports.insert(pid, observe(&group));
+                        self.groups.insert(pid, group);
+                    }
+                    Ok(None) => (),
+                    Err(e) => {
+                        admission_error = Some(context(e, pid, start, "registered", "attribution"));
+                        break;
+                    }
                 }
             }
         } else {
+            let mut pending: Vec<u32> = self.groups.keys().copied().collect();
             let mut index = 0;
             while index < pending.len() {
                 let pid = pending[index];
@@ -1022,39 +1040,44 @@ impl Session {
                 }
             }
         }
-        let mut reports = BTreeMap::new();
-        for g in sampling_order(&self.groups, &self.known, self.leaf.is_some()) {
-            let pid = g.key.0;
-            if g.external {
-                continue;
+        if admission_error.is_none() {
+            for g in sampling_order(&self.groups, &self.known, self.leaf.is_some()) {
+                if !g.external {
+                    reports.entry(g.key.0).or_insert_with(|| observe(g));
+                }
             }
-            let report = g
-                .sample_arguments(engine, self.leaf.as_deref(), || g.row())
-                .map_err(|e| context(e, pid, g.key.1, g.source, "sample"));
-            if g.url_observed.get() {
-                self.leaks.insert(g.key);
-            }
-            if let Ok((_, _, gap)) = &report {
-                self.argv_exit_gaps += u64::from(*gap);
-            }
-            reports.insert(pid, report);
         }
         for (&pid, g) in &self.groups {
+            if let Some(report) = reports.get(&pid) {
+                if g.url_observed.get() {
+                    self.leaks.insert(g.key);
+                }
+                if let Ok((_, _, gap)) = report {
+                    self.argv_exit_gaps += u64::from(*gap);
+                }
+            }
             if g.external {
                 self.externals.insert(g.key);
             } else if !self.allow_external || reports.get(&pid).is_some_and(Result::is_ok) {
                 self.known.insert(g.key);
             }
         }
-        // Discovery failures can predate a later group's lower-numbered PID.
-        // Select by operation order after exclusion, never by report iteration.
+        // A failed admission stops discovery. Any earlier observation
+        // failure remains primary, irrespective of numeric PID order.
         let first = reports
             .iter()
             .filter(|(pid, _)| !self.groups[pid].external)
             .filter_map(|(_, r)| r.as_ref().err())
             .min_by_key(|e| e.sequence);
         if let Some(first) = first {
-            return Err(first.clone());
+            let mut first = first.clone();
+            if let Some(later) = admission_error {
+                first.secondary_close |= later.secondary_close || later.op == "close";
+            }
+            return Err(first);
+        }
+        if let Some(error) = admission_error {
+            return Err(error);
         }
         let mut live = Census::new();
         let mut zombies = Vec::new();
@@ -1072,6 +1095,19 @@ impl Session {
                 continue;
             };
             let (state, seen, _) = report?;
+            // An admitted group may have exited during a later binding.
+            // Keep any exposure, but never project a confirmed exit as a
+            // live consumer or a candidate engine.
+            let state = match state {
+                State::Live(_) | State::Exiting(_) | State::LeaderZombie(_)
+                    if self.leaf.is_some() =>
+                {
+                    g.exit_state()
+                        .map_err(|e| context(e, pid, g.key.1, g.source, "sample"))?
+                        .unwrap_or(state)
+                }
+                _ => state,
+            };
             if let State::Live(row) | State::Exiting(row) = state
                 && row.session == pid
                 && row.group == pid
@@ -2045,6 +2081,84 @@ mod tests {
         session.close().unwrap();
         root_a.close().unwrap();
         root_b.close().unwrap();
+    }
+
+    #[test]
+    fn member_read_precedes_the_next_admission_or_its_refusal() {
+        for (refuse, malformed) in [(false, false), (true, false), (true, true)] {
+            let start = || {
+                if !malformed {
+                    return fixture();
+                }
+                held_fixture(
+                    Command::new("/usr/bin/bash").args([
+                        "/dev/stdin",
+                        "--output-dir",
+                        "https://fixture.invalid/",
+                        "--machine-progress",
+                        "--result-file",
+                    ]),
+                    b"trap 'exit 37' EXIT\nprintf R || exit 1\n",
+                )
+            };
+            let (root_a, group_a, child_a) = start();
+            let (root_b, group_b, child_b) = start();
+            let ((first, mut short), (second, mut long)) = if group_a.key < group_b.key {
+                ((group_a, child_a), (group_b, child_b))
+            } else {
+                ((group_b, child_b), (group_a, child_a))
+            };
+            let (one, two) = (first.key, second.key);
+            first.close().unwrap();
+            second.close().unwrap();
+            let mut session = Session {
+                leaf: Some("test".into()),
+                ..Session::default()
+            };
+            let mut reads = 0;
+            let engine = malformed.then_some(EngineQuery {
+                script: b"/dev/stdin",
+                admitted: None,
+            });
+            let result = session.collect(&root_a, engine, |label| {
+                assert_eq!(label, "test");
+                reads += 1;
+                if reads == 3 {
+                    // This is the second member's confirmation. The first
+                    // child was alive through its entire admission.
+                    drop(short.process.stdin.take());
+                    assert_eq!(short.process.wait().unwrap().code(), Some(37));
+                    if refuse {
+                        return Err(Fault::new("members_zero", EIO));
+                    }
+                    return Ok(BTreeSet::from([two.0]));
+                }
+                Ok(BTreeSet::from([one.0, two.0]))
+            });
+            assert_eq!(reads, 3);
+            assert!(session.leaks.contains(&one), "lost admitted member URL");
+            assert_eq!(session.leaks.contains(&two), !refuse);
+            assert_eq!(session.groups.contains_key(&two.0), !refuse);
+            if malformed {
+                let fault = result.unwrap_err();
+                assert_eq!((fault.op, fault.errno), ("result_argv", EIO));
+                assert_eq!(fault.pid, one.0);
+            } else if refuse {
+                let fault = result.unwrap_err();
+                assert_eq!((fault.op, fault.errno), ("members_zero", EIO));
+                assert_eq!(fault.membership.unwrap().stage, "confirm-bound");
+            } else {
+                let reply = result.unwrap();
+                assert!(reply.contains(&format!("\"{}\":", two.0)));
+                assert!(!reply.contains(&format!("\"{}\":", one.0)));
+                assert!(!session.groups.contains_key(&one.0));
+            }
+            drop(long.process.stdin.take());
+            assert_eq!(long.process.wait().unwrap().code(), Some(37));
+            session.close().unwrap();
+            root_a.close().unwrap();
+            root_b.close().unwrap();
+        }
     }
 
     #[test]
