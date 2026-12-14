@@ -140,6 +140,48 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_completion_requires_successful_path_resolution(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+OUTPUT_DIR=$PWD
+RESULT_FILE=$PWD/result
+WORKER_STATUS=0
+probe_status=$1
+exec 3>&1
+realpath() {
+    [[ $# == 3 && $1 == -e && $2 == -- && $3 == "$PWD/video.mkv" ]] || return 81
+    printf '%s' "$PWD/video" || return 82
+    if [[ $probe_status != 74 ]]; then
+        printf '.mkv\n' || return 83
+    fi
+    printf 'resolution %s\n' "$probe_status" >&3
+    return "$probe_status"
+}
+show_success_dialog() { printf 'success %s\n' "$1"; }
+show_error_with_log() {
+    [[ $1 == 'Download failed' && $2 == *'final media file could not be confirmed'* ]] || exit 84
+    printf 'unconfirmed\n'
+}
+handle_worker_result
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            media = root / 'video.mkv'
+            media.write_bytes(b'media')
+            # A partial response can itself identify an unrelated, existing file.
+            prefix = root / 'video'
+            prefix.write_bytes(b'other')
+            (root / 'result').write_bytes(os.fsencode(media) + b'\n')
+            for code in (0, 37, 74):
+                with self.subTest(code=code):
+                    result = subprocess.run(['bash', '-s', '--', str(code)], cwd=root, input=actor.encode('utf-8'),
+                                            capture_output=True, timeout=10, check=False)
+                    action = b'success ' + os.fsencode(media) + b'\n' if code == 0 else b'unconfirmed\n'
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (int(code != 0), f'resolution {code}\n'.encode('ascii') + action, b''))
+                    self.assertEqual((media.read_bytes(), prefix.read_bytes()), (b'media', b'other'))
+
     def test_completion_actions_require_a_valid_dialog_status(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

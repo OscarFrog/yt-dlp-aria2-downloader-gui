@@ -2600,8 +2600,11 @@ The automated suite checks, among other things:
   of a replacement directory. Pair each completion button label with statuses
   0, 1, 5 and a technical failure. Only 0 and 1 allow actions. On failure
   require the matching diagnostic and the unchanged live log. Check capture
-  removal and actual handoff to a private restart fixture. No install or
-  download is attempted;
+  removal and actual handoff to a private restart fixture. Check that the
+  GUI rejects a failed final path resolution even when its full or partial
+  output identifies a regular file inside the destination. Require a real
+  call to the resolver double and a positive control for the same record.
+  No install or download is attempted;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,

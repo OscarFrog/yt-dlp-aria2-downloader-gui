@@ -3506,7 +3506,7 @@ resolve_confirmed_final_path() {
     fi
 
     if [[ -n ${candidate} ]]; then
-        resolved=$(realpath -e -- "${candidate}" 2>/dev/null || true)
+        resolved=$(realpath -e -- "${candidate}" 2>/dev/null) || return 1
     fi
     [[ -n ${resolved} && -f ${resolved} ]] || return 1
     [[ ${OUTPUT_DIR} == / || ${resolved} == "${OUTPUT_DIR}"/* ]] || return 1
