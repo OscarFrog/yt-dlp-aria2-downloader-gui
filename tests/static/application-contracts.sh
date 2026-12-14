@@ -29,8 +29,9 @@ test_static_application_contracts() {
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         'the URL file must not be accessible by group or other users.' \
         'private URL-file permissions are enforced'
+    # shellcheck disable=SC2016 # Match the diagnostic operand in the engine source.
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
-        'Media validation reason: %s' \
+        'engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"' \
         'final media failure exposes a bounded diagnostic reason'
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         'run_supervised_ytdlp() {' \
