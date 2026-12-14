@@ -3558,6 +3558,8 @@ show_success_dialog() {
     while true; do
         run_zenity_capture success_action "${success_dialog_arguments[@]}"
         success_status=${ZENITY_STATUS}
+        # A failed dialog can leave a button label on stdout.
+        ((success_status == 0 || success_status == 1)) || break
 
         if [[ ${success_action} == 'View log' ]]; then
             view_retained_log

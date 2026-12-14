@@ -140,6 +140,60 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_completion_actions_require_a_valid_dialog_status(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+SCRIPT_PATH=$PWD/restart
+LOG_FILE=$PWD/live
+OUTPUT_DIR=$PWD
+exec 3>&1
+xdg-open() { printf 'unexpected-open\n' >&3; }
+reply=$1
+code=$2
+zenity() {
+    [[ $1 == --question ]] || return 81
+    if [[ -e answered ]]; then
+        printf 'close\n' >&3
+        return 1
+    fi
+    : >answered
+    printf 'reply %s %s\n' "$code" "$reply" >&3
+    printf '%s\n' "$reply"
+    if [[ $code == 42 ]]; then
+        printf 'synthetic diagnostic\n' >&2
+    fi
+    return "$code"
+}
+validated_retained_log_path() { printf -v "$1" '%s' retained; }
+view_retained_log() { printf 'view\n'; }
+show_error_with_log() {
+    [[ $1 == 'Interface error' && $2 == 'The completion dialog timed out.' ]] || exit 82
+    printf 'timeout\n'
+}
+show_zenity_error() {
+    [[ $ZENITY_STATUS == 70 && $1 == 'Zenity could not display the completion dialog.' ]] || exit 83
+    [[ $ZENITY_ERROR == 'synthetic diagnostic' ]] || exit 84
+    printf 'error\n'
+}
+show_success_dialog /synthetic/completed
+'''
+        for reply, accepted in (('View log', 'view\nclose\n'), ('New download', 'restart\n')):
+            for code, expected in ((0, accepted), (1, accepted), (5, 'timeout\n'), (42, 'error\n')):
+                with self.subTest(reply=reply, code=code), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    (root / 'live').write_bytes(b'synthetic log')
+                    (root / 'restart').write_text("printf 'restart\\n'\n", encoding='ascii')
+                    result = subprocess.run(['bash', '-s', '--', reply, str(code)], cwd=root, input=actor.encode('utf-8'),
+                                            capture_output=True, timeout=10, check=False)
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
+                                     (f'reply {code} {reply}\n{expected}'.encode('ascii'),
+                                      ['answered', 'restart'] if code in (0, 1) else ['answered', 'live', 'restart']))
+                    if code in (5, 42):
+                        self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
+
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

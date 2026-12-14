@@ -2597,7 +2597,11 @@ The automated suite checks, among other things:
   child writes synthetic input. Verify the retry on EXIT or before the next
   dialog, preservation of the dialog and shell statuses, absence of the input
   in diagnostics, refusal to overwrite a persistent registration and survival
-  of a replacement directory. No install or download is attempted;
+  of a replacement directory. Pair each completion button label with statuses
+  0, 1, 5 and a technical failure. Only 0 and 1 allow actions. On failure
+  require the matching diagnostic and the unchanged live log. Check capture
+  removal and actual handoff to a private restart fixture. No install or
+  download is attempted;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,
