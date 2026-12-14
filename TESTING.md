@@ -3829,6 +3829,10 @@ For the engine's direct KILL fallback, require the exact PID, start ticks
 and SID on a normal wrapper and one with a multiline name. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+Exercise the GUI worker wait before PGID publication with missing ticks
+and an unreadable identity. The bounded attempt must retain the worker
+without entering wait. After a terminal state, exercise the independent
+group veto, collection of status 23 and preservation of an earlier 143.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Inject a failed field split with a

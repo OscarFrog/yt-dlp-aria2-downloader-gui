@@ -1317,12 +1317,10 @@ wait_for_worker_exit() {
     local attempt
     local status=0
     local worker_alive=false
-    local worker_identity_current=false
     local group_alive=false
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         worker_alive=false
-        worker_identity_current=false
         group_alive=false
 
         # Group presence remains a cleanup veto after signaling authority is
@@ -1336,34 +1334,21 @@ wait_for_worker_exit() {
         fi
 
         if [[ -n ${WORKER_PID} ]]; then
-            # shellcheck disable=SC2310 # This probe distinguishes a live child from its cached exit status.
-            if worker_pid_is_current false; then
+            # A missing start time or unreadable stat revokes signal authority,
+            # but a live child can still block wait. Only probe liveness here.
+            # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
+            if process_is_running "${WORKER_PID}"; then
                 worker_alive=true
-            else
-                # A zombie remains an authenticated direct child until Bash
-                # harvests it. Bash may also harvest it asynchronously and keep
-                # only the wait status; either case is safe to wait once the
-                # authenticated group has no live member.
-                # shellcheck disable=SC2310 # A zombie identity is expected here.
-                if worker_pid_is_current true; then
-                    worker_identity_current=true
+            elif [[ ${group_alive} == false ]]; then
+                set +e
+                wait "${WORKER_PID}" 2>/dev/null
+                status=$?
+                set -e
+                if [[ -z ${WAITED_WORKER_STATUS} ]]; then
+                    WAITED_WORKER_STATUS=${status}
                 fi
-                if [[ ${group_alive} == false ]]; then
-                    set +e
-                    wait "${WORKER_PID}" 2>/dev/null
-                    status=$?
-                    set -e
-                    if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${status}
-                    fi
-                    WORKER_PID=''
-                    WORKER_PID_START_TIME=''
-                elif [[ ${worker_identity_current} == false ]]; then
-                    # Bash already harvested the direct child. Keep its cached
-                    # PID solely as a wait handle while group presence or
-                    # uncertain absence still vetoes cleanup.
-                    worker_alive=false
-                fi
+                WORKER_PID=''
+                WORKER_PID_START_TIME=''
             fi
         fi
 
@@ -1380,7 +1365,7 @@ wait_for_worker_exit() {
 
 stop_worker() {
     local attempt
-    # worker_tree_alive is a predicate: status 1 means nothing remains.
+    # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
         # shellcheck disable=SC2310

@@ -217,6 +217,10 @@ The bounded GUI shutdown and analysis-dialog waits distinguish liveness
 from permission to send a signal. If a registered PID is reachable but its
 identity cannot be read, it holds up cleanup without authorizing delivery.
 A reused PID can therefore delay retirement or leave the session preserved.
+The same rule applies before the GUI waits for the worker itself, even
+when no start time or group was published. A surviving group independently
+prevents collection. Once both checks allow it, the first collected status
+remains authoritative.
 
 The GUI recognizes legacy audio-profile values solely to migrate old settings
 to the current single native-audio profile.

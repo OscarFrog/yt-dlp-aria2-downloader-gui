@@ -4768,7 +4768,8 @@ read() {
 }
 signal_download_session_members TERM 900010
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\nchanged\n'),
-            ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children',
+            ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
+                                                'gui_child_is_running', 'signal_gui_children',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
 process_is_session_group_leader 900001 '' unknown false && exit 83
@@ -4790,7 +4791,32 @@ for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
     [[ $result == 1 && ${!slot} == 900001 && $faults -ge 2 && $pauses == 2 ]] || exit 94
     printf 'retained %s\n' "$slot"
 done
-''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'),
+WORKER_PGID='' WORKER_PGID_START_TIME='' WAITED_WORKER_STATUS=''
+for generation in '' 12345; do
+    WORKER_PID=900001 WORKER_PID_START_TIME=$generation
+    faults=0 pauses=0 result=0
+    wait_for_worker_exit 1 || result=$?
+    [[ $result == 1 && $WORKER_PID == 900001 && $WORKER_PID_START_TIME == "$generation" &&
+        -z $WAITED_WORKER_STATUS && $pauses == 1 && $faults -ge 1 ]] || exit 104
+    printf 'retained worker %s\n' "${generation:-unknown}"
+done
+unset -f mapfile
+WORKER_PID=900003 WORKER_PID_START_TIME=12345 WORKER_PGID=900003 WORKER_PGID_START_TIME=12345
+worker_group_may_be_alive() { printf 'group veto\n'; return 0; }
+result=0
+wait_for_worker_exit 1 || result=$?
+[[ $result == 1 && $WORKER_PID == 900003 && $WORKER_PGID == 900003 &&
+    $WORKER_PGID_START_TIME == 12345 && -z $WAITED_WORKER_STATUS ]] || exit 108
+worker_group_may_be_alive() { return 1; }
+wait() { [[ $# == 1 && $1 == 900003 ]] || exit 105; printf 'collected\n'; return 23; }
+for saved in '' 143; do
+    WORKER_PID=900003 WORKER_PID_START_TIME=12345 WAITED_WORKER_STATUS=$saved
+    wait_for_worker_exit 1 || exit 106
+    [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME &&
+        $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
+done
+''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
+                 'retained worker unknown\nretained worker 12345\ngroup veto\ncollected\ncollected\n'),
             ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
                                           'test_runner_read_active_child_start_time',
                                           'test_runner_pid_has_group_identity'), r'''
