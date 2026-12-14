@@ -56,7 +56,9 @@ The engine, GUI, runtime manager and Fedora installer select their own
 exit statuses for invalid input or failed startup. A failed diagnostic write
 must preserve that decision. Isolate the stderr writer from SIGPIPE without
 changing signal handling in the parent or its workers. The same rule applies
-to fallback dialog messages and EXIT warnings. Requested help on stdout
+to fallback dialog messages, transfer failures, recovery notices and EXIT
+warnings. Record an HLS cleanup veto before reporting the mismatch.
+Requested help on stdout
 and machine-readable outputs retain their own delivery contracts.
 
 Native packages keep implementation files under a private libexec directory.

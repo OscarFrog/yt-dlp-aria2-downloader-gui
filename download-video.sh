@@ -117,9 +117,9 @@ case ${REUSE_CURRENT_SESSION} in
     *) REUSE_CURRENT_SESSION=false ;;
 esac
 
-# Each argument is one diagnostic line. Keep SIGPIPE and write failures
-# in the writer so the EXIT owner can finish waiting and keep its status.
-cleanup_warning() {
+# Write one complete diagnostic per argument. Keep SIGPIPE and write failures
+# in the writer so status selection and resource cleanup can finish.
+engine_stderr() {
     (printf '%s\n' "$@" >&2) || :
 }
 
@@ -139,12 +139,12 @@ cleanup() {
             # this reservation owner alive until the consumers have stopped.
             # shellcheck disable=SC2310 # Failed quiescence selects preservation.
             if ! stop_download_worker; then
-                cleanup_warning 'Warning: command shutdown could not be confirmed; preserving active temporary files.'
+                engine_stderr 'Warning: command shutdown could not be confirmed; preserving active temporary files.'
                 if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
                     # An external tool may close inherited descriptors. Keep
                     # the engine's historical shared lock too: an older engine
                     # cannot understand our active ownership checkpoint.
-                    cleanup_warning 'Warning: retaining reservation descriptors until consumers stop.'
+                    engine_stderr 'Warning: retaining reservation descriptors until consumers stop.'
                     # shellcheck disable=SC2310 # Uncertain presence keeps this owner alive.
                     while ! wait_for_download_exit 10; do :; done
                 else
@@ -152,7 +152,7 @@ cleanup() {
                 fi
             fi
         else
-            cleanup_warning 'Warning: command shutdown helper is unavailable; preserving active temporary files.'
+            engine_stderr 'Warning: command shutdown helper is unavailable; preserving active temporary files.'
             exit "${status}"
         fi
     fi
@@ -168,7 +168,7 @@ cleanup() {
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
             --completed-path "${RESOURCE_COMPLETED_PATH}"; then
-            cleanup_warning 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
+            engine_stderr 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
         fi
     fi
     if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then
@@ -188,14 +188,14 @@ cleanup() {
                     ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
                     active_staging_metadata_safe=false
                 fi
-                cleanup_warning "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
+                engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
             fi
         else
             if [[ -n ${PRIVATE_ARIA2_METADATA} &&
                 ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
                 active_staging_metadata_safe=false
             fi
-            cleanup_warning "Warning: preserving an unverified temporary path record: ${PATH_RECORD_TMP}"
+            engine_stderr "Warning: preserving an unverified temporary path record: ${PATH_RECORD_TMP}"
         fi
     fi
     if [[ -n ${PATH_RECORD_FD} ]]; then
@@ -209,7 +209,7 @@ cleanup() {
             fi
         else
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            cleanup_warning "Warning: preserving an unverified temporary HLS remux: ${HLS_REMUX_TMP}"
+            engine_stderr "Warning: preserving an unverified temporary HLS remux: ${HLS_REMUX_TMP}"
         fi
     fi
     if [[ -n ${HLS_REMUX_FD} ]]; then
@@ -225,7 +225,7 @@ cleanup() {
             # shellcheck disable=SC2310 # A changed identity is the preserve path.
             if ! remove_active_private_aria2_sensitive_metadata; then
                 active_staging_metadata_safe=false
-                cleanup_warning "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
+                engine_stderr "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
             fi
         fi
         # Identity changes are external state, even under a known basename.
@@ -234,7 +234,7 @@ cleanup() {
             if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
                 --path "${PRIVATE_ARIA2_METADATA}" \
                 --identity "${PRIVATE_ARIA2_METADATA_IDENTITY}"; then
-                cleanup_warning "Warning: preserving ambiguous private metadata directory: ${PRIVATE_ARIA2_METADATA}"
+                engine_stderr "Warning: preserving ambiguous private metadata directory: ${PRIVATE_ARIA2_METADATA}"
             fi
         fi
     fi
@@ -245,11 +245,11 @@ cleanup() {
             || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
             || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
             active_media_staging_safe=false
-            cleanup_warning "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
+            engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
         fi
     fi
     if [[ -n ${MEDIA_WORKSPACE} && ${ARTE_MEDIA_VALIDATION_PENDING} == true ]]; then
-        cleanup_warning \
+        engine_stderr \
             "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
             'These files are not a validated final result and will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
@@ -267,7 +267,7 @@ cleanup() {
         if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
             --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
             "${retained_options[@]}"; then
-            cleanup_warning "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
+            engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
         fi
     fi
     local resource_fd
@@ -394,8 +394,7 @@ EOF_USAGE
 }
 
 error() {
-    # A closed pipe can kill the writer. Keep the caller's status decision.
-    (printf 'Error: %s\n' "$*" >&2) || :
+    engine_stderr "Error: $*"
 }
 
 exit_usage_error() {
@@ -408,7 +407,7 @@ exit_usage_error() {
 print_human_line() {
     (($# == 1)) || return 2
     if [[ ${MACHINE_PROGRESS:-false} == true ]]; then
-        printf '%s\n' "$1" >&2
+        engine_stderr "$1"
     else
         printf '%s\n' "$1"
     fi
@@ -1664,7 +1663,7 @@ stop_download_worker() {
     fi
     # shellcheck disable=SC2310 # Lost authority is diagnostic, never a kill target.
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]] && ! download_group_is_current; then
-        cleanup_warning 'Warning: command group leader identity was lost; shutdown is unconfirmed and group signaling is forbidden.'
+        engine_stderr 'Warning: command group leader identity was lost; shutdown is unconfirmed and group signaling is forbidden.'
     fi
     return 1
 }
@@ -2061,7 +2060,7 @@ PY_YTDLP_DIAGNOSTICS
         redactor_status=${pipeline_statuses[1]:-125}
         exec 3>&-
         if ((redactor_status != 0)); then
-            printf "%s\n" "[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics." >&2
+            (printf "%s\n" "[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics." >&2) || :
             exit "${redactor_status}"
         fi
         exit "${producer_status}"
@@ -2315,8 +2314,7 @@ report_abandoned_private_aria2_staging() {
     # Only active, descriptor-bound temporaries are removed by cleanup.
     for candidate in "${OUTPUT_DIR}"/.yt-dlp-aria2.????????; do
         [[ -e ${candidate} || -L ${candidate} ]] || continue
-        printf 'Warning: preserving legacy staging for manual inspection: %s\n' \
-            "${candidate##*/}" >&2
+        engine_stderr "Warning: preserving legacy staging for manual inspection: ${candidate##*/}"
     done
 }
 
@@ -3081,8 +3079,7 @@ initialize_runtime_dependencies() {
     for command_name in aria2c env ffmpeg ffprobe python3 sed stdbuf tr realpath grep ln mktemp mv rm rmdir chmod flock mkdir sha256sum stat setsid sleep timeout find; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             error "required command \"${command_name}\" was not found."
-            (printf '%s\n' \
-                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.' >&2) || :
+            engine_stderr '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.'
             exit 127
         fi
     done
@@ -3783,12 +3780,10 @@ plan_selected_transport() {
 
     plan_status=${DOWNLOAD_STATUS}
     if ((plan_status != 0)); then
-        printf '\nDownload failed during format planning with exit code %d.\n' \
-            "${plan_status}" >&2
+        engine_stderr '' "Download failed during format planning with exit code ${plan_status}."
         if [[ ${SHUTDOWN_REQUESTED} != true ]] \
             && ((plan_status != 129 && plan_status != 130 && plan_status != 143)); then
-            printf '%s\n' \
-                '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.' >&2
+            engine_stderr '[ENGINE_PLAN] Format planning failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
         fi
         exit "${plan_status}"
     fi
@@ -4183,12 +4178,9 @@ validate_hls_duration_parity() {
 
     emit_machine_postprocess error FFmpegVideoRemuxer
     error 'the remuxed MKV is substantially shorter than the repaired HLS source.'
-    printf 'Source duration: %s us; remuxed duration: %s us; allowed loss: %s us.\n' \
-        "${source_duration_us}" \
-        "${final_duration_us}" \
-        "${hls_duration_tolerance_us}" >&2
-    printf 'The repaired HLS intermediate was retained at: %s\n' \
-        "${source_path}" >&2
+    engine_stderr \
+        "Source duration: ${source_duration_us} us; remuxed duration: ${final_duration_us} us; allowed loss: ${hls_duration_tolerance_us} us." \
+        "The repaired HLS intermediate was retained at: ${source_path}"
     exit 65
 }
 
@@ -4211,7 +4203,7 @@ hls_remux_temp_identity_matches() {
 close_hls_remux_fd() {
     if [[ -n ${HLS_REMUX_FD} ]]; then
         if ! { exec {HLS_REMUX_FD}>&-; } 2>/dev/null; then
-            cleanup_warning 'Warning: unable to close the authenticated HLS remux descriptor.'
+            engine_stderr 'Warning: unable to close the authenticated HLS remux descriptor.'
         fi
     fi
     HLS_REMUX_FD=''
@@ -4229,8 +4221,8 @@ remove_owned_hls_remux_temp() {
     fi
     # shellcheck disable=SC2310 # Failure preserves an identity-changed path.
     if ! hls_remux_temp_identity_matches; then
-        cleanup_warning "Warning: preserving a changed temporary HLS remux: ${HLS_REMUX_TMP}"
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
+        engine_stderr "Warning: preserving a changed temporary HLS remux: ${HLS_REMUX_TMP}"
         HLS_REMUX_TMP=''
         HLS_REMUX_TMP_IDENTITY=''
         close_hls_remux_fd
@@ -4258,9 +4250,8 @@ preserve_verified_hls_remux() {
     [[ -n ${retained_remux_path} ]] || return 0
     # shellcheck disable=SC2310 # A replacement must not be moved or removed.
     if ! hls_remux_temp_identity_matches; then
-        printf 'Warning: preserving a changed temporary HLS remux in place: %s\n' \
-            "${retained_remux_path}" >&2
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
+        engine_stderr "Warning: preserving a changed temporary HLS remux in place: ${retained_remux_path}"
         HLS_REMUX_TMP=''
         HLS_REMUX_TMP_IDENTITY=''
         close_hls_remux_fd
@@ -4289,9 +4280,8 @@ preserve_verified_hls_remux() {
         if ! get_path_identity \
             current_retained_identity "${retained_remux_path}" regular-file \
             || [[ ${current_retained_identity} != "${retained_remux_identity}" ]]; then
-            printf 'Warning: preserving an identity-changed retained HLS remux: %s\n' \
-                "${retained_remux_path}" >&2
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
+            engine_stderr "Warning: preserving an identity-changed retained HLS remux: ${retained_remux_path}"
             HLS_REMUX_TMP=''
             HLS_REMUX_TMP_IDENTITY=''
             close_hls_remux_fd
@@ -4304,8 +4294,7 @@ preserve_verified_hls_remux() {
             MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
             MEDIA_RETAINED_IDENTITIES+=("${retained_remux_identity}")
         fi
-        printf 'The verified remuxed MKV was retained at: %s\n' \
-            "${retained_remux_path}" >&2
+        engine_stderr "The verified remuxed MKV was retained at: ${retained_remux_path}"
     fi
     return 0
 }
@@ -4382,13 +4371,11 @@ publish_hls_remux_result() {
     # temporary name; an injected replacement remains external state.
     # shellcheck disable=SC2310 # A changed path is deliberately preserved.
     if ! remove_owned_hls_remux_temp && [[ -n ${HLS_REMUX_TMP} ]]; then
-        printf 'Warning: unable to remove the published HLS remux temporary name: %s\n' \
-            "${HLS_REMUX_TMP}" >&2
+        engine_stderr "Warning: unable to remove the published HLS remux temporary name: ${HLS_REMUX_TMP}"
     fi
     if ! printf '%s\n' "${final_path}" >"${PATH_RECORD_FD_PATH}"; then
         error 'unable to record the final MKV path.'
-        printf 'The repaired HLS intermediate was retained at: %s\n' \
-            "${source_path}" >&2
+        engine_stderr "The repaired HLS intermediate was retained at: ${source_path}"
         exit 13
     fi
     emit_machine_postprocess finished FFmpegVideoRemuxer
@@ -4404,13 +4391,11 @@ remove_repaired_hls_source() {
     if ! get_path_identity \
         current_source_identity "${HLS_SOURCE_TO_CLEAN}" regular-file \
         || [[ ${current_source_identity} != "${HLS_SOURCE_TO_CLEAN_IDENTITY}" ]]; then
-        printf 'Warning: preserving a changed repaired HLS source: %s\n' \
-            "${HLS_SOURCE_TO_CLEAN}" >&2
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
+        engine_stderr "Warning: preserving a changed repaired HLS source: ${HLS_SOURCE_TO_CLEAN}"
     elif ! rm -f -- "${HLS_SOURCE_TO_CLEAN}"; then
-        printf 'Warning: unable to remove the repaired HLS intermediate: %s\n' \
-            "${HLS_SOURCE_TO_CLEAN}" >&2
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
+        engine_stderr "Warning: unable to remove the repaired HLS intermediate: ${HLS_SOURCE_TO_CLEAN}"
     fi
     HLS_SOURCE_TO_CLEAN=''
     HLS_SOURCE_TO_CLEAN_IDENTITY=''
@@ -4493,8 +4478,7 @@ remux_hls_result() {
     if [[ ! ${hls_source_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the repaired HLS source duration; refusing an unverifiable remux.'
-        printf 'The repaired HLS intermediate was retained at: %s\n' \
-            "${hls_source_path}" >&2
+        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
         exit 65
     fi
     if [[ ${MACHINE_PROGRESS} == true ]]; then
@@ -4553,8 +4537,7 @@ remux_hls_result() {
     if ((ffmpeg_status != 0)); then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error "unable to remux the repaired HLS file into MKV (FFmpeg status ${ffmpeg_status})."
-        printf 'The repaired HLS intermediate was retained at: %s\n' \
-            "${hls_source_path}" >&2
+        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
         exit "${ffmpeg_status}"
     fi
     # shellcheck disable=SC2310 # A replacement must never reach FFprobe or mv.
@@ -4570,8 +4553,7 @@ remux_hls_result() {
     if [[ ! ${hls_final_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remuxed MKV duration; refusing to publish an unverifiable result.'
-        printf 'The repaired HLS intermediate was retained at: %s\n' \
-            "${hls_source_path}" >&2
+        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
         exit 65
     fi
     validate_hls_duration_parity \
@@ -4625,39 +4607,36 @@ validate_and_publish_result() {
     if ((validation_status != 0)); then
         emit_machine_postprocess error MediaValidation
         error "the final media file failed FFprobe validation: ${final_media_path}"
-        printf 'Media validation reason: %s\n' \
-            "${FINAL_MEDIA_VALIDATION_REASON:-unknown}" >&2
+        engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
         case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
             missing-or-empty-file)
-                printf '%s\n' '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
                 ;;
             missing-audio)
-                printf '%s\n' '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the retained media and selected format before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the retained media and selected format before retrying.'
                 ;;
             missing-content-video)
-                printf '%s\n' '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the retained media and selected video format before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the retained media and selected video format before retrying.'
                 ;;
             unexpected-content-video)
-                printf '%s\n' '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the retained media and selected audio format before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the retained media and selected audio format before retrying.'
                 ;;
             probe-timeout)
-                printf '%s\n' '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit. Inspect the retained media and storage availability before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit. Inspect the retained media and storage availability before retrying.'
                 ;;
             probe-error | probe-tail-error)
-                printf '%s\n' '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the retained media before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the retained media before retrying.'
                 ;;
             tail-inconsistent)
-                printf '%s\n' '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the retained media before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the retained media before retrying.'
                 ;;
             *)
-                printf '%s\n' '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the retained media and diagnostic output before retrying.' >&2
+                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the retained media and diagnostic output before retrying.'
                 ;;
         esac
-        printf '%s\n' \
-            'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.' >&2
+        engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
         if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
-            printf 'The repaired HLS intermediate was retained at: %s\n' \
-                "${HLS_SOURCE_TO_CLEAN}" >&2
+            engine_stderr "The repaired HLS intermediate was retained at: ${HLS_SOURCE_TO_CLEAN}"
         fi
         exit 65
     fi
@@ -4681,7 +4660,7 @@ validate_and_publish_result() {
         if ((DOWNLOAD_STATUS != 0)); then
             emit_machine_postprocess error MediaPublication
             error "unable to publish the final media safely (status ${DOWNLOAD_STATUS})."
-            print_human_line "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}" >&2
+            engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
             exit "${DOWNLOAD_STATUS}"
         fi
         if ! IFS= read -r final_media_path <"${publication_record}" \
@@ -4752,14 +4731,13 @@ validate_and_publish_result() {
             ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
             PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
         fi
-        printf 'Warning: preserving a changed temporary path record: %s\n' \
-            "${PATH_RECORD_TMP}" >&2
+        engine_stderr "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
     fi
     RESULT_FILE_TMP=''
     INTERNAL_PATH_FILE_TMP=''
     PATH_RECORD_TMP=''
     if ! exec {PATH_RECORD_FD}>&-; then
-        printf 'Warning: unable to close the private result-path descriptor.\n' >&2
+        engine_stderr 'Warning: unable to close the private result-path descriptor.'
     fi
     PATH_RECORD_FD=''
     PATH_RECORD_FD_PATH=''
@@ -4776,11 +4754,10 @@ finalize_download() {
 
     if ((DOWNLOAD_STATUS != 0)); then
         status=${DOWNLOAD_STATUS}
-        printf '\nDownload failed with exit code %d.\n' "${status}" >&2
+        engine_stderr '' "Download failed with exit code ${status}."
         if [[ ${SHUTDOWN_REQUESTED} != true ]] \
             && ((status != 129 && status != 130 && status != 143)); then
-            printf '%s\n' \
-                '[ENGINE_DOWNLOAD] Media transfer failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.' >&2
+            engine_stderr '[ENGINE_DOWNLOAD] Media transfer failed. The exit status alone does not distinguish access, network or format-selection problems. Review the diagnostic output before retrying.'
         fi
         exit "${status}"
     fi
@@ -4795,7 +4772,7 @@ finalize_download() {
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --records "${ARTE_COMPONENT_RECORDS}"; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            printf '%s\n' 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.' >&2
+            engine_stderr 'Warning: the validated MKV was published. Source component cleanup could not be confirmed.'
         fi
         ARTE_MEDIA_VALIDATION_PENDING=false
     fi

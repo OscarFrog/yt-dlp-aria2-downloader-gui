@@ -2548,7 +2548,10 @@ The automated suite checks, among other things:
   output, dialog fallback and EXIT cleanup with
   ordinary stderr, closed stderr, `/dev/full` and a pipe without readers.
   Require the selected status, ordinary message, fixture markers and survival
-  of an unrelated inode and its bytes. No install or download is attempted;
+  of an unrelated inode and its bytes. Exercise planning, cancellation,
+  duration loss and media rejection. On HLS identity mismatches require
+  the workspace cleanup veto, cleared registrations and release of the
+  remux descriptor. No install or download is attempted;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,

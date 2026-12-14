@@ -143,6 +143,33 @@ class DiagnosticStatusTests(unittest.TestCase):
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. Refuse each input before any
         # download, update, graphical action or package transaction.
+        plan = """YTDLP_BIN=fixture YTDLP_BATCH_FILE_TMP=batch PRIVATE_ARIA2_PLAN=plan
+YT_DLP_OPTIONS=()
+run_supervised_ytdlp() {
+    [[ $1 == fixture && $2 == --skip-download && $5 == --batch-file && $6 == batch ]] || exit 81
+    DOWNLOAD_STATUS=39
+}
+plan_selected_transport"""
+        validation = """PATH_RECORD_FD_PATH=record MACHINE_PROGRESS=false MODE=video
+printf 'foreign\\n' >record
+validate_final_media_file() {
+    [[ $1 == foreign && $2 == video ]] || exit 81
+    FINAL_MEDIA_VALIDATION_REASON=missing-audio
+    return 1
+}
+validate_and_publish_result"""
+        changed = """HLS_REMUX_TMP=foreign HLS_REMUX_TMP_IDENTITY=0:0
+exec {HLS_REMUX_FD}<foreign
+HLS_REMUX_FD_PATH=/proc/$BASHPID/fd/$HLS_REMUX_FD
+opened=$HLS_REMUX_FD_PATH
+preserve_verified_hls_remux
+[[ $MEDIA_WORKSPACE_CLEANUP_SAFE == false && -z $HLS_REMUX_TMP && -z $HLS_REMUX_TMP_IDENTITY ]] || exit 82
+[[ -z $HLS_REMUX_FD && -z $HLS_REMUX_FD_PATH && ! -e $opened ]] || exit 83
+exit 13"""
+        source_changed = """HLS_SOURCE_TO_CLEAN=foreign HLS_SOURCE_TO_CLEAN_IDENTITY=0:0
+remove_repaired_hls_source
+[[ $MEDIA_WORKSPACE_CLEANUP_SAFE == false && -z $HLS_SOURCE_TO_CLEAN && -z $HLS_SOURCE_TO_CLEAN_IDENTITY ]] || exit 82
+exit 0"""
         probe = """validate_active_runtimes() { validate_ytdlp /usr/bin/true; }
 run_ytdlp_probe() {
     [[ $# == 2 && $1 == /usr/bin/true && $2 == --version ]] || exit 81
@@ -168,6 +195,13 @@ run_zenity_capture() { ZENITY_STATUS=5; printf 'dialog failed\\n'; }
 show_diagnostic_dialog test fixture retained root file
 exit 74"""
         cases = (
+            ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
+            ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
+            ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
+             b'Source duration: 4000000 us; remuxed duration: 3000000 us; allowed loss: 500000 us.\n'),
+            ('download-video.sh', validation, 65, b'Media validation reason: missing-audio\n'),
+            ('download-video.sh', changed, 13, b'Warning: preserving a changed temporary HLS remux in place: foreign\n'),
+            ('download-video.sh', source_changed, 0, b'Warning: preserving a changed repaired HLS source: foreign\n'),
             ('download-video.sh', 'parse_arguments --mode', 2, b'Error: option --mode requires a value.\n'),
             ('download-video.sh', 'parse_arguments --unknown', 2, b'Error: unknown option: --unknown\n'),
             ('download-video.sh', 'parse_arguments; resolve_requested_url', 2, b'Error: a video URL is required.\n'),
@@ -224,6 +258,12 @@ exit 74"""
                             else:
                                 # realpath can print its own localized diagnostic first.
                                 self.assertIn(message, result.stderr.splitlines(keepends=True))
+                            if code == plan:
+                                self.assertIn(b'[ENGINE_PLAN]', result.stderr)
+                            if expected == 143:
+                                self.assertNotIn(b'[ENGINE_DOWNLOAD]', result.stderr)
+                            if code == validation:
+                                self.assertIn(b'[MEDIA_VALIDATION]', result.stderr)
                             if code == diagnostic:
                                 self.assertIn(b'Error: fixture\n', result.stderr.splitlines(keepends=True))
                             if code.endswith('resolve_requested_url') or code == 'parse_arguments --unknown':
