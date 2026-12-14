@@ -256,6 +256,8 @@ if identity_spec is None or identity_spec.loader is None:
     raise AssertionError("Independent process observer is unavailable")
 identity_observer = importlib.util.module_from_spec(identity_spec)
 identity_spec.loader.exec_module(identity_observer)
+# Keep a possible cold build out of the marker-to-signal interval.
+identity_observer.observer_binary()
 
 
 def running(pid: int, identity_token) -> bool:
@@ -285,12 +287,24 @@ def wait_gone(pid: int, identity_token: str) -> bool:
     return not running(pid, identity_token)
 
 
+FATAL_MASK = sum(1 << (number - 1) for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+
+
+def require_signal_pair(parent: int, child: int, token: str, *, stubborn: bool) -> None:
+    """Two marker files alone do not prove that the intended pair is alive."""
+    if parent == child or not running(parent, token) or not running(child, token):
+        raise AssertionError("signal fixture needs two distinct live marked processes")
+    if observer_module.process_identity(child)["ppid"] != parent:
+        raise AssertionError("signal fixture descendant does not belong to its marked parent")
+    if stubborn:
+        for pid in (parent, child):
+            ignored = observer_module.process_state(pid).get("signals", {}).get("SigIgn", "")
+            if not re.fullmatch(r"[a-fA-F0-9]{1,16}", ignored) or int(ignored, 16) & FATAL_MASK != FATAL_MASK:
+                raise AssertionError("repeated-signal fixture did not arm both signal guards")
+
+
 def wait_signal_guard(runner: subprocess.Popen[bytes]) -> None:
     """Wait until run-all has made its fatal-signal cleanup non-reentrant."""
-    required_mask = sum(
-        1 << (signal_number - 1)
-        for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-    )
     status_path = pathlib.Path(f"/proc/{runner.pid}/status")
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
@@ -308,7 +322,7 @@ def wait_signal_guard(runner: subprocess.Popen[bytes]) -> None:
         )
         if ignored_line:
             ignored_mask = int(ignored_line.split()[1], 16)
-            if ignored_mask & required_mask == required_mask:
+            if ignored_mask & FATAL_MASK == FATAL_MASK:
                 return
         time.sleep(0.01)
     report_timeout(runner)
@@ -338,7 +352,7 @@ def terminate_if_needed(pid: int, identity_token: str) -> None:
         os.close(descriptor)
 
 
-def finish_case(runner, identity_token, *pids):
+def finish_case(runner, identity_token, *pids, dispatched=True):
     primary = sys.exception()
     first = primary
     unavailable = object()
@@ -355,8 +369,14 @@ def finish_case(runner, identity_token, *pids):
             return unavailable
 
     if attempt("runner poll", runner.poll) is None:
-        attempt("runner kill", runner.kill)
-        attempt("runner wait", runner.wait, timeout=5)
+        if not dispatched:
+            # Invalid markers can omit a child. Let the runner retire its
+            # authenticated groups before falling back to individual rescue.
+            attempt("runner terminate", runner.terminate)
+            attempt("runner drain", runner.communicate, timeout=5)
+        if runner.returncode is None:
+            attempt("runner kill", runner.kill)
+            attempt("runner wait", runner.wait, timeout=5)
     for pid in pids:
         if pid:
             attempt("descendant rescue", terminate_if_needed, pid, identity_token)
@@ -494,6 +514,7 @@ for name, sig, expected, python_suite in (
             "YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS": "10",
             "MOCK_IMMEDIATE_MARKER": str(immediate_marker),
             "MOCK_DESCENDANT_MARKER": str(descendant_marker),
+            "MOCK_IGNORE_SIGNALS": "0",
             "MOCK_PYTHON_SIGNAL": "1" if python_suite else "0",
             "YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN": identity_token,
         }
@@ -518,14 +539,17 @@ for name, sig, expected, python_suite in (
     )
     immediate_pid = 0
     descendant_pid = 0
+    dispatched = False
     if observer is not None:
         observer.mark("created", runner)
     try:
         immediate_pid = wait_marker(immediate_marker, runner)
         descendant_pid = wait_marker(descendant_marker, runner)
+        require_signal_pair(immediate_pid, descendant_pid, identity_token, stubborn=False)
         if observer is not None:
             observer.mark("ready", runner, immediate_pid, descendant_pid)
         os.kill(runner.pid, sig)
+        dispatched = True
         if observer is not None:
             observer.mark("hup_sent", runner)
         try:
@@ -565,7 +589,7 @@ for name, sig, expected, python_suite in (
                     print("Python-HUP diagnostic: unavailable", file=sys.stderr, flush=True)
                 except OSError:
                     pass
-        finish_case(runner, identity_token, immediate_pid, descendant_pid)
+        finish_case(runner, identity_token, immediate_pid, descendant_pid, dispatched=dispatched)
 
 # A second fatal signal during the grace period must not interrupt cleanup.
 # The synthetic child and descendant ignore TERM/INT so run-all must reach its
@@ -583,6 +607,7 @@ env.update(
         "MOCK_IMMEDIATE_MARKER": str(immediate_marker),
         "MOCK_DESCENDANT_MARKER": str(descendant_marker),
         "MOCK_IGNORE_SIGNALS": "1",
+        "MOCK_PYTHON_SIGNAL": "0",
         "YTDLP_ARIA2_RUN_ALL_SIGNAL_TOKEN": identity_token,
     }
 )
@@ -596,10 +621,13 @@ runner = subprocess.Popen(
 )
 immediate_pid = 0
 descendant_pid = 0
+dispatched = False
 try:
     immediate_pid = wait_marker(immediate_marker, runner)
     descendant_pid = wait_marker(descendant_marker, runner)
+    require_signal_pair(immediate_pid, descendant_pid, identity_token, stubborn=True)
     os.kill(runner.pid, signal.SIGINT)
+    dispatched = True
     # Signal emission order is not proof of Bash trap-dispatch order under
     # load. Observe the non-reentrant guard installed by the first handler,
     # then deliver the second signal during the bounded cleanup grace period.
@@ -630,7 +658,7 @@ try:
             f"{descendant_pid}"
         )
 finally:
-    finish_case(runner, identity_token, immediate_pid, descendant_pid)
+    finish_case(runner, identity_token, immediate_pid, descendant_pid, dispatched=dispatched)
 
 # Generic os.execvp OSError handling is defensive hardening. Do not qualify it with an ENOEXEC text fixture: POSIX execvp falls back to a shell interpreter for that case.
 

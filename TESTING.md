@@ -1776,6 +1776,14 @@ an output larger than the capture pipe. Partial padding writes can exhaust pipe
 slots below nominal byte capacity. The identity-checked observation descriptor
 is closed before communicate, which must drain every byte and retain status 130;
 waiting before draining is rejected. No debugger is required by either profile.
+Each signal scenario sets both mock selectors explicitly. Before dispatch,
+require distinct live processes carrying the scenario token and verify their
+parent-child relationship. The repeated-signal case also requires both to
+ignore HUP, INT and TERM before interrupting the runner. Check its own guard
+before the second signal and verify both processes are gone before rescue.
+Prepare the observer binary before creating the fixtures. On a refusal before
+dispatch, ask the runner to retire its own groups and drain stderr for at most
+five seconds before forced rescue. This cannot turn the refusal into a pass.
 The Python-HUP scenario also builds private diagnostic copies of the runner and
 its supervision library. Only those copies receive bounded, constant transition
 events; the tracked runner/library and the other signal scenarios retain their
