@@ -4804,6 +4804,32 @@ class BashSyntaxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^Bash source mismatch$"):
             reader.bash_pairs(*cases, read)
 
+    def test_compare_matches_only_changed_bash_inputs_and_rejects_stale_bytes(self):
+        """A missing unchanged source is immaterial. A stale changed source invalidates the report."""
+        parser = self.cached_parser()
+        old = self.root / "old"
+        old.mkdir()
+        (self.root / "fixed.sh").write_bytes(b"untouched\n")
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), "changes"]
+        for side, condition in (("before", b"x"), ("after", b"y")):
+            data = b'f() { test -f ' + condition + b' || fail "absent"; }\ng() { keep; }\n'
+            (self.root / "case.sh").write_bytes(data)
+            if side == "before":
+                (old / "case.sh").write_bytes(data)
+            scan = self.cli("case.sh", "fixed.sh", shfmt=parser)
+            self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+            (self.root / side).write_bytes(scan.stdout)
+            command.extend(["--" + side, side, hashlib.sha256(scan.stdout).hexdigest()])
+        command.extend(["--expect-changed", "case.sh", "--pair-sources", "old", "."])
+        matched = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((matched.returncode, matched.stderr), (0, b""))
+        self.assertEqual(json.loads(matched.stdout)["lexical"]["bash_sites"], {"case.sh": {
+            "pairs": [[2, 2]], "open_before": [0, 1], "open_after": [0, 1]}})
+        (old / "case.sh").write_bytes(b"stale PRIVATE_SENTINEL\n")
+        refused = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                         (65, b"", b"Error: cannot verify Bash source pair.\n"))
+
     def test_index_keeps_a_quoted_carriage_return_on_its_shell_line(self):
         """shfmt counts newlines, even when a quoted operand contains a raw CR."""
         source = self.root / "quoted.sh"
@@ -5658,6 +5684,56 @@ class IncrementalSyntaxTests(unittest.TestCase):
                 ([{"literal": True}], [{"literal": 1}], {"before": [[0, 1]], "after": [[0, 1]]})):
             with self.subTest(before=before, after=after):
                 self.assertEqual(reader.record_delta(before, after), expected)
+
+    def test_lexical_partition_refuses_aliases_or_missing_ordinals_on_either_side(self):
+        """Do not credit a matching total that has lost an occurrence."""
+        reader = self.load_reader()
+        for pair in ([1, 0], [0, 1], [False, 0], [0, 2]):
+            with self.subTest(pair=pair), self.assertRaisesRegex(
+                    reader.contracts.RegisterError, "^inconsistent lexical partition$"):
+                reader.check_partition({"pairs": [pair], "open_before": [1], "open_after": [1]},
+                                       ["a", "b"], ["a", "b"])
+        with self.assertRaisesRegex(reader.contracts.RegisterError, "^inconsistent lexical partition$"):
+            reader.check_partition({"pairs": [], "open_before": [], "open_after": []}, [], ["new"])
+        reader.check_partition({"pairs": [[1, 0]], "open_before": [0], "open_after": []},
+                               ["a", "b"], ["b"])
+
+    def test_compare_checks_exact_changes_and_preserves_lexical_owners(self):
+        """Pair by owner. An equal number of changed files is insufficient."""
+        path = self.root / "a.py"
+        path.write_bytes(b"class A:\n    def run(self): pass\n")
+        other = "tests/nested/b.py"
+        (self.root / other).parent.mkdir(parents=True)
+        (self.root / other).write_bytes(b"def f(): return run()\n")
+        before = self.scan(self.root, path.name, other)
+        self.baseline.write_bytes(json.dumps(before).encode())
+        path.write_bytes(b"class B:\n    def run(self): pass\n" + path.read_bytes())
+        current = self.scan(self.root, path.name, other)
+        plain = self.compare_receipts(current)
+        self.assertNotIn("lexical", plain)
+        (self.root / "review-evidence.py").write_bytes(b"raise RuntimeError('wrong helper')\n")
+        options = ("--expect-changed", path.name, "--pair-sources", ".", ".")
+        combined = self.compare_receipts(current, options=options)
+        pairs = combined.pop("lexical")
+        self.assertEqual(combined, plain)
+        self.assertEqual(pairs["matcher_sha256"], hashlib.sha256(
+            (PROJECT / "scripts/review-evidence.py").read_bytes()).hexdigest())
+        self.assertEqual(pairs["declarations"], {"a.py": {
+            "pairs": [[0, 2], [1, 3]], "open_before": [], "open_after": [0, 1]}})
+        self.assertEqual(pairs["bash_sites"], {})
+        for side, expected in (("before", 2), ("after", 4)):
+            self.assertEqual(pairs["counts"][side], {
+                ".": {"files": 1, "declarations": expected, "sites": 0, "exits": 0, "boundaries": 0},
+                "tests": {"files": 1, "declarations": 1, "sites": 1, "exits": 1, "boundaries": 0},
+            })
+        for names in ((other,), ("a.py", "a.py"), ("a.py", other)):
+            with self.subTest(names=names):
+                self.compare_receipts(current, options=[f"--expect-changed={n}" for n in names],
+                                      error=b"changed selection differs")
+        link = self.root / "alias"
+        link.symlink_to(self.root, target_is_directory=True)
+        self.compare_receipts(current, options=("--pair-sources", "alias", "."),
+                              error=b"physical comparison directories")
 
     def test_changes_reopen_even_when_spans_match_and_reject_conflicts(self):
         """An argument can change without altering a single syntax coordinate."""

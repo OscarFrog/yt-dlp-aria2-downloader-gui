@@ -112,8 +112,11 @@ evidence. For a small edit the diff and its focused check usually suffice.
   to separate guards and status consumers before checking equivalence.
   When refreshing an existing scan, start with the
   [compact comparison](TESTING.md#compare-detailed-scans) of both verified
-  receipts. Include [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies)
-  in that same invocation and reconcile all declaration ranges. Reuse a digest
+  receipts. For a known change set, require its exact paths with
+  `--expect-changed`. Use [one comparison pass](TESTING.md#compare-detailed-scans)
+  for `--pair-sources`, directory counts and
+  [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies).
+  Check both sides of each pairing and reconcile all declaration ranges. Reuse a digest
   only for the same immutable bytes within a verification pass. Reopen and
   rehash independently at the next boundary. Keep missing mappings open. Require
   the builder's site lookup checks and review possible importers even at

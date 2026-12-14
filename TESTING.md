@@ -393,6 +393,38 @@ python3 -IB scripts/review-index.py changes \
     --before "$previous_scan" "$previous_digest" --after "$scan" "$scan_digest"
 ```
 
+For a bounded production or test edit, extend that invocation instead of
+reloading the two scans. For example, when only the engine changed among
+selected sources, append
+
+```bash
+    --expect-changed=download-video.sh --pair-sources "$old_root" "$new_root"
+```
+
+Repeat `--expect-changed=PATH` once per expected path, including additions,
+removals and collector changes. Any extra, missing or duplicate path refuses
+the report. Establish this set independently of the comparison. Omit the
+option when discovering an unknown delta. Include the same dependency notes
+as below. Save the complete result privately and project only the affected
+paths, counts and unresolved ordinals into the review.
+
+`--pair-sources` loads the reviewed adjacent `scripts/review-evidence.py`.
+Use stable physical directories for the old and new snapshots. Only changed
+Bash paths with the same collector on both sides need source bytes. Their
+relative paths and digests must match the corresponding scan. Without those
+snapshots omit this option and leave the affected pairs open.
+
+- `lexical.counts.before` and `.after` partition the entire direct selection
+  by top-level directory. The key `.` includes all root files, including
+  `test-static.sh`. Classify by role separately. Embedded fragments and
+  dynamic targets still require their own evidence.
+- `lexical.declarations` and `lexical.bash_sites` use the
+  [pairing rules](#one-verification-pass-per-evidence-set). Check each
+  side's paired ordinals and open list against its original section. A
+  missing entry for a removed or newly added file grants no credit.
+  Keep the matcher digest with the report. Names, unchanged arguments and
+  totals alone cannot establish behavior or execution.
+
 Check the exit status before using the report. An invalid receipt, a digest
 mismatch or conflicting records for the same path, source and collector
 produce status 65 without a report. Retain the inputs and diagnose the

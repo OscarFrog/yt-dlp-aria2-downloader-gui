@@ -38,9 +38,9 @@ class ContractReader(NamedTuple):
     source_language: Callable[[str], str | None]
 
 
-def load_driver():
+def load_sibling(filename):
     """Load the adjacent trusted source bytes, independently of the inspected directory."""
-    path = Path(__file__).resolve().with_name("review-contracts.py")
+    path = Path(__file__).resolve().with_name(filename)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -50,12 +50,18 @@ def load_driver():
         raise ValueError("oversized review driver")
     # Execute only the reviewed sibling bytes that contribute to the receipt.
     # Import lookup or a bytecode cache could otherwise select different code.
-    namespace: dict = {"__name__": "review_contracts", "__file__": str(path)}
+    namespace: dict = {"__name__": path.stem.replace("-", "_"), "__file__": str(path)}
     exec(compile(code, str(path), "exec"), namespace)
+    return namespace, hashlib.sha256(code).hexdigest()
+
+
+def load_driver():
+    """Expose only the reviewed collector interface."""
+    namespace, digest = load_sibling("review-contracts.py")
     if not all(name in namespace for name in ContractReader._fields):
         raise ValueError("incomplete review driver")
     api = ContractReader(**{key: namespace[key] for key in ContractReader._fields})
-    return api, hashlib.sha256(code).hexdigest()
+    return api, digest
 
 
 try:
@@ -64,12 +70,17 @@ except (OSError, ValueError, SyntaxError):
     sys.exit("Error: cannot load the reviewed contract driver.")
 
 
+def source_bytes(root, name):
+    """Read one bounded input below a stable physical checkout or snapshot root."""
+    path = root / name
+    if not path.is_relative_to(root) or path.resolve() != path:
+        raise contracts.RegisterError("expected a regular source inside the checkout")
+    return contracts.read_regular(path, 16 * 1024 * 1024)
+
+
 def current_source(name, expected):
     """Match the opened source to the reviewed bytes before using its offsets."""
-    path = Path(name)
-    if path.resolve() != Path.cwd() / path:
-        raise contracts.RegisterError("expected a regular source inside the checkout")
-    source = contracts.read_regular(path, 16 * 1024 * 1024)
+    source = source_bytes(Path.cwd(), name)
     if contracts.digest_bytes(source) != expected:
         raise contracts.RegisterError("stale index source")
     return source
@@ -528,6 +539,69 @@ def declaration_impact(before, after, changed, explicit):
             "semantic_credit": "none"}
 
 
+def source_counts(files):
+    """Partition direct records by top-level directory without reloading either scan."""
+    counts = {}
+    for path, row in files.items():
+        scope = path.split("/", 1)[0] if "/" in path else "."
+        if scope not in counts:
+            counts[scope] = dict.fromkeys(("files", *contracts.SECTIONS), 0)
+        total = counts[scope]
+        total["files"] += 1
+        for section in contracts.SECTIONS:
+            total[section] += len(row["records"][section])
+    return counts
+
+
+def check_partition(mapping, previous, current):
+    """Every original ordinal must be paired once or explicitly left open on its own side."""
+    for column, (key, records) in enumerate((("open_before", previous), ("open_after", current))):
+        ordinals = [*mapping[key], *(pair[column] for pair in mapping["pairs"])]
+        if (len(ordinals) != len(records)
+                or any(type(i) is not int or not 0 <= i < len(records) for i in ordinals)
+                or len(set(ordinals)) != len(records)):
+            raise contracts.RegisterError("inconsistent lexical partition")
+
+
+def lexical_pairs(roots: list[Path], before, after, changed):
+    """Reuse the two admitted scans and read only comparable changed Bash sources."""
+    old, new = roots
+    snapshots = {"before": old.absolute(), "after": new.absolute()}
+    for root in snapshots.values():
+        if not root.is_dir() or root.resolve() != root:
+            raise contracts.RegisterError("expected physical comparison directories")
+    helpers, digest = load_sibling("review-evidence.py")
+    if not all(callable(helpers.get(key)) for key in ("declaration_pairs", "bash_pairs")):
+        raise contracts.RegisterError("incomplete review evidence helper")
+
+    def read(side, name):
+        # bash_pairs authenticates each buffer against its scan before slicing it.
+        return source_bytes(snapshots[side], name)
+
+    common = sorted(changed.keys() & before.keys() & after.keys())
+    try:
+        bash_sites = helpers["bash_pairs"](before, after, read)
+    except contracts.RegisterError:
+        raise
+    except (OSError, ValueError) as error:
+        raise contracts.RegisterError("cannot verify Bash source pair") from error
+    declarations = {}
+    for name in common:
+        left, right = before[name], after[name]
+        declarations[name] = helpers["declaration_pairs"](before, after, name)
+        check_partition(declarations[name], left["records"]["declarations"], right["records"]["declarations"])
+        if left["language"] == right["language"] == "bash":
+            if name not in bash_sites:
+                raise contracts.RegisterError("missing Bash source pair")
+            check_partition(bash_sites[name], left["records"]["sites"], right["records"]["sites"])
+    return {
+        "matcher_sha256": digest,
+        "counts": {"before": source_counts(before), "after": source_counts(after)},
+        "declarations": declarations,
+        "bash_sites": bash_sites,
+    }
+
+
 def compare_scans(args):
     """Describe syntax changes only. Source edits can preserve every recorded span."""
     before = contracts.baseline_records(Path(args.before[0]), args.before[1])
@@ -544,6 +618,8 @@ def compare_scans(args):
                     raise contracts.RegisterError("conflicting scans for identical inputs")
                 continue
         changed[name] = {"reopen": reasons, "sections": changed_sections(old, new)}
+    if args.expect_changed is not None and sorted(args.expect_changed) != sorted(changed):
+        raise contracts.RegisterError("changed selection differs from the expected paths")
     removed = before.keys() - after.keys()
     review = contracts.impact_summary(after, changed.keys() - removed, removed)
     explicit = dependency_notes(args, before)
@@ -553,10 +629,13 @@ def compare_scans(args):
                       notes=[digest for _, digest in args.notes])
     else:
         impact["possible_importers"] = review["possible_static_importers"]
-    return {"schema": 1, "evidence": "syntax-delta-only", "before": args.before[1],
-            "after": args.after[1], "files_before": len(before), "files_after": len(after),
-            "identical_inputs": len(after.keys() - changed.keys()), "changes": changed,
-            "review": review, "declaration_impact": impact}
+    report = {"schema": 1, "evidence": "syntax-delta-only", "before": args.before[1],
+              "after": args.after[1], "files_before": len(before), "files_after": len(after),
+              "identical_inputs": len(after.keys() - changed.keys()), "changes": changed,
+              "review": review, "declaration_impact": impact}
+    if args.pair_sources:
+        report["lexical"] = lexical_pairs(args.pair_sources, before, after, changed)
+    return report
 
 
 AUDIT_TOOLS = (
@@ -641,6 +720,10 @@ def add_index_commands(commands):
                          metavar=("JSONL", "SHA256"), help="declaration notes for --before")
     changes.add_argument("--base-commit", help="commit of dependency notes")
     changes.add_argument("--base-tree", help="tree of dependency notes")
+    changes.add_argument("--expect-changed", action="append", metavar="PATH",
+                         help="require exactly these changed paths, once each")
+    changes.add_argument("--pair-sources", nargs=2, type=Path, metavar=("OLD_ROOT", "NEW_ROOT"),
+                         help="pair named declarations and unambiguous Bash calls in the same pass")
     index = commands.add_parser("index", help="write a private SQLite lookup image to stdout")
     index.add_argument("--baseline", type=Path, required=True)
     lookup = commands.add_parser("lookup", help="find lexical records and private notes by label")
