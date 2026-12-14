@@ -324,7 +324,7 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio --machine-progress \
         -- 'https://example.com/watch?v=machine-output-channel-contract'
     assert_text_not_contains "${ASSERT_STDOUT}" \
-        "${SCRIPT_NAME:-download-video.sh} version" \
+        'download-video.sh version' \
         'machine stdout excludes the human version banner'
     assert_text_not_contains "${ASSERT_STDOUT}" \
         'Download completed successfully.' \

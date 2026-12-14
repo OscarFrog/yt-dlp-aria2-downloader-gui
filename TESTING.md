@@ -1859,6 +1859,10 @@ The empty truncated line needs no search, whitespace returns 1, and
 the payload with a leading nonblank byte returns 0 then 1. A read
 failure or skipped second search cannot substitute for a no-match.
 
+In `engine-core`, check the version banner of the invoked `download-video.sh`
+on both channels, regardless of an inherited `SCRIPT_NAME`. Machine progress
+belongs on stdout and the human banners belong on stderr.
+
 The two `engine-core` PLAN filter failures require separate EXIT receipts
 from the mocked producer (0 then 23) and diagnostic filter (75 in each
 case). Require one PLAN attempt, both failure lines on stderr, engine
