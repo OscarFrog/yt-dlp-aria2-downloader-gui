@@ -1679,28 +1679,41 @@ gui_cleanup_warning() {
     (printf 'Warning: %s\n' "$@" >&2) || :
 }
 
+# A pathname alone is never authority to move, advertise or remove a log.
+# The caller holds the original regular file open throughout this decision.
+# Cleanup checks ownership even when the expected byte count was not met.
+retained_log_matches_pin() {
+    (($# == 3 || $# == 4)) || return 2
+    local candidate_file=$1
+    local pinned_log=$2
+    local state_identity=$3
+    local expected_bytes=${4-}
+    local parent=${candidate_file%/*}
+    local metadata=''
+
+    [[ -d ${parent} && ! -L ${parent} ]] || return 1
+    metadata=$(stat -c '%d:%i:%u:%a' -- "${parent}" 2>/dev/null) || return 1
+    [[ ${metadata} == "${state_identity}:${EUID}:700" ]] || return 1
+    metadata=$(stat -Lc '%u:%a:%h:%s' -- "${pinned_log}" 2>/dev/null) || return 1
+    [[ ${metadata%:*} == "${EUID}:600:1" &&
+        ($# == 3 || ${metadata##*:} == "${expected_bytes}") &&
+        -f ${candidate_file} && ! -L ${candidate_file} &&
+        ${candidate_file} -ef ${pinned_log} ]]
+}
+
 retain_sanitized_log_impl() {
-    local final_log_name=''
-    local final_log_path=''
-    local final_log_identity=''
     local forbidden_source_name=''
-    local identity_size=''
     local identity_snapshot=''
     local log_snapshot=''
-    local mv_status=0
-    local payload_limit=0
-    local published_log=''
-    local retained_fd=''
+    local pinned_fd=''
+    local pinned_log=''
+    local pinned_metadata=''
     local retained_file=''
     local retained_file_identity=''
-    local retained_file_mode=''
-    local retained_file_owner=''
-    local retained_file_size=''
     local final_payload_snapshot=''
     local sanitized_snapshot=''
     local sanitization_input=''
     local snapshot_size=''
-    local source_identity_after=''
     local state_identity=''
     local state_identity_after=''
     local truncated_snapshot=''
@@ -1802,157 +1815,166 @@ retain_sanitized_log_impl() {
         gui_cleanup_warning 'unable to create a sanitized diagnostic staging file.'
         return 0
     }
-    retained_file_identity=$(stat -c '%d:%i' \
-        -- "${retained_file}" 2>/dev/null) || {
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+    if [[ ! -f ${retained_file} || -L ${retained_file} ]] \
+        || ! retained_file_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
+        || [[ -z ${retained_file_identity} ]] \
+        || ! exec {pinned_fd}<"${retained_file}"; then
+        rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to identify the diagnostic staging file.'
         return 0
-    }
-    retained_file_owner=$(stat -c '%u' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_owner=''
-    retained_file_mode=$(stat -c '%a' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_mode=''
-    if [[ ! -f ${retained_file} || -L ${retained_file} ||
-        ${retained_file_owner} != "${EUID}" ||
-        ${retained_file_mode} != 600 ]]; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        gui_cleanup_warning 'the diagnostic staging file is not private.'
-        return 0
     fi
+    pinned_log="/proc/${BASHPID}/fd/${pinned_fd}"
+    # shellcheck disable=SC2310 # No cleanup authority over an unverified file.
+    if [[ ! -f ${pinned_log} ]] \
+        || ! pinned_metadata=$(stat -Lc '%d:%i' -- "${pinned_log}" 2>/dev/null) \
+        || [[ ${pinned_metadata} != "${retained_file_identity}" ]] \
+        || ! retained_log_matches_pin \
+            "${retained_file}" "${pinned_log}" "${state_identity}" 0; then
+        gui_cleanup_warning 'the diagnostic staging file is not private.'
+    else
+        final_payload_snapshot=$(mktemp \
+            --tmpdir="${TEMP_DIR}" log-final-payload.XXXXXX) || final_payload_snapshot=''
+        if [[ -z ${final_payload_snapshot} ]]; then
+            gui_cleanup_warning 'unable to create the final diagnostic payload.'
+        else
+            retention_files+=("${final_payload_snapshot}")
+            # shellcheck disable=SC2310 # Publication reports its own failure.
+            publish_retained_log "${retained_file}" "${pinned_log}" "${state_identity}" \
+                "${sanitized_snapshot}" "${identity_snapshot}" "${final_payload_snapshot}" || true
+        fi
+        # shellcheck disable=SC2310 # Never unlink a replacement.
+        if [[ ${LOG_RETAINED} == false ]] \
+            && retained_log_matches_pin \
+                "${retained_file}" "${pinned_log}" "${state_identity}"; then
+            rm -f -- "${retained_file}" || true
+        fi
+    fi
+    exec {pinned_fd}<&- || gui_cleanup_warning 'unable to close the diagnostic staging descriptor.'
+    rm -f -- "${retention_files[@]}" || true
+    return 0
+}
+
+# The caller owns the pin, private snapshots and any unpublished staging name.
+publish_retained_log() {
+    (($# == 6)) || return 2
+    local retained_file=$1
+    local pinned_log=$2
+    local state_identity=$3
+    local sanitized_snapshot=$4
+    local identity_snapshot=$5
+    local final_payload_snapshot=$6
+    local resolved_state=${retained_file%/*}
+    local validated_state=''
+    local final_log_name=''
+    local final_log_path=''
+    local identity_size=''
+    local mv_status=0
+    local payload_limit=0
+    local payload_size=''
+    local published_log=''
+    local retained_fd=''
+    local retained_file_size=''
+
     final_log_name=${retained_file##*/}
     final_log_name=${final_log_name#.}
     final_log_name=${final_log_name%.part}
     final_log_path="${resolved_state}/${final_log_name}"
     if [[ ${final_log_name} != download-*.log ||
         -e ${final_log_path} || -L ${final_log_path} ]]; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to reserve a unique final diagnostic name.'
-        return 0
+        return 1
     fi
 
     # shellcheck disable=SC2310 # Failure selects the fail-closed cleanup path.
     if ! write_retained_log_identity \
         "${identity_snapshot}" "${final_log_path}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to write final diagnostic log identity.'
-        return 0
+        return 1
     fi
     if ! identity_size=$(stat -c '%s' -- "${identity_snapshot}" 2>/dev/null) \
-        || [[ ! ${identity_size} =~ ^[0-9]+$ ]] \
-        || ((identity_size <= 0 || identity_size >= LOG_MAX_BYTES)); then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+        || [[ ! ${identity_size} =~ ^[1-9][0-9]{0,9}$ ]] \
+        || ((identity_size >= LOG_MAX_BYTES)); then
         gui_cleanup_warning 'invalid final diagnostic log identity size.'
-        return 0
+        return 1
     fi
     payload_limit=$((LOG_MAX_BYTES - identity_size))
-    final_payload_snapshot=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-final-payload.XXXXXX) || {
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to create the final diagnostic payload.'
-        return 0
-    }
-    retention_files+=("${final_payload_snapshot}")
     if ! tail -c "${payload_limit}" -- "${sanitized_snapshot}" \
         >"${final_payload_snapshot}" \
-        || [[ ! -s ${final_payload_snapshot} ]] \
+        || ! payload_size=$(stat -c '%s' -- "${final_payload_snapshot}" 2>/dev/null) \
+        || [[ ! ${payload_size} =~ ^[0-9]{1,10}$ ]] \
+        || ((10#${payload_size} == 0 || 10#${payload_size} > payload_limit)) \
         || ! LC_ALL=C grep -q '[^[:space:]]' \
             -- "${final_payload_snapshot}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'the bounded diagnostic payload has no useful content.'
-        return 0
+        return 1
     fi
-    if ! exec {retained_fd}>"${retained_file}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+    # Reopen the pinned inode. A replacement must never be truncated.
+    # shellcheck disable=SC2310 # Refuse to write after a name change.
+    if ! retained_log_matches_pin \
+        "${retained_file}" "${pinned_log}" "${state_identity}" 0 \
+        || ! exec {retained_fd}>"${pinned_log}"; then
         gui_cleanup_warning 'unable to open the diagnostic staging file.'
-        return 0
+        return 1
     fi
     if ! tail -c "${payload_limit}" -- "${final_payload_snapshot}" \
         >&"${retained_fd}" \
         || ! tail -c "${identity_size}" -- "${identity_snapshot}" \
             >&"${retained_fd}"; then
-        exec {retained_fd}>&-
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+        exec {retained_fd}>&- || true
         gui_cleanup_warning 'unable to assemble the sanitized diagnostic log.'
-        return 0
+        return 1
     fi
     if ! exec {retained_fd}>&-; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to close the diagnostic staging file.'
-        return 0
+        return 1
     fi
-    rm -f -- "${retention_files[@]}" || true
 
-    final_log_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
-        || final_log_identity=''
-    retained_file_owner=$(stat -c '%u' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_owner=''
-    retained_file_mode=$(stat -c '%a' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_mode=''
-    retained_file_size=$(stat -c '%s' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_size=''
+    retained_file_size=$((10#${payload_size} + identity_size))
     # shellcheck disable=SC2310 # Failure rejects the staging candidate.
-    if [[ ! -s ${retained_file} || ! -f ${retained_file} ||
-        -L ${retained_file} ||
-        ${final_log_identity} != "${retained_file_identity}" ||
-        ${retained_file_owner} != "${EUID}" ||
-        ${retained_file_mode} != 600 ||
-        ! ${retained_file_size} =~ ^[0-9]{1,10}$ ]] \
-        || ((10#${retained_file_size:-0} > LOG_MAX_BYTES)) \
+    if ! retained_log_matches_pin \
+        "${retained_file}" "${pinned_log}" "${state_identity}" "${retained_file_size}" \
         || ! retained_log_identity_matches \
             "${retained_file}" "${final_log_path}"; then
-        rm -f -- "${retained_file}" || true
         gui_cleanup_warning 'the assembled diagnostic log failed validation.'
-        return 0
+        return 1
     fi
 
-    # Revalidate the directory after assembly, then publish the completed inode
-    # atomically. The source and destination identities are authoritative even
-    # if mv reports interruption after completing the rename.
-    # shellcheck disable=SC2310 # Failure preserves ambiguous external state.
-    if ! validate_private_state_directory resolved_state \
-        || ! state_identity_after=$(stat -c '%d:%i' \
-            -- "${resolved_state}" 2>/dev/null) \
-        || [[ ${state_identity_after} != "${state_identity}" ]]; then
-        source_identity_after=$(stat -c '%d:%i' \
-            -- "${retained_file}" 2>/dev/null) || source_identity_after=''
-        if [[ ${source_identity_after} == "${retained_file_identity}" ]]; then
-            rm -f -- "${retained_file}" || true
-        fi
-        gui_cleanup_warning 'the state directory changed before log publication.'
-        return 0
+    # Footer comparison can outlive a binding. Recheck both the directory
+    # and the staged inode before the no-clobber rename.
+    # shellcheck disable=SC2310 # Preserve ambiguous external state.
+    if ! validate_private_state_directory validated_state \
+        || [[ ${validated_state} != "${resolved_state}" ]] \
+        || ! retained_log_matches_pin \
+            "${retained_file}" "${pinned_log}" "${state_identity}" "${retained_file_size}"; then
+        gui_cleanup_warning 'the state directory or log changed before publication.'
+        return 1
     fi
 
     mv -Tn -- "${retained_file}" "${final_log_path}" || mv_status=$?
-    source_identity_after=$(stat -c '%d:%i' \
-        -- "${retained_file}" 2>/dev/null) || source_identity_after=''
-    final_log_identity=$(stat -c '%d:%i' \
-        -- "${final_log_path}" 2>/dev/null) || final_log_identity=''
-    if [[ -z ${source_identity_after} &&
-        ${final_log_identity} == "${retained_file_identity}" ]]; then
-        : # Publication completed; mv status is advisory after the mutation.
-    else
-        if [[ ${source_identity_after} == "${retained_file_identity}" ]]; then
-            rm -f -- "${retained_file}" || true
-        fi
-        if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
-            rm -f -- "${final_log_path}" || true
-        fi
+    # A rename may have completed even when mv reported interruption.
+    # shellcheck disable=SC2310 # Require positive evidence at the destination.
+    if [[ -e ${retained_file} || -L ${retained_file} ]] \
+        || ! retained_log_matches_pin \
+            "${final_log_path}" "${pinned_log}" "${state_identity}"; then
         gui_cleanup_warning 'unable to publish the sanitized diagnostic log atomically.'
         if ((mv_status != 0)); then
             gui_cleanup_warning "log publication command exited with status ${mv_status}."
         fi
-        return 0
+        return 1
     fi
 
-    # shellcheck disable=SC2310 # Failure removes only our identified inode.
-    if [[ ${final_log_identity} != "${retained_file_identity}" ]] \
-        || ! validate_retained_log_candidate \
-            published_log "${final_log_path}"; then
-        if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
+    # shellcheck disable=SC2310 # Reacquire deletion authority after validation.
+    if ! validate_retained_log_candidate published_log "${final_log_path}" \
+        || [[ ${published_log} != "${final_log_path}" ]] \
+        || ! retained_log_matches_pin \
+            "${published_log}" "${pinned_log}" "${state_identity}" "${retained_file_size}"; then
+        # shellcheck disable=SC2310 # A replacement belongs to someone else.
+        if retained_log_matches_pin \
+            "${final_log_path}" "${pinned_log}" "${state_identity}"; then
             rm -f -- "${final_log_path}" || true
         fi
         gui_cleanup_warning 'the published diagnostic log failed final validation.'
-        return 0
+        return 1
     fi
 
     # This is a point-in-time snapshot, not ownership transfer of the live log.
@@ -2029,13 +2051,13 @@ append_session_diagnostic() {
         if ! tail -c "$((ZENITY_CAPTURE_MAX_BYTES + 1))" \
             -- "${source_file}" \
             | sed '1d' >"${diagnostic_snapshot}"; then
-            rm -f -- "${diagnostic_snapshot}"
+            rm -f -- "${diagnostic_snapshot}" || true
             gui_cleanup_warning 'unable to bound a private session diagnostic.'
             return 0
         fi
     elif ! tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
         -- "${source_file}" >"${diagnostic_snapshot}"; then
-        rm -f -- "${diagnostic_snapshot}"
+        rm -f -- "${diagnostic_snapshot}" || true
         gui_cleanup_warning 'unable to copy a private session diagnostic.'
         return 0
     fi
@@ -2048,7 +2070,7 @@ append_session_diagnostic() {
     elif ! printf '\n' >>"${LOG_FILE}"; then
         append_failed=true
     fi
-    rm -f -- "${diagnostic_snapshot}"
+    rm -f -- "${diagnostic_snapshot}" || true
     if [[ ${append_failed} == true ]]; then
         gui_cleanup_warning 'unable to append a private session diagnostic.'
     fi

@@ -2676,6 +2676,15 @@ The automated suite checks, among other things:
   and preserve the original URL inode and bytes if shutdown is uncertain.
   Simulate dialog cancellation with an unconfirmed worker and require the
   notification and status 130. Check event order and normal warnings separately;
+- in that GUI case, fail the private diagnostic unlink after a successful
+  append and after both input read failures. Require the exact live log bytes,
+  continuation to the dialog boundary, status 7 and eventual session removal.
+  Exchange the staging or published inode before writing, after assembly,
+  before rename and during successful or failed final validation. Require the
+  injection, phase-specific warning, no advertised log and the foreign inode
+  and bytes at the original name. Also reject an unexpected prefix on the
+  same inode, extra payload before a valid footer and growth after the
+  final footer read. Require one clean publication in the undisturbed control;
 - `WorkspaceCleanupTests` checks that a filesystem root and a final `..`
   return 65 with `CLEANUP_PRESERVED` before any parent lookup. A valid child
   reaches the injected parent I/O error and returns 70 with `IO_ERROR`;

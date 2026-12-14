@@ -196,7 +196,13 @@ claiming post-return immutability.
    8 MiB limit for a final section containing the future file's exact basename
    and canonical absolute path. Compare that section byte-for-byte, publish the
    completed inode atomically without overwriting, and revalidate identity,
-   containment, ownership, mode, type, and size before viewing. Every
+   containment, ownership, mode, type, and size before viewing. Keep the
+   staging inode open through the publication decision. Write only through
+   that pin, verify the exact assembled size, and recheck the directory and
+   inode before renaming, advertising or unlinking a log. This detects
+   observed replacements without making pathname operations atomic against
+   another writer with the same UID. Failure to unlink a private session
+   diagnostic must still allow error reporting and session cleanup. Every
    interactive error with such a safely retained diagnostic uses one shared
    View log/Close path. Pre-session Zenity failures with bounded technical
    output use that same dialog with a mode-`0600` diagnostic inside a private

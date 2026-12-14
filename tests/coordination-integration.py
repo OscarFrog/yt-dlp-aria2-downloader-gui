@@ -1910,6 +1910,127 @@ exit 7
                         if sink == 'normal':
                             self.assertEqual(result.stderr, warnings)
 
+        # Fail at specific boundaries of the real retention and append paths.
+        # Keep each displaced inode alive so inode reuse cannot hide a swap.
+        diagnostic = r'''
+source ./gui-functions.sh
+STATE_DIR=$PWD/$1
+TEMP_DIR=$STATE_DIR/session
+LOG_FILE=$TEMP_DIR/live.log
+fault=$1
+exec 3>&1
+rm() {
+    if [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$TEMP_DIR"/session-diagnostic.* ]]; then
+        [[ -f $3 ]] || exit 81
+        printf 'unlink\n' >&3
+        return 73
+    fi
+    command rm "$@"
+}
+tail() {
+    local path=$4
+    if [[ $path == "$STATE_DIR/input" && $fault != append ]]; then
+        printf 'read\n' >&3
+        return 74
+    fi
+    command tail "$@" || exit 82
+    case $fault:$path in
+        grown:"$STATE_DIR"/download-*.log)
+            printf 'late bytes\n' >>"$path" || exit 91
+            printf 'grown\n' >&3
+            return 0 ;;
+        extra:"$TEMP_DIR"/log-final-payload.*)
+            printf 'unexpected bytes\n' || exit 90
+            printf 'extra\n' >&3
+            return 0 ;;
+        prefix:"$TEMP_DIR"/log-sanitized.* | open:"$TEMP_DIR"/log-sanitized.* | assembled:"$TEMP_DIR"/log-identity.*)
+            set -- "$STATE_DIR"/.download-*.log.part
+            [[ $# == 1 && -f $1 ]] || exit 83
+            if [[ $fault == prefix ]]; then
+                printf 'unfiltered prefix\n' >>"$1" || exit 89
+                printf 'prefix\n' >&3
+                return 0
+            fi
+            path=$1 ;;
+        publish:"$STATE_DIR"/.download-*.log.part | final*:"$STATE_DIR"/download-*.log) ;;
+        *) return 0 ;;
+    esac
+    command mv -- "$path" "$STATE_DIR/displaced" || exit 85
+    command mv -- "$STATE_DIR/foreign" "$path" || exit 86
+    printf '%s' "$path" >"$STATE_DIR/swapped" || exit 87
+    printf 'swap\n' >&3
+    [[ $fault != final-failure ]]
+}
+trap cleanup EXIT
+case $fault in
+    append | copy | bound)
+        append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
+        printf 'dialog\n'
+        cp -- "$LOG_FILE" "$STATE_DIR/observed"
+        LOG_RETENTION_ATTEMPTED=true ;;
+    *)
+        retain_sanitized_log_impl
+        if [[ $fault == normal ]]; then
+            [[ $LOG_RETAINED == true && -f $RETAINED_LOG_FILE ]] || exit 88
+        else
+            [[ $LOG_RETAINED == false && -z $RETAINED_LOG_FILE ]] || exit 84
+        fi ;;
+esac
+exit 7
+'''
+        warnings = {
+            'open': b'unable to open the diagnostic staging file.',
+            'assembled': b'the assembled diagnostic log failed validation.',
+            'publish': b'the state directory or log changed before publication.',
+            'final': b'the published diagnostic log failed final validation.',
+            'final-failure': b'the published diagnostic log failed final validation.',
+        }
+        sizes = {'prefix': 'open', 'extra': 'assembled', 'grown': 'final'}
+        for fault in ('normal', 'append', 'copy', 'bound', *sizes, *warnings):
+            with self.subTest(fault=fault):
+                state = self.root / fault
+                session = state / 'session'
+                state.mkdir(mode=0o700)
+                session.mkdir(mode=0o700)
+                (session / 'live.log').write_bytes(b'diagnostic\n')
+                (state / 'input').write_bytes(b'x' * (65537 if fault == 'bound' else 10))
+                foreign = state / 'foreign'
+                foreign.write_bytes(b'preserve this content\n')
+                original = foreign.lstat()
+                result = subprocess.run(
+                    ['bash', '-c', diagnostic, 'gui-diagnostic', fault],
+                    cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=10, check=False,
+                )
+                if fault == 'normal':
+                    self.assertEqual((result.stdout, result.stderr), (b'', b''))
+                    retained, = state.glob('download-*.log')
+                    self.assertTrue(retained.read_bytes().startswith(b'diagnostic\n'))
+                    self.assertFalse(list(state.glob('.download-*.log.part')))
+                elif fault in ('append', 'copy', 'bound'):
+                    prefix = b'' if fault == 'append' else b'read\n'
+                    self.assertEqual(result.stdout, prefix + b'unlink\ndialog\n')
+                    extra = b'\nMonitor diagnostic:\nxxxxxxxxxx\n' if fault == 'append' else b''
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n' + extra)
+                    warning = f'Warning: unable to {fault} a private session diagnostic.\n'.encode()
+                    self.assertEqual(result.stderr, warning if prefix else b'')
+                elif fault in sizes:
+                    self.assertEqual(result.stdout, f'{fault}\n'.encode())
+                    self.assertEqual(result.stderr, b'Warning: ' + warnings[sizes[fault]] + b'\n')
+                    self.assertFalse(list(state.glob('download-*.log')))
+                    self.assertFalse(list(state.glob('.download-*.log.part')))
+                else:
+                    self.assertEqual(result.stdout, b'swap\n')
+                    self.assertTrue((state / 'displaced').is_file())
+                    names = [path for path in state.iterdir() if path.name.startswith(('.download-', 'download-'))]
+                    self.assertEqual(len(names), 1)
+                    self.assertTrue(os.path.samestat(original, names[0].lstat()))
+                    self.assertEqual(os.fsencode(names[0]), (state / 'swapped').read_bytes())
+                    self.assertEqual(names[0].read_bytes(), b'preserve this content\n')
+                    self.assertEqual(result.stderr, b'Warning: ' + warnings[fault] + b'\n')
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertNotIn(session, state.iterdir())
+
     def test_failed_first_save_still_attempts_the_other_owned_registry(self):
         def snapshot(path):
             info = path.stat()
