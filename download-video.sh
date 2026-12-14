@@ -425,7 +425,13 @@ emit_machine_postprocess() {
     local processor=$2
 
     if [[ ${MACHINE_PROGRESS} == true ]]; then
-        printf 'YTDLP_POSTPROCESS|%s|%s\n' "${status}" "${processor}"
+        if [[ ${status} == error ]]; then
+            # A failed progress write must not interrupt recovery of verified
+            # media or replace the failure already selected by the caller.
+            (printf 'YTDLP_POSTPROCESS|error|%s\n' "${processor}") || :
+        else
+            printf 'YTDLP_POSTPROCESS|%s|%s\n' "${status}" "${processor}"
+        fi
     fi
 }
 

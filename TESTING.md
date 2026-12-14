@@ -2649,7 +2649,11 @@ The automated suite checks, among other things:
   of an unrelated inode and its bytes. Exercise planning, cancellation,
   duration loss and media rejection. On HLS identity mismatches require
   the workspace cleanup veto, cleared registrations and release of the
-  remux descriptor. Refuse removal of a private Zenity capture after a real
+  remux descriptor. Force a publication collision with machine progress
+  enabled and stdout working, closed, full or connected to a readerless
+  pipe. Require status 13, the original destination and repaired source,
+  the retained verified inode and bytes, and the exact error record on
+  working stdout. Refuse removal of a private Zenity capture after a real
   child writes synthetic input. Verify the retry on EXIT or before the next
   dialog, preservation of the dialog and shell statuses, absence of the input
   in diagnostics, refusal to overwrite a persistent registration and survival

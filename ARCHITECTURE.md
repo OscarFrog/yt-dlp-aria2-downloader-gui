@@ -1106,6 +1106,11 @@ FFmpeg also emits its native `out_time_us=...` records. Except for the explicit
 `V2` name, these record names have no numeric version; their current schema is
 the compatibility contract, not an implied version negotiation.
 
+The engine emits a postprocessing error record only after detecting a
+failure. That notification is best effort. A failed write must not replace
+the primary status or interrupt recovery of a verified remux. Started and
+finished records retain their normal write failure handling.
+
 | Record | Fields in order after the name | Count / meaning |
 | --- | --- | --- |
 | `YTDLP_PLAN` | media ID, combined format ID, first format ID, second format ID | 5; media ID is currently ignored. The explicit two-stream video order is video then audio |

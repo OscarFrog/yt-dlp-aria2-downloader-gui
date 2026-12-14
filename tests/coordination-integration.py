@@ -689,8 +689,8 @@ exit 19
                     self.assertTrue((root / 'stat-calls').read_bytes().startswith(b'refused\n'))
 
     def test_primary_status_survives_diagnostic_write_failure(self):
-        # Load the entry points without main. Refuse each input before any
-        # download, update, graphical action or package transaction.
+        # Load the entry points without main. No download, update, graphical
+        # action or package transaction is needed for these refusals.
         plan = """YTDLP_BIN=fixture YTDLP_BATCH_FILE_TMP=batch PRIVATE_ARIA2_PLAN=plan
 YT_DLP_OPTIONS=()
 run_supervised_ytdlp() {
@@ -795,11 +795,18 @@ exit 0"""
             ('download-video-gui.sh', 'PATH=/nonexistent\ninitialize_gui_environment', 127,
              b'Error: required command "mktemp" was not found.\n'),
         )
+
+        def run_actor(directory, program, *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+            return subprocess.run(['/usr/bin/bash', '-c', program, 'actor', *args], cwd=directory,
+                                  stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, timeout=5, check=False)
+
         with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
             full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
             reader, writer = os.pipe()
             stack.callback(os.close, writer)
             os.close(reader)
+            sinks = (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
+                     ('full', full), ('broken-pipe', writer))
             foreign = Path(root) / 'foreign'
             foreign.write_bytes(b'preserve')
             original = foreign.lstat()
@@ -807,15 +814,12 @@ exit 0"""
                 source = (PROJECT / filename).read_text(encoding='utf-8')
                 self.assertTrue(source.endswith('main "$@"\n'))
                 (Path(root) / 'definitions').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
-                for sink, target in (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
-                                     ('full', full), ('broken-pipe', writer)):
+                for sink, target in sinks:
                     with self.subTest(script=filename, path=code.splitlines()[0], sink=sink):
                         actor = 'source ./definitions\nprintf "ready\\n"\n'
                         if sink == 'closed':
                             actor += 'exec 2>&-\n'
-                        result = subprocess.run(['bash', '-c', actor + code + '\nexit 91', 'actor'], cwd=root,
-                                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                stderr=target, timeout=5)
+                        result = run_actor(root, actor + code + '\nexit 91', stderr=target)
                         markers = b'ready\n'
                         if code in (dialog, diagnostic):
                             markers += b'dialog failed\n'
@@ -849,6 +853,48 @@ exit 0"""
                         self.assertEqual(result.returncode, expected)
                         self.assertTrue(os.path.samestat(original, foreign.lstat()))
                         self.assertEqual(foreign.read_bytes(), b'preserve')
+
+            # A failed progress record must not let EXIT discard a verified
+            # remux after the final destination has become occupied.
+            engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+            self.assertTrue(engine.endswith('main "$@"\n'))
+            (Path(root) / 'definitions').write_text(engine.removesuffix('main "$@"\n'), encoding='utf-8')
+            actor = r'''source ../definitions
+MACHINE_PROGRESS=true
+HLS_REMUX_TMP="$PWD/.yt-dlp-remux.candidate.mkv"
+get_path_identity HLS_REMUX_TMP_IDENTITY "$HLS_REMUX_TMP" regular-file || exit 81
+exec {HLS_REMUX_FD}<"$HLS_REMUX_TMP"
+HLS_REMUX_FD_PATH=/proc/$BASHPID/fd/$HLS_REMUX_FD
+get_path_identity initial source regular-file || exit 82
+hls_remux_temp_identity_matches || exit 83
+trap cleanup EXIT
+if [[ $1 == closed ]]; then exec 1>&-; fi
+publish_hls_remux_result source ../foreign "$initial"
+exit 91
+'''
+            for sink, target in sinks:
+                with self.subTest(progress=sink):
+                    work = Path(root) / sink
+                    work.mkdir()
+                    source_path = work / 'source'
+                    source_path.write_bytes(b'repaired')
+                    repaired = source_path.lstat()
+                    remux = work / '.yt-dlp-remux.candidate.mkv'
+                    remux.write_bytes(b'verified')
+                    verified = remux.lstat()
+                    result = run_actor(work, actor, sink, stdout=target)
+                    self.assertEqual(result.returncode, 13, result.stderr)
+                    self.assertIn(b'the final MKV appeared during publication', result.stderr)
+                    if sink == 'normal':
+                        self.assertEqual(result.stdout, b'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer\n')
+                    kept = work / '.yt-dlp-retained-remux.candidate.mkv'
+                    self.assertTrue(os.path.samestat(verified, kept.lstat()))
+                    self.assertEqual(kept.read_bytes(), b'verified')
+                    self.assertFalse(os.path.lexists(remux))
+                    self.assertTrue(os.path.samestat(repaired, source_path.lstat()))
+                    self.assertEqual(source_path.read_bytes(), b'repaired')
+                    self.assertTrue(os.path.samestat(original, foreign.lstat()))
+                    self.assertEqual(foreign.read_bytes(), b'preserve')
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
