@@ -395,6 +395,28 @@ exit 73"""
 run_zenity_capture() { ZENITY_STATUS=5; printf 'dialog failed\\n'; }
 show_diagnostic_dialog test fixture retained root file
 exit 74"""
+        settings = """LAST_OUTPUT_DIR=$PWD
+select_url() { [[ $# == 1 && $1 == URL ]] || exit 80; printf -v "$1" '%s' fixture; }
+url_is_youtube() { [[ $# == 1 && $1 == fixture ]] || exit 81; return 1; }
+select_profile() { [[ $# == 2 && $1 == PROFILE && $2 == false ]] || exit 82; printf -v "$1" '%s' video; }
+select_output_dir() { [[ $# == 2 && $1 == OUTPUT_DIR && $2 == "$PWD" ]] || exit 83; printf -v "$1" '%s' "$PWD"; }
+save_settings() {
+    [[ $# == 2 && $1 == "$PWD" && $2 == video && $SIGNAL_REGISTRATION_ACTIVE == true ]] || exit 84
+    printf 'settings refused\\n'
+    return 1
+}
+collect_download_request
+[[ $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 85
+printf 'continued\\n'
+exit 0"""
+        pruning = """validate_private_state_directory() {
+    [[ $# == 1 && $1 == resolved_state ]] || exit 81
+    printf 'pruning refused\\n'
+    return 1
+}
+prune_old_logs
+printf 'continued\\n'
+exit 0"""
         cases = (
             ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
             ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
@@ -419,6 +441,8 @@ exit 74"""
             ('install-fedora.sh', installer_exit, 74, b'Warning: unable to remove root-owned application staging: synthetic\n'),
             ('download-video-gui.sh', dialog, 73, b'Error: fixture\n'),
             ('download-video-gui.sh', diagnostic, 74, b'Warning: the diagnostic dialog could not be displayed.\n'),
+            ('download-video-gui.sh', settings, 0, b'Warning: GUI settings could not be saved.\n'),
+            ('download-video-gui.sh', pruning, 0, b'Warning: refusing to prune an untrusted state directory.\n'),
             ('download-video-gui.sh', 'is_supported_gui_platform() { return 1; }\nmain', 69,
              b'Error: the GUI requires Fedora 45 x86_64.\n'),
             ('download-video-gui.sh', 'PATH=/nonexistent\ninitialize_gui_environment', 127,
@@ -448,6 +472,10 @@ exit 74"""
                         markers = b'ready\n'
                         if code in (dialog, diagnostic):
                             markers += b'dialog failed\n'
+                        elif code == settings:
+                            markers += b'settings refused\ncontinued\n'
+                        elif code == pruning:
+                            markers += b'pruning refused\ncontinued\n'
                         elif code == installer_exit:
                             markers += b'stage checked\n'
                         elif code == probe:

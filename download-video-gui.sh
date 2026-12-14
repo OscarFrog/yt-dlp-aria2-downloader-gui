@@ -2234,20 +2234,20 @@ prune_old_logs() {
 
     # shellcheck disable=SC2310 # Failure preserves all existing state.
     if ! validate_private_state_directory resolved_state; then
-        printf 'Warning: refusing to prune an untrusted state directory.\n' >&2
+        gui_cleanup_warning 'refusing to prune an untrusted state directory.'
         return 0
     fi
     state_identity=$(stat -c '%d:%i' -- "${resolved_state}" 2>/dev/null) || {
-        printf 'Warning: unable to identify the state directory for log cleanup.\n' >&2
+        gui_cleanup_warning 'unable to identify the state directory for log cleanup.'
         return 0
     }
 
     if ! current_time=$(date +%s); then
-        printf 'Warning: unable to determine the current time for log cleanup.\n' >&2
+        gui_cleanup_warning 'unable to determine the current time for log cleanup.'
         return 0
     fi
     if [[ ! ${current_time} =~ ^[0-9]+$ ]]; then
-        printf 'Warning: invalid current time returned during log cleanup.\n' >&2
+        gui_cleanup_warning 'invalid current time returned during log cleanup.'
         return 0
     fi
 
@@ -2277,13 +2277,13 @@ prune_old_logs() {
             <<<"${file_metadata}"
         if [[ ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
             ${file_owner} != "${EUID}" || ${file_mode} != 600 || -n ${unexpected} ]]; then
-            printf 'Warning: preserving an ambiguous retained log: %s\n' \
-                "${log_file}" >&2
+            gui_cleanup_warning \
+                "preserving an ambiguous retained log: ${log_file}"
             continue
         fi
         if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
-            printf 'Warning: invalid timestamp for retained log: %s\n' \
-                "${log_file}" >&2
+            gui_cleanup_warning \
+                "invalid timestamp for retained log: ${log_file}"
             continue
         fi
 
@@ -2295,19 +2295,19 @@ prune_old_logs() {
                 || ! state_identity_after=$(stat -c '%d:%i' \
                     -- "${resolved_state}" 2>/dev/null) \
                 || [[ ${state_identity_after} != "${state_identity}" ]]; then
-                printf 'Warning: state changed during log cleanup; stopping.\n' >&2
+                gui_cleanup_warning 'state changed during log cleanup; stopping.'
                 return 0
             fi
             file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
                 -- "${log_file}" 2>/dev/null) || file_metadata_after=''
             if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
-                printf 'Warning: preserving a replaced retained log: %s\n' \
-                    "${log_file}" >&2
+                gui_cleanup_warning \
+                    "preserving a replaced retained log: ${log_file}"
                 continue
             fi
             if ! rm -f -- "${log_file}"; then
-                printf 'Warning: unable to remove expired log: %s\n' \
-                    "${log_file}" >&2
+                gui_cleanup_warning \
+                    "unable to remove expired log: ${log_file}"
             fi
         fi
     done
@@ -2792,7 +2792,7 @@ collect_download_request() {
     set -e
     finish_signal_registration
     if ((settings_status != 0)); then
-        printf 'Warning: GUI settings could not be saved.\n' >&2
+        gui_stderr 'Warning: GUI settings could not be saved.'
     fi
 }
 
