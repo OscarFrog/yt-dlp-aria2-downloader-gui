@@ -108,7 +108,7 @@ if [[ -n ${COORDINATION_STAT_FAILURE:-} ]]; then
                 kind=historical
             fi
             if [[ -n ${kind} && ${COORDINATION_STAT_FAILURE} == "${kind}-${view}" ]]; then
-                printf 'INJECTED_LOCK_STAT_FAILURE|%s\\n' "${COORDINATION_STAT_FAILURE}" >&2
+                printf 'INJECTED_LOCK_STAT_FAILURE|%s|%s\\n' "${COORDINATION_STAT_FAILURE}" "${LC_ALL:-unset}" >&2
                 return 1
             fi
         fi
@@ -1433,6 +1433,14 @@ OUTPUT_LOCK_ROOT=$PWD/runtime
 RESULT_FILE=$PWD/alias/receipt
 URL=https://example.invalid/synthetic
 exec 3>&1
+stat() {
+    if [[ $# == 4 && $1 == -c && $2 == '%d:%i' && $3 == -- && $4 == "$RESULT_FILE_PARENT" ]]; then
+        printf 'probe %s\n' "$LC_ALL" >&3 || return 81
+    elif [[ $# == 4 && $1 == -Lc && $2 == '%d:%i' && $3 == -- && $4 == "$PATH_RECORD_FD_PATH" ]]; then
+        printf 'descriptor %s\n' "$LC_ALL" >&3 || return 82
+    fi
+    command stat "$@"
+}
 mktemp() {
     if [[ ${!#} == '.yt-dlp-result.XXXXXXXX' ]]; then
         printf 'allocate\n' >&3 || exit 81
@@ -1441,7 +1449,7 @@ mktemp() {
 }
 trap cleanup EXIT
 prepare_private_work_files
-printf 'parent %s\n' "$RESULT_FILE_PARENT"
+printf 'parent %s\nidentity %s\nlocale %s\n' "$RESULT_FILE_PARENT" "$RESULT_FILE_PARENT_IDENTITY" "$LC_ALL"
 '''
         for suffix in ('', '\n', '\r', '\nother'):
             with self.subTest(suffix=suffix):
@@ -1449,14 +1457,18 @@ printf 'parent %s\n' "$RESULT_FILE_PARENT"
                 parent.mkdir(mode=0o700)
                 self.alias.unlink()
                 self.alias.symlink_to(parent)
-                result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=self.root, env=self.env,
+                result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=self.root,
+                                        env=dict(self.env, LC_ALL='C.UTF-8'),
                                         capture_output=True, timeout=10)
                 if suffix:
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (2, b'', b'Error: the result-file path must not contain line breaks.\n'))
                 else:
-                    self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                     (0, b'allocate\nparent ' + os.fsencode(parent) + b'\n', b''))
+                    info = parent.stat()
+                    identity = f'{info.st_dev}:{info.st_ino}'.encode('ascii')
+                    expected = (b'probe C\nallocate\ndescriptor C\nparent ' + os.fsencode(parent)
+                                + b'\nidentity ' + identity + b'\nlocale C.UTF-8\n')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
                 for directory in (self.output, self.root / 'runtime', parent, self.root / 'dossier été %'):
                     self.assertEqual(list(directory.iterdir()), [], directory)
 
@@ -1757,10 +1769,12 @@ read() {
         for kind in ('historical', 'fine'):
             for view in ('opened', 'visible'):
                 fault = f'{kind}-{view}'
-                with self.subTest(fault=fault):
+                with self.subTest(fault=fault), mock.patch.dict(self.env, LC_ALL='C.UTF-8'):
                     rejected = self.launch(stat_failure=fault)
                     self.finish(rejected, 73)
-                    self.assertIn(f'INJECTED_LOCK_STAT_FAILURE|{fault}', rejected['diagnostic'].read_text())
+                    diagnostics = rejected['diagnostic'].read_text().splitlines()
+                    markers = [line for line in diagnostics if line.startswith('INJECTED_LOCK_STAT_FAILURE|')]
+                    self.assertEqual(markers, [f'INJECTED_LOCK_STAT_FAILURE|{fault}|C'])
                     self.assertEqual({path: path.read_bytes() for path in self.checkpoints()}, before)
                     self.assertIsNone(owner['process'].poll())
                     for registry in self.registries:

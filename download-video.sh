@@ -918,8 +918,8 @@ acquire_output_lock() {
         else
             RESOURCE_LOCK_FDS+=("${lock_fd}")
         fi
-        if ! opened_identity=$(stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${lock_fd}") \
-            || ! visible_identity=$(stat -c '%d:%i:%u' -- "${lock_file}") \
+        if ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${lock_fd}") \
+            || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_file}") \
             || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]] \
             || ! chmod 600 -- "${lock_file}"; then
             finish_signal_registration
@@ -979,8 +979,8 @@ acquire_resource_reservations() {
                 return 73
             fi
             RESOURCE_LOCK_FDS+=("${resource_fd}")
-            if ! opened_identity=$(stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${resource_fd}") \
-                || ! visible_identity=$(stat -c '%d:%i:%u' -- "${lock_path}") \
+            if ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i:%u' -- "/proc/${BASHPID}/fd/${resource_fd}") \
+                || ! visible_identity=$(LC_ALL=C stat -c '%d:%i:%u' -- "${lock_path}") \
                 || [[ ${opened_identity} != "${visible_identity}" || ${opened_identity##*:} != "${EUID}" ]]; then
                 finish_signal_registration
                 return 73
@@ -1330,8 +1330,8 @@ get_path_identity() {
             ;;
     esac
 
-    identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || return 1
-    [[ ${identity} =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || return 1
+    [[ ${identity} =~ ^[0123456789]+:[0123456789]+$ ]] || return 1
     printf -v "${identity_output_variable}" '%s' "${identity}"
 }
 
@@ -1344,7 +1344,7 @@ open_private_path_record() {
         || return 1
     exec {PATH_RECORD_FD}<>"${record_path}" || return 1
     PATH_RECORD_FD_PATH="/proc/${BASHPID}/fd/${PATH_RECORD_FD}"
-    opened_identity=$(stat -Lc '%d:%i' -- "${PATH_RECORD_FD_PATH}" 2>/dev/null) \
+    opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${PATH_RECORD_FD_PATH}" 2>/dev/null) \
         || return 1
     [[ ${opened_identity} == "${PATH_RECORD_IDENTITY}" ]] || return 1
 }
@@ -3368,7 +3368,7 @@ prepare_output_directory() {
     # shellcheck disable=SC2310 # A changed directory cannot receive a result.
     if ! exec {FINAL_OUTPUT_FD}<"${OUTPUT_DIR}" \
         || ! get_path_identity FINAL_OUTPUT_IDENTITY "${OUTPUT_DIR}" directory \
-        || ! opened_identity=$(stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${FINAL_OUTPUT_FD}") \
+        || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${FINAL_OUTPUT_FD}") \
         || [[ ${opened_identity} != "${FINAL_OUTPUT_IDENTITY}" ]]; then
         error 'unable to authenticate the destination directory.'
         exit 73
@@ -3393,7 +3393,7 @@ prepare_output_directory() {
         # shellcheck disable=SC2310 # Register the new exclusive directory before replaying signals.
         if ! exec {MEDIA_WORKSPACE_FD}<"${MEDIA_WORKSPACE}" \
             || ! get_path_identity MEDIA_WORKSPACE_IDENTITY "${MEDIA_WORKSPACE}" directory \
-            || ! opened_identity=$(stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${MEDIA_WORKSPACE_FD}") \
+            || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${MEDIA_WORKSPACE_FD}") \
             || [[ ${opened_identity} != "${MEDIA_WORKSPACE_IDENTITY}" ]]; then
             # A pathname observed after open may identify a replacement, not
             # the allocated directory. It must not grant cleanup authority.
@@ -3440,7 +3440,7 @@ prepare_private_work_files() {
     if ! exec {PRIVATE_ARIA2_METADATA_FD}<"${PRIVATE_ARIA2_METADATA}" \
         || ! get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY \
             "${PRIVATE_ARIA2_METADATA}" directory \
-        || ! opened_identity=$(stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
+        || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_METADATA_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]]; then
         PRIVATE_ARIA2_METADATA_IDENTITY=''
         finish_signal_registration
@@ -3585,7 +3585,7 @@ prepare_private_work_files() {
         || ! get_path_identity \
             PRIVATE_ARIA2_STAGING_IDENTITY \
             "${PRIVATE_ARIA2_STAGING}" directory \
-        || ! opened_identity=$(stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_STAGING_FD}") \
+        || ! opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "/proc/${BASHPID}/fd/${PRIVATE_ARIA2_STAGING_FD}") \
         || [[ ${opened_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]]; then
         PRIVATE_ARIA2_STAGING_IDENTITY=''
         finish_signal_registration
@@ -4321,9 +4321,9 @@ hls_remux_temp_identity_matches() {
     # shellcheck disable=SC2310 # Failure is the false identity predicate.
     get_path_identity \
         current_remux_identity "${HLS_REMUX_TMP}" regular-file || return 1
-    opened_remux_identity=$(stat -Lc '%d:%i' -- \
+    opened_remux_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
         "${HLS_REMUX_FD_PATH}" 2>/dev/null) || return 1
-    [[ ${opened_remux_identity} =~ ^[0-9]+:[0-9]+$ &&
+    [[ ${opened_remux_identity} =~ ^[0123456789]+:[0123456789]+$ &&
         ${current_remux_identity} == "${HLS_REMUX_TMP_IDENTITY}" &&
         ${opened_remux_identity} == "${HLS_REMUX_TMP_IDENTITY}" ]]
 }
@@ -4452,8 +4452,8 @@ publish_hls_remux_result() {
         exit 13
     fi
     if [[ ! -f ${HLS_REMUX_FD_PATH} ]] \
-        || ! opened_remux_identity=$(stat -Lc '%d:%i' -- "${HLS_REMUX_FD_PATH}" 2>/dev/null) \
-        || [[ ! ${opened_remux_identity} =~ ^[0-9]+:[0-9]+$ ]] \
+        || ! opened_remux_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${HLS_REMUX_FD_PATH}" 2>/dev/null) \
+        || [[ ! ${opened_remux_identity} =~ ^[0123456789]+:[0123456789]+$ ]] \
         || [[ ${opened_remux_identity} != "${HLS_REMUX_TMP_IDENTITY}" ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'the temporary HLS remux changed while it was opened for publication.'
@@ -4817,7 +4817,7 @@ validate_and_publish_result() {
             error 'the result-file directory changed before publication.'
             exit 13
         fi
-        opened_record_identity=$(stat -Lc '%d:%i' -- \
+        opened_record_identity=$(LC_ALL=C stat -Lc '%d:%i' -- \
             "${PATH_RECORD_FD_PATH}" 2>/dev/null) || {
             error 'unable to reauthenticate the private result-path file.'
             exit 13

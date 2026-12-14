@@ -2649,6 +2649,10 @@ The automated suite checks, among other things:
   neighbour's inode and bytes, and reject removal of an occupied selection
   after failed creation. Neither an expectation nor an options collision
   may leave a newly published selected plan.
+  For a result parent with non-ASCII bytes, check that the engine reads
+  the path and descriptor identities under the C locale, agrees with the filesystem
+  and preserves the caller's C.UTF-8 locale. For both lock types require
+  exactly one injected failure in the C locale for each stat view.
   At completion, exercise the engine, GUI and progress monitor separately.
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid
