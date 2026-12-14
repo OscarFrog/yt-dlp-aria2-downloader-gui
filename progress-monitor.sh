@@ -18,15 +18,16 @@ usage() {
 
 process_is_running() {
     local pid=$1
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
 
     kill -0 -- "${pid}" 2>/dev/null || return 1
     if [[ -r /proc/${pid}/stat ]]; then
-        if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${process_stat##*) }
+        process_state=${stat_record[0]##*) }
         process_state=${process_state%% *}
         [[ ${process_state} != Z && ${process_state} != X ]] || return 1
         return 0

@@ -667,7 +667,7 @@ process_is_session_group_leader() {
     fi
     # A token-only group recheck must still refuse an ambiguous renamed leader.
     [[ -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
-    read -r -a process_fields <<<"${stat_record[0]##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -734,7 +734,7 @@ process_is_direct_child_of() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}

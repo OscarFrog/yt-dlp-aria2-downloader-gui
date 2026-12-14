@@ -734,7 +734,7 @@ test_runner_read_start_time() {
     # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
     mapfile -d '' -n 1 stat_record 2>/dev/null <"/proc/${pid}/stat" || return 1
     [[ ${stat_record[0]-} == *$'\n' ]] || return 1
-    read -r -a process_fields <<<"${stat_record[0]##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     start_time=${process_fields[19]}
     [[ ${start_time} =~ ^[1-9][0-9]*$ ]] || return 1
@@ -757,7 +757,7 @@ test_runner_read_active_child_start_time() {
         ${expected_parent_pid} =~ ^[1-9][0-9]*$ ]] || return 2
     mapfile -d '' -n 1 stat_record 2>/dev/null <"/proc/${pid}/stat" || return 1
     [[ ${stat_record[0]-} == *$'\n' ]] || return 1
-    read -r -a process_fields <<<"${stat_record[0]##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     [[ ${process_fields[0]} != Z &&
         ${process_fields[1]} == "${expected_parent_pid}" ]] || return 1
@@ -813,7 +813,7 @@ test_runner_pid_has_group_identity() {
 
     mapfile -d '' -n 1 stat_record 2>/dev/null <"/proc/${pid}/stat" || return 1
     [[ ${stat_record[0]-} == *$'\n' ]] || return 1
-    read -r -a process_fields <<<"${stat_record[0]##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     [[ ${process_fields[2]} == "${pgid}" &&
         ${process_fields[3]} == "${pgid}" ]] || return 1

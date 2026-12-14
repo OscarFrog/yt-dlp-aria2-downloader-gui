@@ -4626,23 +4626,51 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         # process inventory. Never send a real signal to a synthetic PID.
         direct = ('process_is_running', 'process_is_session_group_leader',
                   'process_is_direct_child_of')
-        common = r'''
+        # A failed split may still assign a plausible prefix of the ticks.
+        failed_split = r'''
+read() {
+    builtin read "$@" || exit 85
+    [[ $* == '-r -a process_fields' && ${process_fields[19]} == 12345 ]] || exit 86
+    process_fields[19]=123
+    printf 'fault\n'
+    return 1
+}
+'''
+        monitor = r'''
 process_is_running 900001
+for terminal in Z X; do
+    {
+        printf '900003 (ui) S\nchild) %s %s 900003 900003' "$terminal" "$BASHPID"
+        printf ' 0%.0s' {1..15}
+        printf ' 12345\n'
+    } >900003/stat
+    process_is_running 900003 && exit 84
+done
+printf 'alive\n'
+'''
+        common = monitor + r'''
 process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
 [[ $leader == 12345 && $child == 12345 ]]
 process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
 printf 'direct\n'
+''' + failed_split + r'''
+process_is_session_group_leader 900001 "$BASHPID" partial false && exit 87
+process_is_direct_child_of 900001 "$BASHPID" partial false && exit 88
+[[ ! -v partial ]]
+unset -f read
 '''
         for filename, names, checks, expected_output in (
-            ('download-video.sh', direct, common, 'direct\n'),
+            ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
+            ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
+            ('download-video.sh', direct, common, 'alive\ndirect\nfault\nfault\n'),
             ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children'),
              common + r'''
 process_is_session_group_leader 900001 '' unknown false && exit 83
 ZENITY_PID=900001
 PROGRESS_MONITOR_PID=900002
 signal_gui_children TERM
-''', 'direct\n-TERM -- 900001\n'),
+''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\n'),
             ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
                                           'test_runner_read_active_child_start_time',
                                           'test_runner_pid_has_group_identity'), r'''
@@ -4652,14 +4680,21 @@ test_runner_read_active_child_start_time child 900001 "$BASHPID"
 test_runner_pid_has_group_identity 900001 900001 '' 12345
 test_runner_pid_has_group_identity 900001 900001 '' 67890 && exit 82
 printf 'group\n'
-''', 'group\n'),
+''' + failed_split + r'''
+test_runner_read_start_time partial 900001 && exit 89
+test_runner_read_active_child_start_time partial 900001 "$BASHPID" && exit 90
+test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
+[[ ! -v partial ]]
+''', 'group\nfault\nfault\nfault\n'),
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
 child=''
+unset -v partial
 kill() { [[ $1 == -0 ]] || printf '%s\n' "$*"; }
+mkdir 900003
 for pid in 900001 900002; do
     mkdir "$pid"
     parent=$BASHPID

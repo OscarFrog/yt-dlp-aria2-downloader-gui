@@ -516,7 +516,9 @@ permission changes, which retain the existing shutdown veto.
 The Bash child and session identity checks read the NUL-free Linux stat record
 through its final newline before locating the last closing parenthesis and
 interpreting state, parent, group or start time. A newline inside a directly
-owned child's name does not end the record. The GUI still refuses a multiline
+owned child's name does not end the record. This also keeps the progress
+monitor from mistaking a name fragment for a zombie state. A failed field
+split cannot publish truncated start ticks. The GUI still refuses a multiline
 leader name when revalidating a group without a confirmed parent.
 The timed helper and GUI/engine Python predicates read procfs identity fields as
 ASCII independently of the locale, preserving arbitrary bytes in the unused process/thread name with

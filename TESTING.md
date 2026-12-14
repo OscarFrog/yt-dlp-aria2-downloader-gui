@@ -3804,6 +3804,11 @@ a newline. Both Bash entry points must recover the correct start time and
 reject the wrong parent. Only the owned child may reach the GUI's recording
 signal function. The runner must accept the observed generation and reject
 a different start time. No modeled PID receives a kernel signal.
+The monitor and its fixture must continue observing a live worker even when
+its name looks like a zombie state, and stop on real Z or X states despite
+a successful simulated kill -0. Inject a failed field split with a
+plausible prefix of the start ticks. Require a marker for each injection
+and refuse both assignment and identity confirmation from that prefix.
 Refusal diagnostics retain status 69 and expose only a bounded category/errno;
 injected private exception messages, filenames and custom type names must remain
 absent from both the capability CLI and timed-command boundary.
