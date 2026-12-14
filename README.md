@@ -232,6 +232,8 @@ Unsupported formatting/timing or missing tracks causes an explicit error.
 The examples below run from a ZIP/Git directory. For an RPM installation,
 replace `./download-video.sh` with `yt-dlp-aria2-downloader`.
 Replace the example address with your URL and keep it quoted.
+Choose a destination without line breaks. The GUI and command line check
+both the path you supply and the target of any symbolic link.
 
 Complete video:
 

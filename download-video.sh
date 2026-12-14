@@ -3263,9 +3263,16 @@ prepare_output_directory() {
         exit 1
     fi
 
-    if ! OUTPUT_DIR=$(realpath -e -- "${OUTPUT_DIR}"); then
+    # Keep any LF in the target name distinct from realpath's line ending.
+    if ! OUTPUT_DIR=$(realpath -e -- "${OUTPUT_DIR}" && printf '.') \
+        || [[ ${OUTPUT_DIR} != /*$'\n.' ]]; then
         error 'unable to resolve the destination directory.'
         exit 1
+    fi
+    OUTPUT_DIR=${OUTPUT_DIR%$'\n.'}
+    if [[ ${OUTPUT_DIR} == *$'\n'* || ${OUTPUT_DIR} == *$'\r'* ]]; then
+        error 'the destination path must not contain line breaks.'
+        exit 2
     fi
     FINAL_OUTPUT_DIR=${OUTPUT_DIR}
     readonly FINAL_OUTPUT_DIR

@@ -241,6 +241,8 @@ manquante produit une erreur explicite.
 Les exemples suivants s'exécutent depuis un dossier ZIP/Git. Pour un RPM,
 remplacez `./download-video.sh` par `yt-dlp-aria2-downloader`.
 Remplacez l'adresse d'exemple par votre URL et conservez les guillemets.
+Choisissez une destination sans saut de ligne. L’interface graphique et la
+ligne de commande vérifient le chemin fourni et la cible des liens symboliques.
 
 Vidéo complète :
 

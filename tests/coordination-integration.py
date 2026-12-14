@@ -140,6 +140,129 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_folder_capture_rejects_nul_and_size_changes(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+answer=unchanged
+set +e
+read_zenity_folder answer capture "$1"
+code=$?
+set -e
+printf 'returned %s\n' "$answer"
+exit "$code"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            capture = Path(work) / 'capture'
+            for content, size in ((b'abc\0d\n', 6), (b'abc\n', 5), (b'abc\n', 3), (b'abc', 3)):
+                with self.subTest(content=content, size=size):
+                    capture.write_bytes(content)
+                    result = subprocess.run(['bash', '-s', '--', str(size)], input=actor.encode(),
+                                            cwd=work, capture_output=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (1, b'returned unchanged\n', b''))
+
+    def test_folder_selection_preserves_the_path_or_rejects_line_breaks(self):
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        cli = engine.removesuffix('main "$@"\n') + r'''
+OUTPUT_DIR=$PWD/$1
+acquire_output_lock() {
+    [[ $# == 1 && $1 == "$FINAL_OUTPUT_DIR" ]] || exit 81
+    printf 'lock %s\n' "$1"
+    exit 0
+}
+prepare_output_directory
+exit 82
+'''
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+answer=unchanged
+choice=$1
+exec 3>&1
+zenity() {
+    [[ $1 == --file-selection && $2 == --directory && $4 == "--filename=$PWD/" ]] || exit 81
+    printf 'selected\n' >&3
+    printf '%s\n' "$PWD/$choice"
+}
+show_error() { printf 'error %s\n' "$1"; }
+set +e
+select_output_dir answer "$PWD"
+code=$?
+set -e
+printf 'result %s\n' "$answer"
+exit "$code"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            valid = root / 'dossier été %'
+            valid.mkdir()
+            for name in ('folder', 'folder\n', 'folder\nprofile=video', 'folder\r'):
+                (root / name).mkdir()
+            (root / 'valid').symlink_to(valid)
+            (root / 'alias').symlink_to('folder\n')
+            (root / 'record').symlink_to('folder\nprofile=video')
+            (root / 'carriage').symlink_to('folder\r')
+            for name in ('valid', 'folder\n', 'alias', 'record', 'carriage'):
+                with self.subTest(name=name, entry='engine'):
+                    result = subprocess.run(['bash', '-s', '--', name], input=cli.encode(), cwd=root,
+                                            capture_output=True, timeout=5)
+                    if name == 'valid':
+                        self.assertEqual((result.returncode, result.stdout), (0, b'lock ' + os.fsencode(valid) + b'\n'))
+                    else:
+                        self.assertEqual((result.returncode, result.stdout), (2, b''))
+                        self.assertEqual(result.stderr, b'Error: the destination path must not contain line breaks.\n')
+                with self.subTest(name=name, entry='gui'):
+                    result = subprocess.run(['bash', '-s', '--', name], input=actor.encode(), cwd=root,
+                                            capture_output=True, timeout=5)
+                    if name == 'valid':
+                        expected = b'selected\nresult ' + os.fsencode(valid) + b'\n'
+                        self.assertEqual((result.returncode, result.stdout), (0, expected))
+                    else:
+                        expected = b'selected\nerror The path must not contain line breaks.\nresult unchanged\n'
+                        self.assertEqual((result.returncode, result.stdout), (2, expected))
+                    self.assertEqual(result.stderr, b'')
+                    self.assertFalse(list(root.glob('zenity-capture.*')))
+
+    def test_initial_folder_requires_a_successful_single_path(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+HOME=$PWD
+mode=$1
+exec 3>&1
+xdg-user-dir() {
+    [[ $# == 1 ]] || exit 81
+    printf 'request %s\n' "$1" >&3
+    case $1 in
+        DOWNLOAD)
+            printf '%s\n' "$PWD/download"
+            case $mode in
+                failed) return 37 ;;
+                extra) printf '\n' ;;
+            esac ;;
+        VIDEOS) printf '%s\n' "$PWD/videos" ;;
+        *) exit 82 ;;
+    esac
+}
+selected=$(default_output_dir)
+printf 'result %s\n' "$selected"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            for name in ('download', 'download\n', 'videos'):
+                (root / name).mkdir()
+            for mode in ('ok', 'failed', 'extra'):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(['bash', '-s', '--', mode], input=actor.encode(), cwd=root,
+                                            capture_output=True, timeout=5)
+                    calls = b'request DOWNLOAD\n' + (b'' if mode == 'ok' else b'request VIDEOS\n')
+                    expected = os.fsencode(root / ('download' if mode == 'ok' else 'videos'))
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
+
     def test_settings_publication_requires_both_writes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

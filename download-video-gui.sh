@@ -428,6 +428,19 @@ remove_zenity_capture() {
     [[ ${removed} == true ]]
 }
 
+# Zenity adds one LF. Preserve any other LF for the path validator.
+read_zenity_folder() {
+    local LC_ALL=C
+    local record=''
+    local read_status=0
+
+    IFS= read -r -d '' -n "$((ZENITY_CAPTURE_MAX_BYTES + 1))" record <"$2" \
+        || read_status=$?
+    # EOF after the measured bytes is expected. A NUL or a short read is not.
+    [[ ${read_status} == 1 && ${#record} == "$3" && ${record} == *$'\n' ]] || return 1
+    printf -v "$1" '%s' "${record%$'\n'}"
+}
+
 run_zenity_capture() {
     local output_variable=$1
     shift
@@ -515,12 +528,18 @@ run_zenity_capture() {
         fi
     fi
     if ! capture_size=$(stat -c '%s' -- "${output_file}" 2>/dev/null) \
-        || [[ ! ${capture_size} =~ ^[0-9]+$ ]]; then
+        || [[ ! ${capture_size} =~ ^[0-9]{1,16}$ ]]; then
         status=70
         ZENITY_ERROR='Unable to inspect Zenity output.'
-    elif ((capture_size > ZENITY_CAPTURE_MAX_BYTES)); then
+    elif ((10#${capture_size} > ZENITY_CAPTURE_MAX_BYTES)); then
         status=70
         ZENITY_ERROR='Zenity output exceeded the 64 KiB capture limit.'
+    elif [[ ${1-} == --file-selection && ${status} == 0 ]]; then
+        # shellcheck disable=SC2310 # The reader checks the status and byte count.
+        if ! read_zenity_folder output "${output_file}" "${capture_size}"; then
+            status=70
+            ZENITY_ERROR='Unable to read the selected folder safely.'
+        fi
     else
         output=$(<"${output_file}")
     fi
@@ -2319,27 +2338,29 @@ prune_old_logs() {
 
 default_output_dir() {
     local candidate=''
+    local kind=''
 
     if command -v xdg-user-dir >/dev/null 2>&1; then
-        candidate=$(xdg-user-dir DOWNLOAD 2>/dev/null || true)
-        if [[ -z ${candidate} || ! -d ${candidate} ]]; then
-            candidate=$(xdg-user-dir VIDEOS 2>/dev/null || true)
-        fi
+        for kind in DOWNLOAD VIDEOS; do
+            candidate=$(xdg-user-dir "${kind}" 2>/dev/null && printf '.') || continue
+            [[ ${candidate} == *$'\n.' ]] || continue
+            candidate=${candidate%$'\n.'}
+            if [[ ${candidate} == /* && ${candidate} != *$'\n'* &&
+                ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+                printf '%s\n' "${candidate}"
+                return
+            fi
+        done
     fi
 
-    if [[ -z ${candidate} || ! -d ${candidate} ]]; then
-        if [[ -d ${HOME}/Downloads ]]; then
-            candidate=${HOME}/Downloads
-        elif [[ -d ${HOME}/Videos ]]; then
-            candidate=${HOME}/Videos
-        elif [[ -d ${HOME} ]]; then
-            candidate=${HOME}
-        else
-            candidate=/
+    for candidate in "${HOME}/Downloads" "${HOME}/Videos" "${HOME}"; do
+        if [[ ${candidate} == /* && ${candidate} != *$'\n'* &&
+            ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+            printf '%s\n' "${candidate}"
+            return
         fi
-    fi
-
-    printf '%s\n' "${candidate}"
+    done
+    printf '/\n'
 }
 
 select_url() {
@@ -2535,8 +2556,14 @@ select_output_dir() {
         return 2
     fi
 
-    if ! resolved_dir=$(realpath -e -- "${selected_dir}"); then
+    if ! resolved_dir=$(realpath -e -- "${selected_dir}" && printf '.') \
+        || [[ ${resolved_dir} != /*$'\n.' ]]; then
         show_error 'The selected folder could not be resolved. It may have been removed or may contain an invalid symbolic link.'
+        return 2
+    fi
+    resolved_dir=${resolved_dir%$'\n.'}
+    if [[ ${resolved_dir} == *$'\n'* || ${resolved_dir} == *$'\r'* ]]; then
+        show_error 'The path must not contain line breaks.'
         return 2
     fi
     printf -v "${output_variable}" '%s' "${resolved_dir}" || return 70
