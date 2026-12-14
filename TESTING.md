@@ -2947,6 +2947,12 @@ are independent of optional network observations on the live provider; they do n
 qualify a complete real programme, geographic availability, or the graphical
 appearance of native Zenity dialogs.
 
+With a nine-second video and 8.5 seconds of measured audio, feed the
+packet probe's evidence into the validator. Require a tail threshold of
+eight seconds when the requested audio duration is missing and 7.5 seconds
+when 8.5 seconds were requested. Reject a tail one millisecond short of
+either threshold.
+
 Longer synthetic sources with widely spaced video keyframes additionally check
 that packet-tail probes reach EOF in both source and remuxed containers. A
 fixed-length interval after an inexact seek is not a comparable media endpoint.

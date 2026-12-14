@@ -442,7 +442,8 @@ def check_counts(probe: dict, expected: dict, *, source: bool = False) -> tuple[
 def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal) -> dict:
     duration = duration_from_stream(stream) or video_duration
     requested = decimal_value(selected.get("duration"), positive=True)
-    target_duration = max(duration, requested or duration)
+    # Match validate_media when the selected audio has no declared length.
+    target_duration = max(duration, requested or video_duration)
     start = decimal_value(stream.get("start_time")) or Decimal(0)
     threshold = start + target_duration - tolerance(target_duration)
     seek = max(Decimal(0), start + target_duration - 10)

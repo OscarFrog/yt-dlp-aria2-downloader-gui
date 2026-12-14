@@ -620,6 +620,29 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "duration differs"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
+        # A missing requested duration falls back to the measured video.
+        # Both sub-ten-second streams have a one-second tail allowance.
+        self.expected["video"]["duration"] = 9
+        self.probe["packet_evidence"]["0"].update(duration="9", end="9", target="8")
+        stream = self.probe["streams"][1]
+        stream["duration"] = "8.5"
+        head = [{"pts_time": "0", "dts_time": "0", "size": "40"}]
+        for selected, threshold in ((None, "8"), (8.5, "7.5")):
+            with self.subTest(requested=selected):
+                track = self.expected["audio"][0]
+                track["duration"] = selected
+                tail = [{"pts_time": "8.48", "dts_time": "8.48", "duration_time": "0.02", "size": "40"}]
+                with fixture_probe(Path("fixture"), (1, r"0(?:\.0+)?%", {"packets": tail}),
+                                   (1, r"%\+5", {"packets": head})):
+                    packet = MEDIA.stream_evidence(Path("fixture"), stream, track, Decimal(9))
+                self.probe["packet_evidence"]["1"] = packet
+                self.assertEqual(Decimal(packet["end"]), Decimal("8.5"))
+                MEDIA.validate_media(self.probe, self.expected, {})
+                self.assertEqual(Decimal(packet["target"]), Decimal(threshold))
+                packet["end"] = str(Decimal(threshold) - Decimal("0.001"))
+                with self.assertRaisesRegex(MEDIA.MediaError, "^Video or audio packets end before the required duration$"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
         for change in ("missing", "extra"):
             with self.subTest(change=change):

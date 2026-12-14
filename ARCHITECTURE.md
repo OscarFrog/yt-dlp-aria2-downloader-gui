@@ -1056,6 +1056,9 @@ engine to act. Such a failure remains explicit, with any earlier probe error
 preserved. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
 by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
+For audio without a requested duration, both the packet probe and the
+validator use the video duration as the requested length. They apply the
+existing tolerance to the longer of the measured and requested durations.
 Tail probes read to EOF from a position near the expected end. Their endpoint
 must be an actual media endpoint, not the end of a relative-duration probe
 window: seeking can land on an earlier keyframe differently in MP4/TS and MKV.
