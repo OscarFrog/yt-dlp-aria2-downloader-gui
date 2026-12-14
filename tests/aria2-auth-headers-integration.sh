@@ -135,7 +135,7 @@ prepare_aria2_header_servers() {
     local server_log
     local server_line
 
-    for command_name in aria2c chmod grep mkdir mktemp python3 rm sleep stat; do
+    for command_name in aria2c chmod cmp grep mkdir mktemp python3 rm sleep stat; do
         require_test_command "${command_name}"
     done
 
@@ -165,7 +165,8 @@ BODY = b"header-policy-ok\n"
 class QuietHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, _format, *args):
+    def log_message(self, format, *args):
+        """Accept the standard callback signature without logging request data."""
         return
 
     def send_body(self, status, body=b""):
@@ -203,7 +204,7 @@ sink_port = sink.server_address[1]
 
 class OriginHandler(QuietHandler):
     def dispatch(self):
-        if self.path == "/safe":
+        if self.path in ("/safe", "/after-redirect"):
             expected = {
                 "User-Agent": "qualification-agent",
                 "Accept": "application/octet-stream",
@@ -213,12 +214,22 @@ class OriginHandler(QuietHandler):
             if any(self.headers.get(k) != v for k, v in expected.items()):
                 self.send_body(403)
                 return
-            self.send_body(200, BODY)
+            # Distinct receipts and bodies prevent the first request or its
+            # downloaded file from satisfying the redirect scenario.
+            if self.path == "/safe":
+                receipt, body = "safe.get", BODY
+            else:
+                receipt, body = "redirect-safe.get", b"redirect-policy-ok\n"
+            if self.command == "GET":
+                ports_file.with_name(receipt).touch()
+            self.send_body(200, body)
             return
 
         if self.path == "/redirect-safe":
+            if self.command == "GET":
+                ports_file.with_name("redirect-start.get").touch()
             self.send_response(302)
-            self.send_header("Location", "/safe")
+            self.send_header("Location", "/after-redirect")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -231,9 +242,7 @@ class OriginHandler(QuietHandler):
                 self.send_body(403)
                 return
             self.send_response(302)
-            self.send_header(
-                "Location", f"http://127.0.0.1:{sink_port}/sink"
-            )
+            self.send_header("Location", f"http://127.0.0.1:{sink_port}/sink")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -279,7 +288,7 @@ PY_SERVER
 }
 
 test_replay_safe_aria2_headers() {
-    local classification output_dir path plan_file staging_dir
+    local classification output_dir path plan_file staging_dir component expected_body
 
     for path in safe redirect-safe; do
         output_dir="${TEST_ROOT}/${path}/output"
@@ -295,8 +304,25 @@ test_replay_safe_aria2_headers() {
             "${path} remains direct"
         assert_status 0 "${path} private aria2 plan build" \
             build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
+        component="${staging_dir}/item-000.download"
+        [[ ! -e ${component} && ! -L ${component} &&
+            ! -e ${TEST_ROOT}/${path}.get && ! -L ${TEST_ROOT}/${path}.get ]] \
+            || test_error "${path} transfer evidence already exists"
+        if [[ ${path} == redirect-safe ]]; then
+            [[ ! -e ${TEST_ROOT}/redirect-start.get && ! -L ${TEST_ROOT}/redirect-start.get ]] \
+                || test_error 'redirect request evidence already exists'
+        fi
         assert_status 0 "${path} real aria2 transfer" \
             run_aria2 "${staging_dir}" "${TEST_ROOT}/${path}.aria2.log"
+        expected_body='header-policy-ok'
+        if [[ ${path} == redirect-safe ]]; then
+            assert_readable_file "${TEST_ROOT}/redirect-start.get" 'redirect request was not observed'
+            expected_body='redirect-policy-ok'
+        fi
+        assert_readable_file "${TEST_ROOT}/${path}.get" "${path} validated GET was not observed"
+        [[ -f ${component} && ! -L ${component} ]] || fail "${path} did not deliver a regular component"
+        assert_file_text_lf "${component}" "${expected_body}" \
+            "${path} delivered unexpected bytes" "${path} component comparison failed"
     done
 }
 

@@ -2486,8 +2486,10 @@ The automated suite checks, among other things:
 - malformed or secret-bearing protocol metadata produces no traceback or raw
   protocol diagnostic, and case-insensitive duplicate header names select
   native transport without rewriting the header values;
-- real two-origin aria2 qualification proving that replay-safe direct
-  headers can stay on private aria2 while `Referer`, `Cookie`, `Authorization`,
+- real two-origin aria2 qualification requires a validated GET and the exact
+  response bytes for both the direct and redirected safe transfers. The
+  redirect must reach its own entry point and final target. Separate server
+  receipts prevent reuse of the direct result. `Referer`, `Cookie`, `Authorization`,
   proxy authorization and non-allowlisted custom headers force native yt-dlp;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - an unsafe helper mutation proving the cross-origin credential-replay risk when
