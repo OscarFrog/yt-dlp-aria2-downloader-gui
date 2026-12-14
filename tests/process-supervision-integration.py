@@ -4664,13 +4664,29 @@ unset -f read
             ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
             ('download-video.sh', direct, common, 'alive\ndirect\nfault\nfault\n'),
-            ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children'),
+            ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children',
+                                                'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
 process_is_session_group_leader 900001 '' unknown false && exit 83
 ZENITY_PID=900001
 PROGRESS_MONITOR_PID=900002
 signal_gui_children TERM
-''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\n'),
+# An unreadable identity grants neither signal authority nor a blocking wait.
+GUI_CHILD_TERM_ATTEMPTS=1
+GUI_CHILD_KILL_ATTEMPTS=1
+mapfile() { ((faults += 1)); return 1; }
+wait() { exit 92; }
+sleep() { [[ $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
+for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
+    ZENITY_PID=''
+    PROGRESS_MONITOR_PID=''
+    printf -v "$slot" '%s' 900001
+    faults=0 pauses=0 result=0
+    stop_gui_children || result=$?
+    [[ $result == 1 && ${!slot} == 900001 && $faults -ge 2 && $pauses == 2 ]] || exit 94
+    printf 'retained %s\n' "$slot"
+done
+''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'),
             ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
                                           'test_runner_read_active_child_start_time',
                                           'test_runner_pid_has_group_identity'), r'''

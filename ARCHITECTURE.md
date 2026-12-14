@@ -213,6 +213,10 @@ refreshed and does not claim to contain later writes.
 If the track analysis channel fails to open or the dialog stalls, the GUI
 confirms dialog shutdown before opening an error window. Otherwise it reports
 the fixed message on stderr and keeps the original PID for EXIT cleanup.
+The bounded GUI shutdown and analysis-dialog waits distinguish liveness
+from permission to send a signal. If a registered PID is reachable but its
+identity cannot be read, it holds up cleanup without authorizing delivery.
+A reused PID can therefore delay retirement or leave the session preserved.
 
 The GUI recognizes legacy audio-profile values solely to migrate old settings
 to the current single native-audio profile.

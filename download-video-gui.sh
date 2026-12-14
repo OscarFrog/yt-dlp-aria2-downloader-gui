@@ -1084,13 +1084,14 @@ signal_gui_children() {
 }
 
 gui_children_are_running() {
+    # Unreadable identity forbids signalling but cannot justify a blocking wait.
     # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
-    if [[ -n ${ZENITY_PID} ]] && gui_child_is_running "${ZENITY_PID}"; then
+    if [[ -n ${ZENITY_PID} ]] && process_is_running "${ZENITY_PID}"; then
         return 0
     fi
     # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
     if [[ -n ${PROGRESS_MONITOR_PID} ]] \
-        && gui_child_is_running "${PROGRESS_MONITOR_PID}"; then
+        && process_is_running "${PROGRESS_MONITOR_PID}"; then
         return 0
     fi
     return 1
@@ -3018,12 +3019,12 @@ wait_for_arte_catalogue() {
     exec {ARTE_PROGRESS_FD}>&-
     ARTE_PROGRESS_FD=''
     for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310 # Wait only on the registered direct child.
-        gui_child_is_running "${ZENITY_PID}" || break
+        # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
+        process_is_running "${ZENITY_PID}" || break
         sleep 0.1
     done
     # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
-    if gui_child_is_running "${ZENITY_PID}"; then
+    if process_is_running "${ZENITY_PID}"; then
         fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?

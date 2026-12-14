@@ -2841,6 +2841,10 @@ The GUI selection fixture models unconfirmed shutdown during a channel
 open failure and a stalled analysis dialog. Both paths must report the
 specific error, retain the dialog PID through EXIT and avoid a replacement
 window. The fixture reaps its own child and checks the raw wait status.
+Exercise the stalled dialog with both known and unavailable identity.
+While a registered PID still responds to a liveness probe, failed stat
+reads must prevent both signal delivery and an unbounded wait. Check the
+dialog and progress monitor slots independently through both shutdown phases.
 
 The catalogue suite belongs to the canonical static schedule and keeps raw
 ambiguous track/manifests in its fixtures: Japanese audio under a French global
