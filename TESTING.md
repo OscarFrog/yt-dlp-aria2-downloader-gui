@@ -2400,7 +2400,12 @@ The automated suite checks, among other things:
   that identity after an over-8-MiB source truncation, private atomic
   publication, and refusal to publish a footer-only artificial diagnostic;
 - automatic removal of retained diagnostic logs older than 15 days while
-  preserving newer logs, unrelated files, and symbolic links;
+  preserving newer logs, unrelated files, and symbolic links. In `gui-state`,
+  check the eight-character ASCII staging suffix under `C` and `C.UTF-8`,
+  preserve a Unicode lookalike and restore the caller's locale. Interpret
+  padded seconds as decimal and require rejection of an oversized clock
+  before reading log metadata. Check the final marker in the parent after
+  each scenario.
 - atomic process-group publication, bounded cancellation tests, explicit
   progress-pipe closure, termination, and verification that no worker process
   remains after GUI scenarios;

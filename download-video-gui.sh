@@ -2216,6 +2216,8 @@ save_settings() {
 }
 
 prune_old_logs() {
+    # Match mktemp suffixes and parse clock and stat fields in the C locale.
+    local -x LC_ALL=C
     local current_time=''
     local cutoff=0
     local file_device=''
@@ -2246,12 +2248,12 @@ prune_old_logs() {
         gui_cleanup_warning 'unable to determine the current time for log cleanup.'
         return 0
     fi
-    if [[ ! ${current_time} =~ ^[0-9]+$ ]]; then
+    if [[ ! ${current_time} =~ ^[0-9]{1,16}$ ]]; then
         gui_cleanup_warning 'invalid current time returned during log cleanup.'
         return 0
     fi
 
-    cutoff=$((current_time - LOG_RETENTION_DAYS * 24 * 60 * 60))
+    cutoff=$((10#${current_time} - LOG_RETENTION_DAYS * 24 * 60 * 60))
 
     for log_file in \
         "${resolved_state}"/download-*.log \

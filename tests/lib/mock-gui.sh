@@ -780,7 +780,8 @@ test_mock_gui_file_selection() {
 test_mock_gui_prune_metadata() {
     local scenario
     for scenario in old recent wide-mode symlink foreign-owner stat-failed invalid-time \
-        inode-replaced mode-changed refreshed state-replaced ancestor-writable rm-failed; do
+        inode-replaced mode-changed refreshed state-replaced ancestor-writable rm-failed \
+        staging-c staging-utf8 padded-clock oversized-clock; do
         assert_status 0 "GUI pruning preserves its metadata contract: ${scenario}" \
             bash -s -- "${PROJECT_DIR}/download-video-gui.sh" \
             "${TEST_ROOT}/gui-prune-${scenario}" "${scenario}" <<'EOF_PRUNE_METADATA'
@@ -800,6 +801,34 @@ case ${prune_case} in
     symlink)
         mv -- "${prune_leaf}" "${prune_root}/original"
         ln -s -- "${prune_root}/original" "${prune_leaf}"
+        ;;
+    staging-c | staging-utf8)
+        export LC_ALL=C
+        if [[ ${prune_case} == staging-utf8 ]]; then
+            export LC_ALL=C.UTF-8
+            [[ $(locale charmap) == UTF-8 ]] || exit 81
+        fi
+        prune_locale=${LC_ALL}
+        staged="${STATE_DIR}/.download-20241220-114500-AbCd7812.log.part"
+        mv -- "${prune_leaf}" "${staged}"
+        prune_leaf=${staged}
+        unrelated="${STATE_DIR}/.download-20241220-114500-éBCD7812.log.part"
+        printf 'unrelated\n' >"${unrelated}"
+        touch -r "${prune_leaf}" -- "${unrelated}"
+        original_id=$(stat -c '%d:%i' -- "${unrelated}")
+        ;;
+    padded-clock | oversized-clock)
+        touch -d '@1800000000' -- "${prune_leaf}"
+        date() {
+            [[ $# == 1 && $1 == +%s ]] || exit 82
+            : >"${prune_root}/clock-read"
+            if [[ ${prune_case} == padded-clock ]]; then
+                printf '%s\n' 01900000000
+            else
+                # Wrapping this value to 64 bits would yield a valid-looking cutoff.
+                printf '%s\n' 18446744075609551616
+            fi
+        }
         ;;
 esac
 stat() {
@@ -846,6 +875,15 @@ rm() {
 }
 prune_old_logs
 case ${prune_case} in
+    staging-c | staging-utf8)
+        [[ ${LC_ALL} == "${prune_locale}" && -f ${unrelated} && ! -L ${unrelated} ]]
+        [[ $(stat -c '%d:%i' -- "${unrelated}") == "${original_id}" ]]
+        cmp -s -- "${unrelated}" - <<<'unrelated'
+        ;;
+    padded-clock) [[ -f ${prune_root}/clock-read ]] ;;
+    oversized-clock)
+        [[ -f ${prune_root}/clock-read && ! -e ${prune_root}/observed && ! -L ${prune_root}/observed ]]
+        ;;
     foreign-owner | stat-failed | invalid-time | inode-replaced | mode-changed | refreshed | state-replaced | ancestor-writable)
         [[ -f ${prune_root}/observed ]] || {
             printf 'Prune metadata injection was not reached: %s\n' "${prune_case}" >&2
@@ -860,13 +898,20 @@ case ${prune_case} in
         ;;
 esac
 case ${prune_case} in
-    old) [[ ! -e ${prune_leaf} ]] ;;
+    old | staging-c | staging-utf8 | padded-clock) [[ ! -e ${prune_leaf} && ! -L ${prune_leaf} ]] ;;
     symlink) [[ -L ${prune_leaf} && $(<"${prune_root}/original") == 'original log' ]] ;;
     inode-replaced | state-replaced) [[ $(<"${prune_leaf}") == 'replacement log' ]] ;;
     *) [[ -f ${prune_leaf} && $(<"${prune_leaf}") == 'original log' ]] ;;
 esac
 chmod 700 -- "${prune_root}"
+printf '%s\n' 'pruning checked'
 EOF_PRUNE_METADATA
+        assert_equals 'pruning checked' "${ASSERT_OUTPUT##*$'\n'}" \
+            "GUI pruning reached its final checks: ${scenario}"
+        if [[ ${scenario} == oversized-clock ]]; then
+            assert_equals $'Warning: invalid current time returned during log cleanup.\npruning checked' \
+                "${ASSERT_OUTPUT}" 'GUI rejects an oversized clock before examining logs'
+        fi
     done
 }
 
