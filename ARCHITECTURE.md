@@ -487,6 +487,9 @@ orphan/generic-worker fallback performs its own authenticated pidfd freeze.
 Engine/sentinel retirement remains last, after other live members and remaining
 children are quiescent; no global worker-group KILL is used. A numeric SID alone
 grants no signal authority, but observed live members still veto cleanup.
+For individual GUI delivery the start time verified across the token read
+stays pinned through member selection and leader retirement. A short stat or
+a different generation revokes that attempt. Neither proves termination.
 Shell wrappers around producer/redactor pipelines catch
 graceful signals and keep waiting for the pipeline instead of abandoning it.
 

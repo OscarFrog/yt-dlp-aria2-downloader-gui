@@ -5179,6 +5179,74 @@ esac
             with self.subTest(target=mode, second_inventory=False):
                 check_completion(mode, mutant, second_inventory=False)
 
+    def test_gui_signals_keep_authenticated_generation(self):
+        # Change only the modeled /proc entry. Even a bad selection can reach
+        # only the recording functions below, never a kernel signal.
+        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        identity = gui[gui.index('process_is_session_group_leader() {'):
+                       gui.index('worker_group_is_current() {')]
+        identity += gui[gui.index('process_has_worker_identity_token() {'):
+                       gui.index('worker_group_has_identity_token() {')]
+        signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
+        program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
+WORKER_PGID=515151
+group=515152
+if [[ $3 == leader ]]; then
+    WORKER_PGID=900001
+    group=900001
+fi
+WORKER_PID=''
+WORKER_ENGINE_SUPERVISION=false
+WORKER_IDENTITY_TOKEN=fixture
+worker_group_is_current() { return 1; }
+kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == -900001 ]] || exit 81; }
+signal_owned_process() { (($# == 4)) || exit 82; printf 'signal|%s|%s|%s|%s\n' "$@"; }
+escalate_owned_process() { (($# == 3)) || exit 83; printf 'escalate|%s|%s|%s\n' "$@"; }
+write_stat() {
+    {
+        printf '900001 (%s) S 1 %s %s' "${2-fixture}" "$group" "$WORKER_PGID"
+        printf ' 0%.0s' {1..15}
+        printf ' %s\n' "$1"
+    } >900001/stat
+}
+mkdir 900001
+write_stat 12345
+scenario=$2
+token=fixture
+[[ $scenario != unmarked ]] || token=other
+printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
+reads=0
+read() {
+    builtin read "$@" || return 1
+    if [[ ${*: -1} == environment_entry ]]; then
+        printf 'token read\n'
+    elif [[ ${*: -1} == process_stat && $scenario != unmarked ]] && ((++reads == 2)); then
+        printf 'observed %s\n' "$scenario"
+        case $scenario in
+            short) write_stat 12345 $'new\nname' ;;
+            replaced) write_stat 67890; : >900001/environ ;;
+        esac
+    fi
+}
+signal_worker_tree "$1"
+printf 'completed\n'
+exit 143
+'''
+        cases = (('TERM', 'member', 'signal|900001|12345|515151|TERM\n'),
+                 ('KILL', 'member', 'escalate|900001|12345|515151\n'),
+                 ('KILL', 'leader', 'escalate|900001|12345|900001\n'))
+        for action, role, call in cases:
+            for scenario in ('stable', 'short', 'replaced', 'unmarked'):
+                with (self.subTest(action=action, role=role, scenario=scenario),
+                      tempfile.TemporaryDirectory(dir=self.root) as root):
+                    result = subprocess.run(['bash', '-s', '--', action, scenario, role], input=program,
+                                            cwd=root, encoding='utf-8', capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 143, result.stderr)
+                    self.assertEqual(result.stderr, '')
+                    observed = '' if scenario == 'unmarked' else f'observed {scenario}\n'
+                    delivery = call if scenario == 'stable' else ''
+                    self.assertEqual(result.stdout, f'token read\n{observed}{delivery}completed\n')
+
     def test_shell_quiescence_rechecks_complete_inventory(self):
         # Exercise the actual Bash predicates against a private procfs model.
         # No live process is created or signaled by the modeled state change.

@@ -682,9 +682,11 @@ process_has_worker_identity_token() {
 }
 
 process_has_worker_group_identity() {
-    (($# == 2)) || return 2
+    (($# == 2 || $# == 3)) || return 2
     local pid=$1
     local expected_start_time=$2
+    # Only a token check can return a newly authenticated start time.
+    [[ $# == 2 || (-z ${expected_start_time} && $3 == member_start) ]] || return 2
     local observed_start_time=''
     local process_session=''
     local process_stat=''
@@ -720,7 +722,11 @@ process_has_worker_group_identity() {
     process_has_worker_identity_token "${pid}" || return 1
     # Recheck the same PID and its group fields after reading /proc/PID/environ
     # so an exiting token-bearing process cannot authenticate a replacement.
-    process_has_worker_group_identity "${pid}" "${observed_start_time}"
+    # shellcheck disable=SC2310 # A failed identity predicate must leave the output untouched.
+    process_has_worker_group_identity "${pid}" "${observed_start_time}" || return 1
+    if (($# == 3)); then
+        printf -v "$3" '%s' "${observed_start_time}" || return 1
+    fi
 }
 
 worker_group_has_identity_token() {
@@ -1103,21 +1109,22 @@ signal_worker_tree() {
     # timeout and timed probes can own another group in this session. A
     # successful main-group signal does not cover them. Each extra target
     # must independently prove the inherited token and unchanged identity.
-    local process_dir process_pid process_stat
+    local process_dir process_pid process_stat member_start=''
     local -a process_fields=()
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-        if process_has_worker_group_identity "${process_pid}" ''; then
+        if process_has_worker_group_identity "${process_pid}" '' member_start; then
             process_stat=''
             if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
                 continue
             fi
             read -r -a process_fields <<<"${process_stat##*) }"
-            [[ ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+            # A second stat may be short or describe a replacement without the token.
+            [[ ${process_fields[19]:-} == "${member_start}" && ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
             # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${process_fields[19]}"; then
-                signal_owned_process "${process_pid}" "${process_fields[19]}" "${WORKER_PGID}" "${signal_name}" || true
+            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
             fi
         fi
     done
@@ -1154,7 +1161,7 @@ signal_worker_tree() {
 }
 
 signal_worker_consumers_kill() {
-    local process_dir process_pid process_stat leader_start=''
+    local process_dir process_pid process_stat leader_start='' member_start=''
     local consumers_alive=false
     local -a fields=()
 
@@ -1162,16 +1169,9 @@ signal_worker_consumers_kill() {
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
         # shellcheck disable=SC2310 # Token and start identity authenticate each target.
-        if process_has_worker_group_identity "${process_pid}" ''; then
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
-                continue
-            fi
-            read -r -a fields <<<"${process_stat##*) }"
-            # shellcheck disable=SC2310 # Revalidate after the independent identity read.
-            if process_has_worker_group_identity "${process_pid}" "${fields[19]}"; then
-                escalate_owned_process "${process_pid}" "${fields[19]}" "${WORKER_PGID}" || true
-            fi
+        if process_has_worker_group_identity "${process_pid}" '' member_start \
+            && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
         fi
     done
     # Presence is a separate veto, including members without a readable token.
@@ -1192,8 +1192,9 @@ signal_worker_consumers_kill() {
     done
     [[ ${consumers_alive} == false ]] || return 0
     # shellcheck disable=SC2310 # The launch identity still gates leader delivery.
-    if process_has_worker_group_identity "${WORKER_PGID}" '' \
-        && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false; then
+    if process_has_worker_group_identity "${WORKER_PGID}" '' member_start \
+        && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false \
+        && [[ ${leader_start} == "${member_start}" ]]; then
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
     # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
