@@ -535,6 +535,10 @@ uses the full record both to discover and to revalidate session members
 before requesting individual delivery or escalation. A failed field
 split cannot publish truncated start ticks. The GUI still refuses a multiline
 leader name when revalidating a group without a confirmed parent.
+The engine, GUI and standalone sentinel examine complete process and task
+records in both shutdown inventories. A newline in an unrelated name cannot
+keep a session alive. An incomplete record for a still-present process or
+a failed field split vetoes cleanup even if some fields look usable.
 The timed helper and GUI/engine Python predicates read procfs identity fields as
 ASCII independently of the locale, preserving arbitrary bytes in the unused process/thread name with
 surrogate escapes. A name truncated inside a multibyte character is not a

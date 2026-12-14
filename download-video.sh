@@ -1144,17 +1144,18 @@ download_group_is_current() {
 
 # A zombie leader can retain live sibling threads and their shared FDs.
 process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_stat task_observation
+    local pid=$1 expected_start=$2 task_path task_observation
     local tasks="" previous_tasks=""
-    local -a fields=()
+    local -a fields=() task_stat=()
 
     for task_observation in 1 2; do
         tasks=""
         for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
-            if ! { IFS= read -r task_stat <"${task_path}"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
+                || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
             fi
-            read -r -a fields <<<"${task_stat##*) }"
+            read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
@@ -1163,16 +1164,17 @@ process_threads_are_quiescent() {
         [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
         previous_tasks=${tasks}
     done
-    if ! { IFS= read -r task_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${task_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a fields <<<"${task_stat##*) }"
+    read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
 
 download_group_has_live_member() {
     local process_path=''
-    local process_stat=''
+    local -a process_stat=()
     local observation members='' previous_members='' inventory_self_seen=false
     local -a process_fields=()
 
@@ -1188,18 +1190,18 @@ download_group_has_live_member() {
                 inventory_self_seen=true
                 continue
             fi
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_path}"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_path%/stat} ]] || return 0
                 continue
             fi
             process_fields=()
-            read -r -a process_fields <<<"${process_stat##*) }"
+            read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} == "${session_id}" ]] || continue
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
-            process_threads_are_quiescent "${process_stat%% *}" "${process_fields[19]}" || return 0
+            process_threads_are_quiescent "${process_stat[0]%% *}" "${process_fields[19]}" || return 0
             members+="${process_path}:${process_fields[19]} "
         done
         [[ ${inventory_self_seen} == true ]] || return 0
@@ -1823,17 +1825,18 @@ run_supervised_command() {
             wait "${command_pid}" || command_status=$?
 
             process_threads_are_quiescent() {
-                local pid=$1 expected_start=$2 task_path task_stat task_observation
+                local pid=$1 expected_start=$2 task_path task_observation
                 local tasks="" previous_tasks=""
-                local -a fields=()
+                local -a fields=() task_stat=()
 
                 for task_observation in 1 2; do
                     tasks=""
                     for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
-                        if ! { IFS= read -r task_stat <"${task_path}"; } 2>/dev/null; then
+                        if ! { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null \
+                            || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
                             return 1
                         fi
-                        read -r -a fields <<<"${task_stat##*) }"
+                        read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
                         tasks+="${task_path}:${fields[19]} "
@@ -1842,12 +1845,14 @@ run_supervised_command() {
                     [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
                     previous_tasks=${tasks}
                 done
-                if ! { IFS= read -r task_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+                if ! { mapfile -d "" -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+                    || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
                     return 1
                 fi
-                read -r -a fields <<<"${task_stat##*) }"
+                read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }
+            printf -v stat_lf "\n"
             # Stay alive as the authenticated session leader until every
             # same-session descendant has exited. A command may otherwise
             # orphan work after returning and make its numeric PGID unsafe to
@@ -1859,22 +1864,22 @@ run_supervised_command() {
                     members=""
                     inventory_self_seen=false
                     for process_path in /proc/[1-9]*/stat; do
-                        process_stat=""
-                        if ! { IFS= read -r process_stat <"${process_path}"; } 2>/dev/null; then
+                        if ! { mapfile -d "" -n 1 process_stat <"${process_path}"; } 2>/dev/null \
+                            || [[ ${process_stat[0]-} != *"${stat_lf}" ]]; then
                             if [[ -d ${process_path%/stat} ]]; then
                                 group_member_alive=true
                                 break
                             fi
                             continue
                         fi
-                        process_pid=${process_stat%% *}
+                        process_pid=${process_stat[0]%% *}
                         if [[ ${process_pid} == "$$" ]]; then
                             inventory_self_seen=true
                             continue
                         fi
                         process_fields=()
-                        read -r -a process_fields <<<"${process_stat##*) }"
-                        if ((${#process_fields[@]} <= 19)); then
+                        if ! read -r -a process_fields <<<"${process_stat[0]##*) }" \
+                            || ((${#process_fields[@]} <= 19)); then
                             group_member_alive=true
                             break
                         fi

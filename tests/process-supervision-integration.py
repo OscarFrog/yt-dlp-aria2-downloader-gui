@@ -5239,10 +5239,11 @@ os._exit(0)
         wrapper = '''#!/bin/bash
 source "${ORACLE_ROOT}/definitions.sh"
 set +e
-read() {
+mapfile() {
     local oracle_path=${process_path:-${process_dir:-}/stat}
     local oracle_ack=''
-    if [[ ${ORACLE_FIRED:-false} != true && $# == 2 && $1 == -r && $2 == process_stat &&
+    if [[ ${ORACLE_FIRED:-false} != true && $# == 5 && $1 == -d && -z $2 &&
+        $3 == -n && $4 == 1 && $5 == process_stat &&
         -f ${ORACLE_ROOT}/a && ${oracle_path} == /proc/"$(<"${ORACLE_ROOT}/a")"/stat ]]; then
         ORACLE_FIRED=true
         # The caller's glob has expanded. Delay the real stat read until A
@@ -5250,7 +5251,7 @@ read() {
         printf 'barrier %s %s\\n' "$BASHPID" "$oracle_initial_wait_pid" >&"$ORACLE_EVENTS_FD"
         builtin read -r -u "$ORACLE_ACK_FD" oracle_ack
     fi
-    builtin read "$@"
+    builtin mapfile "$@"
 }
 if [[ $ORACLE_MODE == gui ]]; then
     WORKER_IDENTITY_TOKEN=bash-fork-oracle-token
@@ -5558,24 +5559,52 @@ fixture_session=515151
 [[ $2 != sentinel ]] || fixture_session=$$
 write_state() {
     mkdir -p "$FIXTURE_ROOT/$1/task/$1"
-    printf '%s (fixture) %s 0 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345\n' \
-        "$1" "$2" "$fixture_session" "$fixture_session" >"$FIXTURE_ROOT/$1/stat"
+    printf '%s (%s) %s 0 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345\n' \
+        "$1" "${3-fixture}" "$2" "${4-$fixture_session}" "${4-$fixture_session}" >"$FIXTURE_ROOT/$1/stat"
     cp "$FIXTURE_ROOT/$1/stat" "$FIXTURE_ROOT/$1/task/$1/stat"
 }
 write_state "$$" S
 write_state 900000001 S
-read() {
+# An unrelated session with a valid multiline comm cannot supply the veto.
+scenario=$3
+task_reads=0
+if [[ $scenario == foreign ]]; then
+    write_state 900000003 S $'other)\nname' 900000003
+fi
+mapfile() {
     if [[ ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" &&
         ! -e $FIXTURE_ROOT/changed ]]; then
-        # The glob has already captured A. Before its stat is read, A becomes
-        # a zombie and a live B appears outside that first inventory.
-        mkdir -p "$FIXTURE_ROOT/900000002"
-        write_state 900000002 S
-        write_state 900000001 Z
-        printf changed >"$FIXTURE_ROOT/changed"
+        # In the fork cases only, B appears outside the first inventory.
+        if [[ $scenario == fork || $scenario == one-pass ]]; then
+            write_state 900000002 S
+        fi
+        comm=fixture
+        [[ $scenario != zombie ]] || comm=$'a) Z\nthread'
+        write_state 900000001 Z "$comm"
+        printf '%s' "$scenario" >"$FIXTURE_ROOT/changed"
     fi
-    builtin read "$@"
+    builtin mapfile "$@" || return 1
+    if [[ $scenario == short && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_stat &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
+        [[ ${process_stat[0]} == *$' 12345\n' ]] || exit 81
+        process_stat[0]=${process_stat[0]%$'\n'}
+        printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+    fi
+}
+read() {
+    builtin read "$@" || return 1
+    if [[ ${*: -1} == fields ]]; then
+        # A single zombie task is read twice, then the leader is revalidated.
+        ((task_reads += 1))
+    fi
+    if [[ $scenario == split && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_fields &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]] ||
+        [[ ${*: -1} == fields && ( ($scenario == task-split && $task_reads == 1) ||
+            ($scenario == leader-split && $task_reads == 3) ) ]]; then
+        printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+        return 1
+    fi
 }
 '''
         cases = {
@@ -5599,26 +5628,30 @@ printf '%s\n' "$status"
         }
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
-            for second_inventory in (True, False):
-                with self.subTest(target=label, second_inventory=second_inventory):
-                    code = probe if second_inventory else probe.replace(
+            faults = ('split', 'task-split', 'leader-split', 'short')
+            for scenario in ('fork', 'one-pass', 'foreign', 'zombie', *faults):
+                with self.subTest(target=label, scenario=scenario):
+                    code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
                     setup = prologue
                     if label == 'sentinel':
-                        # A live modeled consumer must retain the sentinel.
+                        # A live consumer or unreadable inventory must retain the sentinel.
                         # Stop this deterministic observation at its first wait.
                         setup += "sleep() { printf 'held\\n'; exit 64; }\n"
-                    directory = self.root / f'proc model {label} {second_inventory}'
+                    directory = self.root / f'proc model {label} {scenario}'
                     directory.mkdir()
                     code = code.replace('/proc/', './')
                     completed = subprocess.run(
-                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label],
+                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario],
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
-                    self.assertTrue((directory / 'changed').exists())
-                    wanted_status = 64 if label == 'sentinel' and second_inventory else 0
+                    self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
+                    if scenario in faults:
+                        self.assertEqual((directory / 'injected').read_bytes(), scenario.encode('ascii'))
+                    veto = scenario == 'fork' or scenario in faults
+                    wanted_status = 64 if label == 'sentinel' and veto else 0
                     self.assertEqual(completed.returncode, wanted_status, completed.stdout)
-                    self.assertEqual(completed.stdout, retained if second_inventory else released,
+                    self.assertEqual(completed.stdout, retained if veto else released,
                                      'unexpected quiescence observation for this inventory')
 
     def source_without_main(self, name):

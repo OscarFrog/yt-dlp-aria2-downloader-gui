@@ -854,17 +854,18 @@ worker_group_has_identity_token() {
 
 # A zombie leader can retain live sibling threads and their shared FDs.
 process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_stat task_observation
+    local pid=$1 expected_start=$2 task_path task_observation
     local tasks="" previous_tasks=""
-    local -a fields=()
+    local -a fields=() task_stat=()
 
     for task_observation in 1 2; do
         tasks=""
         for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
-            if ! { IFS= read -r task_stat <"${task_path}"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
+                || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
             fi
-            read -r -a fields <<<"${task_stat##*) }"
+            read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
@@ -873,16 +874,17 @@ process_threads_are_quiescent() {
         [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
         previous_tasks=${tasks}
     done
-    if ! { IFS= read -r task_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${task_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a fields <<<"${task_stat##*) }"
+    read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
 
 worker_group_has_live_member() {
     local process_dir=''
-    local process_stat=''
+    local -a process_stat=()
     local observation members='' previous_members='' inventory_self_seen=false
     local -a process_fields=()
 
@@ -898,12 +900,12 @@ worker_group_has_live_member() {
                 inventory_self_seen=true
                 continue
             fi
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_dir} ]] || return 0
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat##*) }"
+            read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0

@@ -3829,6 +3829,13 @@ For the engine's direct KILL fallback, require the exact PID, start ticks
 and SID on a normal wrapper and one with a multiline name. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+For each shell inventory (engine, GUI and standalone sentinel), retain
+the second-enumeration fork witness and its single-pass counterexample.
+With no new child, require retirement despite a multiline name in a foreign
+session or in the zombie and its task. Remove only the final newline or
+fail one field split after assignment, isolating the process inventory,
+first task read and final leader recheck. Each fault must be observed
+and veto retirement.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. The bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent
