@@ -979,9 +979,12 @@ class ObservationFailureTests(unittest.TestCase):
                     pid=45321, tid=45321, start=91357, task_start=91357)
         cases = ((False, 'before-nominal-term-return'), (True, 'after-nominal-term-return'),
                  (None, None))
-        for flag, stage in cases:
-            with self.subTest(stage=stage), io.BytesIO() as sent, io.BytesIO(
-                (json.dumps({'error': wire}) + '\n').encode('ascii')
+        operations = ['fdinfo', 'stat_group'] + [
+            f'quiescent_{read}_{reason}' for read in ('initial', 'before_pidfd', 'after_pidfd')
+            for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel')]
+        for operation, flag, stage in ((op, flag, stage) for op in operations for flag, stage in cases):
+            with self.subTest(operation=operation, stage=stage), io.BytesIO() as sent, io.BytesIO(
+                (json.dumps({'error': dict(wire, operation=operation)}) + '\n').encode('ascii')
             ) as reply:
                 channel = object.__new__(client._Connection)
                 channel.lock = client.threading.Lock()
@@ -997,11 +1000,24 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(sent.getvalue(), b'QUIESCENT 45321 91357\n')
                 self.assertEqual((caught.exception.origin, caught.exception.errno),
                                  ('native', errno.EIO))
-                expected = [{'quiescent_failure': public}]
+                expected = [{'quiescent_failure': dict(public, operation=operation)}]
                 if stage:
                     expected.append({'hls_capture_loop': stage})
                 notes = getattr(caught.exception, '__notes__', ())
                 self.assertEqual([json.loads(v) for v in notes], expected)
+
+        classified = dict(wire, operation='quiescent_initial_sentinel')
+        command = 'QUIESCENT 45321 91357'
+        for request, change in (('SNAPSHOT', {}), ('STAT 45321', {}), ('QUIESCENT 45321 91358', {}),
+                                (command, {'errno': errno.ESRCH}), (command, {'source': 'registered'}),
+                                (command, {'phase': 'sample'}), (command, {'tid': 45322}),
+                                (command, {'task_start': 0}), (command, {'operation': 'quiescent_initial_private'})):
+            with self.subTest(request=request, change=change):
+                reply = (json.dumps({'error': classified | change}) + '\n').encode('ascii')
+                with self.assertRaises(client.ObservationError) as caught:
+                    client._Connection._reply(reply, snapshot=request == 'SNAPSHOT', sample_command=request)
+                self.assertEqual((caught.exception.origin, caught.exception.errno, caught.exception.detail),
+                                 ('protocol', errno.EIO, None))
 
     def test_quiescence_annotation_never_replaces_the_original_error(self):
         """Reject foreign diagnostics and keep the native error on annotation failure."""

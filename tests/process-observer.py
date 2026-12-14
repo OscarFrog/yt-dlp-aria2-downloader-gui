@@ -23,6 +23,9 @@ _SNAPSHOT_GROUP = frozenset(('snapshot_group_missing', 'snapshot_group_syntax', 
 _REGISTERED_GROUP = frozenset(('registered_group_missing', 'registered_group_syntax', 'registered_group_range',
                                'registered_group_negative', 'registered_group_sentinel'))
 _CLASSIFIED_GROUP = _SNAPSHOT_GROUP | _REGISTERED_GROUP
+_QUIESCENT_GROUP = frozenset(f'quiescent_{stage}_{reason}'
+                             for stage in ('initial', 'before_pidfd', 'after_pidfd')
+                             for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel'))
 _OPERATIONS = _CLASSIFIED_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
@@ -126,9 +129,18 @@ def copy_registered_group_read(rank, primary):
     return rank
 
 
-def copy_identity_diagnostic(packet):
+def copy_identity_diagnostic(packet, *, command=None):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
+    if packet['operation'] in _QUIESCENT_GROUP:
+        pid, start = packet['pid'], packet['start']
+        if (not 0 < pid <= 0x7fffffff or not start or packet['tid'] != pid or packet['task_start'] != start
+                or command != f'QUIESCENT {pid} {start}' or packet['complete'] is not True
+                or (packet['errno'], packet['phase'], packet['source']) != (errno.EIO, 'query', 'unknown')):
+            raise ValueError('Invalid quiescence group diagnostic')
+        # Check the common schema without admitting query-only names in unrelated reports.
+        copy_diagnostic({k: packet[k] for k in _DETAILS} | {'operation': 'stat_group'})
+        return dict(packet)
     if packet['operation'] in _CLASSIFIED_GROUP and not (
             0 < packet['pid'] <= 0xffffffff and packet['pid'] == packet['tid'] and packet['start'] == packet['task_start'] == 0):
         scope = 'snapshot' if packet['operation'] in _SNAPSHOT_GROUP else 'registered'
@@ -313,7 +325,8 @@ class _Connection:
             if not isinstance(wire, dict) or set(wire) not in (
                     fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}, fields | {'registered_group_read'}):
                 raise ValueError('Invalid native refusal')
-            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
+            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True),
+                                              command=sample_command)
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
             if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
@@ -492,7 +505,7 @@ def threads_are_quiescent(pid, row):
         # operation without serializing the command or its private coordinates.
         if first.origin == 'native' and first.detail is not None:
             try:
-                detail = copy_identity_diagnostic(first.detail)
+                detail = copy_identity_diagnostic(first.detail, command=command)
                 if (detail['complete'] and detail['errno'] == first.errno
                         and (detail['phase'], detail['source']) == ('query', 'unknown')
                         and tuple(detail[k] for k in _COORDINATES) == (pid, pid, start, start)):

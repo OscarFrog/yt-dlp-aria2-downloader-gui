@@ -1044,10 +1044,26 @@ pub fn token(root: &Dir, pid: u32, marker: &[u8]) -> Result<bool> {
     }
 }
 pub fn quiescent(root: &Dir, pid: u32, start: u64) -> Result<bool> {
+    quiescent_with(root, pid, start, || {})
+}
+
+pub(super) fn quiescent_with(
+    root: &Dir,
+    pid: u32,
+    start: u64,
+    before_read: impl Fn(),
+) -> Result<bool> {
+    let read = |dir: &Dir, stage| {
+        before_read();
+        dir.quiescent_row(pid, stage)
+    };
     quiescent_after_stat(
         start,
-        stat(root, pid, None),
-        |row| Group::bind(root, row, "registered"),
+        read_stat(root, pid, None, |dir| read(dir, GroupStatRead::Initial)),
+        |row| {
+            let dir = root.id(row.pid, "group_open")?;
+            Group::from_dir(dir, row, "registered", read, Group::release_fds)
+        },
         || stat(root, pid, None),
     )
 }

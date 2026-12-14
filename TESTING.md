@@ -4070,6 +4070,13 @@ the original errno and the requested leader identity on both coordinates
 before projecting the diagnostic. No PID, start tick or command is included. The refusal
 remains fatal even if the note cannot be recorded.
 
+For a rejected process group field, `quiescent_<read>_<reason>` identifies
+the initial stat read or the check before or after pidfd binding
+(`initial`, `before_pidfd`, `after_pidfd`). The five reasons match the
+census categories above. Only the original bytes are classified. Even a
+complete kernel sentinel remains an EIO refusal here. No census exception,
+additional lookup or retry applies to that refusal.
+
 An HLS capture-loop census or group check refusal can carry a separate `hls_capture_loop`
 note. Its value is `before-nominal-term-return` or `after-nominal-term-return`
 according to whether the nominal SIGTERM call has returned at that iteration.
