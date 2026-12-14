@@ -2496,7 +2496,11 @@ The automated suite checks, among other things:
   response bytes for both the direct and redirected safe transfers. The
   redirect must reach its own entry point and final target. Separate server
   receipts prevent reuse of the direct result. `Referer`, `Cookie`, `Authorization`,
-  proxy authorization and non-allowlisted custom headers force native yt-dlp;
+  proxy authorization and non-allowlisted custom headers force native yt-dlp.
+  For each header and the cross-origin combination, direct build must exit
+  65 with only the header refusal and its recovery advice on stderr, empty
+  stdout and no input or manifest entry, including dangling links. A failed
+  inspection invalidates the test;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - an unsafe helper mutation proving the cross-origin credential-replay risk when
   that native-fallback guard is removed, while protected runs keep secrets out

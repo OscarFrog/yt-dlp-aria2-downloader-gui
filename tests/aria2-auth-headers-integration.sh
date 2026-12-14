@@ -135,7 +135,7 @@ prepare_aria2_header_servers() {
     local server_log
     local server_line
 
-    for command_name in aria2c chmod cmp grep mkdir mktemp python3 rm sleep stat; do
+    for command_name in aria2c chmod cmp find grep mkdir mktemp python3 rm sleep stat; do
         require_test_command "${command_name}"
     done
 
@@ -326,6 +326,36 @@ test_replay_safe_aria2_headers() {
     done
 }
 
+# A different validation error also returns 65. Check both controlled lines
+# so additional private output fails without being echoed by the assertion.
+assert_header_refusal() {
+    (($# == 4)) || test_error 'assert_header_refusal requires a label, plan, output and staging directory.'
+    local label=$1 plan=$2 output=$3 staging=$4
+    local status=0 residue=''
+    local reason='Error: [PLAN_INVALID] HTTP headers require native yt-dlp transport'
+    local action='Action: Check the reported validation reason and the selected download settings.'
+
+    # shellcheck disable=SC2310 # The build status is the first assertion.
+    build_plan "${HELPER}" "${plan}" "${output}" "${staging}" \
+        >"${plan}.stdout" 2>"${plan}.stderr" || status=$?
+    assert_equals 65 "${status}" "${label}: direct build refusal"
+    status=0
+    cmp -s -- "${plan}.stdout" /dev/null || status=$?
+    case ${status} in
+        0) ;;
+        1) fail "${label}: unexpected output on header refusal" ;;
+        *) test_error "${label}: cannot inspect header stdout" ;;
+    esac
+    assert_file_text_lf "${plan}.stderr" "${reason}"$'\n'"${action}" \
+        "${label}: wrong header refusal" "${label}: cannot compare header refusal"
+
+    [[ -d ${staging} && ! -L ${staging} ]] || test_error "${label}: cannot inspect header staging"
+    residue=$(find "${staging}" -mindepth 1 -maxdepth 1 \
+        \( -name aria2.input -o -name manifest.json \) -printf x -quit) \
+        || test_error "${label}: cannot inspect header staging"
+    [[ -z ${residue} ]] || fail "${label}: transfer artifact on header refusal"
+}
+
 test_unsafe_aria2_header_policy() {
     local classification mutant output_dir plan_file staging_dir unsafe_mode
 
@@ -342,10 +372,7 @@ test_unsafe_aria2_header_policy() {
         classification=$(classify_plan "${plan_file}")
         assert_text_contains "${classification}" 'transport=native' \
             "${unsafe_mode} forces native transport"
-        assert_status 65 "${unsafe_mode} direct build is fail-closed" \
-            build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
-        [[ ! -e ${staging_dir}/aria2.input ]] \
-            || fail "${unsafe_mode}: unsafe aria2 input was created"
+        assert_header_refusal "${unsafe_mode}" "${plan_file}" "${output_dir}" "${staging_dir}"
     done
 
     output_dir="${TEST_ROOT}/cross-origin/output"
@@ -359,11 +386,8 @@ test_unsafe_aria2_header_policy() {
     classification=$(classify_plan "${plan_file}")
     assert_text_contains "${classification}" 'transport=native' \
         'cross-origin secret plan forces native transport'
-    assert_status 65 'cross-origin secret direct build is rejected' \
-        build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
-    [[ ! -e ${staging_dir}/aria2.input && ! -e ${staging_dir}/manifest.json ]] \
-        || fail 'cross-origin rejection left private aria2 artifacts'
-    [[ ! -e ${LEAK_FILE} ]] \
+    assert_header_refusal cross-origin "${plan_file}" "${output_dir}" "${staging_dir}"
+    [[ ! -e ${LEAK_FILE} && ! -L ${LEAK_FILE} ]] \
         || fail 'cross-origin sink received a secret on the safe path'
 
     mutant="${TEST_ROOT}/private-aria2-plan-unsafe-mutant.py"
