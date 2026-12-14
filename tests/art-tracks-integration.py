@@ -1729,10 +1729,33 @@ class PrivateHandoffTests(unittest.TestCase):
                               "--subtitle-mode", "none", "--output", "selection"]):
                     prepared = subprocess.run(command + step, cwd=root, capture_output=True)
                     self.assertEqual(prepared.returncode, 0, prepared.stderr)
-                result = subprocess.run(command + [
+                apply = command + [
                     "apply", "--plan", "plan", "--catalogue", "catalogue", "--selection", "selection",
                     "--output", "applied", "--expectation", "expected", "--options", "options",
-                ], cwd=root, capture_output=True)
+                ]
+                if label == "objects":
+                    for collision in ("expected", "options"):
+                        with self.subTest(collision=collision):
+                            folder = root / ("collision-" + collision)
+                            folder.mkdir(mode=0o700)
+                            occupied = folder / collision
+                            occupied.write_bytes(b"other")
+                            args = [str(folder / arg) if arg in ("applied", "expected", "options") else arg
+                                    for arg in apply]
+                            with occupied.open("rb") as held:
+                                refused = subprocess.run(args, cwd=root, capture_output=True)
+                                self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                                self.assertEqual(refused.stderr, b"[TRACK_SELECTION] Unable to read or create private "
+                                                                 b"track state; analyse and select again.\n")
+                                self.assertTrue(os.path.samestat(os.fstat(held.fileno()), occupied.lstat()))
+                                self.assertEqual(occupied.read_bytes(), b"other")
+                                self.assertRaises(FileNotFoundError, (folder / "applied").lstat)
+                                if collision == "options":
+                                    prior = ARTE.read_json(folder / "expected")
+                                    self.assertEqual(prior["video"]["format_id"], video["format_id"])
+                                else:
+                                    self.assertRaises(FileNotFoundError, (folder / "options").lstat)
+                result = subprocess.run(apply, cwd=root, capture_output=True)
                 outputs = [root / name for name in ("applied", "expected", "options")]
                 if valid:
                     self.assertEqual(result.returncode, 0, result.stderr)

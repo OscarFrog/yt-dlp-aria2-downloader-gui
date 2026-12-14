@@ -1260,7 +1260,18 @@ get_path_identity FINAL_OUTPUT_IDENTITY "$OUTPUT_DIR" directory
 RESOURCE_LOCK_ROOT=$PWD/registry
 RESOURCE_LOCK_ROOTS=("$RESOURCE_LOCK_ROOT")
 python3() {
+    if [[ $1 == tracks-fixture ]]; then
+        case $2 in
+            verified-summary) [[ $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] ;;
+            options) printf '%s\0' --no-write-subs ;;
+            *) exit 85 ;;
+        esac
+        return
+    fi
     if [[ $2 == resource-plan ]]; then
+        if [[ $CASE == arte-* ]]; then
+            [[ $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] || return 90
+        fi
         printf 'synthetic replay\n' >"$PRIVATE_ARIA2_METADATA/transfer-plan.json" || return $?
         printf 'exclusive %064d\n' 0
         return
@@ -1274,17 +1285,43 @@ python3() {
     fi
     command python3 "$@"
 }
+if [[ $CASE == arte-* ]]; then
+    PROCESS_SUPERVISOR=supervisor-fixture
+    ARTE_TRACKS_HELPER=tracks-fixture
+    printf 'source plan\n' >"$PRIVATE_ARIA2_PLAN"
+    run_supervised_command() {
+        [[ $9 == tracks-fixture && ${11} == --plan && ${12} == "$PRIVATE_ARIA2_METADATA/plan.json" ]] || exit 86
+        case ${10} in
+            catalogue) ;;
+            apply)
+                [[ ${17} == --output && ${18} == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] || exit 87
+                if [[ $CASE == arte-refused ]]; then
+                    mv -- "$PWD/neighbour" "${18}"
+                    printf '%s\nrefused\n' "$YTDLP_BATCH_FILE_TMP" >&3
+                    DOWNLOAD_STATUS=65
+                    return
+                fi
+                printf 'selected plan\n' >"${18}"
+                ;;
+            *) exit 88 ;;
+        esac
+        DOWNLOAD_STATUS=0
+    }
+    prepare_arte_selection >&2
+    [[ $PRIVATE_ARIA2_PLAN == "$PRIVATE_ARIA2_METADATA/arte-plan.json" &&
+        $(<"$PRIVATE_ARIA2_PLAN") == 'selected plan' ]] || exit 89
+fi
 acquire_resource_reservations
 [[ -s $PRIVATE_ARIA2_METADATA/transfer-plan.json ]] || exit 84
-if [[ $CASE == replay ]]; then
-    mv -- "$PRIVATE_ARIA2_METADATA/transfer-plan.json" "$PWD/replay"
-    mv -- "$PWD/neighbour" "$PRIVATE_ARIA2_METADATA/transfer-plan.json"
+if [[ $CASE == replay || $CASE == arte-* ]]; then
+    mv -- "$PRIVATE_ARIA2_METADATA/$REPLACE" "$PWD/replay"
+    mv -- "$PWD/neighbour" "$PRIVATE_ARIA2_METADATA/$REPLACE"
 elif [[ $CASE != normal && $CASE != cancel-owned ]]; then
     mv -- "$YTDLP_BATCH_FILE_TMP" "$PWD/original"
     mv -- "$PWD/neighbour" "$YTDLP_BATCH_FILE_TMP"
 fi
 printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
-[[ $CASE != cleanup && $CASE != replay ]] || exit 42
+[[ $CASE != cleanup && $CASE != replay && $CASE != arte-* ]] || exit 42
 inject_second_signal() {
     if [[ $BASH_COMMAND == remove_owned_url_batch && $SIGNAL_REGISTRATION_ACTIVE == true ]]; then
         trap - DEBUG
@@ -1309,8 +1346,16 @@ run_supervised_ytdlp() {
 execute_selected_transport
 if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
 '''
-        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'replay',
+        replacements = {
+            'replay': ('transfer-plan.json', b'synthetic replay\n'),
+            'arte-replay': ('transfer-plan.json', b'synthetic replay\n'),
+            'arte-source': ('plan.json', b'source plan\n'),
+            'arte-selected': ('arte-plan.json', b'selected plan\n'),
+            'arte-refused': ('arte-plan.json', None),
+        }
+        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
                      'cancel-owned', 'cancel-replaced'):
+            replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             interrupted = case.startswith('cancel-')
             owned = case in ('normal', 'cancel-owned')
@@ -1321,7 +1366,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                 neighbour = root / 'neighbour'
                 neighbour.write_bytes(b'other')
                 with neighbour.open('rb') as original:
-                    env = dict(self.env, CASE=case, TRANSFER=str(transfer))
+                    env = dict(self.env, CASE=case, TRANSFER=str(transfer), REPLACE=replace)
                     result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root, env=env,
                                             capture_output=True, timeout=10)
                     lines = result.stdout.splitlines()
@@ -1334,21 +1379,26 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                         batch = Path(os.fsdecode(lines[0]))
                         self.assertEqual(batch.parent.parent, root / 'runtime')
                         self.assertTrue(batch.name.startswith('.url-batch.'))
-                        if interrupted:
+                        if case == 'arte-refused':
+                            self.assertEqual(lines[1:], [b'refused'])
+                            self.assertEqual(result.returncode, 65)
+                            self.assertIn(b'track selection could not be verified', result.stderr)
+                        elif interrupted:
                             self.assertEqual(lines[1:3], [b'returned', b'worker HUP'])
                             self.assertEqual(result.returncode, 129)
                             self.assertEqual(lines[3:], [b'TERM during removal true none'])
                             self.assertIn(b'Download failed with exit code 129.', result.stderr)
                         else:
-                            self.assertEqual(lines[1:], [] if case in ('cleanup', 'replay') else [b'returned'])
+                            self.assertEqual(lines[1:], [] if case == 'cleanup' or replace else [b'returned'])
                         if owned:
                             if not interrupted:
                                 self.assertEqual((result.returncode, result.stderr), (0, b''))
                             self.assertFalse(os.path.lexists(batch))
-                        elif case == 'replay':
-                            neighbour = batch.parent / 'transfer-plan.json'
+                        elif replace:
+                            neighbour = batch.parent / replace
                             self.assertFalse(os.path.lexists(batch))
-                            self.assertEqual((root / 'replay').read_bytes(), b'synthetic replay\n')
+                            if payload is not None:
+                                self.assertEqual((root / 'replay').read_bytes(), payload)
                         else:
                             neighbour = batch
                             self.assertEqual((root / 'original').read_bytes(), b'https://example.invalid/synthetic\n')
@@ -1356,16 +1406,17 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     self.assertTrue(os.path.samestat(os.fstat(original.fileno()), neighbour.lstat()))
                     self.assertEqual(neighbour.read_bytes(), b'other')
                     if case != 'failed' and not owned:
-                        for name in ('plan.json', 'cookies.txt', 'transfer-plan.json'):
-                            if name == 'transfer-plan.json' and case == 'replay':
+                        for name in ('plan.json', 'arte-plan.json', 'cookies.txt', 'transfer-plan.json'):
+                            if name == replace:
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
-                    expected_locks = [] if case == 'failed' else ['resource-' + '0' * 64 + '.lock']
+                    before_reservation = case in ('failed', 'arte-refused')
+                    expected_locks = [] if before_reservation else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
                     if case == 'failed' or owned:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
-                    elif case in ('cleanup', 'replay'):
-                        self.assertEqual(result.returncode, 42)
+                    elif case == 'cleanup' or replace:
+                        self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)
                         self.assertIn(b'preserving', result.stderr)
                     else:
                         self.assertEqual(result.returncode, 129 if interrupted else transfer or 13)

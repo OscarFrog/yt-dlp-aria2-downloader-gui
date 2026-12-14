@@ -79,7 +79,10 @@ PRIVATE_ARIA2_STAGING=''
 PRIVATE_ARIA2_STAGING_IDENTITY=''
 PRIVATE_ARIA2_STAGING_FD=''
 PRIVATE_ARIA2_PLAN=''
+# The active input can switch to the ARTE selection. Cleanup still owns
+# the source plan and checks each fixed name against its own identity.
 PRIVATE_ARIA2_PLAN_IDENTITY=''
+ARTE_PLAN_IDENTITY=''
 PRIVATE_ARIA2_COOKIE_JAR=''
 PRIVATE_ARIA2_COOKIE_JAR_IDENTITY=''
 PRIVATE_ARIA2_INPUT=''
@@ -2172,8 +2175,18 @@ remove_active_private_aria2_sensitive_metadata() {
 
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_PLAN}" "${PRIVATE_ARIA2_PLAN_IDENTITY}" \
+        "${PRIVATE_ARIA2_METADATA}/plan.json" "${PRIVATE_ARIA2_PLAN_IDENTITY}" \
         || removal_status=1
+    if [[ -n ${ARTE_PLAN_IDENTITY} ]]; then
+        # shellcheck disable=SC2310 # A replacement must veto the recursive sweep.
+        remove_recorded_private_aria2_sensitive_file \
+            "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}" \
+            || removal_status=1
+    elif [[ -e ${PRIVATE_ARIA2_METADATA}/arte-plan.json ||
+        -L ${PRIVATE_ARIA2_METADATA}/arte-plan.json ]]; then
+        # Atomic creation can fail because this name already belongs to someone else.
+        removal_status=1
+    fi
     # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
     remove_recorded_private_aria2_sensitive_file \
         "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
@@ -3773,6 +3786,15 @@ prepare_arte_selection() {
         error 'track selection could not be verified; no audio or video was downloaded.'
         exit "${DOWNLOAD_STATUS}"
     fi
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Bind the selected plan before any further consumer.
+    if ! get_path_identity ARTE_PLAN_IDENTITY "${selected_plan}" regular-file; then
+        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        finish_signal_registration
+        error 'unable to authenticate the transfer plan.'
+        exit 65
+    fi
+    finish_signal_registration
     python3 "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" >&2
     python3 "${ARTE_TRACKS_HELPER}" options --options "${options}" >"${arguments}"
@@ -3789,11 +3811,6 @@ prepare_arte_selection() {
         --postprocessor-args 'Merger+ffmpeg_i1:-copyts'
         --postprocessor-args 'Merger+ffmpeg_o:-avoid_negative_ts disabled')
     PRIVATE_ARIA2_PLAN=${selected_plan}
-    # shellcheck disable=SC2310 # Register the newly created selected plan for cleanup.
-    if ! get_path_identity PRIVATE_ARIA2_PLAN_IDENTITY "${PRIVATE_ARIA2_PLAN}" regular-file; then
-        error 'unable to authenticate the transfer plan.'
-        exit 65
-    fi
 }
 
 # Retain original WebVTT and native HLS fragments in the private metadata

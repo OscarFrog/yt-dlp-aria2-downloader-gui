@@ -2644,8 +2644,11 @@ The automated suite checks, among other things:
   errors. Inject HUP with a registered worker, then TERM at entry to URL
   batch removal after collection. Require escalation without a new deferred
   status and exit 129 for both owned and replaced batches.
-  A retained directory must lose the registered plan, replay and
-  cookies while a replaced replay stays untouched.
+  A retained directory must lose each owned plan, replay and cookie file.
+  Replace the original plan, ARTE selection and replay in turn. Check the
+  neighbour's inode and bytes, and reject removal of an occupied selection
+  after failed creation. Neither an expectation nor an options collision
+  may leave a newly published selected plan.
   At completion, exercise the engine, GUI and progress monitor separately.
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid

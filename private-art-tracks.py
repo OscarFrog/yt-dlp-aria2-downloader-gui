@@ -1368,9 +1368,11 @@ def run_cli() -> int:
                                           default_audio=args.default_audio, default_subtitle=args.default_subtitle))
         elif args.command == "apply":
             plan, expected, options = apply_selection(read_json(args.plan), read_json(args.catalogue), read_json(args.selection))
-            write_json(args.output, plan)
+            # The engine only registers the selected plan after apply succeeds.
+            # Keep its private URLs out of a failed prerequisite handoff.
             write_json(args.expectation, expected)
             write_json(args.options, options)
+            write_json(args.output, plan)
         elif args.command == "check-replay":
             check_replay(read_json(args.plan), read_json(args.replay), read_json(args.expectation))
         elif args.command == "subtitle-languages":

@@ -966,6 +966,13 @@ policy is bound to the plan so old ambiguous checkpoints cannot bypass it.
 CLI presets use the same helper
 and policy; old `--arte-*` names remain compatibility aliases.
 
+`apply` writes the expectation and options before publishing the private
+selected plan. The engine registers its identity before reading the summary.
+Switching the active input leaves the original plan registered. EXIT checks
+both names separately and removes each authenticated plan even when a
+replacement prevents recursive cleanup. An unregistered selection left by
+a refusal or interruption cannot authorize deletion.
+
 `apply` freezes a separate plan containing the video chosen by the existing
 quality policy, one representative per selected audio track, and only selected
 normalized subtitles. Selected possible aliases are compared under process
