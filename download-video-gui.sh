@@ -803,7 +803,8 @@ process_has_worker_group_identity() {
     if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    # stop_worker runs as a predicate. A failed split can still assign fields.
+    read -r -a process_fields <<<"${process_stat##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_session=${process_fields[3]}
@@ -1225,7 +1226,7 @@ signal_worker_tree() {
             if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat##*) }"
+            read -r -a process_fields <<<"${process_stat##*) }" || continue
             # A second stat may be short or describe a replacement without the token.
             [[ ${process_fields[19]:-} == "${member_start}" && ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
             # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
@@ -1289,8 +1290,7 @@ signal_worker_consumers_kill() {
             [[ ! -d ${process_dir} ]] || consumers_alive=true
             continue
         fi
-        read -r -a fields <<<"${process_stat##*) }"
-        if ((${#fields[@]} <= 3)); then
+        if ! read -r -a fields <<<"${process_stat##*) }" || ((${#fields[@]} <= 3)); then
             consumers_alive=true
         elif [[ ${fields[3]} == "${WORKER_PGID}" && ${fields[0]} != Z && ${fields[0]} != X ]]; then
             consumers_alive=true
@@ -1306,7 +1306,7 @@ signal_worker_consumers_kill() {
     # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         if { IFS= read -r process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null; then
-            read -r -a fields <<<"${process_stat##*) }"
+            read -r -a fields <<<"${process_stat##*) }" || return 0
             ((${#fields[@]} > 3)) || return 0
             escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
         fi

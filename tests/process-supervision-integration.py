@@ -5319,7 +5319,7 @@ esac
         gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         identity = gui[gui.index('process_is_session_group_leader() {'):
                        gui.index('worker_group_is_current() {')]
-        identity += gui[gui.index('process_has_worker_identity_token() {'):
+        identity += gui[gui.index('process_is_direct_child_of() {'):
                        gui.index('worker_group_has_identity_token() {')]
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
@@ -5333,12 +5333,18 @@ WORKER_PID=''
 WORKER_ENGINE_SUPERVISION=false
 WORKER_IDENTITY_TOKEN=fixture
 worker_group_is_current() { return 1; }
-kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == -900001 ]] || exit 81; }
+probe=-900001
+if [[ $3 == wrapper ]]; then
+    WORKER_PID=900001
+    WORKER_PID_START_TIME=12345
+    probe=900001
+fi
+kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$probe" ]] || exit 81; }
 signal_owned_process() { (($# == 4)) || exit 82; printf 'signal|%s|%s|%s|%s\n' "$@"; }
 escalate_owned_process() { (($# == 3)) || exit 83; printf 'escalate|%s|%s|%s\n' "$@"; }
 write_stat() {
     {
-        printf '900001 (%s) S 1 %s %s' "${2-fixture}" "$group" "$WORKER_PGID"
+        printf '900001 (%s) S %s %s %s' "${2-fixture}" "$BASHPID" "$group" "$WORKER_PGID"
         printf ' 0%.0s' {1..15}
         printf ' %s\n' "$1"
     } >900001/stat
@@ -5349,12 +5355,33 @@ scenario=$2
 token=fixture
 [[ $scenario != unmarked ]] || token=other
 printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
+if [[ $scenario == veto ]]; then
+    # A live consumer without a token cannot be signaled but still bars leader retirement.
+    mkdir 900002
+    { printf '900002 (user) S 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
+fi
 reads=0
+injected=false
 read() {
     builtin read "$@" || return 1
     if [[ ${*: -1} == environment_entry ]]; then
         printf 'token read\n'
-    elif [[ ${*: -1} == process_stat && $scenario != unmarked ]] && ((++reads == 2)); then
+    elif [[ ${*: -1} == process_fields && $injected == false ]] &&
+        { [[ $scenario == recheck && $reads == 2 ]] || [[ $scenario == subgroup && $reads == 3 ]]; }; then
+        [[ ${process_fields[19]} == 12345 ]] || exit 84
+        injected=true
+        printf 'split failed\n'
+        return 1
+    elif [[ ${*: -1} == fields && $scenario == veto ]]; then
+        [[ ${fields[3]} == 900001 && ${fields[19]} == 67890 ]] || exit 85
+        fields=(S 1 900002 90000)
+        printf 'partial session\n'
+        return 1
+    elif [[ ${*: -1} == fields && $scenario == wrapper ]]; then
+        [[ ${fields[3]} == 515151 ]] || exit 86
+        printf 'wrapper split failed\n'
+        return 1
+    elif [[ ${*: -1} == process_stat && $scenario != unmarked && $scenario != veto ]] && ((++reads == 2)); then
         printf 'observed %s\n' "$scenario"
         case $scenario in
             short) write_stat 12345 $'new\nname' ;;
@@ -5362,24 +5389,45 @@ read() {
         esac
     fi
 }
-signal_worker_tree "$1"
+case $scenario in
+    recheck|subgroup|veto|wrapper)
+        # stop_worker is used as a predicate, so errexit cannot guard the reads.
+        signal_worker_tree "$1" || exit 87 ;;
+    *) signal_worker_tree "$1" ;;
+esac
 printf 'completed\n'
 exit 143
 '''
         cases = (('TERM', 'member', 'signal|900001|12345|515151|TERM\n'),
                  ('KILL', 'member', 'escalate|900001|12345|515151\n'),
-                 ('KILL', 'leader', 'escalate|900001|12345|900001\n'))
+                 ('KILL', 'leader', 'escalate|900001|12345|900001\n'),
+                 ('KILL', 'wrapper', 'escalate|900001|12345|515151\n'))
         for action, role, call in cases:
-            for scenario in ('stable', 'short', 'replaced', 'unmarked'):
+            scenarios = ['stable', 'short', 'replaced', 'unmarked', 'recheck']
+            if action == 'TERM':
+                scenarios.append('subgroup')
+            elif role == 'leader':
+                scenarios.append('veto')
+            elif role == 'wrapper':
+                scenarios = ['stable', 'wrapper']
+            for scenario in scenarios:
                 with (self.subTest(action=action, role=role, scenario=scenario),
                       tempfile.TemporaryDirectory(dir=self.root) as root):
                     result = subprocess.run(['bash', '-s', '--', action, scenario, role], input=program,
                                             cwd=root, encoding='utf-8', capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 143, result.stderr)
                     self.assertEqual(result.stderr, '')
-                    observed = '' if scenario == 'unmarked' else f'observed {scenario}\n'
+                    observed = 'token read\n'
+                    if role == 'wrapper':
+                        observed = '' if scenario == 'stable' else 'wrapper split failed\n'
+                    elif scenario == 'veto':
+                        observed = 'partial session\n'
+                    elif scenario != 'unmarked':
+                        observed += f'observed {scenario}\n'
+                        if scenario in ('recheck', 'subgroup'):
+                            observed += 'split failed\n'
                     delivery = call if scenario == 'stable' else ''
-                    self.assertEqual(result.stdout, f'token read\n{observed}{delivery}completed\n')
+                    self.assertEqual(result.stdout, f'{observed}{delivery}completed\n')
 
     def test_shell_quiescence_rechecks_complete_inventory(self):
         # Exercise the actual Bash predicates against a private procfs model.
