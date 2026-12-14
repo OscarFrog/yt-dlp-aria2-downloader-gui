@@ -198,20 +198,31 @@ def run_zenity(target, case, workspace, scenario_evidence, window_event):
             if kill_refusal and not startup_refusal and _label == 'success' and _kind == 'progress':
                 note('window-fault')
                 raise OSError(errno.EIO, 'fixture progress')
-            return None
+            return 101
 
         def mapped_windows(self):
             label = current['label']
             if label is None:
                 return []
             process = processes[label]
+            if process.returncode is None and not process.cancelled and label in active:
+                if case == 'transfer-replaced' and label == 'cancel-transfer':
+                    if current.get('checked_original'):
+                        note('replaced', label=label)
+                        return [{'title': f'qualification:{label}:progress', 'window': 102}]
+                    current['checked_original'] = True
+                return [{'title': f'qualification:{label}:progress', 'window': 101}]
             if label == 'open-folder' and not (root / (label + '.viewer-release')).exists():
                 return [{'title': 'output 100% $ é'}]
             if label.startswith('cancel-success-race-') and not process.cancelled:
                 return [{'title': f'qualification:{label}:progress'}]
             return []
 
-        def progress_action(self, label, action):
+        def progress_action(self, label, action, *, expected_window):
+            if expected_window != 101:
+                raise AssertionError('The driver did not bind the progress window')
+            if case == 'transfer-replaced':
+                note('unexpected-action', label=label)
             if action != 'cancel':
                 note('unsupported-progress-action', label=label)
                 raise ValueError('The terminal witness models only progress cancellation')

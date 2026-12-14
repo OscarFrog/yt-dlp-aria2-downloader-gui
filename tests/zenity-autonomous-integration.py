@@ -182,7 +182,8 @@ def complete_evidence():
 
 
 NATIVE_ADMISSION_CASES = {
-    'receive': ('valid', 'directory', 'non-socket', 'interrupted', 'received-signal'),
+    'receive': ('valid', 'directory', 'non-socket', 'interrupted', 'received-signal',
+                'synchronized', 'duplicate-channel', 'missing-channel'),
     'close': ('one', 'all', 'two-errors'),
 }
 
@@ -221,6 +222,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                 inherited = os.get_inheritable(0)
                 fixture.callback(os.close, saved)
                 fixture.callback(os.dup2, saved, 0, inheritable=inherited)
+                channels = {} if case in ('synchronized', 'duplicate-channel', 'missing-channel') else None
                 if case == 'non-socket':
                     empty = fixture.enter_context(open(os.devnull, 'rb', buffering=0))
                     os.dup2(empty.fileno(), 0)
@@ -230,6 +232,17 @@ class IsolatedCampaignTests(unittest.TestCase):
                     fixture.enter_context(rx)
                     os.dup2(rx.fileno(), 0)
                     packet = ' '.join(labels).encode('ascii')
+                    if channels is not None:
+                        packet = b'S1 ' + packet
+                        for _ in labels:
+                            left, right = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                            fixture.enter_context(left)
+                            fixture.enter_context(right)
+                            originals.append(right.fileno())
+                        if case == 'duplicate-channel':
+                            originals[-1] = originals[-2]
+                        if case == 'missing-channel':
+                            originals.pop()
                     self.assertEqual(socket.send_fds(tx, [packet], originals), len(packet))
                 received, duplicates = [], []
                 recv, dup = socket.recv_fds, os.dup
@@ -266,9 +279,14 @@ class IsolatedCampaignTests(unittest.TestCase):
                       mock.patch.object(CHECK.socket, 'recv_fds', side_effect=observe_recv),
                       mock.patch.object(CHECK.os, 'dup', side_effect=observe_dup),
                       mock.patch.object(ExitStack, 'enter_context', new=register), resources):
-                    if case == 'valid':
-                        admissions = CHECK.trial_admissions(labels, resources)
-                        for label, fd, original in zip(labels, received, originals, strict=True):
+                    if case in ('valid', 'synchronized'):
+                        admissions = CHECK.trial_admissions(labels, resources, channels=channels)
+                        if channels is not None:
+                            for label, fd in zip(labels, received[3:], strict=True):
+                                with channels[label] as channel:
+                                    self.assertEqual(channel.fileno(), fd)
+                                    self.assertFalse(os.get_inheritable(fd))
+                        for label, fd, original in zip(labels, received[:3], originals[:3], strict=True):
                             with admissions[label] as stream:
                                 self.assertEqual(stream.fileno(), fd)
                                 self.assertTrue(os.path.samestat(os.fstat(fd), os.fstat(original)))
@@ -276,6 +294,10 @@ class IsolatedCampaignTests(unittest.TestCase):
                             with self.assertRaises(OSError) as closed:
                                 os.fstat(fd)
                             self.assertEqual(closed.exception.errno, errno.EBADF)
+                    elif channels is not None:
+                        reason = 'reused sampling channel' if case == 'duplicate-channel' else 'Incomplete native'
+                        with self.assertRaisesRegex(ValueError, reason):
+                            CHECK.trial_admissions(labels, resources, channels=channels)
                     else:
                         with self.assertRaises(OSError) as refused:
                             CHECK.trial_admissions(labels, resources)
@@ -288,7 +310,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                         if case == 'interrupted':
                             self.assertEqual(len(registrations), 2)
                 library.prctl.assert_called_once_with(4, 0, 0, 0, 0)
-                self.assertEqual(len(received), 0 if case == 'non-socket' else 3)
+                self.assertEqual(len(received), 0 if case == 'non-socket' else len(originals))
                 for fd in received + duplicates:
                     with self.assertRaises(OSError) as closed:
                         os.fstat(fd)
@@ -936,6 +958,123 @@ class IsolatedCampaignTests(unittest.TestCase):
                 else:
                     with self.assertRaises((ValueError, FileNotFoundError)):
                         CHECK.read_worker(*args)
+
+
+class SynchronizedSampleTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        root = Path(private.name)
+        self.folder = root / 'success'
+        self.folder.mkdir()
+        (self.folder / 'members').touch()
+        self.events = self.folder / 'events'
+        self.events.write_bytes(b'populated 1\nfrozen 0\n')
+        self.enterContext(mock.patch.object(CHECK, 'Path', return_value=root))
+
+    def test_only_a_bound_snapshot_survives_and_release_cannot_mask_a_read_fault(self):
+        identity = CHECK.leaf_identity('success')
+        prefix = f" success {identity['device']} {identity['members']} {identity['events']} ".encode()
+        for case in ('valid', 'wrong-ack', 'not-frozen', 'stale', 'gap', 'gap-release', 'read-and-release', 'no-thaw'):
+            with self.subTest(case=case), ExitStack() as stack:
+                self.events.write_bytes(b'frozen 0\n')
+                tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                stack.enter_context(tx)
+                stack.enter_context(rx)
+                tx.settimeout(3)
+                frames = []
+
+                def serve():
+                    for verb in (b'F', b'T'):
+                        data = tx.recv(256)
+                        frames.append(data)
+                        frozen = case != 'not-frozen' if verb == b'F' else case == 'no-thaw'
+                        self.events.write_bytes(b'frozen 1\n' if frozen else b'frozen 0\n')
+                        wrong = case == 'wrong-ack' if verb == b'F' else case in ('gap-release', 'read-and-release')
+                        tx.send(data + b'!' if wrong else data)
+
+                called = []
+
+                def observe():
+                    called.append(self.events.read_bytes())
+                    if case == 'read-and-release':
+                        raise ProcessLookupError(errno.ESRCH, 'injected')
+                    return dict(monotonic_ns=0 if case == 'stale' else time.monotonic_ns(),
+                                argv_exit_gaps=int(case in ('gap', 'gap-release')))
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                try:
+                    if case == 'valid':
+                        state = CHECK.synchronized_sample(rx, 'success', observe)
+                        start, stop = state['sample_interval_ns']
+                        self.assertLessEqual(start, state['monotonic_ns'])
+                        self.assertLessEqual(state['monotonic_ns'], stop)
+                    elif case == 'read-and-release':
+                        with self.assertRaisesRegex(ProcessLookupError, 'injected') as failed:
+                            CHECK.synchronized_sample(rx, 'success', observe)
+                        self.assertEqual(failed.exception.errno, errno.ESRCH)
+                        self.assertIsInstance(failed.exception.__cause__, ValueError)
+                    else:
+                        expected = {'wrong-ack': 'transaction', 'not-frozen': 'freeze state',
+                                    'no-thaw': 'freeze state'}.get(case, 'Incomplete synchronized')
+                        with self.assertRaisesRegex(ValueError, expected):
+                            CHECK.synchronized_sample(rx, 'success', observe)
+                finally:
+                    thread.join(4)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(len(frames), 2)
+                self.assertTrue(frames[0].startswith(b'F' + prefix))
+                self.assertEqual(frames[1], b'T' + frames[0][1:])
+                self.assertEqual(called, [] if case in ('wrong-ack', 'not-frozen') else [b'frozen 1\n'])
+
+    def test_ledger_requires_every_interval_and_the_terminal_row(self):
+        label = 'success'
+        final = dict(live={}, zombies=[], url_in_argv=[], argv_exit_gaps=0, monotonic_ns=12,
+                     sample_interval_ns=[11, 13], sample_number=2)
+        first = dict(final, monotonic_ns=5, sample_interval_ns=[4, 6], sample_number=1)
+        (self.folder / (label + '.final-before-rescue.json')).write_text(json.dumps(final))
+        for rows, reason in (([first, final], None), ([], 'terminal'), ([first], 'terminal'),
+                             ([final], 'Invalid synchronized'), ([first, first, final], 'Invalid synchronized'),
+                             ([dict(first, argv_exit_gaps=1), final], 'Invalid synchronized'),
+                             ([dict(first, sample_interval_ns=[4, 12]), final], 'Invalid synchronized'),
+                             ([dict(first, sample_interval_ns=None), final], 'Invalid synchronized')):
+            with self.subTest(reason=reason):
+                (self.folder / (label + '.topology.jsonl')).write_text(''.join(json.dumps(r)+'\n' for r in rows))
+                with self.assertRaisesRegex(ValueError, reason) if reason else nullcontext():
+                    CHECK.check_sample_intervals(self.folder, label)
+
+    def test_retirement_revokes_writes_and_requires_a_thawed_leaf(self):
+        for frozen in (False, True):
+            with self.subTest(frozen=frozen), ExitStack() as stack:
+                server, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                stack.enter_context(server)
+                stack.enter_context(client)
+                server.settimeout(2)
+                server.shutdown(socket.SHUT_WR)
+                if frozen:
+                    self.events.write_bytes(b'frozen 1\n')
+                with self.assertRaisesRegex(ValueError, 'freeze state') if frozen else nullcontext():
+                    CHECK.retire_sampler(client, 'success')
+                self.assertEqual(server.recv(1), b'')
+                with self.assertRaises(BrokenPipeError):
+                    client.send(b'F')
+
+    def test_external_action_uses_the_admitted_window_without_waiting_under_the_lock(self):
+        watch = SimpleNamespace(label='success', channel=object(), lock=threading.Lock(), check=mock.Mock())
+        display = mock.Mock()
+        display.mapped_windows.return_value = [dict(title='progress', window=102)]
+        with CHECK.driver_action(watch):
+            self.assertTrue(watch.lock.locked())
+            with self.assertRaisesRegex(AssertionError, 'progress window changed'):
+                ADAPTER.Display.action(display, 'progress', 'cancel', self.folder / 'unexpected', expected_window=101)
+        self.assertFalse(watch.lock.locked())
+        display.wait_window.assert_not_called()
+        self.assertFalse((self.folder / 'unexpected').exists())
+        self.events.write_bytes(b'frozen 1\n')
+        with self.assertRaisesRegex(ValueError, 'freeze state'), CHECK.driver_action(watch):
+            self.fail('Gesture allowed during a freeze')
+        self.assertFalse(watch.lock.locked())
 
 
 class PlatformAdmissionTests(unittest.TestCase):
@@ -5014,13 +5153,21 @@ class TerminalVerdictTests(unittest.TestCase):
         self.assertEqual(result['events'], [dict(label='truncated-owner', status=None, expected=True)])
         self.assert_terminal_verdict(result, False)
 
+    def test_replaced_window_blocks_the_transfer_action(self):
+        result = self.run_terminal('zenity', 'transfer-replaced')
+        self.assert_terminal_verdict(result, False)
+        self.assertEqual([e for e in result['events'] if e['kind'] in ('replaced', 'unexpected-action')],
+                         [dict(kind='replaced', label='cancel-transfer')])
+        before = result['artifacts']['private/cancel-transfer.fault-before-rescue.json']
+        self.assertEqual(before['child'], dict(state='running', status=None))
+
     def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
         source = DRIVER.read_text(encoding='utf-8')
-        call = "session.progress_action(label, 'cancel')"
-        self.assertIn(call, source)
+        call = "session.progress_action(label, 'cancel', expected_window=window)"
+        self.assertEqual(source.count(call), 3)
         with tempfile.TemporaryDirectory(prefix='terminal-action-') as temporary:
             target = Path(temporary) / DRIVER.name
-            target.write_text(source.replace(call, "session.progress_action(label, 'unknown-fixture-action')"), encoding='utf-8')
+            target.write_text(source.replace(call, call.replace("'cancel'", "'unknown-fixture-action'")), encoding='utf-8')
             result = self.run_terminal('zenity', 'clean', target)
         self.assert_terminal_verdict(result, False)
         refusals = [event for event in result['events'] if event['kind'] == 'unsupported-progress-action']

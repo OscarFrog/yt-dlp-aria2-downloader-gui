@@ -209,8 +209,8 @@ def trial_admission(received, stream):
 
 
 @admission_phase('acquisition')
-def trial_admissions(labels, resources):
-    """Receive one write-only admission per trial from the native launcher."""
+def trial_admissions(labels, resources, *, channels=None):
+    """Receive one admission per leaf and, on request, its private sampler socket."""
     # Other same-UID processes must not reopen the unused capabilities via procfs.
     require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0, 'Cannot protect admission descriptors')
     fds = []
@@ -226,19 +226,21 @@ def trial_admissions(labels, resources):
             restore.callback(os.set_blocking, 0, os.get_blocking(0))
             os.set_blocking(0, False)
             with admission_operation():
-                data, fds, flags, _ = socket.recv_fds(incoming, 1024, len(labels))
+                count = len(labels) * (2 if channels is not None else 1)
+                data, fds, flags, _ = socket.recv_fds(incoming, 1024, count)
     finally:
         if incoming is not None:
             incoming.detach()
     handles = [resources.enter_context(os.fdopen(fd, 'wb', buffering=0, closefd=False)) for fd in fds]
     with open(os.devnull, 'rb') as empty:
         os.dup2(empty.fileno(), 0)
+    prefix = b'S1 ' if channels is not None else b''
     require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and
-            data == ' '.join(labels).encode('ascii') and len(fds) == len(labels),
+            data == prefix + ' '.join(labels).encode('ascii') and len(fds) == count,
             'Incomplete native cgroup admissions')
     admissions = {}
     identities = set()
-    for label, stream in zip(labels, handles, strict=True):
+    for label, stream in zip(labels, handles[:len(labels)], strict=True):
         fd = stream.fileno()
         os.set_inheritable(fd, False)
         expected = (Path('/qualification/trials') / label / 'members').stat()
@@ -247,6 +249,18 @@ def trial_admissions(labels, resources):
         identities.add((expected.st_dev, expected.st_ino))
         admissions[label] = trial_admission(fds, stream)
     require(len(identities) == len(labels), 'Reused native cgroup admission')
+    if channels is not None:
+        for label, stream in zip(labels, handles[len(labels):], strict=True):
+            fd = stream.fileno()
+            os.set_inheritable(fd, False)
+            info = os.fstat(fd)
+            require(stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) not in identities,
+                    'Invalid or reused sampling channel')
+            identities.add((info.st_dev, info.st_ino))
+            with socket.socket(fileno=os.dup(fd)) as peer:
+                require(peer.family == socket.AF_UNIX and peer.type == socket.SOCK_SEQPACKET
+                        and not peer.getpeername() and not peer.getsockname(), 'Invalid sampling socket')
+            channels[label] = trial_admission(fds, stream)
     return admissions
 
 
@@ -1134,9 +1148,103 @@ class FailureDiagnostics:
             self.lock.release()
 
 
+def check_leaf_frozen(label, expected):
+    rows = (Path('/qualification/trials') / label / 'events').read_bytes().splitlines()
+    require([line.split() for line in rows if line.split()[:1] == [b'frozen']] ==
+            [[b'frozen', b'1' if expected else b'0']], 'Unconfirmed leaf freeze state')
+
+
+def synchronized_sample(channel, label, observe):
+    """Keep control of the leaf with the external launcher, even on a worker stall."""
+    identity = leaf_identity(label)
+    ticket = f" {label} {identity['device']} {identity['members']} {identity['events']} ".encode('ascii')
+    ticket += os.urandom(16).hex().encode('ascii')
+    check_leaf_frozen(label, False)
+    with socket.socket(fileno=os.dup(channel.fileno())) as peer:
+        peer.settimeout(2)
+
+        def transition(command):
+            request = command + ticket
+            require(peer.send(request) == len(request) and peer.recv(len(request) + 1) == request,
+                    'Unconfirmed sampling transaction')
+            check_leaf_frozen(label, command == b'F')
+
+        first = None
+        try:
+            transition(b'F')
+            start = time.monotonic_ns()
+            state = observe()
+            stop = time.monotonic_ns()
+            require(type(state.get('monotonic_ns')) is int and start <= state['monotonic_ns'] <= stop
+                    and type(state.get('argv_exit_gaps')) is int and state['argv_exit_gaps'] == 0,
+                    'Incomplete synchronized sample')
+            check_leaf_frozen(label, True)
+        except BaseException as error:
+            first = error
+            raise
+        finally:
+            try:
+                transition(b'T')
+            except BaseException as secondary:
+                if first is None:
+                    raise
+                first.add_note('Sampling release was not confirmed.')
+                raise first from secondary
+    state['sample_interval_ns'] = [start, stop]
+    return state
+
+
+def retire_sampler(channel, label):
+    """Revoke further requests even if the native observer still owns its lock."""
+    with socket.socket(fileno=os.dup(channel.fileno())) as peer:
+        peer.settimeout(3)
+        peer.shutdown(socket.SHUT_WR)
+        require(peer.recv(1) == b'', 'Incomplete sampling shutdown')
+    check_leaf_frozen(label, False)
+
+
+def check_sample_intervals(folder, label):
+    """Reread even the intermediate samples before a synchronized trial can pass."""
+    last = None
+    prior = 0
+    with (folder / (label + '.topology.jsonl')).open('rb') as stream:
+        for number, line in enumerate(stream, 1):
+            last = json.loads(line)
+            validate_process_observation(last)
+            span = last.get('sample_interval_ns')
+            require(isinstance(span, list) and len(span) == 2 and all(type(t) is int for t in span)
+                    and type(last.get('sample_number')) is int and last['sample_number'] == number
+                    and prior <= span[0] <= last['monotonic_ns'] <= span[1]
+                    and type(last.get('argv_exit_gaps')) is int and last['argv_exit_gaps'] == 0
+                    and not last['url_in_argv'], 'Invalid synchronized sample')
+            prior = span[1]
+    final = json.loads((folder / (label + '.final-before-rescue.json')).read_bytes())
+    require(last is not None and last == {k: v for k, v in final.items()
+                                         if k not in ('scope_label', 'terminal_populated')},
+            'Missing synchronized terminal sample')
+    check_leaf_frozen(label, False)
+
+
+@contextmanager
+def driver_action(watch):
+    """Serialize external actions with sampling, without holding the lock for the response."""
+    if getattr(watch, 'channel', None) is None:
+        yield
+        return
+    require(watch.lock.acquire(timeout=3), 'Sampling transaction did not finish')
+    try:
+        watch.check()
+        check_leaf_frozen(watch.label, False)
+        yield
+    finally:
+        watch.lock.release()
+
+
 class Watch:
     """Keep observing the inherited marker, including between driver waits."""
-    def __init__(self, observer, path, result):
+    def __init__(self, observer, path, result, *, channel=None):
+        self.channel = channel
+        self.sample_number = 0
         self.observer = observer
         self.result = result
         self.path = path
@@ -1190,9 +1298,12 @@ class Watch:
                     raise captured
                 try:
                     operation = 'observer-sample'
-                    state = self.observer.sample(result_engine=PROJECT / 'download-video.sh',
-                                                 admitted_result=self.result.result_path if self.result.parent_fd is not None
-                                                 else None)
+                    read = partial(self.observer.sample, result_engine=PROJECT / 'download-video.sh',
+                                   admitted_result=self.result.result_path if self.result.parent_fd is not None else None)
+                    state = read() if self.channel is None else synchronized_sample(self.channel, self.label, read)
+                    if self.channel is not None:
+                        self.sample_number += 1
+                        state['sample_number'] = self.sample_number
                     if self.diagnostics is not None:
                         try:
                             if (getattr(self.observer, 'diagnostics_enabled', False) is True
@@ -1543,7 +1654,7 @@ def trial_resource(resource, phase, record_failure):
                     raise
 
 
-def isolated_trial(label, admission, output, options, campaign, acquire):
+def isolated_trial(label, admission, output, options, campaign, acquire, *, channel=None):
     # The outer namespace already owns its display endpoint, filtered environment
     # and read-only candidate. Shadow all writable fixture roots for each trial.
     staging = acquire(tempfile.TemporaryDirectory(prefix='zenity-worker-', dir='/tmp'), 'worker-staging-close')
@@ -1563,7 +1674,12 @@ def isolated_trial(label, admission, output, options, campaign, acquire):
     sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
     sender = acquire(sender, 'worker-sender-close')
     receiver = acquire(receiver, 'worker-receiver-close')
-    require(socket.send_fds(sender, [label.encode('ascii')], [admission.fileno()]) == len(label),
+    packet = label.encode('ascii')
+    fds = [admission.fileno()]
+    if channel is not None:
+        packet = b'S1 ' + packet
+        fds.append(channel.fileno())
+    require(socket.send_fds(sender, [packet], fds) == len(packet),
             'Incomplete worker admission')
     # The parent records this waited status before closing the sockets and staging.
     return subprocess.run(command, stdin=receiver, timeout=300).returncode
@@ -1880,7 +1996,9 @@ def isolated_campaign(args, resources, evidence):
 
     step = 'admissions'
     try:
-        admissions = trial_admissions(labels, resources)
+        channels = {}
+        synchronized = getattr(args, 'synchronized_samples', False) is True
+        admissions = trial_admissions(labels, resources, **({'channels': channels} if synchronized else {}))
         source = source_identity()
         original = {label: leaf_identity(label) for label in labels}
         manifest = dict(campaign=campaign, source=source, admissions=[
@@ -1889,9 +2007,14 @@ def isolated_campaign(args, resources, evidence):
         options = ['--' + key.replace('_', '-') for key in
                    ('watch_diagnostics', 'observer_diagnostics', 'observer_identity_diagnostics')
                    if getattr(args, key)]
+        if synchronized:
+            options.append('--synchronized-samples')
+            summary['sampling'] = 'synchronized-v1'
         for (scenario, label), verdict in zip(MATRIX, verdicts, strict=True):
             step = 'initial-confinement'
             wait_empty_leaf(label)
+            if synchronized:
+                check_leaf_frozen(label, False)
             require(leaf_identity(label) == original[label], 'Application leaf changed before admission')
             output = evidence / label
             verdict['verdict'] = 'failed'
@@ -1902,19 +2025,24 @@ def isolated_campaign(args, resources, evidence):
                     return trial.enter_context(trial_resource(resource, phase, record_cleanup_failure))
 
                 admission = acquire(admissions.pop(label), 'admission-close')
-                code = isolated_trial(label, admission, output, options, campaign, acquire)
+                extra = {'channel': acquire(channels.pop(label), 'admission-close')} if synchronized else {}
+                code = isolated_trial(label, admission, output, options, campaign, acquire, **extra)
                 verdict['code'] = code
                 if code and summary['first_failed_trial'] is None:
                     summary['first_failed_trial'] = dict(label=label, code=code)
                 step = 'trial-cleanup'
             step = 'post-rescue-confinement'
             verdict['confinement'] = wait_empty_leaf(label)
+            if synchronized:
+                check_leaf_frozen(label, False)
             require(leaf_identity(label) == original[label], 'Application leaf changed during trial')
             step = 'worker-evidence'
             row = read_worker(output / 'export', label, scenario, campaign, source, original[label], code)
             if row is None and summary['first_failed_trial']['label'] == label:
                 summary['first_failed_trial']['report'] = f'{label}/export/summary.json'
             if row is not None:
+                if synchronized:
+                    check_sample_intervals(output / 'export', label)
                 rows.append(row)
                 verdict['verdict'] = 'passed'
             write_json(evidence / 'summary.json', summary)
@@ -1976,7 +2104,11 @@ def main():
                       help='run the complete matrix in independently confined PID namespaces')
     mode.add_argument('--isolated-trial', choices=[label for _, label in MATRIX], help=argparse.SUPPRESS)
     parser.add_argument('--campaign-id', help=argparse.SUPPRESS)
+    parser.add_argument('--synchronized-samples', action='store_true',
+                        help='require the dedicated per-leaf snapshot protocol for all isolated workers')
     args = parser.parse_args()
+    if args.synchronized_samples and not (args.isolated_trials or args.isolated_trial):
+        parser.error('--synchronized-samples requires isolated trials')
     if args.isolated_trial or args.campaign_id:
         if not args.isolated_trial or not re.fullmatch('[0-9a-f]{32}', args.campaign_id or '') or os.getpid() != 1:
             parser.error('isolated worker requires the campaign namespace and identifier')
@@ -2101,6 +2233,16 @@ def main():
             except BaseException as error:
                 record_failure('Startup sampler cleanup failed.', error)
 
+    def release_sampling_channel():
+        nonlocal channel
+        if channel is not None:
+            try:
+                retire_sampler(channel, label)
+            except BaseException as error:
+                record_failure('Sampling release failed.', error)
+            else:
+                channel = None
+
     def finalize_trial(label, process, watch):
         nonlocal diagnostic_label, in_flight
         diagnostic_label = label
@@ -2113,16 +2255,20 @@ def main():
             # The campaign always has a fallback until the mandatory releases own the trial.
             retirement_interrupts = ADMISSION_INTERRUPTS
             in_flight = None
+            release_sampling_channel()
             # Rescue remains possible even if a malformed snapshot or a
             # failed pidfd interrupted the per-identity rescue above.
             if process.poll() is None:
                 record_failure('Direct child remained alive before rescue.')
                 if not fault_measured:
                     save_fault_measurement(label, process, watch)
-                if not rescue_attempted:
-                    mark_rescue(label)
-                rescue_attempted = True
                 try:
+                    if args.synchronized_samples:
+                        require(channel is None, 'Unconfirmed sampling shutdown')
+                        check_leaf_frozen(label, False)
+                    if not rescue_attempted:
+                        mark_rescue(label)
+                    rescue_attempted = True
                     kill_and_wait_child(process, 10)
                 except BaseException as error:
                     record_failure('Direct child cleanup failed.', error)
@@ -2156,6 +2302,7 @@ def main():
                 record_failure('URL argument exposure in incomplete observation.')
             if state is not None and state['url_in_argv']:
                 record_failure('Terminal URL argument exposure.')
+            release_sampling_channel()
             # An older sample is only a rescue hint, never a replacement
             # for missing terminal evidence. Identity checks still precede
             # each signal below, and the private fixture is retained.
@@ -2174,6 +2321,9 @@ def main():
                 save_fault_measurement(label, process, watch)
                 fault_measured = True
             if live_residue or (rescue is not None and rescue['live']):
+                if getattr(watch, 'channel', None) is not None:
+                    require(channel is None, 'Unconfirmed sampling shutdown')
+                    check_leaf_frozen(label, False)
                 rescue_attempted = True
                 mark_rescue(label)
                 if process.poll() is None:
@@ -2211,7 +2361,9 @@ def main():
 
     try:
         matrix = [(name, label) for name, label in MATRIX if args.isolated_trial in (None, label)]
-        admissions = trial_admissions([label for _, label in matrix], resources)
+        channels = {}
+        admissions = trial_admissions([label for _, label in matrix], resources,
+                                      **({'channels': channels} if args.synchronized_samples else {}))
         if args.isolated_trial:
             write_json(root / 'trial-identity.json', dict(label=args.isolated_trial, campaign=args.campaign_id,
                        leaf=leaf_identity(args.isolated_trial), pid_namespace=Path('/proc/self/ns/pid').stat().st_ino))
@@ -2323,6 +2475,7 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 env['FIXTURE_SLOW_REMUX'] = str(root / (label + '.remux'))
             raw = root / 'private-diagnostics' / (label + '.raw')
             require(not application_leaf_populated(label), 'Application cgroup occupied before launch')
+            channel = resources.enter_context(channels.pop(label)) if args.synchronized_samples else None
             with ExitStack() as starting:
                 observer = (observer_module.Observer(token, diagnostics=True, identity_diagnostics=True)
                             if args.observer_identity_diagnostics else
@@ -2344,7 +2497,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     starting.callback(stop_starting_watch)
                     # Transfer the live watcher and Startup's callbacks before a pending stop can unwind them.
                     with admission_update():
-                        watch = Watch(observer, root / (label + '.topology.jsonl'), result)
+                        watch = Watch(observer, root / (label + '.topology.jsonl'), result,
+                                      **({'channel': channel} if channel is not None else {}))
                         next_owner = partial(finalize_trial, label, process, watch)
                         starting.pop_all()
                         in_flight = next_owner
@@ -2354,15 +2508,22 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     record_failure('Scenario qualification failed.', first)
                     save_terminal(label, None)
                     save_fault_measurement(label, process, None)
+                    release_sampling_channel()
                     if process.poll() is None:
                         record_failure('Direct child remained alive before rescue.')
-                        mark_rescue(label)
+                        attempted = False
                         try:
+                            if args.synchronized_samples:
+                                require(channel is None, 'Unconfirmed sampling shutdown')
+                                check_leaf_frozen(label, False)
+                            mark_rescue(label)
+                            attempted = True
                             kill_and_wait_child(process, 5)
                         except BaseException as secondary:
                             record_failure('Direct child cleanup failed.', secondary)
                         finally:
-                            save_fault_measurement(label, process, None, after=True)
+                            if attempted:
+                                save_fault_measurement(label, process, None, after=True)
                     else:
                         process.wait(timeout=5)
                     raise
@@ -2382,12 +2543,25 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 session.wait_window(label, 'entry')
                 wait_until(lambda: any(event.get('event') == 'window-mapped' and event.get('dialog') == 'entry'
                                        for event in observed()), 'Entry pixels were not captured', watch, timeout=10)
-                closure = time.monotonic_ns()
-                process.send_signal(signal.SIGTERM)
+                with driver_action(watch):
+                    closure = time.monotonic_ns()
+                    process.send_signal(signal.SIGTERM)
             elif scenario != 'error':
+                # Synchronized observation also pauses startup. Charge window
+                # readiness to its own budget. Preserve passive timing.
+                window = session.wait_window(label, 'progress') if args.synchronized_samples else None
                 wait_until(lambda: still_running() and label in active, 'Transfer barrier not reached', watch)
+                if not args.synchronized_samples:
+                    window = session.wait_window(label, 'progress')
+
+                def verify_transfer():
+                    require(still_running() and label in active and type(window) is int and window > 0 and
+                            [w['window'] for w in session.mapped_windows()
+                             if w['title'] == f'qualification:{label}:progress'] == [window],
+                            'Transfer lost its active window')
+
+                verify_transfer()
                 stage['transfer_active'] = True
-                session.wait_window(label, 'progress')
                 if scenario in ('signal-progress', 'cancel-transfer'):
                     wait_until(lambda: len({event['value'] for event in observed()
                                             if event.get('event') == 'progress-value'}) >= 2,
@@ -2395,13 +2569,17 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                     wait_until(lambda: any(event.get('event') == 'progress-rendered' and
                                            5 <= event.get('value', 0) < 99 for event in observed()),
                                'Transfer progress pixels were not captured', watch, timeout=10)
-                    closure = time.monotonic_ns()
-                    if scenario == 'signal-progress':
-                        process.send_signal(signal.SIGTERM)
-                    else:
-                        session.progress_action(label, 'cancel')
+                    with driver_action(watch):
+                        verify_transfer()
+                        closure = time.monotonic_ns()
+                        if scenario == 'signal-progress':
+                            process.send_signal(signal.SIGTERM)
+                        else:
+                            session.progress_action(label, 'cancel', expected_window=window)
                 else:
-                    gates[label].set()
+                    with driver_action(watch):
+                        verify_transfer()
+                        gates[label].set()
                 if scenario == 'cancel-ffmpeg':
                     marker = root / (label + '.remux')
                     wait_until(marker.exists, 'Real remux was not reached', watch)
@@ -2410,8 +2588,9 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                                'FFmpeg did not exec', watch)
                     require(str(pid) in watch.sample()['live'], 'Real FFmpeg is not an attributed live consumer')
                     stage['ffmpeg_active'] = True
-                    closure = time.monotonic_ns()
-                    session.progress_action(label, 'cancel')
+                    with driver_action(watch):
+                        closure = time.monotonic_ns()
+                        session.progress_action(label, 'cancel', expected_window=window)
                     # child() authenticated this Popen before the live FFmpeg and the completed X11 gesture.
                     cancel_child = process
                 if scenario == 'cancel-success-race':
@@ -2444,7 +2623,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                                                      final_verified=race_side == 'after-publication',
                                                      result_published=watch.result_state()['result_published'],
                                                      ffmpeg_active=ffmpeg_active)) + '\n')
-                    session.progress_action(label, 'cancel')
+                    with driver_action(watch):
+                        session.progress_action(label, 'cancel', expected_window=window)
             try:
                 wait_until(lambda: process.poll() is not None, 'GUI did not terminate', watch,
                            timeout=10 if closure is not None else 30)
@@ -2473,7 +2653,8 @@ os.execv(os.environ['FIXTURE_REAL_FFMPEG'], [os.environ['FIXTURE_REAL_FFMPEG'], 
                 with dialog_file.open('a') as stream:
                     stream.write(json.dumps(dict(event='folder-gui-exited', monotonic_ns=time.monotonic_ns(),
                                                  label=label, viewer_alive=True)) + '\n')
-                (root / (label + '.viewer-release')).touch(mode=0o600)
+                with driver_action(watch):
+                    (root / (label + '.viewer-release')).touch(mode=0o600)
                 wait_until(lambda: any(event.get('event') == 'folder-closed' for event in observed()),
                            'Selected folder viewer did not close', watch, timeout=10)
                 wait_until(lambda: not watch.sample()['live'], 'Selected folder descendants did not stop',

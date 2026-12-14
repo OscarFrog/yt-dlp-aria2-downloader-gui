@@ -469,12 +469,18 @@ class Display:
             self.x.XDestroyWindow(self.display, window)
             self.synchronize()
 
-    def action(self, title, action, record, *, extra_buttons=2, invocation=None):
+    def action(self, title, action, record, *, extra_buttons=2, invocation=None, expected_window=None):
         # Only the multi-instance adapter owns the complete request and response.
         # Its mutable phase survives an exception even before any window is found.
         tracking = invocation if invocation is not None else {}
         tracking['phase'] = 'window-lookup'
-        window = self.wait_window(title)
+        if expected_window is None:
+            window = self.wait_window(title)
+        else:
+            current = [row['window'] for row in self.mapped_windows() if row['title'] == title]
+            if type(expected_window) is not int or expected_window <= 0 or current != [expected_window]:
+                raise AssertionError('The admitted progress window changed before input')
+            window = expected_window
         tracking['phase'] = 'action-record'
         identity = {'invocation': tracking['id']} if invocation is not None else {}
         record_event(record, event='input-action', window=window, title=title,
@@ -587,8 +593,9 @@ class Session:
                 primary.add_note('Dedicated graphical fixture cleanup also failed')
             raise
 
-    def progress_action(self, label, action):
-        self.display.action(f'qualification:{label}:progress', action, self.env['FIXTURE_X11_EVENTS'])
+    def progress_action(self, label, action, *, expected_window):
+        self.display.action(f'qualification:{label}:progress', action, self.env['FIXTURE_X11_EVENTS'],
+                            expected_window=expected_window)
 
     def wait_window(self, label, kind):
         return self.display.wait_window(f'qualification:{label}:{kind}')

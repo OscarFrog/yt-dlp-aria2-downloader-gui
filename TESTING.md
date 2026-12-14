@@ -1994,6 +1994,47 @@ verdict rereads the saved records. The cumulative argv_exit_gaps count records
 argument reads lost to authenticated exits. Command-interface privacy tests
 and actual URL observations remain independent of that count.
 
+The optional `--synchronized-samples` route requires `--isolated-trials`
+and an external launcher serving only its own fresh delegated leaves.
+Report this as an instrumented campaign. Stopping a leaf during a native
+sample changes scheduling. The default observer remains passive. Neither
+route can recover an earlier lost read or cover the time between samples.
+
+For this mode prefix the admission packet with ASCII `S1 ` and append one
+connected unnamed AF_UNIX SOCK_SEQPACKET endpoint for each label in the
+same order as the member FDs. Forward only the current pair to a worker.
+Keep the socket with the driver until its terminal sample. Only the
+membership FD goes to the enrollment wrapper. Mounts remain read-only.
+The host alone controls cgroup.freeze, outside the group being measured.
+Bind each endpoint to the original leaf before admission. Do not select
+paths, processes or operations from arbitrary request data.
+
+* Each request is a single ASCII packet of six fields separated by one
+  space, without a newline. Send F, label, device, member inode, event
+  inode and a fresh 32-digit lowercase hexadecimal nonce. Use decimal
+  identifiers. Send T with the same ticket to release. Require exact
+  echoes, independent checks of frozen 0, 1, 1 and 0 in cgroup.events
+  before, around and after the sample, and the same original leaf.
+* On F the launcher verifies the fixed endpoint and identity, freezes
+  that leaf and waits for confirmation before replying. Require T within
+  one second of starting the transaction. Revoke further requests on
+  disconnect, timeout, malformed data or error. Always thaw in cleanup,
+  even on an uncertain write. Confirm thaw before replying to T. Use
+  bounded transitions and independent cleanup on launcher failure.
+  An unconfirmed release or controller failure vetoes qualification.
+* Serialize sampling and external gestures, signals and transfer release.
+  Do not hold the lock while waiting for an application response. In
+  synchronized mode the 20-second HTTP wait starts after the bounded
+  15-second window lookup, which includes instrumented startup. Passive
+  mode keeps the original order. Both require the original window at
+  the active HTTP barrier and revalidate it before input. End sampling
+  with a socket write shutdown and require EOF and thaw before rescue.
+* Save the sample ordinal and observer interval in monotonic nanoseconds in each topology
+  record. Check all intervals, freshness, URL findings, zero missing
+  argument reads, the terminal row, and the host transaction journal.
+  Preserve the first failure if release also fails. A clean rescue still
+  cannot supply an application result or a privacy verdict.
+
 ### Rust qualification
 
 Apply the [Rust policy](RUST_STYLE.md) when changing a crate or its protocol.
