@@ -4089,7 +4089,7 @@ left behind.
 
 Version, help, and progress output is generated under `LC_ALL=C` for stable
 parsing. Zenity windows remain in the graphical session's locale.
-The startup probe checks the capture, ARTE and progress launch sites.
+The startup probe checks the capture, track selection and progress launch sites.
 Record exactly one positive Zenity PID equal to the child's own PID.
 Capture directory updates without a child must leave that evidence intact.
 
