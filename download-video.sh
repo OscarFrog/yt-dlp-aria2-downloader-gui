@@ -1412,31 +1412,33 @@ recover_download_pgid() {
 
 signal_download_session_members() {
     local signal_name=$1 session_id=$2
-    local process_path process_stat process_pid start_time
-    local -a fields=() current=()
+    local process_path process_pid start_time
+    local -a stat_record=() fields=() current=()
 
     for process_path in /proc/[1-9]*/stat; do
         [[ ${process_path} != /proc/"${BASHPID}"/stat ]] || continue
-        if ! { IFS= read -r process_stat <"${process_path}"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
-        read -r -a fields <<<"${process_stat##*) }"
+        read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
+        process_pid=${stat_record[0]%% *}
         # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
         if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
-            && process_threads_are_quiescent "${process_stat%% *}" "${fields[19]}"; then
+            && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
             continue
         fi
         # Graceful signals may use the ordinary standalone group. KILL is
         # individual: a supervising helper must retain its pinned children.
         [[ ${signal_name} == KILL || ${REUSE_CURRENT_SESSION} == true || ${fields[2]} != "${session_id}" ]] || continue
-        process_pid=${process_stat%% *}
         start_time=${fields[19]}
-        if ! { IFS= read -r process_stat <"${process_path}"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
-        read -r -a current <<<"${process_stat##*) }"
+        read -r -a current <<<"${stat_record[0]##*) }" || continue
         [[ ${current[19]:-} == "${start_time}" && ${current[3]:-} == "${session_id}" ]] || continue
         if [[ ${signal_name} == KILL ]]; then
             # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.

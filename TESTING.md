@@ -3816,6 +3816,9 @@ a newline. Both Bash entry points must recover the correct start time and
 reject the wrong parent. Only the owned child may reach the GUI's recording
 signal function. The runner must accept the observed generation and reject
 a different start time. No modeled PID receives a kernel signal.
+The engine must route both TERM and forced escalation for the multiline
+member to the recording helpers with the expected PID, ticks and SID.
+Change the ticks after discovery and require that revalidation vetoes delivery.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Inject a failed field split with a

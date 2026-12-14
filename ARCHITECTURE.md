@@ -526,7 +526,9 @@ The Bash child and session identity checks read the NUL-free Linux stat record
 through its final newline before locating the last closing parenthesis and
 interpreting state, parent, group or start time. A newline inside a directly
 owned child's name does not end the record. This also keeps the progress
-monitor from mistaking a name fragment for a zombie state. A failed field
+monitor from mistaking a name fragment for a zombie state. The engine
+uses the full record both to discover and to revalidate session members
+before requesting individual delivery or escalation. A failed field
 split cannot publish truncated start ticks. The GUI still refuses a multiline
 leader name when revalidating a group without a confirmed parent.
 The timed helper and GUI/engine Python predicates read procfs identity fields as

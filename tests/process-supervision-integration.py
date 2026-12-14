@@ -4663,7 +4663,32 @@ unset -f read
         for filename, names, checks, expected_output in (
             ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
-            ('download-video.sh', direct, common, 'alive\ndirect\nfault\nfault\n'),
+            ('download-video.sh', direct + ('signal_download_session_members',), common + r'''
+REUSE_CURRENT_SESSION=false
+signal_owned_process() { printf 'send %s\n' "$*"; }
+escalate_owned_process() { printf 'force %s\n' "$*"; }
+process_threads_are_quiescent() { exit 95; }
+mkdir 900004
+write_member() {
+    {
+        printf '900004 (ui) Z\nchild) S %s 900004 900010' "$BASHPID"
+        printf ' 0%.0s' {1..15}
+        printf ' %s\n' "$1"
+    } >900004/stat
+}
+write_member 12345
+signal_download_session_members TERM 900010
+signal_download_session_members KILL 900010
+# Replace the start ticks between discovery and the second stat read.
+read() {
+    builtin read "$@" || exit 96
+    if [[ $# == 3 && $3 == fields && ${fields[3]-} == 900010 ]]; then
+        printf 'changed\n'
+        write_member 12346
+    fi
+}
+signal_download_session_members TERM 900010
+''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\nchanged\n'),
             ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
