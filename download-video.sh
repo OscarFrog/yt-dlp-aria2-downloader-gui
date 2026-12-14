@@ -1363,7 +1363,6 @@ recover_download_pgid() {
     local candidate=''
     local candidate_start_time=''
     local expected_parent=''
-    local children=''
     local children_file=''
     local -a child_pids=()
 
@@ -1389,10 +1388,12 @@ recover_download_pgid() {
 
     if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
         children_file="/proc/${DOWNLOAD_WORKER_PID}/task/${DOWNLOAD_WORKER_PID}/children"
+        # procfs terminates each child PID with a space, including the last.
         if [[ -r ${children_file} ]] \
-            && { IFS= read -r children <"${children_file}" || [[ -n ${children} ]]; } 2>/dev/null; then
-            read -r -a child_pids <<<"${children}"
+            && { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
             for candidate in "${child_pids[@]}"; do
+                [[ ${candidate} == *' ' ]] || continue
+                candidate=${candidate% }
                 [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
                 candidate_start_time=''
                 # shellcheck disable=SC2310 # Failure rejects an unrelated child.

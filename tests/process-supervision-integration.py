@@ -4660,7 +4660,54 @@ process_is_direct_child_of 900001 "$BASHPID" partial false && exit 88
 [[ ! -v partial ]]
 unset -f read
 '''
+        # A truncated entry can name a different, otherwise eligible child.
+        # Keep that PID's stat identical for the positive and negative controls.
+        children = r'''
+mkdir -p 900005/task/900005 900006
+list=900005/task/900005/children
+for pid in 900005 900006; do
+    {
+        if [[ $pid == 900005 ]]; then
+            printf '900005 (wrapper) S %s 700000 700000' "$BASHPID"
+        else
+            printf '900006 (worker) S 900005 900006 900006'
+        fi
+        printf ' 0%.0s' {1..15}
+        printf ' 12345\n'
+    } >"$pid/stat"
+done
+mapfile() {
+    if [[ $mode == error && ${*: -1} == child_pids ]]; then
+        child_pids=('900006 ')
+        printf 'failed\n'
+        return 1
+    fi
+    builtin mapfile "$@"
+}
+for mode in valid prefix error; do
+    printf '900002 900006' >"$list"
+    [[ $mode == prefix ]] || printf ' ' >>"$list"
+    status=0
+'''
+        recovered = '0 900006 12345\n1 - -\nfailed\n1 - -\n'
         for filename, names, checks, expected_output in (
+            ('download-video.sh', ('process_is_session_group_leader', 'recover_download_pgid'), children + r'''
+    DOWNLOAD_WORKER_PID=900005 DOWNLOAD_PGID_FILE='' DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=-
+    recover_download_pgid || status=$?
+    printf '%s %s %s\n' "$status" "$DOWNLOAD_WORKER_PGID" "$DOWNLOAD_WORKER_PGID_START_TIME"
+done
+''', recovered),
+            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree'),
+             children + r'''
+    WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
+    recover_worker_pgid "$WORKER_PID" || status=$?
+    printf '%s %s %s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+    WORKER_PGID=700000
+    worker_group_is_current() { return 1; }
+    process_has_worker_group_identity() { return 1; }
+    signal_worker_tree TERM || exit 97
+done
+''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'),
             ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
             ('download-video.sh', direct + ('signal_download_session_members',), common + r'''

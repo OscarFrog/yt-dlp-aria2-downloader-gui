@@ -608,7 +608,6 @@ resolve_script_dir() {
 recover_worker_pgid() {
     local worker_pid=$1
     local children_file="/proc/${worker_pid}/task/${worker_pid}/children"
-    local children=''
     local candidate
     local candidate_start_time=''
     local -a child_pids=()
@@ -624,12 +623,14 @@ recover_worker_pgid() {
     fi
 
     [[ -r ${children_file} ]] || return 1
-    if ! { IFS= read -r children <"${children_file}" || [[ -n ${children} ]]; } 2>/dev/null; then
+    # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
+    if ! { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
         return 1
     fi
-    read -r -a child_pids <<<"${children}"
 
     for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
         [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
         candidate_start_time=''
         # shellcheck disable=SC2310 # This predicate authenticates the recovered group.
@@ -1157,7 +1158,6 @@ worker_tree_alive() {
 signal_worker_tree() {
     local signal_name=$1
     local children_file
-    local children=''
     local candidate
     local signaled_target=false
     local group_signal_succeeded=false
@@ -1194,10 +1194,7 @@ signal_worker_tree() {
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         children_file="/proc/${WORKER_PID}/task/${WORKER_PID}/children"
         if [[ -r ${children_file} ]]; then
-            children=''
-            if { IFS= read -r children <"${children_file}" || [[ -n ${children} ]]; } 2>/dev/null; then
-                read -r -a child_pids <<<"${children}"
-            fi
+            { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
         fi
     fi
 
@@ -1240,6 +1237,8 @@ signal_worker_tree() {
     # immediately before using it as either a group or direct-process target.
     if [[ ${group_signal_succeeded} != true ]]; then
         for candidate in "${child_pids[@]}"; do
+            [[ ${candidate} == *' ' ]] || continue
+            candidate=${candidate% }
             [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
 
             candidate_start_time=''

@@ -3820,6 +3820,11 @@ a different start time. No modeled PID receives a kernel signal.
 The engine must route both TERM and forced escalation for the multiline
 member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
+In both PGID recovery paths and the GUI's TERM fallback, model a procfs
+children file with a trailing space and no newline. Remove just the final
+space so the truncated PID still names an otherwise eligible child. Reject
+that token and an injected failed read that left an array populated.
+Require direct TERM fallback to the authenticated wrapper in both refusals.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Inject a failed field split with a
