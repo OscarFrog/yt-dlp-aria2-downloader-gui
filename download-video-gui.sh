@@ -118,6 +118,16 @@ private_directory_chain_is_safe() {
     return 0
 }
 
+# Match ASCII controls and the UTF-8 encoding of C1 controls independently
+# of the dialog locale. Raw continuation bytes can also belong to valid names.
+gui_private_root_name_is_safe() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local c1=$'\xc2[\x80-\x9f]'
+
+    [[ $1 == /* && ! $1 =~ [[:cntrl:]] && ! $1 =~ ${c1} ]]
+}
+
 # Canonicalize an intended private root and authenticate the complete existing
 # prefix. A later creator must revalidate the full chain after mkdir wins any
 # race for the missing suffix.
@@ -127,11 +137,14 @@ resolve_private_directory_target() {
     local existing_ancestor=''
     local resolved_candidate=''
 
-    [[ ${candidate} == /* && ! ${candidate} =~ [[:cntrl:]] ]] || return 1
-    resolved_candidate=$(realpath -m -- "${candidate}" 2>/dev/null) \
-        || return 1
-    [[ ${resolved_candidate} == /* &&
-        ! ${resolved_candidate} =~ [[:cntrl:]] ]] || return 1
+    # shellcheck disable=SC2310 # Reject the input before canonicalization.
+    gui_private_root_name_is_safe "${candidate}" || return 1
+    # Keep a final LF in the target name distinct from realpath's newline.
+    resolved_candidate=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    [[ ${resolved_candidate} == *$'\n.' ]] || return 1
+    resolved_candidate=${resolved_candidate%$'\n.'}
+    # shellcheck disable=SC2310 # A symlink may introduce a control character.
+    gui_private_root_name_is_safe "${resolved_candidate}" || return 1
     printf -v "${output_variable}" '%s' "${resolved_candidate}" || return 1
 
     existing_ancestor=${resolved_candidate}
@@ -219,9 +232,9 @@ resolve_runtime_tmpdir() {
     fi
     # GUI URL input and live diagnostics need the same local-filesystem and
     # private-permission guarantees as the engine's authentication metadata.
+    # shellcheck disable=SC2310 # A rejected private path cannot host a dialog.
     if ! resolved_candidate=$(python3 "${helper_path}" private-root) \
-        || [[ ${resolved_candidate} != /* ||
-            ${resolved_candidate} =~ [[:cntrl:]] ]]; then
+        || ! gui_private_root_name_is_safe "${resolved_candidate}"; then
         return 1
     fi
 

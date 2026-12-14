@@ -303,6 +303,12 @@ or LF in the canonical name before rewriting a record, starting a remux or
 announcing completion. A record descriptor identifies the receipt alone.
 It does not establish ownership of a different file named through a link.
 
+For GUI configuration and state, check the requested and resolved root
+before adding the application directory. Preserve the final byte through
+canonicalization. A rejected XDG root uses the independently checked HOME
+fallback. These checks and the GUI runtime root reject ASCII control bytes
+and UTF-8 C1 controls without changing the dialog locale.
+
 ### Shared destination reservations
 
 The engine implements the same protocol for GUI and standalone CLI. Before

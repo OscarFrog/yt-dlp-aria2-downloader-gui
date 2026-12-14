@@ -2624,6 +2624,9 @@ The automated suite checks, among other things:
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid
   directory alias and require an unchanged receipt on rejection.
+  Exercise GUI configuration and state aliases with a trailing LF and a
+  valid sibling. Verify the HOME fallback and the same control-character
+  policy for private GUI roots under C and C.UTF-8, leaving LC_ALL intact.
   A failed or multiline XDG probe must not select a directory even when
   its first line names an existing one. Check the YouTube menu under C,
   C.UTF-8 and Turkish UTF-8 when available. Require ASCII host matching

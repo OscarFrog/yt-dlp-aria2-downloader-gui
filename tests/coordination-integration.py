@@ -347,6 +347,64 @@ exit "$status"
                     self.assertTrue(os.path.samestat(original, saved.lstat()))
                     self.assertEqual(saved.read_bytes(), b'profile=video\n')
 
+    def test_gui_private_roots_do_not_select_a_sibling(self):
+        source = (PROJECT / 'download-video-gui.sh').read_bytes()
+        self.assertTrue(source.endswith(b'main "$@"\n'))
+        actor = source.removesuffix(b'main "$@"\n') + b'''original=$LC_ALL
+initialize_gui_paths
+[[ $LC_ALL == "$original" ]] || exit 81
+printf '%s\\n' "$CONFIG_DIR" "$STATE_DIR"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            app = 'yt-dlp-aria2-downloader'
+            alias = root / 'alias'
+            for suffix in ('', '\n', '\r', '\nnext', '\u0085'):
+                target = root / ('dossier été Å %' + suffix)
+                target.mkdir(mode=0o700)
+                alias.unlink(missing_ok=True)
+                alias.symlink_to(target)
+                fallback = bool(suffix)
+                config = home / '.config' if fallback else target
+                state = home / '.local/state' if fallback else target
+                expected = os.fsencode(config / app) + b'\n' + os.fsencode(state / app) + b'\n'
+                for locale in ('C', 'C.UTF-8'):
+                    with self.subTest(suffix=suffix, locale=locale):
+                        env = dict(os.environ, HOME=str(home), LC_ALL=locale,
+                                   XDG_CONFIG_HOME=str(alias), XDG_STATE_HOME=str(alias))
+                        result = subprocess.run(['bash', '-s'], input=actor, cwd=root, env=env,
+                                                capture_output=True, timeout=5)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+
+    def test_gui_runtime_checks_the_same_controls_in_both_locales(self):
+        source = (PROJECT / 'download-video-gui.sh').read_bytes()
+        self.assertTrue(source.endswith(b'main "$@"\n'))
+        actor = source.removesuffix(b'main "$@"\n') + b'''SCRIPT_DIR=$1
+original=$LC_ALL
+if resolve_runtime_tmpdir RUNTIME_TMPDIR; then
+    printf '%s\\n' "$RUNTIME_TMPDIR"
+else
+    printf 'refused\\n'
+fi
+[[ $LC_ALL == "$original" ]] || exit 81
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            for suffix in ('', '\u0085'):
+                target = root / ('dossier été Å %' + suffix)
+                target.mkdir(mode=0o700)
+                leaf = target / f'yt-dlp-aria2-downloader-{os.geteuid()}'
+                expected = b'refused\n' if suffix else os.fsencode(leaf) + b'\n'
+                for locale in ('C', 'C.UTF-8'):
+                    with self.subTest(suffix=suffix, locale=locale):
+                        env = dict(os.environ, XDG_RUNTIME_DIR=str(target), LC_ALL=locale)
+                        result = subprocess.run(['bash', '-s', '--', str(PROJECT)], input=actor,
+                                                cwd=root, env=env, capture_output=True, timeout=5)
+                        self.assertTrue(leaf.is_dir())
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+
     def test_completion_never_substitutes_another_media_path(self):
         actions = {
             'download-video.sh': r'''
