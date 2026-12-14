@@ -112,6 +112,9 @@ Once all mutation,
 cleanup, and diagnostic work is finished, the helper atomically enables
 immediate delivery and its process entrypoint covers the final function-return
 window.
+Launcher transaction diagnostics are best effort on stderr. A missing
+or broken stream must preserve the outcome and pending signal, keep stdout
+free of diagnostics and let rollback and descriptor cleanup finish.
 An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.

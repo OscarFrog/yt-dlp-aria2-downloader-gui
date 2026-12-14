@@ -1140,9 +1140,11 @@ test_installer_transaction_rollbacks() {
         python3 -I -B - \
         "${COPIED_PROJECT}/private-launcher-manager.py" \
         "${TEST_ROOT}/installer-rollback" <<'PYTHON_TRANSACTION_ROLLBACKS'
+import contextlib
 import errno
 import importlib.util
 import inspect
+import io
 import os
 import pathlib
 import runpy
@@ -1233,6 +1235,18 @@ if b"valid UTF-8" not in invalid_path_result.stderr:
     raise RuntimeError("non-UTF-8 XDG path did not report a stable diagnostic")
 if b"Traceback (most recent call last)" in invalid_path_result.stderr:
     raise RuntimeError("non-UTF-8 XDG path emitted a Python traceback")
+# A buffered stderr failure can replace the selected exit code at shutdown.
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    broken = module.subprocess.run(
+        invalid_path_result.args, stdout=module.subprocess.PIPE, stderr=writer,
+        timeout=10, check=False,
+    )
+finally:
+    os.close(writer)
+if broken.returncode != 65 or broken.stdout:
+    raise RuntimeError("a broken diagnostic pipe changed the validation result")
 if os.path.lexists(invalid_data_home):
     raise RuntimeError("non-UTF-8 XDG rejection mutated the data path")
 
@@ -1693,38 +1707,43 @@ def fail_main_uninstall(_data_home: str) -> None:
     raise module.LauncherError("injected diagnostic failure")
 
 
-real_print = print
-diagnostic_signal_injected = False
+class SignalDuringDiagnostic(io.StringIO):
+    injected = False
 
+    def __init__(self, fail_write: bool) -> None:
+        super().__init__()
+        self.fail_write = fail_write
 
-def signal_during_diagnostic(*args: object, **kwargs: object) -> None:
-    global diagnostic_signal_injected
-    real_print(*args, **kwargs)
-    if (
-        args
-        and str(args[0]).startswith("Error: injected diagnostic failure")
-        and not diagnostic_signal_injected
-    ):
-        diagnostic_signal_injected = True
-        os.kill(os.getpid(), signal.SIGHUP)
-        os.kill(os.getpid(), signal.SIGTERM)
+    def write(self, text: str) -> int:
+        if not self.injected and text.startswith("Error: injected diagnostic failure"):
+            self.injected = True
+            os.kill(os.getpid(), signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGTERM)
+            if self.fail_write:
+                raise BrokenPipeError()
+        return super().write(text)
 
 
 original_parser_builder = module.build_argument_parser
 original_uninstall = module.uninstall_launcher
 module.build_argument_parser = lambda: FailingParser()
 module.uninstall_launcher = fail_main_uninstall
-module.print = signal_during_diagnostic
 try:
-    diagnostic_status = module.main()
+    with io.StringIO() as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(None):
+        if module.main() != 65 or output.getvalue():
+            raise RuntimeError("missing stderr redirected the validation diagnostic")
+    for fail_write in (False, True):
+        with SignalDuringDiagnostic(fail_write) as sink, contextlib.redirect_stderr(sink):
+            diagnostic_status = module.main()
+            if not sink.injected:
+                raise RuntimeError("diagnostic signal was not injected")
+            if diagnostic_status != 128 + signal.SIGHUP:
+                raise RuntimeError("diagnostic return masked or replaced the first signal")
+            if not fail_write and sink.getvalue() != "Error: injected diagnostic failure.\n":
+                raise RuntimeError("incomplete launcher diagnostic")
 finally:
     module.build_argument_parser = original_parser_builder
     module.uninstall_launcher = original_uninstall
-    del module.print
-if not diagnostic_signal_injected:
-    raise RuntimeError("diagnostic signal was not injected")
-if diagnostic_status != 128 + signal.SIGHUP:
-    raise RuntimeError("diagnostic return masked or replaced the first signal")
 
 # After all work is complete, main switches to immediate delivery. A shim that
 # sends the first signal immediately after that switch exercises the final

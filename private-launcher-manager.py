@@ -97,6 +97,26 @@ class LauncherInterruptedError(BaseException):
         super().__init__(f"launcher transaction interrupted by signal {signal_number}")
 
 
+def report_diagnostic(message: str) -> None:
+    """Keep stderr failure secondary to the transaction and pending signals."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    with suppress(OSError, ValueError):
+        if stream is not sys.__stderr__:
+            print(message, file=stream)
+            return
+        # A buffered retry at interpreter shutdown can replace the selected
+        # exit status with 120. Keep partial writes on the same descriptor.
+        descriptor = stream.fileno()
+        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                break
+            remaining = remaining[written:]
+
+
 def raise_pending_shutdown() -> None:
     """Raise a recorded shutdown only at an explicitly safe checkpoint."""
 
@@ -340,11 +360,7 @@ def close_fd_best_effort(descriptor: int) -> None:
     try:
         os.close(descriptor)
     except OSError as exc:
-        with suppress(OSError, ValueError):
-            print(
-                f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
-                file=sys.stderr,
-            )
+        report_diagnostic(f"Warning: unable to close launcher descriptor {descriptor}: {exc}.")
 
 
 @contextmanager
@@ -723,10 +739,7 @@ def create_temporary_file(
                 if operation_error is None:
                     operation_error = exc
                 else:
-                    print(
-                        f"Warning: temporary-file close also failed: {exc}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: temporary-file close also failed: {exc}.")
 
             if operation_error is not None:
                 raise operation_error
@@ -737,10 +750,9 @@ def create_temporary_file(
                 except FileNotFoundError:
                     pass
                 except OSError as cleanup_error:
-                    print(
+                    report_diagnostic(
                         "Warning: unable to remove a partial launcher temporary "
-                        f"file {name}: {cleanup_error}.",
-                        file=sys.stderr,
+                        f"file {name}: {cleanup_error}."
                     )
             raise
         return name
@@ -794,10 +806,9 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     raise_pending_shutdown()
     validator = shutil.which("desktop-file-validate")
     if validator is None:
-        print(
+        report_diagnostic(
             "Note: desktop-file-validate is unavailable; launcher validation "
-            "was skipped.",
-            file=sys.stderr,
+            "was skipped."
         )
         raise_pending_shutdown()
         return
@@ -915,10 +926,9 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired as exc:
                     if operation_interrupted:
-                        print(
+                        report_diagnostic(
                             "Warning: interrupted desktop-file-validate could not "
-                            "be reaped after SIGKILL.",
-                            file=sys.stderr,
+                            "be reaped after SIGKILL."
                         )
                     else:
                         wait_error = TemporaryLauncherError(
@@ -930,10 +940,9 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                     try:
                         process.stdout.close()
                     except OSError as exc:
-                        print(
+                        report_diagnostic(
                             "Warning: unable to close desktop-file-validate output: "
-                            f"{exc}.",
-                            file=sys.stderr,
+                            f"{exc}."
                         )
                 if wait_error is not None:
                     raise wait_error
@@ -948,19 +957,15 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         return
 
     validator_output = b"".join(output_chunks).decode("utf-8", "replace")
-    print(
+    report_diagnostic(
         "Error: the generated desktop launcher failed validation "
-        f"(status {process.returncode}).",
-        file=sys.stderr,
+        f"(status {process.returncode})."
     )
     if validator_output:
-        print(validator_output.rstrip("\n"), file=sys.stderr)
+        report_diagnostic(validator_output.rstrip("\n"))
     if output_truncated:
-        print("[validator output truncated at 64 KiB]", file=sys.stderr)
-    print(
-        "The previously installed launcher, if any, was left unchanged.",
-        file=sys.stderr,
-    )
+        report_diagnostic("[validator output truncated at 64 KiB]")
+    report_diagnostic("The previously installed launcher, if any, was left unchanged.")
     raise ReportedLauncherError
 
 
@@ -1530,15 +1535,9 @@ def install_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    print(
-                        f"Warning: unable to roll back the {label}: {rollback_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
-                    print(
-                        f"Warning: unable to clean the {label}: {cleanup_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Publication is already committed after final validation. Cleanup
                 # failures are reported but must not turn that committed state into
                 # an error that can no longer be rolled back.
@@ -1724,25 +1723,18 @@ def uninstall_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    print(
-                        f"Warning: unable to roll back the {label}: {rollback_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
-                    print(
-                        f"Warning: unable to clean the {label}: {cleanup_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Removal is already committed after final validation. Cleanup
                 # failures are reported but must not create a non-restorable error.
 
         try:
             remove_anchored_directory_if_empty(data_fd, APP_ID, launcher_fd)
         except OSError as cleanup_error:
-            print(
+            report_diagnostic(
                 "Warning: unable to remove the empty launcher directory: "
-                f"{cleanup_error}.",
-                file=sys.stderr,
+                f"{cleanup_error}."
             )
         raise_pending_shutdown()
 
@@ -1789,16 +1781,13 @@ def main() -> int:
         except ReportedLauncherError:
             result_status = EXIT_VALIDATION
         except TemporaryLauncherError as exc:
-            print(f"Error: {exc}.", file=sys.stderr)
+            report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_TEMPORARY
         except LauncherError as exc:
-            print(f"Error: {exc}.", file=sys.stderr)
+            report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_VALIDATION
         except OSError as exc:
-            print(
-                f"Error: launcher filesystem operation failed: {exc}.",
-                file=sys.stderr,
-            )
+            report_diagnostic(f"Error: launcher filesystem operation failed: {exc}.")
             result_status = EXIT_IO
 
         raise_pending_shutdown()

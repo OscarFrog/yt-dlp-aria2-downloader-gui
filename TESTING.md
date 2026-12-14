@@ -2524,6 +2524,10 @@ The automated suite checks, among other things:
   symlink. An empty log is valid. A traceback in the wrapper or process-group
   cases, or an installation announcement after early INT, fails the test.
   A missing log or failed search is a harness error (exit 2).
+  Check the Python launcher's validation status 65 on a broken pipe and
+  with stderr absent. Require empty stdout. Inject HUP followed by TERM
+  during a diagnostic write with and without a write failure. Both paths
+  must return 129, and a working stream must receive the complete message.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal. Compare every byte of the stable link target after reinstall
