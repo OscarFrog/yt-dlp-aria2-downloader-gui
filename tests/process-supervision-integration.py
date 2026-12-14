@@ -4691,12 +4691,44 @@ for mode in valid prefix error; do
 '''
         recovered = '0 900006 12345\n1 - -\nfailed\n1 - -\n'
         for filename, names, checks, expected_output in (
-            ('download-video.sh', ('process_is_session_group_leader', 'recover_download_pgid'), children + r'''
+            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
+                                            'signal_download_worker'), children + r'''
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_PGID_FILE='' DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=-
     recover_download_pgid || status=$?
     printf '%s %s %s\n' "$status" "$DOWNLOAD_WORKER_PGID" "$DOWNLOAD_WORKER_PGID_START_TIME"
 done
-''', recovered),
+unset -f mapfile
+: >"$list"
+REUSE_CURRENT_SESSION=false DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_START_TIME=12345
+escalate_owned_process() { (($# == 3)) || exit 98; printf 'force %s\n' "$*"; }
+signal_download_worker KILL
+read() {
+    builtin read "$@" || exit 99
+    if [[ $# == 3 && $3 == fields ]]; then
+        [[ ${fields[3]} == 700000 ]] || exit 100
+        printf 'session split failed\n'
+        return 1
+    fi
+}
+signal_download_worker KILL || exit 101
+printf 'returned\n'
+unset -f read
+{
+    printf '900005 (ui) Z\nchild) S %s 700000 700000' "$BASHPID"
+    printf ' 0%.0s' {1..15}
+    printf ' 12345\n'
+} >900005/stat
+signal_download_worker KILL
+mapfile() {
+    builtin mapfile "$@" || exit 102
+    [[ ${*: -1} == worker_stat ]] || return 0
+    [[ ${worker_stat[0]} == *$' 12345\n' ]] || exit 103
+    printf 'changed generation\n'
+    worker_stat[0]=${worker_stat[0]%12345*}$'12346\n'
+}
+signal_download_worker KILL
+''', recovered + 'force 900005 12345 700000\nsession split failed\nreturned\n'
+                 'force 900005 12345 700000\nchanged generation\n'),
             ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-

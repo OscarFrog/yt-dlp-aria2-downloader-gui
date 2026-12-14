@@ -1511,11 +1511,11 @@ signal_download_worker() {
             return 0
         fi
         if [[ ${signal_name} == KILL ]]; then
-            local worker_session=''
-            local -a fields=()
-            if { IFS= read -r worker_session <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null; then
-                read -r -a fields <<<"${worker_session##*) }"
-                ((${#fields[@]} > 3)) || return 0
+            local -a worker_stat=() fields=()
+            if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
+                && [[ ${worker_stat[0]-} == *$'\n' ]]; then
+                read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
+                [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
                 # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
                 escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
             fi

@@ -3825,6 +3825,10 @@ children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
+For the engine's direct KILL fallback, require the exact PID, start ticks
+and SID on a normal wrapper and one with a multiline name. A failed SID
+split or a generation change on the final read must prevent escalation
+without changing the supervisor's status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Inject a failed field split with a
