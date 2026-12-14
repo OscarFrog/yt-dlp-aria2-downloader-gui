@@ -591,8 +591,8 @@ In `references`, each number maps to
 Python offsets follow the decoded UTF-8 representation used by the AST,
 including removal of an initial UTF-8 signature. Bash and Rust count LF
 in the original bytes. Reference numbers are local to the image.
-Deduplicate by reference within that image and retain original IDs across
-revisions.
+Keep original IDs across revisions. Count a shared reference once in the
+final union only after checking all its roles.
 
 For frequent Bash calls, add `--bash-groups` to the lookup above before
 `-- fail test_error @indirect`. Each label retains its `possible_target`
@@ -623,6 +623,22 @@ Search exact names and relevant paths too. Qualification, aliases, imports,
 callbacks, implicit exits, embedded code and language-specific syntax can
 defeat name matching. Check the original file inventory and follow the
 [improvement checks](#verify-review-improvements) before transferring credit.
+
+#### Reconcile indexed IDs
+
+Before reusing a batch, derive expected calls from the verified scan and
+expected notes from any supplied ledgers, independently of the index. Read
+each input once per verification pass. Resolve the pointers against those
+records. Check the requested labels, including empty results. Compare
+expected and returned `(label, role, section, ID)` tuples with
+`collections.Counter`. Identify a call by source path, fragment if applicable
+and full span. Use the original `id` for each note. Notes can cover a subset
+of sites or refer to declarations.
+
+Record input digests and any missing, extra, repeated or misassigned IDs.
+Keep affected decisions open until reconciled. A match proves retrieval
+only. Recheck [dependencies](#check-recorded-declaration-dependencies) and
+assumptions before carrying a decision forward.
 
 ### Prioritize pending call sites
 

@@ -121,9 +121,11 @@ evidence. For a small edit the diff and its focused check usually suffice.
   only for the same immutable bytes within a verification pass. Reopen and
   rehash independently at the next boundary. Keep missing mappings open. Require
   the builder's site lookup checks and review possible importers even at
-  equal counts. Resolve pointers against the original records before crediting a
-  contract. Check homonyms, dynamic calls, exits, unowned records and
-  embedded code separately.
+  equal counts. [Reconcile indexed IDs](TESTING.md#reconcile-indexed-ids)
+  in one batch against the original scan and any supplied ledgers before
+  reusing results. Require exact call and note IDs per label and role,
+  including multiplicity. Check homonyms, dynamic calls, exits, unowned
+  records and embedded code separately.
   Keep the index outside Git. If it is stale or unavailable, use the complete
   records, document the gap and rebuild before relying on indexed results.
   A missing hit never proves that an entry point or caller is absent.
