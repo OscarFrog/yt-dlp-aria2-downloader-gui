@@ -2637,7 +2637,10 @@ The automated suite checks, among other things:
   registered batch before normal removal and before EXIT. Verify the original
   status, neighbour inode and bytes, and normal disposal of an owned batch.
   Preserve failed transfer and cancellation statuses over secondary removal
-  errors. A retained directory must lose the registered plan, replay and
+  errors. Inject HUP with a registered worker, then TERM at entry to URL
+  batch removal after collection. Require escalation without a new deferred
+  status and exit 129 for both owned and replaced batches.
+  A retained directory must lose the registered plan, replay and
   cookies while a replaced replay stays untouched.
   At completion, exercise the engine, GUI and progress monitor separately.
   A symlink in place of the media file or a multiline resolved path must

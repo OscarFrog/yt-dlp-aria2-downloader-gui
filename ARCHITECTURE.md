@@ -458,6 +458,9 @@ likewise published only after default dispositions are restored. The critical
 section remains active until that readiness marker or PGID is published, so the
 first signal cannot disappear in the fork/exec window; a repeated outer shutdown
 request selects escalation while retaining the first requested status.
+This status also survives a later registration section. A second signal
+during URL batch removal after the worker has been reaped cannot replace
+the transfer's cancellation status, even when removal fails.
 GUI, engine and runtime entry points verify usable pidfd, WNOWAIT and procfs
 operations on a disposable private child before admitting media work. The check
 actually stops, continues, kills and reaps that child; API names alone are not

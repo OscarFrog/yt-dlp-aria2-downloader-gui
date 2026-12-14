@@ -292,7 +292,8 @@ request_shutdown() {
     local exit_status=$2
 
     if [[ ${SIGNAL_REGISTRATION_ACTIVE} == true ]]; then
-        if [[ -z ${DEFERRED_SIGNAL_STATUS} ]]; then
+        # A previous shutdown can outlive its worker into URL batch removal.
+        if [[ -z ${DEFERRED_SIGNAL_STATUS} && ${SHUTDOWN_REQUESTED} != true ]]; then
             DEFERRED_SIGNAL_STATUS=${exit_status}
             DEFERRED_SIGNAL_NAME=${signal_name}
         else

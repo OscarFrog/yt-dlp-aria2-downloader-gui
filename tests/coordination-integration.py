@@ -1279,18 +1279,41 @@ acquire_resource_reservations
 if [[ $CASE == replay ]]; then
     mv -- "$PRIVATE_ARIA2_METADATA/transfer-plan.json" "$PWD/replay"
     mv -- "$PWD/neighbour" "$PRIVATE_ARIA2_METADATA/transfer-plan.json"
-elif [[ $CASE != normal ]]; then
+elif [[ $CASE != normal && $CASE != cancel-owned ]]; then
     mv -- "$YTDLP_BATCH_FILE_TMP" "$PWD/original"
     mv -- "$PWD/neighbour" "$YTDLP_BATCH_FILE_TMP"
 fi
 printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
 [[ $CASE != cleanup && $CASE != replay ]] || exit 42
-run_supervised_ytdlp() { printf 'returned\n'; DOWNLOAD_STATUS=$TRANSFER; }
+inject_second_signal() {
+    if [[ $BASH_COMMAND == remove_owned_url_batch && $SIGNAL_REGISTRATION_ACTIVE == true ]]; then
+        trap - DEBUG
+        request_shutdown TERM 143
+        printf 'TERM during removal %s %s\n' "$REGISTRATION_ESCALATION_REQUESTED" "${DEFERRED_SIGNAL_STATUS:-none}"
+    fi
+}
+run_supervised_ytdlp() {
+    printf 'returned\n'
+    if [[ $CASE == cancel-* ]]; then
+        signal_download_worker() { printf 'worker %s\n' "$1"; }
+        DOWNLOAD_WORKER_PID=$BASHPID
+        request_shutdown HUP 129
+        DOWNLOAD_WORKER_PID=''
+        DOWNLOAD_STATUS=$REQUESTED_EXIT_STATUS
+        set -T
+        trap inject_second_signal DEBUG
+    else
+        DOWNLOAD_STATUS=$TRANSFER
+    fi
+}
 execute_selected_transport
 if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
 '''
-        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'replay'):
+        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'replay',
+                     'cancel-owned', 'cancel-replaced'):
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
+            interrupted = case.startswith('cancel-')
+            owned = case in ('normal', 'cancel-owned')
             with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as work:
                 root = Path(work)
                 for name in ('output', 'runtime', 'registry'):
@@ -1311,9 +1334,16 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                         batch = Path(os.fsdecode(lines[0]))
                         self.assertEqual(batch.parent.parent, root / 'runtime')
                         self.assertTrue(batch.name.startswith('.url-batch.'))
-                        self.assertEqual(lines[1:], [] if case in ('cleanup', 'replay') else [b'returned'])
-                        if case == 'normal':
-                            self.assertEqual((result.returncode, result.stderr), (0, b''))
+                        if interrupted:
+                            self.assertEqual(lines[1:3], [b'returned', b'worker HUP'])
+                            self.assertEqual(result.returncode, 129)
+                            self.assertEqual(lines[3:], [b'TERM during removal true none'])
+                            self.assertIn(b'Download failed with exit code 129.', result.stderr)
+                        else:
+                            self.assertEqual(lines[1:], [] if case in ('cleanup', 'replay') else [b'returned'])
+                        if owned:
+                            if not interrupted:
+                                self.assertEqual((result.returncode, result.stderr), (0, b''))
                             self.assertFalse(os.path.lexists(batch))
                         elif case == 'replay':
                             neighbour = batch.parent / 'transfer-plan.json'
@@ -1325,20 +1355,20 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     self.assertTrue(neighbour.is_file(), (case, result.returncode, result.stderr))
                     self.assertTrue(os.path.samestat(os.fstat(original.fileno()), neighbour.lstat()))
                     self.assertEqual(neighbour.read_bytes(), b'other')
-                    if case not in ('failed', 'normal'):
+                    if case != 'failed' and not owned:
                         for name in ('plan.json', 'cookies.txt', 'transfer-plan.json'):
                             if name == 'transfer-plan.json' and case == 'replay':
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
                     expected_locks = [] if case == 'failed' else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
-                    if case in ('failed', 'normal'):
+                    if case == 'failed' or owned:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case in ('cleanup', 'replay'):
                         self.assertEqual(result.returncode, 42)
                         self.assertIn(b'preserving', result.stderr)
                     else:
-                        self.assertEqual(result.returncode, transfer or 13)
+                        self.assertEqual(result.returncode, 129 if interrupted else transfer or 13)
                         if transfer:
                             self.assertIn(f'Download failed with exit code {transfer}.'.encode(), result.stderr)
                         self.assertIn(b'unable to remove the private yt-dlp URL batch file.', result.stderr)
