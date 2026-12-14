@@ -450,7 +450,10 @@ request selects escalation while retaining the first requested status.
 GUI, engine and runtime entry points verify usable pidfd, WNOWAIT and procfs
 operations on a disposable private child before admitting media work. The check
 actually stops, continues, kills and reaps that child; API names alone are not
-sufficient. Unavailable capabilities cause status 69. Failure after admission
+sufficient. Unavailable capabilities cause status 69. The supervisor's
+bounded diagnostic is best effort on stderr only. An absent, closed or
+broken diagnostic stream must preserve that status and leave stdout alone.
+Failure after admission
 never grants cleanup permission. A zombie thread leader remains active while
 any sibling thread can still use resources.
 

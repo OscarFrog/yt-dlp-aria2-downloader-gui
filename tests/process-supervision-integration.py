@@ -4981,6 +4981,39 @@ thread.join()
                                      'Error: required Linux process supervision capabilities are unavailable. '
                                      f'cause={kind} errno={number}\n')
 
+        # Inspect the final process status, including Python's shutdown flush.
+        program = r'''import errno, importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('supervisor', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+def deny():
+    os.write(1, b'entered\n')
+    raise PermissionError(errno.EACCES, 'synthetic-private')
+module.check_capabilities = deny
+if sys.argv[2] == 'missing':
+    sys.stderr = None
+elif sys.argv[2] == 'closed':
+    sys.stderr.close()
+sys.exit(module.supervise(['unused-command'], 1, .1))
+'''
+        for sink in ('normal', 'missing', 'closed', 'broken'):
+            with self.subTest(stderr=sink), fixture_pipes() as (open_pipe, close_fd):
+                stderr = subprocess.PIPE
+                if sink == 'broken':
+                    reader, stderr = open_pipe()
+                    close_fd(reader)
+                result = subprocess.run(
+                    [sys.executable, '-IB', '-c', program, str(PROJECT / 'private-process-supervisor.py'), sink],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, timeout=4, check=False)
+                self.assertEqual(result.stdout, b'entered\n')
+                self.assertEqual(result.returncode, 69)
+                if sink == 'normal':
+                    self.assertEqual(result.stderr,
+                                     b'Error: required Linux process supervision capabilities are unavailable. '
+                                     b'cause=PermissionError errno=13\n')
+                else:
+                    self.assertEqual(result.stderr, None if sink == 'broken' else b'')
+
     def test_waitid_failure_after_admission_keeps_consumer_supervised(self):
         child = self.child(slow=True)
         wrapper = self.root / 'waitid-denied.py'

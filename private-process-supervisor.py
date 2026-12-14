@@ -208,8 +208,20 @@ def report_capability_error(error: Exception) -> None:
     number = getattr(error, 'errno', None)
     if type(number) is not int or not 1 <= number <= 4095:
         number = 'none'
-    print('Error: required Linux process supervision capabilities are unavailable. '
-          f'cause={kind} errno={number}', file=sys.stderr)
+    stream = sys.stderr
+    if stream is None:
+        return
+    message = ('Error: required Linux process supervision capabilities are unavailable. '
+               f'cause={kind} errno={number}\n')
+    try:
+        if stream is sys.__stderr__:
+            # A buffered write to a broken pipe can turn status 69 into 120
+            # when Python retries the flush during interpreter shutdown.
+            os.write(stream.fileno(), message.encode('ascii'))
+        else:
+            stream.write(message)
+    except (OSError, ValueError):
+        return
 
 
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:

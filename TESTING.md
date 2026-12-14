@@ -3854,6 +3854,10 @@ and refuse both assignment and identity confirmation from that prefix.
 Refusal diagnostics retain status 69 and expose only a bounded category/errno;
 injected private exception messages, filenames and custom type names must remain
 absent from both the capability CLI and timed-command boundary.
+Observe an injected refusal in a separate interpreter with ordinary,
+missing, closed and broken stderr. Require the exact injection marker alone
+on stdout and status 69 after shutdown in all four cases. Only the working
+stream should deliver the bounded diagnostic.
 Missing APIs, kernel
 support or permissions cause status 69 before media activity. Revocation
 following admission preserves protection; it is not a successful shutdown.
