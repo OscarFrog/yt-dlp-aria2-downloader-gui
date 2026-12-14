@@ -4214,10 +4214,21 @@ the consumer's open resource and both live pidfds. A refused post-signal STAT
 for either process remains the test error even if releasing the fixture then
 lets the launcher collect its child normally.
 
-Before opening a sampled leader's cmdline, the observer polls the pidfd bound
-to that group's generation. A terminal event at this point increments
-`argv_exit_gaps` by one and leaves the sample without an argv observation. A running
-group still requires the read even when the sampled leader has PF_EXITING set.
+For a cgroup trial the observer reads the leader's arguments for privacy
+immediately after the first live pidfd check, through the procfs directory
+already bound to that generation. This read has no engine query. Only a
+nonempty read through EOF with a successful close can cover the current
+sample if the same pidfd confirms termination during the leader stat.
+No earlier sample supplies coverage. An empty read, disappearance or HUP
+alone cannot establish what the command line contained.
+
+A live group still requires the ordinary post-stat read after the pidfd
+recheck, even with PF_EXITING set. A zombie leader with live siblings
+still requires the authenticated thread path. Only that ordinary read
+can establish an engine match. A missed required read on authenticated
+exit increments `argv_exit_gaps`. A read error remains a refusal even
+after a successful early observation. Positive URL detections from either
+read persist. An error before stat carries no sampled state or flags.
 The environment-marker lookup retains its own admission path.
 
 A successful cmdline open can be followed by ESRCH on the first read or after
