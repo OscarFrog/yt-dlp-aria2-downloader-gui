@@ -14,6 +14,8 @@ readonly PROJECT_DIR
 readonly RUNTIME_MANAGER="${PROJECT_DIR}/runtime-manager.sh"
 # shellcheck disable=SC1090 # Resolve the shared library from the repository root.
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck disable=SC1090 # Compare registry records with the shared byte-exact receipt assertion.
+source "${PROJECT_DIR}/tests/lib/mock-common.sh"
 
 TEST_ROOT=''
 HOLDER_PID=''
@@ -660,7 +662,7 @@ EOF_CHMOD_RACE
 test_xdg_data_home_hardening() {
     local canonical_data_home="${TEST_ROOT}/canonical-data"
     local dotdot_parent="${TEST_ROOT}/dotdot-parent"
-    local recorded_data_home=''
+    local registry_marker="${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1"
     local shared_data_home="${TEST_ROOT}/shared-data"
     local symlink_data_home="${TEST_ROOT}/symlink-xdg"
     local symlink_target="${TEST_ROOT}/symlink-xdg-target"
@@ -671,11 +673,7 @@ test_xdg_data_home_hardening() {
         XDG_DATA_HOME="${dotdot_parent}/../canonical-data" \
         "${RUNTIME_MANAGER}" path yt-dlp >/dev/null 2>&1 || status=$?
     [[ ${status} == 1 ]] || fail "canonical dotdot path returned ${status}, expected 1"
-    IFS= read -r recorded_data_home \
-        <"${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1" \
-        || fail 'canonical XDG data-home marker is missing'
-    assert_equals "${canonical_data_home}" "${recorded_data_home}" \
-        'dotdot XDG data home was not recorded canonically'
+    assert_mock_receipt "${registry_marker}" "${canonical_data_home}" 'dotdot XDG registry marker'
 
     mkdir -p -- "${shared_data_home}"
     chmod 0777 -- "${shared_data_home}"
@@ -696,11 +694,7 @@ test_xdg_data_home_hardening() {
         || fail "canonical symlinked XDG data home returned ${status}, expected 1"
     [[ -d ${symlink_target}/yt-dlp-aria2-downloader/runtime ]] \
         || fail 'symlinked XDG data home was not anchored at its physical target'
-    IFS= read -r recorded_data_home \
-        <"${HOME_DIR}/.local/share/yt-dlp-aria2-downloader/.package-runtime-data-home-v1" \
-        || fail 'physical XDG data-home marker is missing'
-    assert_equals "${symlink_target}" "${recorded_data_home}" \
-        'symlinked XDG data home was not recorded by its physical path'
+    assert_mock_receipt "${registry_marker}" "${symlink_target}" 'symlinked XDG registry marker'
 }
 
 # These fixtures emit ASCII. Count the complete stream, including its trailing newlines.
@@ -1007,8 +1001,8 @@ test_fresh_runtime_bootstrap() {
     local fresh_runtime_root="${fresh_data_home}/yt-dlp-aria2-downloader/runtime"
     local fresh_ytdlp_root="${fresh_runtime_root}/yt-dlp"
     local fresh_deno_root="${fresh_runtime_root}/deno"
-    local attestation=''
-    local expected_attestation=''
+    local attestation="${TEST_ROOT}/fresh-bootstrap.stdout"
+    local expected_attestation="${TEST_ROOT}/fresh-bootstrap.expected"
 
     # A completely empty managed-runtime tree must bootstrap both components.
     # This exercises the bootstrap paths, not only already-installed updates.
@@ -1018,17 +1012,18 @@ test_fresh_runtime_bootstrap() {
     : >"${YTDLP_EXEC_PATH_LOG}"
     rm -f -- "${FD_LEAK_MARKER}" "${NETWORK_MARKER}" "${YTDLP_NETWORK_MARKER}"
 
-    attestation=$(
-        "${runtime_env[@]}" \
-            XDG_DATA_HOME="${fresh_data_home}" \
-            "${RUNTIME_MANAGER}" prepare update
-    )
-    printf -v expected_attestation \
-        'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
+    "${runtime_env[@]}" XDG_DATA_HOME="${fresh_data_home}" \
+        "${RUNTIME_MANAGER}" prepare update >"${attestation}"
+    printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5\n' \
         "${fresh_ytdlp_root}/2026.07.04/${YTDLP_ASSET}" \
-        "${fresh_deno_root}/2.9.5/deno"
-    assert_equals "${expected_attestation}" "${attestation}" \
-        'fresh bootstrap emits only the engine runtime attestation on stdout'
+        "${fresh_deno_root}/2.9.5/deno" >"${expected_attestation}" \
+        || test_error 'Cannot prepare the expected fresh bootstrap attestation.'
+    cmp -s -- "${expected_attestation}" "${attestation}" || {
+        case $? in
+            1) fail 'fresh bootstrap runtime attestation differs from the five expected records' ;;
+            *) test_error 'Cannot compare the fresh bootstrap runtime attestation.' ;;
+        esac
+    }
 
     assert_link_target \
         "${fresh_ytdlp_root}/current" \
@@ -1372,6 +1367,14 @@ test_rollback_candidate_admission() {
     done
 }
 
+assert_activation_journal_cleared() {
+    (($# == 2)) || test_error 'Expected a runtime component root and a journal assertion label.'
+    local root=$1 label=$2
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] \
+        || test_error 'Cannot inspect the runtime component root for an activation journal.'
+    [[ ! -e ${root}/.activation-journal && ! -L ${root}/.activation-journal ]] || fail "${label}"
+}
+
 test_structurally_missing_active_recovery() {
     local component scenario previous_state data_home root asset current previous
     local expected before after
@@ -1418,7 +1421,7 @@ test_structurally_missing_active_recovery() {
                 assert_link_target "${root}/current" "${expected}" 'structural recovery did not activate a usable runtime'
                 MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                     "${RUNTIME_MANAGER}" prepare require >/dev/null
-                [[ ! -e ${root}/.activation-journal ]] || fail 'structural recovery left an activation journal'
+                assert_activation_journal_cleared "${root}" 'structural recovery left an activation journal'
                 after=$(sha256sum -- "${root}/${previous}/${asset}")
                 assert_equals "${before}" "${after}" 'structural recovery changed the previous executable'
             done
@@ -1479,11 +1482,13 @@ activate_version "${root}" "${version}" || exit 1
 exit 99
 SH_ACTIVATION_SIGNAL
                 assert_equals 143 "${status}" "${component} activation interrupted ${phase}"
-                [[ -f ${root}/.activation-journal ]] || fail 'interrupted activation did not retain its journal'
+                [[ -f ${root}/.activation-journal && ! -L ${root}/.activation-journal ]] \
+                    || fail 'interrupted activation did not retain its journal'
                 # Replay the existing three-field journal without probing or
                 # network access, then exercise the public recovery entrypoint.
                 bash -c 'source "$1"; recover_activation_transaction "$2"' \
                     bash "${source_copy}" "${root}"
+                assert_activation_journal_cleared "${root}" 'direct activation replay retained its journal'
                 if [[ ${previous_state} == valid ]]; then
                     assert_link_target "${root}/previous" "${previous}" 'journal lost the usable previous target'
                     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
@@ -1496,7 +1501,7 @@ SH_ACTIVATION_SIGNAL
                 fi
                 MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                     "${RUNTIME_MANAGER}" prepare require >/dev/null
-                [[ ! -e ${root}/.activation-journal ]] || fail 'activation recovery retained its completed journal'
+                assert_activation_journal_cleared "${root}" 'activation recovery retained its completed journal'
             done
         done
     done
@@ -1759,7 +1764,7 @@ test_activation_journal_recovery() {
     ln -s 2026.03.17 "${ytdlp_root}/previous"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null
     assert_link_target "${ytdlp_root}/previous" 2026.08.20.123456 'committed journal recovery failed'
-    [[ ! -e ${ytdlp_root}/.activation-journal ]] || fail 'committed journal was not cleared'
+    assert_activation_journal_cleared "${ytdlp_root}" 'committed journal was not cleared'
 
     rm -f -- "${ytdlp_root}/current" "${ytdlp_root}/previous"
     ln -s 2026.08.20.123456 "${ytdlp_root}/current"
@@ -1767,6 +1772,7 @@ test_activation_journal_recovery() {
     printf 'old=2026.08.20.123456\nprevious=2026.03.17\nnew=2026.07.04\n' >"${ytdlp_root}/.activation-journal"
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" "${RUNTIME_MANAGER}" ensure >/dev/null
     assert_link_target "${ytdlp_root}/previous" 2026.03.17 'aborted journal recovery failed'
+    assert_activation_journal_cleared "${ytdlp_root}" 'aborted journal was not cleared'
 }
 
 test_runtime_lock_hardening() {

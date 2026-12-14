@@ -20,7 +20,7 @@ declare -g \
 # invocation remains under the entry point's options, traps and group dispatch.
 
 test_mock_gui_aria_progress() {
-    local aria_unknown_capture gui_aria2_arguments_text gui_url_seen_log
+    local aria_unknown_capture gui_url_seen_log
     local trimmed_gui_url post_argument status=0
     local -a gui_arguments gui_aria2_arguments
 
@@ -94,6 +94,7 @@ PY_GUI_FAILURE
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     gui_aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" gui_aria2_arguments
+    assert_no_http_url_in_argv "${gui_aria2_arguments[@]}"
 
     assert_array_contains_prefix gui_aria2_arguments '--input-file=' \
         'GUI private aria2 input-file argument'
@@ -106,19 +107,9 @@ PY_GUI_FAILURE
     assert_array_contains gui_aria2_arguments '--stderr=false' \
         'GUI aria2 progress remains on stdout'
 
-    gui_aria2_arguments_text=$(printf '%s\n' "${gui_aria2_arguments[@]}")
-    assert_text_not_contains "${gui_aria2_arguments_text}" 'http://' \
-        'GUI aria2 argv contains no HTTP URL'
-    assert_text_not_contains "${gui_aria2_arguments_text}" 'https://' \
-        'GUI aria2 argv contains no HTTPS URL'
     # The mock stores the last POST argv. Its receipt must be exactly one complete record.
-    cmp -s -- "${MOCK_POST_CALL_LOG}" - <<<'call' || {
-        status=$?
-        if ((status == 1)); then
-            fail 'GUI records one yt-dlp POST invocation'
-        fi
-        test_error "Cannot inspect the yt-dlp POST call receipt (cmp status ${status})."
-    }
+    assert_file_text_lf "${MOCK_POST_CALL_LOG}" 'call' \
+        'GUI records one yt-dlp POST invocation' 'Cannot inspect the yt-dlp POST call receipt'
     assert_array_contains gui_arguments '--load-info-json' 'GUI records the yt-dlp POST arguments'
     for post_argument in "${gui_arguments[@]}"; do
         if _text_contains_literal "${post_argument}" "${trimmed_gui_url}"; then
@@ -169,12 +160,15 @@ source "${MOCK_PROFILE_ENGINE_SOURCE:?}"
 parse_arguments "$@"
 resolve_requested_url
 validate_mode_selection
-printf '%s\0' "$@" >"${MOCK_PROFILE_ENGINE_ARGUMENTS:?}"
+# A probe or writer can emit the expected bytes and still fail, even with 73.
+printf '%s\0' "$@" >"${MOCK_PROFILE_ENGINE_ARGUMENTS:?}" || exit 74
+profile_file_mode=$(LC_ALL=C stat -c '%a' -- "${URL_FILE}") || exit 74
+profile_session_mode=$(LC_ALL=C stat -c '%a' -- "${URL_FILE%/*}") || exit 74
 printf '%s\0' "${URL}" "${IS_YOUTUBE_URL}" "${MODE}" "${OUTPUT_DIR}" \
     "${MACHINE_PROGRESS}" "${YOUTUBE_HLS_FIREFOX}" "${URL_FILE}" \
     "${RESULT_FILE}" "${YTDLP_ARIA2_SUPERVISED_SESSION:-}" \
-    "$(stat -c '%a' -- "${URL_FILE}")" "$(stat -c '%a' -- "${URL_FILE%/*}")" \
-    >"${MOCK_PROFILE_ENGINE_ACKNOWLEDGEMENT:?}"
+    "${profile_file_mode}" "${profile_session_mode}" \
+    >"${MOCK_PROFILE_ENGINE_ACKNOWLEDGEMENT:?}" || exit 74
 # A dedicated nonzero status proves the GUI reaped this deliberate pre-PLAN
 # stop without inventing a successful media publication or invoking transport.
 exit 73
@@ -320,29 +314,48 @@ test_mock_gui_progress_completion() {
     local renamed_gui
     local -a completion_error_logs=() completion_timeout_logs=()
 
-    # Regression guard: post-processing progress must never regress.
+    # The mock waits for the extraction label before replaying a download
+    # sample. Check the replay itself and the entire visible interval to 100.
+    require_test_command tee
     prepare_argument_log 'gui-late-progress'
     late_progress_capture="${TEST_ROOT}/gui-progress-late.txt"
+    rm -f -- "${late_progress_capture}" "${late_progress_capture}.late-event"
     MOCK_LATE_PROGRESS=1 \
         MOCK_PROGRESS_CAPTURE="${late_progress_capture}" \
         "${GUI_UNDER_TEST}"
-    progress_check_status=0
-    awk '
-        $0 == "99" { finalizing_seen = 1; next }
-        finalizing_seen && $0 ~ /^[0-9]+$/ && ($0 + 0) < 99 {
-            regression_seen = 1
+    assert_readable_file "${late_progress_capture}.late-event" 'late event capture'
+    assert_file_text_lf "${late_progress_capture}.late-event" \
+        'YTDLP_PROGRESS|downloading| 12.0%|512.00KiB/s|00:09' \
+        'Unexpected or incomplete late event.' 'Cannot inspect the late event'
+    progress_check_status=$(LC_ALL=C awk '
+        /^(0|[1-9][0-9]?|100)$/ {
+            if (started && $0 + 0 < previous) regressed = 1
+            previous = $0 + 0
+            if (started && previous == 99) verified = 1
+            next
         }
+        $0 == "# Extracting the native audio track..." {
+            if (previous >= 92 && previous <= 98) started = 1
+            else invalid_start = 1
+        }
+        !/^# / { malformed = 1 }
         END {
-            if (!finalizing_seen) exit 2
-            if (regression_seen) exit 1
-            exit 0
+            if (malformed) print "malformed"
+            else if (!started || invalid_start) print "missing"
+            else if (regressed) print "regressed"
+            else if (!verified) print "unverified"
+            else if (previous != 100) print "incomplete"
+            else print "complete"
         }
-    ' "${late_progress_capture}" || progress_check_status=$?
+    ' "${late_progress_capture}") || test_error 'Cannot read the GUI progress capture.'
     case ${progress_check_status} in
-        0) ;;
-        1) fail 'Progress regressed after post-processing started.' ;;
-        2) fail 'Post-processing progress value 99 was never emitted.' ;;
-        *) fail "Unexpected progress-check status: ${progress_check_status}" ;;
+        complete) ;;
+        malformed) fail 'GUI progress contains a malformed sample.' ;;
+        missing) fail 'Missing or misplaced post-processing marker.' ;;
+        regressed) fail 'Progress regressed after post-processing started.' ;;
+        unverified) fail 'Post-processing progress value 99 was never emitted.' ;;
+        incomplete) fail 'GUI progress did not finish at 100.' ;;
+        *) test_error 'Unexpected progress-check response.' ;;
     esac
 
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
@@ -464,15 +477,46 @@ test_mock_gui_progress_completion() {
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The chooser returns OUTPUT_DIR regardless of what the GUI preselected.
+# Check the incoming folder separately from the settings written on success.
+assert_gui_config_choice() {
+    (($# == 4)) || test_error 'Expected scenario, configuration file, initial folder and profile.'
+    local scenario=$1 config_file=$2 expected_folder=$3 expected_profile=$4
+    local capture="${TEST_ROOT}/${scenario}-chooser.bin"
+    local argument
+    local -a arguments=() folders=()
+
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+    prepare_argument_log "${scenario}"
+    : >"${capture}"
+    MOCK_FILE_SELECTION_ARGS_LOG="${capture}" MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
+    read_arguments "${capture}" arguments
+    for argument in "${arguments[@]}"; do
+        if [[ ${argument} == --filename=* ]]; then
+            folders+=("${argument#--filename=}")
+        fi
+    done
+    assert_equals 1 "${#folders[@]}" "${scenario} initial folder count"
+    assert_equals "${expected_folder%/}/" "${folders[0]}" "${scenario} initial folder"
+
+    # The input may already contain the expected profile even if saving failed.
+    [[ -f ${config_file} && ! -L ${config_file} ]] \
+        || fail "${scenario}: saved settings are not a regular file."
+    assert_file_text_lf "${config_file}" "output_dir=${OUTPUT_DIR}"$'\n'"profile=${expected_profile}" \
+        "${scenario}: saved settings do not match the selected folder and profile." \
+        "${scenario}: cannot compare saved settings"
+}
+
 test_mock_gui_config_recovery() {
     local config_file config_line_count config_padding_bytes config_prefix_bytes
     local config_profile_suffix=$'\nprofile=audio\n'
     local config_size line_number
+    local remembered_dir="${TEST_ROOT}/remembered folder %"
     local special_file_timeout_seconds=10
 
     # Scenario group: legacy and malformed configuration recovery.
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
-    mkdir -p -- "${config_file%/*}"
+    mkdir -p -- "${config_file%/*}" "${remembered_dir}"
     cat >"${config_file}" <<EOF_OLD_CONFIG
 output_dir=${OUTPUT_DIR}
 profile=audio-mp3
@@ -493,20 +537,14 @@ EOF_BAD_CONFIG
     assert_file_has_line "${config_file}" 'profile=video' \
         'malformed configuration falls back to video'
 
-    printf 'output_dir=%s\nprofile=audio' "${OUTPUT_DIR}" >"${config_file}"
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-without-final-newline'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration final line without newline is loaded'
+    printf 'output_dir=%s\nprofile=audio' "${remembered_dir}" >"${config_file}"
+    assert_gui_config_choice 'config-without-final-newline' "${config_file}" \
+        "${remembered_dir}" audio
 
     printf 'output_dir=%s\r\nprofile=audio\r\n' \
-        "${OUTPUT_DIR}" >"${config_file}"
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-crlf'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'CRLF configuration values are normalized when loaded'
+        "${remembered_dir}" >"${config_file}"
+    assert_gui_config_choice 'config-crlf' "${config_file}" \
+        "${remembered_dir}" audio
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     mkfifo -- "${config_file}"
@@ -534,7 +572,7 @@ EOF_BAD_CONFIG
     assert_file_has_line "${config_file}" 'profile=video' \
         'configuration device symlink falls back to the default profile'
 
-    printf 'output_dir=%s\npadding=' "${OUTPUT_DIR}" >"${config_file}"
+    printf 'output_dir=%s\npadding=' "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")
     config_padding_bytes=$((65536 - config_prefix_bytes - \
         ${#config_profile_suffix}))
@@ -545,14 +583,11 @@ EOF_BAD_CONFIG
     config_size=$(stat -c '%s' -- "${config_file}")
     assert_equals '65536' "${config_size}" \
         'configuration byte-limit fixture size'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-byte-limit'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration at the byte limit is loaded'
+    assert_gui_config_choice 'config-byte-limit' "${config_file}" \
+        "${remembered_dir}" audio
 
     printf 'output_dir=%s\nprofile=audio\npadding=' \
-        "${OUTPUT_DIR}" >"${config_file}"
+        "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")
     config_padding_bytes=$((65537 - config_prefix_bytes))
     # shellcheck disable=SC2312 # The mock entry point enables pipefail for the complete fixture write.
@@ -561,14 +596,11 @@ EOF_BAD_CONFIG
     config_size=$(stat -c '%s' -- "${config_file}")
     assert_equals '65537' "${config_size}" \
         'oversized configuration fixture size'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-oversized-fallback'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'oversized configuration falls back atomically'
+    assert_gui_config_choice 'config-oversized-fallback' "${config_file}" \
+        "${HOME}" video
 
     {
-        printf 'output_dir=%s\n' "${OUTPUT_DIR}"
+        printf 'output_dir=%s\n' "${remembered_dir}"
         for ((line_number = 1; line_number <= 126; line_number++)); do
             printf 'future_%03d=value\n' "${line_number}"
         done
@@ -577,14 +609,11 @@ EOF_BAD_CONFIG
     config_line_count=$(wc -l <"${config_file}")
     assert_equals '128' "${config_line_count}" \
         'configuration line-limit fixture count'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-line-limit'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=audio' \
-        'configuration at the line limit is loaded'
+    assert_gui_config_choice 'config-line-limit' "${config_file}" \
+        "${remembered_dir}" audio
 
     {
-        printf 'output_dir=%s\nprofile=audio\n' "${OUTPUT_DIR}"
+        printf 'output_dir=%s\nprofile=audio\n' "${remembered_dir}"
         for ((line_number = 1; line_number <= 127; line_number++)); do
             printf 'future_%03d=value\n' "${line_number}"
         done
@@ -592,11 +621,8 @@ EOF_BAD_CONFIG
     config_line_count=$(wc -l <"${config_file}")
     assert_equals '129' "${config_line_count}" \
         'overlong configuration fixture count'
-    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
-    prepare_argument_log 'config-overlong-fallback'
-    MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'overlong configuration falls back atomically'
+    assert_gui_config_choice 'config-overlong-fallback' "${config_file}" \
+        "${HOME}" video
 
     test_mock_gui_relative_xdg_fallback
 }
@@ -736,8 +762,11 @@ test_mock_gui_file_selection() {
             *) ;;
         esac
     done
-    [[ -n ${oversized_diagnostic} && ! -e ${oversized_diagnostic} ]] \
+    [[ -n ${oversized_diagnostic} && ! -e ${oversized_diagnostic} && ! -L ${oversized_diagnostic} ]] \
         || fail 'The oversized private Zenity diagnostic was not removed.'
+    # The viewer has finished. stat measures a link itself, but grep follows it.
+    [[ -f ${oversized_capture} && ! -L ${oversized_capture} && -r ${oversized_capture} ]] \
+        || test_error 'Oversized Zenity diagnostic: expected a regular capture.'
     oversized_size=$(stat -c '%s' -- "${oversized_capture}") \
         || fail 'Unable to inspect the bounded Zenity diagnostic.'
     ((oversized_size > 0 && oversized_size <= 65536)) \
@@ -844,14 +873,31 @@ EOF_PRUNE_METADATA
 # The engine may summarize external stderr, but a failed GUI run must retain
 # both that controlled diagnostic and its local phase/status context.
 assert_gui_ytdlp_failure_log() {
-    local retained_log=$1
-    assert_file_contains "${retained_log}" \
-        '[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.' \
-        'retained failure log keeps a useful controlled yt-dlp diagnostic'
-    assert_file_contains "${retained_log}" '[ENGINE_DOWNLOAD]' \
-        'retained failure log keeps the local failure phase'
-    assert_file_contains "${retained_log}" 'Download failed with exit code 7.' \
-        'retained failure log keeps the exact producer status'
+    (($# == 5)) || test_error 'Expected receipt, retained log, question, progress and command output.'
+    python3 -I -B - "$@" <<'PY_GUI_DIAGNOSTICS'
+from pathlib import Path
+import sys
+
+receipt, retained, question, progress, output = map(Path, sys.argv[1:])
+if receipt.is_symlink() or not receipt.is_file() or receipt.read_bytes() != b'read\n':
+    raise SystemExit('FAIL: missing or invalid GUI private input receipt')
+log = retained.read_bytes()
+for data in (log, question.read_bytes(), progress.read_bytes(), output.read_bytes()):
+    if b'gui_private_' in data.lower():
+        raise SystemExit('FAIL: private diagnostic output')
+lines = log.split(b'\n')
+if (not any(line.startswith(b'[ENGINE_DOWNLOAD] ') for line in lines)
+        or b'Download failed with exit code 7.' not in lines):
+    raise SystemExit('FAIL: missing GUI failure phase or status')
+generic = b'[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.'
+unsupported = b'[YTDLP_UNSUPPORTED_URL] yt-dlp reported an unsupported URL.'
+http = b'[YTDLP_HTTP_ERROR] yt-dlp reported an HTTP error (code 403).'
+records = [line for line in lines if b'[YTDLP_' in line]
+if not records:
+    raise SystemExit('FAIL: missing controlled yt-dlp diagnostic')
+if records != [generic, unsupported, http, generic]:
+    raise SystemExit('FAIL: unexpected diagnostic sequence')
+PY_GUI_DIAGNOSTICS
 }
 
 # Exercise both error-dialog choices and a filter mutation which drains its
@@ -860,8 +906,9 @@ assert_gui_ytdlp_failure_log() {
 qualify_gui_ytdlp_failure_diagnostics() {
     local action question_status drop_diagnostic state_dir log_dir retained_log
     local question_log viewer_log viewer_capture info_log progress_capture
-    local secret log_owner argument viewer_filename_count comparison_status
-    local -a retained_logs viewer_arguments
+    local log_owner argument viewer_filename_count comparison_status
+    local receipt command_output gui_status
+    local -a retained_logs viewer_arguments evidence
     for action in close view silent-filter; do
         question_status=1
         drop_diagnostic=0
@@ -875,10 +922,14 @@ qualify_gui_ytdlp_failure_diagnostics() {
         info_log="${TEST_ROOT}/ytdlp-${action}-info.bin"
         progress_capture="${TEST_ROOT}/ytdlp-${action}-progress.txt"
         prepare_argument_log "failed-download-${action}"
-        assert_status 7 "failed GUI download status survives ${action}" \
-            env XDG_STATE_HOME="${state_dir}" \
+        rm -f -- "${info_log}" "${viewer_log}" "${viewer_capture}"
+        receipt="${TEST_ROOT}/ytdlp-${action}-input"
+        command_output="${TEST_ROOT}/ytdlp-${action}-output"
+        [[ ! -e ${receipt} && ! -L ${receipt} ]] || test_error 'Stale GUI diagnostic receipt.'
+        gui_status=0
+        env XDG_STATE_HOME="${state_dir}" \
             MOCK_PLAN_PROTOCOL='m3u8_native' MOCK_YTDLP_EXIT_STATUS=7 \
-            MOCK_PRIVATE_YTDLP_DIAGNOSTIC=1 \
+            MOCK_PRIVATE_YTDLP_DIAGNOSTIC=1 MOCK_GUI_INPUT_RECEIPT="${receipt}" \
             MOCK_YTDLP_DIAGNOSTIC_DROP="${drop_diagnostic}" \
             MOCK_QUESTION_ARGS_LOG="${question_log}" \
             MOCK_QUESTION_STATUS="${question_status}" \
@@ -886,12 +937,12 @@ qualify_gui_ytdlp_failure_diagnostics() {
             MOCK_TEXT_INFO_CONTENT_CAPTURE="${viewer_capture}" \
             MOCK_INFO_ARGS_LOG="${info_log}" \
             MOCK_PROGRESS_CAPTURE="${progress_capture}" \
-            "${GUI_UNDER_TEST}"
-        assert_diagnostic_question "${question_log}" \
-            'The download failed with status 7.' "downloader-failure ${action}"
+            "${GUI_UNDER_TEST}" >"${command_output}" 2>&1 || gui_status=$?
+        assert_equals 7 "${gui_status}" "failed GUI download status survives ${action}"
         assert_file_not_contains "${question_log}" 'The download is complete.' \
             'failed GUI download never offers successful completion'
-        [[ ! -s ${info_log} ]] || fail 'Failed download displayed a success info dialog.'
+        assert_mock_result_absent "${info_log}" \
+            'Failed download displayed a success info dialog.'
         assert_file_not_contains "${progress_capture}" '# Completed' \
             'failed GUI download never reports completed progress'
         shopt -s nullglob
@@ -912,23 +963,17 @@ qualify_gui_ytdlp_failure_diagnostics() {
         assert_file_not_contains "${retained_log}" 'Download completed successfully.' \
             'retained failure log never claims successful completion'
         assert_no_retained_log_staging "${log_dir}" "downloader-failure ${action}"
-        for secret in GUI_PRIVATE_GENERIC GUI_PRIVATE_URL GUI_PRIVATE_KEY GUI_PRIVATE_REASON; do
-            assert_file_not_contains "${retained_log}" "${secret}" \
-                'retained failure log excludes private external diagnostics'
-            assert_file_not_contains "${question_log}" "${secret}" \
-                'failure dialog excludes private external diagnostics'
-            assert_file_not_contains "${progress_capture}" "${secret}" \
-                'progress excludes private external diagnostics'
-        done
+        evidence=("${receipt}" "${retained_log}" "${question_log}" "${progress_capture}" "${command_output}")
         if [[ ${action} == silent-filter ]]; then
             assert_status 1 'silent filter mutation fails the useful diagnostic oracle' \
-                assert_gui_ytdlp_failure_log "${retained_log}"
-            assert_text_contains "${ASSERT_OUTPUT}" \
-                'retained failure log keeps a useful controlled yt-dlp diagnostic' \
+                assert_gui_ytdlp_failure_log "${evidence[@]}"
+            assert_equals 'FAIL: missing controlled yt-dlp diagnostic' "${ASSERT_OUTPUT}" \
                 'silent filter is rejected for the intended missing diagnostic'
         else
-            assert_gui_ytdlp_failure_log "${retained_log}"
+            assert_gui_ytdlp_failure_log "${evidence[@]}"
         fi
+        assert_diagnostic_question "${question_log}" \
+            'The download failed with status 7.' "downloader-failure ${action}"
         if [[ ${action} == view ]]; then
             viewer_arguments=()
             read_arguments "${viewer_log}" viewer_arguments
@@ -951,29 +996,100 @@ qualify_gui_ytdlp_failure_diagnostics() {
                 *) test_error 'Cannot compare the viewed contents with the retained failure log.' ;;
             esac
         else
-            [[ ! -s ${viewer_log} && ! -e ${viewer_capture} ]] \
-                || fail 'Close unexpectedly opened the failure log.'
+            assert_mock_result_absent "${viewer_log}" \
+                'Close unexpectedly opened the failure log.'
+            assert_mock_result_absent "${viewer_capture}" \
+                'Close unexpectedly opened the failure log.'
         fi
     done
 }
 
+# The same safe fallback can result from a missing worker log or an earlier
+# I/O error. Require the exact input and the intended rejection phase.
+assert_mock_rejected_payload() {
+    (($# == 2)) || test_error 'Expected GUI bundle and diagnostic payload kind.'
+    local bundle=$1 kind=$2 proof log_dir dialogs published status=0
+    local whitespace=0 bounded=0 expected=0
+    local warning='Warning: the sanitized diagnostic payload has no useful content.'
+    case ${kind} in
+        oversized) ;;
+        whitespace)
+            whitespace=1
+            expected=$'0\nsanitized:1'
+            ;;
+        bounded)
+            bounded=1
+            expected=$'0\nsanitized:0\nbounded:1'
+            warning='Warning: the bounded diagnostic payload has no useful content.'
+            ;;
+        *) test_error 'Unknown diagnostic payload kind.' ;;
+    esac
+
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'rejected-payload.XXXXXXXX') \
+        || test_error 'Cannot isolate GUI retention state.'
+    log_dir="${proof}/yt-dlp-aria2-downloader"
+    : >"${proof}/question"
+    : >"${proof}/viewer"
+    dialogs=$(capture_empty_mock_logs "${proof}/question" "${proof}/viewer") \
+        || test_error 'Cannot prepare rejected-payload dialog logs.'
+    env PATH="${bundle}/probe:${PATH}" \
+        XDG_STATE_HOME="${proof}" MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+        MOCK_WHITESPACE_DIAGNOSTIC="${whitespace}" \
+        MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC="${bounded}" \
+        MOCK_SNAPSHOT_KIND="${kind}" MOCK_SNAPSHOT_RECEIPT="${proof}/input" \
+        MOCK_ERROR_CAPTURE="${proof}/error" \
+        MOCK_QUESTION_ARGS_LOG="${proof}/question" MOCK_TEXT_INFO_ARGS_LOG="${proof}/viewer" \
+        "${GUI_UNDER_TEST}" >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_equals 7 "${status}" "${kind} diagnostic preserves the worker failure"
+    if [[ ! -f ${proof}/input || -L ${proof}/input ]] \
+        || ! cmp -s -- "${proof}/input" - <<<"${expected}"; then
+        test_error "Missing or invalid ${kind} payload receipt or content probe."
+    fi
+    assert_file_has_line "${proof}/stderr" "${warning}" "${kind} diagnostic rejection phase"
+    published=$(count_retained_log_entries "${log_dir}" published) \
+        || test_error 'Cannot count rejected-payload logs.'
+    assert_equals 0 "${published}" "${kind} diagnostic publishes no footer-only log"
+    assert_file_contains "${proof}/error" \
+        $'The download failed with status 7.\n\nA safe diagnostic log could not be prepared.' \
+        "${kind} diagnostic safe fallback"
+    assert_mock_logs_stayed_empty "${dialogs}" "${kind} diagnostic opened an unexpected dialog." \
+        "${proof}/question" "${proof}/viewer"
+    assert_no_retained_log_staging "${log_dir}" "${kind} diagnostic"
+}
+
+# Keep patterns off the command line. Only a completed grep may establish
+# absence (1). A failure setting up its input or output is inconclusive (2).
+search_mock_diagnostics() {
+    (($# >= 3)) && [[ -n $2 ]] || return 2
+    local patterns=$2 status=0
+    local -a options=(-aF)
+    case $1 in
+        files) ;;
+        tree) options+=(-R) ;;
+        *) return 2 ;;
+    esac
+    shift 2
+    { LC_ALL=C grep "${options[@]}" -f - -- "$@" || status=$?; } \
+        <<<"${patterns}" >/dev/null 2>/dev/null || return 2
+    return "${status}"
+}
+
 test_mock_gui_diagnostic_logs() {
-    local boundary_log_found boundary_question_log boundary_text_info_log
+    local boundary_question_log boundary_text_info_log viewer_filenames=0
+    local comparison_status dialog_reference gui_status
+    local snapshot_dir snapshot_output snapshot_receipt snapshot_state
     local final_probe_question_log search_status
     local final_result_bundle final_result_question_log final_result_text_info_log
-    local inconsistent_question_log inconsistent_text_info_log log_dir log_mode
+    local inconsistent_question_log inconsistent_text_info_log
     local inside_case inside_media inside_resolved option
     local -a inside_dialog=() inside_texts=()
     local inconsistent_state log_size logs_after logs_before outside_question_log
     local postprocess_status=0
-    local outside_result_path retained_log runtime_question_log
+    local outside_case outside_fd outside_result_path
+    local runtime_question_log
     local sanitization_error_capture sanitization_question_log
     local sanitization_text_info_log single_line_bundle
-    local single_line_error_capture
-    local single_line_question_log single_line_text_info_log viewed_log
-    local bounded_whitespace_error_capture bounded_whitespace_question_log
-    local bounded_whitespace_text_info_log whitespace_error_capture
-    local whitespace_question_log whitespace_text_info_log
+    local viewed_log
     local -a failed_logs inconsistent_logs viewed_log_arguments
 
     # Scenario group: diagnostic log retention and cleanup.
@@ -993,8 +1109,8 @@ test_mock_gui_diagnostic_logs() {
     assert_diagnostic_question "${inconsistent_question_log}" \
         'The download failed with status 1.' \
         'engine-missing-final-path diagnostic'
-    [[ ! -s ${inconsistent_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the missing-final-path diagnostic log.'
+    assert_mock_result_absent "${inconsistent_text_info_log}" \
+        'Close unexpectedly opened the missing-final-path diagnostic log.'
     logs_after=$(count_retained_log_entries "${inconsistent_state}/yt-dlp-aria2-downloader" published) \
         || return "$?"
     assert_equals '1' "${logs_after}" 'an inconsistent run retains one new log'
@@ -1003,13 +1119,13 @@ test_mock_gui_diagnostic_logs() {
     shopt -u nullglob
     ((${#inconsistent_logs[@]} == 1)) \
         || test_error 'Cannot identify the retained log for the missing-final-path diagnostic.'
-    grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" 2>/dev/null || postprocess_status=$?
+    { LC_ALL=C grep -Fq -- 'YTDLP_POSTPROCESS|processing|' "${inconsistent_logs[0]}" || postprocess_status=$?; } 2>/dev/null \
+        || test_error 'Cannot start the retained diagnostic reader.'
     case ${postprocess_status} in
         0) ;;
         1) fail 'The retained missing-final-path diagnostic lacks the post-processing record.' ;;
         *) test_error 'Cannot inspect the retained missing-final-path diagnostic.' ;;
     esac
-    log_dir="${XDG_STATE_HOME}/yt-dlp-aria2-downloader"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     outside_result_path="${TEST_ROOT}/outside-result.webm"
@@ -1035,19 +1151,38 @@ test_mock_gui_diagnostic_logs() {
 
     qualify_gui_ytdlp_failure_diagnostics
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-boundary-redaction'
-    boundary_question_log="${TEST_ROOT}/boundary-question.bin"
-    boundary_text_info_log="${TEST_ROOT}/boundary-text-info.bin"
-    rm -f -- "${boundary_question_log}" "${boundary_text_info_log}"
-    assert_status 7 'boundary-crossing failed GUI download status is propagated' \
-        env MOCK_PLAN_PROTOCOL='m3u8_native' \
-        MOCK_BOUNDARY_LOG=1 \
+    snapshot_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'boundary-state.XXXXXXXX') \
+        || test_error 'Cannot isolate the boundary snapshot.'
+    snapshot_dir="${snapshot_state}/yt-dlp-aria2-downloader"
+    snapshot_receipt="${snapshot_state}/input"
+    snapshot_output="${snapshot_state}/output"
+    boundary_question_log="${snapshot_state}/question.bin"
+    boundary_text_info_log="${snapshot_state}/viewer.bin"
+    gui_status=0
+    env XDG_STATE_HOME="${snapshot_state}" MOCK_PLAN_PROTOCOL='m3u8_native' \
+        MOCK_BOUNDARY_LOG=1 MOCK_SNAPSHOT_RECEIPT="${snapshot_receipt}" \
         MOCK_YTDLP_EXIT_STATUS=7 \
         MOCK_QUESTION_ARGS_LOG="${boundary_question_log}" \
         MOCK_QUESTION_STATUS=0 \
         MOCK_TEXT_INFO_ARGS_LOG="${boundary_text_info_log}" \
-        "${GUI_UNDER_TEST}"
+        MOCK_TEXT_INFO_CONTENT_CAPTURE="${snapshot_state}/viewed" \
+        "${GUI_UNDER_TEST}" >"${snapshot_output}" 2>&1 || gui_status=$?
+    assert_equals 7 "${gui_status}" 'boundary-crossing failed GUI download status is propagated'
+    # Inspect before an assertion can include the received dialog text in a failure.
+    search_status=0
+    search_mock_diagnostics files $'BOUNDARY_SECRET\nCOMPLETE_SECRET' \
+        "${snapshot_state}/viewed" "${snapshot_output}" \
+        "${boundary_question_log}" "${boundary_text_info_log}" || search_status=$?
+    case ${search_status} in
+        0) fail 'A partial URL or complete URL escaped boundary redaction.' ;;
+        1) ;;
+        *) test_error 'Cannot inspect boundary redaction outputs.' ;;
+    esac
+    if [[ ! -f ${snapshot_receipt} || -L ${snapshot_receipt} ]] \
+        || ! cmp -s -- "${snapshot_receipt}" - <<<'0'; then
+        test_error 'Missing or invalid boundary snapshot receipt.'
+    fi
     assert_diagnostic_question "${boundary_question_log}" \
         'The download failed with status 7.' \
         'boundary-redaction diagnostic'
@@ -1059,58 +1194,40 @@ test_mock_gui_diagnostic_logs() {
     assert_array_contains viewed_log_arguments '--ok-label=Close' \
         'diagnostic viewer Close action'
     viewed_log=''
-    for retained_log in "${viewed_log_arguments[@]}"; do
-        case ${retained_log} in
-            --filename=*) viewed_log=${retained_log#--filename=} ;;
+    for option in "${viewed_log_arguments[@]}"; do
+        case ${option} in
+            --filename=*)
+                ((viewer_filenames += 1))
+                viewed_log=${option#--filename=}
+                ;;
             *) ;;
         esac
     done
-    [[ -n ${viewed_log} ]] \
-        || fail 'The diagnostic viewer did not receive a retained-log filename.'
-    [[ ${viewed_log} == "${log_dir}"/download-*.log ]] \
-        || fail "The diagnostic viewer escaped the private state directory: ${viewed_log}"
-    [[ -f ${viewed_log} && ! -L ${viewed_log} ]] \
-        || fail "The diagnostic viewer did not receive a regular retained log: ${viewed_log}"
-    assert_path_mode "${viewed_log}" 600 \
-        'diagnostic viewer retained-log mode'
+    assert_equals 1 "${viewer_filenames}" 'diagnostic viewer receives exactly one filename'
+    shopt -s nullglob
+    failed_logs=("${snapshot_dir}"/download-*.log)
+    shopt -u nullglob
+    assert_equals 1 "${#failed_logs[@]}" 'a boundary-crossing failure retains one new log'
+    [[ -f ${failed_logs[0]} && ! -L ${failed_logs[0]} ]] \
+        && builtin test "${viewed_log}" = "${failed_logs[0]}" \
+        || fail 'The diagnostic viewer did not receive the current retained log.'
+    assert_path_mode "${viewed_log}" 600 'diagnostic viewer retained-log mode'
+    comparison_status=0
+    cmp -s -- "${viewed_log}" "${snapshot_state}/viewed" || comparison_status=$?
+    case ${comparison_status} in
+        0) ;;
+        1) fail 'The diagnostic viewer received different log bytes.' ;;
+        *) test_error 'Cannot compare the diagnostic viewer capture.' ;;
+    esac
     assert_file_contains "${viewed_log}" 'FINAL_MARKER' \
         'diagnostic viewer opens the current failure log'
     assert_file_contains "${viewed_log}" '[REDACTED_URL]' \
         'diagnostic viewer opens a sanitized log'
-    assert_file_not_contains "${viewed_log}" 'COMPLETE_SECRET' \
-        'diagnostic viewer never opens the raw failure log'
-    assert_retained_log_identity_footer "${viewed_log}" \
-        'truncated retained diagnostic'
-    logs_after=$(count_logs)
-    assert_equals "$((logs_before + 1))" "${logs_after}" \
-        'a boundary-crossing failure retains one new log'
-    shopt -s nullglob
-    failed_logs=("${log_dir}"/download-*.log)
-    shopt -u nullglob
-    boundary_log_found=false
-    for retained_log in "${failed_logs[@]}"; do
-        search_status=0
-        grep -Fq -- 'FINAL_MARKER' "${retained_log}" 2>/dev/null || search_status=$?
-        case ${search_status} in
-            0) ;;
-            1) continue ;;
-            *) test_error 'Cannot inspect a retained log for the boundary-redaction marker.' ;;
-        esac
-        boundary_log_found=true
-        assert_file_not_contains "${retained_log}" 'BOUNDARY_SECRET' \
-            'partial URL at the retained boundary is discarded'
-        assert_file_not_contains "${retained_log}" 'COMPLETE_SECRET' \
-            'complete URL in retained diagnostics is redacted'
-        assert_file_contains "${retained_log}" '[REDACTED_URL]' \
-            'retained boundary fixture contains a URL redaction marker'
-        log_size=$(stat -c '%s' -- "${retained_log}")
-        ((log_size <= 8388608)) \
-            || fail "Retained log exceeds 8 MiB: ${log_size} bytes."
-        log_mode=$(stat -c '%a' -- "${retained_log}")
-        assert_equals '600' "${log_mode}" 'retained boundary log mode'
-    done
-    [[ ${boundary_log_found} == true ]] \
-        || fail 'No retained boundary-redaction log contains the final marker.'
+    assert_retained_log_identity_footer "${viewed_log}" 'truncated retained diagnostic'
+    log_size=$(stat -c '%s' -- "${viewed_log}") || test_error 'Cannot measure retained log.'
+    [[ ${log_size} =~ ^[0123456789]+$ ]] || test_error 'Invalid retained log size.'
+    ((log_size <= 8388608)) || fail 'Retained log exceeds 8 MiB.'
+    assert_no_retained_log_staging "${snapshot_dir}" 'boundary-redaction diagnostic'
 
     single_line_bundle="${TEST_ROOT}/single-line-diagnostic-bundle"
     mkdir -p -- "${single_line_bundle}"
@@ -1150,6 +1267,27 @@ printf '%s' 'OVERSIZED_SINGLE_LINE_END'
 exit 7
 EOF_SINGLE_LINE_ENGINE
     chmod 0755 -- "${single_line_bundle}/download-video.sh"
+    # A missing read and a real no-match share the GUI's safe fallback.
+    # Preserve grep's actual status and record only the phase and code.
+    mkdir -- "${single_line_bundle}/probe"
+    cat >"${single_line_bundle}/probe/grep" <<'EOF_LOG_GREP'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# == 4 && $1 == -q && $2 == '[^[:space:]]' && $3 == -- && ${LC_ALL:-} == C ]]; then
+    case $4 in
+        */log-sanitized.*) phase=sanitized ;;
+        */log-final-payload.*) phase=bounded ;;
+        *) exec /usr/bin/grep "$@" ;;
+    esac
+    status=0
+    /usr/bin/grep "$@" || status=$?
+    (printf '%s:%s\n' "${phase}" "${status}" >>"${MOCK_SNAPSHOT_RECEIPT:?}") || :
+    exit "${status}"
+fi
+exec /usr/bin/grep "$@"
+EOF_LOG_GREP
+    chmod 0755 -- "${single_line_bundle}/probe/grep"
     cat >"${single_line_bundle}/progress-monitor.sh" <<'EOF_SINGLE_LINE_MONITOR'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
@@ -1165,83 +1303,15 @@ sleep 0.2
 exit 0
 EOF_SINGLE_LINE_MONITOR
     chmod 0755 -- "${single_line_bundle}/progress-monitor.sh"
-    logs_before=$(count_logs)
+
     prepare_argument_log 'retained-log-oversized-single-line'
-    single_line_error_capture="${TEST_ROOT}/single-line-error.txt"
-    single_line_question_log="${TEST_ROOT}/single-line-question.bin"
-    single_line_text_info_log="${TEST_ROOT}/single-line-text-info.bin"
-    rm -f -- "${single_line_error_capture}" \
-        "${single_line_question_log}" "${single_line_text_info_log}"
-    assert_status 7 'oversized single-line diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_ERROR_CAPTURE="${single_line_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${single_line_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${single_line_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'oversized single-line diagnostic publishes no footer-only log'
-    assert_file_contains "${single_line_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'oversized single-line safe fallback'
-    [[ ! -s ${single_line_question_log} ]] \
-        || fail 'Oversized single-line diagnostic incorrectly offered View log.'
-    [[ ! -s ${single_line_text_info_log} ]] \
-        || fail 'Oversized single-line diagnostic opened a log viewer.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'oversized single-line diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" oversized
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-whitespace-only'
-    whitespace_error_capture="${TEST_ROOT}/whitespace-error.txt"
-    whitespace_question_log="${TEST_ROOT}/whitespace-question.bin"
-    whitespace_text_info_log="${TEST_ROOT}/whitespace-text-info.bin"
-    rm -f -- "${whitespace_error_capture}" \
-        "${whitespace_question_log}" "${whitespace_text_info_log}"
-    assert_status 7 'whitespace-only diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_WHITESPACE_DIAGNOSTIC=1 \
-        MOCK_ERROR_CAPTURE="${whitespace_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${whitespace_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${whitespace_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'whitespace-only diagnostic publishes no footer-only log'
-    assert_file_contains "${whitespace_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'whitespace-only diagnostic safe fallback'
-    [[ ! -s ${whitespace_question_log} && ! -s ${whitespace_text_info_log} ]] \
-        || fail 'Whitespace-only diagnostic exposed a log-viewing action.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'whitespace-only diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" whitespace
 
-    logs_before=$(count_logs)
     prepare_argument_log 'retained-log-bounded-whitespace-only'
-    bounded_whitespace_error_capture="${TEST_ROOT}/bounded-whitespace-error.txt"
-    bounded_whitespace_question_log="${TEST_ROOT}/bounded-whitespace-question.bin"
-    bounded_whitespace_text_info_log="${TEST_ROOT}/bounded-whitespace-text-info.bin"
-    rm -f -- "${bounded_whitespace_error_capture}" \
-        "${bounded_whitespace_question_log}" \
-        "${bounded_whitespace_text_info_log}"
-    assert_status 7 'bounded whitespace-only diagnostic is not retained' \
-        env MOCK_GUI_REAL="${single_line_bundle}/download-video-gui.sh" \
-        MOCK_BOUNDED_WHITESPACE_DIAGNOSTIC=1 \
-        MOCK_ERROR_CAPTURE="${bounded_whitespace_error_capture}" \
-        MOCK_QUESTION_ARGS_LOG="${bounded_whitespace_question_log}" \
-        MOCK_TEXT_INFO_ARGS_LOG="${bounded_whitespace_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'bounded whitespace-only diagnostic publishes no footer-only log'
-    assert_file_contains "${bounded_whitespace_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
-        'bounded whitespace-only diagnostic safe fallback'
-    [[ ! -s ${bounded_whitespace_question_log} &&
-        ! -s ${bounded_whitespace_text_info_log} ]] \
-        || fail 'Bounded whitespace-only diagnostic exposed a log-viewing action.'
-    assert_no_retained_log_staging "${log_dir}" \
-        'bounded whitespace-only diagnostic'
+    assert_mock_rejected_payload "${single_line_bundle}" bounded
 
     final_result_bundle="${TEST_ROOT}/missing-final-result-bundle"
     mkdir -p -- "${final_result_bundle}"
@@ -1301,23 +1371,32 @@ EOF_MISSING_FINAL_ENGINE
     assert_diagnostic_question "${final_result_question_log}" \
         'final media file could not be confirmed' \
         'GUI final-result validation diagnostic'
-    [[ ! -s ${final_result_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the final-result diagnostic log.'
+    assert_mock_result_absent "${final_result_text_info_log}" \
+        'Close unexpectedly opened the final-result diagnostic log.'
 
-    outside_result_path="${TEST_ROOT}/independent-outside.webm"
+    # A missing result and a path outside the destination share a diagnostic.
+    # Require the engine's exact record before crediting a containment refusal.
+    outside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'outside-result.XXXXXXXX') \
+        || test_error 'Cannot prepare the independent GUI refusal witnesses.'
+    outside_result_path="${outside_case}/independent-outside.webm"
     printf 'foreign independent media\n' >"${outside_result_path}"
-    final_result_question_log="${TEST_ROOT}/independent-outside-result-question.bin"
+    exec {outside_fd}<"${outside_result_path}"
+    final_result_question_log="${outside_case}/question.bin"
     prepare_argument_log 'gui-independent-outside-result'
     assert_status 1 'GUI itself rejects a successful engine outside the destination' \
         env MOCK_GUI_REAL="${final_result_bundle}/download-video-gui.sh" \
         MOCK_FAKE_ENGINE_FINAL="${outside_result_path}" \
-        MOCK_FAKE_ENGINE_READY="${TEST_ROOT}/outside-engine-ready" \
+        MOCK_FAKE_ENGINE_READY="${outside_case}/progress-ready" \
+        MOCK_FAKE_ENGINE_RESULT_RECEIPT="${outside_case}/engine-result" \
         MOCK_QUESTION_ARGS_LOG="${final_result_question_log}" \
-        "${GUI_UNDER_TEST}"
+        "${GUI_UNDER_TEST}" {outside_fd}<&-
+    assert_mock_result_path "${outside_case}/engine-result" "${outside_result_path}" \
+        'the independent engine published the expected outside result'
     assert_diagnostic_question "${final_result_question_log}" \
         'final media file could not be confirmed' 'independent GUI containment refusal'
-    assert_file_has_line "${outside_result_path}" 'foreign independent media' \
+    assert_mock_preserved_media "${outside_result_path}" "${outside_fd}" 'foreign independent media' \
         'GUI preserves the outside media'
+    exec {outside_fd}<&-
     # Use one fresh media name and private receipt directory per invocation.
     inside_case=$(mktemp -d --tmpdir="${TEST_ROOT}" 'inside-result.XXXXXXXX') \
         || test_error 'Cannot prepare the independent GUI success witnesses.'
@@ -1370,43 +1449,54 @@ EOF_MISSING_FINAL_ENGINE
         'The download failed with status 1.' \
         'runtime-preparation diagnostic'
 
-    logs_before=$(count_logs)
     prepare_argument_log 'gui-sanitization-failure'
-    sanitization_error_capture="${TEST_ROOT}/sanitization-failure-error.txt"
-    sanitization_question_log="${TEST_ROOT}/sanitization-failure-question.bin"
-    sanitization_text_info_log="${TEST_ROOT}/sanitization-failure-text-info.bin"
-    rm -f -- "${sanitization_error_capture}" \
-        "${sanitization_question_log}" "${sanitization_text_info_log}"
-    assert_status 7 'failed log sanitization never exposes the live diagnostic' \
-        env MOCK_PLAN_PROTOCOL='m3u8_native' \
+    snapshot_state=$(mktemp -d --tmpdir="${TEST_ROOT}" 'sanitization-state.XXXXXXXX') \
+        || test_error 'Cannot isolate the failed sanitization.'
+    snapshot_dir="${snapshot_state}/yt-dlp-aria2-downloader"
+    snapshot_receipt="${snapshot_state}/input"
+    snapshot_output="${snapshot_state}/output"
+    sanitization_error_capture="${snapshot_state}/error.txt"
+    sanitization_question_log="${snapshot_state}/question.bin"
+    sanitization_text_info_log="${snapshot_state}/viewer.bin"
+    : >"${sanitization_question_log}"
+    : >"${sanitization_text_info_log}"
+    dialog_reference=$(capture_empty_mock_logs "${sanitization_question_log}" "${sanitization_text_info_log}") \
+        || test_error 'Cannot prepare sanitization dialog observations.'
+    gui_status=0
+    env XDG_STATE_HOME="${snapshot_state}" MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=7 \
         MOCK_FAILURE_DIAGNOSTIC_URL=1 \
-        MOCK_SANITIZATION_FAILURE=1 \
+        MOCK_SANITIZATION_FAILURE=1 MOCK_SNAPSHOT_RECEIPT="${snapshot_receipt}" \
         MOCK_ERROR_CAPTURE="${sanitization_error_capture}" \
         MOCK_QUESTION_ARGS_LOG="${sanitization_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${sanitization_text_info_log}" \
-        "${GUI_UNDER_TEST}"
-    logs_after=$(count_logs)
-    assert_equals "${logs_before}" "${logs_after}" \
-        'failed sanitization publishes no retained diagnostic log'
+        "${GUI_UNDER_TEST}" >"${snapshot_output}" 2>&1 || gui_status=$?
+    assert_equals 7 "${gui_status}" 'failed sanitization preserves the worker status'
+    if [[ ! -f ${snapshot_receipt} || -L ${snapshot_receipt} ]] \
+        || ! cmp -s -- "${snapshot_receipt}" - <<<'0:75'; then
+        test_error 'Missing or invalid sanitizer input or failure status.'
+    fi
+    assert_file_has_line "${snapshot_output}" 'Warning: unable to sanitize the diagnostic log.' \
+        'the GUI handles the failed sanitizer'
+    logs_after=$(count_retained_log_entries "${snapshot_dir}" published) \
+        || test_error 'Cannot inspect retained logs after failed sanitization.'
+    assert_equals 0 "${logs_after}" 'failed sanitization publishes no retained diagnostic log'
+    assert_no_retained_log_staging "${snapshot_dir}" 'failed sanitization'
     assert_file_contains "${sanitization_error_capture}" \
-        'A safe diagnostic log could not be prepared.' \
+        $'The download failed with status 7.\n\nA safe diagnostic log could not be prepared.' \
         'failed-sanitization safe fallback'
     assert_file_not_contains "${sanitization_error_capture}" 'Select View log' \
         'failed sanitization never recommends an unavailable diagnostic action'
-    assert_file_not_contains "${sanitization_error_capture}" \
-        'UNSANITIZED_DIAGNOSTIC_SECRET' \
-        'failed-sanitization fallback hides the raw diagnostic URL'
-    [[ ! -s ${sanitization_question_log} ]] \
-        || fail 'Failed sanitization still offered an unsafe View log action.'
-    [[ ! -s ${sanitization_text_info_log} ]] \
-        || fail 'Failed sanitization opened an unsafe diagnostic viewer.'
+    assert_mock_logs_stayed_empty "${dialog_reference}" \
+        'Failed sanitization offered a question or opened a diagnostic viewer.' \
+        "${sanitization_question_log}" "${sanitization_text_info_log}"
     search_status=0
-    grep -R -Fq -- 'UNSANITIZED_DIAGNOSTIC_SECRET' "${log_dir}" 2>/dev/null || search_status=$?
+    search_mock_diagnostics tree 'UNSANITIZED_DIAGNOSTIC_SECRET' \
+        "${snapshot_dir}" "${snapshot_output}" "${sanitization_error_capture}" || search_status=$?
     case ${search_status} in
-        0) fail 'A raw diagnostic URL escaped into the retained state directory.' ;;
+        0) fail 'A raw URL escaped failed sanitization.' ;;
         1) ;;
-        *) test_error 'Cannot inspect the retained state directory for a raw diagnostic URL.' ;;
+        *) test_error 'Cannot inspect the failed sanitization outputs.' ;;
     esac
 }
 
@@ -1504,6 +1594,7 @@ PY_GUI_URL_CASES
 test_mock_gui_state_initialization() {
     local blocked_state_home home_error_capture home_question_log
     local home_text_info_log hostile_error_capture hostile_old_log
+    local hostile_fd hostile_mtime hostile_after hostile_count
     local hostile_question_log hostile_state_home hostile_state_target
     local hostile_text_info_log logs_after logs_before mktemp_probe_bin
     local mktemp_probe_log original_directory real_mktemp relative_tmp_cwd tmpdir_mtime
@@ -1534,8 +1625,10 @@ test_mock_gui_state_initialization() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'missing HOME creates no retained diagnostic'
-    [[ ! -s ${home_question_log} && ! -s ${home_text_info_log} ]] \
-        || fail 'Missing HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_question_log}" \
+        'Missing HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_text_info_log}" \
+        'Missing HOME incorrectly exposed a diagnostic-log action.'
 
     rm -f -- "${home_error_capture}" "${home_question_log}" \
         "${home_text_info_log}"
@@ -1553,8 +1646,10 @@ test_mock_gui_state_initialization() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'relative HOME creates no retained diagnostic'
-    [[ ! -s ${home_question_log} && ! -s ${home_text_info_log} ]] \
-        || fail 'Relative HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_question_log}" \
+        'Relative HOME incorrectly exposed a diagnostic-log action.'
+    assert_mock_result_absent "${home_text_info_log}" \
+        'Relative HOME incorrectly exposed a diagnostic-log action.'
 
     # TMPDIR is an inherited path input. A relative value must not redirect
     # private Zenity captures into the launcher's current working directory.
@@ -1733,6 +1828,10 @@ EOF_RELATIVE_TMPDIR_MKTEMP
     printf '%s\n' 'preserve hostile-state target' >"${hostile_old_log}"
     chmod 600 -- "${hostile_old_log}"
     LC_ALL=C touch -d '16 days ago' -- "${hostile_old_log}"
+    hostile_mtime=$(LC_ALL=C stat -c '%Y' -- "${hostile_old_log}") \
+        || test_error 'Cannot record the hostile-state log timestamp.'
+    [[ ${hostile_mtime} =~ ^[0-9]+$ ]] || test_error 'Invalid hostile-state log timestamp.'
+    exec {hostile_fd}<"${hostile_old_log}" || test_error 'Cannot hold the hostile-state log.'
     ln -s -- "${hostile_state_target}" \
         "${hostile_state_home}/yt-dlp-aria2-downloader"
     rm -f -- "${hostile_error_capture}" "${hostile_question_log}" \
@@ -1743,14 +1842,26 @@ EOF_RELATIVE_TMPDIR_MKTEMP
         MOCK_ERROR_CAPTURE="${hostile_error_capture}" \
         MOCK_QUESTION_ARGS_LOG="${hostile_question_log}" \
         MOCK_TEXT_INFO_ARGS_LOG="${hostile_text_info_log}" \
-        "${GUI_UNDER_TEST}"
+        "${GUI_UNDER_TEST}" {hostile_fd}<&-
     assert_file_contains "${hostile_error_capture}" \
         'The application state path must not be a symbolic link.' \
         'hostile state-directory diagnostic'
-    [[ -f ${hostile_old_log} ]] \
-        || fail 'Hostile state-directory target was pruned before validation.'
-    [[ ! -s ${hostile_question_log} && ! -s ${hostile_text_info_log} ]] \
-        || fail 'Hostile state-directory rejection exposed a diagnostic-log action.'
+    assert_link_target "${hostile_state_home}/yt-dlp-aria2-downloader" "${hostile_state_target}" \
+        'hostile state-directory link'
+    assert_mock_preserved_media "${hostile_old_log}" "${hostile_fd}" 'preserve hostile-state target' \
+        'hostile state-directory log'
+    exec {hostile_fd}<&- || test_error 'Cannot close the hostile-state log.'
+    assert_path_mode "${hostile_old_log}" 600 'hostile state-directory log permissions'
+    hostile_after=$(LC_ALL=C stat -c '%Y' -- "${hostile_old_log}") \
+        || test_error 'Cannot inspect the hostile-state log timestamp.'
+    assert_equals "${hostile_mtime}" "${hostile_after}" 'hostile state-directory log timestamp'
+    hostile_count=$(count_retained_log_entries "${hostile_state_target}" published) \
+        || test_error 'Cannot inspect the hostile-state log directory.'
+    assert_equals 1 "${hostile_count}" 'hostile state-directory published log count'
+    assert_mock_result_absent "${hostile_question_log}" \
+        'Hostile state-directory rejection exposed a diagnostic-log action.'
+    assert_mock_result_absent "${hostile_text_info_log}" \
+        'Hostile state-directory rejection exposed a diagnostic-log action.'
     assert_no_retained_log_staging "${hostile_state_target}" \
         'hostile state-directory rejection'
 }
@@ -1781,28 +1892,43 @@ test_mock_gui_input_validation() {
     logs_after=$(count_logs)
     assert_equals "${logs_before}" "${logs_after}" \
         'trivial URL validation creates no retained log'
-    [[ ! -s ${question_log} ]] \
-        || fail 'Trivial URL validation incorrectly offered View log.'
-    [[ ! -s ${text_info_log} ]] \
-        || fail 'Trivial URL validation incorrectly opened a log viewer.'
+    assert_mock_result_absent "${question_log}" \
+        'Trivial URL validation incorrectly offered View log.'
+    assert_mock_result_absent "${text_info_log}" \
+        'Trivial URL validation incorrectly opened a log viewer.'
 }
 
 test_mock_gui_arte_selection() {
     python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" <<'PY_ARTE_SELECTION'
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+from typing import TypedDict
 
 project = Path(sys.argv[1])
 source = (project / 'download-video-gui.sh').read_text(encoding='utf-8')
 entrypoint = 'main "$@"\n'
 if not source.endswith(entrypoint):
     raise AssertionError('GUI entrypoint changed')
-catalogue = {
+
+
+class FixtureCatalogue(TypedDict):
+    """Public test data, including the deliberately invalid integer subtitle ID."""
+
+    version: int
+    id: str
+    policy: str
+    audio: list[dict[str, str | bool]]
+    subtitles: list[dict[str, str | bool | int]]
+
+
+catalogue: FixtureCatalogue = {
     'version': 1, 'id': 'a' * 64, 'policy': 'arte-no-hearing-impaired-v1',
     'audio': [
         {'id': 'ja', 'label': 'Japanese — original', 'language': 'ja', 'role': 'main', 'original': True},
@@ -1822,17 +1948,21 @@ from pathlib import Path
 import sys
 
 root = Path(os.environ['ARTE_GUI_CASE'])
-config = json.loads((root / 'case.json').read_text())
+config = json.loads((root / 'case.json').read_text(encoding='utf-8'))
 args = sys.argv[1:]
-with (root / 'dialogs.jsonl').open('a') as output:
+with (root / 'dialogs.jsonl').open('a', encoding='utf-8') as output:
     output.write(json.dumps(args) + '\n')
 text = next((x[7:] for x in args if x.startswith('--text=')), '')
 if '--progress' in args:
-    if config.get('cancel') == 'analysis':
-        sys.exit(1)
-    for line in sys.stdin:
-        if line.strip() == '100':
-            break
+    with (root / 'analysis-progress').open('xb') as receipt:
+        if config.get('cancel') == 'analysis':
+            receipt.write(b'cancel\n')
+            sys.exit(1)
+        for line in sys.stdin.buffer:
+            receipt.write(line)
+            receipt.flush()
+            if line == b'100\n':
+                break
     sys.exit(0)
 elif '--checklist' in args and text.startswith('Audio tracks:'):
     stage = 'audio'
@@ -1845,16 +1975,19 @@ if '--radiolist' in args or '--question' in args or any(x.startswith('--extra-bu
 if '--ok-label=Continue' not in args or '--cancel-label=Cancel' not in args:
     raise AssertionError('track checklist controls changed')
 target = Path(os.environ.get('ARTE_GUI_ACTIVE_SELECTION', str(root / 'session' / 'selection.json')))
-if target.exists():
+try:
+    target.lstat()
+except FileNotFoundError:
+    pass
+else:
     raise AssertionError('engine released before the second checklist was accepted')
 state = root / 'session' / 'arte-selection-confirmation.json'
-with (root / 'states.jsonl').open('a') as output:
-    output.write(json.dumps({'stage': stage, 'selection': json.loads(state.read_text())}) + '\n')
+selection = json.loads(state.read_bytes())
 counts_path = root / 'counts.json'
-counts = json.loads(counts_path.read_text()) if counts_path.exists() else {}
+counts = json.loads(counts_path.read_bytes()) if counts_path.exists() else {}
 occurrence = counts.get(stage, 0)
 counts[stage] = occurrence + 1
-counts_path.write_text(json.dumps(counts))
+counts_path.write_text(json.dumps(counts), encoding='utf-8')
 # GTK's highlighted row does not belong to the checkbox result. Only TRUE
 # rows are checked; a highlight-only control must preserve this exact output.
 selected = [args[index + 1] for index, value in enumerate(args[:-2]) if value == 'TRUE']
@@ -1863,14 +1996,21 @@ if isinstance(answer, list):
     answer = answer[min(occurrence, len(answer) - 1)]
 cancel = config.get('cancel')
 if cancel == stage or cancel == {'stage': stage, 'occurrence': occurrence + 1}:
-    sys.exit(1)
-print(answer)
-status = config.get('statuses', {}).get(stage, 0)
-if isinstance(status, list):
-    status = status[min(occurrence, len(status) - 1)]
+    answer, status = None, 1
+else:
+    print(answer, flush=True)
+    status = config.get('statuses', {}).get(stage, 0)
+    if isinstance(status, list):
+        status = status[min(occurrence, len(status) - 1)]
+# An unhandled exception also exits with 1. Only a completed action can
+# establish cancellation, including a retry after a conflicting choice.
+with (root / 'states.jsonl').open('a', encoding='utf-8') as output:
+    output.write(json.dumps({'stage': stage, 'selection': selection, 'occurrence': occurrence + 1,
+                             'answer': answer, 'status': status}) + '\n')
 sys.exit(status)
 '''
 fixture = r'''
+# shellcheck source=download-video-gui.sh
 source "$1"
 TEMP_DIR="$2/session"
 RUNTIME_TMPDIR="$2"
@@ -1880,6 +2020,8 @@ ARTE_SELECTION_FILE="${TEMP_DIR}/selection.json"
 LOG_FILE="${TEMP_DIR}/live.log"
 export ARTE_GUI_ACTIVE_SELECTION="${ARTE_SELECTION_FILE}"
 wait_for_arte_catalogue() { :; }
+# A mock traceback after recording the action must not look like Cancel.
+trap 'if [[ -n ${ZENITY_ERROR:-} ]]; then echo "Unexpected Zenity diagnostic" >&2; fi' EXIT
 show_error() { printf '%s\n' "$1" >&2; }
 show_error_with_log() { printf '%s\n' "$1" "$2" >&2; }
 select_arte_tracks
@@ -1893,6 +2035,16 @@ fi
 with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as temporary:
     root = Path(temporary)
     functions = root / 'functions.sh'
+    # The validator reports the same error on failed input and on invalid IDs.
+    # Observe the bytes only after its own read succeeds in this private copy.
+    READ_CHOICE = '        answer = read_private(sys.argv[5])\n'
+    if source.count(READ_CHOICE) != 1:
+        raise AssertionError('track choice read changed')
+    source = source.replace(READ_CHOICE, READ_CHOICE + '''
+        if kind == os.environ.get('ARTE_GUI_PROBE'):
+            import hashlib
+            print('Choice read:', hashlib.sha256(answer.encode('utf-8')).hexdigest(), file=sys.stderr)
+''')
     functions.write_text(source[:-len(entrypoint)], encoding='utf-8')
     binary = root / 'bin'
     binary.mkdir()
@@ -1906,7 +2058,72 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         return {args[index + 1]: (value == 'TRUE', args[index + 2])
                 for index, value in enumerate(args[:-2]) if value in ('TRUE', 'FALSE')}
 
+    def verify_actions(case_id, settings, requests, receipts, exit_code):
+        """Check completed actions independently of dialog creation and Bash status."""
+        count = len(requests)
+        stages = {0: (), 1: ('audio',), 2: ('audio', 'subtitles'),
+                  3: ('audio', 'subtitles', 'subtitles'), 4: ('audio', 'subtitles') * 2}[count]
+        if len(receipts) != count:
+            raise AssertionError(case_id + ': missing action or unexpected receipt')
+        for index, (stage, args, action) in enumerate(zip(stages, requests, receipts, strict=True)):
+            occurrence = stages[:index + 1].count(stage)
+            status = {130: 1, 1: 5}.get(exit_code, 0) if index + 1 == count else 0
+            if (action['stage'], action['occurrence'], action['status']) != (
+                    stage, occurrence, status):
+                raise AssertionError(case_id + ': wrong dialog verdict')
+            response = settings.get(stage)
+            if isinstance(response, list):
+                response = response[occurrence - 1]
+            if status == 1 and 'cancel' in settings:
+                response = None
+            elif response is None:
+                rows = checklist(args)
+                response = '|'.join(key for key, (checked, _) in rows.items() if checked)
+            if action['answer'] != response:
+                raise AssertionError(case_id + ': wrong dialog response')
+
+    def verify_refusal(case_id, exit_code, stderr, directory, choice):
+        """Distinguish a deliberate refusal from another failure with the same exit code."""
+        lines = []
+        if exit_code == 1:
+            lines = ['The track selection dialog failed.']
+        elif exit_code == 65:
+            if case_id == 'empty-audio':
+                lines = ['Select at least one audio track.']
+            elif case_id.startswith('invalid-public-'):
+                reason = ('Hearing-impaired tracks are excluded; analyse and select again'
+                          if case_id.startswith('invalid-public-role-')
+                          else 'Catalogue has invalid track identifiers')
+                diagnostic = f'[TRACK_SELECTION] {reason}\n'.encode('utf-8')
+                if (directory / 'live.log').read_bytes() != diagnostic:
+                    raise AssertionError(case_id + ': wrong private catalogue refusal')
+                lines = ['Track selection failed',
+                         'A requested track is unavailable or the selection is no longer '
+                         'valid. Analyze the programme again and choose available tracks.']
+            else:
+                kind = 'audio' if case_id.startswith('invalid-audio-') else 'subtitle'
+                digest = hashlib.sha256(choice.encode('utf-8')).hexdigest()
+                if not stderr.startswith(f'Choice read: {digest}\n'):
+                    raise AssertionError(case_id + ': missing or invalid validation evidence')
+                stderr = stderr.split('\n', 1)[1]
+                lines = ['Error: invalid track catalogue or selection; analyze the programme again.',
+                         f'Choose available {kind} tracks without duplicate entries.']
+        if stderr.splitlines() != lines:
+            raise AssertionError(case_id + ': unexpected refusal diagnostic')
+
+    def verify_handoff(case_id, path, exit_code):
+        """Only success may leave a regular handoff in this private, quiescent directory."""
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if exit_code == 0:
+                raise AssertionError(case_id + ': missing selection path') from None
+        else:
+            if exit_code != 0 or not stat.S_ISREG(mode):
+                raise AssertionError(case_id + ': unexpected selection path')
+
     def run(name, config, expected, data=None, second_data=None, count=2):
+        """Drive one private catalogue case and return its verified selection and dialogs."""
         case = root / name
         case.mkdir(mode=0o700)
         session = case / 'session'
@@ -1916,25 +2133,34 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         payload.chmod(0o600)
         if second_data is not None:
             second = case / 'second-catalogue.json'
-            second.write_text(json.dumps(second_data))
+            second.write_text(json.dumps(second_data), encoding='utf-8')
             second.chmod(0o600)
-        (case / 'case.json').write_text(json.dumps(config))
-        environment = os.environ.copy()
-        environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
-        result = subprocess.run(['bash', '-c', fixture, 'bash', str(functions), str(case), str(project)],
-                                env=environment, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=20, check=False)
-        if result.returncode != expected:
-            detail = (session / 'live.log').read_text() if (session / 'live.log').exists() else ''
-            raise AssertionError(f'{name}: expected {expected}, got {result.returncode}: {result.stderr}; {detail}')
-        confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
-        if expected != 0 and confirmed.exists():
-            raise AssertionError(name + ': failed/canceled dialog released the engine')
+        (case / 'case.json').write_text(json.dumps(config), encoding='utf-8')
         dialogs_path = case / 'dialogs.jsonl'
-        dialogs = [json.loads(x) for x in dialogs_path.read_text().splitlines()] if dialogs_path.exists() else []
         states_path = case / 'states.jsonl'
-        states = [json.loads(x) for x in states_path.read_text().splitlines()] if states_path.exists() else []
-        assert len(dialogs) == count, (name, 'unexpected track dialog count', len(dialogs), count)
+        for path in (dialogs_path, states_path):
+            path.touch(mode=0o600, exist_ok=False)
+        environment = os.environ.copy()
+        probe = 'audio' if name.startswith('invalid-audio-') else (
+            'subtitles' if name.startswith('invalid-subtitles-') else '')
+        environment['ARTE_GUI_PROBE'] = probe
+        environment.update(PATH=str(binary) + os.pathsep + environment['PATH'],
+                           ARTE_GUI_CASE=str(case))
+        result = subprocess.run(
+            ['bash', '-c', fixture, 'bash', str(functions), str(case), str(project)],
+            env=environment, encoding='utf-8', stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=20, check=False)
+        if result.returncode != expected:
+            raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
+        confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
+        verify_handoff(name, confirmed, expected)
+        dialogs = [json.loads(x) for x in dialogs_path.read_bytes().splitlines()]
+        states = [json.loads(x) for x in states_path.read_bytes().splitlines()]
+        if len(dialogs) != count:
+            raise AssertionError((name, 'unexpected track dialog count', len(dialogs), count))
+        verify_actions(name, config, dialogs, states, expected)
+        if expected != 0:
+            verify_refusal(name, expected, result.stderr, session, config.get(probe))
         for args in dialogs:
             assert '--checklist' in args and '--radiolist' not in args and '--question' not in args, name
             assert not any(x.startswith('--extra-button') for x in args), name
@@ -1946,7 +2172,7 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         for args in subtitle_dialogs:
             keys = list(checklist(args))
             assert keys[0] == none_id and checklist(args)[none_id][1] == 'No subtitles', name
-        selected = json.loads(confirmed.read_text()) if confirmed.exists() else None
+        selected = json.loads(confirmed.read_bytes()) if expected == 0 else None
         if selected is not None:
             assert none_id not in selected['subtitles'], name
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name
@@ -2080,15 +2306,27 @@ done
     subprocess.run(['bash', '-c', hosts, 'bash', str(functions)], check=True, timeout=5)
 
     engine = root / 'catalogue-engine.py'
-    engine.write_text('''import os, pathlib, sys, time
-time.sleep(0.3)
-if sys.argv[2] != 'missing':
+    engine.write_text(r'''import os
+import pathlib
+import sys
+import time
+
+# Publish or refuse only after the registered dialog has read the initial event.
+if sys.argv[2] != 'cancel':
+    receipt = pathlib.Path(os.environ['ARTE_GUI_CASE']) / 'analysis-progress'
+    deadline = time.monotonic() + 5
+    while not receipt.exists() or receipt.read_bytes() != b'0\n':
+        if time.monotonic() >= deadline:
+            sys.exit(70)
+        time.sleep(0.02)
+if sys.argv[2] == 'ready':
     target = pathlib.Path(sys.argv[1])
     temporary = target.with_suffix('.tmp')
     temporary.write_text('{}')
     temporary.chmod(0o600)
     os.replace(temporary, target)
-else:
+elif sys.argv[2] == 'missing':
+    pathlib.Path(sys.argv[1]).with_suffix('.refused').touch(exist_ok=False)
     sys.exit(65)
 while True:
     time.sleep(0.2)
@@ -2105,14 +2343,26 @@ LOG_FILE="${TEMP_DIR}/live.log"
 PGID_FILE="${TEMP_DIR}/pgid"
 WORKER_IDENTITY_TOKEN="${TEMP_DIR}/identity"
 mkfifo -m 600 -- "${PROGRESS_PIPE}"
-show_error() { printf '%s\n' "$1" >&2; }
-show_error_with_log() { printf '%s\n' "$1" "$2" >&2; }
-trap 'stop_worker || true; stop_gui_children || true' EXIT
+show_error() { printf '%s\0' error "$@"; }
+show_error_with_log() { printf '%s\0' with-log "$@"; }
+finish_analysis() {
+    local primary=$1 worker=0 dialogs=0
+    stop_worker || worker=$?
+    stop_gui_children || dialogs=$?
+    printf '%s %s %s %s\n' "${primary}" "${worker}" "${dialogs}" "${WAITED_WORKER_STATUS}" \
+        >"${TEMP_DIR}/analysis-cleanup" || return "${primary}"
+    return "${primary}"
+}
+trap 'finish_analysis "$?"' EXIT
 COMMAND=(python3 -I -B "$4" "${ARTE_CATALOG_FILE}" "$5")
 start_download_worker
 wait_for_arte_catalogue
 '''
-    for name, config, expected in [('ready', {}, 0), ('cancel', {'cancel': 'analysis'}, 130), ('missing', {}, 1)]:
+    missing = (b'with-log\0Track analysis failed\0No track catalogue was produced. '
+               b'The programme may be unavailable; inspect the diagnostic log and retry.\0')
+    for name, config, expected, progress in (
+        ('ready', {}, 0, b'0\n100\n'), ('cancel', {'cancel': 'analysis'}, 130, b'cancel\n'), ('missing', {}, 1, b'0\n'),
+    ):
         case = root / ('analysis-' + name)
         case.mkdir(mode=0o700)
         (case / 'session').mkdir(mode=0o700)
@@ -2120,10 +2370,25 @@ wait_for_arte_catalogue
         environment = os.environ.copy()
         environment.update(PATH=str(binary) + os.pathsep + environment['PATH'], ARTE_GUI_CASE=str(case))
         result = subprocess.run(['bash', '-c', analysis_fixture, 'bash', str(functions), str(case), str(project), str(engine), name],
-                                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=15, check=False)
         if result.returncode != expected:
-            raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}: {result.stderr}')
+            raise AssertionError(f'analysis-{name}: expected {expected}, got {result.returncode}')
+        if result.stdout != (missing if name == 'missing' else b''):
+            raise AssertionError(f'analysis-{name}: unexpected diagnostic path')
+        session = case / 'session'
+        if (case / 'analysis-progress').read_bytes() != progress:
+            raise AssertionError(f'analysis-{name}: unexpected dialog events')
+        # Only the missing engine returns naturally. The looping workers must be reaped after TERM.
+        worker_status = 65 if name == 'missing' else 143
+        cleanup = f'{expected} 0 0 {worker_status}\n'.encode('ascii')
+        if (session / 'analysis-cleanup').read_bytes() != cleanup:
+            raise AssertionError(f'analysis-{name}: unconfirmed cleanup or missing worker status')
+        if name == 'missing' and (not (session / 'catalogue.refused').is_file()
+                                  or os.path.lexists(session / 'catalogue.json')):
+            raise AssertionError('analysis-missing: engine refusal was not observed')
+        if name == 'ready' and (session / 'catalogue.json').read_bytes() != b'{}':
+            raise AssertionError('analysis-ready: engine did not publish the catalogue')
 print('GUI two-checklist track choices, audio transitions, strict None conflicts, URL reset and cancellation checks passed.')
 PY_ARTE_SELECTION
 }
@@ -2137,6 +2402,7 @@ run_mock_gui_progress_group() {
 
 test_mock_gui_settings_signal_cleanup() {
     python3 -I -B - "${PROJECT_DIR}/download-video-gui.sh" <<'PY_SETTINGS_SIGNAL'
+import os
 import pathlib
 import subprocess
 import sys
@@ -2150,20 +2416,39 @@ fixture = r'''
 source "$1"
 CONFIG_DIR="$2/config"
 CONFIG_FILE="${CONFIG_DIR}/gui.conf"
-LAST_OUTPUT_DIR=$2
-LAST_PROFILE=video
+SETTINGS_CASE=$2
+LAST_OUTPUT_DIR="$2/initial folder"
+LAST_PROFILE=audio
 SIGNAL_UNDER_TEST=$3
+record_signal() {
+    handle_gui_signal "$1"
+    # A deferred signal returns here before the settings rename completes.
+    printf 'deferred %s\n' "$1" || exit 70
+}
 trap cleanup EXIT
-trap 'handle_gui_signal 129' HUP
-trap 'handle_gui_signal 130' INT
-trap 'handle_gui_signal 143' TERM
-select_url() { printf -v "$1" '%s' 'https://example.invalid/video'; }
-select_profile() { printf -v "$1" '%s' video; }
-select_output_dir() { printf -v "$1" '%s' "${LAST_OUTPUT_DIR}"; }
+trap 'record_signal 129' HUP
+trap 'record_signal 130' INT
+trap 'record_signal 143' TERM
+select_url() {
+    [[ $# == 1 && $1 == URL ]] || exit 70
+    printf -v "$1" '%s' 'https://example.invalid/video' || exit 70
+    printf 'url\n' || exit 70
+}
+select_profile() {
+    [[ $# == 2 && $1 == PROFILE && $2 == false && ${URL} == https://example.invalid/video ]] || exit 70
+    printf -v "$1" '%s' video || exit 70
+    printf 'profile\n' || exit 70
+}
+select_output_dir() {
+    [[ $# == 2 && $1 == OUTPUT_DIR && $2 == "${SETTINGS_CASE}/initial folder" && ${PROFILE} == video ]] || exit 70
+    printf -v "$1" '%s' "${SETTINGS_CASE}" || exit 70
+    printf 'directory\n' || exit 70
+}
 chmod() {
     command chmod "$@" || return
-    if [[ $1 == 600 && ${*: -1} == */gui.conf.* ]]; then
-        kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}"
+    if [[ $1 == 600 && ${*: -1} == "${CONFIG_DIR}"/gui.conf.* ]]; then
+        printf 'inject %s\n' "${SIGNAL_UNDER_TEST}" || exit 70
+        kill -"${SIGNAL_UNDER_TEST}" "${BASHPID}" || exit 70
     fi
 }
 collect_download_request
@@ -2175,6 +2460,7 @@ with tempfile.TemporaryDirectory(prefix="gui-settings-signal-") as directory:
     for signal_name, expected_status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
         case = root / signal_name
         case.mkdir()
+        (case / "initial folder").mkdir()
         result = subprocess.run(
             ["bash", "-c", fixture, "bash", str(functions), str(case), signal_name],
             stdout=subprocess.PIPE,
@@ -2183,15 +2469,16 @@ with tempfile.TemporaryDirectory(prefix="gui-settings-signal-") as directory:
             check=False,
         )
         if result.returncode != expected_status:
-            raise AssertionError(
-                f"settings signal {signal_name} returned {result.returncode}: "
-                + result.stderr.decode(errors="replace")
-            )
+            raise AssertionError(f"settings signal {signal_name} returned {result.returncode}")
+        events = f"url\nprofile\ndirectory\ninject {signal_name}\ndeferred {expected_status}\n"
+        if result.stdout != events.encode("ascii"):
+            raise AssertionError(f"settings event sequence mismatch for {signal_name}")
         config_directory = case / "config"
         if list(config_directory.glob("gui.conf.*")):
             raise AssertionError(f"settings temporary leaked after {signal_name}")
-        expected = f"output_dir={case}\nprofile=video\n"
-        if (config_directory / "gui.conf").read_text(encoding="utf-8") != expected:
+        expected = b"output_dir=" + os.fsencode(case) + b"\nprofile=video\n"
+        config = config_directory / "gui.conf"
+        if config.is_symlink() or not config.is_file() or config.read_bytes() != expected:
             raise AssertionError(f"settings commit was incomplete after {signal_name}")
 PY_SETTINGS_SIGNAL
 }
@@ -2219,15 +2506,22 @@ LOG_FILE="${TEMP_DIR}/live-download-log.fixture"
 LOG_TIMESTAMP=20260920-120000
 trap cleanup EXIT
 if [[ $3 == unconfirmed ]]; then
+    readonly LIVE_PRODUCER_PID=$4
     WORKER_PID=$4
     # A live producer models a bounded shutdown whose completion is unknown.
     # Only that outcome is injected: retention and cleanup are production code.
-    stop_worker() { return 1; }
+    stop_worker() {
+        [[ $# == 0 && ${WORKER_PID} == "${LIVE_PRODUCER_PID}" ]] || exit 70
+        printf 'worker\n' || exit 70
+        return 1
+    }
     show_diagnostic_dialog() {
         local validated=''
-        validated_retained_log_path validated
-        [[ $5 == "${validated}" ]]
-        printf '%s\n' "${validated}"
+        [[ $# == 5 && $1 == 'Download failed' && $2 == 'Worker shutdown remains unconfirmed.' &&
+            $3 == retained && -z $4 ]] || exit 70
+        validated_retained_log_path validated || exit 70
+        [[ $5 == "${validated}" ]] || exit 70
+        printf '%s\0' "${validated}" || exit 70
     }
     show_error_with_log 'Download failed' 'Worker shutdown remains unconfirmed.'
     printf 'LATE_GUI_CAPTURE\n' >"${TEMP_DIR}/late-monitor.stderr"
@@ -2247,19 +2541,25 @@ with open(sys.argv[1], "a", encoding="utf-8") as live_log:
     live_log.flush()
     print("ready", flush=True)
     for command in sys.stdin:
-        if command.strip() == "stop":
+        if command.startswith("stop "):
+            print("stopped " + command[5:], end="", flush=True)
             break
+        if command != "append\n":
+            raise SystemExit(64)
         live_log.write("LATE_PRODUCER_DIAGNOSTIC\n")
         live_log.flush()
         print("appended", flush=True)
 '''
 
 
-def expect_producer_ack(producer, expected):
+def expect_producer_ack(child, expected):
+    """Read one bounded acknowledgement without consuming the next one."""
     # This producer publishes one ASCII token and LF per command. Leave any
     # following line for the next acknowledgement and bound the whole record.
     remaining = (expected + "\n").encode("ascii")
-    descriptor = producer.stdout.fileno()
+    if child.stdout is None:
+        raise AssertionError("Live diagnostic producer has no acknowledgement channel")
+    descriptor = child.stdout.fileno()
     deadline = time.monotonic() + 5
     reason = "deadline expired"
     while remaining:
@@ -2281,6 +2581,35 @@ def expect_producer_ack(producer, expected):
         raise AssertionError(f"Live diagnostic producer did not acknowledge {expected!r}: {reason}")
 
 
+def finish_live_session(child, script, case_root, private_session):
+    # A queued acknowledgement cannot answer a fresh stop command.
+    """Require the producer to acknowledge stop and collect it before confirmed cleanup."""
+    problems = []
+    try:
+        try:
+            token = os.urandom(16).hex().encode("ascii")
+            output, errors = child.communicate(input=b"stop " + token + b"\n", timeout=5)
+            if child.returncode != 0 or output != b"stopped " + token + b"\n" or errors:
+                problems.append(f"unexpected producer shutdown (status {child.returncode})")
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            problems.append(f"forced producer shutdown after {type(failure).__name__}")
+            child.kill()
+            child.communicate(timeout=5)
+        cleanup_result = subprocess.run(
+            ["bash", "-c", fixture, "bash", str(script), str(case_root), "confirmed"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        if cleanup_result.returncode != 0 or os.path.lexists(private_session):
+            problems.append("confirmed GUI shutdown did not clean its private session")
+    except (OSError, subprocess.SubprocessError) as failure:
+        problems.append(f"cleanup incomplete ({type(failure).__name__})")
+    if problems:
+        raise AssertionError(", ".join(problems))
+
+
 with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as directory:
     root = pathlib.Path(directory)
     functions = root / "functions.sh"
@@ -2297,7 +2626,6 @@ with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as dir
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
     try:
         expect_producer_ack(producer, "ready")
@@ -2306,68 +2634,68 @@ with tempfile.TemporaryDirectory(prefix="gui-live-log-", dir=sys.argv[2]) as dir
              "unconfirmed", str(producer.pid)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             timeout=10,
             check=False,
         )
         if result.returncode != 7:
-            raise AssertionError(
-                f"Unconfirmed GUI cleanup returned {result.returncode}: {result.stderr}"
-            )
-        if "preserving active private GUI temporary files" not in result.stderr:
+            raise AssertionError(f"Unconfirmed GUI cleanup returned {result.returncode}")
+        if b"preserving active private GUI temporary files" not in result.stderr:
             raise AssertionError("GUI cleanup did not report unconfirmed shutdown")
-        retained = pathlib.Path(result.stdout.strip())
-        if retained.parent != state or retained == live_log:
-            raise AssertionError(f"GUI diagnostic did not use a retained snapshot: {retained}")
+        path_bytes, separator, events = result.stdout.partition(b"\0")
+        if not separator or events != b"worker\n":
+            raise AssertionError("GUI diagnostic path or shutdown receipt was missing or malformed")
+        retained = pathlib.Path(os.fsdecode(path_bytes))
+        if retained.parent != state or retained == live_log or os.fsencode(retained) != path_bytes:
+            raise AssertionError("GUI diagnostic did not use a retained snapshot")
         metadata = retained.lstat()
         if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600:
             raise AssertionError("Retained diagnostic snapshot is not a private regular file")
         if metadata.st_uid != os.geteuid():
             raise AssertionError("Retained diagnostic snapshot has an unexpected owner")
-        payload = retained.read_text(encoding="utf-8")
-        if "INITIAL_DIAGNOSTIC" not in payload or "[REDACTED_URL]" not in payload:
-            raise AssertionError("Retained snapshot lost its useful sanitized diagnostic")
-        if "secret.example" in payload or "LIVE_SECRET" in payload:
+        payload = retained.read_bytes()
+        if b"secret.example" in payload or b"LIVE_SECRET" in payload:
             raise AssertionError("Retained snapshot exposed a live diagnostic secret")
+        rule = b"=" * 60
+        expected_snapshot = b"\n".join((
+            b"INITIAL_DIAGNOSTIC [REDACTED_URL]", b"", rule, b"Diagnostic log information", rule,
+            b"Log file name: " + os.fsencode(retained.name),
+            b"Log full path: " + path_bytes, rule, b"",
+        ))
+        if payload != expected_snapshot:
+            raise AssertionError("Snapshot did not isolate the initial sanitized diagnostic")
         if not session.is_dir() or producer.poll() is not None:
             raise AssertionError("Unconfirmed cleanup did not preserve the active session")
-        producer.stdin.write("append\n")
+        if producer.stdin is None:
+            raise AssertionError("Live diagnostic producer has no command channel")
+        producer.stdin.write(b"append\n")
         producer.stdin.flush()
         expect_producer_ack(producer, "appended")
-        if not live_log.is_file():
+        if live_log.is_symlink() or not live_log.is_file():
             raise AssertionError(
                 "Retention unlinked the live GUI log while its producer was still alive; "
                 "the later diagnostic is no longer recoverable by its session path"
             )
         if (live_log.stat().st_dev, live_log.stat().st_ino) != live_identity:
             raise AssertionError("Retention replaced the active diagnostic inode")
-        live_payload = live_log.read_text(encoding="utf-8")
-        if "LATE_PRODUCER_DIAGNOSTIC" not in live_payload:
-            raise AssertionError("The preserved live log lost the producer's later diagnostic")
-        if "LATE_GUI_CAPTURE" not in live_payload:
-            raise AssertionError("The preserved live log lost a later GUI diagnostic capture")
-        if retained.read_text(encoding="utf-8") != payload:
+        expected_live = (
+            b"INITIAL_DIAGNOSTIC https://secret.example/video?token=LIVE_SECRET\n"
+            b"\nLate monitor diagnostic\nLATE_GUI_CAPTURE\n\nLATE_PRODUCER_DIAGNOSTIC\n"
+        )
+        if live_log.read_bytes() != expected_live:
+            raise AssertionError("The live log lost or reordered a diagnostic")
+        if retained.read_bytes() != payload:
             raise AssertionError("The live producer changed the retained point-in-time snapshot")
     finally:
+        primary = sys.exception()
         try:
-            producer.communicate(input="stop\n" if producer.poll() is None else None, timeout=5)
-        except subprocess.TimeoutExpired:
-            producer.kill()
-            producer.communicate(timeout=5)
-        cleanup_result = subprocess.run(
-            ["bash", "-c", fixture, "bash", str(functions), str(root), "confirmed"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if cleanup_result.returncode != 0 or session.exists():
-            raise AssertionError(
-                "Confirmed GUI shutdown did not clean its private session: "
-                + cleanup_result.stderr
-            )
-    if not retained.is_file() or retained.read_text(encoding="utf-8") != payload:
+            finish_live_session(producer, functions, root, session)
+        except (OSError, subprocess.SubprocessError, AssertionError) as failure:
+            if primary is None:
+                raise
+            # Keep the first verdict and avoid disclosing captured output or the command.
+            detail = str(failure) if isinstance(failure, AssertionError) else type(failure).__name__
+            primary.add_note(f"Secondary live-log cleanup failure: {detail}")
+    if retained.is_symlink() or not retained.is_file() or retained.read_bytes() != payload:
         raise AssertionError("Normal GUI cleanup removed or changed the retained snapshot")
 PY_LIVE_LOG_RETENTION
 }
@@ -2375,23 +2703,40 @@ PY_LIVE_LOG_RETENTION
 test_mock_gui_cleanup_unconfirmed_shutdown() {
     local source_copy="${TEST_ROOT}/gui-cleanup-source.sh"
     local fixture="${TEST_ROOT}/gui-cleanup-fixture.sh"
-    local case_name session
+    local case_name session events events_fd sentinel_fd reason
 
-    sed '$d' "${PROJECT_DIR}/download-video-gui.sh" >"${source_copy}"
+    sed '$ { /^main "\$@"$/d; q 70; }' "${PROJECT_DIR}/download-video-gui.sh" >"${source_copy}" \
+        || test_error 'Cannot isolate the GUI cleanup functions.'
     cat >"${fixture}" <<'EOF_GUI_CLEANUP_QUIESCENCE'
 #!/usr/bin/env bash
 set -euo pipefail
 # Load the real cleanup function without entering the GUI main loop.
 # shellcheck disable=SC1090
 source "${MOCK_GUI_CLEANUP_SOURCE:?}"
-signal_gui_children() { :; }
-stop_worker() { return 1; }
-stop_gui_children() { return 1; }
-retain_sanitized_log() { printf 'unsafe retention\n' >"${TEMP_DIR}/retention"; }
+# Keep the call record outside the session whose survival is under test.
+signal_gui_children() {
+    [[ $# == 1 && $1 == TERM ]] || exit 70
+    printf 'TERM\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+}
+stop_worker() {
+    (($# == 0)) || exit 70
+    printf 'worker\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    return 1
+}
+stop_gui_children() {
+    (($# == 0)) || exit 70
+    printf 'gui\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    return 1
+}
+retain_sanitized_log() {
+    printf 'retention\n' >>"${MOCK_GUI_CLEANUP_EVENTS:?}" || exit 70
+    printf 'unsafe retention\n' >"${TEMP_DIR}/retention"
+}
 TEMP_DIR=${MOCK_GUI_CLEANUP_SESSION:?}
 case ${MOCK_GUI_CLEANUP_CASE:?} in
     worker) WORKER_PID=999999 ;;
     gui) ZENITY_PID=999999 ;;
+    *) exit 70 ;;
 esac
 trap cleanup EXIT
 exit 7
@@ -2399,15 +2744,30 @@ EOF_GUI_CLEANUP_QUIESCENCE
     for case_name in worker gui; do
         session="${TEST_ROOT}/gui-cleanup-unconfirmed-${case_name}"
         mkdir -- "${session}"
+        events="${session}.events"
+        : >"${events}"
         printf '%s\n' 'active private state' >"${session}/sentinel"
+        exec {sentinel_fd}<"${session}/sentinel" || test_error 'Cannot hold the GUI cleanup sentinel.'
+        exec {events_fd}<"${events}" || test_error 'Cannot hold the GUI cleanup call record.'
         assert_status 7 "GUI preserves active private files after unconfirmed ${case_name} shutdown" \
             env MOCK_GUI_CLEANUP_SOURCE="${source_copy}" \
             MOCK_GUI_CLEANUP_SESSION="${session}" \
-            MOCK_GUI_CLEANUP_CASE="${case_name}" bash "${fixture}"
-        assert_file_has_line "${session}/sentinel" 'active private state' \
-            "unconfirmed ${case_name} state is preserved"
-        [[ ! -e ${session}/retention ]] \
+            MOCK_GUI_CLEANUP_EVENTS="${events}" \
+            MOCK_GUI_CLEANUP_CASE="${case_name}" bash "${fixture}" {sentinel_fd}<&- {events_fd}<&-
+        [[ -d ${session} && ! -L ${session} ]] || fail 'GUI cleanup session disappeared or became a link.'
+        assert_mock_preserved_media "${events}" "${events_fd}" $'TERM\n'"${case_name}" "${case_name} cleanup calls"
+        assert_mock_preserved_media "${session}/sentinel" "${sentinel_fd}" 'active private state' \
+            "unconfirmed ${case_name} state"
+        exec {events_fd}<&- || test_error 'Cannot close the GUI cleanup call record.'
+        exec {sentinel_fd}<&- || test_error 'Cannot close the GUI cleanup sentinel.'
+        [[ ! -e ${session}/retention && ! -L ${session}/retention ]] \
             || fail 'GUI read a live producer log after unconfirmed shutdown.'
+        case ${case_name} in
+            worker) reason='worker shutdown could not be confirmed after SIGKILL.' ;;
+            gui) reason='a GUI child did not terminate after SIGKILL.' ;;
+            *) test_error 'Unknown mock GUI cleanup case.' ;;
+        esac
+        assert_text_contains "${ASSERT_OUTPUT}" "${reason}" "unconfirmed ${case_name} shutdown reason"
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving active private GUI temporary files' \
             'unconfirmed shutdown preservation diagnostic'

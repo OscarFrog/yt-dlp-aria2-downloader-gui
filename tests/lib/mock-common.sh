@@ -96,6 +96,23 @@ assert_mock_logs_stayed_empty() {
     [[ ${incomplete} == false ]] || test_error 'A prepared mock activity log could not be verified.'
 }
 
+# Compare the entire private receipt, including the final LF. A repeated
+# injection or an empty receipt must not satisfy a single expected event.
+assert_mock_receipt() {
+    (($# == 3)) || test_error 'assert_mock_receipt requires a path, expected text and label.'
+    local receipt=$1 expected=$2 label=$3 status=0
+
+    [[ ${receipt} == /* && -f ${receipt} && ! -L ${receipt} ]] \
+        || test_error "${label}: expected a regular private receipt."
+    { cmp -s -- "${receipt}" - || status=$?; } <<<"${expected}" \
+        || test_error "${label}: cannot supply the expected receipt."
+    case ${status} in
+        0) ;;
+        1) fail "${label}: incorrect event or exit status." ;;
+        *) test_error "${label}: cannot compare receipt (cmp status ${status})." ;;
+    esac
+}
+
 read_arguments() {
     local file=$1
     local output_array=$2
@@ -119,6 +136,22 @@ read_arguments() {
     # must belong to a complete NUL-terminated argument.
     ((recorded_size > 0 && decoded_size == recorded_size)) \
         || fail "Incomplete argument log: ${file}"
+}
+
+# Inspect each captured word as bytes. Never echo a rejected transfer argument.
+assert_no_http_url_in_argv() {
+    (($# > 0)) || test_error 'Cannot inspect an empty transfer argument vector.'
+    local LC_ALL=C
+    local argument
+
+    for argument in "$@"; do
+        case ${argument} in
+            *[Hh][Tt][Tt][Pp]://* | *[Hh][Tt][Tt][Pp][Ss]://*)
+                fail 'HTTP(S) URL in private transfer arguments.'
+                ;;
+            *) continue ;;
+        esac
+    done
 }
 
 assert_array_contains() {
@@ -204,7 +237,7 @@ assert_retained_log_identity_footer() {
     local status=0
 
     resolved_log=$(realpath -e -- "${retained_log}") \
-        || fail "${label}: unable to resolve retained log: ${retained_log}"
+        || test_error "${label}: unable to resolve retained log."
     retained_name=${resolved_log##*/}
     printf -v expected_footer '\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         '============================================================' \
@@ -214,7 +247,8 @@ assert_retained_log_identity_footer() {
         "Log full path: ${resolved_log}" \
         '============================================================'
     # Keep every byte of the observed suffix, including NUL and the final LF.
-    python3 -IB - "${resolved_log}" "${expected_footer}" <<'PY_FOOTER' || status=$?
+    # Only an explicit mismatch may become a failed content assertion.
+    { python3 -IB - "${resolved_log}" "${expected_footer}" || status=$?; } <<'PY_FOOTER' || test_error "${label}: cannot start retained-log footer reader."
 import os
 import sys
 
@@ -226,11 +260,11 @@ try:
         actual = stream.read(len(expected) + 1)
 except OSError:
     raise SystemExit(2) from None
-raise SystemExit(0 if actual == expected else 1)
+raise SystemExit(0 if actual == expected else 3)
 PY_FOOTER
     case ${status} in
         0) ;;
-        1) fail "${label}: retained-log terminal identity footer differs." ;;
+        3) fail "${label}: retained-log terminal identity footer differs." ;;
         *) test_error "${label}: unable to read retained-log footer (status ${status})." ;;
     esac
     assert_file_not_contains "${retained_log}" 'live-download-log.' \
@@ -642,6 +676,7 @@ find_test_processes() {
             "${TEST_OWNER_BASHPID:-$$}" "${BASHPID}" \
             "${previous_identities[@]}" -- "${TEST_ANNOUNCED_CONSUMERS[@]:-}" <<'PY_MOCK_OBSERVATION'
 import importlib.util
+import json
 import os
 import sys
 
@@ -651,6 +686,7 @@ spec = importlib.util.spec_from_file_location('mock_process_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 observed = module.Observer(token, marker_name='YTDLP_ARIA2_MOCK_PROCESS_TOKEN', allow_external=False)
+stage = 'owner'
 try:
     excluded = {int(owner), int(caller), os.getpid()}
     for pid in excluded:
@@ -658,12 +694,14 @@ try:
         if row is None or not observed.register_root(pid, row['start']):
             raise ValueError('Unable to authenticate fixture owner')
     detached = {}
+    stage = 'announced'
     divider = previous.index('--')
     for value in filter(None, previous[divider + 1:]):
         pid = int(value)
         row = observed.stat(pid)
         if row:
             observed.register(pid, row['start'])
+    stage = 'retained'
     for identity in filter(None, previous[:divider]):
         pid, start = map(int, identity.split(':'))
         if not observed.register(pid, start):
@@ -672,15 +710,39 @@ try:
             row = observed.stat(pid)
             if row and row['start'] == start and not observed.quiescent(pid, start):
                 detached[pid] = start
+    stage = 'sample'
     live = {int(pid): row['start'] for pid, row in observed.sample()['live'].items()}
+    stage = 'publication'
     for pid, start in (detached | live).items():
         if pid not in excluded:
             print(pid, start)
-except (OSError, ValueError, IndexError):
+except (OSError, ValueError, IndexError) as error:
+    # Never print exception text, process coordinates or marker data. A
+    # refused sample cannot be replaced by a subsequent successful census.
+    report = {'stage': stage}
+    if isinstance(error, OSError) and type(error.errno) is int and 1 <= error.errno <= 4095:
+        report['errno'] = error.errno
+        if getattr(error, 'origin', None) == 'native' and isinstance(getattr(error, 'detail', None), dict):
+            try:
+                public = module.copy_diagnostic({k: error.detail[k] for k in
+                                                 ('schema', 'complete', 'errno', 'operation', 'phase', 'source')})
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                if public['complete'] and public['errno'] == error.errno:
+                    report['diagnostic'] = public
+    print(json.dumps({'mock_scan_failure': report}, separators=(',', ':')), file=sys.stderr)
     print('FAIL: mock process observation is incomplete.', file=sys.stderr)
     sys.exit(70)
 finally:
-    observed.close()
+    failed = sys.exception() is not None
+    try:
+        observed.close()
+    except OSError:
+        print('FAIL: mock process observer shutdown also failed.' if failed else
+              'FAIL: mock process observer shutdown failed.', file=sys.stderr)
+        if not failed:
+            sys.exit(70)
 PY_MOCK_OBSERVATION
     ); then
         return 70

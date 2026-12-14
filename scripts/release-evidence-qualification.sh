@@ -62,7 +62,7 @@ retry_qualification_capture() {
     for attempt in 1 2 3; do
         if output=$("$@"); then
             printf '%s' "${output}"
-            return 0
+            return "$?"
         fi
         if ((attempt < 3)); then
             printf 'Warning: %s; retrying (%d/3).\n' \
@@ -167,7 +167,7 @@ assert_schedule_fresh() {
     local created_epoch
     local now_epoch
     local age_seconds
-    local max_age_seconds
+    local epoch_pattern='^(0|-?[123456789][0123456789]{0,17})$'
     local timestamp_pattern='\A[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])\z'
 
     if [[ -z ${run_json} ]]; then
@@ -183,15 +183,26 @@ assert_schedule_fresh() {
         fail_qualification "invalid createdAt timestamp for ${workflow}."
         return 65
     fi
-    if ! created_epoch=$(date -d "${created_at}" +%s); then
+    # Canonical signed seconds exclude arithmetic expressions and octal input.
+    # Even the difference between two 18-digit magnitudes fits signed int64.
+    if ! created_epoch=$(LC_ALL=C date -d "${created_at}" +%s) \
+        || [[ ! ${created_epoch} =~ ${epoch_pattern} ]]; then
         fail_qualification "invalid createdAt timestamp for ${workflow}: ${created_at}."
         return 65
     fi
-    now_epoch=$(date +%s)
+    if ! now_epoch=$(LC_ALL=C date +%s) || [[ ! ${now_epoch} =~ ${epoch_pattern} ]]; then
+        fail_qualification "unable to read the reference clock for ${workflow}."
+        return 65
+    fi
+    if [[ ! ${max_age_days} =~ ^[123456789][0123456789]*$ ]]; then
+        fail_qualification 'MAX_SCHEDULE_AGE_DAYS must be a positive integer.'
+        return 65
+    fi
     age_seconds=$((now_epoch - created_epoch))
-    max_age_seconds=$((max_age_days * 24 * 60 * 60))
 
-    if ((age_seconds < 0 || age_seconds > max_age_seconds)); then
+    # Fifteen or more digits in days exceed every admitted age. Never multiply
+    # that unbounded value, but still reject future timestamps.
+    if ((age_seconds < 0 || (${#max_age_days} <= 14 && age_seconds > max_age_days * 86400))); then
         fail_qualification \
             "latest successful scheduled run for ${workflow} is older than ${max_age_days} days."
         return 65
@@ -471,10 +482,12 @@ collect_scheduled_runs() {
     local real_tools_runs_json=''
     local real_tools_result=''
     local real_tools_proof=''
-    local real_tools_status=0
+    local stage_status=0
     local shfmt_runs_json=''
     local shfmt_result=''
 
+    # Capture each status explicitly. A conditional caller disables errexit
+    # throughout the function, even inside command substitutions.
     real_tools_runs_json=$(retry_qualification_capture \
         'unable to list scheduled real-tools runs' \
         gh run list -R "${repo}" \
@@ -482,15 +495,21 @@ collect_scheduled_runs() {
         --event schedule \
         --limit 20 \
         --json databaseId,workflowName,event,status,conclusion,headSha,createdAt,url)
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     real_tools_result=$(select_latest_successful_schedule "${real_tools_runs_json}")
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     assert_schedule_fresh "${real_tools_result}" real-tools.yml "${max_schedule_age_days}"
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     verify_scheduled_real_tools "${repo}" "${real_tools_result}" real_tools_proof
-    real_tools_status=$?
-    if ((real_tools_status != 0)); then
-        return "${real_tools_status}"
-    fi
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     real_tools_result=$(jq -c --argjson proof "${real_tools_proof}" \
         '. + {qualification: $proof}' <<<"${real_tools_result}")
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
 
     shfmt_runs_json=$(retry_qualification_capture \
         'unable to list scheduled shfmt runs' \
@@ -499,10 +518,16 @@ collect_scheduled_runs() {
         --event schedule \
         --limit 20 \
         --json databaseId,workflowName,event,status,conclusion,headSha,createdAt,url)
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     shfmt_result=$(select_latest_successful_schedule "${shfmt_runs_json}")
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
     assert_schedule_fresh "${shfmt_result}" shfmt-update.yml "${max_schedule_age_days}"
+    stage_status=$?
+    ((stage_status == 0)) || return "${stage_status}"
 
-    printf -v "${real_tools_output_variable}" '%s' "${real_tools_result}"
+    printf -v "${real_tools_output_variable}" '%s' "${real_tools_result}" || return "$?"
     printf -v "${shfmt_output_variable}" '%s' "${shfmt_result}"
 }
 

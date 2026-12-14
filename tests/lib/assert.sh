@@ -232,11 +232,43 @@ assert_equals() {
 
 # Keep the caller's matching options intact while comparing an admitted non-empty needle.
 _text_contains_literal() {
-    if shopt -q nocasematch; then
-        (shopt -u nocasematch && [[ $1 == *"$2"* ]])
-    else
+    local status=0 verdict=''
+    shopt -q nocasematch || status=$?
+    if ((status == 1)); then
         [[ $1 == *"$2"* ]]
+        return
     fi
+    ((status == 0)) || test_error "Cannot inspect nocasematch (status ${status})."
+
+    # A failed subshell must never certify the absence of private text.
+    verdict=$(
+        shopt -u nocasematch || exit "$?"
+        if [[ $1 == *"$2"* ]]; then
+            printf '0'
+        else
+            printf '1'
+        fi
+    ) || test_error "Cannot compare literal text (status $?)."
+    case ${verdict} in
+        0 | 1) return "${verdict}" ;;
+        *) test_error 'Cannot compare literal text (no verdict).' ;;
+    esac
+}
+
+# Compare every byte, including one LF added after the expected text.
+# Only cmp itself may report a mismatch (1). Bash also uses 1 when it
+# cannot open a redirection, so prepare the input on the enclosing group.
+assert_file_text_lf() {
+    (($# == 4)) || test_error 'assert_file_text_lf requires a path, text and two diagnostic labels.'
+    local file=$1 expected=$2 mismatch=$3 unavailable=$4 status=0
+    [[ ${file} != - ]] || file=./-
+    { cmp -s -- "${file}" - || status=$?; } <<<"${expected}" 2>/dev/null \
+        || test_error "${unavailable} (comparison setup failed)."
+    case ${status} in
+        0) ;;
+        1) fail "${mismatch}" ;;
+        *) test_error "${unavailable} (cmp status ${status})." ;;
+    esac
 }
 
 # Require a string to contain a non-empty literal fragment.

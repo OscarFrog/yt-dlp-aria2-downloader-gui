@@ -9,7 +9,7 @@
 # Caller-owned globals: declare names without assigning values or changing
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
-    TEST_ROOT TEST_ROOT_FD GUI_UNDER_TEST OUTPUT_DIR \
+    TEST_ROOT TEST_ROOT_FD TEST_ROOT_IDENTITY GUI_UNDER_TEST OUTPUT_DIR \
     PROJECT_DIR MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARG_LOG MOCK_ARIA2_ARG_LOG MOCK_PLAN_ARG_LOG \
     ASSERT_STDOUT ASSERT_STDERR ASSERT_OUTPUT \
@@ -18,6 +18,24 @@ declare -g \
 # Sourced by mock-integration.sh in the same Bash process. Helpers and tests
 # share its PROJECT_DIR, private TEST_ROOT paths, command doubles and assertions;
 # invocation remains under the entry point's options, traps and group dispatch.
+
+# Require exactly one comparison on the current producer invocation. A
+# missing observer, an unreadable input and a mismatch all fail closed.
+assert_result_input_observed() {
+    local receipt="${MOCK_POST_CALL_LOG}.comparison"
+    local -a comparison
+    [[ -f ${receipt} && ! -L ${receipt} ]] || test_error 'Missing initial result record receipt.'
+    if printf '0\n' | cmp -s -- - "${receipt}"; then
+        return 0
+    else
+        comparison=("${PIPESTATUS[@]}")
+    fi
+    # Only a clean inequality permits another read to classify the mismatch.
+    if ((comparison[0] == 0 && comparison[1] == 1)) && printf '1\n' | cmp -s -- - "${receipt}"; then
+        fail 'Mismatched initial result record.'
+    fi
+    test_error 'Cannot verify initial result record receipt.'
+}
 
 # The engine publishes exactly its normalized filesystem path and one LF.
 # The audio scenario also supplies the private receipt from its structural probe.
@@ -167,7 +185,7 @@ assert_audio_input_reaches_ytdlp() {
 }
 
 test_mock_engine_audio_downloads() {
-    local aria2_arguments_text aria2_option arguments_text content_video_result
+    local aria2_option content_video_result
     local expected_directory expected_output_template ffprobe_argument_log
     local ffprobe_media_identity_log forbidden_audio_format
     local injection_marker malicious_url missing_target_result
@@ -215,11 +233,7 @@ test_mock_engine_audio_downloads() {
 
     arguments=()
     read_arguments "${MOCK_ARG_LOG}" arguments
-    arguments_text=$(printf '%s\n' "${arguments[@]}")
-    assert_text_not_contains "${arguments_text}" 'http://' \
-        'yt-dlp POST argv contains no HTTP URL'
-    assert_text_not_contains "${arguments_text}" 'https://' \
-        'yt-dlp POST argv contains no HTTPS URL'
+    assert_no_http_url_in_argv "${arguments[@]}"
     assert_array_contains arguments '--ignore-config' 'yt-dlp ignores user configuration'
     assert_array_contains arguments '--no-plugin-dirs' 'yt-dlp clears plugin directories'
     assert_array_contains arguments '--no-update' 'yt-dlp cannot self-update'
@@ -245,6 +259,7 @@ test_mock_engine_audio_downloads() {
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     aria2_arguments=()
     read_arguments "${MOCK_ARIA2_ARG_LOG}" aria2_arguments
+    assert_no_http_url_in_argv "${aria2_arguments[@]}"
 
     assert_array_contains_prefix aria2_arguments '--input-file=' \
         'private aria2 input-file argument'
@@ -261,11 +276,6 @@ test_mock_engine_audio_downloads() {
     assert_array_contains aria2_arguments '--stderr=false' \
         'machine-progress aria2 progress remains on stdout'
 
-    aria2_arguments_text=$(printf '%s\n' "${aria2_arguments[@]}")
-    assert_text_not_contains "${aria2_arguments_text}" 'http://' \
-        'aria2 argv contains no HTTP URL'
-    assert_text_not_contains "${aria2_arguments_text}" 'https://' \
-        'aria2 argv contains no HTTPS URL'
     assert_array_not_contains arguments '--machine-progress' \
         'internal wrapper option isolation'
     for forbidden_audio_format in mp3 m4a opus; do
@@ -314,7 +324,7 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio --machine-progress \
         -- 'https://example.com/watch?v=machine-output-channel-contract'
     assert_text_not_contains "${ASSERT_STDOUT}" \
-        "${SCRIPT_NAME:-download-video.sh} version" \
+        'download-video.sh version' \
         'machine stdout excludes the human version banner'
     assert_text_not_contains "${ASSERT_STDOUT}" \
         'Download completed successfully.' \
@@ -338,8 +348,8 @@ test_mock_engine_audio_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${content_video_result}" \
         -- 'https://example.com/watch?v=audio-content-video'
-    [[ ! -e ${content_video_result} ]] \
-        || fail 'Audio mode published a result-file while content video remained.'
+    assert_mock_result_absent "${content_video_result}" \
+        'Audio mode published a result-file while content video remained.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the final media file failed FFprobe validation:' \
         'audio content-video rejection diagnostic'
@@ -401,12 +411,16 @@ test_mock_engine_audio_downloads() {
 
     prepare_argument_log 'result-path-normalization'
     normalized_result_file="${TEST_ROOT}/normalized-result.txt"
+    printf '%s\n' "${OUTPUT_DIR}/stale-result.webm" "${OUTPUT_DIR}/Mock media [abc123].webm" \
+        >"${MOCK_POST_CALL_LOG}.expected"
+    : >"${MOCK_POST_CALL_LOG}.comparison"
     assert_status 0 'result path record is normalized to one valid line' \
         env MOCK_PREPEND_STALE_RESULT=1 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${normalized_result_file}" \
         -- 'https://example.com/watch?v=result-normalization'
+    assert_result_input_observed
     assert_mock_result_path "${normalized_result_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" 'normalized result path content'
 
@@ -422,8 +436,8 @@ test_mock_engine_audio_downloads() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'yt-dlp did not report a valid final media path inside the destination directory.' \
         'missing or outside result target diagnostic'
-    [[ ! -e ${missing_target_result} ]] \
-        || fail 'An invalid result path was published.'
+    assert_mock_result_absent "${missing_target_result}" \
+        'An invalid result path was published.'
 
     # Scenario: positional separator handling.
     prepare_argument_log 'terminal-separator'
@@ -470,6 +484,10 @@ test_mock_engine_audio_downloads() {
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- $'https://example.com/\177private-control-token'
+    assert_text_contains "${ASSERT_OUTPUT}" 'the URL must not contain control characters.' \
+        'DEL rejection identifies the control byte'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'private-control-token' \
+        'DEL rejection does not echo private input'
 
     printf '%s\n' $'https://example.com/\033private-control-token' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw ESC control byte' \
@@ -478,6 +496,8 @@ test_mock_engine_audio_downloads() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the URL must not contain control characters.' \
         'private URL file control-character diagnostic'
+    assert_text_not_contains "${ASSERT_OUTPUT}" 'private-control-token' \
+        'ESC rejection does not echo private input'
 
     printf 'https://example.com/\0private-control-token\n' >"${url_file}"
     assert_status 2 'a private URL file rejects a raw NUL control byte' \
@@ -492,18 +512,32 @@ test_mock_engine_audio_downloads() {
     # Reject raw control bytes without narrowing valid Unicode or encoded URL data.
     printf '%s\n' 'https://exemple.fr/été?q=東京&encoded=%07' >"${url_file}"
     prepare_argument_log 'unicode-private-url-file'
-    assert_status 0 'Unicode and percent-encoded URL bytes remain accepted' \
-        env MOCK_URL_SEEN_LOG="${url_seen_log}" \
+    assert_audio_input_reaches_ytdlp 'Unicode and percent-encoded URL bytes remain accepted' \
+        'https://exemple.fr/été?q=東京&encoded=%07' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio --url-file "${url_file}"
-    assert_file_has_line "${url_seen_log}" \
-        'https://exemple.fr/été?q=東京&encoded=%07' \
-        'private URL batch preserves Unicode and percent encoding'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
+# The launcher owns the descriptor and keeps it out of the engine. A matching
+# line in another file, or among additional bytes, cannot prove preservation.
+assert_mock_preserved_media() {
+    (($# == 4)) || test_error 'assert_mock_preserved_media requires a file, descriptor, line and label.'
+    local file=$1 descriptor=$2 expected=$3 label=$4 comparison=0
+    [[ -f ${file} && ! -L ${file} && ${file} -ef /proc/self/fd/${descriptor} ]] \
+        || fail "${label}: the original file was removed or replaced."
+    {
+        cmp -s -- "${file}" - || comparison=$?
+    } <<<"${expected}" || test_error 'Cannot supply the expected media bytes.'
+    case ${comparison} in
+        0) ;;
+        1) fail "${label}: the original bytes changed." ;;
+        *) test_error "${label}: cannot compare the original media." ;;
+    esac
+}
+
 test_mock_engine_video_downloads() {
-    local enabled_readout existing_audio_path
+    local activity_logs argument enabled_readout existing_audio_fd existing_audio_path
     local -a arguments video_aria2_arguments
 
     # Scenario: video mode.
@@ -535,8 +569,10 @@ test_mock_engine_video_downloads() {
         assert_array_not_contains video_aria2_arguments "${enabled_readout}" \
             'ordinary CLI explicitly enables aria2 machine readout'
     done
-    assert_text_not_contains "$(printf '%s\n' "${arguments[@]}")" \
-        '--show-console-readout=true' 'machine progress disabled in ordinary CLI mode'
+    for argument in "${arguments[@]}"; do
+        assert_text_not_contains "${argument}" '--show-console-readout=true' \
+            'machine progress disabled in ordinary CLI mode'
+    done
 
     # video-engine succeeds immediately before this validation scenario
     # and leaves its committed direct-transfer artifact in the shared mock
@@ -577,14 +613,17 @@ test_mock_engine_video_downloads() {
 
     existing_audio_path="${OUTPUT_DIR}/Mock media [abc123].webm"
     printf '%s\n' 'preserve existing audio result' >"${existing_audio_path}"
+    exec {existing_audio_fd}<"${existing_audio_path}"
     prepare_argument_log 'existing-media-no-overwrite'
+    activity_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 1 'engine refuses to overwrite an existing final media file' \
         env MOCK_ENFORCE_NO_OVERWRITE=1 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=existing-media'
-    assert_file_has_line "${existing_audio_path}" 'preserve existing audio result' \
+        -- 'https://example.com/watch?v=existing-media' {existing_audio_fd}<&-
+    assert_mock_preserved_media "${existing_audio_path}" "${existing_audio_fd}" 'preserve existing audio result' \
         'existing final media is preserved'
+    exec {existing_audio_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" \
         '[DESTINATION_EXISTS]' \
         'existing media collision helper diagnostic identifier'
@@ -593,8 +632,8 @@ test_mock_engine_video_downloads() {
         'existing media collision controlled reason'
     assert_text_not_contains "${ASSERT_OUTPUT}" 'Mock media [abc123].webm' \
         'existing collision diagnostics exclude the private media basename'
-    [[ ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'Existing media collision started an unnecessary aria2 transfer.'
+    assert_mock_logs_stayed_empty "${activity_logs}" \
+        'Existing media collision started an unnecessary aria2 transfer.' "${MOCK_ARIA2_ARG_LOG}"
     rm -f -- "${existing_audio_path}"
 }
 
@@ -648,8 +687,8 @@ assert_youtube_hls_remux_input() {
 
 # Observe a name directly below the admitted parent (the test root by default).
 # A broken link still occupies the name. An inspection error has its own status.
-assert_hls_race_result_absent() {
-    (($# == 2 || $# == 3)) || test_error 'assert_hls_race_result_absent requires a path, label and optional parent descriptor.'
+assert_mock_result_absent() {
+    (($# == 2 || $# == 3)) || test_error 'assert_mock_result_absent requires a path, label and optional parent descriptor.'
     local path=$1 label=$2 status=0
     python3 -IB - "${path}" "${3-${TEST_ROOT_FD}}" <<'PY_RACE_RESULT' || status=$?
 import os
@@ -671,7 +710,7 @@ PY_RACE_RESULT
     case ${status} in
         0) ;;
         3) fail "${label}" ;;
-        *) test_error 'Cannot inspect the HLS result name.' ;;
+        *) test_error 'Cannot inspect the mock result name.' ;;
     esac
 }
 
@@ -746,7 +785,7 @@ PY_RETAINED_REMUX
 }
 
 test_mock_engine_youtube_hls() {
-    local hls_collision_result hls_existing_target hls_mkv_source_ffmpeg_args
+    local hls_collision_result hls_existing_fd hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
@@ -778,7 +817,7 @@ test_mock_engine_youtube_hls() {
         -- 'https://www.youtube.com/watch?v=synthetic-live' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" '[HLS_LIVE_UNSAFE]' \
         'YouTube HLS live refusal diagnostic'
-    assert_hls_race_result_absent "${youtube_hls_result}" \
+    assert_mock_result_absent "${youtube_hls_result}" \
         'Refused live HLS launched FFmpeg or published a result.'
     assert_mock_logs_stayed_empty "${activity_logs}" \
         'Refused live HLS launched FFmpeg or published a result.' "${youtube_hls_ffmpeg_args}"
@@ -821,7 +860,7 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS remux emits a finished machine record'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mkv" ]] \
         || fail 'The custom YouTube HLS remux did not create the MKV file.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'The repaired YouTube HLS MP4 intermediate was not removed.' "${hls_output_fd}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
@@ -859,6 +898,7 @@ test_mock_engine_youtube_hls() {
 
     hls_existing_target="${OUTPUT_DIR}/Mock media [abc123].mkv"
     printf 'preserve existing MKV\n' >"${hls_existing_target}"
+    exec {hls_existing_fd}<"${hls_existing_target}"
     hls_collision_result="${TEST_ROOT}/youtube-hls-collision-result.txt"
     prepare_argument_log 'youtube-hls-existing-target'
     activity_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}") || exit "$?"
@@ -867,15 +907,16 @@ test_mock_engine_youtube_hls() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox \
         --result-file "${hls_collision_result}" \
-        -- 'https://www.youtube.com/watch?v=youtube-hls-collision' {hls_output_fd}<&-
-    assert_file_has_line "${hls_existing_target}" 'preserve existing MKV' \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-collision' {hls_output_fd}<&- {hls_existing_fd}<&-
+    assert_mock_preserved_media "${hls_existing_target}" "${hls_existing_fd}" 'preserve existing MKV' \
         'existing YouTube HLS MKV is preserved'
+    exec {hls_existing_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media destination already exists; refusing to overwrite it' \
         'existing YouTube HLS MKV diagnostic'
-    assert_hls_race_result_absent "${hls_collision_result}" \
+    assert_mock_result_absent "${hls_collision_result}" \
         'An HLS target collision published a result file.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'An HLS target collision started a transfer before admission.' "${hls_output_fd}"
     assert_mock_logs_stayed_empty "${activity_logs}" \
         'An HLS target collision started a transfer before admission.' "${MOCK_POST_CALL_LOG}"
@@ -901,7 +942,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].remuxed.mkv" \
         'mock remuxed media payload' \
         'transaction-owned MKV source publishes a verified remux'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Validated transaction-owned MKV source was not removed.' "${hls_output_fd}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     youtube_hls_ffmpeg_arguments=()
@@ -926,7 +967,7 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox \
         --result-file "${hls_publish_collision_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-publication-race' {hls_output_fd}<&-
-    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+    assert_mock_result_absent "${hls_publish_collision_result}" \
         'An HLS publication race published a result file.'
     assert_file_has_line "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'preserve racing MKV destination' \
@@ -958,7 +999,7 @@ test_mock_engine_youtube_hls() {
     assert_retained_mock_hls_remux "${hls_publish_collision_temps[0]}" "${retained_reference}" \
         'The next session did not preserve the retained HLS remux.'
     rm -- "${retained_reference}" 2>/dev/null || test_error 'Cannot release the retained HLS remux reference.'
-    assert_hls_race_result_absent "${hls_publish_collision_result}" \
+    assert_mock_result_absent "${hls_publish_collision_result}" \
         'An unrelated session created the previous HLS result file.'
     rm -f -- \
         "${hls_publish_collision_result}" \
@@ -992,7 +1033,7 @@ test_mock_engine_youtube_hls() {
         'changed temporary HLS remux inode survives cleanup'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'Temporary remux replacement did not preserve the HLS source.'
-    assert_hls_race_result_absent "${hls_temp_replacement_result}" \
+    assert_mock_result_absent "${hls_temp_replacement_result}" \
         'Temporary remux replacement published a result file.'
     rm -f -- \
         "${hls_temp_replacement_temps[@]}" \
@@ -1024,7 +1065,7 @@ test_mock_engine_youtube_hls() {
     assert_file_has_line "${hls_publish_replacement_temps[0]}" \
         'foreign HLS publication replacement' \
         'publication does not move or remove the injected replacement'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'Successful descriptor-bound publication retained the HLS source.' "${hls_output_fd}"
     rm -f -- \
         "${hls_publish_replacement_result}" \
@@ -1073,11 +1114,11 @@ test_mock_engine_youtube_hls() {
             1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
             *) test_error 'Cannot read the mock source-duration reply.' ;;
         esac
-        assert_hls_race_result_absent "${oversized_duration_result}" \
+        assert_mock_result_absent "${oversized_duration_result}" \
             'Oversized HLS duration published a result file.'
         assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
             'Oversized HLS duration did not retain the repaired source.' 'mock media payload' "${hls_output_fd}"
-        assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+        assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
             'Oversized HLS duration published an MKV.' "${hls_output_fd}"
         rm -- "${retained_reference}" "${OUTPUT_DIR}/Mock media [abc123].mp4"
     done
@@ -1088,10 +1129,10 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' env MOCK_FFPROBE_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the repaired HLS source duration' 'unknown HLS source duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown HLS source duration machine error'
-    assert_hls_race_result_absent "${youtube_hls_source_duration_result}" \
+    assert_mock_result_absent "${youtube_hls_source_duration_result}" \
         'Unknown HLS source duration published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] || fail 'Unknown HLS source duration did not retain the repaired MP4.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Unknown HLS source duration published an MKV.' "${hls_output_fd}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
@@ -1101,10 +1142,10 @@ test_mock_engine_youtube_hls() {
     assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the remuxed MKV duration' 'unknown remuxed MKV duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown remuxed MKV duration machine error'
-    assert_hls_race_result_absent "${youtube_hls_final_duration_result}" \
+    assert_mock_result_absent "${youtube_hls_final_duration_result}" \
         'Unknown remuxed MKV duration published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] || fail 'Unknown remuxed MKV duration did not retain the repaired MP4.'
-    assert_hls_race_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
+    assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mkv" \
         'Unknown remuxed MKV duration published a final MKV.' "${hls_output_fd}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].mp4"
 
@@ -1120,7 +1161,7 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' \
         'YouTube HLS remux failure emits an error machine record'
-    assert_hls_race_result_absent "${youtube_hls_failed_result}" \
+    assert_mock_result_absent "${youtube_hls_failed_result}" \
         'A failed YouTube HLS remux published a result file.'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mp4" ]] \
         || fail 'A failed YouTube HLS remux did not preserve the fixed MP4 intermediate.'
@@ -1133,7 +1174,7 @@ test_mock_engine_youtube_hls() {
     cli_root=$(python3 -IB "${PROJECT_DIR}/private-aria2-plan.py" private-root {hls_output_fd}<&-) \
         || test_error 'Cannot locate the private HLS fixture root.'
     exec {cli_root_fd}<"${cli_root}" || test_error 'Cannot open the private HLS fixture root.'
-    assert_hls_race_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
+    assert_mock_result_absent "${cli_final}" 'The HLS CLI fixture already contains its final MKV.' "${hls_output_fd}"
     cli_logs="${MOCK_POST_CALL_LOG}.hls-cli"
     mkdir -m 700 -- "${cli_logs}" || test_error 'Cannot prepare the private HLS POST log directory.'
     (umask 077 && : >"${cli_logs}/transactions.nul") || test_error 'Cannot prepare the private HLS transaction receipt.'
@@ -1157,7 +1198,7 @@ test_mock_engine_youtube_hls() {
     read_arguments "${cli_logs}/arguments.nul" youtube_hls_arguments
     assert_ytdlp_option_value youtube_hls_arguments --load-info-json "${cli_metadata}/transfer-plan.json" \
         'HLS CLI private transaction'
-    assert_hls_race_result_absent "${cli_metadata}" \
+    assert_mock_result_absent "${cli_metadata}" \
         'The HLS CLI run left its private transaction directory.' "${cli_root_fd}"
     shopt -s nullglob
     youtube_hls_path_files=("${OUTPUT_DIR}"/.yt-dlp-path.*)
@@ -1185,12 +1226,89 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS URL diagnostic'
 }
 
+# Pin the replacement before starting the engine. The mock root owns both
+# possible destinations and reclaims them only after child quiescence.
+assert_mock_record_exchange() {
+    (($# >= 5)) || test_error 'Expected record kind, status, label and engine arguments.'
+    local kind=$1 expected=$2 label=$3 replacement held identity directory entry
+    local -a records=()
+    shift 3
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'Cannot authenticate the record exchange root.'
+    [[ ${kind} == result || ${kind} == path ]] || test_error 'Unexpected record kind.'
+    replacement=$(mktemp --tmpdir="${TEST_ROOT}" "mock-${kind}.XXXXXXXX") \
+        || test_error 'Cannot prepare the mock record.'
+    printf '%s\n' 'foreign result-record replacement' >"${replacement}" \
+        || test_error 'Cannot write the mock record.'
+    exec {held}<"${replacement}" || test_error 'Cannot retain the mock record.'
+    identity=$(stat -Lc '%d:%i' -- "/proc/self/fd/${held}") \
+        || test_error 'Cannot identify the mock record.'
+    assert_status "${expected}" "${label}" \
+        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
+        MOCK_RECORD_ROOT_ID="${TEST_ROOT_IDENTITY}" \
+        MOCK_RECORD_SOURCE="${replacement##*/}" MOCK_RECORD_SOURCE_ID="${identity}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio "$@" {held}<&-
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'The record exchange root changed.'
+    [[ ! -e ${replacement} && ! -L ${replacement} ]] \
+        || fail 'The replacement was not moved into the record slot.'
+    if [[ ${kind} == result ]]; then
+        directory=${TEST_ROOT}
+    else
+        directory=$(mock_private_metadata_directory) || exit "$?"
+        for entry in plan.json cookies.txt aria2.input manifest.json; do
+            [[ ! -e ${directory}/${entry} && ! -L ${directory}/${entry} ]] \
+                || fail 'Preserved internal-record replacement retained authentication metadata.'
+        done
+    fi
+    records=("${directory}/.yt-dlp-${kind}."????????)
+    ((${#records[@]} == 1)) || fail 'Expected exactly one exchanged path record.'
+    assert_mock_preserved_media "${records[0]}" "${held}" 'foreign result-record replacement' "${label}"
+    exec {held}<&- || test_error 'Cannot close the mock record.'
+}
+
+# The final 75 alone does not identify which member of the PLAN pipeline
+# failed. Observe both doubles and the engine's diagnosis independently.
+assert_mock_plan_filter_failure() {
+    (($# == 3)) || test_error 'Expected producer status, URL and label.'
+    local expected=$1 url=$2 label=$3 proof post_reference status=0
+    [[ ${expected} == 0 || ${expected} == 23 ]] || test_error 'Unexpected PLAN producer status.'
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'plan-filter.XXXXXXXX') \
+        || test_error 'Cannot prepare PLAN receipts.'
+    post_reference=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}") \
+        || test_error 'Cannot prepare POST activity observations.'
+    env MOCK_PLAN_EXIT_STATUS="${expected}" MOCK_PIPELINE_REDACTOR_FAILURE=1 \
+        MOCK_PLAN_OUTCOMES="${proof}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio -- "${url}" \
+        >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_equals 75 "${status}" "${label}"
+    cmp -s -- "${MOCK_PLAN_CALL_LOG}" - <<<'call' \
+        || test_error 'Expected exactly one PLAN attempt.'
+    if [[ ! -f ${proof}/producer || -L ${proof}/producer ]] \
+        || ! cmp -s -- "${proof}/producer" - <<<"${expected}"; then
+        test_error 'Cannot confirm the PLAN producer exit.'
+    fi
+    if [[ ! -f ${proof}/filter || -L ${proof}/filter ]] \
+        || ! cmp -s -- "${proof}/filter" - <<<'75'; then
+        test_error 'Cannot confirm the diagnostic filter exit.'
+    fi
+    assert_file_has_line "${proof}/stderr" \
+        '[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics.' \
+        'PLAN filter failure diagnostic'
+    assert_file_has_line "${proof}/stderr" 'Download failed during format planning with exit code 75.' \
+        'PLAN filter status diagnostic'
+    assert_mock_logs_stayed_empty "${post_reference}" \
+        'Failed PLAN allowed unexpected POST activity.' "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}"
+}
+
 test_mock_engine_failure_paths() {
     local atomic_result_file existing_result_file existing_result_fd held_lock_fd
     local result_comparison=0
-    local lock_file lock_key lock_root
+    local lock_file lock_key lock_root scheme
     local result_hardlink_fallback_file hardlink_failure_receipt
-    local replaced_result_file replaced_result_record replaced_result_record_path
+    local replaced_result_file
     local unsafe_output_dir unsafe_output_parent shared_media
     local unsafe_result_parent
     local unsafe_runtime_dir unsafe_runtime_parent
@@ -1299,6 +1417,8 @@ test_mock_engine_failure_paths() {
 
     atomic_result_file="${TEST_ROOT}/atomic-result.txt"
     prepare_argument_log 'atomic-result-failure'
+    printf '%s\n' "${OUTPUT_DIR}/Mock media [abc123].webm" >"${MOCK_POST_CALL_LOG}.expected"
+    : >"${MOCK_POST_CALL_LOG}.comparison"
     assert_status 7 'failed engine run does not publish a result path' \
         env MOCK_PLAN_PROTOCOL='m3u8_native' \
         MOCK_YTDLP_EXIT_STATUS=7 \
@@ -1307,7 +1427,8 @@ test_mock_engine_failure_paths() {
         --output-dir "${OUTPUT_DIR}" \
         --result-file "${atomic_result_file}" \
         -- 'https://example.com/watch?v=atomic-result'
-    [[ ! -e ${atomic_result_file} ]] \
+    assert_result_input_observed
+    [[ ! -e ${atomic_result_file} && ! -L ${atomic_result_file} ]] \
         || fail 'A failed engine run published a stale or partial result file.'
 
     result_hardlink_fallback_file="${TEST_ROOT}/result-hardlink-fallback.txt"
@@ -1334,32 +1455,19 @@ test_mock_engine_failure_paths() {
     # The descriptor-bound record remains authoritative for normalization,
     # validation, and no-clobber publication; the foreign pathname is preserved.
     replaced_result_file="${TEST_ROOT}/replaced-result-record.txt"
-    replaced_result_record="${TEST_ROOT}/replaced-result-record-path.txt"
     prepare_argument_log 'replaced-result-record'
-    assert_status 13 'an unlinked authenticated result inode fails closed' \
-        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
-        MOCK_REPLACED_RESULT_RECORD_PATH="${replaced_result_record}" \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
+    assert_mock_record_exchange result 13 'an unlinked authenticated result inode fails closed' \
         --result-file "${replaced_result_file}" \
         -- 'https://example.com/watch?v=replaced-result-record'
     [[ ! -e ${replaced_result_file} && ! -L ${replaced_result_file} ]] \
         || fail 'A replacement temporary record reached the public result path.'
-    replaced_result_record_path=$(<"${replaced_result_record}")
-    assert_file_has_line "${replaced_result_record_path}" \
-        'foreign result-record replacement' \
-        'foreign temporary result-record replacement is preserved'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'preserving a changed temporary path record' \
         'changed temporary result-record diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'private result-path pathname changed during publication' \
         'unlinked authenticated result-record refusal diagnostic'
-    rm -f -- \
-        "${replaced_result_file}" \
-        "${replaced_result_record}" \
-        "${replaced_result_record_path}" \
-        "${OUTPUT_DIR}/Mock media [abc123].webm"
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'aria2-producer-status'
     assert_status 29 'aria2 pipeline preserves the transport status' \
@@ -1381,26 +1489,18 @@ test_mock_engine_failure_paths() {
         'malformed UTF-8 URL is redacted under the inherited UTF-8 locale'
     assert_text_not_contains "${ASSERT_OUTPUT}" 'CaseSensitive' \
         'aria2 diagnostics redact every supported HTTP scheme casing'
+    for scheme in http https HTTP HTTPS hTtP hTtPs; do
+        assert_text_contains "${ASSERT_OUTPUT}" "Scheme diagnostic ${scheme}: [REDACTED_URL]" \
+            "aria2 preserves the redacted diagnostic for ${scheme}"
+    done
 
     prepare_argument_log 'pipeline-redactor-status'
-    assert_status 75 'a successful producer does not mask redactor failure' \
-        env MOCK_PIPELINE_REDACTOR_FAILURE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=pipeline-redactor-status'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'format planning with exit code 75' \
-        'redactor failure status diagnostic'
+    assert_mock_plan_filter_failure 0 'https://example.com/watch?v=pipeline-redactor-status' \
+        'a successful producer does not mask redactor failure'
 
     prepare_argument_log 'pipeline-redactor-priority'
-    assert_status 75 'redactor failure remains fatal when the producer also fails' \
-        env MOCK_PLAN_EXIT_STATUS=23 MOCK_PIPELINE_REDACTOR_FAILURE=1 \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=pipeline-redactor-priority'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'format planning with exit code 75' \
-        'redactor failure is not masked by a producer failure'
+    assert_mock_plan_filter_failure 23 'https://example.com/watch?v=pipeline-redactor-priority' \
+        'redactor failure remains fatal when the producer also fails'
 
     # A second engine instance targeting the same canonical destination must fail
     # before yt-dlp can manipulate shared .part, merge, or remux files.
@@ -1444,28 +1544,126 @@ test_mock_engine_failure_paths() {
     exec {held_lock_fd}>&-
 }
 
+# Callers have observed worker startup or the completed mutation.
+# The PLAN and transfer vectors must already be complete and agree. Only the
+# fixture's own runtime is eligible for test mutation or cleanup.
 mock_private_metadata_directory() {
-    local argument previous=''
-    local -a arguments=()
-    mapfile -d '' -t arguments <"${MOCK_PLAN_ARG_LOG}"
-    for argument in "${arguments[@]}"; do
-        if [[ ${previous} == --cookies ]]; then
-            printf '%s\n' "${argument%/*}"
-            return 0
-        fi
+    local LC_ALL=C
+    local argument parent cookie='' directory path
+    local cookies=0 inputs=0 jars=0
+    local -a plan_arguments=() transfer_arguments=()
+    for path in "${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"; do
+        [[ -f ${path} && ! -L ${path} ]] || test_error 'Missing or indirect metadata receipt.'
+    done
+    cmp -s -- "${MOCK_PLAN_CALL_LOG}" - <<<'call' \
+        || test_error 'Expected one complete PLAN invocation.'
+    read_arguments "${MOCK_PLAN_ARG_LOG}" plan_arguments
+    read_arguments "${MOCK_ARIA2_ARG_LOG}" transfer_arguments
+
+    local previous=''
+    for argument in "${plan_arguments[@]}"; do
+        if [[ ${previous} == --cookies ]]; then cookie=${argument}; fi
+        case ${argument} in
+            --cookies) ((cookies += 1)) ;;
+            --cookies=*) test_error 'Unexpected inline PLAN cookie option.' ;;
+            *) ;;
+        esac
         previous=${argument}
     done
-    return 1
+    parent="${TEST_ROOT}/runtime/yt-dlp-aria2-downloader-${EUID}"
+    directory=${cookie%/*}
+    [[ ${cookies} == 1 && ${cookie} == "${directory}/cookies.txt" &&
+        ${directory%/*} == "${parent}" && ${directory##*/} =~ ^[.]yt-dlp-aria2[.][A-Za-z0-9]{8}$ ]] \
+        || test_error 'Unexpected PLAN metadata location.'
+    [[ -d ${TEST_ROOT} && ! -L ${TEST_ROOT} && ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} ]] \
+        || test_error 'The mock root changed before metadata inspection.'
+    for path in "${TEST_ROOT}/runtime" "${parent}" "${directory}"; do
+        [[ ! -L ${path} && -d ${path} && -O ${path} ]] \
+            || test_error 'Unsafe mock metadata directory.'
+    done
+    for argument in "${transfer_arguments[@]}"; do
+        case ${argument} in
+            "--input-file=${directory}/aria2.input") ((inputs += 1)) ;;
+            "--load-cookies=${cookie}") ((jars += 1)) ;;
+            --input-file | --input-file=* | --load-cookies | --load-cookies=*)
+                test_error 'PLAN and aria2 metadata receipts disagree.'
+                ;;
+            *) ;;
+        esac
+    done
+    ((inputs == 1 && jars == 1)) || test_error 'Missing or duplicate aria2 metadata options.'
+    printf '%s\n' "${directory}"
+}
+
+# Only the four fixed, quiescent synthetic trees are read. The separate
+# post-crash workspace may still have live users and is not a fixture.
+mock_staging_fingerprint() {
+    (($# == 4)) || return 2
+    python3 -IB - "$@" <<'PY_STAGING_FINGERPRINT'
+"""Compare private test fixtures without echoing paths or file contents."""
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+MARKER = '.yt-dlp-aria2-owner-v1'
+LEGACY = {'plan.json', 'cookies.txt'}
+MARKED = LEGACY | {MARKER, 'aria2.input', 'manifest.json', 'foreign.txt'}
+
+
+def identity(info):
+    """Keep object identity and metadata, except access time affected by inspection."""
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def fingerprint():
+    """A missing or altered test object is distinct from an inspection error."""
+    records = []
+    for path, names, mode in zip(sys.argv[1:], (LEGACY, MARKED, {MARKER}, {MARKER}),
+                                 (0o700, 0o700, 0o755, 0o700), strict=True):
+        root = Path(path)
+        info = root.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
+                or info.st_uid != os.geteuid() or set(os.listdir(root)) != names):
+            return 'changed'
+        records.append(identity(info))
+        for name in sorted(names):
+            entry = root / name
+            info = entry.lstat()
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.geteuid() or not 0 < info.st_size <= 256):
+                return 'changed'
+            with entry.open('rb') as stream:
+                data = stream.read(257)
+                held = os.fstat(stream.fileno())
+                if len(data) != info.st_size or identity(held) != identity(info):
+                    raise OSError('incomplete fixture observation')
+            records.append((name, identity(info), hashlib.sha256(data).hexdigest()))
+    return hashlib.sha256(repr(records).encode('ascii')).hexdigest()
+
+
+try:
+    print(fingerprint())
+except FileNotFoundError:
+    print('changed')
+except OSError:
+    sys.exit(2)
+PY_STAGING_FINGERPRINT
 }
 
 test_mock_engine_private_staging() {
     local active_file_log active_file_pid active_file_plan active_file_replacement
     local active_file_result active_file_staging active_file_started
     local active_file_status active_file_termination_marker
-    local ambiguous_marked attempt crash_log crash_pid crash_result crash_metadata crash_output
+    local ambiguous_marked attempt crash_log crash_pid crash_result crash_output
     local crash_start_time crash_status
     local crash_staging crash_started crash_started_seen cross_candidate
     local invalid_mode legacy_exact other_output owned_staging_leftover
+    local initial_staging final_staging preserved_staging warning_status
+    local warning_prefix='Warning: preserving legacy staging for manual inspection: '
+    local -a staging_fixtures
     local prepared_logs=''
     local replacement_log replacement_original replacement_pid
     local replacement_result replacement_staging replacement_started
@@ -1476,7 +1674,7 @@ test_mock_engine_private_staging() {
     local successful_mutation_staging successful_mutation_variable
     local -a successful_mutation_cases=(input manifest)
     local sticky_output_dir sticky_output_parent sticky_staging_leftover
-    local staging_symlink_target symlink_candidate symlink_text sentinel_status=0
+    local staging_symlink_target symlink_candidate symlink_text
     local successful_mode successful_media
 
     # A root- or current-user-owned sticky shared ancestor protects private
@@ -1555,12 +1753,16 @@ test_mock_engine_private_staging() {
 
     printf '%s\n' 'yt-dlp-aria2-private-staging-v1' \
         >"${replacement_staging}/.yt-dlp-aria2-owner-v1"
+    # Use an eligible basename so only the directory identity bars removal.
     printf '%s\n' 'foreign replacement must survive active cleanup' \
-        >"${replacement_staging}/foreign-sentinel"
+        >"${replacement_staging}/item-000.download"
 
     chmod 600 -- \
         "${replacement_staging}/.yt-dlp-aria2-owner-v1" \
-        "${replacement_staging}/foreign-sentinel"
+        "${replacement_staging}/item-000.download"
+
+    local replacement_fd
+    exec {replacement_fd}<"${replacement_staging}/item-000.download"
 
     # TERM drives the real engine shutdown/EXIT cleanup path. The worker was
     # synchronized above; no timing window or arbitrary production sleep is
@@ -1575,11 +1777,14 @@ test_mock_engine_private_staging() {
         'private staging replacement TERM exit status'
     wait_for_file "${replacement_termination_marker}" 10 \
         'private staging replacement worker receives TERM'
+    assert_mock_term_receipt "${replacement_termination_marker}" \
+        "private staging replacement worker"
     assert_no_test_processes \
         'private staging replacement left worker processes'
 
-    [[ -f ${replacement_staging}/foreign-sentinel ]] \
-        || fail 'Active cleanup deleted the foreign replacement staging directory.'
+    assert_mock_preserved_media "${replacement_staging}/item-000.download" "${replacement_fd}" \
+        'foreign replacement must survive active cleanup' 'replacement staging'
+    exec {replacement_fd}<&-
     [[ -d ${replacement_original} ]] \
         || fail 'Active cleanup unexpectedly followed the moved original staging.'
 
@@ -1624,12 +1829,7 @@ test_mock_engine_private_staging() {
 
     wait_for_file "${active_file_started}" 10 \
         'private staging sensitive-file replacement worker startup'
-    active_file_staging=''
-    for ((attempt = 0; attempt < 100; attempt++)); do
-        active_file_staging=$(mock_private_metadata_directory)
-        [[ -n ${active_file_staging} ]] && break
-        sleep 0.05
-    done
+    active_file_staging=$(mock_private_metadata_directory) || exit "$?"
     [[ -n ${active_file_staging} && -d ${active_file_staging} ]] \
         || fail 'Sensitive-file replacement staging was not created.'
     active_file_plan="${active_file_staging}/plan.json"
@@ -1641,6 +1841,8 @@ test_mock_engine_private_staging() {
     printf '%s\n' 'foreign allowlisted-name replacement must survive cleanup' \
         >"${active_file_replacement}"
     chmod 600 -- "${active_file_replacement}"
+    local active_plan_fd
+    exec {active_plan_fd}<"${active_file_replacement}"
     mv -Tf -- "${active_file_replacement}" "${active_file_plan}"
     kill -TERM -- "${active_file_pid}" 2>/dev/null \
         || fail 'Unable to terminate sensitive-file replacement worker.'
@@ -1651,19 +1853,24 @@ test_mock_engine_private_staging() {
         'private staging sensitive-file replacement TERM exit status'
     wait_for_file "${active_file_termination_marker}" 10 \
         'private staging sensitive-file replacement receives TERM'
-    assert_file_contains "${active_file_plan}" \
+    assert_mock_term_receipt "${active_file_termination_marker}" \
+        "private staging sensitive-file replacement worker"
+    assert_mock_preserved_media "${active_file_plan}" "${active_plan_fd}" \
         'foreign allowlisted-name replacement must survive cleanup' \
         'identity-changed private plan replacement'
-    [[ ! -e ${active_file_staging}/cookies.txt &&
-        ! -e ${active_file_staging}/aria2.input &&
-        ! -e ${active_file_staging}/manifest.json ]] \
-        || fail 'Sensitive-file replacement cleanup retained transaction secrets.'
+    exec {active_plan_fd}<&-
+    local removed_metadata
+    for removed_metadata in cookies.txt aria2.input manifest.json; do
+        [[ ! -e ${active_file_staging}/${removed_metadata} && ! -L ${active_file_staging}/${removed_metadata} ]] \
+            || fail 'Sensitive-file replacement cleanup retained transaction secrets.'
+    done
     assert_file_contains "${active_file_log}" \
         'preserving ambiguous private aria2 authentication metadata' \
         'sensitive-file replacement preservation diagnostic'
     assert_no_test_processes \
         'private staging sensitive-file replacement left worker processes'
-    rm -rf -- "${active_file_staging}"
+    # Leave all three metadata cases to the descriptor-anchored root cleanup.
+    # Never recursively remove a path derived from recorded arguments.
     rm -f -- \
         "${active_file_started}" \
         "${active_file_result}" \
@@ -1703,7 +1910,7 @@ test_mock_engine_private_staging() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             "${successful_mutation_diagnostic}" \
             "replaced aria2 ${successful_mutation_name} removal diagnostic"
-        successful_mutation_staging=$(mock_private_metadata_directory)
+        successful_mutation_staging=$(mock_private_metadata_directory) || exit "$?"
         [[ -n ${successful_mutation_staging} ]] || test_error 'Cannot locate the private aria2 staging directory.'
         replacement_status_code=0
         python3 -IB - "${replacement_identities}" "${successful_mutation_staging}" \
@@ -1774,7 +1981,6 @@ PY_REPLACEMENT_IDENTITY
         assert_text_contains "${ASSERT_OUTPUT}" \
             'preserving ambiguous private aria2 authentication metadata' \
             "replaced aria2 ${successful_mutation_name} preservation diagnostic"
-        rm -rf -- "${successful_mutation_staging}"
         rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm" "${replacement_identities}" \
             "${replacement_identities}.${successful_mutation_file}"
     done
@@ -1858,7 +2064,7 @@ PY_REPLACEMENT_IDENTITY
     [[ -f ${crash_staging}/.yt-dlp-aria2-owner-v1 ]] \
         || fail 'Crash staging ownership marker is missing.'
 
-    crash_metadata=$(mock_private_metadata_directory)
+    mock_private_metadata_directory >/dev/null
     wait_for_worker_registration_cleanup 5 \
         'Crash worker readiness cleanup'
 
@@ -1912,12 +2118,12 @@ PY_OWNED_STAGING_CRASH
     crash_status=0
     wait "${crash_pid}" || crash_status=$?
     assert_equals 137 "${crash_status}" 'owned private-staging crash SIGKILL status'
-    sleep 0.2
+    assert_no_test_processes 'private staging crash left a live mock process'
 
     [[ -d ${crash_staging} ]] \
         || fail 'SIGKILL unexpectedly ran private staging cleanup.'
-    [[ ! -e ${crash_result} ]] \
-        || fail 'SIGKILL crash published a result-file.'
+    assert_mock_result_absent "${crash_result}" \
+        'SIGKILL crash published a result-file.'
 
     legacy_exact="${crash_output}/.yt-dlp-aria2.LEGACY01"
     ambiguous_marked="${crash_output}/.yt-dlp-aria2.AMBIG001"
@@ -1970,14 +2176,24 @@ PY_OWNED_STAGING_CRASH
         >"${cross_candidate}/.yt-dlp-aria2-owner-v1"
     chmod 600 -- "${cross_candidate}/.yt-dlp-aria2-owner-v1"
 
+    staging_fixtures=("${legacy_exact}" "${ambiguous_marked}" "${invalid_mode}" "${cross_candidate}")
+    initial_staging=$(mock_staging_fingerprint "${staging_fixtures[@]}") \
+        || test_error 'Cannot inspect staging fixture before launch.'
+    [[ ${initial_staging} =~ ^[0123456789abcdef]{64}$ ]] \
+        || test_error 'Cannot admit initial staging fixture.'
+
     prepare_argument_log 'private-staging-crash-reservation'
     prepared_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}") \
         || exit "$?"
-    assert_status 75 'uncertain crash keeps conflicting media reserved' \
+    assert_status_split 75 'uncertain crash keeps conflicting media reserved' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${crash_output}" --mode audio \
         -- 'https://example.com/watch?v=private-staging-crash'
+    assert_mock_receipt "${MOCK_PLAN_CALL_LOG}" call 'conflicting retry reached planning'
+    _text_contains_literal $'\n'"${ASSERT_STDERR}"$'\n' \
+        $'\nError: [RESOURCE_BUSY] media resources remain reserved after an unconfirmed shutdown; inspect the preserved session\n' \
+        || fail 'The retry did not encounter the active crash checkpoint.'
     assert_mock_logs_stayed_empty "${prepared_logs}" \
         'An unconfirmed crash allowed another transfer into its resources.' \
         "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}"
@@ -2015,21 +2231,39 @@ PY_OWNED_STAGING_CRASH
         || test_error 'Cannot read the preserved staging symlink.'
     builtin test "${symlink_text}" = "${staging_symlink_target}." \
         || fail 'Staging symlink target changed.'
-    cmp -s -- "${staging_symlink_target}/sentinel" - 2>/dev/null <<<'target must survive' || sentinel_status=$?
-    case ${sentinel_status} in
-        0) ;;
-        1) fail 'Staging symlink target sentinel contents changed.' ;;
-        *) test_error "Cannot verify staging symlink target sentinel (status ${sentinel_status})." ;;
-    esac
+    assert_file_text_lf "${staging_symlink_target}/sentinel" 'target must survive' \
+        'Staging symlink target sentinel contents changed.' 'Cannot verify staging symlink target sentinel'
     [[ -d ${cross_candidate} ]] \
         || fail 'A different output directory was cleaned cross-destination.'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'preserving legacy staging for manual inspection' \
-        'ambiguous staging preservation diagnostic'
+    final_staging=$(mock_staging_fingerprint "${staging_fixtures[@]}") \
+        || test_error 'Cannot inspect staging fixture after launch.'
+    [[ ${final_staging} == changed || ${final_staging} =~ ^[0123456789abcdef]{64}$ ]] \
+        || test_error 'Cannot inspect staging fixture from a malformed receipt.'
+    [[ ${final_staging} == "${initial_staging}" ]] \
+        || fail 'An abandoned staging fixture changed.'
+    # One warning about a different directory is insufficient. Do not copy
+    # the complete engine log into the test failure diagnostic.
+    for preserved_staging in "${crash_staging}" "${legacy_exact}" "${ambiguous_marked}" \
+        "${invalid_mode}" "${symlink_candidate}" "${cross_candidate}"; do
+        warning_status=0
+        _text_contains_literal $'\n'"${ASSERT_OUTPUT}"$'\n' \
+            $'\n'"${warning_prefix}${preserved_staging##*/}"$'\n' \
+            || warning_status=$?
+        case ${warning_status} in
+            0)
+                [[ ${preserved_staging} != "${cross_candidate}" ]] \
+                    || fail 'Cross-destination staging preservation warning.'
+                ;;
+            1)
+                [[ ${preserved_staging} == "${cross_candidate}" ]] \
+                    || fail 'Missing staging preservation warning.'
+                ;;
+            *) test_error 'Cannot inspect staging preservation warning.' ;;
+        esac
+    done
 
     rm -rf -- \
         "${crash_staging}" \
-        "${crash_metadata}" \
         "${legacy_exact}" \
         "${ambiguous_marked}" \
         "${invalid_mode}" \
@@ -2040,9 +2274,9 @@ PY_OWNED_STAGING_CRASH
 }
 
 test_mock_engine_network_destination() {
-    local scenario mode protocol network_output result_file phase_log final_path private_path
+    local scenario mode protocol network_output result_file phase_log final_path
     local legacy_staging legacy_identity current_legacy_identity
-    local final_entries filesystem_magic workspace_path
+    local final_entries filesystem_magic
     local scenario_url='https://example.com/watch?v=network-fixture'
     local -a profile_arguments=()
 
@@ -2112,16 +2346,9 @@ test_mock_engine_network_destination() {
         final_entries=$(find "${network_output}" -mindepth 1 -maxdepth 1 -printf '.\n' | wc -l)
         assert_equals 3 "${final_entries}" \
             'destination contains only final media and the two preexisting entries'
-        while IFS= read -r workspace_path; do
-            [[ ! -e ${workspace_path} && ! -L ${workspace_path} ]] \
-                || fail "Local media workspace survived successful ${scenario}."
-        done <"${phase_log}.workspaces"
+        assert_mock_network_records "${scenario}" "${phase_log}"
         assert_text_not_contains "${ASSERT_OUTPUT}" 'preserving ambiguous' \
             'normal network completion does not refuse active staging cleanup'
-        while IFS= read -r private_path; do
-            [[ ! -e ${private_path} ]] \
-                || fail "Private metadata survived controlled completion for ${scenario}."
-        done <"${phase_log}.paths"
 
         assert_file_has_line "${phase_log}" 'plan:private' \
             "private metadata during ${scenario} extraction"
@@ -2141,9 +2368,60 @@ test_mock_engine_network_destination() {
     done
 }
 
+# Discover retained media from the fresh fixture, never from a diagnostic.
+# Only cleanup_test_root may remove the fixture, after process quiescence.
+read_retained_mock_workspace() {
+    (($# == 3)) || test_error 'Expected an output name, private cache and workspace prefix.'
+    local output_name=$1 cache=$2 prefix=$3
+    local parent="${cache}/yt-dlp-aria2-downloader-${EUID}"
+    local -a matches
+
+    builtin test "${cache%/*}" = "${TEST_ROOT}" \
+        || test_error 'Retained media cache must be a direct child of the mock root.'
+    [[ ${TEST_ROOT} -ef /proc/self/fd/${TEST_ROOT_FD} && ! -L ${TEST_ROOT} &&
+        -d ${cache} && ! -L ${cache} && -d ${parent} && ! -L ${parent} ]] \
+        || test_error 'Cannot authenticate the retained media parent.'
+    matches=("${parent}"/"${prefix}".????????)
+    [[ ${#matches[@]} == 1 && -d ${matches[0]} && ! -L ${matches[0]} ]] \
+        || fail 'Expected exactly one private retained workspace.'
+    printf -v "${output_name}" '%s' "${matches[0]}"
+}
+
+# HTTP goes through aria2 and a native replay. HLS has no aria2 step.
+assert_retained_mock_transfer() {
+    (($# == 4)) || test_error 'Expected phase log, workspace, protocol and diagnostics.'
+    local log=$1 workspace=$2 protocol=$3 diagnostics=$4
+    local expected=$'filesystem:0xfe534d42\nplan:private' paths=${workspace}
+    local line reports=0
+
+    case ${protocol} in
+        http)
+            expected+=$'\naria2:private'
+            paths+=$'\n'"${workspace}"
+            ;;
+        m3u8_native) ;;
+        *) test_error 'Unexpected retained transfer protocol.' ;;
+    esac
+    assert_mock_receipt "${log}" "${expected}"$'\nnative:private' \
+        'retained workspace reached the expected private transfer phases'
+    assert_mock_receipt "${log}.workspaces" "${paths}"$'\n'"${workspace}" \
+        'every transfer phase used the retained workspace'
+    while IFS= read -r line; do
+        case ${line} in
+            'Local media workspace: '*)
+                builtin test "${line}" = "Local media workspace: ${workspace}" \
+                    || fail 'Engine reported another recovery workspace.'
+                ((reports += 1))
+                ;;
+            *) ;;
+        esac
+    done <<<"${diagnostics}"
+    assert_equals 1 "${reports}" 'engine reports its retained workspace once'
+}
+
 test_mock_engine_network_failures() {
-    local scenario output result phases variable expected protocol workspace line
-    local private_path failure_value repaired_media
+    local scenario output result phases variable expected protocol workspace cache
+    local failure_value repaired_media
     local -a profile=()
     local -a remux_temps=()
 
@@ -2151,7 +2429,7 @@ test_mock_engine_network_failures() {
         output="${TEST_ROOT}/network-failure-${scenario}"
         result="${TEST_ROOT}/network-failure-${scenario}.result"
         phases="${TEST_ROOT}/network-failure-${scenario}.phases"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         expected=23
         protocol=http
         profile=()
@@ -2187,9 +2465,11 @@ test_mock_engine_network_failures() {
         if [[ ${scenario} == remux-swap ]]; then
             failure_value=1
         fi
+        cache="${phases}"'.cache % $'
+        mkdir -m 0700 -- "${cache}"
         prepare_argument_log "network-failure-${scenario}"
         assert_status "${expected}" "network ${scenario} preserves failure status" \
-            env MOCK_NETWORK_PERMISSIONS=1 \
+            env XDG_CACHE_HOME="${cache}" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2198,23 +2478,14 @@ test_mock_engine_network_failures() {
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             "${profile[@]}" -- 'https://www.youtube.com/watch?v=network-failure'
-        [[ ! -e ${result} ]] || fail "Network ${scenario} published a failed result."
+        assert_mock_result_absent "${result}" \
+            "Network ${scenario} published a failed result."
         assert_directory_empty "${output}" \
             "network ${scenario} leaves destination untouched on failure"
-        if [[ -f ${phases}.paths ]]; then
-            while IFS= read -r private_path; do
-                [[ ! -e ${private_path} ]] \
-                    || fail "Network ${scenario} retained private metadata."
-            done <"${phases}.paths"
-        fi
+        assert_mock_network_records "${scenario}" "${phases}"
         if [[ ${scenario} == remux || ${scenario} == source-swap || ${scenario} == remux-swap ]]; then
-            workspace=''
-            while IFS= read -r line; do
-                case ${line} in
-                    'Local media workspace: '*) workspace=${line#*: } ;;
-                    *) ;;
-                esac
-            done <<<"${ASSERT_OUTPUT}"
+            read_retained_mock_workspace workspace "${cache}" .media-work
+            assert_retained_mock_transfer "${phases}" "${workspace}" "${protocol}" "${ASSERT_OUTPUT}"
             if [[ ${scenario} == remux || ${scenario} == remux-swap ]]; then
                 repaired_media="${workspace}/Mock media [abc123].mp4"
                 [[ -n ${workspace} && ! -L ${repaired_media} && -f ${repaired_media} && -s ${repaired_media} ]] \
@@ -2237,9 +2508,6 @@ test_mock_engine_network_failures() {
                     'foreign media substituted during FFprobe' \
                     'foreign replaced source is preserved after rejected publication'
             fi
-            # This private directory was created by this exact fixture run and
-            # deliberately preserved by the engine for recovery.
-            rm -rf -- "${workspace}"
         fi
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
             "network ${scenario} diagnostics contain no secrets"
@@ -2331,7 +2599,8 @@ wait_for_download_exit() {
         # The parent delivers TERM after the real native child was reaped,
         # while the caller still has not armed its pending-validation flag.
         [[ ${ARTE_MEDIA_VALIDATION_PENDING} == false && ${ARTE_AV_TRANSFER_ACTIVE} == true ]] || exit 92
-        printf 'reaped\n' >"${fixture_root}/reaped"
+        printf 'reaped\n' >"${fixture_root}/reaped.tmp" || exit 93
+        mv -T -- "${fixture_root}/reaped.tmp" "${fixture_root}/reaped" || exit 93
         while :; do sleep 0.01; done
     fi
     return "${status}"
@@ -2416,13 +2685,15 @@ for name, status in cases.items():
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         try:
+            if process.stdin is None:
+                raise RuntimeError("native signal barrier needs a private input pipe")
             process.stdin.write(source + program)
             process.stdin.close()
             process.stdin = None
             deadline = time.monotonic() + 5
             while not (case / 'reaped').exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert (case / 'reaped').read_text() == 'reaped\n', 'native child did not reach the post-reap signal barrier'
+            assert (case / 'reaped').read_bytes() == b'reaped\n', 'native child did not reach the post-reap signal barrier'
             process.terminate()
             stdout, stderr = process.communicate(timeout=10)
             result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
@@ -2463,14 +2734,15 @@ test_mock_engine_network_publication_failures() {
         output="${TEST_ROOT}/publication é % ${scenario}"
         result="${TEST_ROOT}/publication-${scenario}.result"
         phases="${TEST_ROOT}/publication-${scenario}.phases"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         printf '%s\n' 'preexisting media' >"${output}/existing-media"
         existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
         expected=70
         [[ ${scenario} != rename-term ]] || expected=143
+        mkdir -m 0700 -- "${phases}.cache"
         prepare_argument_log "publication-${scenario}"
         assert_status "${expected}" "publication ${scenario} cannot report success" \
-            env MOCK_NETWORK_PERMISSIONS=1 \
+            env XDG_CACHE_HOME="${phases}.cache" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2478,7 +2750,8 @@ test_mock_engine_network_publication_failures() {
             "${PROJECT_DIR}/download-video.sh" \
             --output-dir "${output}" --mode video --result-file "${result}" \
             -- 'https://example.com/watch?v=publication-fixture'
-        [[ ! -e ${result} ]] || fail 'Unconfirmed publication created a success record.'
+        assert_mock_result_absent "${result}" \
+            'Unconfirmed publication created a success record.'
         assert_file_has_line "${phases}.fault" "${scenario}" \
             'publication reached the injected syscall boundary'
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
@@ -2488,7 +2761,9 @@ test_mock_engine_network_publication_failures() {
             'publication failure preserves preexisting inode and timestamps'
         # This independent snapshot checks actual recovery data, not a diagnostic
         # or the helper's identity predicate. No remote final is rolled back.
-        python3 -I -B - "${phases}.source" "${output}" "${scenario}" <<'PY_PUBLICATION_RECOVERY'
+        read_retained_mock_workspace workspace "${phases}.cache" .media-work
+        assert_retained_mock_transfer "${phases}" "${workspace}" http "${ASSERT_OUTPUT}"
+        python3 -I -B - "${phases}.source" "${output}" "${scenario}" "${workspace}" <<'PY_PUBLICATION_RECOVERY'
 import hashlib
 import json
 from pathlib import Path
@@ -2496,6 +2771,8 @@ import sys
 
 record = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 source = Path(record["path"])
+if source.parent != Path(sys.argv[4]) or source.is_symlink() or not source.is_file():
+    raise SystemExit("publication source outside the retained fixture")
 metadata = source.stat()
 assert (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) == (
     record["device"], record["inode"], record["size"], record["mtime"]
@@ -2510,20 +2787,16 @@ if sys.argv[3] != "write-enospc":
 assert {entry.name for entry in output.iterdir()} == expected, "unexpected remote residue"
 assert {entry.name for entry in source.parent.iterdir()} == {source.name}, "unexpected private residue"
 PY_PUBLICATION_RECOVERY
-        workspace=$(python3 -I -B -c \
-            'import json, pathlib, sys; print(pathlib.Path(json.loads(pathlib.Path(sys.argv[1]).read_text())["path"]).parent)' \
-            "${phases}.source")
         assert_no_test_processes "publication ${scenario} left descendants"
-        # The fixture recorded this exact private workspace before publication.
-        rm -rf -- "${workspace}"
     done
 }
 
 test_mock_engine_network_signals() {
-    local scenario output result phases marker termination protocol private_path
+    local scenario output result phases marker termination protocol
+    local dialog_receipt
     local state_home log_dir
     local -a invocation=()
-    local -a retained_logs=()
+    local -a retained_logs=() result_targets=()
 
     for scenario in HUP INT TERM gui-direct gui-hls; do
         output="${TEST_ROOT}/network-cancel-${scenario}"
@@ -2531,7 +2804,7 @@ test_mock_engine_network_signals() {
         phases="${TEST_ROOT}/network-cancel-${scenario}.phases"
         marker="${TEST_ROOT}/network-cancel-${scenario}.started"
         termination="${TEST_ROOT}/network-cancel-${scenario}.terminated"
-        mkdir -- "${output}"
+        mkdir -m 0700 -- "${output}"
         protocol=http
         case ${scenario} in
             INT | gui-hls) protocol=m3u8_native ;;
@@ -2541,7 +2814,7 @@ test_mock_engine_network_signals() {
         invocation=(
             env MOCK_NETWORK_PERMISSIONS=1
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py"
-            MOCK_NETWORK_PHASE_LOG="${phases}"
+            MOCK_NETWORK_CANCEL=1 MOCK_NETWORK_FS_MAGIC=0xfe534d42 MOCK_NETWORK_PHASE_LOG="${phases}"
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}"
             MOCK_PLAN_PROTOCOL="${protocol}" MOCK_LONG_DOWNLOAD=1
             MOCK_STARTED_MARKER="${marker}"
@@ -2553,10 +2826,20 @@ test_mock_engine_network_signals() {
             # state separate from the later successful GUI scenarios.
             state_home="${TEST_ROOT}/network-cancel-${scenario}.state"
             log_dir="${state_home}/yt-dlp-aria2-downloader"
+            dialog_receipt="${TEST_ROOT}/network-cancel-${scenario}.status"
+            : >"${dialog_receipt}"
             assert_status 130 "network ${scenario} cancellation" \
                 "${invocation[@]}" XDG_STATE_HOME="${state_home}" MOCK_CANCEL=1 \
+                MOCK_CANCEL_DIALOG_RECEIPT="${dialog_receipt}" \
+                MOCK_CANCEL_RESULT_LOG="${result}" \
                 MOCK_USE_DEFAULT_PROFILE=1 \
                 MOCK_ZENITY_WAIT_FOR_WORKER_START=1 "${GUI_UNDER_TEST}"
+            assert_mock_receipt "${dialog_receipt}" 1 "network ${scenario} cancel dialog"
+            assert_mock_receipt "${result}.check" checked "network ${scenario} result before cleanup"
+            read_arguments "${result}" result_targets
+            assert_equals 1 "${#result_targets[@]}" "network ${scenario} engine result target"
+            [[ ! -e ${result_targets[0]%/*} && ! -L ${result_targets[0]%/*} ]] \
+                || fail "Network ${scenario} retained its GUI session."
             shopt -s nullglob
             retained_logs=("${log_dir}"/download-*.log)
             shopt -u nullglob
@@ -2575,40 +2858,170 @@ test_mock_engine_network_signals() {
                 "${invocation[@]}" python3 "${MOCK_BIN}/network-signal.py" \
                 "${scenario}" "${PROJECT_DIR}/download-video.sh" \
                 "${output}" "${result}" "${TEST_ROOT}/network-cancel-${scenario}.log"
+            [[ ! -e ${result} && ! -L ${result} ]] || fail "Network ${scenario} cancellation published a result."
         fi
-        [[ ! -e ${result} ]] || fail "Network ${scenario} cancellation published a result."
         assert_directory_empty "${output}" \
             "network ${scenario} leaves no remote partial media"
         assert_file_not_contains "${phases}" 'leaked' \
             "network ${scenario} private metadata during cancellation"
-        while IFS= read -r private_path; do
-            [[ ! -e ${private_path} ]] \
-                || fail "Network ${scenario} retained private metadata."
-        done <"${phases}.paths"
+        # A stopped process alone cannot prove signal delivery or the phases
+        # reached by the original transfer and the competing CLI plan.
+        assert_mock_network_records "${scenario}" "${phases}" "${termination}"
         assert_no_test_processes "network ${scenario} left descendants"
     done
 }
 
-mock_engine_internal_record_cleanup() {
-    local internal_record_log="${TEST_ROOT}/internal-record-replacement-path"
-    local internal_record=''
+# The mocks have exited. Bind complete path records to the phases actually
+# expected, including failures before any observer can publish a path.
+assert_mock_network_records() {
+    (($# == 2 || $# == 3)) || test_error 'Expected a network scenario, log and optional signal receipt.'
+    local scenario=$1 observation_status=0
+    python3 -IB - "$@" <<'PY_NETWORK_RECORDS' || observation_status=$?
+"""Check the closed network logs after the worker and any competitor exit."""
 
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+
+def receipt(path: str) -> bytes:
+    """Only complete reads of regular non-link evidence are admissible."""
+    source = Path(path)
+    if not stat.S_ISREG(source.lstat().st_mode):
+        raise SystemExit(2)
+    return source.read_bytes()
+
+
+def paths(path: str, count: int) -> list[bytes]:
+    """The fixture writes one absolute name per LF-terminated record."""
+    *entries, tail = receipt(path).split(b"\n")
+    if tail or len(entries) != count:
+        raise SystemExit(4)
+    for entry in entries:
+        if not entry.startswith(b"/") or b"\0" in entry or b".." in entry.split(b"/"):
+            raise SystemExit(4)
+    return entries
+
+
+def require_removed(path: bytes, *, status: int = 5) -> None:
+    """Only ENOENT proves absence. A dangling symlink is still an entry."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    raise SystemExit(status)
+
+
+def verify_cleanup(phases: str, gui: bool, direct: bool) -> None:
+    """Check one workspace per engine and report any surviving entry."""
+    work = paths(phases + ".workspaces", 2 if gui else 3)
+    metadata = paths(phases + ".paths", 4 if gui else 6)
+    first, last = os.path.dirname(metadata[0]), os.path.dirname(metadata[-1])
+    if work[0] != work[1] or (not gui and (work[0] == work[2] or first == last)):
+        raise SystemExit(4)
+    expected = [first + b"/cookies.txt", first + b"/plan.json", first + b"/cookies.txt"]
+    expected.append(first + (b"/aria2.input" if direct else b"/transfer-plan.json"))
+    if not gui:
+        expected.extend([last + b"/cookies.txt", last + b"/plan.json"])
+    if metadata != expected:
+        raise SystemExit(4)
+    for workspace in work:
+        if not re.fullmatch(
+            rb"\.media-work\.[A-Za-z0-9]{8}", os.path.basename(workspace)
+        ):
+            raise SystemExit(4)
+    for parent in (first, last):
+        if not re.fullmatch(
+            rb"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", os.path.basename(parent)
+        ):
+            raise SystemExit(4)
+    for entry in dict.fromkeys((*work, *metadata, first, last)):
+        require_removed(entry)
+
+
+def verify(scenario: str, phases: str, termination: str) -> None:
+    """Bind the simulated filesystem, plan, replay and signal to each case."""
+    protocol, signum = {
+        "HUP": (b"http", b"HUP"),
+        "INT": (b"m3u8_native", b"INT"),
+        "TERM": (b"http_dash_segments", b"TERM"),
+        "gui-direct": (b"http", b"TERM"),
+        "gui-hls": (b"m3u8_native", b"TERM"),
+    }[scenario]
+    gui = scenario.startswith("gui-")
+    direct = protocol == b"http"
+    plan = b"filesystem:0xfe534d42\nplan:" + protocol + b":private\n"
+    transfer = b"aria2:private\n" if direct else b"native:" + protocol + b":private\n"
+    if receipt(phases) != plan + transfer + (b"" if gui else plan):
+        raise SystemExit(3)
+    if receipt(termination) != signum:
+        raise SystemExit(6)
+    verify_cleanup(phases, gui, direct)
+
+
+def verify_transfer(scenario: str, phases: str) -> None:
+    """Check cleanup without treating retained recovery media as a leak."""
+    if scenario == "plan":
+        # The planning mock fails before calling network-check.py.
+        for suffix in (".paths", ".workspaces"):
+            require_removed(os.fsencode(phases + suffix), status=4)
+        return
+    direct = scenario in ("direct-video", "direct-audio", "source-swap")
+    completed = scenario in ("direct-video", "direct-audio", "native-hls", "native-dash", "youtube-hls")
+    if not completed and scenario not in ("aria2", "native", "remux", "source-swap", "remux-swap"):
+        raise SystemExit(2)
+    names = [b"cookies.txt", b"plan.json"]
+    if direct:
+        names.extend((b"cookies.txt", b"aria2.input"))
+    if scenario != "aria2":
+        # The aria2 failure is injected before its observer and native replay.
+        names.extend((b"cookies.txt", b"transfer-plan.json"))
+    records = paths(phases + ".paths", len(names))
+    parent = os.path.dirname(records[0])
+    if not re.fullmatch(rb"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", os.path.basename(parent)):
+        raise SystemExit(4)
+    if records != [parent + b"/" + name for name in names]:
+        raise SystemExit(4)
+    for entry in dict.fromkeys(records):
+        require_removed(entry)
+    require_removed(parent)
+    # Later failures have separate assertions for retained recovery media.
+    if completed or scenario in ("aria2", "native"):
+        count = 1 if scenario == "aria2" else 3 if direct else 2
+        work = paths(phases + ".workspaces", count)
+        if len(set(work)) != 1 or not re.fullmatch(
+            rb"\.media-work\.[A-Za-z0-9]{8}", os.path.basename(work[0])
+        ):
+            raise SystemExit(4)
+        require_removed(work[0])
+
+
+try:
+    if len(sys.argv) == 3:
+        verify_transfer(sys.argv[1], sys.argv[2])
+    elif sys.argv[1] in ("HUP", "INT", "TERM", "gui-direct", "gui-hls"):
+        verify(sys.argv[1], sys.argv[2], sys.argv[3])
+    else:
+        raise SystemExit(2)
+except OSError:
+    raise SystemExit(2) from None
+PY_NETWORK_RECORDS
+    case ${observation_status} in
+        0) ;;
+        3) fail "Network ${scenario} cancellation phase sequence differs." ;;
+        4) fail "Network ${scenario} path records differ." ;;
+        5) fail "Network ${scenario} retained private metadata or workspace." ;;
+        6) fail "Network ${scenario} worker received the wrong signal." ;;
+        *) test_error "Network ${scenario} evidence unavailable (status ${observation_status})." ;;
+    esac
+}
+
+mock_engine_internal_record_cleanup() {
     prepare_argument_log 'internal-record-replacement-after-download'
-    assert_status 0 'CLI without result-file preserves an exchanged internal path record' \
-        env MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE=1 \
-        MOCK_REPLACED_RESULT_RECORD_PATH="${internal_record_log}" \
-        "${PROJECT_DIR}/download-video.sh" \
-        --output-dir "${OUTPUT_DIR}" --mode audio \
+    assert_mock_record_exchange path 0 'CLI without result-file preserves an exchanged internal path record' \
         -- 'https://example.com/watch?v=internal-record-replacement'
-    IFS= read -r internal_record <"${internal_record_log}"
-    assert_file_has_line "${internal_record}" 'foreign result-record replacement' \
-        'parent metadata cleanup cannot erase a refused internal-record replacement'
-    [[ ! -e ${internal_record%/*}/plan.json &&
-        ! -e ${internal_record%/*}/cookies.txt &&
-        ! -e ${internal_record%/*}/aria2.input &&
-        ! -e ${internal_record%/*}/manifest.json ]] \
-        || fail 'Preserved internal-record replacement retained authentication metadata.'
-    rm -rf -- "${internal_record%/*}"
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 }
 
@@ -2673,11 +3086,14 @@ exit 7
 EOF_NETWORK_CLEANUP_BOUNDARIES
     for case_name in staging-mode marker-mode staging-file repaired-source; do
         workspace_record="${TEST_ROOT}/cleanup-boundary-${case_name}.path"
+        mkdir -m 0700 -- "${workspace_record}.cache"
         prepare_argument_log "network-cleanup-boundary-${case_name}"
         assert_status 7 "parent workspace preserves refused ${case_name} replacement" \
-            bash "${harness}" "${source_copy}" \
+            env XDG_CACHE_HOME="${workspace_record}.cache" bash "${harness}" "${source_copy}" \
             "${PROJECT_DIR}/private-aria2-plan.py" "${case_name}" "${workspace_record}"
-        IFS= read -r workspace_path <"${workspace_record}"
+        read_retained_mock_workspace workspace_path "${workspace_record}.cache" .fixture-media
+        assert_mock_receipt "${workspace_record}" "${workspace_path}" \
+            'cleanup harness retained its own workspace'
         if [[ ${case_name} == staging-mode || ${case_name} == marker-mode ]]; then
             assert_file_has_line "${workspace_path}/.yt-dlp-aria2.ModeTest/.yt-dlp-aria2-owner-v1" \
                 'yt-dlp-aria2-private-staging-v1' \
@@ -2696,7 +3112,6 @@ EOF_NETWORK_CLEANUP_BOUNDARIES
             assert_file_has_line "${workspace_path}/source.mp4.before-swap" \
                 'original repaired source' 'moved original source is preserved'
         fi
-        rm -rf -- "${workspace_path}"
     done
 }
 

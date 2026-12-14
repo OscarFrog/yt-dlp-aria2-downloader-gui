@@ -78,7 +78,7 @@ impl MembershipRead {
     }
 }
 
-/// Wire ordinal of the classified stat read during cgroup candidate admission.
+/// Stat read during group binding. Cgroup candidate admission exports the ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GroupStatRead {
@@ -292,6 +292,30 @@ impl Dir {
     }
     pub fn row(&self) -> Result<Row> {
         self.read_row(None)
+    }
+    /// Keep QUIESCENT refusals distinct from census and admission failures.
+    pub fn quiescent_row(&self, pid: u32, read: GroupStatRead) -> Result<Row> {
+        self.read_row(Some(pid)).map_err(|mut first| {
+            // Only static operation names cross the wire, never the field contents.
+            macro_rules! at_read {
+                ($cause:literal) => {
+                    match read {
+                        GroupStatRead::Initial => concat!("quiescent_initial_", $cause),
+                        GroupStatRead::BeforePidfd => concat!("quiescent_before_pidfd_", $cause),
+                        GroupStatRead::AfterPidfd => concat!("quiescent_after_pidfd_", $cause),
+                    }
+                };
+            }
+            first.op = match first.op {
+                "snapshot_group_missing" => at_read!("missing"),
+                "snapshot_group_syntax" => at_read!("syntax"),
+                "snapshot_group_range" => at_read!("range"),
+                "snapshot_group_negative" => at_read!("negative"),
+                "snapshot_group_sentinel" => at_read!("sentinel"),
+                _ => return first,
+            };
+            first
+        })
     }
     pub fn registered_row(&self, pid: u32, read: GroupStatRead) -> Result<Row> {
         self.read_row(Some(pid)).map_err(|mut first| {
@@ -819,6 +843,12 @@ mod tests {
                 assert_eq!(STAT_OPENS.take(), 1, "STAT stat opens");
                 let member = crate::observe::check_leaf_member(root, pid, || {}).unwrap_err();
                 assert_eq!(STAT_OPENS.take(), 1, "initial member stat opens");
+                let query = crate::command(&["QUIESCENT", &pid.to_string(), "17"], root, &mut None)
+                    .unwrap_err();
+                assert_eq!(STAT_OPENS.take(), 1, "quiescence stat opens");
+                let cause = expected.strip_prefix("snapshot_group_").unwrap();
+                assert_eq!(query.op, format!("quiescent_initial_{cause}"));
+                assert_eq!((query.errno, query.pid, query.start), (EIO, pid, 17));
                 observed.push((expected, census, stat, member));
             }
             fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
@@ -829,14 +859,26 @@ mod tests {
                 fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
                 let count = std::cell::Cell::new(0);
                 STAT_OPENS.set(0);
-                let observed = crate::observe::check_leaf_member(root, pid, || {
+                let inject = || {
                     count.set(count.get() + 1);
                     if count.get() == stage {
                         fs::write(&stat_path, record("-1", "-1", "0", pid)).unwrap();
                     }
-                });
+                };
+                let observed = crate::observe::check_leaf_member(root, pid, inject);
                 assert_eq!(STAT_OPENS.take(), stage as u64, "staged member stat opens");
                 staged.push((stage, count.get(), observed.err()));
+
+                fs::write(&stat_path, record("41", "41", "1", pid)).unwrap();
+                count.set(0);
+                let query = crate::observe::quiescent_with(root, pid, 17, inject).unwrap_err();
+                let expected = match stage {
+                    1 => "quiescent_initial_sentinel",
+                    2 => "quiescent_before_pidfd_sentinel",
+                    _ => "quiescent_after_pidfd_sentinel",
+                };
+                assert_eq!((count.get(), STAT_OPENS.take()), (stage, stage as u64));
+                assert_eq!((query.op, query.errno), (expected, EIO));
             }
             fs::remove_file(&stat_path).unwrap();
             fs::create_dir(&stat_path).unwrap();

@@ -13,7 +13,7 @@ readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
 
-for required_command in bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep sort stat tail timeout tr wc; do
+for required_command in awk bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
 done
 
@@ -351,6 +351,42 @@ wait_for_line_count_at_least() {
     fail "${label}: expected at least ${expected} lines; found ${count}"
 }
 
+# Read a live snapshot once. Only the terminal observer can certify completion.
+read_gauge_statistic() {
+    (($# == 2)) || test_error 'Expected a gauge statistic and a capture.'
+    local result
+    result=$(LC_ALL=C awk -v metric="$1" '
+        BEGIN { maximum = -1 }
+        /^#/ { next }
+        !/^0*(100|[1-9][0-9]?|0)$/ { invalid = 1; exit }
+        {
+            sub(/^0+/, "")
+            value = $0 + 0
+            if (value > maximum) maximum = value
+            if (!(value in seen)) {
+                seen[value] = 1
+                distinct++
+            }
+        }
+        END {
+            if (invalid) print "invalid"
+            else if (metric == "distinct") printf "%d\n", distinct
+            else if (metric != "maximum") exit 2
+            else if (maximum < 0) print "empty"
+            else printf "%d\n", maximum
+        }
+    ' <"$2") || test_error 'Cannot read the progress gauge.'
+    case ${result} in
+        invalid) fail 'Invalid live progress percentage.' ;;
+        empty) fail 'No live progress percentage.' ;;
+        *)
+            [[ ${result} =~ ^(0|[1-9][0-9]?|100)$ || ($1 == distinct && ${result} == 101) ]] \
+                || test_error 'Invalid progress statistic.'
+            printf '%s\n' "${result}"
+            ;;
+    esac
+}
+
 wait_for_distinct_numeric_values() {
     local file=$1
     local expected=$2
@@ -359,13 +395,8 @@ wait_for_distinct_numeric_values() {
     local count=0
 
     for ((attempt = 0; attempt < 300; attempt++)); do
-        count=$(
-            grep -E '^[0-9]+$' "${file}" 2>/dev/null \
-                | sort -u \
-                | wc -l
-        ) || count=0
-
-        [[ ${count} =~ ^[0-9]+$ ]] || count=0
+        # shellcheck disable=SC2310 # Propagate the explicit gauge verdict even when the caller inspects it.
+        count=$(read_gauge_statistic distinct "${file}") || return "$?"
         if ((count >= expected)); then
             return 0
         fi
@@ -554,10 +585,33 @@ test_terminal_progress_observation() {
         assert_percentages_never_decrease "${capture}" 'gauge'
     assert_equals 'FAIL: gauge: invalid percentage at capture line 1' \
         "${ASSERT_STDERR}" 'invalid percentage is rejected before arithmetic'
+
+    printf '# Monitor\n0\n00\n08\n8\n010\n' >"${capture}"
+    assert_status_split 0 'padded maximum' max_percentage "${capture}"
+    assert_equals 10 "${ASSERT_STDOUT}" 'maximum uses decimal gauge values'
+    assert_status_split 0 'padded distinct count' read_gauge_statistic distinct "${capture}"
+    assert_equals 3 "${ASSERT_STDOUT}" 'different spellings of a gauge value do not show animation'
+    printf '0\n0100\n' >"${capture}"
+    assert_status_split 0 'padded completion' max_percentage "${capture}"
+    assert_equals 100 "${ASSERT_STDOUT}" 'padded completion cannot pass a lower threshold'
+    printf '7\n8\n101\n' >"${capture}"
+    assert_status_split 1 'invalid live gauge after a valid reading' max_percentage "${capture}"
+    assert_equals '' "${ASSERT_STDOUT}" 'invalid gauge cannot publish a partial maximum'
+    assert_equals 'FAIL: Invalid live progress percentage.' "${ASSERT_STDERR}" 'invalid maximum was detected'
+    assert_status_split 1 'invalid live gauge after two distinct values' \
+        wait_for_distinct_numeric_values "${capture}" 2 'animation'
+    assert_equals 'FAIL: Invalid live progress percentage.' "${ASSERT_STDERR}" 'invalid gauge stops polling'
+    printf '# No reading yet\n' >"${capture}"
+    assert_status_split 1 'empty live gauge' max_percentage "${capture}"
+    assert_equals '' "${ASSERT_STDOUT}" 'no maximum without a numeric reading'
+    assert_equals 'FAIL: No live progress percentage.' "${ASSERT_STDERR}" 'missing gauge was detected'
+    assert_status_split 2 'unreadable live gauge' max_percentage "${capture}.missing"
+    assert_text_contains "${ASSERT_STDERR}" 'TEST ERROR: Cannot read the progress gauge.' \
+        'a read error is distinct from an empty gauge'
 }
 
 max_percentage() {
-    grep -E '^[0-9]+$' "$1" | sort -n | tail -n 1
+    read_gauge_statistic maximum "$@"
 }
 
 assert_percentages_never_decrease() {

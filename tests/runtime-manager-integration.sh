@@ -178,6 +178,8 @@ prepare_runtime_manager_fixture() {
 set -euo pipefail
 : "${MOCK_CURL_LOG:?}"
 printf '%s\n' "$@" >>"${MOCK_CURL_LOG}"
+# Record the actual exit status and final URL argument for each invocation.
+trap 'printf "%s\n" "$?" "${@: -1}" >>"${MOCK_CURL_LOG}.result"' EXIT
 for fd_path in /proc/$$/fd/*; do
     target=$(readlink -- "${fd_path}" 2>/dev/null || true)
     if [[ ${target} == */yt-dlp-aria2-downloader/runtime/update.lock ]]; then
@@ -225,7 +227,7 @@ test_runtime_registry_path_safety() {
     local unsafe_registry="${TEST_ROOT}/unsafe-registry"
     local unsafe_registry_root="${unsafe_registry}/yt-dlp-aria2-downloader"
     local registry_marker='.package-runtime-data-home-v1'
-    local recorded_data_home=''
+    local curl_reference='' status=0
     local registry_mode=''
 
     mkdir -p -- "${physical_home}/.local" "${safe_registry}" \
@@ -233,14 +235,14 @@ test_runtime_registry_path_safety() {
     ln -s -- "${physical_home}" "${registry_home}"
     ln -s -- "${safe_registry}" "${physical_home}/.local/share"
     : >"${CURL_LOG}"
-    assert_status 0 'runtime registry accepts initially safe HOME/data links' \
-        "${runtime_env[@]}" HOME="${registry_home}" \
-        "${RUNTIME_MANAGER}" prepare require
-    IFS= read -r recorded_data_home \
-        <"${safe_registry}/yt-dlp-aria2-downloader/${registry_marker}" \
-        || fail 'safe physical registry marker was not published'
-    assert_equals "${DATA_HOME}" "${recorded_data_home}" \
-        'safe registry records the selected physical runtime data root'
+    curl_reference=$(capture_empty_mock_logs "${CURL_LOG}")
+    "${runtime_env[@]}" HOME="${registry_home}" "${RUNTIME_MANAGER}" prepare require \
+        >"${TEST_ROOT}/safe-registry.stdout" || status=$?
+    ((status == 0)) || fail "Safe registry preparation failed (status=${status})."
+    assert_runtime_attestation "${TEST_ROOT}/safe-registry.stdout" 'safe registry preparation'
+    assert_mock_receipt "${safe_registry}/yt-dlp-aria2-downloader/${registry_marker}" \
+        "${DATA_HOME}" 'safe registry marker'
+    assert_mock_logs_stayed_empty "${curl_reference}" 'safe registry validation invoked the network' "${CURL_LOG}"
 
     # A custom runtime root must not authorize writes through an independently
     # unsafe default registry parent, even if its final directory is user-owned.
@@ -250,13 +252,15 @@ test_runtime_registry_path_safety() {
         >"${unsafe_registry_root}/keep.txt"
     rm -- "${physical_home}/.local/share"
     ln -s -- "${unsafe_registry}" "${physical_home}/.local/share"
-    assert_status 0 'unsafe optional runtime registry does not break offline require' \
-        "${runtime_env[@]}" HOME="${registry_home}" \
-        "${RUNTIME_MANAGER}" prepare require
-    assert_text_contains "${ASSERT_OUTPUT}" \
+    status=0
+    "${runtime_env[@]}" HOME="${registry_home}" "${RUNTIME_MANAGER}" prepare require \
+        >"${TEST_ROOT}/unsafe-registry.stdout" 2>"${TEST_ROOT}/unsafe-registry.stderr" || status=$?
+    ((status == 0)) || fail "Unsafe optional registry blocked offline require (status=${status})."
+    assert_runtime_attestation "${TEST_ROOT}/unsafe-registry.stdout" 'unsafe registry preparation'
+    assert_file_contains "${TEST_ROOT}/unsafe-registry.stderr" \
         'unsafe runtime-location registry parent' \
         'unsafe runtime registry is diagnosed'
-    [[ ! -e ${unsafe_registry_root}/${registry_marker} ]] \
+    [[ ! -e ${unsafe_registry_root}/${registry_marker} && ! -L ${unsafe_registry_root}/${registry_marker} ]] \
         || fail 'unsafe registry parent received runtime metadata'
     registry_mode=$(stat -c '%a' -- "${unsafe_registry_root}") \
         || fail 'unable to inspect the preserved registry directory'
@@ -265,7 +269,7 @@ test_runtime_registry_path_safety() {
     assert_file_has_line "${unsafe_registry_root}/keep.txt" \
         'preserve unrelated registry contents' \
         'unsafe registry rejection preserves unrelated data'
-    [[ ! -s ${CURL_LOG} ]] || fail 'registry validation invoked the network'
+    assert_mock_logs_stayed_empty "${curl_reference}" 'registry validation invoked the network' "${CURL_LOG}"
 }
 
 test_runtime_signal_cleanup() {
@@ -488,7 +492,12 @@ EOF_RUNTIME_SIGNAL_TEST
 
 # Compare all five records as bytes. The here-string appends the single final LF.
 assert_runtime_attestation() {
-    local expected=$1 capture=$2 label=$3 compare_status=0
+    (($# == 2)) || test_error 'assert_runtime_attestation requires a capture and label.'
+    local capture=$1 label=$2 compare_status=0 expected=''
+
+    printf -v expected \
+        'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
+        "${ytdlp_root}/2026.07.04/${HOST_YTDLP_ASSET}" "${deno_root}/2.9.5/deno"
 
     [[ -f ${capture} && ! -L ${capture} ]] || test_error "Cannot inspect ${label}."
     {
@@ -504,7 +513,7 @@ assert_runtime_attestation() {
 test_runtime_paths_and_locking() {
     local attested_version=''
     local curl_reference=''
-    local actual_deno actual_ytdlp expected_attestation expected_ytdlp
+    local actual_deno actual_ytdlp expected_ytdlp
     local fallback_status=0 lock_status=0
     local probe_count=0
     local path_status=0
@@ -515,14 +524,11 @@ test_runtime_paths_and_locking() {
     actual_deno=$("${runtime_env[@]}" "${RUNTIME_MANAGER}" path deno)
     [[ ${actual_deno} == "${deno_root}/2.9.5/deno" ]] || fail 'managed Deno path is incorrect'
 
-    printf -v expected_attestation \
-        'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
-        "${expected_ytdlp}" "${deno_root}/2.9.5/deno"
     : >"${CURL_LOG}"
     : >"${PROBE_LOG}"
     curl_reference=$(capture_empty_mock_logs "${CURL_LOG}")
     "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare require >"${TEST_ROOT}/prepare-require.stdout"
-    assert_runtime_attestation "${expected_attestation}" "${TEST_ROOT}/prepare-require.stdout" \
+    assert_runtime_attestation "${TEST_ROOT}/prepare-require.stdout" \
         'strict runtime preparation attestation'
     assert_mock_logs_stayed_empty "${curl_reference}" 'prepare require invoked the network' "${CURL_LOG}"
     probe_count=$(grep -Fxc -- 'yt-dlp:--version' "${PROBE_LOG}") \
@@ -577,7 +583,7 @@ test_runtime_paths_and_locking() {
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare update 9>&- \
             >"${TEST_ROOT}/prepare-update.stdout" 2>"${TEST_ROOT}/lock-fallback.err" || fallback_status=$?
         ((fallback_status == 0)) || fail "prepare update failed during lock contention (status=${fallback_status})"
-        assert_runtime_attestation "${expected_attestation}" "${TEST_ROOT}/prepare-update.stdout" \
+        assert_runtime_attestation "${TEST_ROOT}/prepare-update.stdout" \
             'lock-contention runtime preparation attestation' 9>&-
         assert_mock_logs_stayed_empty "${curl_reference}" \
             'runtime rollback, path lookup or lock-contention fallback invoked the network' "${CURL_LOG}" 9>&-
@@ -646,27 +652,41 @@ test_runtime_offline_and_rollback() {
 }
 
 test_runtime_bootstrap_and_architecture() {
-    local unsupported_bin empty_data
+    local unsupported_bin empty_data bootstrap_root component
+    local bootstrap_log="${TEST_ROOT}/bootstrap-curl.args"
     local status=0
 
     # First bootstrap without a network and without existing runtimes must fail
     # rather than creating or activating an unverified placeholder.
     empty_data="${TEST_ROOT}/empty-data"
-    mkdir -p -- "${empty_data}"
-    if env HOME="${HOME_DIR}" XDG_DATA_HOME="${empty_data}" \
-        PATH="${MOCK_BIN}:${PATH}" MOCK_CURL_LOG="${CURL_LOG}" \
+    bootstrap_root="${empty_data}/yt-dlp-aria2-downloader/runtime"
+    mkdir -- "${empty_data}"
+    [[ ! -e ${bootstrap_log}.result && ! -L ${bootstrap_log}.result ]] \
+        || test_error 'Stale initial bootstrap receipt.'
+    : >"${bootstrap_log}.result"
+    env HOME="${HOME_DIR}" XDG_DATA_HOME="${empty_data}" \
+        PATH="${MOCK_BIN}:${PATH}" MOCK_CURL_LOG="${bootstrap_log}" \
         MOCK_LOCK_LEAK_MARKER="${LOCK_LEAK_MARKER}" \
+        YTDLP_ARIA2_YTDLP_CHANNEL=stable \
         YTDLP_ARIA2_RUNTIME_CONNECT_TIMEOUT_SECONDS=2 \
         YTDLP_ARIA2_RUNTIME_MAX_TIME_SECONDS=10 \
         YTDLP_ARIA2_RUNTIME_RETRY_MAX_TIME_SECONDS=10 \
-        "${RUNTIME_MANAGER}" update >/dev/null 2>&1; then
-        fail 'initial offline bootstrap unexpectedly succeeded'
-    fi
-    [[ ! -L ${empty_data}/yt-dlp-aria2-downloader/runtime/yt-dlp/current ]] \
+        "${RUNTIME_MANAGER}" update >/dev/null 2>&1 || status=$?
+    assert_equals 1 "${status}" 'initial offline bootstrap status'
+    assert_mock_receipt "${bootstrap_log}.result" \
+        $'7\nhttps://github.com/yt-dlp/yt-dlp/releases/latest' \
+        'initial offline bootstrap must reach the failing stable yt-dlp lookup once'
+    for component in yt-dlp deno; do
+        [[ -d ${bootstrap_root}/${component} && ! -L ${bootstrap_root}/${component} &&
+            -x ${bootstrap_root}/${component} ]] \
+            || test_error "Cannot inspect the initial ${component} runtime directory."
+    done
+    [[ ! -e ${bootstrap_root}/yt-dlp/current && ! -L ${bootstrap_root}/yt-dlp/current ]] \
         || fail 'initial offline bootstrap published an unverified yt-dlp runtime'
-    [[ ! -L ${empty_data}/yt-dlp-aria2-downloader/runtime/deno/current ]] \
+    [[ ! -e ${bootstrap_root}/deno/current && ! -L ${bootstrap_root}/deno/current ]] \
         || fail 'initial offline bootstrap published an unverified Deno runtime'
 
+    status=0
     unsupported_bin="${TEST_ROOT}/unsupported-bin"
     mkdir -- "${unsupported_bin}"
     cat >"${unsupported_bin}/uname" <<'EOF_UNAME'

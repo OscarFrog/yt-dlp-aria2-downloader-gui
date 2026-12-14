@@ -34,19 +34,67 @@ instructions and enforced permissions, use this order:
 A mismatch between documented policy and mechanical validation is a repository
 defect. Resolve both surfaces together.
 
+## Continuous improvement on every task
+
+Protect security, integrity and functional requirements first, then quality,
+reliability and complete coverage. Among equivalent methods minimize total
+agent quota before elapsed time, then other resources. Include setup,
+verification and likely rework. Adopt optimizations whose benefits justify
+their cost.
+Every agent must proactively identify, implement, test and retain improvements
+within the assigned scope without waiting for another maintainer request.
+Act on a demonstrable gain only when security, correctness, maintainability,
+robustness, effective coverage and every required check are preserved, with
+no significant added risk. All approval and protection rules still apply.
+
+At startup and each checkpoint, look for repeated work, missing evidence and
+predictable failures in reviews, call mapping, tests, execution environments
+and tools, including APIs. Reuse shared procedures. Parallelize independent
+work when justified. Minimize time, tokens, CI minutes and external calls.
+[Verify the gain and coverage](TESTING.md#verify-review-improvements)
+using existing evidence where possible. Retain the proven method if
+equivalence remains uncertain. Record open gaps and out-of-scope ideas.
+
+Keep durable rules here. Put each validated procedure in its owning guide
+and implement recurring improvements in the shared tool, configuration or
+tests. Document prerequisites, invocation, outcomes, limits and recovery
+for any agent without relying on chat history or local paths. Keep private
+evidence outside the repository.
+
+On unexpected failure, pause the affected work, preserve the first evidence
+and prioritize [root cause and recovery](TESTING.md#root-cause-and-recovery).
+Resolve the cause at its source, prevent recurrence and verify the original
+case before resuming dependent work. If the cause remains unknown or
+authority or external access prevents resolution, record the limitation
+and resumption condition. Leave dependent claims open. Continue only
+independent work.
+
 ## Conserve agent quota and CI minutes on every task
 
 At the start of every task, check the candidate, the requested outcome and the
 work already recorded. Choose the smallest next step that adds the missing
 evidence. For a small edit the diff and its focused check usually suffice.
 
+- Prefer deterministic local tools for mechanical work. Batch related API
+  and MCP queries, request only needed fields and keep reusable context stable.
+  Respect explicit model, effort and speed settings. When delegated, choose
+  the least costly sufficient combination, including any subagents. Prefer
+  Standard when acceleration costs extra. Use current official guidance and
+  available usage counters. Separate measured quota from estimates, cache
+  activity, elapsed time, output size and CI minutes.
+- Before a multi-tool audit, check [tool availability](TESTING.md#audit-tool-availability)
+  once in each actual execution context. Reuse an approved private toolset
+  and its verified receipts. Investigate changes before relying on old results.
+  Keep command discovery, functional probes and live service access separate.
 - Resume audits from the existing register. Use stable IDs and the caller/callee
   index to find affected sites. For a registered candidate, use the
   [batch register reader](TESTING.md#query-a-local-contract-register) for the
   affected files. For Bash, Python or Rust contract changes, run the
   [source scan](TESTING.md#incremental-source-review) on the changed files
-  and relevant callers. Record the selected paths, collector and source
-  identities, open boundaries and evidence that resolves them. Use a previous
+  and relevant callers. For a full direct-source review, use the
+  [verified selection](TESTING.md#resume-a-full-source-selection) before
+  scanning. Keep exact argument arrays, source and collector identities,
+  per-function dependencies, open boundaries and their evidence. Use a previous
   detailed scan with its independently recorded digest when resuming the same
   selection on another branch. If a parser or earlier evidence is unavailable,
   record the affected sites and review them directly.
@@ -55,22 +103,82 @@ evidence. For a small edit the diff and its focused check usually suffice.
   to each site it covers. For repeated calls, review the common contract once
   and record each site's arguments, result handling and exceptions. Keep body
   review, argument binding, behavior and observed execution distinct.
+  [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
+  contract and path. Split exceptions. Use `site_partition` to reconcile
+  reviewed groups and pending IDs against the independent selection.
+- For repeated lookups in any review, build or reuse the
+  [private contract index](TESTING.md#look-up-functions-and-calls) with
+  `scripts/review-index.py` from the verified detailed scan. Batch names,
+  caller IDs and note IDs. For frequent Bash calls, use `lookup --bash-groups`
+  to separate guards and status consumers before checking equivalence.
+  When refreshing an existing scan, start with the
+  [compact comparison](TESTING.md#compare-detailed-scans) of both verified
+  receipts. For a known change set, require its exact paths with
+  `--expect-changed`. Use [one comparison pass](TESTING.md#compare-detailed-scans)
+  for `--pair-sources`, directory counts and
+  [recorded dependencies](TESTING.md#check-recorded-declaration-dependencies).
+  Check both sides of each pairing and reconcile all declaration ranges. Reuse a digest
+  only for the same immutable bytes within a verification pass. Reopen and
+  rehash independently at the next boundary. Keep missing mappings open. Require
+  the builder's site lookup checks and review possible importers even at
+  equal counts. Resolve pointers against the original records before crediting a
+  contract. Check homonyms, dynamic calls, exits, unowned records and
+  embedded code separately.
+  Keep the index outside Git. If it is stale or unavailable, use the complete
+  records, document the gap and rebuild before relying on indexed results.
+  A missing hit never proves that an entry point or caller is absent.
 - Work in bounded batches. Within the assigned scope, prioritize shared
   functions with many open callers and failures that affect test verdicts.
+  Use the [pending call queue](TESTING.md#prioritize-pending-call-sites)
+  when a verified register is available. Start with compact counts, then
+  retrieve the IDs for the selected groups. Reconcile each spelling with
+  its actual targets. For comparable numbers of open callers, prioritize
+  complex branches and ownership of processes, streams or sensitive data.
+  Use the [optional Python complexity scan](TESTING.md#python-complexity)
+  when the reviewed Radon environment is available. Keep unmeasured units
+  visible. A score grants no review credit. Keep auxiliary records and unresolved evidence in
+  the review. On a fresh checkout, use the source scan before assigning
+  priorities. Keep detailed exports and logs private and share only relevant
+  excerpts, source identities and evidence references with other agents.
   At each checkpoint, record the candidate, decisions, remaining IDs and next
-  step so another session can resume directly.
+  step so another session can resume directly. Compare sets of site IDs
+  when reconciling changes, including every caller of a renamed function and
+  every outgoing call in a changed body. Equal totals can hide substitutions.
 - Give parallel agents distinct open items and a concrete deliverable. Use
   independent review for sensitive changes, oracles and conclusions. Batch
   related searches, read relevant excerpts and keep full logs in the evidence
   directory. Share conclusions and references in progress updates.
 - Select focused checks using the [task routing table](TESTING.md#codex-session-setup-and-task-routing).
   Reuse completed FULL groups and overlapping FAST checks under its evidence
-  rules. Before starting an expensive run, check for a matching run already
+  rules.
+  [Verify each evidence set once](TESTING.md#one-verification-pass-per-evidence-set).
+  Use the shared helpers for FULL reports, declarations and Bash calls.
+  Pair named declarations only under matched lexical owners. Never assign
+  an ambiguous name or a reused coordinate to a different owner.
+  Match owners, operands and local guards, including equal-width edits.
+  Keep unresolved sites open and publish only complete results.
+  Before starting an expensive run, check for a matching run already
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
-- Group related, reviewed changes before expensive qualification and an
-  authorized push. Follow CI by run ID using completion notifications or spaced
-  checks. Required stress repetitions, independent review, graphical campaign
+  [Size parallel work](TESTING.md#fast-feedback-timing-and-concurrency) from
+  measured durations and effective resource limits. Use `plan_checks` only
+  for independent local checks with comparable timings. Reserve capacity for
+  observers and signal handling. Serialize shared fixtures. Prefer bounded observation
+  of readiness to fixed delays. Measure repeated I/O, conversions and external
+  calls before optimizing application code. Preserve failure paths, locale
+  boundaries, privacy, cancellation and cleanup in any comparison.
+- Keep related changes in separate, reviewable local commits. For ongoing
+  audits, aim for four such commits per authorized push, up to five when the
+  batch remains easy to review. Publish a smaller batch at a delivery boundary
+  or when an urgent fix or a required remote check cannot wait. Never split
+  changes to reach a count or mix unrelated work to fill a batch. Run focused
+  checks as you go. Reserve expensive qualification for the combined candidate
+  and record the exact HEAD, tree and run IDs. A check on
+  the tip does not qualify every intermediate commit.
+  Use [compact GitHub monitoring](TESTING.md#compact-github-monitoring)
+  by run ID with completion notifications or spaced checks. Check the first
+  failing dependency of an aggregate before retrying
+  its workers. Required stress repetitions, independent review, graphical campaign
   evidence and protected PR checks remain part of the task. Record any gap.
 
 ## Project map and sources of truth
@@ -280,9 +388,8 @@ For every change, run `git diff --check` and inspect both staged and unstaged
 diffs. A formatter result does not replace syntax, ShellCheck, integration,
 packaging, or behavioral validation.
 
-Diagnose a failure before rerunning it. If evidence proves an environmental or
-timing failure, report that evidence and the successful rerun; do not hide an
-unexplained failure.
+Report the evidence for environmental and timing failures alongside each
+verification result. Keep unexplained failures visible.
 
 ## Delivery and release boundary
 
@@ -337,11 +444,11 @@ and diff-check actions reject caller-provided Git arguments and run under
 the ordinary sandbox or baseline policy rather than an explicit Codex
 `allow` rule. Their closed Git invocation trusts only the canonical physical path
 of its own checkout so container ownership mappings cannot break inspection;
-it never grants wildcard safe-directory trust. The fixed `attest-push` and
-`attest-test-oracles` actions report local push evidence from the maintenance
-checkout for `fix/function-contracts` and `fix/test-oracle-verdicts`,
-respectively. Each action requires its own explicit review. `TESTING.md`
-describes their effective-environment checks. Direct Git, GitHub CLI and
+it never grants wildcard safe-directory trust. Each fixed push attestation
+reports local evidence from the maintenance checkout for its assigned branch
+and requires its own explicit review. The branch/action pairs and their
+effective-environment checks are documented in [TESTING.md](TESTING.md#version-coherence-and-release-preparation).
+Direct Git, GitHub CLI and
 environment wrappers use the configured reviewer for `prompt` decisions.
 Use `on-request` with `auto_review` for delegated operations. Keep the managed
 sandbox and qualification credential filters. The rules grant no blanket

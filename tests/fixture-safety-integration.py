@@ -373,6 +373,25 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "TEST ERROR: observed fixture: unable to read retained-log footer (status 2).\n")
 
+        logfile.write_bytes(footer)
+        stopped = "python3() { printf 'reader started\\n'; return 1; }\n"
+        result = self.shell(stopped + body, env={"LOGFILE": str(alias)})
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "reader started\n")
+        self.assertEqual(
+            result.stderr,
+            "TEST ERROR: observed fixture: unable to read retained-log footer (status 1).\n",
+        )
+
+        unresolved = "realpath() { printf 'resolver reached\\n' >&2; return 72; }\n"
+        result = self.shell(unresolved + stopped + body, env={"LOGFILE": str(alias)})
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(
+            result.stderr,
+            "resolver reached\nTEST ERROR: observed fixture: unable to resolve retained log.\n",
+        )
+
     def test_mock_log_observation_requires_an_inspectable_directory(self):
         state = self.base / "state"
         state.mkdir()
@@ -420,16 +439,16 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
             if directory.is_dir():
                 directory.chmod(0o700)
 
-    def mock_ytdlp_command(self):
+    def mock_downloader_command(self, heredoc):
         factory = (SOURCE_ROOT / 'tests/lib/mock-fixtures.sh').read_text(encoding='utf-8')
-        marker = "<<'EOF_YTDLP'\n"
+        marker = f"<<'EOF_{heredoc}'\n"
         self.assertEqual(factory.count(marker), 1)
-        body, end, _ = factory.split(marker, 1)[1].partition('\nEOF_YTDLP\n')
+        body, end, _ = factory.split(marker, 1)[1].partition(f'\nEOF_{heredoc}\n')
         self.assertTrue(end)
-        return ['bash', '-c', body, 'mock-ytdlp']
+        return ['bash', '-c', body, f'mock-{heredoc.lower()}']
 
     def test_mock_ytdlp_preserves_probe_refusal_on_diagnostic_failure(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         flags = ['--ignore-config', '--no-plugin-dirs', '--no-update']
         cases = (
             ([], '0', 67, 'stderr', b'yt-dlp plugins were not disabled by the wrapper.\n'),
@@ -445,19 +464,158 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                             capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, status)
                     self.assertEqual(getattr(result, stream), diagnostic)
-                    streams = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, stream: full}
                     result = subprocess.run([*command, *args], env=env, cwd=self.checkout,
-                                            **streams, timeout=5)
+                                            stdout=full if stream == 'stdout' else subprocess.PIPE,
+                                            stderr=full if stream == 'stderr' else subprocess.PIPE,
+                                            timeout=5, check=False)
                     self.assertEqual(result.returncode, status)
+                    self.assertIsNone(getattr(result, stream))
 
     def test_mock_ytdlp_timeout_preserves_its_status_when_stderr_fails(self):
-        bash, option, script, name = self.mock_ytdlp_command()
-        # Advance only the marker poll, keeping both callers and the timeout
-        # branch of the generated program intact. Each poll records its visit.
-        clock = 'sleep() { [[ $# == 1 && $1 == 0.1 ]] || return 88; printf . >>"$POLL_LOG"; }\n'
-        command = [bash, option, clock + script, name]
         branches = (('initial progress', (), b'YTDLP_PROGRESS|', '.progress-ready'),
                     ('post-processing progress', ('--skip-download',), b'YTDLP_POSTPROCESS|', '.postprocess-ready'))
+        self.check_mock_marker_timeouts('YTDLP', branches)
+
+    def test_mock_tools_preserve_explicit_refusals_when_reporting_fails(self):
+        """Require the exact diagnostic and the same refusal path on two broken sinks."""
+        commands = {name: self.mock_downloader_command(name)
+                    for name in ('ARIA2', 'DENO', 'FFMPEG', 'GUI_TIMEOUT', 'YTDLP')}
+        # The RPM harness rejects both invocations before creating keys or workspaces.
+        commands['RPM6'] = ['bash', str(SOURCE_ROOT / 'tests/rpm6-multisig-integration.sh')]
+        plan = self.tmp / 'aria2.input'
+        plan.touch()
+        cookie = self.tmp / 'cookies.txt'
+        cookie.touch(mode=0o600)
+        plan_arg, cookie_arg = f'--input-file={plan}', f'--load-cookies={cookie}'
+        # Each control reaches a distinct explicit refusal before the broken-stream variants.
+        cases = (
+            ('RPM6', 'usage', [], 65, 'stderr',
+             b'FAIL: usage: rpm6-multisig-integration.sh UNSIGNED_PROJECT.rpm'),
+            ('RPM6', 'missing', ['missing-package.rpm'], 65, 'stderr',
+             b'FAIL: project RPM is not a regular file: missing-package.rpm'),
+            ('ARIA2', 'version', ['--version'], 65, 'stdout', 'aria2 versión localizada'.encode()),
+            ('ARIA2', 'help', ['--help=#all'], 65, 'stdout', b'ayuda aria2 localizada'),
+            ('ARIA2', 'injected', ['--fixture'], 29, 'stderr', b'Simulated aria2 failure for https://secret.example/private.'),
+            ('ARIA2', 'malformed', ['--fixture'], 29, 'stderr',
+             b'Malformed diagnostic URL: https://secret.example/\xffprivate-suffix-token\n'
+             b'Scheme diagnostic http: http://secret.example/Token_http_CaseSensitive\n'
+             b'Scheme diagnostic https: https://secret.example/Token_https_CaseSensitive\n'
+             b'Scheme diagnostic HTTP: HTTP://secret.example/Token_HTTP_CaseSensitive\n'
+             b'Scheme diagnostic HTTPS: HTTPS://secret.example/Token_HTTPS_CaseSensitive\n'
+             b'Scheme diagnostic hTtP: hTtP://secret.example/Token_hTtP_CaseSensitive\n'
+             b'Scheme diagnostic hTtPs: hTtPs://secret.example/Token_hTtPs_CaseSensitive\n'
+             b'Simulated aria2 failure for https://secret.example/private.'),
+            ('ARIA2', 'input', ['--fixture'], 64, 'stderr', b'Unexpected aria2c mock invocation: missing input file.'),
+            ('ARIA2', 'cookie', [plan_arg], 69, 'stderr', b'Missing or unsafe private aria2 cookie file.'),
+            ('ARIA2', 'mode', [plan_arg, cookie_arg], 69, 'stderr', b'Unsafe private aria2 cookie-file mode: 644'),
+            ('ARIA2', 'dir', [plan_arg, cookie_arg], 64, 'stderr', b'Unexpected aria2c mock invocation: missing download directory.'),
+            ('ARIA2', 'pin', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot hold the private aria2 replacement.'),
+            ('ARIA2', 'record', [plan_arg, cookie_arg, f'--dir={self.output}'], 74, 'stderr', b'Cannot record the private aria2 replacement identity.'),
+            ('DENO', 'locale', ['--version'], 65, 'stdout', b'salida Deno localizada'),
+            ('GUI_TIMEOUT', 'returned-timeout', ['-c', 'exit 124'], 124, 'stderr',
+             b'FAIL: bounded GUI scenario timed out after 5s (status 124).'),
+            ('YTDLP', 'invalid-ext', [], 64, 'stderr',
+             b'Invalid mock YouTube HLS source extension: invalid'),
+            ('YTDLP', 'plan', ['--dump-single-json'], 23, 'stderr',
+             b'Simulated yt-dlp planning failure.'),
+            ('FFMPEG', 'injected', ['--fixture'], 29, 'stderr', b'Simulated FFmpeg remux failure.'),
+            ('FFMPEG', 'relative', ['relative.mkv'], 64, 'stderr', b'Invalid FFmpeg mock output path: relative.mkv'),
+            ('FFMPEG', 'parent', [str(self.tmp / 'absent/out.mkv')], 64, 'stderr',
+             b'FFmpeg mock output directory is absent: ' + os.fsencode(self.tmp / 'absent')),
+        )
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.close(reader)
+        with open('/dev/full', 'wb', buffering=0) as full:
+            for tool, case, args, expected, stream, message in cases:
+                command = commands[tool]
+                cookie.chmod(0o644 if case == 'mode' else 0o600)
+                env = dict(PATH=os.defpath, LC_ALL='C.UTF-8' if stream == 'stdout' else 'C',
+                           MOCK_ARIA2_ARG_LOG=str(self.tmp / 'args'))
+                if case == 'injected':
+                    env[f'MOCK_{tool}_EXIT_STATUS'] = str(expected)
+                elif case == 'malformed':
+                    env.update(MOCK_ARIA2_EXIT_STATUS=str(expected),
+                               MOCK_ARIA2_INVALID_UTF8_DIAGNOSTIC='1')
+                elif tool == 'GUI_TIMEOUT':
+                    env.update(MOCK_GUI_REAL='/bin/bash', MOCK_GUI_SCENARIO_TIMEOUT_SECONDS='5')
+                elif tool == 'YTDLP':
+                    env.update(YTDLP_NO_PLUGINS='1', MOCK_OUTPUT_DIR=str(self.output),
+                               MOCK_ARG_LOG=str(self.tmp / 'post.args'),
+                               MOCK_POST_CALL_LOG=str(self.tmp / 'post.calls'),
+                               MOCK_PLAN_ARG_LOG=str(self.tmp / 'plan.args'),
+                               MOCK_PLAN_CALL_LOG=str(self.tmp / 'plan.calls'))
+                    if case == 'invalid-ext':
+                        env['MOCK_YOUTUBE_HLS_SOURCE_EXT'] = 'invalid'
+                    else:
+                        env['MOCK_PLAN_EXIT_STATUS'] = '23'
+                nominal = None
+                for sink, handle in (('normal', subprocess.PIPE), ('full', full), ('broken', writer)):
+                    with self.subTest(tool=tool, case=case, sink=sink), tempfile.TemporaryFile(dir=self.tmp) as trace:
+                        if case in ('pin', 'record'):
+                            identity = self.tmp / f'{case}-{sink}'
+                            held = identity.with_suffix('.aria2.input')
+                            plan.write_bytes(b'')
+                            if case == 'pin':
+                                held.write_bytes(b'existing')
+                            else:
+                                identity.mkdir()
+                            env.update(MOCK_ARIA2_REPLACEMENT_IDENTITIES=str(identity),
+                                       MOCK_REPLACE_ARIA2_INPUT_BEFORE_EXIT='1')
+                        out = handle if stream == 'stdout' else subprocess.PIPE
+                        err = handle if stream == 'stderr' else subprocess.PIPE
+                        # The same diagnostic branch must be reached even when its output cannot be observed.
+                        env['BASH_XTRACEFD'] = str(trace.fileno())
+                        result = subprocess.run([command[0], '-x', *command[1:], *args], env=env, cwd=self.tmp,
+                                                timeout=5, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                                pass_fds=(trace.fileno(),), check=False)
+                        trace.seek(0)
+                        reached = [line.lstrip(b'+') for line in trace if line.lstrip(b'+').startswith(b' printf ')]
+                        self.assertTrue(reached, 'tool mock did not attempt to report its refusal')
+                        # Only the record case includes a runtime inode in the preceding printf.
+                        compared = reached[-1:] if case == 'record' else reached
+                        self.assertEqual(result.returncode, expected)
+                        intact = result.stderr if stream == 'stdout' else result.stdout
+                        self.assertFalse(message in intact,
+                                         'tool mock leaked its refusal to the other stream')
+                        if case in ('pin', 'record'):
+                            # Replacement is refused after the first progress record and before completion.
+                            self.assertEqual(result.stdout, b'\r[#a1b2c3 4.0MiB/10.0MiB(40%) CN:8 DL:1.00MiB ETA:6s]\r')
+                        elif stream == 'stderr' or sink == 'normal':
+                            # Only a failed stdout probe may produce extra shell errors on stderr.
+                            self.assertTrue(intact == b'',
+                                            'tool mock reported data on the wrong stream')
+                        if case == 'pin':
+                            self.assertEqual((plan.read_bytes(), held.read_bytes()), (b'', b'existing'))
+                        elif case == 'record':
+                            self.assertTrue(plan.samefile(held))
+                            self.assertEqual(plan.read_bytes(), b'foreign aria2 input replacement\n')
+                        if tool == 'FFMPEG':
+                            # An unreadable directory or a dangling link cannot prove absence.
+                            self.assertFalse({'relative.mkv', 'absent'} &
+                                             {entry.name for entry in self.tmp.iterdir()})
+                        if sink == 'normal':
+                            self.assertTrue(getattr(result, stream) == message + b'\n',
+                                            'tool mock did not report the expected refusal')
+                            nominal = compared
+                        else:
+                            self.assertTrue(nominal is not None and compared == nominal,
+                                            'tool mock took a different diagnostic path')
+
+    def test_mock_aria2_timeout_preserves_its_status_when_stderr_fails(self):
+        plan = self.tmp / 'aria2.input'
+        plan.write_bytes(b'')
+        cookies = self.tmp / 'cookies.txt'
+        cookies.write_bytes(b'')
+        cookies.chmod(0o600)
+        args = (f'--input-file={plan}', f'--dir={self.output}', f'--load-cookies={cookies}')
+        self.check_mock_marker_timeouts('ARIA2', (('aria2 progress', args, b'\r[#a1b2c3 ', '.progress-ready'),))
+
+    def check_mock_marker_timeouts(self, heredoc, branches):
+        bash, option, script, name = self.mock_downloader_command(heredoc)
+        # Advance only the marker poll. Each visit to the generated program's wait loop is recorded.
+        clock = 'sleep() { [[ $# == 1 && $1 == 0.1 ]] || return 88; printf . >>"$POLL_LOG"; }\n'
+        command = [bash, option, clock + script, name]
         with open('/dev/full', 'wb', buffering=0) as full:
             read_fd, write_fd = os.pipe()
             with os.fdopen(read_fd, 'rb', buffering=0) as reader, os.fdopen(write_fd, 'wb', buffering=0) as writer:
@@ -473,6 +631,8 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                        MOCK_OUTPUT_DIR=str(case), MOCK_PROGRESS_CAPTURE=str(capture),
                                        MOCK_PLAN_ARG_LOG=str(case / 'plan-args'), MOCK_PLAN_CALL_LOG=str(case / 'plan-calls'),
                                        MOCK_ARG_LOG=str(case / 'args'), MOCK_POST_CALL_LOG=str(case / 'calls'), POLL_LOG=str(polls))
+                            if heredoc == 'ARIA2':
+                                env.update(MOCK_ARIA_ONLY='1', MOCK_ARIA2_ARG_LOG=str(case / 'aria2-args'))
                             result = subprocess.run([*command, *args], env=env, cwd=case, stdin=subprocess.DEVNULL,
                                                     stdout=subprocess.PIPE, stderr=stderr, timeout=5)
                             self.assertEqual(polls.read_bytes(), b'.' * 100)
@@ -485,7 +645,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                 self.assertEqual(result.stderr, diagnostic + os.fsencode(str(capture) + suffix) + b'\n')
 
     def test_mock_plan_keeps_literal_dollars_in_the_output_directory(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         escaped_dollar = '%(id&$|$)s'
         names = (
             ('plain %', 'plain %%'), ('$VAR', escaped_dollar + 'VAR'),
@@ -519,7 +679,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                                  str(output / 'Mock media [abc123].webm'))
 
     def test_mock_post_records_the_exact_argument_count(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         for index, (args, expected) in enumerate((([], b''), ([''], b'\0'), (['', 'a', ''], b'\0a\0\0'))):
             with self.subTest(args=args):
                 capture = self.base / f'post-{index}.nul'
@@ -536,7 +696,7 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(capture.read_bytes(), expected)
 
     def test_mock_post_writes_the_transaction_only_for_the_hls_cli_logs(self):
-        command = self.mock_ytdlp_command()
+        command = self.mock_downloader_command('YTDLP')
         plan = self.tmp / 'transfer-plan.json'
         plan.write_bytes(b'{}')
         inherited = self.sentinel.read_bytes()
@@ -657,6 +817,19 @@ assert_retained_log_identity_footer "${LOGFILE}" 'observed fixture'
                 self.assertEqual(media.read_bytes(), b'owned media probe fixture')
 
         command = ['bash', '-c', body, 'mock-ffprobe']
+        for selector, pts, override in (('V:0', '12.5', 'MOCK_FFPROBE_VIDEO_TAIL_DTS'),
+                                        ('a:0', '14.5', 'MOCK_FFPROBE_AUDIO_TAIL_DTS')):
+            for specific, expected_dts in (('', '10.25'), ('11.75', '11.75')):
+                with self.subTest(selector=selector, specific=specific):
+                    result = subprocess.run(
+                        [*command, *intervals, '-select_streams', selector, *packets, str(media)],
+                        cwd=self.checkout, capture_output=True, timeout=5, check=False,
+                        env=dict(settings, MOCK_FFPROBE_TAIL_DTS='10.25', **{override: specific}),
+                    )
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual(json.loads(result.stdout), {'packets': [
+                        {'pts_time': pts, 'dts_time': expected_dts, 'duration_time': '0.500000'},
+                    ]})
         for option, status in (('-version', 0), ('--version', 64), ('-VERSION', 64)):
             with self.subTest(version=option):
                 result = subprocess.run([*command, option], cwd=self.checkout,
@@ -852,6 +1025,95 @@ fi
                     else:
                         self.assertEqual(result.stderr, b'')
 
+    def test_mock_http_guard_checks_each_argument_without_echoing_it(self):
+        """Check argument boundaries, raw bytes and the complete refusal diagnostic."""
+        body = r"""
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-common.sh"
+declare -a captured=()
+read_arguments "${CAPTURE}" captured
+assert_no_http_url_in_argv "${captured[@]}"
+printf 'accepted %s\n' "$LC_ALL"
+"""
+        capture = self.base / 'http-arguments'
+        refusal = b'FAIL: HTTP(S) URL in private transfer arguments.\n'
+        for label, records, diagnostic in (
+            ('separate', b'http\0s://\0\0--http-proxy=none\0', b''),
+            ('lowercase', b'https://private.invalid/\0', refusal),
+            ('uppercase', b'--url=HTTP://private.invalid/\0', refusal),
+            ('mixed', b'\0line\n\xffhTtPs://private.invalid/\0', refusal),
+        ):
+            with self.subTest(case=label):
+                capture.write_bytes(records)
+                result = self.shell(
+                    body, env={'CAPTURE': str(capture), 'LC_ALL': 'C.UTF-8'}, text=False,
+                )
+                self.assertEqual(result.returncode, 1 if diagnostic else 0)
+                self.assertEqual(result.stdout, b'' if diagnostic else b'accepted C.UTF-8\n')
+                self.assertEqual(result.stderr, diagnostic)
+
+    def test_network_cleanup_needs_complete_records_and_absent_names(self):
+        script = """
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+source "${SOURCE_ROOT}/tests/lib/mock-engine.sh"
+assert_mock_network_records "${SCENARIO}" "${PHASES}"
+printf 'checked\\n'
+"""
+        log = self.base / 'phases'
+        metadata = self.base / '.yt-dlp-aria2.ABCDef12'
+        entries = [metadata / item for item in
+                   ('cookies.txt', 'plan.json', 'cookies.txt', 'transfer-plan.json')]
+        complete = b''.join(os.fsencode(item) + b'\n' for item in entries)
+        workspace_path = self.base / '.media-work.12345678'
+        workspace = os.fsencode(workspace_path) + b'\n'
+        paths = self.base / 'phases.paths'
+        work = self.base / 'phases.workspaces'
+        for scenario, data, spaces, status, reason in (
+            ('plan', None, None, 0, b''),
+            ('plan', None, b'', 1, b'path records differ'),
+            ('aria2', b''.join(complete.splitlines(True)[:2]), workspace, 0, b''),
+            ('aria2', b''.join(complete.splitlines(True)[:2]), b'', 1, b'path records differ'),
+            ('native', complete, None, 2, b'evidence unavailable'),
+            ('native', complete, workspace, 1, b'path records differ'),
+            ('native', None, workspace * 2, 2, b'evidence unavailable'),
+            ('native', b'', workspace * 2, 1, b'path records differ'),
+            ('native', complete[:-1], workspace * 2, 1, b'path records differ'),
+            ('native-hls', complete, workspace, 1, b'path records differ'),
+            ('native-hls', complete, workspace * 2, 0, b''),
+            ('native', complete, workspace * 2, 1, b'retained private metadata'),
+            ('native-hls', complete, workspace * 2, 1, b'retained private metadata'),
+        ):
+            with self.subTest(scenario=scenario, status=status, paths=data, workspaces=spaces):
+                workspace_path.unlink(missing_ok=True)
+                metadata.unlink(missing_ok=True)
+                work.unlink(missing_ok=True)
+                paths.unlink(missing_ok=True)
+                if data is not None:
+                    paths.write_bytes(data)
+                if spaces is not None:
+                    work.write_bytes(spaces)
+                if reason == b'retained private metadata':
+                    survivor = metadata if scenario == 'native' else workspace_path
+                    survivor.symlink_to(self.base / 'missing')
+                    self.assertTrue(survivor.is_symlink())
+                    self.assertFalse(survivor.exists())
+                result = self.shell(
+                    script, env={'SCENARIO': scenario, 'PHASES': str(log)}, text=False,
+                )
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stdout, b'' if status else b'checked\n')
+                if status:
+                    prefix = b'TEST ERROR: ' if status == 2 else b'FAIL: '
+                    suffix = b' (status 2)' if status == 2 else b''
+                    if reason == b'retained private metadata':
+                        suffix = b' or workspace'
+                    self.assertEqual(
+                        result.stderr,
+                        prefix + b'Network ' + scenario.encode('ascii') + b' ' + reason + suffix + b'.\n',
+                    )
+                else:
+                    self.assertEqual(result.stderr, b'')
+
     def test_mock_hls_remux_uses_the_effective_output_codec(self):
         script = """
 set -eu
@@ -994,6 +1256,119 @@ assert_directory_empty "${TARGET}" probe
                     self.assertEqual(result.stderr, "")
         self.assert_foreign_preserved()
 
+    def broken_pipe_writer(self):
+        """Keep only the write end so even the first write sees a lost reader."""
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.close(reader)
+        return writer
+
+    def test_runner_rejections_survive_diagnostic_failure(self):
+        """A missing diagnostic sink must not change CLI or startup refusals."""
+        writer = self.broken_pipe_writer()
+        repeat = SOURCE_ROOT / "tests/repeat-qualification.sh"
+        child = ["--", "bash", "-c", 'printf started >"$OBSERVED_ROOT"']
+        cases = (
+            ([SOURCE_ROOT / "tests/run-all.sh", "--jobs=0"], {}, 2, b"test concurrency"),
+            ([repeat, "--jobs=1", "--runs=0", *child], {}, 2, b"repetition count"),
+            ([repeat, "--jobs=1", "--runs=1", *child],
+             {"YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS": "0"},
+             64, b"termination poll attempts"),
+        )
+        with open("/dev/full", "wb", buffering=0) as full:
+            for argv, override, status, reason in cases:
+                for sink in (subprocess.PIPE, full, writer):
+                    with self.subTest(reason=reason, sink=sink):
+                        result = subprocess.run(
+                            ["bash", *argv], env=self.environment | override, cwd=self.checkout,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sink,
+                            timeout=10, check=False,
+                        )
+                        self.assertFalse(self.observed.exists())
+                        self.assertEqual(list(self.tmp.iterdir()), [])
+                        self.assertEqual(result.returncode, status)
+                        if sink == subprocess.PIPE:
+                            self.assertIn(reason, result.stderr)
+
+    def test_runner_child_status_survives_broken_report_streams(self):
+        """A report failure is primary only when the child succeeded."""
+        writer = self.broken_pipe_writer()
+        cases = ((37, "none"), (37, "stdout"), (37, "stderr"), (37, "both"), (0, "stdout"))
+        environment = dict(self.environment, YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS="50")
+        for code, broken in cases:
+            with self.subTest(code=code, broken=broken):
+                marker = self.base / f"child-{code}-{broken}"
+                result = subprocess.run(
+                    ["bash", SOURCE_ROOT / "tests/repeat-qualification.sh", "--label", "Pipe",
+                     "--jobs=1", "--runs=1", "--", "bash", "-c",
+                     'printf "%s" "$2" >"$1" || exit 99; exit "$2"', "child", marker, str(code)],
+                    env=environment,
+                    cwd=self.checkout, stdin=subprocess.DEVNULL,
+                    stdout=writer if broken in ("stdout", "both") else subprocess.PIPE,
+                    stderr=writer if broken in ("stderr", "both") else subprocess.PIPE,
+                    timeout=10, check=False,
+                )
+                self.assertEqual(marker.read_bytes(), str(code).encode("ascii"))
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                self.assertEqual(result.returncode, code or 128 + int(signal.SIGPIPE))
+                if broken == "stdout":
+                    self.assertIn(b"Error: incomplete report for Pipe 1/1", result.stderr)
+                if broken == "none":
+                    self.assertIn(b"Pipe 1/1: FAIL (status 37,", result.stderr)
+                    self.assertNotIn(b"incomplete report", result.stderr)
+
+    def test_runner_lost_progress_keeps_child_and_report_distinct(self):
+        """Break one progress write so later replay cannot mask a lost event."""
+        tests = self.checkout / "tests"
+        (tests / "lib").mkdir(parents=True)
+        for library in ("project-files.sh", "test-runner.sh"):
+            original = SOURCE_ROOT / "tests/lib" / library
+            (tests / "lib" / library).write_bytes(original.read_bytes())
+        (tests / "mock-integration.sh").write_text(
+            'printf "%s\\0" "$@" >"$OBSERVED_ROOT" || exit 99\nexit "$OUTCOME"\n', encoding="ascii",
+        )
+        source = (SOURCE_ROOT / "tests/run-all.sh").read_text(encoding="utf-8")
+        entry = 'main "$@"\n'
+        self.assertTrue(source.endswith(entry))
+        runner = tests / "run-all.sh"
+        runner.write_text(source.removesuffix(entry) + r"""
+trap test_runner_exit_cleanup EXIT
+test_runner_initialize
+initialize_integration_schedule
+INTEGRATION_SUITE_IDS=(mock-signals)
+if [[ $2 == start ]]; then
+    start_integration_suite 0 0 >&"$1"
+    collect_completed_integration_suite
+else
+    start_integration_suite 0 0
+    collect_completed_integration_suite >&"$1"
+fi
+report_integration_suites
+""", encoding="utf-8")
+        writer = self.broken_pipe_writer()
+        environment = dict(self.environment, YTDLP_ARIA2_TEST_RUNNER_TERMINATION_POLL_ATTEMPTS="50")
+        for lost, outcome in (("start", 37), ("start", 0), ("complete", 37), ("complete", 0)):
+            with self.subTest(lost=lost, outcome=outcome):
+                self.observed.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", runner, str(writer), lost], cwd=self.checkout, pass_fds=(writer,),
+                    env=environment | {"OUTCOME": str(outcome)}, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(self.observed.read_bytes(), b"--group\0signals\0")
+                self.assertEqual(list(self.tmp.iterdir()), [])
+                other = b"complete" if lost == "start" else b"start"
+                self.assertIn(b"task=mock-signals event=" + other, result.stdout)
+                self.assertNotIn(b"task=mock-signals event=" + lost.encode("ascii"), result.stdout)
+                failure = 128 + int(signal.SIGPIPE)
+                self.assertEqual(result.returncode, outcome or failure)
+                if outcome:
+                    self.assertIn(b"FAIL (status 37,", result.stderr)
+                else:
+                    self.assertIn(b": PASS (", result.stdout)
+                diagnostic = f"Error: incomplete runner progress (status {failure}).\n"
+                self.assertEqual(result.stderr.count(diagnostic.encode("ascii")), 1)
+
     def test_runner_completion_failure_preserves_observed_child_outcome(self):
         command = r"""
 source "${SOURCE_ROOT}/tests/lib/test-runner.sh"
@@ -1017,7 +1392,7 @@ cat -- "${log}"
 exit "${status}"
 """
         outcomes = (("0", 0, "exited with status 0"), ("23", 23, "exited with status 23"),
-                    ("signal", 143, f"terminated by signal {signal.SIGTERM.value}"))
+                    ("signal", 143, f"terminated by signal {int(signal.SIGTERM)}"))
         for outcome, natural, detail in outcomes:
             for receipt in ("available", "collision"):
                 with self.subTest(outcome=outcome, receipt=receipt):
@@ -1152,6 +1527,55 @@ exit "$status"
                 else:
                     self.assertEqual((case / "private.saved" / owned.name / "original").read_text(), "original")
 
+    def test_comparison_setup_failure_cannot_certify_a_difference_or_absence(self):
+        """Only an observed comparison can justify a mismatch or a privacy verdict."""
+        body = r'''
+source "$SOURCE_ROOT/tests/lib/assert.sh"
+source "$SOURCE_ROOT/tests/lib/mock-gui.sh"
+entered=0
+trap 'printf "entered=%s\n" "$entered"' EXIT
+cmp() { entered=1; command cmp "$@"; }
+grep() { entered=1; command grep "$@"; }
+if [[ $MODE == limited ]]; then
+    ulimit -Sn 3 || exit 78
+    printf 'limited\n'
+elif [[ $MODE == missing ]]; then
+    OUTPUT_DIR=$OUTPUT_DIR/missing
+fi
+status=0
+case $READER in
+    compare) assert_file_text_lf "$OUTPUT_DIR/item" $'prefix\nPRIVATE_NEEDLE' mismatch unavailable ;;
+    files) search_mock_diagnostics files $'OTHER_NEEDLE\nPRIVATE_NEEDLE' "$OUTPUT_DIR/item" || status=$? ;;
+    tree) search_mock_diagnostics tree PRIVATE_NEEDLE "$OUTPUT_DIR" || status=$? ;;
+    *) exit 79 ;;
+esac
+exit "$status"
+'''
+        cases = (('present', 0), ('different', 1), ('limited', 2), ('missing', 2))
+        for reader in ('compare', 'files', 'tree'):
+            for mode, expected in cases:
+                with self.subTest(reader=reader, mode=mode):
+                    payload = b'other\n' if mode == 'different' else b'prefix\nPRIVATE_NEEDLE\n'
+                    (self.output / 'item').write_bytes(payload)
+                    result = self.shell(body, env={'MODE': mode, 'READER': reader, 'LC_ALL': 'C'})
+                    self.assertEqual(result.returncode, expected)
+                    if mode == 'limited':
+                        self.assertEqual(result.stdout, 'limited\nentered=0\n')
+                        self.assertIn('here-document', result.stderr)
+                        self.assertIn('Too many open files', result.stderr)
+                        if reader == 'compare':
+                            self.assertIn(
+                                'TEST ERROR: unavailable (comparison setup failed).', result.stderr,
+                            )
+                    else:
+                        self.assertEqual(result.stdout, 'entered=1\n')
+                        diagnostics = {
+                            ('compare', 'different'): 'FAIL: mismatch\n',
+                            ('compare', 'missing'): 'TEST ERROR: unavailable (cmp status 2).\n',
+                        }
+                        self.assertEqual(result.stderr, diagnostics.get((reader, mode), ''))
+                    self.assertNotIn('PRIVATE_NEEDLE', result.stderr)
+
     def test_file_assertions_read_the_named_dash_independently_of_stdin(self):
         (self.checkout / '-').write_bytes(b'file word\n')
         for helper, positive in (('assert_file_contains', True), ('assert_file_not_contains', False),
@@ -1264,30 +1688,55 @@ python3() {
                                  f'TEST ERROR: probe: literal search failed with status 2: {data}\n')
                 self.assertEqual(result.returncode, 2)
 
+    def test_mock_workers_distinguish_int_from_term(self):
+        """Check each worker's exact receipt and exit status under both signals."""
+        # Interrupt the first sleep after the actual traps have been installed.
+        interrupt = 'sleep() { kill -s "$REQUESTED" "$BASHPID"; exit 91; }\n'
+        for tool in ('FFMPEG', 'MV'):
+            bash, option, script, name = self.mock_downloader_command(tool)
+            for requested, status in (('INT', 130), ('TERM', 143)):
+                with self.subTest(tool=tool, signal=requested):
+                    receipt = self.tmp / f'{tool}-{requested}'
+                    env = {'PATH': os.defpath, 'LC_ALL': 'C', 'REQUESTED': requested}
+                    if tool == 'FFMPEG':
+                        env.update(MOCK_LONG_FFMPEG='1',
+                                   MOCK_FFMPEG_TERMINATION_MARKER=str(receipt))
+                    else:
+                        env.update(MOCK_DELAY_PGID_PUBLISH='1',
+                                   MOCK_PGID_DELAY_TERMINATION_MARKER=str(receipt))
+                    result = subprocess.run(
+                        ['/usr/bin/env', '--default-signal=INT', '--default-signal=TERM',
+                         bash, option, interrupt + script, name, 'source', str(self.tmp / 'pgid')],
+                        env=env, cwd=self.checkout, capture_output=True, timeout=5, check=False,
+                    )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (status, b'', b''))
+                    self.assertEqual(receipt.read_bytes(), requested.encode('ascii'))
+
     def test_blocked_zenity_receipt_requires_exact_signal_bytes(self):
         load = (
             'source "${SOURCE_ROOT}/tests/lib/assert.sh"\n'
             'source "${SOURCE_ROOT}/tests/lib/mock-signals.sh"\n'
         )
-        check = 'assert_zenity_term_receipt "${OBSERVED_ROOT}" "blocked dialog"'
+        check = 'assert_mock_term_receipt "${OBSERVED_ROOT}" "blocked dialog"'
         for content in (b"TERM", b"HUP", b"INT", b"", b"NOTERM", b"TERM-corrupt", b"TERMTERM", b"TERM\n", b"INT\x00TERM"):
             with self.subTest(content=content):
                 self.observed.write_bytes(content)
                 result = self.shell(load + check)
                 self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
                 self.assertEqual(result.stdout, "")
-                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect mock termination receipt.\n")
         dash = self.checkout / "-"
         for content in (b"TERM", b"INT"):
             with self.subTest(relative_dash=content):
                 dash.write_bytes(content)
-                result = self.shell(load + 'assert_zenity_term_receipt - "blocked dialog"')
+                result = self.shell(load + 'assert_mock_term_receipt - "blocked dialog"')
                 self.assertEqual(result.returncode, 0 if content == b"TERM" else 1)
-                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect Zenity termination receipt.\n")
+                self.assertEqual(result.stderr, "" if content == b"TERM" else "FAIL: blocked dialog: incorrect mock termination receipt.\n")
         self.observed.unlink()
         result = self.shell(load + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: no regular Zenity termination receipt.\n"))
+                         (2, "", "TEST ERROR: blocked dialog: no regular mock termination receipt.\n"))
         self.observed.write_bytes(b"TERM")
         result = self.shell(load + """
 cmp() {
@@ -1297,7 +1746,7 @@ cmp() {
 }
 """ + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 0, cmp 37).\n"))
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare mock termination receipt (printf 0, cmp 37).\n"))
         self.observed.write_bytes(b"")
         result = self.shell(load + """
 set +o pipefail
@@ -1309,7 +1758,7 @@ printf() {
 }
 """ + check)
         self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", "TEST ERROR: blocked dialog: unable to compare Zenity termination receipt (printf 38, cmp 0).\n"))
+                         (2, "", "TEST ERROR: blocked dialog: unable to compare mock termination receipt (printf 38, cmp 0).\n"))
 
     def literal_assertion(self, setting, name, *arguments):
         command = r"""
@@ -1368,6 +1817,63 @@ trap 'if shopt -q nocasematch; then printf "on\n"; else printf "off\n"; fi' EXIT
                                      + b'\nText:\n' + text + b'\n') if status else b''
                         self.assertEqual(self.literal_assertion(setting, name, text, needle, b'probe'),
                                          (status, error))
+
+    def test_literal_search_requires_a_completed_comparison(self):
+        """Refuse an incomplete match even when a negative assertion would pass."""
+        body = r"""
+: "${SOURCE_ROOT:?}" "${OBSERVED_ROOT:?}" "${FAULT:?}" "${HELPER:?}"
+# shellcheck source=tests/lib/assert.sh
+source "${SOURCE_ROOT}/tests/lib/assert.sh"
+builtin shopt -s nocasematch
+shopt() {
+    if [[ $1 == -q && $2 == nocasematch && ${FAULT} == query ]]; then
+        printf '%s\n' "${FAULT}" >>"${OBSERVED_ROOT}"
+        return 71
+    fi
+    if [[ $1 == -u && $2 == nocasematch && ${BASH_SUBSHELL} -gt 0 ]]; then
+        printf '%s\n' "${FAULT}" >>"${OBSERVED_ROOT}"
+        case ${FAULT} in
+            setup) return 1 ;;
+            empty) exit 0 ;;
+            malformed)
+                printf 'unknown'
+                exit 0
+                ;;
+            late)
+                printf '1'
+                exit 74
+                ;;
+            interrupted) exit 143 ;;
+            *) exit 97 ;;
+        esac
+    fi
+    builtin shopt "$@"
+}
+args=(private-marker marker)
+[[ ${HELPER} == _text_contains_literal ]] || args+=(probe)
+if "${HELPER}" "${args[@]}"; then
+    printf 'accepted\n'
+else
+    printf 'rejected\n'
+fi
+"""
+        failures = {
+            "query": "inspect nocasematch (status 71)",
+            "setup": "compare literal text (status 1)",
+            "empty": "compare literal text (no verdict)",
+            "malformed": "compare literal text (no verdict)",
+            "late": "compare literal text (status 74)",
+            "interrupted": "compare literal text (status 143)",
+        }
+        helpers = ("assert_text_contains", "assert_text_not_contains", "_text_contains_literal")
+        for helper in helpers:
+            for fault, reason in failures.items():
+                with self.subTest(helper=helper, fault=fault):
+                    self.observed.unlink(missing_ok=True)
+                    result = self.shell(body, env={"HELPER": helper, "FAULT": fault})
+                    self.assertEqual(self.observed.read_bytes(), (fault + "\n").encode("ascii"))
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (2, "", f"TEST ERROR: Cannot {reason}.\n"))
 
     def test_link_assertion_preserves_case_and_shell_option(self):
         link = os.fsencode(self.base / 'case-sensitive-link')

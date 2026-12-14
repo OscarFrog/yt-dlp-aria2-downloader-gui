@@ -117,6 +117,12 @@ case ${REUSE_CURRENT_SESSION} in
     *) REUSE_CURRENT_SESSION=false ;;
 esac
 
+# Each argument is one diagnostic line. Keep SIGPIPE and write failures
+# in the writer so the EXIT owner can finish waiting and keep its status.
+cleanup_warning() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 cleanup() {
     local status=$?
     local active_staging_metadata_safe=true
@@ -133,13 +139,12 @@ cleanup() {
             # this reservation owner alive until the consumers have stopped.
             # shellcheck disable=SC2310 # Failed quiescence selects preservation.
             if ! stop_download_worker; then
-                printf '%s\n' \
-                    'Warning: command shutdown could not be confirmed; preserving active temporary files.' >&2
+                cleanup_warning 'Warning: command shutdown could not be confirmed; preserving active temporary files.'
                 if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
                     # An external tool may close inherited descriptors. Keep
                     # the engine's historical shared lock too: an older engine
                     # cannot understand our active ownership checkpoint.
-                    printf '%s\n' 'Warning: retaining reservation descriptors until consumers stop.' >&2
+                    cleanup_warning 'Warning: retaining reservation descriptors until consumers stop.'
                     # shellcheck disable=SC2310 # Uncertain presence keeps this owner alive.
                     while ! wait_for_download_exit 10; do :; done
                 else
@@ -147,8 +152,7 @@ cleanup() {
                 fi
             fi
         else
-            printf '%s\n' \
-                'Warning: command shutdown helper is unavailable; preserving active temporary files.' >&2
+            cleanup_warning 'Warning: command shutdown helper is unavailable; preserving active temporary files.'
             exit "${status}"
         fi
     fi
@@ -164,7 +168,7 @@ cleanup() {
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
             --completed-path "${RESOURCE_COMPLETED_PATH}"; then
-            printf '%s\n' 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.' >&2
+            cleanup_warning 'Warning: resource ownership checkpoint failed; ambiguous media will not be resumed.'
         fi
     fi
     if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then
@@ -184,16 +188,14 @@ cleanup() {
                     ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
                     active_staging_metadata_safe=false
                 fi
-                printf 'Warning: preserving a changed temporary path record: %s\n' \
-                    "${PATH_RECORD_TMP}" >&2
+                cleanup_warning "Warning: preserving a changed temporary path record: ${PATH_RECORD_TMP}"
             fi
         else
             if [[ -n ${PRIVATE_ARIA2_METADATA} &&
                 ${PATH_RECORD_TMP%/*} == "${PRIVATE_ARIA2_METADATA}" ]]; then
                 active_staging_metadata_safe=false
             fi
-            printf 'Warning: preserving an unverified temporary path record: %s\n' \
-                "${PATH_RECORD_TMP}" >&2
+            cleanup_warning "Warning: preserving an unverified temporary path record: ${PATH_RECORD_TMP}"
         fi
     fi
     if [[ -n ${PATH_RECORD_FD} ]]; then
@@ -207,8 +209,7 @@ cleanup() {
             fi
         else
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            printf 'Warning: preserving an unverified temporary HLS remux: %s\n' \
-                "${HLS_REMUX_TMP}" >&2
+            cleanup_warning "Warning: preserving an unverified temporary HLS remux: ${HLS_REMUX_TMP}"
         fi
     fi
     if [[ -n ${HLS_REMUX_FD} ]]; then
@@ -224,8 +225,7 @@ cleanup() {
             # shellcheck disable=SC2310 # A changed identity is the preserve path.
             if ! remove_active_private_aria2_sensitive_metadata; then
                 active_staging_metadata_safe=false
-                printf 'Warning: preserving ambiguous private aria2 authentication metadata: %s\n' \
-                    "${PRIVATE_ARIA2_METADATA##*/}" >&2
+                cleanup_warning "Warning: preserving ambiguous private aria2 authentication metadata: ${PRIVATE_ARIA2_METADATA##*/}"
             fi
         fi
         # Identity changes are external state, even under a known basename.
@@ -234,8 +234,7 @@ cleanup() {
             if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
                 --path "${PRIVATE_ARIA2_METADATA}" \
                 --identity "${PRIVATE_ARIA2_METADATA_IDENTITY}"; then
-                printf 'Warning: preserving ambiguous private metadata directory: %s\n' \
-                    "${PRIVATE_ARIA2_METADATA}" >&2
+                cleanup_warning "Warning: preserving ambiguous private metadata directory: ${PRIVATE_ARIA2_METADATA}"
             fi
         fi
     fi
@@ -246,14 +245,13 @@ cleanup() {
             || [[ ${current_staging_identity} != "${PRIVATE_ARIA2_STAGING_IDENTITY}" ]] \
             || ! remove_private_aria2_staging_candidate "${PRIVATE_ARIA2_STAGING}"; then
             active_media_staging_safe=false
-            printf 'Warning: preserving ambiguous active private aria2 staging directory: %s\n' \
-                "${PRIVATE_ARIA2_STAGING##*/}" >&2
+            cleanup_warning "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
         fi
     fi
     if [[ -n ${MEDIA_WORKSPACE} && ${ARTE_MEDIA_VALIDATION_PENDING} == true ]]; then
-        printf 'Warning: Media validation or publication did not finish; preserving local media for inspection: %s\n' \
-            "${MEDIA_WORKSPACE}" >&2
-        printf '%s\n' 'These files are not a validated final result and will not be resumed or published automatically.' >&2
+        cleanup_warning \
+            "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
+            'These files are not a validated final result and will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
         ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
         local -a retained_options=()
@@ -269,8 +267,7 @@ cleanup() {
         if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
             --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
             "${retained_options[@]}"; then
-            printf 'Warning: local media workspace cleanup was incomplete: %s\n' \
-                "${MEDIA_WORKSPACE}" >&2
+            cleanup_warning "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
         fi
     fi
     local resource_fd
@@ -1659,8 +1656,7 @@ stop_download_worker() {
     fi
     # shellcheck disable=SC2310 # Lost authority is diagnostic, never a kill target.
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]] && ! download_group_is_current; then
-        printf '%s\n' \
-            'Warning: command group leader identity was lost; shutdown is unconfirmed and group signaling is forbidden.' >&2
+        cleanup_warning 'Warning: command group leader identity was lost; shutdown is unconfirmed and group signaling is forbidden.'
     fi
     return 1
 }
@@ -4213,7 +4209,7 @@ hls_remux_temp_identity_matches() {
 close_hls_remux_fd() {
     if [[ -n ${HLS_REMUX_FD} ]]; then
         if ! { exec {HLS_REMUX_FD}>&-; } 2>/dev/null; then
-            printf 'Warning: unable to close the authenticated HLS remux descriptor.\n' >&2
+            cleanup_warning 'Warning: unable to close the authenticated HLS remux descriptor.'
         fi
     fi
     HLS_REMUX_FD=''
@@ -4231,8 +4227,7 @@ remove_owned_hls_remux_temp() {
     fi
     # shellcheck disable=SC2310 # Failure preserves an identity-changed path.
     if ! hls_remux_temp_identity_matches; then
-        printf 'Warning: preserving a changed temporary HLS remux: %s\n' \
-            "${HLS_REMUX_TMP}" >&2
+        cleanup_warning "Warning: preserving a changed temporary HLS remux: ${HLS_REMUX_TMP}"
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         HLS_REMUX_TMP=''
         HLS_REMUX_TMP_IDENTITY=''

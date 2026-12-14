@@ -140,11 +140,36 @@ IFS= read -r action
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
-    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+    def setUp(self):
         spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
         assert spec is not None and spec.loader is not None
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+
+    def test_workspace_requires_a_child_name_before_opening_the_parent(self):
+        """A syntactically valid identity cannot supply a missing child name."""
+        for path in ('/synthetic/work', '/synthetic/work/..', '/'):
+            with self.subTest(path=path):
+                argv = [str(HELPER), 'cleanup-workspace', '--path', path, '--identity', '1:2']
+                stderr = io.StringIO()
+                fault = OSError(errno.EIO, 'synthetic directory access')
+                with (mock.patch.object(self.helper, 'directory_descriptor', side_effect=fault) as parent,
+                      mock.patch.object(sys, 'argv', argv), redirect_stderr(stderr)):
+                    status = self.helper.main()
+                headline = stderr.getvalue().partition('\n')[0]
+                if path == '/synthetic/work':
+                    parent.assert_called_once_with(Path('/synthetic'), trusted_chain=True)
+                    self.assertEqual(status, 70)
+                    self.assertEqual(headline, 'Error: [IO_ERROR] operating-system failure '
+                                               f'(errno={errno.EIO}, code=EIO)')
+                else:
+                    parent.assert_not_called()
+                    self.assertEqual(status, 65)
+                    self.assertEqual(headline, 'Error: [CLEANUP_PRESERVED] workspace must name a child directory')
+                self.assertNotIn('/synthetic', stderr.getvalue())
+
+    def test_workspace_close_preserves_the_inspection_refusal_and_cli_status(self):
+        helper = self.helper
 
         for level in ('child', 'workspace'):
             for invalid, close_error in ((False, False), (True, False), (False, True), (True, True)):
@@ -416,7 +441,7 @@ class CoordinationTests(unittest.TestCase):
             self.assertLessEqual(time.monotonic(), deadline, f'fixture barrier absent: {prefix}')
         line = raw.decode()
         actor['lines'].append(line)
-        self.assertTrue(line.startswith(prefix), (line, actor['diagnostic'].read_text()))
+        self.assertTrue(line.startswith(prefix), 'Unexpected coordination fixture barrier prefix')
         return line.rstrip('\n')
 
     def admitted(self, actor):
@@ -430,7 +455,7 @@ class CoordinationTests(unittest.TestCase):
         output, _ = actor['process'].communicate(data, timeout=10)
         if expected:
             self.assertNotIn(b'ADMITTED|', output)
-        self.assertEqual(actor['process'].returncode, expected, actor['diagnostic'].read_text())
+        self.assertEqual(actor['process'].returncode, expected, 'Unexpected coordination actor exit status')
         return output
 
     def checkpoints(self, family=None):
@@ -518,8 +543,9 @@ class CoordinationTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, 'fixture barrier ended before newline: ACTIVATED'):
                             self.line(actor, 'ACTIVATED|')
                     elif case == 'wrong-prefix':
-                        with self.assertRaisesRegex(AssertionError, 'WRONG'):
+                        with self.assertRaisesRegex(AssertionError, 'Unexpected coordination fixture barrier prefix'):
                             self.line(actor, 'ACTIVATED|')
+                        self.assertTrue(actor['lines'] == ['WRONG|7\n'], 'The rejected barrier record was not retained')
                     else:
                         self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
                 selector.register.assert_called_once_with(reader, selectors.EVENT_READ)
@@ -536,7 +562,7 @@ class CoordinationTests(unittest.TestCase):
             writer.write(b'ACTIVATED|7\nADMITTED|ok\n')
             writer.flush()
             diagnostic = self.root / 'actual-pipe.stderr'
-            diagnostic.touch()
+            diagnostic.write_bytes(b'\xff')
             actor = {'process': mock.Mock(stdout=source), 'lines': [], 'diagnostic': diagnostic}
             self.assertEqual(self.line(actor, 'ACTIVATED|'), 'ACTIVATED|7')
             self.assertEqual(self.line(actor, 'ADMITTED|'), 'ADMITTED|ok')
@@ -562,7 +588,8 @@ class CoordinationTests(unittest.TestCase):
                 for failed_root in ('primary', 'fallback'):
                     rejected = self.launch(probe=failed_root, alias=True)
                     self.finish(rejected, 73)
-                    self.assertIn('INJECTED_PROBE_ENOSPC', rejected['diagnostic'].read_text())
+                    self.assertTrue(b'INJECTED_PROBE_ENOSPC' in rejected['diagnostic'].read_bytes().splitlines(),
+                                    'The rejected client did not report the injected probe ENOSPC')
                     self.assertIsNone(owner['process'].poll())
                     records = self.checkpoints('same-media')
                     self.assertEqual(sum(row['active'] for row in records.values()), 1)
@@ -665,7 +692,13 @@ class CoordinationTests(unittest.TestCase):
         partial = self.output / 'same-media.mp4.part'
         partial.write_bytes(b'owned synthetic partial')
         self.finish(owner, release=True)
-        self.assertEqual(len(self.checkpoints()), 1)
+        self.assertTrue(b'INJECTED_PROBE_ENOSPC' in owner['diagnostic'].read_bytes().splitlines(),
+                        'The historical primary probe did not inject ENOSPC')
+        records = self.checkpoints()
+        self.assertEqual(len(records), 1)
+        path, record = next(iter(records.items()))
+        self.assertTrue(path.is_relative_to(self.registries[1]), 'Expected the checkpoint in the fallback registry')
+        self.assertIs(record['active'], False)
         resumed = self.admitted(self.launch())
         self.assertIn(partial.name, resumed['state']['owned'])
         self.assertEqual(len(self.checkpoints()), 2)
@@ -729,6 +762,148 @@ class CoordinationTests(unittest.TestCase):
                          {row['transaction'] for row in after.values()})
         retry = self.admitted(self.launch())
         self.finish(retry, release=True)
+
+    def test_cleanup_warning_failure_preserves_wait_checkpoint_and_status(self):
+        """A lost diagnostic cannot release ownership early or interrupt EXIT."""
+        actor = r'''
+source ./engine-functions.sh
+fault=$1
+PRIVATE_ARIA2_HELPER=fixture
+RESOURCE_STATE_ACTIVE=true
+MEDIA_WORKSPACE=media
+case $fault in
+    shutdown) DOWNLOAD_WORKER_PGID=synthetic ;;
+    remux) HLS_REMUX_TMP=output/foreign ;;
+    descriptor) HLS_REMUX_FD=invalid ;;
+esac
+signal_download_worker() { printf 'signal %s\n' "$@"; }
+download_group_is_current() { printf 'identity-lost\n'; return 1; }
+wait_for_download_exit() {
+    printf 'wait %s\n' "$@"
+    [[ $1 == 10 ]]
+}
+python3() {
+    printf '%s\n' "$2"
+    [[ $2 != "$fault" ]]
+}
+trap cleanup EXIT
+exit "$2"
+'''
+        with ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            for fault, status, warning in (
+                ('shutdown', 143, b'Warning: command group leader identity was lost; shutdown is '
+                                  b'unconfirmed and group signaling is forbidden.\n'
+                                  b'Warning: command shutdown could not be confirmed; '
+                                  b'preserving active temporary files.\n'
+                                  b'Warning: retaining reservation descriptors until consumers stop.\n'),
+                ('resource-state', 75, b'Warning: resource ownership checkpoint failed; '
+                                       b'ambiguous media will not be resumed.\n'),
+                ('cleanup-workspace', 73, b'Warning: local media workspace cleanup was incomplete: media\n'),
+                ('remux', 74, b'Warning: preserving a changed temporary HLS remux: output/foreign\n'),
+                ('descriptor', 76, b'Warning: unable to close the authenticated HLS remux descriptor.\n'),
+            ):
+                expected = b'resource-state\n'
+                if fault != 'remux':
+                    expected += b'cleanup-workspace\n'
+                if fault == 'shutdown':
+                    expected = (b'signal TERM\nwait 30\nsignal KILL\nwait 20\n'
+                                b'identity-lost\nwait 10\n' + expected)
+                for sink, target in (('normal', subprocess.PIPE), ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(fault=fault, sink=sink):
+                        if fault == 'remux':
+                            foreign = self.output / 'foreign'
+                            foreign.write_bytes(b'preserve')
+                            original = foreign.lstat()
+                        result = subprocess.run(
+                            ['bash', '-c', actor, 'cleanup-actor', fault, str(status)],
+                            cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=target, timeout=10, check=False,
+                        )
+                        self.assertEqual((result.returncode, result.stdout), (status, expected))
+                        if fault == 'remux':
+                            self.assertTrue(os.path.samestat(original, foreign.lstat()))
+                            self.assertEqual(foreign.read_bytes(), b'preserve')
+                        if sink == 'normal':
+                            self.assertEqual(result.stderr, warning)
+
+    def test_gui_cleanup_survives_lost_warning_output(self):
+        """A warning cannot interrupt either child shutdown or private URL removal."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        (self.root / 'gui-functions.sh').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+        actor = r'''
+source ./gui-functions.sh
+TEMP_DIR=$1
+STATE_DIR=$PWD
+LOG_FILE=$TEMP_DIR/live.log
+exec 3>&1
+if [[ $3 == closed ]]; then exec 2>&-; fi
+# Do not signal a real process. Observe both stop attempts independently.
+signal_gui_children() { printf '%s\n' "$1"; }
+stop_worker() { printf 'worker\n'; return 1; }
+stop_gui_children() { printf 'gui\n'; return 1; }
+mktemp() {
+    [[ $# == 2 && $1 == "--tmpdir=$TEMP_DIR" && $2 == log-snapshot.XXXXXX ]] || exit 81
+    printf 'snapshot\n' >&3
+    return 71
+}
+if [[ $2 == active ]]; then WORKER_PID=synthetic; ZENITY_PID=synthetic; fi
+trap cleanup EXIT
+if [[ $2 == cancel ]]; then
+    ZENITY_COMMAND=(false)
+    PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+    PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
+    WORKER_PID=synthetic RESULT_FILE=$TEMP_DIR/result OUTPUT_DIR=$PWD
+    stop_gui_children() {
+        wait "${PROGRESS_MONITOR_PID}" || exit 82
+        PROGRESS_MONITOR_PID=''
+        printf 'monitor\n'
+    }
+    wait_for_worker_exit() { [[ $1 == 2 ]] || exit 83; return 1; }
+    run_zenity_capture() { [[ $2 == --info ]] || exit 84; printf 'notice\n'; }
+    run_progress_dialog
+fi
+exit 7
+'''
+        worker = b'Warning: worker shutdown could not be confirmed after SIGKILL.\n'
+        preserved = b'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.\n'
+        with ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            for mode, status, events, warnings in (
+                ('stopped', 7, b'TERM\nsnapshot\n', b'Warning: unable to create a private diagnostic snapshot.\n'),
+                ('active', 7, b'TERM\nworker\ngui\n',
+                 worker + b'Warning: a GUI child did not terminate after SIGKILL.\n' + preserved),
+                ('cancel', 130, b'monitor\nworker\nnotice\nTERM\nworker\n',
+                 b'Warning: the canceled worker did not terminate after SIGKILL.\n' + worker + preserved),
+            ):
+                for sink, target in (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
+                                     ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(mode=mode, sink=sink):
+                        session = self.root / f'{mode}-{sink}'
+                        session.mkdir(mode=0o700)
+                        url = session / 'url.txt'
+                        url.write_bytes(b'private fixture\n')
+                        with url.open('rb') as original:
+                            (session / 'live.log').write_bytes(b'diagnostic\n')
+                            result = subprocess.run(
+                                ['bash', '-c', actor, 'gui-cleanup', str(session), mode, sink],
+                                cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=target, timeout=10, check=False,
+                            )
+                            present = session in self.root.iterdir()
+                            if present:
+                                self.assertTrue(os.path.samestat(os.fstat(original.fileno()), url.lstat()))
+                                self.assertEqual(original.read(), b'private fixture\n')
+                            self.assertEqual((result.returncode, result.stdout, present), (status, events, mode != 'stopped'))
+                        if sink == 'normal':
+                            self.assertEqual(result.stderr, warnings)
 
     def test_failed_first_save_still_attempts_the_other_owned_registry(self):
         def snapshot(path):

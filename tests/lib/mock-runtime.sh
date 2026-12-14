@@ -12,6 +12,7 @@ declare -g \
     TEST_ROOT OUTPUT_DIR MOCK_RUNTIME_MANAGER_LOG \
     MANAGED_ENGINE_UNDER_TEST ASSERT_OUTPUT PROJECT_DIR \
     MOCK_ARIA2_ARG_LOG MOCK_ARG_LOG MOCK_POST_CALL_LOG MOCK_NO_DENO_BIN \
+    MOCK_PLAN_ARG_LOG MOCK_PLAN_CALL_LOG \
     MOCK_BIN GUI_UNDER_TEST HOME_DIR \
     MOCK_GROUP
 
@@ -58,6 +59,7 @@ test_mock_managed_runtime_attestation() {
         YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
         MOCK_MANAGED_YTDLP_VERSION=2026.06.08 \
         "${MANAGED_ENGINE_UNDER_TEST}" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=managed-old-version'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'yt-dlp 2026.06.09 or later is required' \
@@ -69,6 +71,7 @@ test_mock_managed_runtime_attestation() {
         YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
         MOCK_RUNTIME_ATTESTATION_MALFORMED=1 \
         "${MANAGED_ENGINE_UNDER_TEST}" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=managed-malformed-attestation'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'managed runtime attestation is malformed or unsupported' \
@@ -96,33 +99,46 @@ test_mock_runtime_version_formats() {
     assert_status 1 'unparseable yt-dlp version is rejected clearly' \
         env MOCK_YTDLP_VERSION=not-a-version \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=bad-version'
-    assert_text_contains "${ASSERT_OUTPUT}" 'unable to parse the yt-dlp version' \
+    assert_text_contains "${ASSERT_OUTPUT}" 'unable to parse the yt-dlp version: not-a-version.' \
         'unparseable yt-dlp diagnostic'
 }
 
 test_mock_runtime_worker_failure() {
-    local escalated_timeout_probe_result forbidden_source_name=''
-    local invalid_probe_result timeout_probe_result
+    local escalated_timeout_probe_result invalid_probe_result timeout_probe_result
 
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
     prepare_argument_log 'forbidden-external-diagnostic-redaction'
-    assert_status 1 'forbidden external diagnostic is redacted' \
-        env MOCK_PLAN_EXIT_STATUS=1 MOCK_FORBIDDEN_EXTERNAL_ERROR=1 \
-        "${PROJECT_DIR}/download-video.sh" \
+    # Never include captured bytes in an assertion, even on a wrong exit status.
+    python3 -I -B - "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
-        -- 'https://example.com/watch?v=redacted-external-diagnostic'
-    assert_text_not_contains "${ASSERT_OUTPUT}" "${forbidden_source_name}" \
-        'forbidden external source label is absent from engine diagnostics'
-    assert_text_contains "${ASSERT_OUTPUT}" '[YTDLP_DIAGNOSTIC]' \
-        'external diagnostic is replaced by a controlled privacy category'
-    assert_text_contains "${ASSERT_OUTPUT}" '[ENGINE_PLAN] Format planning failed.' \
-        'planning failure identifies its operation'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'does not distinguish access, network or format-selection problems' \
-        'planning status is not treated as a specific external cause'
-    assert_text_contains "${ASSERT_OUTPUT}" 'Review the diagnostic output before retrying.' \
-        'planning failure requests inspection before another attempt'
+        -- 'https://example.com/watch?v=redacted-external-diagnostic' <<'PY_PLAN_REDACTION'
+import os
+import subprocess
+import sys
+
+result = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True,
+                        env=dict(os.environ, MOCK_PLAN_EXIT_STATUS='1', MOCK_FORBIDDEN_EXTERNAL_ERROR='1'))
+label = bytes.fromhex('7868616d73746572')
+if label in result.stdout.lower() or label in result.stderr.lower():
+    raise SystemExit('FAIL: private diagnostic output escaped the filter')
+if result.returncode != 1:
+    raise SystemExit('FAIL: unexpected planning status')
+receipt = b'[MOCK_PLAN_DIAGNOSTIC_READ]\n'
+diagnostic = b'[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.\n'
+records = b'\n' + result.stderr
+if result.stderr.count(receipt) != 1 or b'\n' + receipt not in records:
+    raise SystemExit('FAIL: missing or repeated diagnostic filter input')
+if result.stderr.count(diagnostic) != 2 or receipt + diagnostic * 2 not in result.stderr:
+    raise SystemExit('FAIL: expected two controlled diagnostics after the private input')
+prefix = b'[ENGINE_PLAN] Format planning failed.'
+lines = result.stderr.split(b'\n')
+context = [line for line in lines if line.startswith(prefix)]
+if (len(context) != 1 or lines[-1].startswith(prefix)
+        or b'does not distinguish access, network or format-selection problems' not in context[0]
+        or b'Review the diagnostic output before retrying.' not in context[0]):
+    raise SystemExit('FAIL: missing planning context')
+PY_PLAN_REDACTION
 
     prepare_argument_log 'immediate-worker-failure'
     assert_status 23 'an immediate yt-dlp failure preserves its real status' \
@@ -150,8 +166,8 @@ test_mock_runtime_worker_failure() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${invalid_probe_result}" \
         -- 'https://example.com/watch?v=invalid-probe'
-    [[ ! -e ${invalid_probe_result} ]] \
-        || fail 'A result file was published after FFprobe validation failed.'
+    assert_mock_result_absent "${invalid_probe_result}" \
+        'A result file was published after FFprobe validation failed.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media file failed FFprobe validation' \
         'FFprobe failure diagnostic'
@@ -173,8 +189,8 @@ test_mock_runtime_worker_failure() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${timeout_probe_result}" \
         -- 'https://example.com/watch?v=timeout-probe'
-    [[ ! -e ${timeout_probe_result} ]] \
-        || fail 'A result file was published after an FFprobe timeout.'
+    assert_mock_result_absent "${timeout_probe_result}" \
+        'A result file was published after an FFprobe timeout.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
         'FFprobe timeout bounded reason'
@@ -191,8 +207,8 @@ test_mock_runtime_worker_failure() {
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${escalated_timeout_probe_result}" \
         -- 'https://example.com/watch?v=escalated-timeout-probe'
-    [[ ! -e ${escalated_timeout_probe_result} ]] \
-        || fail 'A result file was published after an escalated FFprobe timeout.'
+    assert_mock_result_absent "${escalated_timeout_probe_result}" \
+        'A result file was published after an escalated FFprobe timeout.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
         'FFprobe escalated-timeout bounded reason'
@@ -585,6 +601,7 @@ test_mock_runtime_version_overflow() {
 
 test_mock_runtime_media_validation() {
     local truncated_tail_result valid_tail_skew_result
+    local tail_media="${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'ffprobe-valid-av-tail-skew'
     valid_tail_skew_result="${TEST_ROOT}/valid-tail-skew-result.txt"
@@ -600,8 +617,12 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${valid_tail_skew_result}" \
         -- 'https://example.com/watch?v=valid-av-tail-skew'
-    [[ -s ${valid_tail_skew_result} ]] \
-        || fail 'Valid A/V tail-skew media did not publish a result file.'
+    [[ ! -L ${valid_tail_skew_result} ]] \
+        || fail 'The A/V tail-skew result record is a symbolic link.'
+    assert_mock_result_path "${valid_tail_skew_result}" \
+        "${tail_media}" 'A/V tail-skew result'
+    [[ -f ${tail_media} && ! -L ${tail_media} && -s ${tail_media} ]] \
+        || fail 'The A/V tail-skew result did not name nonempty regular media.'
     rm -f -- "${valid_tail_skew_result}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm"
 
@@ -617,8 +638,8 @@ test_mock_runtime_media_validation() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         --result-file "${truncated_tail_result}" \
         -- 'https://example.com/watch?v=truncated-tail'
-    [[ ! -e ${truncated_tail_result} ]] \
-        || fail 'Tail-truncated media published a result file.'
+    assert_mock_result_absent "${truncated_tail_result}" \
+        'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'final media file failed FFprobe validation' \
         'tail-truncation validation diagnostic'
@@ -633,6 +654,11 @@ test_mock_runtime_media_validation() {
 
 test_mock_runtime_dependencies() {
     local managed_deno_args managed_deno_output transfer_logs
+    local deno_receipt="${TEST_ROOT}/dependency-deno.status"
+    local deno_error='Deno 2.3.0 or later is required for YouTube extraction.'
+    local -a activity_logs=()
+    local argument_log argument
+    local -a generic_arguments=()
     local -a managed_deno_arguments tls_transport_arguments
 
     python3 -I -B - "${PROJECT_DIR}/download-video.sh" <<'PY_ARIA2_VERSION_TEXT'
@@ -686,13 +712,14 @@ for version, backend, detector, status, expected in (
 PY_ARIA2_VERSION_TEXT
 
     prepare_argument_log 'aria2-gnutls-https-native-fallback'
+    transfer_logs=$(capture_empty_mock_logs "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
     assert_status 0 'affected aria2 GnuTLS HTTPS uses native transport' \
         env MOCK_ARIA2_TLS_LIBRARY='GnuTLS/3.8.11' \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         -- 'https://example.com/watch?v=gnutls-native-fallback'
-    [[ ! -s ${MOCK_ARIA2_ARG_LOG} ]] \
-        || fail 'Affected aria2 GnuTLS build received a direct HTTPS transfer.'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Affected aria2 GnuTLS build received a direct HTTPS transfer.' "${MOCK_ARIA2_ARG_LOG}"
     # shellcheck disable=SC2034 # Read through nameref assertion helpers.
     tls_transport_arguments=()
     read_arguments "${MOCK_ARG_LOG}" tls_transport_arguments
@@ -714,6 +741,9 @@ PY_ARIA2_VERSION_TEXT
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'missing-required-ytdlp-capability'
+    activity_logs=("${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_POST_CALL_LOG}"
+        "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}")
+    transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'yt-dlp builds missing a consumed option fail early' \
         env MOCK_YTDLP_MISSING_AUDIO_QUALITY=1 \
         "${PROJECT_DIR}/download-video.sh" \
@@ -722,10 +752,13 @@ PY_ARIA2_VERSION_TEXT
     assert_text_contains "${ASSERT_OUTPUT}" \
         'this yt-dlp build does not support --audio-quality.' \
         'missing consumed yt-dlp capability diagnostic'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Missing audio quality reached planning or transfer.' "${activity_logs[@]}"
 
     prepare_argument_log 'missing-fragment-abort-capability'
-    transfer_logs=$(capture_empty_mock_logs \
-        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}") || exit "$?"
+    activity_logs=("${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_POST_CALL_LOG}"
+        "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}")
+    transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'yt-dlp without fragment abort fails before transfer' \
         env MOCK_YTDLP_MISSING_FRAGMENT_ABORT=1 \
         "${PROJECT_DIR}/download-video.sh" \
@@ -735,13 +768,22 @@ PY_ARIA2_VERSION_TEXT
         'this yt-dlp build does not support --abort-on-unavailable-fragments.' \
         'missing fragment abort capability diagnostic'
     assert_mock_logs_stayed_empty "${transfer_logs}" \
-        'Missing fragment abort capability reached the transfer.' \
-        "${MOCK_POST_CALL_LOG}" "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}"
+        'Missing fragment abort capability reached planning or transfer.' "${activity_logs[@]}"
 
+    prepare_argument_log 'old-yt-dlp'
+    activity_logs=("${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_POST_CALL_LOG}"
+        "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}")
+    transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
     assert_status 1 'old yt-dlp version is rejected' \
         env MOCK_YTDLP_VERSION=2026.06.08 \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=old-yt-dlp'
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'yt-dlp 2026.06.09 or later is required; found 2026.06.08.' 'old yt-dlp diagnostic'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Old yt-dlp reached planning or transfer.' "${activity_logs[@]}"
+    prepare_argument_log 'managed-deno-outside-path'
     managed_deno_output="${TEST_ROOT}/managed-deno-output"
     managed_deno_args="${TEST_ROOT}/managed-deno-args.bin"
     mkdir -p -- "${managed_deno_output}"
@@ -759,37 +801,77 @@ PY_ARIA2_VERSION_TEXT
     read_arguments "${managed_deno_args}" managed_deno_arguments
     assert_ytdlp_option_value managed_deno_arguments '--js-runtimes' \
         "deno:${MOCK_BIN}/deno" 'managed Deno absolute path outside PATH'
+    prepare_argument_log 'no-deno-generic'
+    : >"${deno_receipt}"
     assert_status 0 'generic extraction remains usable without Deno' \
-        env MOCK_DENO_UNAVAILABLE=1 \
+        env MOCK_DENO_UNAVAILABLE=1 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=no-deno-generic'
+    assert_mock_receipt "${deno_receipt}" '127:' 'generic unavailable Deno probe receipt'
+    for argument_log in "${MOCK_PLAN_ARG_LOG}" "${MOCK_ARG_LOG}"; do
+        read_arguments "${argument_log}" generic_arguments
+        for argument in "${generic_arguments[@]}"; do
+            case ${argument} in
+                --js-runtimes | --js-runtimes=*) fail 'Generic extraction selected unavailable Deno.' ;;
+                *) ;;
+            esac
+        done
+    done
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+
+    # No successful extraction or log reset intervenes in this refusal block.
+    prepare_argument_log 'deno-aria2-rejections'
+    activity_logs=("${MOCK_PLAN_CALL_LOG}" "${MOCK_PLAN_ARG_LOG}" "${MOCK_POST_CALL_LOG}"
+        "${MOCK_ARG_LOG}" "${MOCK_ARIA2_ARG_LOG}")
+    transfer_logs=$(capture_empty_mock_logs "${activity_logs[@]}") || exit "$?"
+    : >"${deno_receipt}"
     assert_status 1 'YouTube extraction requires Deno' \
-        env MOCK_DENO_UNAVAILABLE=1 \
+        env MOCK_DENO_UNAVAILABLE=1 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=no-deno-youtube'
+    assert_mock_receipt "${deno_receipt}" '127:' 'YouTube unavailable Deno probe receipt'
+    assert_text_contains "${ASSERT_OUTPUT}" "${deno_error}" 'missing Deno diagnostic'
+    : >"${deno_receipt}"
     assert_status 1 'old Deno version is rejected' \
-        env MOCK_DENO_VERSION=2.2.9 \
+        env MOCK_DENO_VERSION=2.2.9 MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=old-deno'
+    assert_mock_receipt "${deno_receipt}" '0:2.2.9' 'old-deno probe receipt'
+    assert_text_contains "${ASSERT_OUTPUT}" "${deno_error}" 'old Deno diagnostic'
     assert_status 1 'old aria2c version is rejected' \
         env MOCK_ARIA2_VERSION=1.36.0 \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=old-aria2'
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'aria2c 1.37.0 or later is required; found 1.36.0.' 'old aria2c diagnostic'
+    : >"${deno_receipt}"
     assert_status 1 'minimum Deno prerelease is rejected' \
-        env MOCK_DENO_VERSION=2.3.0-beta \
+        env MOCK_DENO_VERSION=2.3.0-beta MOCK_DENO_PROBE_RECEIPT="${deno_receipt}" \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://www.youtube.com/watch?v=prerelease-deno'
+    assert_mock_receipt "${deno_receipt}" '0:2.3.0-beta' 'prerelease Deno probe receipt'
+    assert_text_contains "${ASSERT_OUTPUT}" "${deno_error}" 'prerelease Deno diagnostic'
     assert_status 1 'minimum aria2 prerelease is rejected' \
         env MOCK_ARIA2_VERSION=1.37.0-beta \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=prerelease-aria2'
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'aria2c 1.37.0 or later is required; found 1.37.0-beta.' 'prerelease aria2c diagnostic'
     assert_status 1 'missing aria2c capability is rejected' \
         env MOCK_ARIA2_DESCRIPTION_ONLY=1 \
         "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" \
         -- 'https://example.com/watch?v=missing-aria2-option'
+    assert_text_contains "${ASSERT_OUTPUT}" \
+        'this aria2c build does not support --stderr.' 'missing aria2c capability diagnostic'
+    assert_mock_logs_stayed_empty "${transfer_logs}" \
+        'Rejected Deno or aria2c reached planning or transfer.' "${activity_logs[@]}"
 }
 
 test_mock_runtime_progress_errors() {
@@ -845,11 +927,12 @@ test_mock_runtime_progress_errors() {
         'progress-timeout worker started before injected timeout'
     wait_for_file "${progress_timeout_marker}" 10 \
         'progress-timeout worker receives TERM'
+    assert_mock_term_receipt "${progress_timeout_marker}" "progress-timeout worker"
     assert_diagnostic_question "${progress_timeout_question_log}" \
         'progress dialog timed out' \
         'progress-timeout diagnostic'
-    [[ ! -s ${progress_timeout_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-timeout diagnostic log.'
+    assert_mock_result_absent "${progress_timeout_text_info_log}" \
+        'Close unexpectedly opened the progress-timeout diagnostic log.'
 
     progress_error_started="${TEST_ROOT}/progress-error-started"
     progress_error_marker="${TEST_ROOT}/progress-error-terminated"
@@ -872,11 +955,12 @@ test_mock_runtime_progress_errors() {
         'progress-error worker started before injected error'
     wait_for_file "${progress_error_marker}" 10 \
         'progress-error worker receives TERM'
+    assert_mock_term_receipt "${progress_error_marker}" "progress-error worker"
     assert_diagnostic_question "${progress_error_question_log}" \
-        'status 42' \
+        'The progress dialog exited with status 42.' \
         'unexpected progress status diagnostic'
-    [[ ! -s ${progress_error_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-error diagnostic log.'
+    assert_mock_result_absent "${progress_error_text_info_log}" \
+        'Close unexpectedly opened the progress-error diagnostic log.'
 
     monitor_bundle="${TEST_ROOT}/progress-monitor-failure-bundle"
     mkdir -p -- "${monitor_bundle}"
@@ -914,8 +998,8 @@ EOF_PROGRESS_MONITOR_FAILURE
     assert_diagnostic_question "${monitor_question_log}" \
         'The progress monitor failed with status 42.' \
         'progress-monitor failure diagnostic'
-    [[ ! -s ${monitor_text_info_log} ]] \
-        || fail 'Close unexpectedly opened the progress-monitor diagnostic log.'
+    assert_mock_result_absent "${monitor_text_info_log}" \
+        'Close unexpectedly opened the progress-monitor diagnostic log.'
     assert_no_test_processes 'progress-monitor failure left GUI descendants'
     previous_media_final_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${previous_media}")
     previous_media_final_sha256=$(sha256sum -- "${previous_media}")

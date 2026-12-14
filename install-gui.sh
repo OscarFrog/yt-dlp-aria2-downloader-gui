@@ -34,11 +34,18 @@ resolve_script_dir() {
         if [[ -e ./${source} ]]; then
             source="./${source}"
         else
-            source=$(type -P -- "${source}") || return 1
+            source=$(type -P -- "${source}" && printf '.') || return 1
+            [[ ${source} == *$'\n.' ]] || return 1
+            source=${source%$'\n.'}
         fi
     fi
-    path=$(realpath -e -- "${source}") || return 1
-    script_dir=$(dirname -- "${path}") || return 1
+    # Keep terminal newlines in both the resolved filename and its parent.
+    path=$(realpath -e -- "${source}" && printf '.') || return 1
+    [[ ${path} == *$'\n.' ]] || return 1
+    path=${path%$'\n.'}
+    [[ ${path} == /* ]] || return 1
+    script_dir=${path%/*}
+    script_dir=${script_dir:-/}
     printf -v "${output_variable}" '%s' "${script_dir}" || return 1
     return 0
 }
@@ -53,7 +60,7 @@ validate_install_environment() {
 require_installer_commands() {
     local command_name=''
 
-    for command_name in cat dirname python3 realpath; do
+    for command_name in cat python3 realpath; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             printf 'Error: required command "%s" was not found.\n' \
                 "${command_name}" >&2

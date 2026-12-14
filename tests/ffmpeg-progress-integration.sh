@@ -15,25 +15,28 @@ readonly MONITOR="${PROJECT_DIR}/progress-monitor.sh"
 TEST_ROOT=$(mktemp -d)
 readonly TEST_ROOT
 WORKER_PID=''
+WORKER_INPUT=''
 MONITOR_PID=''
 MONITOR_STATUS=0
 
 cleanup() {
     trap - EXIT HUP INT TERM
-    if [[ -n ${MONITOR_PID} ]]; then
-        kill -TERM -- "${MONITOR_PID}" 2>/dev/null || true
-        wait "${MONITOR_PID}" 2>/dev/null || true
-    fi
     if [[ -n ${WORKER_PID} ]]; then
-        kill -TERM -- "${WORKER_PID}" 2>/dev/null || true
-        wait "${WORKER_PID}" 2>/dev/null || true
+        if [[ -n ${WORKER_INPUT} ]]; then
+            (printf 'abort\n' >&"${WORKER_INPUT}") 2>/dev/null || :
+            exec {WORKER_INPUT}>&-
+        fi
+        wait "${WORKER_PID}" 2>/dev/null || :
+    fi
+    if [[ -n ${MONITOR_PID} ]]; then
+        wait "${MONITOR_PID}" 2>/dev/null || :
     fi
     rm -rf -- "${TEST_ROOT}" || true
 }
 
 require_test_commands() {
     local command_name
-    for command_name in awk bash grep mktemp sleep tail; do
+    for command_name in awk bash grep mktemp sleep tail timeout; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' "${command_name}" >&2
             exit 127
@@ -55,15 +58,46 @@ parse_wait_seconds() {
     printf '%d\n' "${wait_seconds}"
 }
 
+# The private pipe belongs to this worker only. Wait for readiness before
+# publishing a result. The child terminates itself on request, so even a
+# failed start or a recycled PID cannot direct a signal at another process.
+start_monitor_worker() {
+    local timeout=$1 ready='' action=''
+    coproc PROGRESS_WORKER {
+        trap - TERM
+        printf 'ready\n' || exit 74
+        IFS= read -r -t "${timeout}" action || exit 75
+        [[ ${action} == finish ]] || exit 76
+        kill -TERM -- "${BASHPID}"
+        exit 77
+    }
+    WORKER_PID=$!
+    exec {WORKER_INPUT}>&"${PROGRESS_WORKER[1]}"
+    if ! IFS= read -r -t 5 -u "${PROGRESS_WORKER[0]}" ready || [[ ${ready} != ready ]]; then
+        (printf 'FAIL: simulated FFmpeg worker did not report readiness.\n' >&2) || :
+        exit 1
+    fi
+}
+
 finish_monitor_scenario() {
     local final_file=$1
     local result_file=$2
+    local worker_status=0
 
     : >"${final_file}"
     printf '%s\n' "${final_file}" >"${result_file}"
-    kill -TERM -- "${WORKER_PID}" 2>/dev/null || true
-    wait "${WORKER_PID}" 2>/dev/null || true
+    if ! (printf 'finish\n' >&"${WORKER_INPUT}"); then
+        (printf 'FAIL: unable to request simulated FFmpeg worker shutdown.\n' >&2) || :
+        exit 1
+    fi
+    exec {WORKER_INPUT}>&-
+    WORKER_INPUT=''
+    wait "${WORKER_PID}" 2>/dev/null || worker_status=$?
     WORKER_PID=''
+    if ((worker_status != 143)); then
+        (printf 'FAIL: simulated FFmpeg worker returned %d instead of 143.\n' "${worker_status}" >&2) || :
+        exit 1
+    fi
     MONITOR_STATUS=0
     wait "${MONITOR_PID}" || MONITOR_STATUS=$?
     MONITOR_PID=''
@@ -98,11 +132,10 @@ test_measured_ffmpeg_progress() {
     : >"${log_file}"
     : >"${capture_file}"
 
-    sleep 300 &
-    WORKER_PID=$!
-    bash "${MONITOR}" \
+    start_monitor_worker "$((wait_seconds + 5))"
+    timeout --signal=TERM --kill-after=3s "$((wait_seconds + 10))s" bash "${MONITOR}" \
         "${log_file}" "${WORKER_PID}" "${result_file}" video \
-        "${TEST_ROOT}" >"${capture_file}" &
+        "${TEST_ROOT}" {WORKER_INPUT}>&- >"${capture_file}" &
     MONITOR_PID=$!
 
     printf '%s\n' \
@@ -163,11 +196,10 @@ test_oversized_ffmpeg_counters() {
     mkdir -p -- "${overflow_dir}"
     : >"${overflow_log}"
     : >"${overflow_capture}"
-    sleep 300 &
-    WORKER_PID=$!
-    bash "${MONITOR}" \
+    start_monitor_worker 10
+    timeout --signal=TERM --kill-after=3s 15s bash "${MONITOR}" \
         "${overflow_log}" "${WORKER_PID}" "${overflow_result}" video \
-        "${overflow_dir}" >"${overflow_capture}" 2>"${overflow_error}" &
+        "${overflow_dir}" {WORKER_INPUT}>&- >"${overflow_capture}" 2>"${overflow_error}" &
     MONITOR_PID=$!
     printf '%s\n' \
         'YTDLP_PLAN|media|22|22|' \

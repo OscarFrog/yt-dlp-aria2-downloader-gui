@@ -135,7 +135,7 @@ prepare_aria2_header_servers() {
     local server_log
     local server_line
 
-    for command_name in aria2c chmod grep mkdir mktemp python3 rm sleep stat; do
+    for command_name in aria2c chmod cmp find grep mkdir mktemp python3 rm sleep stat; do
         require_test_command "${command_name}"
     done
 
@@ -165,7 +165,8 @@ BODY = b"header-policy-ok\n"
 class QuietHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, _format, *args):
+    def log_message(self, format, *args):
+        """Accept the standard callback signature without logging request data."""
         return
 
     def send_body(self, status, body=b""):
@@ -203,7 +204,7 @@ sink_port = sink.server_address[1]
 
 class OriginHandler(QuietHandler):
     def dispatch(self):
-        if self.path == "/safe":
+        if self.path in ("/safe", "/after-redirect"):
             expected = {
                 "User-Agent": "qualification-agent",
                 "Accept": "application/octet-stream",
@@ -213,12 +214,22 @@ class OriginHandler(QuietHandler):
             if any(self.headers.get(k) != v for k, v in expected.items()):
                 self.send_body(403)
                 return
-            self.send_body(200, BODY)
+            # Distinct receipts and bodies prevent the first request or its
+            # downloaded file from satisfying the redirect scenario.
+            if self.path == "/safe":
+                receipt, body = "safe.get", BODY
+            else:
+                receipt, body = "redirect-safe.get", b"redirect-policy-ok\n"
+            if self.command == "GET":
+                ports_file.with_name(receipt).touch()
+            self.send_body(200, body)
             return
 
         if self.path == "/redirect-safe":
+            if self.command == "GET":
+                ports_file.with_name("redirect-start.get").touch()
             self.send_response(302)
-            self.send_header("Location", "/safe")
+            self.send_header("Location", "/after-redirect")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -231,9 +242,7 @@ class OriginHandler(QuietHandler):
                 self.send_body(403)
                 return
             self.send_response(302)
-            self.send_header(
-                "Location", f"http://127.0.0.1:{sink_port}/sink"
-            )
+            self.send_header("Location", f"http://127.0.0.1:{sink_port}/sink")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -279,7 +288,7 @@ PY_SERVER
 }
 
 test_replay_safe_aria2_headers() {
-    local classification output_dir path plan_file staging_dir
+    local classification output_dir path plan_file staging_dir component expected_body
 
     for path in safe redirect-safe; do
         output_dir="${TEST_ROOT}/${path}/output"
@@ -295,9 +304,56 @@ test_replay_safe_aria2_headers() {
             "${path} remains direct"
         assert_status 0 "${path} private aria2 plan build" \
             build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
+        component="${staging_dir}/item-000.download"
+        [[ ! -e ${component} && ! -L ${component} &&
+            ! -e ${TEST_ROOT}/${path}.get && ! -L ${TEST_ROOT}/${path}.get ]] \
+            || test_error "${path} transfer evidence already exists"
+        if [[ ${path} == redirect-safe ]]; then
+            [[ ! -e ${TEST_ROOT}/redirect-start.get && ! -L ${TEST_ROOT}/redirect-start.get ]] \
+                || test_error 'redirect request evidence already exists'
+        fi
         assert_status 0 "${path} real aria2 transfer" \
             run_aria2 "${staging_dir}" "${TEST_ROOT}/${path}.aria2.log"
+        expected_body='header-policy-ok'
+        if [[ ${path} == redirect-safe ]]; then
+            assert_readable_file "${TEST_ROOT}/redirect-start.get" 'redirect request was not observed'
+            expected_body='redirect-policy-ok'
+        fi
+        assert_readable_file "${TEST_ROOT}/${path}.get" "${path} validated GET was not observed"
+        [[ -f ${component} && ! -L ${component} ]] || fail "${path} did not deliver a regular component"
+        assert_file_text_lf "${component}" "${expected_body}" \
+            "${path} delivered unexpected bytes" "${path} component comparison failed"
     done
+}
+
+# A different validation error also returns 65. Check both controlled lines
+# so additional private output fails without being echoed by the assertion.
+assert_header_refusal() {
+    (($# == 4)) || test_error 'assert_header_refusal requires a label, plan, output and staging directory.'
+    local label=$1 plan=$2 output=$3 staging=$4
+    local status=0 residue=''
+    local reason='Error: [PLAN_INVALID] HTTP headers require native yt-dlp transport'
+    local action='Action: Check the reported validation reason and the selected download settings.'
+
+    # shellcheck disable=SC2310 # The build status is the first assertion.
+    build_plan "${HELPER}" "${plan}" "${output}" "${staging}" \
+        >"${plan}.stdout" 2>"${plan}.stderr" || status=$?
+    assert_equals 65 "${status}" "${label}: direct build refusal"
+    status=0
+    cmp -s -- "${plan}.stdout" /dev/null || status=$?
+    case ${status} in
+        0) ;;
+        1) fail "${label}: unexpected output on header refusal" ;;
+        *) test_error "${label}: cannot inspect header stdout" ;;
+    esac
+    assert_file_text_lf "${plan}.stderr" "${reason}"$'\n'"${action}" \
+        "${label}: wrong header refusal" "${label}: cannot compare header refusal"
+
+    [[ -d ${staging} && ! -L ${staging} ]] || test_error "${label}: cannot inspect header staging"
+    residue=$(find "${staging}" -mindepth 1 -maxdepth 1 \
+        \( -name aria2.input -o -name manifest.json \) -printf x -quit) \
+        || test_error "${label}: cannot inspect header staging"
+    [[ -z ${residue} ]] || fail "${label}: transfer artifact on header refusal"
 }
 
 test_unsafe_aria2_header_policy() {
@@ -316,10 +372,7 @@ test_unsafe_aria2_header_policy() {
         classification=$(classify_plan "${plan_file}")
         assert_text_contains "${classification}" 'transport=native' \
             "${unsafe_mode} forces native transport"
-        assert_status 65 "${unsafe_mode} direct build is fail-closed" \
-            build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
-        [[ ! -e ${staging_dir}/aria2.input ]] \
-            || fail "${unsafe_mode}: unsafe aria2 input was created"
+        assert_header_refusal "${unsafe_mode}" "${plan_file}" "${output_dir}" "${staging_dir}"
     done
 
     output_dir="${TEST_ROOT}/cross-origin/output"
@@ -333,11 +386,8 @@ test_unsafe_aria2_header_policy() {
     classification=$(classify_plan "${plan_file}")
     assert_text_contains "${classification}" 'transport=native' \
         'cross-origin secret plan forces native transport'
-    assert_status 65 'cross-origin secret direct build is rejected' \
-        build_plan "${HELPER}" "${plan_file}" "${output_dir}" "${staging_dir}"
-    [[ ! -e ${staging_dir}/aria2.input && ! -e ${staging_dir}/manifest.json ]] \
-        || fail 'cross-origin rejection left private aria2 artifacts'
-    [[ ! -e ${LEAK_FILE} ]] \
+    assert_header_refusal cross-origin "${plan_file}" "${output_dir}" "${staging_dir}"
+    [[ ! -e ${LEAK_FILE} && ! -L ${LEAK_FILE} ]] \
         || fail 'cross-origin sink received a secret on the safe path'
 
     mutant="${TEST_ROOT}/private-aria2-plan-unsafe-mutant.py"

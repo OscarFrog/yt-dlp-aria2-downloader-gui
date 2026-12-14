@@ -28,8 +28,8 @@ readonly DOCTOR_PROBE_MAX_BYTES=4096
 for required_library in "${PROJECT_FILES}" "${TEST_RUNNER_LIBRARY}"; do
     if [[ ! -f ${required_library} || -L ${required_library} ||
         ! -r ${required_library} ]]; then
-        printf 'Error: required test library is not a readable regular file: %s\n' \
-            "${required_library}" >&2
+        (printf 'Error: required test library is not a readable regular file: %s\n' \
+            "${required_library}" >&2) || :
         exit 66
     fi
 done
@@ -285,7 +285,7 @@ select_profile() {
     local requested=$1
 
     if [[ ${PROFILE_WAS_EXPLICIT} == true && ${PROFILE} != "${requested}" ]]; then
-        printf 'Error: --fast and --full are mutually exclusive.\n' >&2
+        (printf 'Error: --fast and --full are mutually exclusive.\n' >&2) || :
         return 2
     fi
     PROFILE=${requested}
@@ -300,14 +300,14 @@ validate_jobs() {
     # Bound decimal syntax before arithmetic so an oversized argv value cannot
     # wrap Bash's fixed-width integer and enter the accepted range.
     if [[ ! ${candidate} =~ ^[0123456789]{1,2}$ ]]; then
-        printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
-            "${candidate}" >&2
+        (printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
+            "${candidate}" >&2) || :
         return 2
     fi
     jobs_value=$((10#${candidate}))
     if ((jobs_value < 1 || jobs_value > 32)); then
-        printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
-            "${candidate}" >&2
+        (printf 'Error: test concurrency must be an integer from 1 through 32: %s\n' \
+            "${candidate}" >&2) || :
         return 2
     fi
     JOBS=${jobs_value}
@@ -324,7 +324,7 @@ parse_arguments() {
                 ;;
             --jobs)
                 if (($# < 2)); then
-                    printf 'Error: --jobs requires one integer argument.\n' >&2
+                    (printf 'Error: --jobs requires one integer argument.\n' >&2) || :
                     return 2
                 fi
                 validate_jobs "$2"
@@ -351,17 +351,17 @@ parse_arguments() {
             --)
                 shift
                 if (($# > 0)); then
-                    printf 'Error: unexpected positional argument: %s\n' "$1" >&2
+                    (printf 'Error: unexpected positional argument: %s\n' "$1" >&2) || :
                     return 2
                 fi
                 break
                 ;;
             -*)
-                printf 'Error: unknown option: %s\n' "$1" >&2
+                (printf 'Error: unknown option: %s\n' "$1" >&2) || :
                 return 2
                 ;;
             *)
-                printf 'Error: unexpected positional argument: %s\n' "$1" >&2
+                (printf 'Error: unexpected positional argument: %s\n' "$1" >&2) || :
                 return 2
                 ;;
         esac
@@ -369,14 +369,14 @@ parse_arguments() {
     done
 
     if [[ ${DOCTOR_JSON} == true && ${DOCTOR_ONLY} != true ]]; then
-        printf 'Error: --json requires --doctor.\n' >&2
+        (printf 'Error: --json requires --doctor.\n' >&2) || :
         return 2
     fi
     if [[ ${DOCTOR_ONLY} == true ]] \
         && [[ ${PROFILE_WAS_EXPLICIT} == true ||
             ${JOBS_WAS_EXPLICIT} == true ||
             ${LIST_ONLY} == true ]]; then
-        printf 'Error: --doctor cannot be combined with validation profile, jobs, or list options.\n' >&2
+        (printf 'Error: --doctor cannot be combined with validation profile, jobs, or list options.\n' >&2) || :
         return 2
     fi
 
@@ -408,8 +408,8 @@ record_doctor_check() {
             ;;
         info:pass | info:unavailable) ;;
         *)
-            printf 'Error: invalid doctor result %s:%s for %s.\n' \
-                "${level}" "${status}" "${check_id}" >&2
+            (printf 'Error: invalid doctor result %s:%s for %s.\n' \
+                "${level}" "${status}" "${check_id}" >&2) || :
             return 70
             ;;
     esac
@@ -1117,21 +1117,21 @@ validate_shell_file_arrays() {
     for array_name in PRODUCTION_SHELL_FILES PACKAGING_SHELL_FILES TEST_SHELL_FILES DEVELOPMENT_SHELL_FILES; do
         if ! array_declaration=$(declare -p "${array_name}" 2>/dev/null) \
             || [[ ! ${array_declaration} =~ ^declare[[:space:]]+-([^[:space:]]+)[[:space:]] ]]; then
-            printf 'Error: %s is not an indexed array in %s.\n' \
-                "${array_name}" "${PROJECT_FILES}" >&2
+            (printf 'Error: %s is not an indexed array in %s.\n' \
+                "${array_name}" "${PROJECT_FILES}" >&2) || :
             return 65
         fi
         array_attributes=${BASH_REMATCH[1]}
         if [[ ${array_attributes} != *a* || ${array_attributes} == *A* ]]; then
-            printf 'Error: %s is not an indexed array in %s.\n' \
-                "${array_name}" "${PROJECT_FILES}" >&2
+            (printf 'Error: %s is not an indexed array in %s.\n' \
+                "${array_name}" "${PROJECT_FILES}" >&2) || :
             return 65
         fi
         declare -n array_ref="${array_name}"
         for array_entry in "${array_ref[@]}"; do
             if [[ -z ${array_entry} || ${array_entry} == -* ]]; then
-                printf 'Error: %s contains an invalid shell-file entry: %s\n' \
-                    "${array_name}" "${array_entry}" >&2
+                (printf 'Error: %s contains an invalid shell-file entry: %s\n' \
+                    "${array_name}" "${array_entry}" >&2) || :
                 return 65
             fi
         done
@@ -1142,7 +1142,7 @@ validate_shell_file_arrays() {
         ${#PACKAGING_SHELL_FILES[@]} == 0 || \
         ${#TEST_SHELL_FILES[@]} == 0 || \
         ${#DEVELOPMENT_SHELL_FILES[@]} == 0)); then
-        printf 'Error: project-files.sh returned an empty shell-file list.\n' >&2
+        (printf 'Error: project-files.sh returned an empty shell-file list.\n' >&2) || :
         return 65
     fi
 }
@@ -1160,36 +1160,36 @@ validate_suite_manifest() {
 
     for suite_id in "${FULL_SUITE_IDS[@]}"; do
         if [[ -n ${seen[${suite_id}]:-} ]]; then
-            printf 'Error: duplicate validation suite identifier: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: duplicate validation suite identifier: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
         seen[${suite_id}]=1
 
         if [[ -z ${SUITE_LABELS[${suite_id}]:-} ||
             -z ${SUITE_PATHS[${suite_id}]:-} ]]; then
-            printf 'Error: incomplete validation suite manifest entry: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: incomplete validation suite manifest entry: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
         suite_path="${PROJECT_DIR}/${SUITE_PATHS[${suite_id}]#./}"
         if [[ ! -f ${suite_path} || -L ${suite_path} || ! -r ${suite_path} ]]; then
-            printf 'Error: suite path is not a readable regular file: %s\n' \
-                "${SUITE_PATHS[${suite_id}]}" >&2
+            (printf 'Error: suite path is not a readable regular file: %s\n' \
+                "${SUITE_PATHS[${suite_id}]}" >&2) || :
             return 66
         fi
 
         group_argument=${SUITE_GROUP_ARGUMENTS[${suite_id}]:-}
         if [[ ${SUITE_PATHS[${suite_id}]} == './tests/mock-integration.sh' &&
             -z ${group_argument} ]]; then
-            printf 'Error: mock validation suite has no group mapping: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: mock validation suite has no group mapping: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
         execution_key="${SUITE_PATHS[${suite_id}]}"$'\034'"${group_argument}"
         if [[ -n ${seen_executions[${execution_key}]:-} ]]; then
-            printf 'Error: duplicate validation suite execution mapping: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: duplicate validation suite execution mapping: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
         seen_executions[${execution_key}]=1
@@ -1197,48 +1197,48 @@ validate_suite_manifest() {
 
     if ((${#SUITE_LABELS[@]} != ${#FULL_SUITE_IDS[@]} || \
         ${#SUITE_PATHS[@]} != ${#FULL_SUITE_IDS[@]})); then
-        printf 'Error: validation suite labels or paths do not match the full manifest.\n' >&2
+        (printf 'Error: validation suite labels or paths do not match the full manifest.\n' >&2) || :
         return 65
     fi
     for suite_id in "${!SUITE_LABELS[@]}" "${!SUITE_PATHS[@]}"; do
         if [[ -z ${seen[${suite_id}]:-} ]]; then
-            printf 'Error: validation suite mapping is outside the full manifest: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: validation suite mapping is outside the full manifest: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
     done
     for suite_id in "${!SUITE_GROUP_ARGUMENTS[@]}"; do
         if [[ -z ${seen[${suite_id}]:-} ]]; then
-            printf 'Error: validation group mapping is outside the full manifest: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: validation group mapping is outside the full manifest: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
     done
 
     for suite_id in "${FAST_SUITE_IDS[@]}"; do
         if [[ -n ${seen_fast[${suite_id}]:-} ]]; then
-            printf 'Error: duplicate fast-profile suite identifier: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: duplicate fast-profile suite identifier: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
         seen_fast[${suite_id}]=1
         if [[ -z ${seen[${suite_id}]:-} ]]; then
-            printf 'Error: fast profile references an unknown suite: %s\n' \
-                "${suite_id}" >&2
+            (printf 'Error: fast profile references an unknown suite: %s\n' \
+                "${suite_id}" >&2) || :
             return 65
         fi
     done
 
     for static_validation_id in "${STATIC_VALIDATION_IDS[@]}"; do
         if [[ -n ${seen_static[${static_validation_id}]:-} ]]; then
-            printf 'Error: duplicate static validation identifier: %s\n' \
-                "${static_validation_id}" >&2
+            (printf 'Error: duplicate static validation identifier: %s\n' \
+                "${static_validation_id}" >&2) || :
             return 65
         fi
         seen_static[${static_validation_id}]=1
         if [[ -z ${STATIC_VALIDATION_LABELS[${static_validation_id}]:-} ]]; then
-            printf 'Error: static validation has no label: %s\n' \
-                "${static_validation_id}" >&2
+            (printf 'Error: static validation has no label: %s\n' \
+                "${static_validation_id}" >&2) || :
             return 65
         fi
         case ${static_validation_id} in
@@ -1249,21 +1249,21 @@ validate_suite_manifest() {
                 if [[ -z ${suite_path} || ! -f ${PROJECT_DIR}/${suite_path#./} ||
                     -L ${PROJECT_DIR}/${suite_path#./} ||
                     ! -r ${PROJECT_DIR}/${suite_path#./} ]]; then
-                    printf 'Error: Python validation path is not a readable regular file: %s\n' \
-                        "${static_validation_id}" >&2
+                    (printf 'Error: Python validation path is not a readable regular file: %s\n' \
+                        "${static_validation_id}" >&2) || :
                     return 66
                 fi
                 if [[ -n ${seen_executions[${suite_path}]:-} ]]; then
-                    printf 'Error: duplicate Python validation execution: %s\n' \
-                        "${static_validation_id}" >&2
+                    (printf 'Error: duplicate Python validation execution: %s\n' \
+                        "${static_validation_id}" >&2) || :
                     return 65
                 fi
                 seen_executions[${suite_path}]=1
                 ;;
             *)
                 if [[ -z ${STATIC_SHELLCHECK_ARRAY_NAMES[${static_validation_id}]:-} ]]; then
-                    printf 'Error: static validation has no command mapping: %s\n' \
-                        "${static_validation_id}" >&2
+                    (printf 'Error: static validation has no command mapping: %s\n' \
+                        "${static_validation_id}" >&2) || :
                     return 65
                 fi
                 ;;
@@ -1272,7 +1272,7 @@ validate_suite_manifest() {
     if ((${#STATIC_VALIDATION_LABELS[@]} != ${#STATIC_VALIDATION_IDS[@]} || \
         ${#STATIC_SHELLCHECK_ARRAY_NAMES[@]} + ${#STATIC_PYTHON_PATHS[@]} + 2 != \
         ${#STATIC_VALIDATION_IDS[@]})); then
-        printf 'Error: static validation labels and commands are inconsistent.\n' >&2
+        (printf 'Error: static validation labels and commands are inconsistent.\n' >&2) || :
         return 65
     fi
     for static_validation_id in \
@@ -1280,14 +1280,24 @@ validate_suite_manifest() {
         "${!STATIC_PYTHON_PATHS[@]}" \
         "${!STATIC_SHELLCHECK_ARRAY_NAMES[@]}"; do
         if [[ -z ${seen_static[${static_validation_id}]:-} ]]; then
-            printf 'Error: static validation mapping is outside the manifest: %s\n' \
-                "${static_validation_id}" >&2
+            (printf 'Error: static validation mapping is outside the manifest: %s\n' \
+                "${static_validation_id}" >&2) || :
             return 65
         fi
     done
 }
 
+# Keep collecting children even if the progress reader disappears. Each phase
+# carries its first write failure into the report behind any child failure.
+record_progress_failure() {
+    if ((RUNNER_PROGRESS_STATUS == 0)); then
+        RUNNER_PROGRESS_STATUS=$1
+        (printf 'Error: incomplete runner progress (status %d).\n' "${RUNNER_PROGRESS_STATUS}" >&2) || :
+    fi
+}
+
 initialize_static_validation_schedule() {
+    RUNNER_PROGRESS_STATUS=0
     STATIC_VALIDATION_LOGS=()
     STATIC_VALIDATION_COMPLETIONS=()
     STATIC_VALIDATION_STARTS=()
@@ -1335,9 +1345,8 @@ start_static_validation() {
     STATIC_VALIDATION_COMPLETIONS[validation_index]=${completion_file}
     STATIC_VALIDATION_SLOT_INDEX[slot]=${validation_index}
 
-    printf 'Starting: %s\n' "${label}"
-    printf 'Runner event: phase=static task=%s event=start monotonic_ms=%s\n' \
-        "${validation_id}" "${STATIC_VALIDATION_STARTS[validation_index]}"
+    (printf 'Starting: %s\nRunner event: phase=static task=%s event=start monotonic_ms=%s\n' \
+        "${label}" "${validation_id}" "${STATIC_VALIDATION_STARTS[validation_index]}") || record_progress_failure "$?"
     test_runner_start_timed_child \
         "${slot}" "${log_file}" "${completion_file}" \
         "${validation_command[@]}"
@@ -1367,8 +1376,8 @@ collect_completed_static_validation() {
     fi
     STATIC_VALIDATION_ENDS[validation_index]=${end_ms}
     STATIC_VALIDATION_STATUSES[validation_index]=${status}
-    printf 'Runner event: phase=static task=%s event=complete monotonic_ms=%s status=%d\n' \
-        "${STATIC_VALIDATION_IDS[validation_index]}" "${end_ms:-unavailable}" "${status}"
+    (printf 'Runner event: phase=static task=%s event=complete monotonic_ms=%s status=%d\n' \
+        "${STATIC_VALIDATION_IDS[validation_index]}" "${end_ms:-unavailable}" "${status}") || record_progress_failure "$?"
     unset 'STATIC_VALIDATION_SLOT_INDEX[completed_slot]'
 }
 
@@ -1378,7 +1387,7 @@ report_static_validations() {
     local label
     local status=0
     local first_failure=0
-    local report_failure=0
+    local report_failure=${RUNNER_PROGRESS_STATUS}
     local elapsed_ms
 
     for validation_index in "${!STATIC_VALIDATION_IDS[@]}"; do
@@ -1442,6 +1451,7 @@ initialize_integration_schedule() {
     local priority_index=''
     local is_priority=false
 
+    RUNNER_PROGRESS_STATUS=0
     INTEGRATION_SUITE_LAUNCH_INDICES=()
 
     if [[ ${PROFILE} == fast ]]; then
@@ -1507,9 +1517,8 @@ start_integration_suite() {
     INTEGRATION_SUITE_COMPLETIONS[suite_index]=${completion_file}
     INTEGRATION_SLOT_SUITE_INDEX[slot]=${suite_index}
 
-    printf 'Starting: %s\n' "${label}"
-    printf 'Runner event: phase=integration task=%s event=start monotonic_ms=%s\n' \
-        "${suite_id}" "${INTEGRATION_SUITE_STARTS[suite_index]}"
+    (printf 'Starting: %s\nRunner event: phase=integration task=%s event=start monotonic_ms=%s\n' \
+        "${label}" "${suite_id}" "${INTEGRATION_SUITE_STARTS[suite_index]}") || record_progress_failure "$?"
     test_runner_start_timed_child \
         "${slot}" "${log_file}" "${completion_file}" \
         "${suite_command[@]}"
@@ -1539,8 +1548,8 @@ collect_completed_integration_suite() {
     fi
     INTEGRATION_SUITE_ENDS[suite_index]=${end_ms}
     INTEGRATION_SUITE_STATUSES[suite_index]=${status}
-    printf 'Runner event: phase=integration task=%s event=complete monotonic_ms=%s status=%d\n' \
-        "${INTEGRATION_SUITE_IDS[suite_index]}" "${end_ms:-unavailable}" "${status}"
+    (printf 'Runner event: phase=integration task=%s event=complete monotonic_ms=%s status=%d\n' \
+        "${INTEGRATION_SUITE_IDS[suite_index]}" "${end_ms:-unavailable}" "${status}") || record_progress_failure "$?"
     unset 'INTEGRATION_SLOT_SUITE_INDEX[completed_slot]'
 }
 
@@ -1550,7 +1559,7 @@ report_integration_suites() {
     local label=''
     local status=0
     local first_failure=0
-    local report_failure=0
+    local report_failure=${RUNNER_PROGRESS_STATUS}
     local elapsed_ms
 
     for suite_index in "${!INTEGRATION_SUITE_IDS[@]}"; do
@@ -1626,14 +1635,14 @@ main() {
 
     # shellcheck disable=SC2310 # The predicate explicitly returns each admission failure.
     if ! is_fedora_45_x86_64; then
-        printf '%s\n' 'Error: application qualification requires Fedora 45 x86_64.' >&2
+        (printf '%s\n' 'Error: application qualification requires Fedora 45 x86_64.' >&2) || :
         return 69
     fi
 
     for command_name in bash cat mktemp python3 rm shellcheck sleep; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
-            printf 'Error: required validation command is absent: %s\n' \
-                "${command_name}" >&2
+            (printf 'Error: required validation command is absent: %s\n' \
+                "${command_name}" >&2) || :
             return 127
         fi
     done

@@ -5,6 +5,7 @@ Exercise source promotion, signing preflight and local audit-register evidence.
 Fixtures replace authenticated API reads; this suite never contacts GitHub.
 """
 
+from argparse import Namespace
 import copy
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -863,47 +864,95 @@ class ScheduledProofTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_release_collector_propagates_refusal_and_binds_selected_schedule(self):
+        """Check both freshness gates and the verifier receipt before accepting a result."""
         text = (PROJECT / "scripts/release-evidence-qualification.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("fail_qualification", "verify_scheduled_real_tools", "collect_scheduled_runs"):
+        for name in ("fail_qualification", "select_latest_successful_schedule",
+                     "verify_scheduled_real_tools", "collect_scheduled_runs"):
             start = text.index(name + "() {\n")
             end = text.index("\n}\n", start) + 3
             functions.append(text[start:end])
         script = "\n".join(functions) + r'''
 PROJECT_DIR=/fixture
 GH_TOKEN=fixture-token
-real_result=unpublished
-shfmt_result=unpublished
-retry_qualification_capture() { printf '{"databaseId":600,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'; }
-select_latest_successful_schedule() { printf '%s' "$1"; }
-assert_schedule_fresh() { return 0; }
+real_tools_run=unpublished
+shfmt_run=unpublished
+retry_qualification_capture() {
+    [[ $# == 14 && $2 == gh && $3 == run && $4 == list && $5 == -R &&
+       $6 == OscarFrog/yt-dlp-aria2-downloader-gui && $7 == --workflow &&
+       ${9} == --event && ${10} == schedule && ${11} == --limit && ${12} == 20 &&
+       ${13} == --json && ${14} == databaseId,workflowName,event,status,conclusion,headSha,createdAt,url ]] || return 99
+    case "$8" in
+        real-tools.yml) local id=600 sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+        shfmt-update.yml) local id=601 sha=cccccccccccccccccccccccccccccccccccccccc ;;
+        *) return 64 ;;
+    esac
+    printf '[{"databaseId":%s,"headSha":"%s","event":"schedule","status":"completed","conclusion":"success"}]' "$id" "$sha"
+}
+assert_schedule_fresh() {
+    [[ $# == 3 && $3 == 14 ]] || return 99
+    case "$2" in
+        real-tools.yml) local expected=600 ;;
+        shfmt-update.yml) local expected=601 ;;
+        *) return 99 ;;
+    esac
+    jq -se --argjson id "$expected" 'length == 1 and .[0].databaseId == $id' <<<"$1" >/dev/null || return 99
+    if [[ $2 == "$REFUSE_WORKFLOW" ]]; then
+        printf 'refused %s\n' "$2" >&2 || return 99
+        return 65
+    fi
+}
 python3() {
     printf '%s\0' "$#" "$@" >>"${CHECK_ARGV}" || return 99
-    printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}'
+    printf '{"run_attempt":2,"source_commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source_tree":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}' || return 99
+    printf '%s\0' "${CHECK_STATUS}" >>"${CHECK_ARGV}" || return 99
     return "${CHECK_STATUS}"
 }
-if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_result shfmt_result; then
-    [[ ${CHECK_STATUS} == 0 && $(jq -r '.qualification.run_attempt' <<<"${real_result}") == 2 ]]
+if collect_scheduled_runs OscarFrog/yt-dlp-aria2-downloader-gui 14 real_tools_run shfmt_run; then
+    [[ ${CHECK_STATUS} == 0 && -z ${REFUSE_WORKFLOW} ]] || exit 1
+    jq -se 'length == 1 and .[0] == {
+        databaseId:600, headSha:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        event:"schedule", status:"completed", conclusion:"success",
+        qualification:{run_attempt:2, source_commit:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                       source_tree:"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+    }' <<<"${real_tools_run}" >/dev/null || exit 1
+    jq -se 'length == 1 and .[0] == {
+        databaseId:601, headSha:"cccccccccccccccccccccccccccccccccccccccc",
+        event:"schedule", status:"completed", conclusion:"success"
+    }' <<<"${shfmt_run}" >/dev/null
 else
     status=$?
-    [[ ${CHECK_STATUS} == 17 && ${status} == 65 && ${real_result} == unpublished && ${shfmt_result} == unpublished ]]
+    [[ ${CHECK_STATUS} != 0 || -n ${REFUSE_WORKFLOW} ]] || exit 1
+    [[ ${status} == 65 && ${real_tools_run} == unpublished && ${shfmt_run} == unpublished ]]
 fi
 '''
-        for status in (0, 17):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+        for status, refusal in ((0, ""), (17, ""), (0, "real-tools.yml"), (0, "shfmt-update.yml")):
+            with (self.subTest(status=status, refusal=refusal),
+                  tempfile.TemporaryDirectory() as temporary):
                 journal = Path(temporary) / "python-argv"
-                result = subprocess.run(["bash", "-c", script], env=dict(os.environ, CHECK_STATUS=str(status),
-                                                                         CHECK_ARGV=str(journal)),
+                environment = dict(os.environ, CHECK_STATUS=str(status), CHECK_ARGV=str(journal),
+                                   REFUSE_WORKFLOW=refusal)
+                result = subprocess.run(["bash", "-c", script], env=environment,
                                         capture_output=True, timeout=10, check=False)
-                self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
-                self.assertEqual(journal.read_bytes().split(b"\0"),
-                                 [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
-                                  b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600", b""],
-                                 "Wrong scheduled verifier argv")
+                if refusal == "real-tools.yml":
+                    self.assertFalse(os.path.lexists(journal))
+                else:
+                    self.assertTrue(journal.is_file(), "Scheduled verifier was never invoked")
+                    self.assertEqual(
+                        journal.read_bytes().split(b"\0"),
+                        [b"7", b"-I", b"/fixture/scripts/ci-validation.py", b"verify-schedule",
+                         b"--commit", SOURCE.encode("ascii"), b"--run-id", b"600",
+                         str(status).encode("ascii"), b""],
+                        "Incomplete verifier receipt",
+                    )
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
                 if status:
-                    self.assertIn(b"scheduled current-stable qualification was refused", result.stderr)
+                    self.assertEqual(result.stderr,
+                                     b"FAIL: scheduled current-stable qualification was refused.\n")
+                else:
+                    expected_error = f"refused {refusal}\n".encode("ascii") if refusal else b""
+                    self.assertEqual(result.stderr, expected_error)
 
 
 class ScheduleDateTests(unittest.TestCase):
@@ -928,21 +977,27 @@ class ScheduleDateTests(unittest.TestCase):
         record.update(changes)
         return record
 
-    def check_records(self, records, zone="UTC", reference=None, source=None):
+    def check_records(self, records, zone="UTC", reference=None, *, clock_status=None, max_days=14):
+        """Evaluate the conditional caller with a fixed, optionally failing reference clock."""
         # Only the reference clock is replaced. GNU date still performs every
         # candidate conversion; no production clock override is introduced.
-        script = "set -Eeuo pipefail\n" + (self.functions if source is None else source) + r'''
+        script = "set -Eeuo pipefail\n" + self.functions + r'''
 REFERENCE_EPOCH=$2
+CLOCK_STATUS=$3
 date() {
     if [[ $# == 1 && $1 == +%s ]]; then
-        printf '%s\n' "${REFERENCE_EPOCH}"
+        printf '%s\n' "${REFERENCE_EPOCH}" || return 99
+        if [[ -n ${CLOCK_STATUS} ]]; then
+            printf 'clock reached\n' >&2 || return 99
+            return "${CLOCK_STATUS}"
+        fi
     else
         command date "$@"
     fi
 }
 selected=$(select_latest_successful_schedule "$1")
 # The conditional also proves refusals do not depend on caller errexit.
-if assert_schedule_fresh "${selected}" shfmt-update.yml 14; then
+if assert_schedule_fresh "${selected}" shfmt-update.yml "$4"; then
     printf '%s\n' "${selected}"
 else
     exit "$?"
@@ -952,23 +1007,26 @@ fi
         environment.pop("BASH_ENV", None)
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-c", script, "schedule-date-fixture",
-             json.dumps(records), str(self.REFERENCE_EPOCH if reference is None else reference)],
+             json.dumps(records), str(self.REFERENCE_EPOCH if reference is None else reference),
+             "" if clock_status is None else str(clock_status), str(max_days)],
             capture_output=True, text=True, timeout=5, check=False, env=environment,
         )
 
-    def assert_invalid_timestamp(self, record, **options):
-        result = self.check_records([record], **options)
-        self.assertEqual(result.returncode, 65, "invalid timestamp was accepted: " + result.stdout)
+    def assert_invalid_timestamp(self, result):
+        """Check the same completed process for the expected refusal and no publication."""
+        self.assertNotEqual(result.returncode, 0, "invalid timestamp was accepted")
+        self.assertEqual(result.returncode, 65, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("invalid createdAt timestamp", result.stderr)
 
     def test_missing_empty_and_non_string_dates_are_rejected(self):
         missing = self.run_record()
         del missing["createdAt"]
-        self.assert_invalid_timestamp(missing)
+        self.assert_invalid_timestamp(self.check_records([missing]))
         for value in (None, "", " ", "\t\n", False, True, 0, 1790856000, [], {}):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_relative_partial_and_unzoned_dates_are_rejected(self):
         for value in (
@@ -981,7 +1039,8 @@ fi
             "2026-09-30T12:00:00Zjunk", "junk2026-09-30T12:00:00Z",
         ):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_impossible_calendar_clock_and_offsets_are_rejected(self):
         for value in (
@@ -992,7 +1051,8 @@ fi
             "2026-09-30T12:00:00+00:60", "2026-09-30T12:00:00-99:00",
         ):
             with self.subTest(value=value):
-                self.assert_invalid_timestamp(self.run_record(createdAt=value))
+                record = self.run_record(createdAt=value)
+                self.assert_invalid_timestamp(self.check_records([record]))
 
     def test_absolute_timezone_and_fraction_variants_are_accepted(self):
         for value in (
@@ -1003,17 +1063,21 @@ fi
             "2026-09-30T17:30:00.123456789+05:30",
         ):
             with self.subTest(value=value):
-                result = self.check_records([self.run_record(createdAt=value)])
+                record = self.run_record(createdAt=value)
+                result = self.check_records([record])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout)["createdAt"], value)
+                self.assertEqual(json.loads(result.stdout), record, "Wrong selected schedule")
 
     def test_leap_day_is_valid_in_a_leap_year(self):
         reference = int(datetime(2024, 3, 1, 12, tzinfo=timezone.utc).timestamp())
-        result = self.check_records([self.run_record(createdAt="2024-02-29T12:00:00Z")],
-                                    reference=reference)
+        record = self.run_record(createdAt="2024-02-29T12:00:00Z")
+        result = self.check_records([record], reference=reference)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout, "Missing selected schedule")
+        self.assertEqual(json.loads(result.stdout), record)
 
     def test_exact_freshness_boundaries_are_timezone_independent(self):
+        """Require the original selected record or a precise refusal in every timezone."""
         # POSIX TZ rules do not silently fall back to UTC when tzdata is absent.
         for zone, offset in (("UTC0", "+0000"), ("HST10", "-1000"), ("JST-9", "+0900")):
             actual = subprocess.run(
@@ -1039,15 +1103,48 @@ fi
                 ("2026-10-01T12:00:00.999999999Z", 0),
             ):
                 with self.subTest(zone=zone, value=value):
-                    result = self.check_records([self.run_record(createdAt=value)], zone=zone)
+                    record = self.run_record(createdAt=value)
+                    result = self.check_records([record], zone=zone)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     if expected:
+                        self.assertEqual(result.stdout, "")
                         self.assertIn("older than 14 days", result.stderr)
+                    else:
+                        self.assertEqual(json.loads(result.stdout), record,
+                                         "Wrong selected schedule")
+
+    def test_reference_clock_refuses_invalid_seconds_and_late_errors(self):
+        """A usable number followed by failure is not a trusted observation."""
+        for clock, status in (
+            (self.REFERENCE_EPOCH, 70), ("", 0), ("1790856000+0", 0),
+            ("01790856000", 0), (self.REFERENCE_EPOCH + 2**64, 0),
+        ):
+            with self.subTest(clock=clock, status=status):
+                result = self.check_records(
+                    [self.run_record()], reference=clock, clock_status=status,
+                )
+                self.assertEqual(result.returncode, 65)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "clock reached\n"
+                                 "FAIL: unable to read the reference clock for shfmt-update.yml.\n")
+
+    def test_large_day_limit_cannot_wrap_or_admit_a_future_record(self):
+        """Very large positive limits still preserve the direction of time."""
+        record = self.run_record(createdAt="2026-08-01T12:00:00Z")
+        result = self.check_records([record], max_days=2**64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), record)
+        future = self.run_record(createdAt="2026-10-01T12:00:01Z")
+        result = self.check_records([future], max_days=2**64)
+        self.assertEqual(result.returncode, 65)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("older than", result.stderr)
 
     def test_rerun_metadata_does_not_refresh_original_creation(self):
         result = self.check_records([self.run_record(
             createdAt="2026-09-17T11:59:59Z", updatedAt="2026-10-01T12:00:00Z", runAttempt=2)])
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertIn("older than 14 days", result.stderr)
 
     def test_schedule_selection_policy_is_preserved(self):
@@ -1055,16 +1152,17 @@ fi
                     self.run_record(conclusion="failure"), self.run_record(status="in_progress")]
         result = self.check_records(excluded)
         self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertIn("no successful scheduled run", result.stderr)
         earlier = self.run_record(databaseId=122, createdAt="2026-09-20T12:00:00Z")
-        result = self.check_records(excluded + [earlier])
+        result = self.check_records(excluded + [earlier, self.run_record()])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["databaseId"], 122)
+        self.assertEqual(json.loads(result.stdout), earlier)
         # Selection still uses the first successful schedule in API order; an
         # invalid selected timestamp must not fall back to an older success.
-        self.assert_invalid_timestamp(self.run_record(createdAt="yesterday"))
+        self.assert_invalid_timestamp(self.check_records([self.run_record(createdAt="yesterday")]))
         result = self.check_records([self.run_record(createdAt="yesterday"), earlier])
-        self.assertEqual(result.returncode, 65, result.stderr)
+        self.assert_invalid_timestamp(result)
 
     def test_removing_json_date_guard_is_detected_by_negative_witness(self):
         start = self.functions.index('    if ! created_at=$(jq -er --arg pattern ')
@@ -1072,11 +1170,13 @@ fi
         mutant = (self.functions[:start] +
                   '    created_at=$(jq -r ".createdAt" <<<"${run_json}")\n' + self.functions[end:])
         witness = self.run_record(createdAt="2026-10-01T12:00:00Z yesterday")
-        self.assert_invalid_timestamp(witness)
-        result = self.check_records([witness], source=mutant)
+        self.assert_invalid_timestamp(self.check_records([witness]))
+        with patch.object(self, "functions", mutant):
+            result = self.check_records([witness])
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), witness)
         with self.assertRaisesRegex(AssertionError, "invalid timestamp was accepted"):
-            self.assert_invalid_timestamp(witness, source=mutant)
+            self.assert_invalid_timestamp(result)
 
 
 class PreflightTests(unittest.TestCase):
@@ -1089,7 +1189,18 @@ class PreflightTests(unittest.TestCase):
             "deployment_branch_policy": {"custom_branch_policies": True},
         }
 
-    def check_environment(self, metadata, *, api_failure=False, policy="v*\ttag", repeats=1):
+    # Keep argument boundaries, including empty arguments, across the shell calls.
+    endpoint = "repos/fixture/project/environments/rpm-signing"
+    headers = b"api\0-H\0Accept: application/vnd.github+json\0-H\0X-GitHub-Api-Version: fixture\0"
+    request = b"6\0" + headers + endpoint.encode() + b"\0"
+    snapshot = request + b"0\0"
+    identity = snapshot + b"8\0" + headers + b"user\0--jq\0.login\0" + b"0\0"
+    full_policy = (identity + b"9\0" + headers + endpoint.encode()
+                   + b"/deployment-branch-policies\0--paginate\0--jq\0.branch_policies[]? | [.name,.type] | @tsv\0"
+                   + b"0\0")
+    snapshot_error = b"Error: unable to obtain a bounded rpm-signing policy snapshot.\n"
+
+    def check_environment(self, metadata, *, api_failure=False, policy="v*\ttag", repeats=1, second=None):
         text = (PROJECT / "scripts/release-preflight.sh").read_text(encoding="utf-8")
         functions = []
         for name in ("fail", "api_capture", "verify_signing_environment"):
@@ -1101,11 +1212,21 @@ set -Eeuo pipefail
 API_VERSION=fixture
 SIGNING_ENVIRONMENT=rpm-signing
 gh() {
+    local status=0
+    printf '%s\0' "$#" "$@" >>"${CHECK_CALLS}" || return 99
+    fixture_response "$@" || status=$?
+    printf '%s\0' "${status}" >>"${CHECK_CALLS}" || return 99
+    return "${status}"
+}
+fixture_response() {
     local endpoint=${6}
-    printf '%s\n' "${endpoint}" >>"${CHECK_CALLS}"
     case ${endpoint} in
         repos/fixture/project/environments/rpm-signing)
-            command cat -- "${CHECK_METADATA}"
+            if ((iteration == 1)) && [[ -n ${CHECK_SECOND} ]]; then
+                command cat -- "${CHECK_SECOND}" || return 99
+            else
+                command cat -- "${CHECK_METADATA}" || return 99
+            fi
             [[ ${CHECK_API_FAILURE} == false ]] || return 17
             ;;
         user) printf 'fixture-maintainer\n' ;;
@@ -1123,20 +1244,30 @@ done
             root = Path(temporary)
             path = root / "metadata.json"
             path.write_bytes(metadata if isinstance(metadata, bytes) else json.dumps(metadata).encode())
+            following = root / "second.json"
+            if second is not None:
+                following.write_bytes(json.dumps(second).encode())
             trace = root / "calls"
             environment = dict(os.environ, CHECK_METADATA=str(path), CHECK_CALLS=str(trace),
+                               CHECK_SECOND=str(following) if second is not None else "",
                                CHECK_API_FAILURE=str(api_failure).lower(), CHECK_POLICY=policy,
                                CHECK_REPEATS=str(repeats))
             result = subprocess.run(["bash", "-c", script], env=environment,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-            return result, trace.read_text().splitlines()
+            return result, trace.read_bytes()
 
     def test_six_environment_fields_share_one_snapshot_and_a_new_call_reads_again(self):
         result, calls = self.check_environment(self.metadata(), repeats=2)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual(result.stdout, b"")
-        self.assertEqual(calls, ["repos/fixture/project/environments/rpm-signing", "user",
-                                "repos/fixture/project/environments/rpm-signing/deployment-branch-policies"] * 2)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(calls, self.full_policy * 2)
+        result, calls = self.check_environment(self.metadata(), repeats=2,
+                                               second=dict(self.metadata(), protection_rules=[]))
+        self.assertEqual(calls, self.full_policy + self.snapshot)
+        self.assertEqual(result.returncode, 65)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"Error: rpm-signing must have exactly one required-reviewers rule; found 0.\n")
 
     def test_environment_snapshot_preserves_every_policy_refusal(self):
         changes = (
@@ -1149,21 +1280,45 @@ done
             lambda data: data.update(can_admins_bypass=True),
             lambda data: data["deployment_branch_policy"].update(custom_branch_policies=False),
         )
-        for index, change in enumerate(changes):
+        reasons = (
+            (self.snapshot, b"rpm-signing must have exactly one required-reviewers rule; found 0."),
+            (self.snapshot, b"rpm-signing must have exactly one required-reviewers rule; found 2."),
+            (self.snapshot, b"single-maintainer rpm-signing must have exactly one reviewer; found 0."),
+            (self.snapshot, b"single-maintainer rpm-signing must have exactly one reviewer; found 2."),
+            (self.identity, b"sole rpm-signing reviewer must match the authenticated maintainer: "
+                            b"reviewer=another authenticated=fixture-maintainer"),
+            (self.identity, b"single-maintainer rpm-signing must allow self-review."),
+            (self.identity, b"rpm-signing must disable administrator protection-rule bypass."),
+            (self.identity, b"rpm-signing must use selected custom deployment branch/tag policies."),
+        )
+        for change, (expected, reason) in zip(changes, reasons, strict=True):
             metadata = self.metadata()
             change(metadata)
-            result, calls = self.check_environment(metadata)
-            with self.subTest(policy=index):
+            with self.subTest(policy=reason):
+                result, calls = self.check_environment(metadata)
                 self.assertEqual(result.returncode, 65, result.stderr.decode(errors="replace"))
                 self.assertEqual(result.stdout, b"")
-                self.assertEqual(calls.count("repos/fixture/project/environments/rpm-signing"), 1)
-        for policy in ("v*\tbranch", "main\ttag", "v*\ttag\nmain\tbranch", ""):
+                self.assertEqual(calls, expected)
+                self.assertEqual(result.stderr, b"Error: " + reason + b"\n")
+        for policy, reason in (
+            ("v*\tbranch", b"rpm-signing v* deployment policy must be a tag policy; found branch."),
+            ("main\ttag", b"rpm-signing deployment policy must be exactly v*; found main."),
+            ("v*\ttag\nmain\tbranch", b"rpm-signing must have exactly one deployment policy."),
+            ("", b"rpm-signing has no selected deployment branch/tag policy."),
+        ):
             with self.subTest(deployment_policy=policy):
-                result, _ = self.check_environment(self.metadata(), policy=policy)
+                result, calls = self.check_environment(self.metadata(), policy=policy)
                 self.assertEqual(result.returncode, 65)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(calls, self.full_policy)
+                self.assertEqual(result.stderr, b"Error: " + reason + b"\n")
 
     def test_bounded_snapshot_refuses_malformed_types_and_failed_api_with_valid_output(self):
-        variants = [b"{", b" " * 65537, b"[" * 2000 + b"]" * 2000,
+        document = json.dumps(self.metadata()).encode().ljust(65536)
+        result, calls = self.check_environment(document)
+        self.assertEqual(calls, self.full_policy)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        variants = [b"{", document + b" ", b"[" * 2000 + b"]" * 2000,
                     dict(self.metadata(), protection_rules="invalid"),
                     dict(self.metadata(), can_admins_bypass=0),
                     dict(self.metadata(), deployment_branch_policy=[])]
@@ -1177,14 +1332,18 @@ done
             variants.append(metadata)
         for index, metadata in enumerate(variants):
             with self.subTest(metadata=index):
-                result, _ = self.check_environment(metadata)
+                result, calls = self.check_environment(metadata)
+                self.assertEqual(calls, self.snapshot)
                 self.assertEqual(result.returncode, 65)
                 self.assertEqual(result.stdout, b"")
-                self.assertIn(b"snapshot", result.stderr)
-                self.assertNotIn(b"Traceback", result.stderr)
-        result, _ = self.check_environment(self.metadata(), api_failure=True)
+                self.assertEqual(result.stderr, b"Error: malformed or oversized rpm-signing environment metadata.\n"
+                                 + self.snapshot_error)
+        result, calls = self.check_environment(self.metadata(), api_failure=True)
+        self.assertEqual(calls, self.request + b"17\0")
         self.assertEqual(result.returncode, 65)
         self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr,
+                         b"Error: unable to query rpm-signing environment metadata.\n" + self.snapshot_error)
 
 
 class SigningSecretReplayTests(unittest.TestCase):
@@ -1195,82 +1354,216 @@ class SigningSecretReplayTests(unittest.TestCase):
 
     @staticmethod
     def key_record(kind, *, capabilities="", secret="", fingerprint=""):
+        """Build one colon record with independent fingerprint, capability and secret fields."""
         fields = [""] * 16
         fields[0], fields[1] = kind, "u"
         fields[9], fields[11], fields[14] = fingerprint, capabilities, secret
         return ":".join(fields)
 
-    def test_only_an_offline_primary_secret_reaches_the_signer(self):
-        block = VersionBoundaryTests.step("release.yml", "Sign exact release RPM with OpenPGP")
-        tools = r'''
+    # Restrict external commands to the utilities required by the extracted step.
+    # Record only fixed labels, even on an argument mismatch in the EXIT trap.
+    TOOLS = r'''readonly fixture_src="unsigned/${TEST_FILE:?}" fixture_dst="dist/${TEST_FILE}"
+readonly primary="${RPM_SIGNING_FINGERPRINT:?}" subkey="${RPM_SIGNING_SUBKEY_FINGERPRINT:?}"
+
+invalid_call() {
+    printf 'invalid\n' >>"${SIGNER_CALL_LOG:?}"
+    return 64
+}
+
+# The actual word count separates the received argv from the expected words.
+expect_call() {
+    local event=$1 argc=$2 word
+    shift 2
+    local -a actual=("${@:1:argc}")
+    shift "${argc}"
+    if (($# != argc)); then
+        invalid_call
+        return 64
+    fi
+    for word in "${actual[@]}"; do
+        if [[ ${word} != "$1" ]]; then
+            invalid_call
+            return 64
+        fi
+        shift
+    done
+    printf '%s\n' "${event}" >>"${SIGNER_CALL_LOG}"
+}
+
 rpm() {
-    if [[ $* == *'%{NEVRA}'* ]]; then
-        printf '%s\n' "${TEST_PACKAGE_NEVRA}"
-    elif [[ $* == *'%{rpmformat}'* ]]; then
-        printf '4\n'
-    elif [[ ${@: -1} == dist/* && -f ${SIGNER_CALL_LOG} ]]; then
-        printf 'signed\n'
-    else
-        printf 'unsigned\n'
+    local path=${5:-} phase=initial
+    [[ ${LC_ALL:-} == C ]] || return 64
+    if [[ ${path} == "${fixture_dst}" ]]; then
+        phase=final
+        [[ ! -e ${passphrase_file:?} ]] || return 64
+    elif [[ ${path} != "${fixture_src}" ]]; then
+        return 64
     fi
+    case ${3:-} in
+        '%{NEVRA}')
+            expect_call identity "$#" "$@" -qp --qf '%{NEVRA}' -- "${fixture_src}" || return 64
+            printf '%s\n' "${TEST_PACKAGE_NEVRA:?}"
+            ;;
+        '%{rpmformat}\n')
+            expect_call "${phase}-format" "$#" "$@" -qp --qf '%{rpmformat}\n' -- "${path}" || return 64
+            printf '4\n'
+            ;;
+        '%|OPENPGP?{signed}:{unsigned}|\n')
+            expect_call "${phase}-signature" "$#" "$@" -qp --qf '%|OPENPGP?{signed}:{unsigned}|\n' -- "${path}" || return 64
+            if [[ ${phase} == final ]]; then
+                printf 'fixture signed\n' | cmp -s -- - "${path}" || return 64
+                printf 'signed\n'
+            else
+                printf 'unsigned\n'
+            fi
+            ;;
+        *) invalid_call ;;
+    esac
 }
+
 gpg() {
-    if [[ $* == *'--list-secret-keys'* ]]; then
-        printf '%s\n' "${SIGNER_LISTING}"
-    elif [[ $* == *'--export'* ]]; then
-        printf 'inert public key fixture\n'
-    fi
+    [[ ! -v RPM_SIGNING_PRIVATE_KEY_B64 && ! -v RPM_SIGNING_PASSPHRASE &&
+        ${GNUPGHOME:?} == "${TMPDIR}"/* && -d ${GNUPGHOME} ]] || return 64
+    case ${2:-} in
+        --import)
+            expect_call import "$#" "$@" --batch --import "${key_file:?}" || return 64
+            printf 'inert fixture' | cmp -s -- - "${key_file}"
+            ;;
+        --with-colons)
+            [[ ! -e ${key_file} ]] || return 64
+            expect_call list "$#" "$@" --batch --with-colons --list-secret-keys --fingerprint "${primary}" || return 64
+            printf '%s\n' "${SIGNER_LISTING:?}"
+            ;;
+        --armor)
+            expect_call export "$#" "$@" --batch --armor --export "${primary}" || return 64
+            printf 'inert public key fixture\n'
+            ;;
+        *) invalid_call ;;
+    esac
 }
-rpmkeys() { return 0; }
-gpgconf() { return 0; }
+
+rpmkeys() {
+    local ring="${GNUPGHOME}/rpm-keyring"
+    local -a isolated=(
+        --define '_keyring fs'
+        --define "_keyringpath ${ring}"
+        --define "_keyring_lockpath ${ring}/.keyring.lock"
+        --define "_rpmlock_path ${ring}/.rpm.lock"
+    )
+    [[ -d ${ring} ]] || return 64
+    case ${9:-} in
+        --import)
+            expect_call trust "$#" "$@" "${isolated[@]}" --import "${public_key:?}" || return 64
+            printf 'inert public key fixture\n' | cmp -s -- - "${public_key}"
+            ;;
+        --checksig) expect_call verify "$#" "$@" "${isolated[@]}" --checksig "${fixture_dst}" ;;
+        *) invalid_call ;;
+    esac
+}
+
+gpgconf() {
+    [[ -d ${GNUPGHOME:-} && ${GNUPGHOME} == "${TMPDIR}"/* ]] || return 64
+    expect_call stop "$#" "$@" --homedir "${GNUPGHOME}" --kill gpg-agent
+}
+
 rpmsign() {
-    printf '%s\n' "$*" >>"${SIGNER_CALL_LOG}"
+    expect_call sign "$#" "$@" --addsign --key-id "${subkey}" \
+        --define '_openpgp_sign gpg' --define "_gpg_path ${GNUPGHOME}" \
+        --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file ${passphrase_file}" \
+        "${fixture_dst}" || return 64
+    [[ ${GPG_TTY:-} == /dev/null && ! ${fixture_src} -ef ${fixture_dst} ]] || return 64
+    printf 'inert fixture passphrase' | cmp -s -- - "${passphrase_file}" || return 64
+    cmp -s -- "${fixture_src}" "${fixture_dst}" || return 64
+    printf 'fixture signed\n' >"${fixture_dst}"
 }
 '''
-        expected_nevra = "yt-dlp-aria2-downloader-gui-2.4.6-1.fc45.x86_64"
-        wrong_nevra = expected_nevra.replace("x86_64", "noarch")
-        cases = [(state, expected_nevra, expected_nevra) for state in
-                 ("#", "+", "D2760001240102000005000012340000", "", "malformed")]
-        wrong_epoch = expected_nevra.replace("-2.4.6-", "-1:2.4.6-")
-        cases += [("#", wrong_nevra, expected_nevra), ("#", expected_nevra, wrong_nevra),
-                  ("#", wrong_epoch, expected_nevra)]
-        for state, header, filename in cases:
-            with self.subTest(primary_secret_state=state, header=header, filename=filename), tempfile.TemporaryDirectory() as temporary:
+
+    PACKAGE = "yt-dlp-aria2-downloader-gui-2.4.6-1.fc45.x86_64"
+    UNSIGNED = b"inert package; never processed by real RPM tools\n"
+    IDENTITY = (b"Error: release RPM filename or header differs from the expected "
+                b"Fedora 45 x86_64 package.\n")
+    OFFLINE = (b"Error: primary private signing key material must remain offline; "
+               b"configure an export-secret-subkeys bundle.\n")
+    MALFORMED = b"Error: signing secret must contain exactly one primary certificate; found 0\n"
+
+    def signer_environment(self, root, filename, header, state):
+        """Keep the signing replay offline with a fresh command path and inert key records."""
+        scratch = root / "scratch"
+        scratch.mkdir()
+        binary = root / "bin"
+        binary.mkdir()
+        for utility in ("awk", "base64", "chmod", "cmp", "cp", "mkdir", "mktemp", "rm"):
+            (binary / utility).symlink_to(Path("/usr/bin") / utility)
+        listing = "\n".join((
+            self.key_record("sec", capabilities="c", secret=state),
+            self.key_record("fpr", fingerprint=self.PRIMARY),
+            self.key_record("ssb", capabilities="s", secret="+"),
+            self.key_record("fpr", fingerprint=self.SUBKEY),
+        )) if state != "malformed" else "not:a:secret:key:listing"
+        return {
+            "HOME": str(root), "PATH": str(binary), "TMPDIR": str(scratch), "TEST_FILE": filename,
+            "SIGNER_LISTING": listing, "SIGNER_CALL_LOG": str(root / "signer-calls"),
+            "TEST_PACKAGE_NEVRA": header, "RELEASE_TAG": "v2.4.6",
+            "RPM_SIGNING_FINGERPRINT": self.PRIMARY,
+            "RPM_SIGNING_SUBKEY_FINGERPRINT": self.SUBKEY,
+            "RPM_SIGNING_PRIVATE_KEY_B64": "aW5lcnQgZml4dHVyZQ==",
+            "RPM_SIGNING_PASSPHRASE": "inert fixture passphrase",
+        }
+
+    def test_only_an_offline_primary_secret_reaches_the_signer(self):
+        """Match the exact refusal or the complete signed-copy transaction and agent shutdown."""
+        block = VersionBoundaryTests.step("release.yml", "Sign exact release RPM with OpenPGP")
+        wrong_nevra = self.PACKAGE.replace("x86_64", "noarch")
+        wrong_epoch = self.PACKAGE.replace("-2.4.6-", "-1:2.4.6-")
+        cases = [
+            ("#", self.PACKAGE, self.PACKAGE, b""),
+            ("+", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("D2760001240102000005000012340000", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("", self.PACKAGE, self.PACKAGE, self.OFFLINE),
+            ("malformed", self.PACKAGE, self.PACKAGE, self.MALFORMED),
+            ("#", wrong_nevra, self.PACKAGE, self.IDENTITY),
+            ("#", self.PACKAGE, wrong_nevra, self.IDENTITY),
+            ("#", wrong_epoch, self.PACKAGE, self.IDENTITY),
+        ]
+        for state, header, filename, diagnostic in cases:
+            with (
+                self.subTest(primary_secret_state=state, header=header, filename=filename),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
                 root = Path(temporary)
-                unsigned = root / "unsigned"
-                unsigned.mkdir()
-                (unsigned / f"{filename}.rpm").write_bytes(b"inert package; never processed by real RPM tools\n")
-                scratch = root / "scratch"
-                scratch.mkdir()
-                calls = root / "signer-calls"
-                listing = "\n".join((
-                    self.key_record("sec", capabilities="c", secret=state),
-                    self.key_record("fpr", fingerprint=self.PRIMARY),
-                    self.key_record("ssb", capabilities="s", secret="+"),
-                    self.key_record("fpr", fingerprint=self.SUBKEY),
-                )) if state != "malformed" else "not:a:secret:key:listing"
-                environment = dict(
-                    os.environ, TMPDIR=str(scratch), SIGNER_LISTING=listing, SIGNER_CALL_LOG=str(calls),
-                    TEST_PACKAGE_NEVRA=header, RELEASE_TAG="v2.4.6",
-                    RPM_SIGNING_FINGERPRINT=self.PRIMARY, RPM_SIGNING_SUBKEY_FINGERPRINT=self.SUBKEY,
-                    RPM_SIGNING_PRIVATE_KEY_B64="aW5lcnQgZml4dHVyZQ==",
-                    RPM_SIGNING_PASSPHRASE="inert fixture passphrase",
+                (root / "unsigned").mkdir()
+                original = root / "unsigned" / f"{filename}.rpm"
+                original.write_bytes(self.UNSIGNED)
+                result = subprocess.run(
+                    ["/usr/bin/bash", "-c", self.TOOLS + block], cwd=root,
+                    env=self.signer_environment(root, original.name, header, state),
+                    capture_output=True, timeout=15, check=False,
                 )
-                result = subprocess.run(["bash", "-c", tools + block], cwd=root, env=environment,
-                                        text=True, capture_output=True, timeout=15)
-                if state == "#" and header == filename == expected_nevra:
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(len(calls.read_text().splitlines()), 1)
-                    self.assertIn("--key-id " + self.SUBKEY, calls.read_text())
-                    self.assertEqual((root / "dist" / f"{filename}.rpm").read_bytes(),
-                                     (unsigned / f"{filename}.rpm").read_bytes())
+                # Compare bytes privately. Never echo the signer streams on failure.
+                self.assertEqual(result.returncode, 65 if diagnostic else 0, "signer exit")
+                self.assertTrue(result.stdout == b"", "unexpected stdout")
+                self.assertTrue(result.stderr == diagnostic, "wrong signer diagnostic")
+                expected = b"identity\n"
+                if diagnostic != self.IDENTITY:
+                    expected += b"initial-format\ninitial-signature\nimport\nlist\n"
+                    if not diagnostic:
+                        expected += b"export\ntrust\nsign\nfinal-format\nfinal-signature\nverify\n"
+                    expected += b"stop\n"
+                calls = root / "signer-calls"
+                self.assertTrue(calls.is_file() and calls.read_bytes() == expected,
+                                "signer call sequence")
+                self.assertTrue(original.read_bytes() == self.UNSIGNED, "unsigned input changed")
+                if diagnostic:
+                    # Inspect the directory entry, including dangling links.
+                    # Failed enumeration must not count as an absent publication.
+                    self.assertFalse("dist" in os.listdir(root),
+                                     "rejected state prepared a signed publication")
                 else:
-                    self.assertFalse(calls.exists(), "refused input reached rpmsign")
-                    if header != expected_nevra or filename != expected_nevra:
-                        self.assertIn("release RPM filename or header differs", result.stderr)
-                    self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
-                    self.assertFalse((root / "dist").exists(), "rejected state prepared a signed publication")
-                self.assertEqual(list(scratch.iterdir()), [], "signing temporary state survived cleanup")
+                    self.assertTrue(
+                        (root / "dist" / original.name).read_bytes() == b"fixture signed\n",
+                        "signed output",
+                    )
+                self.assertFalse(any((root / "scratch").iterdir()), "signing cleanup")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -2322,12 +2615,64 @@ class VersionBoundaryTests(unittest.TestCase):
         self.assertEqual(output, b"\n".join(expected) + b"\n")
 
     @staticmethod
-    def step(workflow, name):
-        text = (PROJECT / ".github/workflows" / workflow).read_text()
-        block = text.split("      - name: " + name + "\n", 1)[1]
-        block = block.split("\n      - ", 1)[0].split("        run: |\n", 1)[1]
-        return "\n".join(line[10:] for line in block.splitlines()
-                         if line.startswith("          ")) + "\n"
+    def step(workflow, name, *, job=None):
+        """Read a unique named literal run block in the repository's validated YAML layout."""
+        text = WorkflowContractTests.workflow(workflow)
+        if job is not None:
+            if text.split("\n").count(f"  {job}:") != 1:
+                raise ValueError(f"Expected one job {job} in {workflow}")
+            text = WorkflowContractTests.jobs(text)[job]
+
+        # A step ends at the next sibling or enclosing key. A scalar ends sooner
+        # if the step has more fields. Blank lines inside a heredoc are data.
+        lines = text.split("\n")
+        marker = f"      - name: {name}"
+        if lines.count(marker) != 1:
+            raise ValueError(f"Expected one step {name} in {workflow}")
+        body = []
+        for line in lines[lines.index(marker) + 1:]:
+            if line.strip() and not line.startswith("        "):
+                break
+            body.append(line)
+        runs = [line for line in body if line.startswith("        run:")]
+        if runs != ["        run: |"]:
+            raise ValueError(f"Expected one literal run block for {name}")
+
+        script = []
+        for line in body[body.index(runs[0]) + 1:]:
+            if line.strip() and not line.startswith("          "):
+                break
+            script.append(line[10:])
+        command = "\n".join(script).rstrip("\n")
+        if not command.strip():
+            raise ValueError(f"Empty run block for {name}")
+        return command + "\n"
+
+    def test_step_preserves_literal_data_and_rejects_ambiguous_replays(self):
+        """A duplicated step name must never redirect a replay to a different job."""
+        prefix = "name: Example\njobs:\n  first:\n    steps:\n"
+        marker = "      - name: Replay\n"
+        run = marker + "        run: |\n"
+        first = run + "          exit 99\n"
+        second = run + "          cat <<'END'\n          a\n\n          b\n          END\n\n"
+        sample = (prefix + first + "  second:\n    steps:\n" + second
+                   + "        env:\n          VAR: inert\n")
+        with patch.object(WorkflowContractTests, "workflow", return_value=sample):
+            with self.assertRaisesRegex(ValueError, "Expected one step"):
+                self.step("fixture.yml", "Replay")
+            with self.assertRaisesRegex(ValueError, "Expected one job"):
+                self.step("fixture.yml", "Replay", job="missing")
+            self.assertEqual(self.step("fixture.yml", "Replay", job="second"),
+                             "cat <<'END'\na\n\nb\nEND\n")
+        for fragment, reason in (
+            (first + second, "Expected one step"),
+            (marker + "        run: exit 0\n", "Expected one literal"),
+            (run + "\n", "Empty run block"),
+        ):
+            with self.subTest(reason=reason), patch.object(
+                WorkflowContractTests, "workflow", return_value=prefix + fragment
+            ), self.assertRaisesRegex(ValueError, reason):
+                self.step("fixture.yml", "Replay", job="first")
 
     def test_previous_package_authentication_in_both_workflows(self):
         tag, commit, repo = "v2.4.6", "a" * 40, CHECK.REPOSITORY
@@ -2426,31 +2771,52 @@ printf '%s\n' "$op" >> "$FIXTURE/calls"
                         self.assertEqual(result, "stress-signals")
 
     def test_failed_fedora_provision_never_starts_tool_installation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            deadline = root / 'timeout'
-            deadline.write_text('#!/bin/sh\nexit 71\n')
-            deadline.chmod(0o755)
-            for workflow, step_name in (('real-tools.yml', 'Install real engines'),
-                                        ('real-tools.yml', 'Install real engines and current yt-dlp stable'),
-                                        ('release.yml', 'Install current Fedora 45 engines and pinned yt-dlp')):
+        """Require one exact provisioning attempt and no subsequent venv invocation."""
+        expected = b"\0".join((b"timeout", b"--signal=TERM", b"--kill-after=10s", b"6m",
+                               b"bash", b"./scripts/ci-fedora-media.sh", b""))
+        stub = r'''#!/bin/sh
+printf '%s\0' "${0##*/}" "$@" >>"${TRACE:?}" || exit 73
+exit 71
+'''
+        for workflow, step_name in (
+            ("real-tools.yml", "Install real engines"),
+            ("real-tools.yml", "Install real engines and current yt-dlp stable"),
+            ("release.yml", "Install current Fedora 45 engines and pinned yt-dlp"),
+        ):
+            with (
+                self.subTest(workflow=workflow, step=step_name),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                trace = root / "trace"
+                for tool in ("timeout", "python3"):
+                    executable = root / tool
+                    executable.write_text(stub, encoding="ascii")
+                    executable.chmod(0o700)
                 source = self.step(workflow, step_name)
-                p = subprocess.run(['bash', '-c', source], env=dict(os.environ, PATH=tmp + ':' + os.defpath),
-                                   capture_output=True, timeout=2)
+                p = subprocess.run(["/usr/bin/bash", "-c", source], cwd=root,
+                                   env={"PATH": tmp, "TRACE": str(trace), "RUNNER_TEMP": tmp},
+                                   capture_output=True, timeout=2, check=False)
                 self.assertEqual(p.returncode, 71, step_name)
+                self.assertTrue(trace.is_file() and trace.read_bytes() == expected,
+                                "unexpected provisioning trace")
 
     def test_fedora_media_identity_tracks_installed_rpm_and_rejects_substitution(self):
         source = (PROJECT / "scripts/ci-fedora-media.sh").read_text()
         body, entry = source.rsplit('main "$@"', 1)
         self.assertFalse(entry.strip())
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="media tools ") as tmp:
             root = Path(tmp)
             for tool in ("ffmpeg", "ffprobe"):
                 target = root / tool
-                target.write_text('#!/bin/sh\nprintf "%s version %s\\n" "$0" "${VERSION}-1.fc45"\n')
+                target.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = -version ] || exit 64\n'
+                                  'printf "%s\\n" "${0##*/}" >>"$CHECK_TOOLS" || exit 74\n'
+                                  'printf "%s version %s\\n" "${0##*/}" "${VERSION}-1.fc45"\n', encoding="ascii")
                 target.chmod(0o755)
             fixture = """
 rpm() {
+  [[ $# == 5 && $1 == -qf && $2 == --qf && $4 == -- &&
+     ( $5 == "$CHECK_BIN/ffmpeg" || $5 == "$CHECK_BIN/ffprobe" ) ]] || return 83
   case $3 in
     '%{NAME}') printf '%s' "$PKG" ;;
     '%{NEVRA}') printf 'ffmpeg-10.2-1.fc45.x86_64' ;;
@@ -2458,22 +2824,34 @@ rpm() {
     *) return 83 ;;
   esac
 }
-dnf() { printf '%s' "$ORIGIN"; }
+dnf() {
+  [[ $# == 5 && $1 == repoquery && $2 == --installed && $3 == --queryformat &&
+     $4 == '%{from_repo}' && $5 == ffmpeg-10.2-1.fc45.x86_64 ]] || return 83
+  printf '%s' "$ORIGIN"
+}
 verify_media
 """
-            for pkg, origin, version, status in (("ffmpeg", "rpmfusion-free", "10.2", 0),
-                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0),
-                    ("ffmpeg-free", "updates", "10.2", 65),
-                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65),
-                    ("ffmpeg", "rpmfusion-free", "10.20", 65)):
+            for pkg, origin, version, status, probes in (
+                    ("ffmpeg", "rpmfusion-free", "10.2", 0, b"ffmpeg\nffprobe\n"),
+                    ("ffmpeg", "rpmfusion-free-updates", "10.2", 0, b"ffmpeg\nffprobe\n"),
+                    ("ffmpeg-free", "updates", "10.2", 65, b""),
+                    ("ffmpeg-free", "rpmfusion-free", "10.2", 65, b""),
+                    ("ffmpeg", "rpmfusion-free-updates-testing", "10.2", 65, b""),
+                    ("ffmpeg", "rpmfusion-free", "10.20", 65, b"ffmpeg\n")):
                 with self.subTest(pkg=pkg, origin=origin, version=version):
-                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version,
-                               PATH=str(root) + os.pathsep + os.defpath)
+                    journal = root / "probes"
+                    journal.write_bytes(b"")
+                    env = dict(os.environ, PKG=pkg, ORIGIN=origin, VERSION=version, CHECK_BIN=str(root),
+                               PATH=str(root) + os.pathsep + os.defpath, CHECK_TOOLS=str(journal))
                     result = subprocess.run(["bash", "-c", body + fixture], env=env, timeout=5,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(journal.read_bytes(), probes)
                     if status == 0:
-                        self.assertIn("ffprobe: 10.2-1.fc45", result.stdout)
+                        self.assertEqual(result.stdout.splitlines(), [
+                            f"{tool}: 10.2-1.fc45; RPM ffmpeg-10.2-1.fc45.x86_64; repository {origin}"
+                            for tool in ("ffmpeg", "ffprobe")
+                        ])
 
     def test_pinned_engine_installation_preserves_hashes_and_pip_failure(self):
         lock = "scripts/dev-tools/yt-dlp-requirements.txt"
@@ -2647,19 +3025,25 @@ verify_media
         record = self.step("real-tools.yml", "Record resolved current-stable tool versions")
         run = self.step("real-tools.yml", "Run current-stable shared-destination GUI and CLI qualification")
         fixture = r'''
-deno() { printf 'deno 2.9.4\n'; }
-aria2c() { printf 'aria2 fixture\n'; }
-ffmpeg() { printf 'ffmpeg fixture\n'; }
-ffprobe() { printf 'ffprobe fixture\n'; }
-timeout() { printf invoked >"${CHECK_RUN}"; }
+deno() { [[ $# == 1 && $1 == --version ]] && printf 'deno 2.9.4\n'; }
+aria2c() { [[ $# == 1 && $1 == --version ]] && printf 'aria2 fixture\n'; }
+ffmpeg() { [[ $# == 2 && $1 == -hide_banner && $2 == -version ]] && printf 'ffmpeg fixture\n'; }
+ffprobe() { [[ $# == 2 && $1 == -hide_banner && $2 == -version ]] && printf 'ffprobe fixture\n'; }
+timeout() {
+    /bin/bash -c 'printf "%s\0" "${YTDLP_REAL_BINARY:?}" "$@" >>"${CHECK_RUN}"' bash "$@"
+}
 '''
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / "yt-dlp-venv/bin"
             binary.mkdir(parents=True)
-            for name, body in (("yt-dlp", 'printf "%s\\n" "${CHECK_VERSION}"'),
-                               ("python", 'printf "%s\\n" "${CHECK_PACKAGE_VERSION}"'),
-                               ("pip", 'printf "fixture==1\\n"')):
+            for name, body in (
+                    ("yt-dlp", '[[ $# == 3 && $1 == --ignore-config && $2 == --no-plugin-dirs && $3 == --version ]]'
+                     ' || exit 64\nprintf "%s\\n" "${CHECK_VERSION}"'),
+                    ("python", """[[ $# == 2 && $1 == -c && $2 == *'version("yt-dlp")'* ]] || exit 64"""
+                     '\nprintf "%s\\n" "${CHECK_PACKAGE_VERSION}"'),
+                    ("pip", '[[ $# == 4 && $1 == --isolated && $2 == --no-cache-dir && $3 == list && $4 == --format=freeze ]]'
+                     ' || exit 64\nprintf "fixture==1\\n"')):
                 path = binary / name
                 path.write_text("#!/bin/bash\n" + body + "\n")
                 path.chmod(0o755)
@@ -2669,6 +3053,7 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
             env = dict(os.environ, RUNNER_TEMP=str(root), GITHUB_ENV=str(root / "env"),
                        TMPDIR=str(root / "evidence"), CHECK_RUN=str(root / "invoked"),
                        CURRENT_STABLE_YTDLP_PACKAGE_VERSION="2026.8.19", CHECK_PACKAGE_VERSION="2026.8.19")
+            env.pop("YTDLP_REAL_BINARY", None)
             for version, expected in (("2026.08.19\nFORGED=value", 1), ("2026.08.19", 0)):
                 with self.subTest(version=version):
                     result = subprocess.run(["bash", "-c", fixture + record],
@@ -2676,7 +3061,11 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
                                             timeout=10, check=False)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual((root / "env").exists(), not expected)
+                    self.assertEqual((evidence / "tool-versions.log").exists(), not expected)
             self.assertEqual((root / "env").read_text(), "CURRENT_STABLE_YTDLP_VERSION=2026.08.19\n")
+            self.assertEqual((evidence / "tool-versions.log").read_bytes(),
+                             b'{"package_version":"2026.8.19"}\nyt-dlp: 2026.08.19\n'
+                             b'deno 2.9.4\naria2 fixture\nffmpeg fixture\nffprobe fixture\nfixture==1\n')
             for selected, expected in (("2026.07.04", 1), ("2026.08.19", 0)):
                 with self.subTest(selected=selected):
                     result = subprocess.run(["bash", "-c", fixture + run],
@@ -2684,6 +3073,12 @@ timeout() { printf invoked >"${CHECK_RUN}"; }
                                             capture_output=True, timeout=10, check=False)
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertEqual((root / "invoked").exists(), not expected)
+            self.assertEqual((root / "invoked").read_bytes().split(b"\0"), [
+                os.fsencode(binary / "yt-dlp"), b"--signal=TERM", b"--kill-after=10s", b"8m",
+                b"bash", b"./tests/repeat-qualification.sh", b"--runs", b"1", b"--jobs", b"1",
+                b"--label", b"Shared-destination real tools", b"--",
+                b"python3", b"-B", b"./tests/multi-instance-real.py", b"",
+            ])
 
     def test_current_stable_deno_metadata_policy_fails_closed(self):
         import contextlib
@@ -2888,6 +3283,31 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         return diagnostics, logs
 
+    @staticmethod
+    @contextlib.contextmanager
+    def close_log_resource(close, *arguments):
+        """Close a test-owned resource once and keep any assertion or setup failure primary."""
+        try:
+            yield
+        except BaseException as primary:
+            try:
+                close(*arguments)
+            except BaseException as secondary:
+                number = secondary.errno if isinstance(secondary, OSError) else None
+                primary.add_note(f"Log fixture cleanup also failed ({type(secondary).__name__}, errno {number}).")
+            raise
+        else:
+            close(*arguments)
+
+    @contextlib.contextmanager
+    def open_log_reader(self, diagnostics):
+        """Give each subtest its own reader and directory, releasing both before the next."""
+        directory = self.helper.private_directory(str(diagnostics))
+        with self.close_log_resource(os.close, directory):
+            reader = self.helper.LogReader(directory)
+            with self.close_log_resource(reader.close):
+                yield reader
+
     def test_directory_close_failure_preserves_primary_and_releases_child(self):
         with tempfile.TemporaryDirectory() as temporary:
             for cleanup_failure in (False, True):
@@ -2931,23 +3351,35 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
             directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            real_close = os.close
-            try:
-                reader.attach()
-                owned = {record["fd"] for record in reader.logs.values()}
-                self.assertEqual(len(owned), 2)
-                attempts = []
-                first = OSError(errno.EIO, "private first close")
-                second = OSError(errno.ENOSPC, "private second close")
+            with self.close_log_resource(os.close, directory):
+                reader = helper.LogReader(directory)
+                real_close = os.close
+                checking_close = False
 
-                def refuse_after_close(handle):
-                    self.assertIn(handle, owned)
-                    attempts.append(handle)
-                    real_close(handle)
-                    raise first if len(attempts) == 1 else second
+                def release_logs():
+                    if not checking_close:
+                        reader.close()
+                        return
+                    # Once the close under test has taken ownership, rescue only unvisited logs.
+                    with contextlib.ExitStack() as remaining:
+                        for handle in owned - set(attempts):
+                            remaining.enter_context(self.close_log_resource(real_close, handle))
 
-                try:
+                with self.close_log_resource(release_logs):
+                    reader.attach()
+                    owned = {record["fd"] for record in reader.logs.values()}
+                    self.assertEqual(len(owned), 2)
+                    attempts = []
+                    first = OSError(errno.EIO, "private first close")
+                    second = OSError(errno.ENOSPC, "private second close")
+
+                    def refuse_after_close(handle):
+                        self.assertIn(handle, owned)
+                        attempts.append(handle)
+                        real_close(handle)
+                        raise first if len(attempts) == 1 else second
+
+                    checking_close = True
                     with patch.object(os, "close", side_effect=refuse_after_close):
                         with self.assertRaises(OSError) as failure:
                             reader.close()
@@ -2962,11 +3394,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         with self.assertRaises(OSError) as released:
                             os.fstat(handle)
                         self.assertEqual(released.exception.errno, errno.EBADF)
-                finally:
-                    for handle in owned - set(attempts):
-                        real_close(handle)
-            finally:
-                real_close(directory)
 
     def test_passive_sample_error_survives_two_log_and_directory_close_errors(self):
         helper = self.helper
@@ -3057,21 +3484,19 @@ class PassiveDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            first, second = helper.LOG_NAMES
-            record = logs / second
-            record.chmod(0o644)
-            admitted = []
-            open_file = helper.private_file
+            with self.open_log_reader(diagnostics) as reader:
+                first, second = helper.LOG_NAMES
+                record = logs / second
+                record.chmod(0o644)
+                admitted = []
+                open_file = helper.private_file
 
-            def record_open(parent, name, **kwargs):
-                handle = open_file(parent, name, **kwargs)
-                if name == first:
-                    admitted.append(handle)
-                return handle
+                def record_open(parent, name, **kwargs):
+                    handle = open_file(parent, name, **kwargs)
+                    if name == first:
+                        admitted.append(handle)
+                    return handle
 
-            try:
                 with patch.object(helper, "private_file", side_effect=record_open):
                     with self.assertRaisesRegex(ValueError, "^file is not private, regular and owned$"):
                         reader.attach()
@@ -3084,27 +3509,22 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 record.chmod(0o600)
                 self.assertEqual(set(reader.sample()), set(helper.LOG_NAMES))
                 self.assertTrue(reader.attached)
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_failed_private_file_stat_is_never_a_missing_rendezvous(self):
         helper = self.helper
         with tempfile.TemporaryDirectory() as temporary:
             diagnostics, logs = self.directories(Path(temporary))
             helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            first = FileNotFoundError(errno.ENOENT, "private stat failure")
-            real_close = os.close
-            attempts = []
+            with self.open_log_reader(diagnostics) as reader:
+                first = FileNotFoundError(errno.ENOENT, "private stat failure")
+                real_close = os.close
+                attempts = []
 
-            def refuse_after_close(handle):
-                attempts.append(handle)
-                real_close(handle)
-                raise OSError(errno.EIO, "private close failure")
+                def refuse_after_close(handle):
+                    attempts.append(handle)
+                    real_close(handle)
+                    raise OSError(errno.EIO, "private close failure")
 
-            reader = helper.LogReader(directory)
-            try:
                 with (patch.object(os, "fstat", side_effect=first),
                       patch.object(os, "close", side_effect=refuse_after_close)):
                     with self.assertRaises(FileNotFoundError) as failure:
@@ -3117,9 +3537,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(released.exception.errno, errno.EBADF)
                 self.assertFalse(reader.attached)
                 self.assertFalse(reader.logs)
-            finally:
-                reader.close()
-                real_close(directory)
 
     def test_publish_requires_complete_progress_before_linking_rendezvous(self):
         helper = self.helper
@@ -3183,19 +3600,17 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 if trailing:
                     with record.open("ab") as stream:
                         stream.write(b"unexpected")
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                real_read = os.read
-                counts = []
+                with self.open_log_reader(diagnostics) as reader:
+                    real_read = os.read
+                    counts = []
 
-                def short_read(handle, limit):
-                    if os.fstat(handle).st_ino != record.stat().st_ino:
-                        self.fail("unexpected descriptor while reading rendezvous")
-                    chunk = real_read(handle, min(limit, original_size if trailing else 7))
-                    counts.append(len(chunk))
-                    return chunk
+                    def short_read(handle, limit):
+                        if os.fstat(handle).st_ino != record.stat().st_ino:
+                            self.fail("unexpected descriptor while reading rendezvous")
+                        chunk = real_read(handle, min(limit, original_size if trailing else 7))
+                        counts.append(len(chunk))
+                        return chunk
 
-                try:
                     with patch.object(os, "read", side_effect=short_read):
                         if trailing:
                             with self.assertRaisesRegex(json.JSONDecodeError, "Extra data"):
@@ -3209,9 +3624,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertGreater(len(counts), 1)
                     self.assertEqual(sum(counts), record.stat().st_size)
                     self.assertEqual(counts[-1], 0)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_exact_vocabulary_does_not_disclose_valid_prefix_secrets(self):
         helper = self.helper
@@ -3233,26 +3645,24 @@ class PassiveDiagnosticsTests(unittest.TestCase):
 
     def test_open_log_descriptors_preserve_late_data_after_unlink(self):
         helper = self.helper
-        with tempfile.TemporaryDirectory() as temporary:
-            diagnostics, logs = self.directories(Path(temporary))
-            helper.publish(str(diagnostics), str(logs))
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
-                self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
-                with (logs / "mock-gui-state.log").open("ab") as producer:
-                    for name in helper.LOG_NAMES:
-                        (logs / name).unlink()
-                    logs.rmdir()
-                    producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
-                    producer.flush()
-                    sample = reader.sample()["mock-gui-state.log"]
-                    self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
-                                                        "failure-diagnostic-present"])
-                    self.assertNotIn("secret-token", json.dumps(sample))
-            finally:
-                reader.close()
-                os.close(directory)
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        diagnostics, logs = self.directories(Path(temporary))
+        helper.publish(str(diagnostics), str(logs))
+        directory = helper.private_directory(str(diagnostics))
+        self.addCleanup(os.close, directory)
+        reader = helper.LogReader(directory)
+        self.addCleanup(reader.close)
+        self.assertEqual(set(reader.sample()), {"mock-gui-state.log", "packaging.log"})
+        with (logs / "mock-gui-state.log").open("ab") as producer:
+            for name in helper.LOG_NAMES:
+                (logs / name).unlink()
+            logs.rmdir()
+            producer.write(b"Mock scenario: config-crlf\nFAIL: secret-token\n")
+            producer.flush()
+            sample = reader.sample()["mock-gui-state.log"]
+            self.assertEqual(sample["events"], ["Mock scenario: config-crlf",
+                                                "failure-diagnostic-present"])
+            self.assertNotIn("secret-token", json.dumps(sample))
 
     def test_refuses_unsafe_paths_rendezvous_and_log_files_without_blocking(self):
         helper = self.helper
@@ -3299,9 +3709,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         (logs / helper.LOG_NAMES[0]).symlink_to(record)
                     else:
                         os.mkfifo(logs / helper.LOG_NAMES[0], 0o600)
-                directory = helper.private_directory(str(diagnostics))
-                reader = helper.LogReader(directory)
-                try:
+                with self.open_log_reader(diagnostics) as reader:
                     if variant in ("record-link", "log-link"):
                         with self.assertRaises(OSError) as failure:
                             reader.sample()
@@ -3314,9 +3722,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                             reader.sample()
                     self.assertFalse(reader.attached)
                     self.assertFalse(reader.logs)
-                finally:
-                    reader.close()
-                    os.close(directory)
 
     def test_unknown_and_oversized_lines_and_total_read_bound(self):
         helper = self.helper
@@ -3326,9 +3731,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             path = logs / helper.LOG_NAMES[0]
             path.write_bytes(b"x" * (helper.MAX_LINE + 1) + b"Mock scenario: config-crlf\n"
                              b"Mock scenario: secret-token\nMock scenario: config-crlf\n")
-            directory = helper.private_directory(str(diagnostics))
-            reader = helper.LogReader(directory)
-            try:
+            with self.open_log_reader(diagnostics) as reader:
                 sample = reader.sample()[helper.LOG_NAMES[0]]
                 self.assertEqual(sample["events"], ["Mock scenario: config-crlf"])
                 with patch.object(helper, "MAX_LOG_BYTES", sample["bytes_read"] + 7):
@@ -3338,9 +3741,6 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     self.assertTrue(bounded["size_bound"])
                     self.assertEqual(bounded["bytes_read"], sample["bytes_read"] + 7)
                     self.assertEqual(reader.sample()[helper.LOG_NAMES[0]]["events"], [])
-            finally:
-                reader.close()
-                os.close(directory)
 
     def test_observer_real_counters_stop_and_finite_bound(self):
         import contextlib
@@ -3486,7 +3886,7 @@ run_integration_suites() { run_static_validation; }
             self.assertEqual(json.loads((diagnostics / "logs.json").read_text())["directory"], str(logs))
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
-        script = VersionBoundaryTests.step("shell.yml", "Run validation")
+        script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
         command = "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
         fixture = r'''
@@ -3990,13 +4390,87 @@ class ContractRegisterTests(unittest.TestCase):
             db.commit()
         self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
 
-    def invoke(self, *files, digest=None, tree=TREE, details=False):
+    def invoke(self, *files, digest=None, tree=TREE, details=False, options=()):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "query",
                    "--register", str(self.database), "--sha256", digest or self.digest,
                    "--commit", HEAD, "--tree", tree]
         if details:
             command.append("--details")
-        return subprocess.run([*command, "--", *files], capture_output=True, timeout=10)
+        return subprocess.run([*command, *options, "--", *files], capture_output=True, timeout=10)
+
+    def test_queue_ranks_distinct_ordinary_sites_and_keeps_partial_decisions(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("INSERT INTO sites VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("t.py", "extra", "t.py-d", "Python", "call", 3, 1, "same",
+                        '[]', None, None, 0, 1))
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        names = ("é.rs", "t.sh", "t.py")
+        initial = self.invoke(*names, options=("--queue", "1"))
+        self.assertEqual((initial.returncode, initial.stderr), (0, b""))
+        report = json.loads(initial.stdout)
+        self.assertIsNone(report["decisions_sha256"])
+        self.assertEqual(report["queue"], {
+            "ordinary_sites": 4, "reported_reviewed": 0, "remaining": 4, "group_count": 3,
+            "groups": [{"language": "Python", "spelling": "same", "remaining": 2,
+                        "first": {"id": "t.py-s", "file": "t.py", "line": 2, "column": 1}}],
+        })
+        ledger = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:42")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": complete, "extra": dict(complete, behavior=False)},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke(*reversed(names), details=True,
+                             options=("--queue", "3", "--decisions", str(ledger), "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["decisions_sha256"], digest)
+        queue = report["queue"]
+        self.assertEqual((queue["reported_reviewed"], queue["remaining"]), (1, 3))
+        self.assertEqual([(group["language"], group["ids"]) for group in queue["groups"]],
+                         [("Bash", ["t.sh-s"]), ("Python", ["extra"]), ("Rust", ["é.rs-s"])])
+        self.assertEqual(report["files"]["t.py"], {"ordinary_sites": 2, "auxiliary_sites": 1,
+                                                  "indexed_declarations": 1, "additional_declarations": 0})
+        self.assertNotIn(b"needle", result.stdout)
+
+    def test_queue_refuses_unbound_or_ambiguous_decisions_without_output(self):
+        path = self.database.with_name("decisions.json")
+        complete = dict(target=True, binding=True, behavior=True, evidence="receipt:1")
+        ledger = dict(schema=1, commit=HEAD, tree=TREE, register_sha256=self.digest, sites={"t.py-s": complete})
+        for change, reason in (
+            (dict(commit=OTHER), b"decision identity mismatch"),
+            (dict(tree=OTHER), b"decision identity mismatch"),
+            (dict(register_sha256="b" * 64), b"decision identity mismatch"),
+            (dict(schema=True), b"decision identity mismatch"),
+            (dict(sites={"t.sh-s": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"helper": complete}), b"outside selected ordinary sites"),
+            (dict(sites={"t.py-s": dict(complete, target=1)}), b"invalid site decision"),
+            (dict(sites={"t.py-s": dict(complete, evidence=" ")}), b"invalid site decision"),
+        ):
+            with self.subTest(change=change):
+                path.write_bytes(json.dumps({**ledger, **change}).encode())
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(path),
+                                                      "--decisions-sha256", digest))
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
+        path.write_bytes(b'{"sites":{},"sites":{}}')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        for options, reason in (
+            (("--queue", "0"), b"queue size"),
+            (("--queue", "257"), b"queue size"),
+            (("--decisions", str(path)), b"decisions require a queue"),
+            (("--queue", "1", "--decisions", str(path)), b"supply decisions"),
+            (("--queue", "1", "--decisions-sha256", digest), b"supply decisions"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", "0" * 64), b"decision digest"),
+            (("--queue", "1", "--decisions", str(path), "--decisions-sha256", digest), b"duplicate key"),
+        ):
+            with self.subTest(options=options):
+                result = self.invoke("t.py", options=options)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertIn(reason, result.stderr)
 
     def test_batch_keeps_sites_separate_and_excludes_retired_rows(self):
         names = ("t.py", "é.rs", "t.sh")
@@ -4020,6 +4494,22 @@ class ContractRegisterTests(unittest.TestCase):
                                                             ["needle"], "return", None))
         self.assertEqual([x["compte"] for x in report["files"]["é.rs"]["declarations"]], [1, 0])
         self.assertEqual([x["auxiliaire"] for x in report["files"]["t.py"]["sites"]], [0, 1])
+
+    def test_queue_rejects_an_id_also_used_outside_the_selected_files(self):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE sites SET id = 't.py-s' WHERE id = 't.sh-s'")
+            db.commit()
+        self.digest = hashlib.sha256(self.database.read_bytes()).hexdigest()
+        ledger = self.database.with_name("decisions.json")
+        ledger.write_bytes(json.dumps({
+            "schema": 1, "commit": HEAD, "tree": TREE, "register_sha256": self.digest,
+            "sites": {"t.py-s": dict(target=True, binding=True, behavior=True, evidence="t.sh:2")},
+        }).encode())
+        digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        result = self.invoke("t.py", options=("--queue", "1", "--decisions", str(ledger),
+                                              "--decisions-sha256", digest))
+        self.assertEqual((result.returncode, result.stdout), (65, b""))
+        self.assertIn(b"ambiguous decision ID", result.stderr)
 
     def test_numeric_flags_require_integer_storage(self):
         with contextlib.closing(sqlite3.connect(self.database)) as db:
@@ -4097,6 +4587,183 @@ class ContractRegisterTests(unittest.TestCase):
                 self.assertIn(reason, refused.stderr)
 
 
+def load_review_evidence():
+    spec = importlib.util.spec_from_file_location(
+        "review_evidence", PROJECT / "scripts/review-evidence.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load the evidence verifier")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    return reader
+
+
+class ReviewEvidenceTests(unittest.TestCase):
+    def test_partition_binds_every_site_exactly_once_even_when_counts_match(self):
+        partition = self.reader.site_partition
+        self.assertEqual(partition(["a", "b", "c"], {"p": ("b", "a")}, ["c"]),
+                         {"a": "p", "b": "p", "c": None})
+        self.assertEqual(partition(["a"], {}, ["a"]), {"a": None})
+        for selected, groups, pending, reason in (
+                ([], {}, [], "empty or duplicate selection"),
+                (["a", "a"], {}, ["a"], "empty or duplicate selection"),
+                (["a"], {"p": ["b"]}, [], "site selection mismatch"),
+                (["a"], {}, [], "site selection mismatch"),
+                (["a"], {"p": []}, ["a"], "invalid proof group"),
+                (["a"], {" ": ["a"]}, [], "invalid proof group"),
+                (["a"], {"p": "a"}, [], "invalid site list"),
+                (["a"], {"p": ["a"], "q": ["a"]}, [], "repeated site"),
+                (["a"], {"p": ["a"]}, ["a"], "repeated site"),
+                (["a"], {}, ["a", "a"], "repeated site")):
+            with self.subTest(selected=selected, groups=groups, pending=pending):
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    partition(selected, groups, pending)
+
+    def test_plan_preserves_jobs_ties_and_better_original_schedule(self):
+        plan = self.reader.plan_checks
+        self.assertEqual(plan({"b": 1, "a": 1, "c": 3}, 2), (["c", "b", "a"], 4, 3))
+        # A balanced 6 + 6 split would become 7 + 5 under longest-first.
+        self.assertEqual(plan({"a": 3, "b": 2, "c": 2, "d": 3, "e": 2}, 2),
+                         (["a", "b", "c", "d", "e"], 6, 6))
+        self.assertEqual(plan({"a": 1, "b": 2}, 1), (["a", "b"], 3, 3))
+        for workers in (0, 5, True):
+            with self.assertRaisesRegex(ValueError, "invalid worker count"):
+                plan({"a": 2}, workers)
+        with self.assertRaisesRegex(ValueError, "empty plan"):
+            plan({}, 2)
+        for times in ({"a": 0}, {"a": True}, {"a": -1}, {"": 1}):
+            with self.assertRaisesRegex(ValueError, "invalid timing"):
+                plan(times, 2)
+
+    def setUp(self):
+        self.reader = load_review_evidence()
+        self.log = [
+            "Runner event: phase=integration task=mock-a event=start monotonic_ms=2",
+            "Runner event: phase=integration task=mock-a event=complete monotonic_ms=4 status=0",
+            "Mock scenario: once", "Mock integration group passed: a.",
+        ]
+        self.calls = []
+
+    def validate(self, receipt):
+        self.calls.append(receipt)
+        if receipt != b"ok":
+            raise ValueError("wrong receipt")
+
+    def report(self, lines, controls=(("damaged", "wrong receipt", (b"bad",)),), *, group="a"):
+        return self.reader.full_report(
+            commit=HEAD, tree=TREE, lines=lines, tasks={"mock-a": "integration"},
+            groups={group: ["once"]}, validate=self.validate, actual=(b"ok",), controls=controls)
+
+    def test_one_iteration_keeps_all_four_views(self):
+        report = self.report(iter(self.log))
+        self.assertEqual(self.calls, [b"ok", b"bad"])
+        self.assertEqual(report, {
+            "commit": HEAD, "tree": TREE, "mock_runs": 1, "mock_labels": 1,
+            "first_to_last_ms": 2, "tasks": 1, "negative": ["damaged"],
+            "events": [{"phase": "integration", "task": "mock-a", "start": 2, "end": 4,
+                        "status": 0}],
+            "groups": [{"group": "a", "label": "once", "commit": HEAD, "index": 0}],
+        })
+
+    def test_incomplete_or_substituted_evidence_is_refused(self):
+        start, end, label, group = self.log
+        for log, reason in [
+            (["Runner event: malformed"], "malformed runner event"),
+            ([start, end, label + " (skipped: unavailable)", group], "invalid mock label"),
+            ([start, label, group], "incomplete runner tasks"),
+            ([start, start, end, label, group], "invalid task start"),
+            ([start, end, end, label, group], "invalid task completion"),
+            ([start, end[:-1] + "1", label, group], "invalid task completion"),
+            ([start, end.replace("=4 ", "=1 "), label, group], "invalid task completion"),
+            ([start, end.replace("mock-a", "mock-b"), label, group], "unexpected task or phase"),
+            ([start, end, label, label, group], "invalid mock group"),
+            ([start, end, "Mock scenario: other", group], "mock selection mismatch"),
+            ([start, end, label], "mock selection mismatch"),
+        ]:
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                self.report(log)
+        with self.assertRaisesRegex(ValueError, "^mock selection mismatch$"):
+            self.report([start, end, label, "Mock integration group passed: b."], group="b")
+        self.assertEqual(self.calls, [])
+
+    def test_control_must_change_input_and_reach_the_exact_error(self):
+        for controls, reason, expected in [
+            ([], "no negative controls", [b"ok"]),
+            ([("fake", "wrong receipt", (b"ok",))], "invalid negative control", [b"ok"]),
+            ([("first", "wrong receipt", (b"bad",)), ("second", "wrong receipt", (b"bad",))],
+             "invalid negative control", [b"ok", b"bad"]),
+            ([("other", "unrelated", (b"bad",))], "wrong receipt", [b"ok", b"bad"]),
+        ]:
+            self.calls.clear()
+            with self.subTest(controls=controls):
+                with self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+                    self.report(self.log, controls)
+                self.assertEqual(self.calls, expected)
+        with patch.object(self, "validate", return_value=None) as accepted:
+            with self.assertRaisesRegex(ValueError, "^negative control accepted$"):
+                self.report(self.log)
+            self.assertEqual(accepted.call_count, 2)
+
+    def test_declaration_matches_require_unique_lexical_owners(self):
+        """A new setUp must not steal the old setUp from a later class."""
+        def row(identifier, name, parent=None, kind="FunctionDef"):
+            return dict(id=identifier, name=name, parent=parent, kind=kind)
+
+        def scan(items, mark, collector="same"):
+            return {"f.py": dict(language="python", source_sha256=mark, records_sha256=mark,
+                                 collector_sha256=collector, records={"declarations": items})}
+
+        pair = self.reader.declaration_pairs
+        left = [row("a1", "Workspace", kind="ClassDef"),
+                row("b1", "Coordination", kind="ClassDef"), row("s1", "setUp", "b1"),
+                row("n1", "callback", "s1"), row("l1", "lambda", "s1", "Lambda")]
+        right = [row("a2", "Workspace", kind="ClassDef"), row("s2", "setUp", "a2"),
+                 row("n2", "callback", "s2"), row("b2", "Coordination", kind="ClassDef"),
+                 row("s3", "setUp", "b2"), row("n3", "callback", "s3"),
+                 row("l3", "lambda", "s3", "Lambda")]
+        old, new = scan(left, "old"), scan(right, "new")
+        self.assertEqual(pair(old, new, "f.py"), {
+            "pairs": [[0, 0], [1, 3], [2, 4], [3, 5]], "open_before": [4], "open_after": [1, 2, 6],
+        })
+        duplicate = scan([*right, row("s4", "setUp", "b2")], "more")
+        self.assertEqual(pair(old, duplicate, "f.py"), {
+            "pairs": [[0, 0], [1, 3]], "open_before": [2, 3, 4], "open_after": [1, 2, 4, 5, 6, 7],
+        })
+        self.assertEqual(pair(duplicate, old, "f.py"), {
+            "pairs": [[0, 0], [3, 1]], "open_before": [1, 2, 4, 5, 6, 7], "open_after": [2, 3, 4],
+        })
+        self.assertEqual(pair(old, scan(left, "old", "different"), "f.py"), {
+            "pairs": [], "open_before": list(range(5)), "open_after": list(range(5)),
+        })
+        for invalid in ([left[2]], left + [left[0]]):
+            with self.assertRaisesRegex(ValueError, "^invalid declaration owner or identity$"):
+                pair(old, scan(invalid, "bad"), "f.py")
+        new["f.py"]["source_sha256"] = "old"
+        with self.assertRaisesRegex(ValueError, "^conflicting scans for identical inputs$"):
+            pair(old, new, "f.py")
+
+    def test_anonymous_rust_owners_never_pair_named_descendants(self):
+        for kind, name in (("AsyncBlock", "<async>"), ("Closure", "<closure>")):
+            with self.subTest(kind=kind):
+                items = [
+                    dict(id="root", name="run", parent=None, kind="Function"),
+                    dict(id="unit", name=name, parent="root", kind=kind),
+                    dict(id="inner", name="callback", parent="unit", kind="Function"),
+                ]
+                record = dict(language="rust", collector_sha256="same", records={"declarations": items})
+                before = {"f.rs": dict(record, source_sha256="a", records_sha256="left")}
+                after = {"f.rs": dict(record, source_sha256="b", records_sha256="right")}
+                self.assertEqual(self.reader.declaration_pairs(before, after, "f.rs"), {
+                    "pairs": [[0, 0]], "open_before": [1, 2], "open_after": [1, 2],
+                })
+
+    def test_library_never_succeeds_as_an_obsolete_command(self):
+        result = subprocess.run(
+            [sys.executable, "-IB", self.reader.__file__, "groups"],
+            capture_output=True, check=False, timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (64, b""))
+        self.assertEqual(result.stderr, b"Import this library from the trusted evidence verifier.\n")
+
+
 class BashSyntaxTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -4125,6 +4792,217 @@ class BashSyntaxTests(unittest.TestCase):
         except FileNotFoundError:
             self.skipTest("Pinned shfmt is absent from the managed cache")
         return parser
+
+    def test_only_read_changed_bash_and_reopen_equal_width_guard_replacement(self):
+        """Check exact ordinals on the same line, repeated calls and a changed owner."""
+        parser = self.cached_parser()
+        first = (b"g() { test -f x || fail 'same'; }\n"
+                 b"f() { ping; pong; }\n"
+                 b"k() { test -r x || fail 'same'; }\n"
+                 b"h() { same; same; }\n"
+                 b"old() { run; }\n"
+                 b"p() { show old; }\n")
+        second = (first.replace(b"-f x", b"-d x").replace(b"f() {", b"# header\nf() {")
+                  .replace(b"ping; pong", b"pong; ping")
+                  .replace(b"old()", b"new()").replace(b"show old", b"show new"))
+        sources = {"before": first, "after": second}
+        (self.root / "fixed.sh").write_bytes(b"untouched\n")
+        cases = []
+        for raw in sources.values():
+            (self.root / "changed.sh").write_bytes(raw)
+            result = self.cli("changed.sh", "fixed.sh", shfmt=parser)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+            cases.append(json.loads(result.stdout)["files"])
+
+        calls = []
+
+        def read(side, name):
+            calls.append((side, name))
+            return sources[side]
+
+        reader = load_review_evidence()
+        result = reader.bash_pairs(*cases, read)
+        self.assertEqual(calls, [("before", "changed.sh"), ("after", "changed.sh")])
+        self.assertEqual(result, {"changed.sh": {
+            "pairs": [[2, 3], [3, 2], [4, 4], [5, 5]],
+            "open_before": [0, 1, 6, 7, 8, 9], "open_after": [0, 1, 6, 7, 8, 9],
+        }})
+        changed = cases[1]["changed.sh"]
+        with patch.dict(changed, collector_sha256="0" * 64):
+            reopened = reader.bash_pairs(*cases, read)["changed.sh"]
+            self.assertEqual(reopened, {
+                "pairs": [], "open_before": list(range(10)), "open_after": list(range(10)),
+            })
+        with patch.dict(cases[1]["fixed.sh"], records_sha256="0" * 64):
+            with self.assertRaisesRegex(ValueError, "^conflicting scans for identical inputs$"):
+                reader.bash_pairs(*cases, read)
+        sources["after"] = first
+        with self.assertRaisesRegex(ValueError, "^Bash source mismatch$"):
+            reader.bash_pairs(*cases, read)
+
+    def test_compare_matches_only_changed_bash_inputs_and_rejects_stale_bytes(self):
+        """A missing unchanged source is immaterial. A stale changed source invalidates the report."""
+        parser = self.cached_parser()
+        old = self.root / "old"
+        old.mkdir()
+        (self.root / "fixed.sh").write_bytes(b"untouched\n")
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), "changes"]
+        for side, condition in (("before", b"x"), ("after", b"y")):
+            data = b'f() { test -f ' + condition + b' || fail "absent"; }\ng() { keep; }\n'
+            (self.root / "case.sh").write_bytes(data)
+            if side == "before":
+                (old / "case.sh").write_bytes(data)
+            scan = self.cli("case.sh", "fixed.sh", shfmt=parser)
+            self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+            (self.root / side).write_bytes(scan.stdout)
+            command.extend(["--" + side, side, hashlib.sha256(scan.stdout).hexdigest()])
+        command.extend(["--expect-changed", "case.sh", "--pair-sources", "old", "."])
+        matched = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((matched.returncode, matched.stderr), (0, b""))
+        self.assertEqual(json.loads(matched.stdout)["lexical"]["bash_sites"], {"case.sh": {
+            "pairs": [[2, 2]], "open_before": [0, 1], "open_after": [0, 1]}})
+        (old / "case.sh").write_bytes(b"stale PRIVATE_SENTINEL\n")
+        refused = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                         (65, b"", b"Error: cannot verify Bash source pair.\n"))
+
+    def test_index_keeps_a_quoted_carriage_return_on_its_shell_line(self):
+        """shfmt counts newlines, even when a quoted operand contains a raw CR."""
+        source = self.root / "quoted.sh"
+        source.write_bytes(b"printf 'a\rb'\nsecond_command\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        records = json.loads(scan.stdout)["files"][source.name]["records"]
+        self.assertEqual([s["callee"] for s in records["sites"]], [[1, 0, 1, 6], [2, 0, 2, 14]])
+        report = self.bash_lookup(scan.stdout, "second_command")
+        ref, = report["matches"]["second_command"]["possible_target"]
+        self.assertEqual(report["references"][str(ref)], [0, "sites", 1, 2])
+
+    def bash_lookup(self, receipt, name, *options, error=None):
+        """Exercise both real index operations, including refusal before any output."""
+        snapshot = self.root / "scan"
+        snapshot.write_bytes(receipt)
+        reader = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py")]
+        context = ["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
+                   hashlib.sha256(receipt).hexdigest()]
+        result = subprocess.run([*reader, "index", *context, "--baseline", str(snapshot)],
+                                cwd=self.root, capture_output=True, check=False, timeout=15)
+        if error is not None:
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (65, b"", error))
+            return None
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = self.root / "index"
+        index.write_bytes(result.stdout)
+        lookup = subprocess.run([*reader, "lookup", *context, "--index", str(index),
+                                 "--sha256", hashlib.sha256(result.stdout).hexdigest(),
+                                 *options, "--", name],
+                                cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual(lookup.returncode, 0, lookup.stderr)
+        return json.loads(lookup.stdout)
+
+    def test_bash_groups_partition_candidates_without_changing_their_references(self):
+        """Same spelling, different failure paths. A definition is not an invocation."""
+        source = self.root / "paths.sh"
+        source.write_bytes(
+            b"if x; then f() { fail a; }; fi\n"
+            b"[[ \xc3\xa9 ]] || fail b; (probe && fail c)\n"
+            b"fail d | fail e\n"
+            b"if fail f; then fail g; else fail h; fi\n"
+            b"case x in *) fail i ;; esac\n"
+            b"result=$(fail j)\n"
+            b"fail k 2>/dev/null &\n"
+            b"fail l || recover\n"
+            b"fail m; fail m\n"
+        )
+        (self.root / "other.py").write_bytes(b"fail('m')\n")
+        scan = self.cli(source.name, "other.py", shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        sites = json.loads(scan.stdout)["files"][source.name]["records"]["sites"]
+        plain = self.bash_lookup(scan.stdout, "fail")
+        grouped = self.bash_lookup(scan.stdout, "fail", "--bash-groups")
+        self.assertEqual(plain["references"], grouped["references"])
+        roles = grouped["matches"]["fail"]
+        refs = roles.pop("possible_target")
+        self.assertEqual(plain["matches"]["fail"], {"possible_target": refs})
+        self.assertEqual(len(refs), 15)
+        self.assertEqual(len(set(refs)), len(refs))
+        self.assert_bash_partition(sites, grouped["paths"].index(source.name),
+                                   grouped["references"], refs, roles)
+        guarded, = [s for s in sites if s["command"]["literal"] == "fail"
+                    and s["operands"][0]["literal"] == "b"]
+        self.assertEqual(guarded["flow"][1], [2, 0, 2, 8])
+
+    def assert_bash_partition(self, sites, file_pos, pointers, refs, roles):
+        """Check the indexed Bash subset and its partition against the original ordinals."""
+        expected = [[file_pos, "sites", i, s["span"][0]] for i, s in enumerate(sites)
+                    if s["command"]["literal"] == "fail"]
+        selected = [i for i in refs if pointers[str(i)][0] == file_pos]
+        self.assertCountEqual([pointers[str(i)] for i in selected], expected)
+        self.assertCountEqual([i for ids in roles.values() for i in ids], selected)
+        actual = [(sites[pointers[str(i)][2]]["operands"][0]["literal"], key)
+                  for key, ids in roles.items() for i in ids]
+        categories = {
+            "a": "bash:function:direct", "b": "bash:module:or-test",
+            "c": "bash:module:and-call:Subshell", "d": "bash:module:direct:pipe-left",
+            "e": "bash:module:direct:pipe-right", "f": "bash:module:direct:condition",
+            "g": "bash:module:Then", "h": "bash:module:Else", "i": "bash:module:case",
+            "j": "bash:module:direct:CmdSubst", "k": "bash:module:direct:Background:Redirs",
+            "l": "bash:module:direct:status-or", "m": "bash:module:direct",
+        }
+        self.assertCountEqual(actual, [*categories.items(), ("m", "bash:module:direct")])
+
+    def test_bash_flow_keeps_deferred_input_out_of_an_or_guard(self):
+        """A heredoc ending on a later line does not subsume the guarded call."""
+        source = self.root / "input.sh"
+        source.write_bytes(b"cat <<EOF || fail x\nbody\nEOF\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        records = json.loads(scan.stdout)["files"][source.name]["records"]
+        self.assertEqual(records["sites"][1]["flow"],
+                         ["or-call", [1, 10, 1, 12], ["operator-only"]])
+        here, = records["boundaries"]
+        self.assertEqual((here["kind"], here["body"][0]), ("heredoc", 2))
+
+    def test_bash_flow_follows_each_elif_condition(self):
+        """Later branches must point to the nearest probe."""
+        source = self.root / "elif.sh"
+        source.write_bytes(b"if one; then fail a; elif two; then fail b; "
+                           b"elif three; then fail c; else fail d; fi\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        sites = json.loads(scan.stdout)["files"][source.name]["records"]["sites"]
+        flags = [s["flow"][2] for s in sites if s["command"]["literal"] != "fail"]
+        # Reaching the third probe requires both earlier conditions to be false.
+        self.assertEqual(flags, [["condition"], ["condition"], ["condition", "nested"]])
+        branch = [s["flow"] for s in sites if s["command"]["literal"] == "fail"]
+        self.assertEqual([row[0] for row in branch], ["Then", "Then", "Then", "Else"])
+        self.assertEqual([row[1][1] for row in branch], [3, 26, 49, 49])
+        self.assertEqual([row[2] for row in branch], [[], ["nested"], ["nested"], ["nested"]])
+
+    def test_bash_groups_distinguish_legacy_from_malformed_flow(self):
+        """An absent field allows no inference. Invalid fields invalidate the receipt."""
+        source = self.root / "legacy.sh"
+        source.write_bytes(b"check || fail\n")
+        scan = self.cli(source.name, shfmt=self.cached_parser())
+        self.assertEqual((scan.returncode, scan.stderr), (0, b""))
+        data = json.loads(scan.stdout)
+        row = data["files"][source.name]
+        site = row["records"]["sites"][1]
+
+        def receipt():
+            payload = (source.name, "bash", row["source_sha256"], row["records"])
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+            row["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+            return json.dumps(data).encode("ascii")
+
+        del site["flow"]
+        result = self.bash_lookup(receipt(), "fail", "--bash-groups")
+        roles = result["matches"]["fail"]
+        self.assertEqual(roles["bash:module:unknown"], roles["possible_target"])
+        site["flow"] = ["or-call", site["span"], []]
+        self.bash_lookup(receipt(), "fail", error=b"Error: invalid Bash guard.\n")
+        site["flow"] = ["direct", None, ["Subshell", "Subshell"]]
+        self.bash_lookup(receipt(), "fail", error=b"Error: invalid Bash flow.\n")
 
     def test_pinned_cli_preserves_words_scopes_exits_and_boundaries(self):
         parser = self.cached_parser()
@@ -4187,6 +5065,22 @@ class BashSyntaxTests(unittest.TestCase):
         refused = self.cli("probe.sh", "z-broken.sh", shfmt=parser)
         self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
                          (65, b"", b"Error: cannot read or export contract inventory.\n"))
+
+    def test_command_path_option_preserves_exits_but_lookup_does_not(self):
+        """Only literal dispatch through the path option identifies an exit."""
+        source = (b"f() {\n  command -p -- return 7\n  command -pp exit 9\n"
+                  b"  command -p -p -- return 3\n  command -v return\n"
+                  b"  command -pV exit\n  command -p -- -v exit\n  command \"$mode\" exit\n}\n")
+        (self.root / "dispatch.sh").write_bytes(source)
+        result = self.cli("dispatch.sh", shfmt=self.cached_parser())
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        records = json.loads(result.stdout)["files"]["dispatch.sh"]["records"]
+        owner, = records["declarations"]
+        self.assertEqual(len(records["sites"]), 7)
+        self.assertEqual([b["kind"] for b in records["boundaries"]], ["dispatch"] * 7)
+        self.assertEqual([(e["owner"], e["kind"], e["span"][0]) for e in records["exits"]],
+                         [(owner["id"], "return", 2), (owner["id"], "exit", 3),
+                          (owner["id"], "return", 4)])
 
     def test_requires_the_pinned_executable_before_parsing(self):
         (self.root / "sample.sh").write_bytes(b":\n")
@@ -4264,6 +5158,198 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.root = Path(private.name)
         self.baseline = self.root / "previous.json"
 
+    def test_scan_selection_preserves_arguments_and_refuses_drift(self):
+        """Keep option-like names literal and distinguish two equal-size file sets."""
+        inventory = self.root / "inventory"
+        paths = ["z.sh", "README.md", "d/é data.rs", ".githooks/pre-push", "--help.py", "a.bash"]
+        tail = ["--", "--help.py", ".githooks/pre-push", "a.bash", "d/é data.rs", "z.sh"]
+        raw = ("\n".join(paths) + "\n").encode("utf-8")
+        inventory.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        options = ["--inventory", str(inventory), "--inventory-sha256"]
+        first = json.loads(self.index_command("selection", *options, digest))
+        expected = hashlib.sha256(
+            br'["--","--help.py",".githooks/pre-push","a.bash","d/\u00e9 data.rs","z.sh"]'
+        ).hexdigest()
+        self.assertEqual(first, {
+            "schema": 1, "evidence": "path-selection-only", "inventory_sha256": digest,
+            "argv_tail": tail, "sha256": expected,
+        })
+
+        reordered = ("\n".join(reversed(paths)) + "\n").encode("utf-8")
+        inventory.write_bytes(reordered)
+        self.index_command("selection", *options, digest, error=b"inventory digest mismatch")
+        updated = hashlib.sha256(reordered).hexdigest()
+        same = self.index_command("selection", *options, updated, "--expect", expected)
+        self.assertEqual(json.loads(same), dict(first, inventory_sha256=updated))
+
+        for content, diagnostic in (
+            (raw.replace(b"z.sh", b"x.sh"), b"scan selection changed"),
+            (raw + b"extra.py\n", b"scan selection changed"),
+            (raw.removeprefix(b"z.sh\n"), b"scan selection changed"),
+            (raw + b"z.sh\n", b"duplicate inventory path"),
+            (raw[:-1], b"incomplete or quoted inventory"),
+            (raw + b"\xff.py\n", b"cannot read or export contract inventory"),
+            (raw + b"\n", b"repository-relative paths"),
+            (b"".join(f"{n}.py\n".encode() for n in range(257)), b"distinct repository paths"),
+            (raw + b'"quoted.py"\n', b"incomplete or quoted inventory"),
+            (raw + b"bad\tname.py\n", b"incomplete or quoted inventory"),
+            (raw + b"../elsewhere.py\n", b"repository-relative paths"),
+            (b"README.md\n", b"distinct repository paths"),
+        ):
+            with self.subTest(diagnostic=diagnostic, inventory=content):
+                inventory.write_bytes(content)
+                actual = hashlib.sha256(content).hexdigest()
+                self.index_command("selection", *options, actual, "--expect", expected,
+                                   error=diagnostic)
+
+    def test_selected_paths_reach_the_real_scanner_without_resplitting(self):
+        """Limit selected sources, independently of the size of the file list."""
+        paths = ["--help.py", "d/é data.py"]
+        (self.root / "d").mkdir()
+        for name in paths:
+            (self.root / name).write_bytes(b"def f(): return 1\n")
+        inventory = self.root / "inventory"
+        raw = "".join(f"{n}.txt\n" for n in range(256)) + "\n".join(paths) + "\n"
+        data = raw.encode("utf-8")
+        inventory.write_bytes(data)
+        receipt = self.index_command("selection", "--inventory", str(inventory),
+                                     "--inventory-sha256", hashlib.sha256(data).hexdigest())
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"),
+                   "scan", "--details", *json.loads(receipt)["argv_tail"]]
+        result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual(sorted(json.loads(result.stdout)["files"]), paths)
+
+    def test_tool_inventory_detects_missing_or_changed_commands_without_running_them(self):
+        """Check command identity and discovery independently of any installed tools."""
+        names = (
+            "python3", "ruff", "ty", "pylint", "bandit", "vulture", "radon", "pytest",
+            "coverage", "pip-audit", "bash", "shfmt", "shellcheck", "actionlint", "jq",
+            "cargo", "rustc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver", "review-rust",
+        )
+        directory = self.root / "private-path-canary"
+        directory.mkdir()
+        for name in names:
+            path = directory / name
+            path.write_bytes(b"#!/bin/sh\n: > invoked\n")
+            path.chmod(0o700)
+
+        def probe(*args, expected=0, search=str(directory)):
+            reader = PROJECT / "scripts/review-index.py"
+            command = [sys.executable, "-IB", str(reader), "tools", *args]
+            result = subprocess.run(command, cwd=self.root, env=dict(os.environ, PATH=search),
+                                    capture_output=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, expected)
+            self.assertFalse((self.root / "invoked").exists())
+            self.assertNotIn(b"private-path-canary", result.stdout + result.stderr)
+            return result
+
+        first = probe()
+        self.assertEqual(first.stderr, b"")
+        report = json.loads(first.stdout)
+        digest = report["sha256"]
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(report, {"schema": 1, "total": len(names), "unavailable": [],
+                                  "sha256": digest, "matches": None})
+        self.assertEqual(json.loads(probe("--expect", digest).stdout), dict(report, matches=True))
+
+        def expect_drift():
+            changed = json.loads(probe("--expect", digest, expected=65).stdout)
+            self.assertIs(changed["matches"], False)
+            self.assertRegex(changed["sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotEqual(changed["sha256"], digest)
+            self.assertEqual(changed["unavailable"], [])
+
+        original = directory / "ty"
+        original.rename(directory / "copy")
+        original.symlink_to("copy")
+        expect_drift()
+        original.unlink()
+        (directory / "copy").rename(original)
+        original.write_bytes(b"#!/bin/sh\n: > invoked\n# replacement\n")
+        expect_drift()
+        (directory / "pylint").unlink()
+        (directory / "shfmt").chmod(0o600)
+        missing = dict(report, unavailable=["pylint", "shfmt"], sha256=None)
+        self.assertEqual(json.loads(probe(expected=65).stdout), missing)
+        self.assertEqual(json.loads(probe("--expect", digest, expected=65).stdout),
+                         dict(missing, matches=False))
+        invalid = probe("--expect", "z" * 64, expected=65)
+        self.assertEqual((invalid.stdout, invalid.stderr),
+                         (b"", b"Error: invalid tool inventory digest.\n"))
+        for search in ("", ".:" + str(directory), str(directory) + ":"):
+            refused = probe(expected=65, search=search)
+            self.assertEqual((refused.stdout, refused.stderr),
+                             (b"", b"Error: audit tools require an absolute search path.\n"))
+
+    def test_complexity_requires_the_optional_isolated_tool(self):
+        source = self.root / "radon.py"
+        source.write_bytes(b"raise RuntimeError('source was executed')\n")
+        # Both errors return 65. Keep the environment and import path restricted
+        # even in the control where the isolated interpreter flag is absent.
+        for flags, reason in (("-EPSB", b"isolated Python (-I)"), ("-ISB", b"a compatible Radon environment")):
+            with self.subTest(flags=flags):
+                command = [sys.executable, flags, str(PROJECT / "scripts/review-contracts.py"), "scan",
+                           "--python-complexity", "--", source.name]
+                result = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual((result.returncode, result.stdout), (65, b""))
+                self.assertEqual(result.stderr, b"Error: Python complexity requires " + reason + b".\n")
+
+    def test_complexity_covers_nested_methods_and_invalidates_only_matching_scores(self):
+        from types import SimpleNamespace
+
+        spec = importlib.util.spec_from_file_location("review_contracts", PROJECT / "scripts/review-contracts.py")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        source = self.root / "case.py"
+        source.write_bytes(b"def outer():\n    class Local:\n        async def run(self): pass\n"
+                           b"    return lambda: Local\nraise RuntimeError('never import')\n")
+        args = SimpleNamespace(files=[source.name], python_complexity=True, details=True,
+                               baseline=None, baseline_sha256=None)
+        measured = []
+
+        def score(node):
+            measured.append(node.name)
+            return {"outer": 2, "run": 5}[node.name]
+
+        with contextlib.chdir(self.root), patch.object(reader, "radon_backend", return_value=(["v1"], score)):
+            first = reader.scan_selection(args)
+            self.assertEqual(measured, ["outer", "run"])
+            self.assertEqual(first["python_complexity"][source.name],
+                             {"measured": 2, "peak": "run@3:8", "maximum": 5})
+            entries = first["files"][source.name]["records"]["declarations"]
+            self.assertEqual([d.get("cyclomatic") for d in entries], [2, None, 5, None])
+            self.baseline.write_bytes(json.dumps(first).encode("ascii"))
+            args.baseline = self.baseline
+            args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+            measured.clear()
+            warm = reader.scan_selection(args)
+            self.assertEqual((warm["reused"], warm["files"], measured), (1, first["files"], []))
+            with patch.object(reader, "radon_backend", return_value=(["v2"], score)):
+                self.assertEqual(reader.scan_selection(args)["reused"], 0)
+            self.assertEqual(measured, ["outer", "run"])
+            args.python_complexity = False
+            plain = reader.scan_selection(args)
+            self.assertEqual(plain["reused"], 0)
+            self.assertNotIn("python_complexity", plain)
+            self.assertFalse(any("cyclomatic" in d for d in plain["files"][source.name]["records"]["declarations"]))
+            args.python_complexity = True
+            for value in (True, 0, None):
+                with self.subTest(score=value):
+                    damaged = copy.deepcopy(first)
+                    row = damaged["files"][source.name]
+                    method = row["records"]["declarations"][2]
+                    if value is None:
+                        del method["cyclomatic"]
+                    else:
+                        method["cyclomatic"] = value
+                    row["records_sha256"] = reader.syntax_digest(source.name, row)
+                    self.baseline.write_bytes(json.dumps(damaged).encode("ascii"))
+                    args.baseline_sha256 = hashlib.sha256(self.baseline.read_bytes()).hexdigest()
+                    with self.assertRaisesRegex(reader.RegisterError, "Python complexity"):
+                        reader.scan_selection(args)
+
     def scan(self, checkout, *files, baseline=False, details=True, expected_error=None):
         command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan"]
         if baseline:
@@ -4278,6 +5364,467 @@ class IncrementalSyntaxTests(unittest.TestCase):
             return None
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         return json.loads(result.stdout)
+
+    def index_command(self, action, *options, error=None):
+        """Use the real CLI and require refusal before any bytes reach stdout."""
+        command = [sys.executable, "-IB", str(PROJECT / "scripts/review-index.py"), action]
+        if action in ("index", "lookup"):
+            command.extend(["--commit", HEAD, "--tree", TREE, "--baseline-sha256",
+                            hashlib.sha256(self.baseline.read_bytes()).hexdigest()])
+        if action == "index":
+            command.extend(["--baseline", str(self.baseline)])
+        result = subprocess.run([*command, *options], cwd=self.root, capture_output=True,
+                                check=False, timeout=15)
+        if error is not None:
+            self.assertEqual((result.returncode, result.stdout), (65, b""))
+            self.assertIn(error, result.stderr)
+            return None
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        return result.stdout
+
+    def test_index_preserves_homonyms_exit_owners_and_private_note_pointers(self):
+        """Retrieve the same occurrences by file, callee and lexical owner without merging names."""
+        source = self.root / "a.py"
+        source.write_bytes("class A:\r\n    def été(self):\r\n        return (self\r\n"
+                           "                .été())\r\nA().été()\r\n".encode("utf-8"))
+        (self.root / "b.py").write_bytes("def été(): raise ValueError()\n".encode("utf-8"))
+        scan = self.scan(self.root, "b.py", "a.py")
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        note = {"file": "a.py", "line": 2, "commit": HEAD, "tree": TREE,
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "id": "prior-1", "name": "été", "comments": "never export this"}
+        data = (json.dumps(note) + "\n").encode("ascii")
+        ledger = self.root / "notes"
+        ledger.write_bytes(data)
+        notes = ("--notes", str(ledger), hashlib.sha256(data).hexdigest())
+        image = self.index_command("index", *notes)
+        path = self.root / "map"
+        path.write_bytes(image)
+        args = ("--index", str(path), "--sha256", hashlib.sha256(image).hexdigest())
+        output = self.index_command("lookup", *args, *notes, "--",
+                                    "été", "prior-1", "a.py", "b.py", "absent", "@unowned")
+        self.assertNotIn(b"never export this", output)
+        report = json.loads(output)
+        self.assertEqual(report["evidence"], "lookup-only")
+        self.assertEqual(report["paths"], ["a.py", "b.py"])
+        matches, refs = report["matches"], report["references"]
+        self.assertEqual(matches["absent"], {})
+        self.assertEqual(matches["prior-1"]["note"], matches["été"]["note"])
+        self.assertEqual(len(matches["prior-1"]["note"]), 1)
+        self.assertEqual(refs[str(matches["prior-1"]["note"][0])], [0, "notes:0", 0, 2])
+        self.assertEqual(len(matches["été"]["declaration"]), 2)
+        self.assertCountEqual([refs[str(i)][3] for i in matches["été"]["possible_target"]], [3, 5])
+        self.assertCountEqual([refs[str(i)][1] for i in matches["été"]["owned"]],
+                              ["exits", "exits", "sites", "sites"])
+        self.assertEqual(len(matches["@unowned"]["owned"]), 2)
+        self.assert_index_inventory(scan, report)
+        self.index_command("lookup", *args, "été", error=b"index context mismatch")
+        self.index_command("lookup", *args, *notes, "été", "été", error=b"distinct nonempty")
+        ledger.write_bytes(data + b"\n")
+        self.index_command("lookup", *args, *notes, "été", error=b"note digest mismatch")
+        ledger.write_bytes(data)
+        path.write_bytes(image[:-1])
+        self.index_command("lookup", *args, *notes, "été", error=b"index digest mismatch")
+        path.write_bytes(image)
+        source.write_bytes(source.read_bytes().replace(b"self", b"else"))
+        self.index_command("lookup", *args, *notes, "été", error=b"stale index source")
+        self.index_command("index", *notes, error=b"stale index source")
+
+    def assert_index_inventory(self, scan, report):
+        """Check both directions including the single note on the first source."""
+        matches, refs = report["matches"], report["references"]
+        all_refs = []
+        for pos, name in enumerate(report["paths"]):
+            expected = [[pos, part, index, row["span"][0]]
+                        for part in ("declarations", "sites", "exits", "boundaries")
+                        for index, row in enumerate(scan["files"][name]["records"][part])]
+            if pos == 0:
+                expected.append([0, "notes:0", 0, 2])
+            self.assertCountEqual([refs[str(i)] for i in matches[name]["file"]], expected)
+            all_refs.extend(matches[name]["file"])
+        self.assertCountEqual(list(map(int, refs)), all_refs)
+
+    def test_index_rejects_late_invalid_note_without_partial_image(self):
+        """One valid row must never hide a bad final ID, location or source."""
+        source = self.root / "note.py"
+        source.write_bytes(b"def f(): pass\n")
+        scan = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        ledger = self.root / "notes"
+        note = {"id": "first", "file": source.name, "line": 1, "commit": HEAD, "tree": TREE,
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        for fields, error in (
+                ({"id": "first"}, b"duplicate note identity"), ({"line": 2}, b"note source line"),
+                ({"line": True}, b"note source line"), ({"commit": BASE}, b"note source identity"),
+                ({"sha256": "0" * 64}, b"note source identity"), ({"owner": 42}, b"note label")):
+            with self.subTest(fields=fields):
+                last = {**note, "id": "last", **fields}
+                data = (json.dumps(note) + "\n" + json.dumps(last)).encode("ascii")
+                ledger.write_bytes(data)
+                digest = hashlib.sha256(data).hexdigest()
+                self.index_command("index", "--notes", str(ledger), digest, error=error)
+        for tail, error in ((b'{"id":"a","id":"b"}', b"duplicate key"),
+                            (b'{"value":NaN}', b"invalid numeric value"),
+                            (b'{"id":', b"cannot read or export")):
+            with self.subTest(tail=tail):
+                data = json.dumps(note).encode("ascii") + b"\n" + tail
+                ledger.write_bytes(data)
+                digest = hashlib.sha256(data).hexdigest()
+                self.index_command("index", "--notes", str(ledger), digest, error=error)
+
+    def test_index_keeps_python_dynamic_boundaries_with_the_lexical_caller(self):
+        """An indirect invocation and the lookup that supplies it belong to the method."""
+        path = self.root / "dispatch.py"
+        path.write_bytes("def caller(obj, key): return getattr(obj, key)()\r".encode("utf-8-sig"))
+        scan = self.scan(self.root, path.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        report = json.loads(self.index_command(
+            "lookup", "--index", str(index), "--sha256", hashlib.sha256(image).hexdigest(),
+            "--", "caller", "getattr", "@indirect", "@unowned",
+        ))
+        owned = report["matches"]["caller"]["owned"]
+        self.assertCountEqual([report["references"][str(i)][1] for i in owned],
+                              ["sites", "sites", "exits", "boundaries"])
+        self.assertEqual(len(report["matches"]["getattr"].get("possible_target", [])), 1)
+        self.assertEqual(len(report["matches"]["@indirect"]["possible_target"]), 1)
+        self.assertEqual(report["matches"]["@unowned"], {})
+
+    def load_reader(self):
+        """Load the tracked reader for focused tests without modifying the search path."""
+        spec = importlib.util.spec_from_file_location(
+            "reader", PROJECT / "scripts/review-index.py",
+        )
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the review reader")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        return reader
+
+    def test_index_build_refuses_lost_or_aliased_site_lookups(self):
+        """A missing duplicate must fail even when both calls occupy the same source line."""
+        source = self.root / "a.py"
+        source.write_bytes(b"def f(): g(); g()\n")
+        scan = self.scan(self.root, source.name)
+        data = json.dumps(scan).encode("ascii")
+        self.baseline.write_bytes(data)
+        reader = self.load_reader()
+        digest = hashlib.sha256(data).hexdigest()
+        args = Namespace(baseline=self.baseline, baseline_sha256=digest,
+                         commit=HEAD, tree=TREE, notes=[])
+        lookup = reader.lookup_groups
+        with contextlib.chdir(self.root):
+            self.assertTrue(reader.build_index(args))
+            for label, role, reason in (
+                ("a.py", "file", "incomplete file site lookup"),
+                ("a.py", "alias", "misdirected file site lookup"),
+                ("f", "owned", "inconsistent site label lookup"),
+                ("g", "possible_target", "inconsistent site label lookup"),
+            ):
+                with self.subTest(role=role):
+                    self.check_missing_site(reader, args, lookup, (label, role, reason))
+
+    def check_missing_site(self, reader, args, lookup, case):
+        """Corrupt one real lookup result and require that exact observation to be rejected."""
+        label, role, reason = case
+        hits = []
+
+        def damage(*params):
+            groups, refs = lookup(*params)
+            if label in groups:
+                group = groups[label]["file" if role == "alias" else role]
+                calls = [key for key in group if refs[key][1] == "sites"]
+                self.assertEqual(len(calls), 2)
+                if role == "alias":
+                    group[group.index(calls[1])] = calls[0]
+                else:
+                    group.remove(calls[1])
+                hits.append(label)
+            return groups, refs
+
+        with (patch.object(reader, "lookup_groups", side_effect=damage),
+              self.assertRaises(reader.contracts.RegisterError) as caught):
+            reader.build_index(args)
+        self.assertEqual((hits, str(caught.exception)), ([label], reason))
+
+    def test_lookup_respects_shell_paths_and_rust_generic_calls(self):
+        """A shell path has no method suffix. A Rust type argument can hide a callee."""
+        reader = self.load_reader()
+        for word, literal, expected in ((b"./task.sh", "./task.sh", {"./task.sh"}),
+                                        (b'"$tool"', None, {"@indirect"})):
+            with self.subTest(word=word):
+                site = {"callee": [1, 0, 1, len(word)], "command": {
+                    "kind": "literal" if literal else "unresolved", "literal": literal}}
+                self.assertEqual(reader.index_labels("bash", [word], site), expected)
+        for spelling, expected in (
+                ("module::checked::<Row>", "checked"),
+                ("confirm_leaf_member::<()>", "confirm_leaf_member"),
+                ("Vec::<T>::new", "new")):
+            with self.subTest(spelling=spelling):
+                site = {"callee": [1, 0, 1, len(spelling)]}
+                self.assertEqual(reader.index_labels("rust", [spelling.encode("ascii")], site),
+                                 {spelling, expected, "@indirect"})
+
+    def test_reader_change_reopens_index_without_reparsing_sources(self):
+        """A reader-only edit must invalidate pointers while preserving the original scan."""
+        source = self.root / "t.py"
+        source.write_bytes(b"def f(): return 1\n")
+        scan = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        tools = self.root / "tools"
+        tools.mkdir()
+        reader = tools / "review-index.py"
+        driver = tools / "review-contracts.py"
+        for path in (reader, driver):
+            shutil.copyfile(PROJECT / "scripts" / path.name, path)
+        (self.root / driver.name).write_bytes(b"raise RuntimeError('wrong driver')\n")
+        command = [sys.executable, "-IB", str(reader), "lookup", "--index", str(index),
+                   "--sha256", hashlib.sha256(image).hexdigest(), "--commit", HEAD, "--tree", TREE,
+                   "--baseline-sha256", hashlib.sha256(self.baseline.read_bytes()).hexdigest(),
+                   "--", "f"]
+        before = subprocess.run(
+            command, cwd=self.root, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(len(json.loads(before.stdout)["matches"]["f"]["declaration"]), 1)
+        with reader.open("ab") as stream:
+            stream.write(b"\n# Reader revision\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (65, b""))
+        self.assertIn(b"index context mismatch", after.stderr)
+        resumed = subprocess.run(
+            [sys.executable, "-IB", str(driver), "scan", "--details", "--baseline",
+             str(self.baseline), "--baseline-sha256",
+             hashlib.sha256(self.baseline.read_bytes()).hexdigest(), "--", source.name],
+            cwd=self.root, capture_output=True, check=False, timeout=15,
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        reused = json.loads(resumed.stdout)
+        self.assertEqual((reused["parsed"], reused["reused"]), (0, 1))
+        self.assertEqual(reused["files"], scan["files"])
+        shutil.copyfile(PROJECT / "scripts" / reader.name, reader)
+        with driver.open("ab") as stream:
+            stream.write(b"\n# Collector revision\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (65, b""))
+        self.assertIn(b"index context mismatch", after.stderr)
+        driver.write_bytes(b"# No collector interfaces\n")
+        after = subprocess.run(command, cwd=self.root, capture_output=True, check=False, timeout=15)
+        self.assertEqual((after.returncode, after.stdout), (1, b""))
+        self.assertEqual(after.stderr, b"Error: cannot load the reviewed contract driver.\n")
+
+    def dependency_case(self):
+        """Bind two homonyms, a caller and an unrecorded unit to separate ordinals."""
+        files = {
+            "a.py": b"def f(): helper()\ndef sibling(): pass\ndef pending(): pass\n",
+            "b.py": b"def f(): invoke()\n",
+            "c.py": b"import b\ndef consumer(): b.f()\n",
+            "helper.py": b"def helper(): return 1\n",
+        }
+        for name, content in files.items():
+            (self.root / name).write_bytes(content)
+        scan = self.scan(self.root, *files)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+
+        def note(name, ordinal, line, *dependencies):
+            item = scan["files"][name]["records"]["declarations"][ordinal]
+            self.assertEqual(item["span"][0], line)
+            return {"id": name + str(ordinal), "file": name, "line": line,
+                    "commit": HEAD, "tree": TREE, "unit": item["id"],
+                    "sha256": hashlib.sha256(files[name]).hexdigest(),
+                    "dependencies": {k: hashlib.sha256(files[k]).hexdigest() for k in dependencies}}
+
+        notes = [note("a.py", 0, 1, "helper.py"), note("a.py", 1, 2),
+                 note("b.py", 0, 1, "a.py"), note("c.py", 0, 2)]
+        return scan, notes
+
+    def compare_dependencies(self, current, notes, *, error=None):
+        """Supply independently hashed baseline notes to the actual reader."""
+        data = b"".join(json.dumps(item).encode("ascii") + b"\n" for item in notes)
+        ledger = self.root / "deps.jsonl"
+        ledger.write_bytes(data)
+        options = ("--dependencies", str(ledger), hashlib.sha256(data).hexdigest(),
+                   "--base-commit", HEAD, "--base-tree", TREE)
+        return self.compare_receipts(current, options=options, error=error)
+
+    def test_dependency_maps_reopen_changes_removals_and_mixed_edges(self):
+        """An injected helper affects only its recorded caller and downstream dependencies."""
+        scan, notes = self.dependency_case()
+        clean = self.compare_dependencies(scan, notes)["declaration_impact"]
+        self.assertEqual(clean["by_file"]["a.py"], {
+            "same_recorded_inputs": [[0, 2]], "unmapped": [[2, 3]],
+        })
+        self.assertEqual(clean["semantic_credit"], "none")
+        helper = self.root / "helper.py"
+        helper.write_bytes(b"def helper(): return 2\n")
+        for keep in (True, False):
+            with self.subTest(dependency_present=keep):
+                files = [k for k in scan["files"] if keep or k != helper.name]
+                new = self.scan(self.root, *files)
+                comparison = self.compare_dependencies(new, notes)
+                self.assertEqual(set(comparison["changes"]), {"helper.py"})
+                self.assertEqual(comparison["changes"]["helper.py"]["reopen"],
+                                 ["source_sha256" if keep else "removed"])
+                self.assertEqual(comparison["review"]["possible_static_importers"], [])
+                report = comparison["declaration_impact"]
+                self.assertEqual(report["by_file"], {
+                    "a.py": {"reopen": [[0, 1]], "same_recorded_inputs": [[1, 2]],
+                             "unmapped": [[2, 3]]},
+                    "b.py": {"reopen": [[0, 1]]}, "c.py": {"reopen": [[0, 1]]},
+                    "helper.py": {"retire_before": 1, "inspect_after": int(keep)},
+                })
+                self.assertEqual(report["possible_importers"], ["c.py"])
+        (self.root / "c.py").write_bytes(b"import b\ndef renamed(): b.f()\n")
+        changed = self.scan(self.root, *scan["files"])
+        report = self.compare_dependencies(changed, notes)["declaration_impact"]
+        self.assertEqual(report["possible_importers"], [])
+        self.assertEqual(report["by_file"]["c.py"], {"retire_before": 1, "inspect_after": 1})
+
+    def test_dependency_notes_reject_stale_or_ambiguous_evidence(self):
+        """An invalid final unit must invalidate the entire result."""
+        scan, notes = self.dependency_case()
+        for fields, reason in (
+                ({"unit": "unknown"}, b"dependency unit"),
+                ({"owner": ""}, b"invalid note label"),
+                ({"line": 2}, b"dependency unit"),
+                ({"commit": BASE}, b"note source identity"),
+                ({"dependencies": None}, b"dependency source identity"),
+                ({"dependencies": {"helper.py": "0" * 64}}, b"dependency source identity"),
+                ({"dependencies": {"absent": None}}, b"dependency source identity")):
+            with self.subTest(fields=fields):
+                self.compare_dependencies(scan, [*notes[1:], {**notes[0], **fields}], error=reason)
+        self.compare_dependencies(scan, [*notes, {**notes[0], "id": "copy"}],
+                                  error=b"duplicate dependency unit")
+
+    def test_change_ranges_count_duplicates_and_keep_reordering_visible(self):
+        """Replacements must not cancel an independent change of order."""
+        reader = self.load_reader()
+        for before, after, expected in (
+                ([], [], {}),
+                ([], ["a", "b"], {"before": [], "after": [[0, 2]]}),
+                (["a"], [], {"before": [[0, 1]], "after": []}),
+                (["a", "a"], ["a"], {"before": [[0, 1]], "after": []}),
+                (["a", "b"], ["b", "a"], {"order_changed": True}),
+                (["a", "b", "c"], ["b", "d", "a"],
+                 {"before": [[2, 3]], "after": [[1, 2]], "order_changed": True}),
+                (["a", "b", "c"], ["x", "b", "y"],
+                 {"before": [[0, 1], [2, 3]], "after": [[0, 1], [2, 3]]}),
+                (["a", "b", "a"], ["a", "b"],
+                 {"before": [[0, 1]], "after": [], "order_changed": True}),
+                ([{"a": 1, "b": 2}], [{"b": 2, "a": 1}], {}),
+                ([{"literal": True}], [{"literal": 1}], {"before": [[0, 1]], "after": [[0, 1]]})):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(reader.record_delta(before, after), expected)
+
+    def test_lexical_partition_refuses_aliases_or_missing_ordinals_on_either_side(self):
+        """Do not credit a matching total that has lost an occurrence."""
+        reader = self.load_reader()
+        for pair in ([1, 0], [0, 1], [False, 0], [0, 2]):
+            with self.subTest(pair=pair), self.assertRaisesRegex(
+                    reader.contracts.RegisterError, "^inconsistent lexical partition$"):
+                reader.check_partition({"pairs": [pair], "open_before": [1], "open_after": [1]},
+                                       ["a", "b"], ["a", "b"])
+        with self.assertRaisesRegex(reader.contracts.RegisterError, "^inconsistent lexical partition$"):
+            reader.check_partition({"pairs": [], "open_before": [], "open_after": []}, [], ["new"])
+        reader.check_partition({"pairs": [[1, 0]], "open_before": [0], "open_after": []},
+                               ["a", "b"], ["b"])
+
+    def test_compare_checks_exact_changes_and_preserves_lexical_owners(self):
+        """Pair by owner. An equal number of changed files is insufficient."""
+        path = self.root / "a.py"
+        path.write_bytes(b"class A:\n    def run(self): pass\n")
+        other = "tests/nested/b.py"
+        (self.root / other).parent.mkdir(parents=True)
+        (self.root / other).write_bytes(b"def f(): return run()\n")
+        before = self.scan(self.root, path.name, other)
+        self.baseline.write_bytes(json.dumps(before).encode())
+        path.write_bytes(b"class B:\n    def run(self): pass\n" + path.read_bytes())
+        current = self.scan(self.root, path.name, other)
+        plain = self.compare_receipts(current)
+        self.assertNotIn("lexical", plain)
+        (self.root / "review-evidence.py").write_bytes(b"raise RuntimeError('wrong helper')\n")
+        options = ("--expect-changed", path.name, "--pair-sources", ".", ".")
+        combined = self.compare_receipts(current, options=options)
+        pairs = combined.pop("lexical")
+        self.assertEqual(combined, plain)
+        self.assertEqual(pairs["matcher_sha256"], hashlib.sha256(
+            (PROJECT / "scripts/review-evidence.py").read_bytes()).hexdigest())
+        self.assertEqual(pairs["declarations"], {"a.py": {
+            "pairs": [[0, 2], [1, 3]], "open_before": [], "open_after": [0, 1]}})
+        self.assertEqual(pairs["bash_sites"], {})
+        for side, expected in (("before", 2), ("after", 4)):
+            self.assertEqual(pairs["counts"][side], {
+                ".": {"files": 1, "declarations": expected, "sites": 0, "exits": 0, "boundaries": 0},
+                "tests": {"files": 1, "declarations": 1, "sites": 1, "exits": 1, "boundaries": 0},
+            })
+        for names in ((other,), ("a.py", "a.py"), ("a.py", other)):
+            with self.subTest(names=names):
+                self.compare_receipts(current, options=[f"--expect-changed={n}" for n in names],
+                                      error=b"changed selection differs")
+        link = self.root / "alias"
+        link.symlink_to(self.root, target_is_directory=True)
+        self.compare_receipts(current, options=("--pair-sources", "alias", "."),
+                              error=b"physical comparison directories")
+
+    def test_changes_reopen_even_when_spans_match_and_reject_conflicts(self):
+        """An argument can change without altering a single syntax coordinate."""
+        source = self.root / "case.py"
+        source.write_bytes(b"f(1)\n")
+        original = self.scan(self.root, source.name)
+        self.baseline.write_bytes(json.dumps(original).encode("utf-8"))
+        source.write_bytes(b"f(2)\n")
+        updated = self.scan(self.root, source.name)
+        report = self.compare_receipts(updated)
+        self.assertEqual(report["changes"],
+                         {"case.py": {"reopen": ["source_sha256"], "sections": {}}})
+        self.assertEqual(report["identical_inputs"], 0)
+
+        old = original["files"][source.name]
+        updated = copy.deepcopy(original)
+        row = updated["files"][source.name]
+        row["collector_sha256"] = "0" * 64
+        report = self.compare_receipts(updated)
+        self.assertEqual(report["changes"],
+                         {"case.py": {"reopen": ["collector_sha256"], "sections": {}}})
+
+        source.write_bytes(b"f(20)\n")
+        wider = self.scan(self.root, source.name)
+        changed = wider["files"][source.name]
+        changed["source_sha256"] = old["source_sha256"]
+        payload = (source.name, "python", old["source_sha256"], changed["records"])
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+        changed["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+        self.compare_receipts(wider, error=b"conflicting scans for identical inputs")
+        self.compare_receipts(updated, override="0" * 64, error=b"baseline digest mismatch")
+        updated["files"]["z.py"] = {}
+        self.compare_receipts(updated, error=b"invalid snapshot language")
+
+    def compare_receipts(self, current, *, options=(), override=None, error=None):
+        """Preserve both scan inputs until the disposable checkout is cleaned up."""
+        after = self.root / "current.json"
+        data = json.dumps(current).encode("utf-8")
+        after.write_bytes(data)
+        previous = self.baseline.read_bytes()
+        before_digest = hashlib.sha256(previous).hexdigest()
+        after_digest = hashlib.sha256(data).hexdigest()
+        result = self.index_command(
+            "changes", "--before", str(self.baseline), before_digest,
+            "--after", str(after), override or after_digest,
+            *options, error=error,
+        )
+        if error is not None:
+            return None
+        report = json.loads(result)
+        self.assertEqual(report["before"], before_digest)
+        self.assertEqual(report["after"], after_digest)
+        self.assertEqual(report["files_before"], len(json.loads(previous)["files"]))
+        self.assertEqual(report["files_after"], len(current["files"]))
+        return report
 
     def test_two_source_trees_incremental_matches_full_and_reopens_dependencies(self):
         first = self.root / "first"
@@ -4311,6 +5858,48 @@ class IncrementalSyntaxTests(unittest.TestCase):
         self.assertEqual([x["kind"] for x in delta["files"]["helper.py"]["records"]["exits"]],
                          ["Raise", "Return"])
         self.assertEqual(delta["files"]["wrapper.py"]["records"]["sites"][0]["operands"], [])
+        # A cold run has no prior review context. Recompute the transitive
+        # importers from the two receipts, independently of its review field.
+        report = self.compare_receipts(cold)
+        self.assertEqual(report["evidence"], "syntax-delta-only")
+        self.assertEqual(report["review"], delta["review"])
+        self.assertEqual(report["identical_inputs"], 2)
+        self.assertEqual(report["changes"]["old.py"]["reopen"], ["removed"])
+        self.assertEqual(report["changes"]["renamed.py"]["reopen"], ["added"])
+        exits = report["changes"]["helper.py"]["sections"]["exits"]
+        self.assertEqual(exits, {"before": [[0, 1]], "after": [[0, 2]]})
+        self.assertEqual(self.compare_receipts(warm)["changes"], {})
+        reduced = self.scan(first, "entry.py", "wrapper.py", "old.py", baseline=True)
+        report = self.compare_receipts(reduced)
+        self.assertEqual(report["review"]["removed_from_selection"], ["helper.py"])
+        self.assertEqual(report["review"]["possible_static_importers"], ["entry.py", "wrapper.py"])
+
+    def test_reuse_rejects_bad_call_geometry_even_with_consistent_digests(self):
+        """A syntactically valid range can belong to a different invocation."""
+        (self.root / "sample.py").write_bytes(b"f(x,y)\ng(z)\n")
+        scan = self.scan(self.root, "sample.py")
+        for field, reason in (
+                ("callee", b"callee outside syntax call"),
+                ("order", b"invalid syntax operand order or range"),
+                ("extent", b"invalid syntax operand order or range"),
+                ("receiver", b"unexpected syntax receiver")):
+            with self.subTest(field=field):
+                damaged = copy.deepcopy(scan)
+                row = damaged["files"]["sample.py"]
+                first, second = row["records"]["sites"]
+                if field == "callee":
+                    first["callee"] = second["callee"]
+                elif field == "order":
+                    first["operands"].reverse()
+                elif field == "extent":
+                    first["operands"][1]["span"] = second["operands"][0]["span"]
+                else:
+                    first["receiver"] = first["callee"]
+                payload = ("sample.py", "python", row["source_sha256"], row["records"])
+                encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+                row["records_sha256"] = hashlib.sha256(encoded).hexdigest()
+                self.baseline.write_bytes(json.dumps(damaged).encode("utf-8"))
+                self.scan(self.root, "sample.py", baseline=True, expected_error=reason)
 
     def test_refuses_summary_old_schema_and_incomplete_snapshots(self):
         (self.root / "empty.py").write_bytes(b"")
@@ -4448,6 +6037,52 @@ class RustSyntaxTests(unittest.TestCase):
                     invoked.assert_called_once()
                     os.fstat(fd)
 
+    def review_module(self, name):
+        """Load the selected tracked reader for direct protocol checks."""
+        spec = importlib.util.spec_from_file_location(name, PROJECT / "scripts" / (name + ".py"))
+        if spec is None or spec.loader is None:
+            self.fail("Cannot load the review tool")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        return reader
+
+    def test_receiver_must_precede_the_method_in_both_protocols(self):
+        """Use x.f() with a real, overlapping or trailing receiver."""
+        backend = self.review_module("review-rust")
+        reader = self.review_module("review-contracts")
+        for start in (0, 2, 3):
+            with self.subTest(start=start):
+                line = f"C\t-\tMethodCall\t0:5\t2:3\t{start}:{start + 1}\t"
+                with patch.object(backend, "read_report", return_value=[line]) as report:
+                    if start:
+                        with self.assertRaisesRegex(ValueError, "invalid Rust receiver order"):
+                            backend.scan_rust(b"x.f()", -1)
+                    else:
+                        call, = backend.scan_rust(b"x.f()", -1)["sites"]
+                        self.assertEqual(call["receiver"], [1, 0, 1, 1])
+                    report.assert_called_once_with(b"x.f()", -1)
+                site = {"kind": "MethodCall", "span": [1, 0, 1, 5], "callee": [1, 2, 1, 3],
+                        "receiver": [1, start, 1, start + 1], "operands": []}
+                if start:
+                    with self.assertRaisesRegex(
+                            reader.RegisterError, "invalid syntax method receiver"):
+                        reader.validate_call_ranges("rust", site)
+                else:
+                    reader.validate_call_ranges("rust", site)
+
+    def test_rust_call_forms_survive_only_with_complete_protocol_fields(self):
+        """A missing kind or receiver must not downgrade a cached method to a call."""
+        reader = self.review_module("review-contracts")
+        site = {"span": [1, 0, 1, 5], "callee": [1, 0, 1, 1], "operands": []}
+        for fields in ({"receiver": None}, {"kind": "Unknown", "receiver": None},
+                       {"kind": "Call"}, {"kind": "Macro", "receiver": None,
+                                          "operands": [{"span": [1, 2, 1, 3]}]}):
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(reader.RegisterError, "invalid Rust syntax call form"):
+                    reader.validate_call_ranges("rust", site | fields)
+        for kind in ("Call", "Macro"):
+            reader.validate_call_ranges("rust", dict(site, kind=kind, receiver=None))
+
     def test_reviewed_rust_binary_reports_utf8_scopes_operands_and_boundaries(self):
         binary = os.environ.get("REVIEW_RUST_PARSER")
         digest = os.environ.get("REVIEW_RUST_PARSER_SHA256")
@@ -4458,7 +6093,7 @@ class RustSyntaxTests(unittest.TestCase):
         source = (
             "\ufeff#!/usr/bin/env rust-script\r\n"
             "#[cfg(unix)] mod companion;\r\n"
-            "unsafe extern \"C\" { fn foreign(x: i32); }\r\n"
+            "unsafe extern \"C\" { fn foreign(x: i32); pub safe fn safe_api(x: i32); }\r\n"
             "fn été(x: R) { let cb = |n: u32| -> Result<u32, E> { return café(n)?; };\r\n"
             "x.tâche(\r\n   1, 2); log!(hidden()); let _ = async { work().await }; }\r\n"
         ).encode("utf-8")
@@ -4475,7 +6110,10 @@ class RustSyntaxTests(unittest.TestCase):
         self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
         records = files["probe.rs"]["records"]
         names = {row["name"]: row for row in records["declarations"]}
-        self.assertCountEqual(names, ("été", "<closure>", "foreign", "<async>"))
+        self.assertEqual(len(records["declarations"]), len(names), "duplicate declaration name in the Rust fixture")
+        self.assertCountEqual(names, ("été", "<closure>", "foreign", "safe_api", "<async>"))
+        self.assertEqual(names["safe_api"]["kind"], "ForeignFunction")
+        self.assertEqual(names["safe_api"]["parameters"], "(x: i32)")
         self.assertEqual(names["<closure>"]["parent"], names["été"]["id"])
         self.assertEqual(names["<closure>"]["parameters"], "|n: u32|")
 
@@ -4485,6 +6123,7 @@ class RustSyntaxTests(unittest.TestCase):
             return source.splitlines(keepends=True)[line - 1][col:stop].decode("utf-8")
 
         calls = {token(s["callee"]): s for s in records["sites"]}
+        self.assertEqual(len(records["sites"]), len(calls), "duplicate callee in the Rust fixture")
         self.assertCountEqual(calls, ("café", "tâche", "log", "work"))
         self.assertEqual(calls["café"]["owner"], names["<closure>"]["id"])
         self.assertEqual(calls["work"]["owner"], names["<async>"]["id"])
@@ -4494,7 +6133,8 @@ class RustSyntaxTests(unittest.TestCase):
         self.assertCountEqual([(e["owner"], e["kind"]) for e in records["exits"]],
                               [(names["<closure>"]["id"], "Return"), (names["<closure>"]["id"], "Try")])
         self.assertCountEqual([b["kind"] for b in records["boundaries"]],
-                              ["ExternalModule", "Attribute", "ExternalImplementation", "UnexpandedMacro"])
+                              ["ExternalModule", "Attribute", "ExternalImplementation",
+                               "ExternalImplementation", "UnexpandedMacro"])
 
 
 if __name__ == "__main__":

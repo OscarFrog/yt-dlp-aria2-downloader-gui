@@ -1913,6 +1913,10 @@ def check_space(args: argparse.Namespace) -> int:
 def cleanup_workspace(args: argparse.Namespace) -> int:
     """Remove only a live caller-authenticated private local workspace tree."""
     path = Path(args.path)
+    # directory_descriptor validates the parent only. The final open must
+    # select a child of that descriptor before any tree can be inspected.
+    if not path.name or path.name == "..":
+        raise PlanError("workspace must name a child directory")
     expected = parse_identity(args.identity)
     if len(args.keep) != len(args.keep_identity):
         raise PlanError("every retained media file requires its identity")

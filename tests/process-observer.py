@@ -11,6 +11,7 @@ import os
 from functools import cache
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -22,6 +23,9 @@ _SNAPSHOT_GROUP = frozenset(('snapshot_group_missing', 'snapshot_group_syntax', 
 _REGISTERED_GROUP = frozenset(('registered_group_missing', 'registered_group_syntax', 'registered_group_range',
                                'registered_group_negative', 'registered_group_sentinel'))
 _CLASSIFIED_GROUP = _SNAPSHOT_GROUP | _REGISTERED_GROUP
+_QUIESCENT_GROUP = frozenset(f'quiescent_{stage}_{reason}'
+                             for stage in ('initial', 'before_pidfd', 'after_pidfd')
+                             for reason in ('missing', 'syntax', 'range', 'negative', 'sentinel'))
 _OPERATIONS = _CLASSIFIED_GROUP | frozenset(('stat', 'status', 'group_open', 'thread_open', 'pidfd_open', 'fdinfo',
                          'poll', 'inventory', 'environ_open', 'environ_read', 'cmdline_open',
                          'cmdline_read', 'close', 'identity', 'protocol', 'clock', 'limit',
@@ -125,9 +129,18 @@ def copy_registered_group_read(rank, primary):
     return rank
 
 
-def copy_identity_diagnostic(packet):
+def copy_identity_diagnostic(packet, *, command=None):
     if set(packet) != _DETAILS.union(_COORDINATES) or not all(_number(packet[k]) for k in _COORDINATES):
         raise ValueError('Invalid private observation coordinates')
+    if packet['operation'] in _QUIESCENT_GROUP:
+        pid, start = packet['pid'], packet['start']
+        if (not 0 < pid <= 0x7fffffff or not start or packet['tid'] != pid or packet['task_start'] != start
+                or command != f'QUIESCENT {pid} {start}' or packet['complete'] is not True
+                or (packet['errno'], packet['phase'], packet['source']) != (errno.EIO, 'query', 'unknown')):
+            raise ValueError('Invalid quiescence group diagnostic')
+        # Check the common schema without admitting query-only names in unrelated reports.
+        copy_diagnostic({k: packet[k] for k in _DETAILS} | {'operation': 'stat_group'})
+        return dict(packet)
     if packet['operation'] in _CLASSIFIED_GROUP and not (
             0 < packet['pid'] <= 0xffffffff and packet['pid'] == packet['tid'] and packet['start'] == packet['task_start'] == 0):
         scope = 'snapshot' if packet['operation'] in _SNAPSHOT_GROUP else 'registered'
@@ -312,7 +325,8 @@ class _Connection:
             if not isinstance(wire, dict) or set(wire) not in (
                     fields, fields | {'membership_read'}, fields | {'descendant_repoll_errno'}, fields | {'registered_group_read'}):
                 raise ValueError('Invalid native refusal')
-            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True))
+            detail = copy_identity_diagnostic(dict({key: wire[key] for key in fields}, schema=3, complete=True),
+                                              command=sample_command)
             if detail['operation'] in _SNAPSHOT_GROUP and not snapshot:
                 raise ValueError('Unexpected snapshot group diagnostic')
             if detail['operation'] in _REGISTERED_GROUP and not _is_sample_command(sample_command):
@@ -482,13 +496,35 @@ def snapshot():
 
 
 def threads_are_quiescent(pid, row):
-    return _utility().request('QUIESCENT ' + _id(pid) + ' ' + _id(row['start']))
+    start = row['start']
+    command = 'QUIESCENT ' + _id(pid) + ' ' + _id(start)
+    try:
+        return _utility().request(command)
+    except ObservationError as first:
+        # A fresh group check can fail after a successful census. Report its
+        # operation without serializing the command or its private coordinates.
+        if first.origin == 'native' and first.detail is not None:
+            try:
+                detail = copy_identity_diagnostic(first.detail, command=command)
+                if (detail['complete'] and detail['errno'] == first.errno
+                        and (detail['phase'], detail['source']) == ('query', 'unknown')
+                        and tuple(detail[k] for k in _COORDINATES) == (pid, pid, start, start)):
+                    public = {k: detail[k] for k in _DETAILS}
+                    first.add_note(json.dumps({'quiescent_failure': public}, sort_keys=True,
+                                              separators=(',', ':')))
+            except BaseException:
+                pass
+        raise
 
 
 def _note_runner_cleanup_error(first, secondary, operation):
     number = secondary.errno if isinstance(secondary, OSError) else None
     detail = f' (errno {number})' if type(number) is int else ''
-    first.add_note(f'{operation} also failed{detail}.')
+    try:
+        first.add_note(f'{operation} also failed{detail}.')
+    except BaseException:
+        # Reporting a cleanup error must not prevent the next rescue step.
+        pass
 
 
 @contextmanager
@@ -503,6 +539,51 @@ def runner_fixture_cleanup():
         _note_runner_cleanup_error(first, secondary, 'Runner fixture cleanup')
 
 
+def abort_runner_fixture_session(process):
+    """Rescue a private session as its sole reaper. Return drained stderr or None on failure."""
+    if process.returncode is not None:
+        return None
+    # start_new_session makes the child its own group leader. Keep it
+    # unreaped until signalling ends, including if it exited during capture.
+    owned = False
+    with runner_fixture_cleanup():
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise ChildProcessError(errno.ECHILD, 'Uncertain fixture child ownership')
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        owned = True
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    with runner_fixture_cleanup():
+        return process.communicate(timeout=5)[1]
+    with runner_fixture_cleanup():
+        if owned and process.returncode is None:
+            os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            process.kill()
+    with runner_fixture_cleanup():
+        process.wait(timeout=5)
+    if process.stderr is not None:
+        with runner_fixture_cleanup():
+            process.stderr.close()
+    return None
+
+
+def _release_runner_resources(primary, releases):
+    """Attempt every release, retaining the first error even during cancellation."""
+    first = primary
+    for operation, release in releases:
+        try:
+            release()
+        except BaseException as error:
+            if first is None:
+                first = error
+            else:
+                _note_runner_cleanup_error(first, error, operation)
+    if primary is None and first is not None:
+        raise first
+
+
 @contextmanager
 def runner_fixture_directory(directory):
     """Release the observer and its private fixture directory in order, preserving the first error."""
@@ -513,18 +594,77 @@ def runner_fixture_directory(directory):
         primary = error
         raise
     finally:
-        first = primary
-        for operation, release in (('Runner fixture observer shutdown', close_utilities),
-                                   ('Runner fixture directory cleanup', directory.cleanup)):
+        _release_runner_resources(primary, (
+            ('Runner fixture observer shutdown', close_utilities),
+            ('Runner fixture directory cleanup', directory.cleanup),
+        ))
+
+
+def _drain_runner_orphans():
+    """Reap only in a dedicated subreaper with no concurrent waiter."""
+    deadline = time.monotonic() + 2
+    children = Path(f'/proc/self/task/{os.getpid()}/children')
+    rescued = False
+    while time.monotonic() < deadline:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            if rescued:
+                raise AssertionError('Runner left children for the fixture to rescue') from None
+            return
+        # A group-wide KILL can leave a waitable zombie when the supervisor
+        # exits first. Collecting that status requires no rescue signal.
+        if pid:
+            continue
+        # A dying parent may transfer another generation to us. Only signal
+        # direct children, keeping their PIDs reserved until the next reap.
+        for field in children.read_bytes().split():
+            child = int(field)
+            if child <= 0:
+                raise ValueError('Invalid adopted child PID')
             try:
-                release()
-            except BaseException as error:
-                if first is None:
-                    first = error
-                else:
-                    _note_runner_cleanup_error(first, error, operation)
-        if primary is None and first is not None:
-            raise first
+                pending = os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if pending is None:
+                    os.kill(child, signal.SIGKILL)
+                    rescued = True
+            except (ChildProcessError, ProcessLookupError):
+                continue
+        time.sleep(0.005)
+    raise TimeoutError('Runner fixture child cleanup did not reach ECHILD')
+
+
+@contextmanager
+def isolated_runner_process(command, *, env, text=False, start_new_session=False):
+    """Run one workload in an otherwise childless, single-threaded test subreaper."""
+    if threading.active_count() != 1 or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError('Uncertain runner fixture wait ownership')
+    try:
+        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        pass
+    else:
+        raise RuntimeError('Runner fixture already owns another process')
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=text, start_new_session=start_new_session)
+    primary = None
+    try:
+        yield process
+        if process.returncode is None:
+            raise AssertionError('Runner status was not collected')
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        releases = []
+        if process.returncode is None:
+            releases.extend((('Runner kill', process.kill),
+                             ('Runner wait', lambda: process.wait(timeout=3))))
+        if process.stdout is not None:
+            releases.append(('Runner stdout close', process.stdout.close))
+        if process.stderr is not None:
+            releases.append(('Runner stderr close', process.stderr.close))
+        releases.append(('Runner autonomous shutdown', _drain_runner_orphans))
+        _release_runner_resources(primary, releases)
 
 
 def token_process_is_live(pid, marker):

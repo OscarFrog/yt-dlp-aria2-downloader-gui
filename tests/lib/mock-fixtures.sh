@@ -154,8 +154,8 @@ timeout --foreground --signal=TERM --kill-after=2s \
 
 case ${status} in
     124 | 137)
-        printf 'FAIL: bounded GUI scenario timed out after %ss (status %d).\n' \
-            "${MOCK_GUI_SCENARIO_TIMEOUT_SECONDS}" "${status}" >&2
+        (printf 'FAIL: bounded GUI scenario timed out after %ss (status %d).\n' \
+            "${MOCK_GUI_SCENARIO_TIMEOUT_SECONDS}" "${status}" >&2) || :
         ;;
     *) ;;
 esac
@@ -478,6 +478,16 @@ fi
 : "${MOCK_POST_CALL_LOG:?}"
 : "${MOCK_PLAN_CALL_LOG:?}"
 
+# Observe the producer's actual record before the engine can normalize or
+# discard it. Never copy a path supplied by the engine into a diagnostic.
+witness_result_input() {
+    local status=0
+    cmp -s -- "${MOCK_POST_CALL_LOG}.expected" "$1" || status=$?
+    # The parent requires the receipt even for a failed download. An observer
+    # error must not replace the producer's intended exit status.
+    printf '%s\n' "${status}" >>"${MOCK_POST_CALL_LOG}.comparison" || :
+}
+
 if [[ -n ${MOCK_OUTPUT_DIR:-} ]]; then
     output_previous=''
     for output_argument in "$@"; do
@@ -503,6 +513,9 @@ done
 
 if [[ ${dump_single_json} == true ]]; then
     printf 'call\n' >>"${MOCK_PLAN_CALL_LOG}"
+    if [[ -n ${MOCK_PLAN_OUTCOMES:-} ]]; then
+        trap '(printf "%s\n" "$?" >>"${MOCK_PLAN_OUTCOMES}/producer") || :' EXIT
+    fi
     printf '%s\0' "$@" >"${MOCK_PLAN_ARG_LOG}"
 else
     printf 'call\n' >>"${MOCK_POST_CALL_LOG}"
@@ -551,8 +564,8 @@ youtube_hls_source_ext=${MOCK_YOUTUBE_HLS_SOURCE_EXT:-mp4}
 case ${youtube_hls_source_ext} in
     mp4 | mkv) ;;
     *)
-        printf 'Invalid mock YouTube HLS source extension: %s\n' \
-            "${youtube_hls_source_ext}" >&2
+        (printf 'Invalid mock YouTube HLS source extension: %s\n' \
+            "${youtube_hls_source_ext}" >&2) || :
         exit 64
         ;;
 esac
@@ -574,10 +587,10 @@ if [[ ${dump_single_json} == true ]]; then
     if [[ ${MOCK_PLAN_EXIT_STATUS:-0} != 0 ]]; then
         if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
             forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
-            printf 'Simulated %s extractor failure.\n' \
-                "${forbidden_source_name}" >&2
+            (printf 'Simulated %s extractor failure.\n' \
+                "${forbidden_source_name}" >&2) || :
         fi
-        printf 'Simulated yt-dlp planning failure.\n' >&2
+        (printf 'Simulated yt-dlp planning failure.\n' >&2) || :
         exit "${MOCK_PLAN_EXIT_STATUS}"
     fi
 
@@ -722,7 +735,7 @@ startup_delay = float(sys.argv[3])
 def terminate(signal_number, _frame):
     if termination_marker:
         with open(termination_marker, "w", encoding="utf-8") as marker:
-            marker.write("terminated")
+            marker.write(signal.Signals(signal_number).name.removeprefix("SIG"))
     raise SystemExit(128 + signal_number)
 
 
@@ -771,7 +784,12 @@ def observe_term(_signal_number, _frame):
 signal.signal(signal.SIGHUP, signal.SIG_IGN)
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, observe_term if resist_term else terminate)
-write_marker(started_marker, f"{os.getpid()}\n")
+# The reader treats existence as readiness. Publish only the closed PID record
+# in the private fixture directory, which also owns any interrupted write.
+pending = started_marker + ".pending"
+with open(pending, "x", encoding="ascii") as stream:
+    stream.write(f"{os.getpid()}\n")
+os.replace(pending, started_marker)
 while True:
     signal.pause()
 ' "${MOCK_DESCENDANT_STARTED_MARKER:?}" \
@@ -807,7 +825,12 @@ elif [[ ${MOCK_LATE_PROGRESS:-0} == 1 ]]; then
 fi
 
 if [[ ${MOCK_LATE_PROGRESS:-0} == 1 ]]; then
-    printf 'YTDLP_PROGRESS|downloading| 12.0%%|512.00KiB/s|00:09\n'
+    late_event_record=/dev/null
+    if [[ -n ${MOCK_PROGRESS_CAPTURE:-} ]]; then
+        late_event_record="${MOCK_PROGRESS_CAPTURE}.late-event"
+    fi
+    printf 'YTDLP_PROGRESS|downloading| 12.0%%|512.00KiB/s|00:09\n' \
+        | tee -- "${late_event_record}"
     sleep 0.05
 elif [[ -z ${postprocess_ready_marker} ]]; then
     sleep 0.05
@@ -825,6 +848,7 @@ fi
 if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} != 0 ]]; then
     if [[ ${MOCK_WRITE_RESULT_BEFORE_FAILURE:-0} == 1 && -n ${result_file} ]]; then
         printf '%s\n' "${output_path}" >> "${result_file}"
+        witness_result_input "${result_file}"
     fi
     if [[ ${MOCK_BOUNDARY_LOG:-0} == 1 ]]; then
         boundary_padding=$(head -c 65536 -- /dev/zero | tr '\0' X)
@@ -842,22 +866,22 @@ if [[ ${MOCK_YTDLP_EXIT_STATUS:-0} != 0 ]]; then
             'https://example.invalid/private?token=UNSANITIZED_DIAGNOSTIC_SECRET'
     fi
     if [[ ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
-        printf '%s\n' \
+        (printf '%s\n' \
             'ERROR: [generic] GUI_PRIVATE_GENERIC: unexpected diagnostic' \
             'ERROR: Unsupported URL: https://example.invalid/?token=GUI_PRIVATE_URL&key=GUI_PRIVATE_KEY' \
-            'ERROR: HTTP Error 403: GUI_PRIVATE_REASON' >&2
+            'ERROR: HTTP Error 403: GUI_PRIVATE_REASON' >&2) || :
     fi
-    printf 'Simulated yt-dlp failure.\n' >&2
+    (printf 'Simulated yt-dlp failure.\n' >&2) || :
     exit "${MOCK_YTDLP_EXIT_STATUS}"
 fi
 
 if [[ ${MOCK_ENFORCE_NO_OVERWRITE:-0} == 1 && -e ${output_path} ]]; then
     if [[ ${no_overwrites} != true || ${no_post_overwrites} != true ]]; then
-        printf 'The wrapper omitted an explicit no-overwrite policy.\n' >&2
+        (printf 'The wrapper omitted an explicit no-overwrite policy.\n' >&2) || :
         : >"${output_path}"
         exit 68
     fi
-    printf 'Simulated refusal to overwrite an existing final media file.\n' >&2
+    (printf 'Simulated refusal to overwrite an existing final media file.\n' >&2) || :
     exit 1
 fi
 if [[ ${MOCK_RESULT_TARGET_MISSING:-0} == 1 ]]; then
@@ -872,28 +896,85 @@ else
         "${REAL_LN:?}" -PT -- "${output_path}" "${MOCK_YTDLP_RETAINED_SOURCE}" || exit 70
     fi
 fi
-if [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
+if [[ ${MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE:-0} == 1 && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
+    # Only the two record fixtures may exchange an authenticated engine inode.
+    # No path reported by yt-dlp is authority to mutate outside the mock root.
+    python3 -IB - "${result_file}" "${output_path}" <<'PY_MOCK_RECORD' || exit 70
+"""Exchange one authenticated result record inside the private mock directory."""
+from contextlib import ExitStack
+import os
+import re
+import stat
+import sys
+
+
+def require(condition):
+    """Reject an ambiguous exchange without printing private paths."""
+    if not condition:
+        raise SystemExit("Unsafe mock result-record exchange.")
+
+
+def identity(info):
+    """Match the device and inode pair pinned by the parent shell."""
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+record, output = sys.argv[1:]
+root = os.environ["YTDLP_ARIA2_MOCK_PROCESS_TOKEN"]
+source = os.environ["MOCK_RECORD_SOURCE"]
+require(re.fullmatch(r"/proc/[1-9][0-9]*/fd/[0-9]+", record))
+role = re.fullmatch(r"mock-(result|path)\.[A-Za-z0-9]{8}", source)
+if role is None:
+    raise SystemExit("Unknown mock record kind.")
+parent, name = os.path.split(os.readlink(record))
+pattern = re.compile(rf"\.yt-dlp-{role[1]}\.[A-Za-z0-9]{{8}}")
+require(pattern.fullmatch(name))
+with ExitStack() as stack:
+    def directory(component, parent_fd=None):
+        """Retain a private directory until the exchange completes."""
+        fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+        return fd
+
+    base = directory(root)
+    require(identity(os.fstat(base)) == os.environ["MOCK_RECORD_ROOT_ID"])
+    target = base
+    if role[1] == "path":
+        leaf = f"yt-dlp-aria2-downloader-{os.geteuid()}"
+        session = os.path.basename(parent)
+        require(re.fullmatch(r"\.yt-dlp-aria2\.[A-Za-z0-9]{8}", session))
+        require(parent == os.environ["TMPDIR"] == os.path.join(root, "runtime", leaf, session))
+        target = directory(session, directory(leaf, directory("runtime", base)))
+    else:
+        require(parent == root)
+    require([entry for entry in os.listdir(target) if pattern.fullmatch(entry)] == [name])
+    replacement = os.stat(source, dir_fd=base, follow_symlinks=False)
+    original = os.stat(name, dir_fd=target, follow_symlinks=False)
+    for entry in (replacement, original):
+        require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid())
+        require(entry.st_nlink == 1 and stat.S_IMODE(entry.st_mode) == 0o600)
+    require(identity(replacement) == os.environ["MOCK_RECORD_SOURCE_ID"])
+    require(original.st_size == 0 and os.path.samestat(original, os.stat(record)))
+    record_fd = os.open(record, os.O_APPEND | os.O_WRONLY | os.O_NONBLOCK)
+    stack.callback(os.close, record_fd)
+    with os.fdopen(record_fd, "ab", closefd=False) as stream:
+        require(os.path.samestat(original, os.fstat(stream.fileno())))
+        if os.environ.get("MOCK_PREPEND_STALE_RESULT") == "1":
+            stream.write(os.fsencode(os.environ["MOCK_OUTPUT_DIR"]) + b"/stale-result.webm\n")
+        stream.write(os.fsencode(output) + b"\n")
+    require(os.path.samestat(original, os.stat(name, dir_fd=target, follow_symlinks=False)))
+    require(os.path.samestat(replacement, os.stat(source, dir_fd=base, follow_symlinks=False)))
+    os.replace(source, name, src_dir_fd=base, dst_dir_fd=target)
+PY_MOCK_RECORD
+elif [[ -n ${result_file} && ${MOCK_SKIP_RESULT_FILE:-0} != 1 ]]; then
     if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then
         printf '%s\n' "${MOCK_OUTPUT_DIR}/stale-result.webm" >>"${result_file}"
     fi
     printf '%s\n' "${output_path}" >>"${result_file}"
-    if [[ ${MOCK_REPLACE_RESULT_RECORD_AFTER_WRITE:-0} == 1 ]]; then
-        result_record_path=$(readlink -- "${result_file}")
-        if [[ ${result_record_path##*/} != .yt-dlp-result.* &&
-            ${result_record_path##*/} != .yt-dlp-path.* ]]; then
-            printf 'Unexpected private result-record target: %s\n' \
-                "${result_record_path}" >&2
-            exit 70
-        fi
-        result_record_backup="${result_record_path}.authenticated-backup"
-        "${REAL_MV:?}" -T -- \
-            "${result_record_path}" "${result_record_backup}"
-        printf '%s\n' 'foreign result-record replacement' \
-            >"${result_record_path}"
-        chmod 600 -- "${result_record_path}"
-        rm -f -- "${result_record_backup}"
-        printf '%s\n' "${result_record_path}" \
-            >"${MOCK_REPLACED_RESULT_RECORD_PATH:?}"
+    if [[ ${MOCK_PREPEND_STALE_RESULT:-0} == 1 ]]; then
+        witness_result_input "${result_file}"
     fi
 fi
 EOF_YTDLP
@@ -905,14 +986,14 @@ set -euo pipefail
 
 case ${1:-} in
 --version)
-    [[ ${LC_ALL:-} == C ]] || { printf 'aria2 versión localizada\n'; exit 65; }
+    [[ ${LC_ALL:-} == C ]] || { (printf 'aria2 versión localizada\n') || :; exit 65; }
     printf 'aria2 version %s\n' "${MOCK_ARIA2_VERSION:-1.37.0}"
     if [[ -n ${MOCK_ARIA2_TLS_LIBRARY:-} ]]; then
         printf 'Libraries: %s\n' "${MOCK_ARIA2_TLS_LIBRARY}"
     fi
     ;;
 --help=#all)
-    [[ ${LC_ALL:-} == C ]] || { printf 'ayuda aria2 localizada\n'; exit 65; }
+    [[ ${LC_ALL:-} == C ]] || { (printf 'ayuda aria2 localizada\n') || :; exit 65; }
     printf '%s\n' \
         '--file-allocation=<METHOD>' \
         '--no-conf[=true|false]' \
@@ -941,16 +1022,20 @@ case ${1:-} in
     printf '%s\0' "$@" >"${MOCK_ARIA2_ARG_LOG}"
 
     if [[ ${MOCK_ARIA2_INVALID_UTF8_DIAGNOSTIC:-0} == 1 ]]; then
-        printf 'Malformed diagnostic URL: https://secret.example/\377private-suffix-token\n' >&2
+        # A broken diagnostic sink must not mask an injected producer failure.
+        # Without a pending failure, a lost diagnostic remains fatal.
+        (printf 'Malformed diagnostic URL: https://secret.example/\377private-suffix-token\n' >&2) \
+            || [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]
         for scheme in http https HTTP HTTPS hTtP hTtPs; do
-            printf 'Scheme diagnostic: %s://secret.example/Token_%s_CaseSensitive\n' \
-                "${scheme}" "${scheme}" >&2
+            (printf 'Scheme diagnostic %s: %s://secret.example/Token_%s_CaseSensitive\n' \
+                "${scheme}" "${scheme}" "${scheme}" >&2) \
+                || [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]
         done
     fi
 
     if [[ ${MOCK_ARIA2_EXIT_STATUS:-0} != 0 ]]; then
-        printf '%s\n' \
-            'Simulated aria2 failure for https://secret.example/private.' >&2
+        (printf '%s\n' \
+            'Simulated aria2 failure for https://secret.example/private.' >&2) || :
         exit "${MOCK_ARIA2_EXIT_STATUS}"
     fi
 
@@ -975,7 +1060,7 @@ case ${1:-} in
     done
 
     if [[ -z ${input_file} ]]; then
-        printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2
+        (printf 'Unexpected aria2c mock invocation: missing input file.\n' >&2) || :
         exit 64
     fi
     input_directory=${input_file%/*}
@@ -984,17 +1069,17 @@ case ${1:-} in
     # including for a plan with no cookies. An empty option cannot exercise it.
     if [[ ! -f ${cookie_file} || -L ${cookie_file} || -L ${input_directory}/cookies.txt ||
         ! ${cookie_file} -ef ${input_directory}/cookies.txt ]]; then
-        printf 'Missing or unsafe private aria2 cookie file.\n' >&2
+        (printf 'Missing or unsafe private aria2 cookie file.\n' >&2) || :
         exit 69
     fi
     cookie_mode=$(stat -c '%a' -- "${cookie_file}") || exit 69
     if [[ ${cookie_mode} != 600 ]]; then
-        printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2
+        (printf 'Unsafe private aria2 cookie-file mode: %s\n' "${cookie_mode}" >&2) || :
         exit 69
     fi
 
     if [[ -z ${download_dir} ]]; then
-        printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2
+        (printf 'Unexpected aria2c mock invocation: missing download directory.\n' >&2) || :
         exit 64
     fi
 
@@ -1026,8 +1111,8 @@ case ${1:-} in
         done
 
         if [[ ${progress_seen} != true ]]; then
-            printf 'Timed out waiting for aria2 progress marker: %s\n' \
-                "${progress_ready_marker}" >&2
+            (printf 'Timed out waiting for aria2 progress marker: %s\n' \
+                "${progress_ready_marker}" >&2) || :
             exit 66
         fi
     fi
@@ -1038,6 +1123,8 @@ case ${1:-} in
         # its handlers. A Bash trap at the head of a pipeline can otherwise
         # exit from an interrupted child without running the trap body.
         exec python3 -c '
+"""Record delivery to the blocking aria2 double after handler installation."""
+
 import signal
 import sys
 import time
@@ -1048,27 +1135,32 @@ signal_diagnostic = sys.argv[3] == "1"
 
 
 def terminate(signal_number, _frame):
+    """Preserve the diagnostic handoff and identify the received signal."""
     if signal_diagnostic:
         # Let an unprotected filter receive the group signal before writing.
         # A successful marker proves that the diagnostic pipe stayed open.
         time.sleep(0.1)
-        sys.stdout.buffer.write(b"Final aria2 diagnostic: https://secret.example/cancel-token\n")
+        sys.stdout.buffer.write(
+            b"Final aria2 diagnostic: https://secret.example/cancel-token\n"
+        )
         sys.stdout.buffer.flush()
     if termination_marker:
-        with open(termination_marker, "w", encoding="utf-8") as marker:
-            marker.write("terminated")
+        with open(termination_marker, "w", encoding="utf-8") as receipt:
+            receipt.write(signal.Signals(signal_number).name.removeprefix("SIG"))
     raise SystemExit(128 + signal_number)
 
 
 signal.signal(signal.SIGTERM, terminate)
 signal.signal(signal.SIGINT, terminate)
+if sys.argv[4] == "1":
+    signal.signal(signal.SIGHUP, terminate)
 if started_marker:
     with open(started_marker, "w", encoding="utf-8") as marker:
         marker.write("started")
 while True:
     signal.pause()
 ' "${MOCK_TERMINATION_MARKER:-}" "${MOCK_STARTED_MARKER:-}" \
-            "${MOCK_ARIA2_SIGNAL_DIAGNOSTIC:-0}"
+            "${MOCK_ARIA2_SIGNAL_DIAGNOSTIC:-0}" "${MOCK_NETWORK_PERMISSIONS:-0}"
     fi
 
     while IFS= read -r input_line || [[ -n ${input_line} ]]; do
@@ -1087,7 +1179,7 @@ while True:
     pin_aria2_replacement() {
         [[ -n ${MOCK_ARIA2_REPLACEMENT_IDENTITIES:-} ]] || return 0
         if ! ln -PT -- "$1" "${MOCK_ARIA2_REPLACEMENT_IDENTITIES}.$2" 2>/dev/null; then
-            printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2
+            (printf '%s\n' 'Cannot hold the private aria2 replacement.' >&2) || :
             return 74
         fi
     }
@@ -1117,7 +1209,7 @@ while True:
         if ! replacement_records=$(LC_ALL=C stat --printf='%d:%i\n' -- "${replaced_files[@]}" 2>/dev/null) \
             || ! mapfile -t replacement_ids <<<"${replacement_records}" \
             || ! printf '%s\0' "${replacement_ids[@]}" 2>/dev/null >>"${MOCK_ARIA2_REPLACEMENT_IDENTITIES}"; then
-            printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2
+            (printf '%s\n' 'Cannot record the private aria2 replacement identity.' >&2) || :
             exit 74
         fi
     fi
@@ -1139,16 +1231,23 @@ if [[ -n ${MOCK_DENO_CONTROL_LOG:-} ]]; then
     # Managed callers must leave this log empty, including for unexpected calls.
     printf '%s\n' invoked >>"${MOCK_DENO_CONTROL_LOG}"
 fi
-if [[ ${MOCK_DENO_UNAVAILABLE:-0} == 1 ]]; then
-    exit 127
-fi
 shopt -u nocasematch
 if (($# != 1)) || [[ $1 != --version ]]; then
     exit 64
 fi
-[[ ${LC_ALL:-} == C ]] || { printf 'salida Deno localizada\n'; exit 65; }
+[[ ${LC_ALL:-} == C ]] || { (printf 'salida Deno localizada\n') || :; exit 65; }
+# Only acknowledge a valid probe. Preserve the observed exit alongside
+# the version emitted, since all unsupported versions share a diagnostic.
+version=''
+if [[ -n ${MOCK_DENO_PROBE_RECEIPT:-} ]]; then
+    trap 'printf "%d:%s\n" "$?" "${version}" >>"${MOCK_DENO_PROBE_RECEIPT}" || :' EXIT
+fi
+if [[ ${MOCK_DENO_UNAVAILABLE:-0} == 1 ]]; then
+    exit 127
+fi
+version=${MOCK_DENO_VERSION:-2.3.0}
 printf 'deno %s (stable, release, x86_64-unknown-linux-gnu)\n' \
-    "${MOCK_DENO_VERSION:-2.3.0}"
+    "${version}"
 printf 'v8 0.0.0\n'
 printf 'typescript 0.0.0\n'
 EOF_DENO
@@ -1169,7 +1268,8 @@ if [[ -n ${MOCK_FFMPEG_ARG_LOG:-} ]]; then
     printf '%s\0' "$@" >"${MOCK_FFMPEG_ARG_LOG}"
 fi
 if [[ ${MOCK_LONG_FFMPEG:-0} == 1 ]]; then
-    trap 'printf terminated >"${MOCK_FFMPEG_TERMINATION_MARKER:?}"; exit 143' TERM INT
+    trap 'printf TERM >"${MOCK_FFMPEG_TERMINATION_MARKER:?}" || :; exit 143' TERM
+    trap 'printf INT >"${MOCK_FFMPEG_TERMINATION_MARKER:?}" || :; exit 130' INT
     sleep "${MOCK_FFMPEG_START_JITTER_SECONDS:-0}"
     if [[ -n ${MOCK_FFMPEG_STARTED_MARKER:-} ]]; then
         printf started >"${MOCK_FFMPEG_STARTED_MARKER}"
@@ -1179,17 +1279,17 @@ if [[ ${MOCK_LONG_FFMPEG:-0} == 1 ]]; then
     done
 fi
 if [[ ${MOCK_FFMPEG_EXIT_STATUS:-0} != 0 ]]; then
-    printf 'Simulated FFmpeg remux failure.\n' >&2
+    (printf 'Simulated FFmpeg remux failure.\n' >&2) || :
     exit "${MOCK_FFMPEG_EXIT_STATUS}"
 fi
 output_path=${!#}
 if [[ -z ${output_path} || ${output_path} != /* || ${output_path} == -* ]]; then
-    printf 'Invalid FFmpeg mock output path: %s\n' "${output_path}" >&2
+    (printf 'Invalid FFmpeg mock output path: %s\n' "${output_path}" >&2) || :
     exit 64
 fi
 output_parent=${output_path%/*}
 [[ -d ${output_parent} ]] || {
-    printf 'FFmpeg mock output directory is absent: %s\n' "${output_parent}" >&2
+    (printf 'FFmpeg mock output directory is absent: %s\n' "${output_parent}" >&2) || :
     exit 64
 }
 printf '%s\n' 'mock remuxed media payload' >"${output_path}"
@@ -1440,25 +1540,25 @@ if [[ ${tail_probe} == true ]]; then
         exit 0
     fi
     tail_pts=${MOCK_FFPROBE_TAIL_PTS:-119.500000}
-    tail_dts=${MOCK_FFPROBE_TAIL_DTS:-${tail_pts}}
+    tail_dts=${MOCK_FFPROBE_TAIL_DTS:-}
     tail_duration=${MOCK_FFPROBE_TAIL_DURATION:-0.500000}
 
     case ${selector} in
         V:0)
             tail_pts=${MOCK_FFPROBE_VIDEO_TAIL_PTS:-${tail_pts}}
-            tail_dts=${MOCK_FFPROBE_VIDEO_TAIL_DTS:-${tail_pts}}
+            tail_dts=${MOCK_FFPROBE_VIDEO_TAIL_DTS:-${tail_dts}}
             tail_duration=${MOCK_FFPROBE_VIDEO_TAIL_DURATION:-${tail_duration}}
             ;;
         a:0)
             tail_pts=${MOCK_FFPROBE_AUDIO_TAIL_PTS:-${tail_pts}}
-            tail_dts=${MOCK_FFPROBE_AUDIO_TAIL_DTS:-${tail_pts}}
+            tail_dts=${MOCK_FFPROBE_AUDIO_TAIL_DTS:-${tail_dts}}
             tail_duration=${MOCK_FFPROBE_AUDIO_TAIL_DURATION:-${tail_duration}}
             ;;
         *) ;;
     esac
 
     printf '{"packets":[{"pts_time":"%s","dts_time":"%s","duration_time":"%s"}]}\n' \
-        "${tail_pts}" "${tail_dts}" "${tail_duration}"
+        "${tail_pts}" "${tail_dts:-${tail_pts}}" "${tail_duration}"
     exit 0
 fi
 if [[ ${duration_probe} == true ]]; then
@@ -1587,9 +1687,14 @@ destination=${!#}
 source_path=${@: -2:1}
 if [[ (${destination} == */pgid || ${destination##*/} == .worker-pgid.*) &&
     ${MOCK_DELAY_PGID_PUBLISH:-0} == 1 ]]; then
-    trap 'printf terminated >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}"; exit 143' TERM INT
+    trap 'printf TERM >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}" || :; exit 143' TERM
+    trap 'printf INT >"${MOCK_PGID_DELAY_TERMINATION_MARKER:?}" || :; exit 130' INT
     if [[ -n ${MOCK_PGID_DELAY_STARTED_MARKER:-} ]]; then
-        printf '%s\n' "$$" >"${MOCK_PGID_DELAY_STARTED_MARKER}"
+        # Both foreground-group readers consume the PID on first sight.
+        # Bypass this double only for the private readiness record.
+        pending_marker=$(mktemp -- "${MOCK_PGID_DELAY_STARTED_MARKER}.XXXXXXXX")
+        printf '%s\n' "$$" >"${pending_marker}"
+        "${REAL_MV:?}" -T -- "${pending_marker}" "${MOCK_PGID_DELAY_STARTED_MARKER}"
     fi
     if [[ -n ${MOCK_PGID_DELAY_CONTINUE_MARKER:-} ]]; then
         for ((attempt = 0; attempt < 100; attempt++)); do
@@ -1609,23 +1714,89 @@ EOF_MV
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ${MOCK_SANITIZATION_FAILURE:-0} == 1 ]]; then
-    for argument in "$@"; do
-        case ${argument} in
-            */log-snapshot.* | */log-truncated.*)
-                printf '%s\n' 'Simulated diagnostic sanitization failure.' >&2
-                exit 75
-                ;;
-            *) ;;
-        esac
-    done
+if [[ -n ${MOCK_SNAPSHOT_RECEIPT:-} && $# == 7 && ${LC_ALL:-} == C &&
+    $1 == -E && $2 == -e && $3 == *'[REDACTED_URL]'* &&
+    $4 == -e && $5 == *'[REDACTED_SOURCE]'* && $6 == -- &&
+    ($7 == */log-snapshot.* || $7 == */log-truncated.*) ]]; then
+    # Inspect the private bytes at the redactor, independently of what the
+    # producer intended to write. Never copy their contents into the receipt.
+    input_status=0
+    python3 -IB - "$7" <<'PY_SNAPSHOT' || input_status=$?
+"""Witness the private diagnostic input before the real or failing sed."""
+from pathlib import Path
+import os
+import sys
+
+source = Path(sys.argv[1])
+LIMIT = 8 * 1024 * 1024
+
+
+def snapshot(path: Path) -> bytes:
+    """Read at most one byte past the permitted private window."""
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(2)
+    with path.open("rb") as stream:
+        data = stream.read(LIMIT + 2)
+    if len(data) > LIMIT + 1:
+        raise SystemExit(2)
+    return data
+
+
+kind = os.environ.get("MOCK_SNAPSHOT_KIND")
+if kind == "whitespace":
+    valid = source.name.startswith("log-snapshot.") and snapshot(source) == b"  \n\t\n"
+elif kind == "bounded":
+    # The only non-blank byte must be lost to the final footer reservation.
+    valid = (
+        source.name.startswith("log-snapshot.")
+        and snapshot(source) == b"X" + b" " * (LIMIT - 1)
+    )
+elif kind == "oversized":
+    (raw,) = source.parent.glob("log-snapshot.*")
+    MARKER = b"OVERSIZED_SINGLE_LINE_END"
+    valid = (
+        source.name.startswith("log-truncated.")
+        and snapshot(raw) == b"Z" * (LIMIT + 1 - len(MARKER)) + MARKER
+        and snapshot(source) == b""
+    )
+elif kind is not None:
+    raise SystemExit(2)
+elif os.environ.get("MOCK_SANITIZATION_FAILURE") == "1":
+    URL = b"https://example.invalid/private?token=UNSANITIZED_DIAGNOSTIC_SECRET"
+    valid = (
+        source.name.startswith("log-snapshot.")
+        and snapshot(source).split(b"\n")[:-1].count(URL) == 1
+    )
+else:
+    # The first line must straddle the cut, not just exist somewhere in a
+    # small log. The complete URL and marker must still reach redaction.
+    (raw,) = source.parent.glob("log-snapshot.*")
+    window = snapshot(raw)
+    prefix, _, rest = window.partition(b"\n")
+    TRAILER = b"https://example.invalid/private?token=COMPLETE_SECRET\nFINAL_MARKER\n"
+    valid = (
+        source.name.startswith("log-truncated.")
+        and len(window) == LIMIT + 1
+        and prefix.startswith(b"XX")
+        and prefix.lstrip(b"X") == b"BOUNDARY_SECRET"
+        and TRAILER in rest
+        and snapshot(source) == rest
+    )
+raise SystemExit(0 if valid else 1)
+PY_SNAPSHOT
+    if [[ ${MOCK_SANITIZATION_FAILURE:-0} == 1 ]]; then
+        trap '(printf "%s:%s\n" "${input_status}" "$?" >>"${MOCK_SNAPSHOT_RECEIPT}") || :' EXIT
+        (printf '%s\n' 'Simulated diagnostic sanitization failure.' >&2) || :
+        exit 75
+    fi
+    (printf '%s\n' "${input_status}" >>"${MOCK_SNAPSHOT_RECEIPT}") || :
 fi
 
 if [[ ${MOCK_PIPELINE_REDACTOR_FAILURE:-0} == 1 ]]; then
     for argument in "$@"; do
         case ${argument} in
             *'[REDACTED_SOURCE]'* | *'[REDACTED_URL]'*)
-                printf '%s\n' 'Simulated pipeline redactor failure.' >&2
+                (printf '%s\n' 'Simulated pipeline redactor failure.' >&2) || :
                 exit 75
                 ;;
             *) ;;
@@ -1653,6 +1824,20 @@ fi
 if [[ -n ${MOCK_SETSID_LOG:-} ]]; then
     printf 'call\n' >>"${MOCK_SETSID_LOG}"
 fi
+if [[ -n ${MOCK_CANCEL_RESULT_LOG:-} && ${7:-} == */download-video.sh ]]; then
+    # The GUI passes the PGID file as the worker shell's first argument.
+    result_options=0
+    for argument in "$@"; do
+        case ${argument} in
+            --result-file | --result-file=*) result_options=$((result_options + 1)) ;;
+            *) ;;
+        esac
+    done
+    if ((result_options == 1)) && [[ ${6:-} == "${TMPDIR:?}"/yt-dlp-gui.????????/pgid &&
+        ${11:-} == --result-file && ${12:-} == "${6%/*}/result.txt" ]]; then
+        printf '%s\0' "${12}" >>"${MOCK_CANCEL_RESULT_LOG}"
+    fi
+fi
 sleep "${MOCK_SETSID_START_JITTER_SECONDS:-0}"
 exec "${REAL_SETSID:?}" "$@"
 EOF_SETSID
@@ -1661,6 +1846,9 @@ EOF_SETSID
     cat >"${MOCK_BIN}/zenity" <<'EOF_ZENITY'
 #!/usr/bin/env bash
 set -euo pipefail
+
+# The harness supplies these variables only to the dialogs that need them.
+declare -g MOCK_OUTPUT_DIR MOCK_LATE_CANCEL_RECEIPT MOCK_CANCEL_DIALOG_RECEIPT
 
 wait_for_mock_worker_start() {
     local attempt=0
@@ -1742,6 +1930,9 @@ case ${1:-} in
             printf -v entry_output '%*s' \
                 "${MOCK_ZENITY_ENTRY_OUTPUT_BYTES}" ''
             printf '%s' "${entry_output// /X}"
+            if [[ -n ${MOCK_ENTRY_RECEIPT:-} ]]; then
+                printf '%d\n' "${#entry_output}" >>"${MOCK_ENTRY_RECEIPT}"
+            fi
             exit 0
         fi
         printf '%s\n' \
@@ -1812,12 +2003,15 @@ case ${1:-} in
         if [[ ${MOCK_CANCEL_AFTER_EOF:-0} == 1 ]]; then
             cat >/dev/null
             sleep "${MOCK_CANCEL_AFTER_EOF_JITTER_SECONDS:-0}"
+            trap 'printf "%d\n" "$?" >>"${MOCK_LATE_CANCEL_RECEIPT:?}" || :' EXIT
             exit 1
         fi
         if [[ ${MOCK_CANCEL:-0} == 1 ]]; then
             IFS= read -r _ || true
             wait_for_mock_worker_start
             sleep "${MOCK_CANCEL_JITTER_SECONDS:-0}"
+            # A failed wait can itself exit 1. Arm only the intended action.
+            trap 'printf "%d\n" "$?" >>"${MOCK_CANCEL_DIALOG_RECEIPT:?}" || :' EXIT
             exit 1
         fi
 
@@ -1891,6 +2085,18 @@ case ${1:-} in
         exit "${MOCK_QUESTION_STATUS:-1}"
         ;;
     --info)
+        if [[ -n ${MOCK_CANCEL_RESULT_LOG:-} ]]; then
+            # Observe the engine's actual target while its private session
+            # still exists. A failed traversal must not attest absence.
+            [[ ${3:-} == '--text=The download was canceled.' ]] || exit 70
+            IFS= read -r -d '' result <"${MOCK_CANCEL_RESULT_LOG}"
+            session=${result%/*}
+            [[ ${result} == "${TMPDIR:?}"/yt-dlp-gui.????????/result.txt &&
+                -d ${session} && ! -L ${session} ]] || exit 70
+            unexpected=$(LC_ALL=C find "${session}" -mindepth 1 -maxdepth 1 \
+                -name result.txt -printf 'present')
+            printf 'checked%s\n' "${unexpected}" >>"${MOCK_CANCEL_RESULT_LOG}.check"
+        fi
         if [[ -n ${MOCK_INFO_ARGS_LOG:-} ]]; then
             printf '%s\0' "$@" >"${MOCK_INFO_ARGS_LOG}"
         fi
@@ -1941,12 +2147,43 @@ set -euo pipefail
 if [[ ${1:-} == -I && ${2:-} == -S && ${3:-} == -u && ${4:-} == -c &&
     ${5:-} == *'[YTDLP_DIAGNOSTIC]'* ]]; then
     if [[ ${MOCK_PIPELINE_REDACTOR_FAILURE:-0} == 1 ]]; then
+        if [[ -n ${MOCK_PLAN_OUTCOMES:-} ]]; then
+            trap '(printf "%s\n" "$?" >>"${MOCK_PLAN_OUTCOMES}/filter") || :' EXIT
+        fi
         exit 75
     fi
+    program=$5
+    if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 || ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
+        # A second generic message produces the same category. Observe the
+        # synthetic input at the actual read, including the LF of every line.
+        anchor='        line = sys.stdin.buffer.readline(line_limit + 1)'
+        before=${program%%"${anchor}"*}
+        after=${program#*"${anchor}"}
+        [[ ${before} != "${program}" && ${after} != *"${anchor}"* ]] || exit 98
+        witness=''
+        if [[ ${MOCK_FORBIDDEN_EXTERNAL_ERROR:-0} == 1 ]]; then
+            witness='
+        if hashlib.sha256(line).hexdigest() == "2b18d5a1b44b272b2aac73b06109e4fc82b82570a748e67ad09f665a43993776":
+            sys.stdout.buffer.write(b"[MOCK_PLAN_DIAGNOSTIC_READ]\n")'
+        fi
+        if [[ ${MOCK_PRIVATE_YTDLP_DIAGNOSTIC:-0} == 1 ]]; then
+            # The GUI control also suppresses all filter output. A private
+            # receipt at EOF proves the three private lines and final fallback.
+            witness+='
+        digest.update(line)
+        if not line and digest.hexdigest() == "7cdf8e12360bfe381c4e9b66447e595e3ca7b48eaef1def61f0552a7aab608f9":
+            with open(os.environ["MOCK_GUI_INPUT_RECEIPT"], "xb") as receipt:
+                receipt.write(b"read\n")'
+        fi
+        program="import hashlib
+digest = hashlib.sha256()
+${before}${anchor}${witness}${after}"
+    fi
     if [[ ${MOCK_YTDLP_DIAGNOSTIC_DROP:-0} == 1 ]]; then
-        program=$5
         [[ ${program} == *'sys.stdout.buffer.write(message)'* ]] || exit 98
         program=${program//sys.stdout.buffer.write(message)/pass}
+    fi
+    if [[ ${program} != "$5" ]]; then
         exec /usr/bin/python3 -I -S -u -c "${program}"
     fi
 fi
@@ -2097,7 +2334,12 @@ else:
     if phase == "aria2":
         workspace = Path(option_value("--dir")).parent
     elif phase == "native":
-        workspace = Path(option_value("--output")).parent
+        # Compare the template with the directory decoded by the yt-dlp
+        # fixture. A literal percent or dollar must survive in the receipt.
+        workspace = Path(os.environ["MOCK_OUTPUT_DIR"])
+        template = str(workspace).replace("%", "%%").replace("$", "%(id&$|$)s")
+        if Path(option_value("--output")).parent != Path(template):
+            raise SystemExit("native transfer workspace template mismatch")
 
 if workspace is not None:
     assert workspace.name.startswith(".media-work."), workspace
@@ -2121,8 +2363,23 @@ for proc in Path("/proc").glob("[0-9]*/cmdline"):
     except (FileNotFoundError, PermissionError, ProcessLookupError):
         continue
     leaked |= any(token in data for token in tokens)
+# In the cancellation cases identify the planned protocol and the one
+# actually handed to native yt-dlp. Never log arbitrary plan content.
+label = phase
+if os.environ.get("MOCK_NETWORK_CANCEL") == "1" and phase in {"plan", "native"}:
+    if phase == "plan":
+        observed = arguments[2]
+    elif sum(arg.partition("=")[0] == "--load-info-json" for arg in arguments) != 1:
+        observed = "ambiguous"
+    else:
+        replay = json.loads(Path(option_value("--load-info-json")).read_bytes())
+        (selected,) = replay["formats"]
+        observed = selected.get("protocol")
+    if observed not in ("http", "m3u8_native", "http_dash_segments"):
+        observed = "invalid"
+    label += ":" + observed
 with open(os.environ["MOCK_NETWORK_PHASE_LOG"], "a", encoding="utf-8") as log:
-    log.write(phase + (":leaked\n" if leaked else ":private\n"))
+    log.write(label + (":leaked\n" if leaked else ":private\n"))
 if private_paths:
     with open(os.environ["MOCK_NETWORK_PHASE_LOG"] + ".paths", "a", encoding="utf-8") as log:
         for path in private_paths:
@@ -2141,7 +2398,9 @@ import time
 
 name, engine, output, result, log_path = sys.argv[1:]
 started = Path(os.environ["MOCK_STARTED_MARKER"])
-with open(log_path, "wb") as log:
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+log = open(log_path, "wb")
+try:
     process = subprocess.Popen(
         [engine, "--output-dir", output, "--mode", "video", "--result-file", result,
          "--", "https://example.com/watch?v=network-signal"], stdout=log,
@@ -2156,20 +2415,42 @@ with open(log_path, "wb") as log:
             [engine, "--output-dir", output, "--mode", "video",
              "--", "https://example.com/watch?v=network-competing"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
-        if competing.returncode != 75:
-            raise RuntimeError("a second session acquired the active network destination")
+        # A temporary failure elsewhere in the engine can also return 75.
+        conflict = (b"Error: media resources are currently reserved by another download; "
+                    b"retry after it finishes.")
+        if competing.returncode != 75 or conflict not in competing.stdout.splitlines():
+            raise RuntimeError(f"expected a media reservation conflict, got status {competing.returncode}")
         signum = getattr(signal, "SIG" + name)
-        process.send_signal(signum)
+        early = process.poll()
+        if early is not None:
+            raise RuntimeError(f"network worker exited before signal {name} with status {early}")
+        # No other waiter can release this direct child's PID. Unlike
+        # Popen.send_signal, do not silently accept a missing target.
+        os.kill(process.pid, signum)
         status = process.wait(timeout=15)
         if status != 128 + signum:
             raise RuntimeError(f"network signal {name} returned unexpected status {status}")
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        primary = sys.exception()
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        except BaseException as cleanup_error:
+            if primary is None:
+                raise
+            primary.add_note(f"network worker cleanup also failed ({type(cleanup_error).__name__})")
+finally:
+    primary = sys.exception()
+    try:
+        log.close()
+    except BaseException as close_error:
+        if primary is None:
+            raise
+        primary.add_note(f"network log close also failed ({type(close_error).__name__})")
 PY_NETWORK_SIGNAL
 }

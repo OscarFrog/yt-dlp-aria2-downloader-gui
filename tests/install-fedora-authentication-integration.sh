@@ -41,7 +41,10 @@ prepare_fixture() {
     cat >"${mock_bin}/curl" <<'EOF_CURL'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ ${MOCK_CURL_FAIL:-0} != 1 ]] || exit 22
+if [[ ${MOCK_CURL_FAIL:-0} == 1 ]]; then
+    trap 'printf "%s\0" curl "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
+    exit 22
+fi
 output=''
 previous=''
 for argument in "$@"; do
@@ -53,13 +56,13 @@ for argument in "$@"; do
     [[ ${argument} == --output ]] && previous=--output
 done
 [[ -n ${output} ]] || exit 64
-printf '%s\n' fixture >"${output}"
+case ${output##*/} in
+    RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
+    rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
+    *) exit 70 ;;
+esac
+printf 'fixture-%s\n' "${source_role}" >"${output}"
 if [[ -n ${MOCK_RPMFUSION_ORIGINALS:-} ]]; then
-    case ${output##*/} in
-        RPM-GPG-KEY-rpmfusion-free-fedora-2020) source_role=key ;;
-        rpmfusion-free-release-45.noarch.rpm) source_role=rpm ;;
-        *) exit 70 ;;
-    esac
     [[ ${output} == /* ]] || exit 70
     ln -sT -- "${output}" "${MOCK_RPMFUSION_ORIGINALS}/${source_role}.download"
 fi
@@ -68,7 +71,10 @@ EOF_CURL
     cat >"${mock_bin}/gpg" <<'EOF_GPG'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ ${MOCK_GPG_FAIL:-0} != 1 ]] || exit 2
+if [[ ${MOCK_GPG_FAIL:-0} == 1 ]]; then
+    trap 'printf "%s\0" gpg "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
+    exit 2
+fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     key_path=${*: -1}
     key_content=$(<"${key_path}")
@@ -91,7 +97,7 @@ if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
     key_content=$(<"${key_path}")
     printf 'rpmfusion-gpg-path=%s\nrpmfusion-gpg-content=%s\n' \
         "${key_path}" "${key_content}" >>"${MOCK_STAGE_LOG}"
-    [[ ${key_content} == fixture ]] || exit 2
+    [[ ${key_content} == fixture-key ]] || exit 2
 fi
 validity=${MOCK_GPG_VALIDITY:--}
 fingerprint=${MOCK_GPG_FINGERPRINT:-E9A491A3DE247814E7E067EAE06F8ECDD651FF2E}
@@ -120,6 +126,9 @@ if [[ ${1:-} == -E && ${2:-} == '%{_arch}' ]]; then
     exit 0
 fi
 if [[ ${1:-} == -q ]]; then
+    if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+        printf '%s\0' query "$@" >>"${MOCK_FUSION_EVENTS}"
+    fi
     if [[ -n ${MOCK_INSTALLED_QUERY_LOG:-} ]]; then
         printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
         [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
@@ -147,7 +156,7 @@ if [[ ${1:-} == -qp ]]; then
         if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
             [[ $# == 5 && $2 == --qf && $3 == '%|OPENPGP?{signed}:{unsigned}|\n' &&
                 $4 == -- && $5 == /tmp/yt-dlp-aria2-downloader-rpmfusion.*/rpmfusion-release.rpm ]] || exit 64
-            printf 'metadata %s\n' "${MOCK_FUSION_SIGNATURE:?}" >>"${MOCK_FUSION_EVENTS}"
+            printf '%s\0' metadata "${MOCK_FUSION_SIGNATURE:?}" "$5" >>"${MOCK_FUSION_EVENTS}"
             printf '%s\n' "${MOCK_FUSION_SIGNATURE}"
         else
             printf '%s\n' signed
@@ -163,6 +172,9 @@ if [[ ${1:-} == -qp ]]; then
         exit 0
     fi
     [[ ${query_format} == '%{NEVRA}\n' ]] || exit 64
+    if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+        printf '%s\0' identity "$@" >>"${MOCK_FUSION_EVENTS}"
+    fi
     printf '%s\n' \
         "${MOCK_RPM_FUSION_NEVRA:-rpmfusion-free-release-45-2.noarch}"
     exit 0
@@ -174,20 +186,18 @@ EOF_RPM
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
-    case ${*: -2:1} in
-        --checksig) event=verify ;;
-        --import)
-            if [[ $1 == --define ]]; then event=isolated-import; else event=system-import; fi
-            ;;
-        *) exit 64 ;;
-    esac
-    printf '%s\n' "${event}" >>"${MOCK_FUSION_EVENTS}"
-fi
-if [[ " $* " == *' --checksig '* && ${MOCK_RPMKEYS_CHECK_FAIL:-0} == 1 ]]; then
-    exit 1
+    printf '%s\0' rpmkeys "$#" "$@" >>"${MOCK_FUSION_EVENTS}"
+    if [[ ${MOCK_RPMKEYS_CHECK_FAIL:-0} == 1 && ${*: -2:1} == --checksig ]]; then
+        # A failure before injection can also produce installer status 65.
+        trap 'printf "%s\0" injected "$?" >>"${MOCK_FUSION_EVENTS}"' EXIT
+        exit 1
+    fi
 fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     operand=${*: -1}
+    for argument in "$@"; do
+        [[ ${argument} != "${MOCK_ORIGINAL_KEY:?}" ]] || exit 74
+    done
     if [[ " $* " == *' --checksig '* ]]; then
         [[ $(<"${operand}") == verified-rpm ]] || exit 1
         printf 'isolated-check-path=%s\nisolated-check-content=%s\n' \
@@ -200,7 +210,7 @@ fi
 if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
     operand=${*: -1}
     if [[ " $* " == *' --checksig '* ]]; then
-        [[ $(<"${operand}") == fixture ]] || exit 1
+        [[ $(<"${operand}") == fixture-rpm ]] || exit 1
         printf 'rpmfusion-isolated-check-path=%s\nrpmfusion-isolated-check-content=%s\n' \
             "${operand}" "$(<"${operand}")" >>"${MOCK_STAGE_LOG}"
     elif [[ " $* " == *' --import '* && " $* " != *' --define '* ]]; then
@@ -215,8 +225,8 @@ EOF_RPMKEYS
 #!/usr/bin/env bash
 set -euo pipefail
 : "${MOCK_DNF_LOG:?}"
-if [[ -n ${MOCK_FUSION_EVENTS:-} && ${*: -1} == */rpmfusion-release.rpm ]]; then
-    printf 'dnf\n' >>"${MOCK_FUSION_EVENTS}"
+if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
+    printf '%s\0' dnf "$#" "$@" >>"${MOCK_FUSION_EVENTS}"
 fi
 printf '%q ' "$@" >>"${MOCK_DNF_LOG}"
 printf '\n' >>"${MOCK_DNF_LOG}"
@@ -238,6 +248,9 @@ set -euo pipefail
 source_path=${*: -2:1}
 destination_path=${*: -1}
 /usr/bin/install "$@"
+if [[ -n ${MOCK_FUSION_EVENTS:-} && ${destination_path##*/} == rpmfusion-release.rpm ]]; then
+    printf '%s\n' "${destination_path}" >>"${MOCK_FUSION_EVENTS}.stage"
+fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     case ${source_path} in
         "${MOCK_ORIGINAL_RPM}")
@@ -306,15 +319,73 @@ run_enable_rpm_fusion() {
     local mock_bin=$2
     shift 2
 
+    # Each invocation is synchronous and owns a fresh trace in this suite's private root.
+    : >"${TEST_ROOT}/fusion.events" || test_error 'Cannot initialize the RPM Fusion trace.'
+    : >"${TEST_ROOT}/fusion.events.stage" || test_error 'Cannot initialize the RPM Fusion stage record.'
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     env \
         PATH="${mock_bin}:/usr/bin:/bin" \
+        MOCK_FUSION_EVENTS="${TEST_ROOT}/fusion.events" \
+        MOCK_FUSION_SIGNATURE=signed \
+        MOCK_RPMKEYS_CHECK_FAIL=0 \
+        MOCK_CURL_FAIL=0 MOCK_GPG_FAIL=0 \
         MOCK_DNF_LOG="${TEST_ROOT}/dnf.log" \
         MOCK_ROOT_COMMAND_LOG="${TEST_ROOT}/root-commands.log" \
         MOCK_STAGE_LOG="${TEST_ROOT}/stage.log" \
         "$@" \
         bash -c 'source "$1"; enable_rpm_fusion "$2"' \
         bash "${library_copy}" 45
+}
+
+# Compare the ordered transaction against the package copied by install, independently
+# of the paths and flags observed in the rpmkeys and DNF calls.
+assert_rpm_fusion_trace() {
+    (($# == 1)) || test_error 'assert_rpm_fusion_trace requires one transaction phase.'
+    local phase=$1 events="${TEST_ROOT}/fusion.events" comparison=0
+    local package='' stage='' keyring='' signature=signed
+    local -a isolated=() expected_trace=(query -q --qf '%{NEVRA}\n' rpmfusion-free-release)
+    case ${phase} in
+        curl) expected_trace+=(curl 22) ;;
+        gpg) expected_trace+=(gpg 2) ;;
+        none | unsigned | invalid | identity | install) ;;
+        *) test_error 'Unknown RPM Fusion transaction phase.' ;;
+    esac
+    if [[ ${phase} != none && ${phase} != curl && ${phase} != gpg ]]; then
+        package=$(<"${events}.stage") || test_error 'Cannot read the RPM Fusion stage record.'
+        [[ ${package} =~ ^/tmp/yt-dlp-aria2-downloader-rpmfusion\.[[:alnum:]]{8}/rpmfusion-release\.rpm$ ]] \
+            || fail 'RPM Fusion transaction requires one staged package.'
+        stage=${package%/*}
+        keyring="${stage}/rpmfusion-rpm-keyring"
+        [[ ${phase} != unsigned ]] || signature=unsigned
+        expected_trace+=(metadata "${signature}" "${package}")
+    fi
+    if [[ ${phase} == invalid || ${phase} == identity || ${phase} == install ]]; then
+        isolated=(
+            --define '_keyring fs'
+            --define "_keyringpath ${keyring}"
+            --define "_keyring_lockpath ${keyring}/.keyring.lock"
+            --define "_rpmlock_path ${keyring}/.rpm.lock"
+        )
+        expected_trace+=(
+            rpmkeys 10 "${isolated[@]}" --import "${stage}/rpmfusion-key.asc"
+            rpmkeys 10 "${isolated[@]}" --checksig "${package}"
+        )
+    fi
+    if [[ ${phase} == invalid ]]; then
+        expected_trace+=(injected 1)
+    elif [[ ${phase} == identity || ${phase} == install ]]; then
+        expected_trace+=(identity -qp --qf '%{NEVRA}\n' -- "${package}")
+    fi
+    if [[ ${phase} == install ]]; then
+        expected_trace+=(
+            rpmkeys 2 --import "${stage}/rpmfusion-key.asc"
+            dnf 4 install --assumeyes --setopt=localpkg_gpgcheck=True "${package}"
+        )
+    fi
+    printf '%s\0' "${expected_trace[@]}" >"${events}.expected" || test_error 'Cannot record the RPM Fusion reference.'
+    cmp -s -- "${events}.expected" "${events}" || comparison=$?
+    ((comparison < 2)) || test_error "Cannot compare the RPM Fusion transaction (${phase})."
+    ((comparison == 0)) || fail "Unexpected RPM Fusion transaction (${phase})."
 }
 
 # Verify the installed-package query and preserve the child's diagnostic channel.
@@ -334,6 +405,7 @@ assert_installed_rpm_fusion_release() {
             MOCK_INSTALLED_QUERY_LOG="${capture}/query" MOCK_CURL_FAIL=1 || actual=$?
     } >"${capture}/stdout" 2>"${capture}/stderr" || test_error 'Cannot capture the installed RPM Fusion command output.'
     assert_equals "${expected}" "${actual}" "${label}"
+    assert_rpm_fusion_trace none
     cmp -s -- "${capture}/expected" "${capture}/query" || comparison=$?
     ((comparison < 2)) || test_error "${label}: cannot compare installed-release queries (command status ${actual})."
     ((comparison == 0)) || fail "${label}: expected one query for the installed RPM Fusion release."
@@ -341,10 +413,12 @@ assert_installed_rpm_fusion_release() {
         # The private stderr capture belongs to the completed test command.
         # A failed read and a successful search with no matching line differ.
         comparison=0
-        # shellcheck disable=SC2310 # The helper returns its one grep command's status.
-        _file_has_exact_line "${capture}/stderr" \
-            "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
-            2>/dev/null || comparison=$?
+        {
+            # shellcheck disable=SC2310 # The helper returns its one grep command's status.
+            _file_has_exact_line "${capture}/stderr" \
+                "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
+                || comparison=$?
+        } 2>/dev/null || test_error "${label}: cannot start the installed-release stderr reader."
         case ${comparison} in
             0) ;;
             1) fail "${label}: expected the installed-release refusal reason on stderr." ;;
@@ -458,8 +532,9 @@ test_staging_signal_registration() {
     python3 -I -B - "${library_copy}" "${mock_bin}" "${TEST_ROOT}" <<'PY_STAGING_SIGNALS'
 from pathlib import Path
 import os
-import shutil
+import re
 import signal
+import stat
 import subprocess
 import sys
 
@@ -490,9 +565,13 @@ run_root() {
     "$@"
 }
 mktemp() {
-    local created=''
+    local created='' identity=''
     created=$(command /usr/bin/mktemp "$@") || return $?
-    printf '%s\n' "${created}" >>"${case_root}/paths"
+    if ! identity=$(LC_ALL=C stat -c '%d:%i' -- "${created}") ||
+        ! printf '%s\0%s\0' "${created}" "${identity}" >>"${case_root}/paths"; then
+        rmdir -- "${created}" || :
+        return 74
+    fi
     if [[ (${slot} == bootstrap && $* == -d) ||
         ($* == *"yt-dlp-aria2-downloader-${slot}."*) ]]; then
         if [[ ${phase} == acquisition || ${phase} == repeat ]]; then
@@ -528,6 +607,45 @@ else
 fi
 exit 99
 '''
+
+
+def remaining_stages(case, slot, phase):
+    """Only direct children of the case and the requested /tmp stage are eligible."""
+    try:
+        raw = (case/'paths').read_bytes()
+    except FileNotFoundError:
+        raw = b''
+    fields = raw.split(b'\0')
+    if fields[-1] or len(fields) % 2 != 1:
+        raise RuntimeError('truncated staging receipt')
+    pending = []
+    roles = []
+    for path_bytes, identity in zip(fields[0:-1:2], fields[1::2], strict=True):
+        path = Path(os.fsdecode(path_bytes))
+        if (os.fsencode(path) != path_bytes or not re.fullmatch(rb'[0-9]+:[0-9]+', identity)):
+            raise RuntimeError('malformed staging receipt')
+        if path.parent == case and re.fullmatch(r'tmp\.[a-zA-Z0-9]{10}', path.name):
+            roles.append('bootstrap')
+        elif slot != 'bootstrap' and path.parent == Path('/tmp') and re.fullmatch(
+                rf'yt-dlp-aria2-downloader-{slot}\.[a-zA-Z0-9]{{8}}', path.name):
+            roles.append(slot)
+        else:
+            raise RuntimeError('foreign staging receipt')
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity:
+            raise RuntimeError('replaced staging directory')
+        pending.append((path, info))
+    expected = ['bootstrap'] if slot != 'application' else []
+    if slot != 'bootstrap' and phase not in ('mktemp-error', 'unsafe-path'):
+        expected.append(slot)
+    if roles != expected:
+        raise RuntimeError(('staging acquisitions', roles, expected))
+    return pending
+
+
 for slot in ('application', 'rpmfusion', 'bootstrap'):
     phases = ('acquisition',) if slot == 'bootstrap' else ('acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
     for phase in phases:
@@ -538,27 +656,29 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
             foreign = case/'foreign'
             foreign.mkdir()
             (foreign/'keep').write_text('unowned input\n')
-            environment = dict(os.environ, PATH=f'{mock_bin}:/usr/bin:/bin',
+            environment = dict(os.environ, PATH=f'{mock_bin}:/usr/bin:/bin', TMPDIR=str(case),
                                MOCK_DNF_LOG=str(case/'dnf'), MOCK_STAGE_LOG=str(case/'stage'),
                                MOCK_ROOT_COMMAND_LOG=str(case/'root-commands'))
-            result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
-                                    env=environment, capture_output=True, text=True, timeout=10)
-            paths = (case/'paths').read_text().splitlines() if (case/'paths').exists() else []
             try:
+                result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
+                                        env=environment, capture_output=True, timeout=10, check=False)
                 expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path') else 128 + getattr(signal, 'SIG'+name)
                 if result.returncode != expected:
                     raise RuntimeError((slot, phase, name, result.returncode, expected, result.stderr))
-                if not paths and phase not in ('mktemp-error', 'unsafe-path'):
-                    raise RuntimeError((slot, phase, 'no acquisition was exercised'))
                 if (foreign/'keep').read_text() != 'unowned input\n':
                     raise RuntimeError((slot, phase, 'foreign path was changed'))
-                remaining = [path for path in paths if Path(path).exists()]
-                if remaining:
-                    raise RuntimeError((slot, phase, name, 'orphan staging', remaining))
-            finally:
-                for path in paths:
-                    if Path(path).is_dir() and not Path(path).is_symlink():
-                        shutil.rmtree(path)
+                if remaining_stages(case, slot, phase):
+                    raise RuntimeError((slot, phase, name, 'orphan staging'))
+            except BaseException as failure:
+                # The outer fixture owns the case. Never recursively remove a
+                # path derived from child output, even during timeout recovery.
+                try:
+                    for path, info in remaining_stages(case, slot, phase):
+                        if path.parent == Path('/tmp') and os.path.samestat(info, path.lstat()):
+                            path.rmdir()
+                except (OSError, RuntimeError) as secondary:
+                    failure.add_note(f'Staging recovery failed: {secondary}')
+                raise
 print('Fedora staging acquisition, registration, repeated signals and chmod failures passed.')
 PY_STAGING_SIGNALS
 }
@@ -572,9 +692,10 @@ main() {
     local staged_rpm_path=''
     local staged_key_path=''
     local staged_rpmfusion_path=''
+    local quoted_rpm='' quoted_key='' imported_key=''
     local rpmfusion_originals='' source_role='' comparison=0
 
-    for command_name in bash chmod cmp ln mktemp python3 rm sed; do
+    for command_name in bash chmod cmp ln mktemp python3 rm rmdir sed stat; do
         require_test_command "${command_name}"
     done
 
@@ -592,9 +713,7 @@ main() {
 
     assert_status 0 'authenticated RPM Fusion bootstrap' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}"
-    assert_file_contains "${TEST_ROOT}/dnf.log" \
-        '--setopt=localpkg_gpgcheck=True' \
-        'RPM Fusion local package verification remains enabled'
+    assert_rpm_fusion_trace install
     : >"${TEST_ROOT}/stage.log"
     rpmfusion_originals=$(mktemp -d -- "${TEST_ROOT}/rpmfusion-originals.XXXXXXXX") \
         || test_error 'Cannot create private RPM Fusion comparison records.'
@@ -609,6 +728,7 @@ main() {
     assert_status 0 'RPM Fusion root staging survives source replacement' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_RPMFUSION_STAGE_MUTATION=1 MOCK_RPMFUSION_ORIGINALS="${rpmfusion_originals}"
+    assert_rpm_fusion_trace install
     for source_role in key rpm; do
         [[ ! -e ${rpmfusion_originals}/${source_role}.error ]] \
             || test_error "RPM Fusion ${source_role} original comparison failed."
@@ -618,21 +738,25 @@ main() {
         ((comparison == 0)) || fail "RPM Fusion ${source_role} original replacement was not observed exactly once."
     done
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-system-import-content=fixture' \
+        'rpmfusion-system-import-content=fixture-key' \
         'RPM Fusion system import consumes the staged verified certificate'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-gpg-content=fixture' \
+        'rpmfusion-gpg-content=fixture-key' \
         'RPM Fusion fingerprint inspection consumes the staged certificate'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-isolated-check-content=fixture' \
+        'rpmfusion-isolated-check-content=fixture-rpm' \
         'RPM Fusion isolated verification consumes the staged package'
     assert_file_contains "${TEST_ROOT}/stage.log" \
-        'rpmfusion-dnf-content=fixture' \
+        'rpmfusion-dnf-content=fixture-rpm' \
         'RPM Fusion DNF consumes the staged verified package'
     staged_rpmfusion_path=$(sed -n 's/^rpmfusion-dnf-path=//p' \
         "${TEST_ROOT}/stage.log")
     [[ ${staged_rpmfusion_path} == /tmp/yt-dlp-aria2-downloader-rpmfusion.*/rpmfusion-release.rpm ]] \
         || fail 'RPM Fusion DNF did not use root staging.'
+    imported_key=$(sed -n 's/^rpmfusion-system-import-path=//p' "${TEST_ROOT}/stage.log") \
+        || test_error 'Cannot inspect the RPM Fusion system import.'
+    [[ ${imported_key} == "${staged_rpmfusion_path%/*}/rpmfusion-key.asc" ]] \
+        || fail 'RPM Fusion system import did not use the staged certificate.'
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
     assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
@@ -640,43 +764,62 @@ main() {
     assert_installed_rpm_fusion_release 65 'unqualified installed RPM Fusion release is rejected' \
         "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-99.noarch
 
-    assert_status 65 'wrong RPM Fusion fingerprint is rejected' \
+    assert_status_split 65 'wrong RPM Fusion fingerprint is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_GPG_FINGERPRINT=0000000000000000000000000000000000000000
-    assert_status 65 'revoked RPM Fusion certificate is rejected' \
+    assert_equals \
+        'Error: unexpected RPM Fusion bootstrap certificate: count=1 fingerprint=0000000000000000000000000000000000000000 validity=-' \
+        "${ASSERT_STDERR}" 'RPM Fusion fingerprint refusal reason'
+    assert_rpm_fusion_trace none
+    assert_status_split 65 'revoked RPM Fusion certificate is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_GPG_VALIDITY=r
-    assert_status 65 'wrong RPM Fusion NEVRA is rejected' \
+    assert_equals \
+        'Error: unexpected RPM Fusion bootstrap certificate: count=1 fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E validity=r' \
+        "${ASSERT_STDERR}" 'RPM Fusion revocation refusal reason'
+    assert_rpm_fusion_trace none
+    assert_status_split 65 'wrong RPM Fusion NEVRA is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
-    local signature_events="${TEST_ROOT}/rpmfusion-signature-events"
-    : >"${signature_events}"
-    assert_status 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
+    assert_equals \
+        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-45-99.noarch' \
+        "${ASSERT_STDERR}" 'RPM Fusion identity refusal reason'
+    assert_rpm_fusion_trace identity
+    assert_status_split 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=unsigned
-    assert_text_contains "${ASSERT_OUTPUT}" 'RPM Fusion bootstrap package has no OpenPGP signature.' \
+        MOCK_FUSION_SIGNATURE=unsigned
+    assert_equals 'Error: RPM Fusion bootstrap package has no OpenPGP signature.' "${ASSERT_STDERR}" \
         'unsigned RPM Fusion refusal reason'
-    assert_equals 'metadata unsigned' "$(<"${signature_events}")" \
-        'unsigned RPM Fusion bootstrap stops before keyring operations and DNF'
+    assert_rpm_fusion_trace unsigned
 
-    : >"${signature_events}"
-    assert_status 65 'RPM Fusion bootstrap rejects a failing isolated signature check' \
+    assert_status_split 65 'RPM Fusion bootstrap rejects a failing isolated signature check' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_FUSION_EVENTS="${signature_events}" MOCK_FUSION_SIGNATURE=signed MOCK_RPMKEYS_CHECK_FAIL=1
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'RPM OpenPGP signature verification failed against the isolated pinned certificate.' \
+        MOCK_RPMKEYS_CHECK_FAIL=1
+    assert_equals 'Error: RPM OpenPGP signature verification failed against the isolated pinned certificate.' \
+        "${ASSERT_STDERR}" \
         'invalid RPM Fusion signature refusal reason'
-    assert_equals $'metadata signed\nisolated-import\nverify' "$(<"${signature_events}")" \
-        'invalid RPM Fusion signature stops before system key import and DNF'
-    assert_status 69 'RPM Fusion network failure is bounded' \
+    assert_rpm_fusion_trace invalid
+    assert_status_split 69 'RPM Fusion network failure is bounded' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_CURL_FAIL=1
-    assert_status 65 'unreadable RPM Fusion certificate is rejected' \
+    assert_equals \
+        'Error: unable to download the RPM Fusion signing certificate.' \
+        "${ASSERT_STDERR}" 'RPM Fusion download refusal reason'
+    assert_rpm_fusion_trace curl
+    assert_status_split 65 'unreadable RPM Fusion certificate is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_GPG_FAIL=1
-    assert_status 65 'a different RPM Fusion epoch is rejected' \
+    assert_equals \
+        'Error: unable to inspect the RPM signing public certificate.' \
+        "${ASSERT_STDERR}" 'RPM Fusion certificate inspection refusal reason'
+    assert_rpm_fusion_trace gpg
+    assert_status_split 65 'a different RPM Fusion epoch is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-1:45-2.noarch
+    assert_equals \
+        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-1:45-2.noarch' \
+        "${ASSERT_STDERR}" 'RPM Fusion epoch refusal reason'
+    assert_rpm_fusion_trace identity
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     assert_status 0 'the Fedora 45 bootstrap is admitted' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 \
@@ -707,6 +850,8 @@ main() {
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_PACKAGE_ARCH=noarch \
         bash -c 'source "$1"; run_root() { "$@"; }; export MOCK_APPLICATION_VERSION=$APP_VERSION; validate_rpm_identity "$2"' \
         bash "${library_copy}" "${TEST_ROOT}/wrong-architecture/application.rpm"
+    [[ ${ASSERT_OUTPUT} == 'Error: unexpected Fedora 45 x86_64 application RPM identity.' ]] \
+        || fail 'Wrong architecture did not reach the application RPM identity check.'
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     assert_status 69 'a preinstalled repository cannot admit an unqualified Fedora release' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_RPM_FUSION_INSTALLED=1 \
@@ -785,10 +930,14 @@ main() {
     assert_file_contains "${TEST_ROOT}/stage.log" \
         'dnf-application-content=verified-rpm' \
         'DNF consumes the staged verified package'
-    assert_file_not_contains "${TEST_ROOT}/dnf.log" "${source_rpm}" \
+    # These two logs serialize each argument with Bash %q. The rpmkeys mock
+    # also checks argv directly when root execution does not pass through sudo.
+    printf -v quoted_rpm '%q' "${source_rpm}"
+    printf -v quoted_key '%q' "${source_key}"
+    assert_file_not_contains "${TEST_ROOT}/dnf.log" "${quoted_rpm}" \
         'DNF never reopens the mutable source RPM path'
     assert_file_not_contains "${TEST_ROOT}/root-commands.log" \
-        "rpmkeys --import ${source_key}" \
+        "rpmkeys --import ${quoted_key}" \
         'system key import never reopens the mutable source key path'
     staged_key_path=$(sed -n 's/^system-import-path=//p' \
         "${TEST_ROOT}/stage.log")
