@@ -4020,16 +4020,37 @@ exec /usr/bin/python3 "$@"
 EOF_MANIFEST_PYTHON
     chmod 0755 -- "${mock_bin}/bash" "${mock_bin}/shellcheck" "${mock_bin}/python3"
 
-    for profile in fast full; do
+    for profile in fast full static-failure; do
         for jobs in 1 4; do
+            # The inverse completion fixture requires concurrent workers.
+            if [[ ${profile} == static-failure && ${jobs} == 1 ]]; then
+                continue
+            fi
             invocation_root="${manifest_root}/${profile}-${jobs}"
             mkdir -p -- "${invocation_root}"
-            assert_status 0 "run-all executes the exact ${profile} manifest" \
-                env \
-                PATH="${mock_bin}:/usr/bin:/bin" \
-                RUN_ALL_MANIFEST_LOG_DIR="${invocation_root}" \
-                "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
-                "--${profile}" --jobs "${jobs}"
+            if [[ ${profile} == static-failure ]]; then
+                assert_status 19 \
+                    'run-all preserves Python manifest failure order and the static barrier' \
+                    env \
+                    PATH="${mock_bin}:/usr/bin:/bin" \
+                    RUN_ALL_MANIFEST_LOG_DIR="${invocation_root}" \
+                    RUN_ALL_MANIFEST_FAILURE_MODE=python-ordered \
+                    "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
+                    --fast --jobs "${jobs}"
+                assert_manifest_failure_order static shfmt-version-handoff 19 release-docs 29
+                assert_text_not_contains "${ASSERT_OUTPUT}" 'Starting: Runtime-manager integration' \
+                    'failed Python validation prevents the integration phase'
+                assert_text_not_contains "${ASSERT_OUTPUT}" 'Runner event: phase=integration ' \
+                    'failed Python validation emitted an integration event'
+            else
+                assert_status 0 "run-all executes the exact ${profile} manifest" \
+                    env \
+                    PATH="${mock_bin}:/usr/bin:/bin" \
+                    RUN_ALL_MANIFEST_LOG_DIR="${invocation_root}" \
+                    RUN_ALL_MANIFEST_FAILURE_MODE= \
+                    "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
+                    "--${profile}" --jobs "${jobs}"
+            fi
 
             if [[ ${profile} == full && ${jobs} == 4 ]]; then
                 launch_ids=()
@@ -4126,9 +4147,11 @@ def read_record(path: pathlib.Path) -> tuple[str, ...]:
 actual_bash = collections.Counter(
     read_record(path) for path in root.glob("bash.*.bin")
 )
-expected_suites = (
-    fast_suite_commands if profile == "fast" else full_suite_commands
-)
+expected_suites = {
+    "fast": fast_suite_commands,
+    "full": full_suite_commands,
+    "static-failure": [],
+}[profile]
 expected_bash = collections.Counter(static_bash_commands + expected_suites)
 if actual_bash != expected_bash:
     raise AssertionError(
@@ -4183,18 +4206,6 @@ PY_MANIFEST
         --fast --jobs 4
 
     assert_manifest_failure_order integration test-runner 17 runtime-manager 23
-
-    assert_status 19 \
-        'run-all preserves Python manifest failure order and the static barrier' \
-        env \
-        PATH="${mock_bin}:/usr/bin:/bin" \
-        RUN_ALL_MANIFEST_LOG_DIR="${failure_root}" \
-        RUN_ALL_MANIFEST_FAILURE_MODE=python-ordered \
-        "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
-        --fast --jobs 4
-    assert_manifest_failure_order static shfmt-version-handoff 19 release-docs 29
-    assert_text_not_contains "${ASSERT_OUTPUT}" 'Starting: Runtime-manager integration' \
-        'failed Python validation prevents the integration phase'
 
     assert_status 17 \
         'run-all preserves canonical full-manifest failure order after priority completion' \

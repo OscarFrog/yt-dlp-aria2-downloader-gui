@@ -1582,6 +1582,9 @@ The manifest fixtures exercise this rule with two distinct failures per case.
 The first task in manifest order waits for its peer's completion record in
 the current invocation. Check both statuses exactly once and use the recorded
 monotonic milliseconds to prove inverse completion, regardless of report order.
+The inverted Python failures use a separate invocation directory. Require the
+complete static command inventory, no integration commands and no integration
+events. A silent suite launch must still be detected from its argv record.
 
 The Python version, source-archive, CI-proof, automation-handoff, formatter
 bootstrap and autonomous Zenity evidence suites are explicit timed tasks in
