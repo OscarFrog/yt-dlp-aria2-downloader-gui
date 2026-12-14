@@ -3706,15 +3706,19 @@ PY_PRE_ENV_CONTROL
         fi
         expected_observer_status=${observed_status}
         first_elapsed=${elapsed}
-        release_status=0
+        release_status=unobserved
         if [[ ${control} == identity-rejection* || ${control} == foreign-parent ]]; then
             read -r started unused </proc/uptime
             # The first observer failed while leaving this child untouched.
             # Bound its independently requested release before the parent reaps.
             # shellcheck disable=SC2310 # Capture secondary failure before reaping.
-            wait_for_mock_pre_env_exit "${child_pid}" "${child_start}" "${parent_pid}" \
+            if wait_for_mock_pre_env_exit "${child_pid}" "${child_start}" "${parent_pid}" \
                 "${started}" 1 "${control}-released" "${worker_log}" \
-                >/dev/null || release_status=$?
+                >/dev/null; then
+                release_status=0
+            else
+                release_status=$?
+            fi
         fi
         if [[ ${control} == cached-status ]]; then
             # Termination was observed above. Force a missing proc entry while
@@ -3725,9 +3729,13 @@ PY_PRE_ENV_CONTROL
             [[ ! -e /proc/${child_pid}/stat ]] || fail 'Reaped control still has a proc entry.'
             read -r started unused </proc/uptime
             # shellcheck disable=SC2310 # A failed observation cannot discard the saved status.
-            wait_for_mock_pre_env_exit "${child_pid}" "${child_start}" "${parent_pid}" \
+            if wait_for_mock_pre_env_exit "${child_pid}" "${child_start}" "${parent_pid}" \
                 "${started}" 1 "${control}" "${worker_log}" \
-                >/dev/null || release_status=$?
+                >/dev/null; then
+                release_status=0
+            else
+                release_status=$?
+            fi
         fi
         if [[ ${control} == expired-before-wait ]]; then
             # The child is already waitable, but the functional permission has expired.
@@ -3796,8 +3804,13 @@ PY_PRE_ENV_IDENTITY_REFUSAL
             assert_equals 65 "${observed_status}" 'a later 130 preserves the initial refusal'
             assert_equals '' "${elapsed}" 'a refused observation has no success duration'
         fi
-        assert_equals 0 "${release_status}" \
-            "pre-env observer ${control} bounded release observation"
+        case ${control} in
+            identity-rejection | identity-rejection-130 | foreign-parent | cached-status)
+                assert_equals 0 "${release_status}" \
+                    "pre-env observer ${control} bounded release observation"
+                ;;
+            *) : ;; # The initial observation and reap are sufficient for other controls.
+        esac
     done
 }
 

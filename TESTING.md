@@ -2032,7 +2032,9 @@ supported syntax produces a test error.
 
 The crash/residue scenario shares one dedicated destination for its crash,
 conflicting retry and independent-media control; its active checkpoint cannot
-contaminate unrelated scenarios. The isolated `engine-staging` group additionally
+contaminate unrelated scenarios. A conflicting retry must reach planning once,
+exit 75 for the active checkpoint and leave both transfer receipts empty.
+The isolated `engine-staging` group additionally
 runs the existing internal-record cleanup case against the normal fixture output
 after that crash. This checks their composition without repeating the engine
 campaign. The aggregates already reach this same case in the network sequence.
@@ -3606,6 +3608,9 @@ return status only. Validate the record before opening the launch gate or
 using a duration in arithmetic. Reject embedded NUL bytes even when Bash
 command substitution would discard them. A lost status diagnostic fails
 the observation without replacing a prior error or the child's wait status.
+Identity rejection, foreign parent and cached status additionally require a
+successful second observation. Check it after reaping the child. Other cases
+must not count a default success as evidence of that observation.
 The descriptor probe checks each reader's executable and FIFO on standard
 input, then collects both readers before reporting success. An empty table
 or missing metadata for a descriptor still present in procfs cannot prove

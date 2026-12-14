@@ -2185,11 +2185,15 @@ PY_OWNED_STAGING_CRASH
     prepare_argument_log 'private-staging-crash-reservation'
     prepared_logs=$(capture_empty_mock_logs "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}") \
         || exit "$?"
-    assert_status 75 'uncertain crash keeps conflicting media reserved' \
+    assert_status_split 75 'uncertain crash keeps conflicting media reserved' \
         env MOCK_OUTPUT_DIR="${crash_output}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${crash_output}" --mode audio \
         -- 'https://example.com/watch?v=private-staging-crash'
+    assert_mock_receipt "${MOCK_PLAN_CALL_LOG}" call 'conflicting retry reached planning'
+    _text_contains_literal $'\n'"${ASSERT_STDERR}"$'\n' \
+        $'\nError: [RESOURCE_BUSY] media resources remain reserved after an unconfirmed shutdown; inspect the preserved session\n' \
+        || fail 'The retry did not encounter the active crash checkpoint.'
     assert_mock_logs_stayed_empty "${prepared_logs}" \
         'An unconfirmed crash allowed another transfer into its resources.' \
         "${MOCK_POST_CALL_LOG}" "${MOCK_ARIA2_ARG_LOG}"
