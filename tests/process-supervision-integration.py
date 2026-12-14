@@ -6617,6 +6617,29 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 setsid, waitpid = os.setsid, os.waitpid
 marker = Path(sys.argv[2])
+if marker.name in ('refused', 'cancelled'):
+    import errno
+    probe = module.check_capabilities
+    refusal = OSError(errno.EAGAIN, 'fork refused')
+    def deny():
+        print('fork', flush=True)
+        if marker.name == 'cancelled':
+            os.kill(os.getpid(), signal.SIGINT)
+        raise refusal
+    def admit():
+        probe()
+        os.fork = deny
+    module.check_capabilities = admit
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    try:
+        status = module.supervise(['/bin/false'], 1, .1)
+    except OSError as error:
+        if error is not refusal:
+            raise
+        status = 81
+    if signal.pthread_sigmask(signal.SIG_BLOCK, []) != previous:
+        sys.exit(82)
+    sys.exit(status)
 def hold():
     if marker.name == 'after':
         setsid()
@@ -6636,10 +6659,15 @@ os.setsid, os.waitpid = hold, collect
 sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                           6 if marker.name == 'before' else .3, .15))
 ''', encoding='utf-8')
-        for phase, expected_status in (('before', 130), ('after', 137)):
+        for phase, expected_status in (('refused', 81), ('cancelled', 130), ('before', 130), ('after', 137)):
             with self.subTest(startup=phase):
                 pending = self.launch([sys.executable, '-I', '-B', str(startup),
                                        str(PROJECT / 'private-process-supervisor.py'), str(self.root / phase)])
+                if phase in ('refused', 'cancelled'):
+                    out, err = pending.communicate(timeout=4)
+                    self.assertEqual((out, err), (b'fork\n', b''))
+                    self.assertEqual(pending.returncode, expected_status)
+                    continue
                 held = int(self.wait_file(phase, pending))
                 if phase == 'before':
                     pending.send_signal(signal.SIGINT)

@@ -2837,6 +2837,11 @@ python3 -B tests/art-media-integration.py --real-tools
 ./tests/private-aria2-plan-integration.sh
 ```
 
+The GUI selection fixture models unconfirmed shutdown during a channel
+open failure and a stalled analysis dialog. Both paths must report the
+specific error, retain the dialog PID through EXIT and avoid a replacement
+window. The fixture reaps its own child and checks the raw wait status.
+
 The catalogue suite belongs to the canonical static schedule and keeps raw
 ambiguous track/manifests in its fixtures: Japanese audio under a French global
 version, full versus forced translations, German MAL mixed into `de-forced`,
@@ -3788,6 +3793,9 @@ restores the caller's signal mask even after a failed close. A cleanup OS error
 keeps an earlier failure primary. A Python interrupt delivered while restoring
 the mask propagates without printing a preceding private exception. If the
 probe child's sleep raises, it exits immediately without running caller code.
+After a successful probe, refuse the command fork with EAGAIN. Require the
+original exception without cancellation and status 130 with SIGINT queued
+during fork. Both cases must reach the injection and restore the original mask.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,

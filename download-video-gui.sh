@@ -2965,6 +2965,19 @@ Path: ${STATE_DIR}"
     fi
 }
 
+# A replacement dialog would overwrite the child still owned by EXIT.
+fail_arte_analysis_dialog() {
+    local message=$1
+
+    # shellcheck disable=SC2310 # Only confirmed shutdown releases the PID slot.
+    if stop_gui_children; then
+        show_error "${message}"
+    else
+        gui_stderr "Error: ${message}"
+    fi
+    exit 1
+}
+
 # The same supervised engine pauses before reserving or downloading media.
 # Only an atomic confirmed selection releases that pause.
 wait_for_arte_catalogue() {
@@ -2982,8 +2995,7 @@ wait_for_arte_catalogue() {
     # Zenity was spawned first, so it cannot inherit this writer and prevent EOF.
     if ! exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; then
         finish_signal_registration
-        show_error 'Unable to open the track analysis progress channel.'
-        exit 1
+        fail_arte_analysis_dialog 'Unable to open the track analysis progress channel.'
     fi
     finish_signal_registration
     printf '0\n' >&"${ARTE_PROGRESS_FD}"
@@ -3012,10 +3024,7 @@ wait_for_arte_catalogue() {
     done
     # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
     if gui_child_is_running "${ZENITY_PID}"; then
-        # shellcheck disable=SC2310 # Cleanup retains any unconfirmed child.
-        stop_gui_children || true
-        show_error 'The track analysis dialog did not close.'
-        exit 1
+        fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''

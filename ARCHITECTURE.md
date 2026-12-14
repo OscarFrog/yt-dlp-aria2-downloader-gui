@@ -210,6 +210,9 @@ shutdown remains unconfirmed, cleanup preserves the session and live log, so
 later producer writes remain accessible by the same path. Only confirmed
 shutdown permits normal session removal; the snapshot is not automatically
 refreshed and does not claim to contain later writes.
+If the track analysis channel fails to open or the dialog stalls, the GUI
+confirms dialog shutdown before opening an error window. Otherwise it reports
+the fixed message on stderr and keeps the original PID for EXIT cleanup.
 
 The GUI recognizes legacy audio-profile values solely to migrate old settings
 to the current single native-audio profile.
@@ -449,7 +452,9 @@ Timed runtime and FFprobe commands use `private-process-supervisor.py`. It
 remains in its caller's outer SID. Its direct child resets signal dispositions
 with shutdown signals blocked, creates a private SID and checks that its owner
 is still the parent before unblocking and executing the command. Cancellation
-and timeout cover registration. Until the private SID or leader exit is
+and timeout cover registration. If the command fork fails, the parent
+restores its signal mask. A recorded cancellation takes precedence, otherwise
+the original fork error propagates. Until the private SID or leader exit is
 observed, only the unreaped direct child can be targeted through its pidfd.
 On handoff, newly created descendants receive the outstanding request.
 A successful direct delivery excludes that leader from this one replay.

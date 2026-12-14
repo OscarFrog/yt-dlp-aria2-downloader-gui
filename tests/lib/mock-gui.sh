@@ -2376,6 +2376,36 @@ elif sys.argv[2] == 'missing':
 while True:
     time.sleep(0.2)
 ''')
+    # Model uncertain shutdown with a real, waitable child. A new message
+    # would take over the slot needed by EXIT to retain the first dialog.
+    refusal = r'''
+source "$1"
+ZENITY_COMMAND=(true)
+PROGRESS_PIPE="$2"
+PROGRESS_DIALOG_ERROR_FILE=/dev/null
+ARTE_CATALOG_FILE="$1"
+gui_child_is_running() { [[ $1 == "$!" ]]; }
+sleep() { :; }
+stop_gui_children() {
+    [[ ${ZENITY_PID} == "$!" ]] || exit 81
+    printf 'refused\n'
+    return 1
+}
+show_error() { printf 'replacement\n'; }
+trap 'status=0; wait "$!" || status=$?; [[ ${ZENITY_PID} == "$!" ]] && printf "retained %s\n" "$status"' EXIT
+wait_for_arte_catalogue
+'''
+    for channel, child_status, reason in (
+        ('/dev/null', 0, 'The track analysis dialog did not close.'),
+        (str(root / 'absent' / 'fifo'), 1, 'Unable to open the track analysis progress channel.'),
+    ):
+        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False)
+        # A failed FIFO open can also write a shell diagnostic from the
+        # child, on either side of the parent's fixed message.
+        if (result.returncode != 1 or result.stdout != f'refused\nretained {child_status}\n'.encode('ascii')
+                or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
+            raise AssertionError(f'analysis shutdown lost dialog ownership: {reason} {result.returncode} {result.stdout!r}')
     analysis_fixture = r'''
 source "$1"
 TEMP_DIR="$2/session"

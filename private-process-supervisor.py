@@ -247,7 +247,11 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     try:
         pid = os.fork()
     except OSError:
+        # A request queued during fork runs its handler on mask restoration.
+        # No child exists to reap, but cancellation keeps its usual priority.
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if requested:
+            return 128 + requested
         raise
     if pid == 0:
         try:
