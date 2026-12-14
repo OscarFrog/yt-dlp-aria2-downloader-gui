@@ -507,6 +507,11 @@ normal identity is validated, while persistent sentinels or errors still refuse
 admission. The state may precede reap because the kernel samples it before
 locking the identity. This observation does not prevent later
 permission changes, which retain the existing shutdown veto.
+The Bash child and session identity checks read the NUL-free Linux stat record
+through its final newline before locating the last closing parenthesis and
+interpreting state, parent, group or start time. A newline inside a directly
+owned child's name does not end the record. The GUI still refuses a multiline
+leader name when revalidating a group without a confirmed parent.
 The timed helper and GUI/engine Python predicates read procfs identity fields as
 ASCII independently of the locale, preserving arbitrary bytes in the unused process/thread name with
 surrogate escapes. A name truncated inside a multibyte character is not a

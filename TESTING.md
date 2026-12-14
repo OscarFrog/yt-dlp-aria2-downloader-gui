@@ -3790,6 +3790,11 @@ A separate group reference is required to distinguish that exit from an
 active sibling. Failure of an earlier required privacy check remains latched.
 Only a non-leader thread is renamed, keeping other parallel suites' root procfs
 inventories unaffected. Its private barrier is released after the verdict.
+The same method models two leaders whose names contain a false state and
+a newline. Both Bash entry points must recover the correct start time and
+reject the wrong parent. Only the owned child may reach the GUI's recording
+signal function. The runner must accept the observed generation and reject
+a different start time. No modeled PID receives a kernel signal.
 Refusal diagnostics retain status 69 and expose only a bounded category/errno;
 injected private exception messages, filenames and custom type names must remain
 absent from both the capability CLI and timed-command boundary.

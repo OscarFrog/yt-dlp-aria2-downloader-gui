@@ -1018,17 +1018,19 @@ acquire_resource_reservations() {
 
 process_is_running() {
     local pid=$1
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     kill -0 -- "${pid}" 2>/dev/null || return 1
 
     if [[ -r /proc/${pid}/stat ]]; then
-        if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+        # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${process_stat##*) }
+        process_state=${stat_record[0]##*) }
         process_state=${process_state%% *}
         [[ ${process_state} != Z && ${process_state} != X ]] || return 1
         return 0
@@ -1043,7 +1045,7 @@ process_is_session_group_leader() {
     local expected_parent=$2
     local output_variable=$3
     local allow_zombie=$4
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
     local process_parent=''
     local process_group=''
@@ -1055,10 +1057,11 @@ process_is_session_group_leader() {
     # session-leader identity that was adopted from the current worker tree.
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }"
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -1086,7 +1089,7 @@ process_is_direct_child_of() {
     local expected_parent=$2
     local output_variable=$3
     local allow_zombie=$4
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
     local process_parent=''
     local process_start_time=''
@@ -1095,10 +1098,11 @@ process_is_direct_child_of() {
     [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
         || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    read -r -a process_fields <<<"${stat_record[0]##*) }"
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}

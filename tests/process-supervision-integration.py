@@ -4622,6 +4622,64 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(len(reads), len(replies), 'admission did not confirm exactly once')
 
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
+        # A modeled leader can use a multiline name without changing the host's
+        # process inventory. Never send a real signal to a synthetic PID.
+        direct = ('process_is_running', 'process_is_session_group_leader',
+                  'process_is_direct_child_of')
+        common = r'''
+process_is_running 900001
+process_is_session_group_leader 900001 "$BASHPID" leader false
+process_is_direct_child_of 900001 "$BASHPID" child false
+[[ $leader == 12345 && $child == 12345 ]]
+process_is_direct_child_of 900002 "$BASHPID" child false && exit 81
+printf 'direct\n'
+'''
+        for filename, names, checks, expected_output in (
+            ('download-video.sh', direct, common, 'direct\n'),
+            ('download-video-gui.sh', direct + ('gui_child_is_running', 'signal_gui_children'),
+             common + r'''
+process_is_session_group_leader 900001 '' unknown false && exit 83
+ZENITY_PID=900001
+PROGRESS_MONITOR_PID=900002
+signal_gui_children TERM
+''', 'direct\n-TERM -- 900001\n'),
+            ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
+                                          'test_runner_read_active_child_start_time',
+                                          'test_runner_pid_has_group_identity'), r'''
+test_runner_read_start_time leader 900001
+test_runner_read_active_child_start_time child 900001 "$BASHPID"
+[[ $leader == 12345 && $child == 12345 ]]
+test_runner_pid_has_group_identity 900001 900001 '' 12345
+test_runner_pid_has_group_identity 900001 900001 '' 67890 && exit 82
+printf 'group\n'
+''', 'group\n'),
+        ):
+            with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
+                source = (PROJECT / filename).read_text(encoding='utf-8')
+                program = r'''set -euo pipefail
+leader=''
+child=''
+kill() { [[ $1 == -0 ]] || printf '%s\n' "$*"; }
+for pid in 900001 900002; do
+    mkdir "$pid"
+    parent=$BASHPID
+    [[ $pid == 900001 ]] || parent=$((BASHPID + 1))
+    {
+        printf '%s (ui) Z\nchild) S %s %s %s' "$pid" "$parent" "$pid" "$pid"
+        printf ' 0%.0s' {1..15}
+        printf ' 12345\n'
+    } >"$pid/stat"
+done
+'''
+                for name in names:
+                    start = source.index(f'\n{name}() {{\n') + 1
+                    program += source[start:source.index('\n}\n', start) + 3].replace('/proc/', './')
+                result = subprocess.run(['bash', '-s'], input=program + checks, cwd=root,
+                                        encoding='utf-8', capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(result.stdout, expected_output)
+
         module = self.supervisor_module()
         predicates = []
         for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
