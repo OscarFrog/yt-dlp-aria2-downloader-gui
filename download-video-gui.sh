@@ -2407,6 +2407,8 @@ select_url() {
 
 url_is_youtube() {
     (($# == 1)) || return 2
+    # Match the engine's ASCII host folding without changing the dialog locale.
+    local LC_ALL=C
     local requested_url=$1
     local url_authority=''
     local url_host=''

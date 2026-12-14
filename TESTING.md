@@ -2618,8 +2618,10 @@ The automated suite checks, among other things:
   Unicode, require the terminating LF, and reject NUL and size mismatches.
   Check line breaks in the chosen name and resolved target in both the
   GUI and the engine before handing off to the destination lock.
-  A failed or multiline XDG probe must
-  not select a directory even when its first line names an existing one.
+  A failed or multiline XDG probe must not select a directory even when
+  its first line names an existing one. Check the YouTube menu under C,
+  C.UTF-8 and Turkish UTF-8 when available. Require ASCII host matching
+  and preserve the dialog locale, including for Unicode lookalikes.
   Require the selected status, ordinary message, fixture markers and survival
   of an unrelated inode and its bytes. Exercise planning, cancellation,
   duration loss and media rejection. On HLS identity mismatches require

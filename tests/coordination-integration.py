@@ -140,6 +140,41 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_youtube_menu_uses_ascii_host_matching(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+expected_locale=$LC_ALL
+LAST_PROFILE=video
+run_zenity_capture() {
+    [[ $1 == selected && $2 == --list && $3 == --radiolist ]] || exit 81
+    local destination=$1
+    shift
+    while [[ ${1-} == --* ]]; do shift; done
+    [[ $# == 4 && $1 == TRUE && $3 == FALSE ]] || exit 82
+    [[ $4 == "$PROFILE_LABEL_AUDIO" && $LC_ALL == "$expected_locale" ]] || exit 83
+    printf -v "$destination" '%s' "$2"
+    ZENITY_STATUS=0
+}
+for host in 'YOUTUBE-NOCOOKIE.COM' 'www.YOUTUBE-NOCOOKIE.COM.:443' 'youtu.be' \
+            'YOUTUBE.COM.example.invalid' 'YOUTUBE-NOCOOKIE.COM' 'www.YOUTUBE-NOCOOKIE.COM.:443'; do
+    code=0
+    url_is_youtube "https://$host/vidéo" || code=$?
+    youtube=false
+    if ((code == 0)); then youtube=true; fi
+    chosen=unset
+    select_profile chosen "$youtube"
+    printf '%s %s\n' "$code" "$chosen"
+done
+'''
+        locales = subprocess.run(['locale', '-a'], capture_output=True, check=True, timeout=5).stdout.splitlines()
+        for language in ['C', 'C.UTF-8'] + (['tr_TR.utf8'] if b'tr_TR.utf8' in locales else []):
+            with self.subTest(language=language):
+                result = subprocess.run(['bash', '-s'], input=actor.encode(), capture_output=True,
+                                        env=dict(os.environ, LC_ALL=language), timeout=5)
+                self.assertEqual((result.returncode, result.stderr), (0, b''))
+                self.assertEqual(result.stdout, b'0 youtube-hls\n' * 3 + b'1 video\n' * 3)
+
     def test_folder_capture_rejects_nul_and_size_changes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
