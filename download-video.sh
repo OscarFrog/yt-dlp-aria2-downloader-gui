@@ -48,6 +48,8 @@ HLS_REMUX_FD_PATH=''
 HLS_SOURCE_TO_CLEAN=''
 HLS_SOURCE_TO_CLEAN_IDENTITY=''
 YTDLP_BATCH_FILE_TMP=''
+YTDLP_BATCH_FILE_IDENTITY=''
+YTDLP_BATCH_PARENT_IDENTITY=''
 ARTE_ENABLED=false
 ARTE_CATALOG=''
 ARTE_SELECTION=''
@@ -84,6 +86,7 @@ PRIVATE_ARIA2_INPUT=''
 PRIVATE_ARIA2_INPUT_IDENTITY=''
 PRIVATE_ARIA2_MANIFEST=''
 PRIVATE_ARIA2_MANIFEST_IDENTITY=''
+PRIVATE_ARIA2_REPLAY_IDENTITY=''
 OUTPUT_LOCK_FD=''
 OUTPUT_LOCK_FILE=''
 OUTPUT_LOCK_ROOT=''
@@ -216,7 +219,11 @@ cleanup() {
         close_hls_remux_fd
     fi
     if [[ -n ${YTDLP_BATCH_FILE_TMP} ]]; then
-        rm -f -- "${YTDLP_BATCH_FILE_TMP}" || true
+        # shellcheck disable=SC2310 # A replacement must also survive workspace cleanup.
+        if ! remove_owned_url_batch; then
+            active_staging_metadata_safe=false
+            engine_stderr 'Warning: preserving an unverified private URL batch.'
+        fi
     fi
     if [[ -n ${PRIVATE_ARIA2_METADATA} &&
         (-e ${PRIVATE_ARIA2_METADATA} || -L ${PRIVATE_ARIA2_METADATA}) ]]; then
@@ -930,6 +937,14 @@ acquire_resource_reservations() {
         --url-file "${YTDLP_BATCH_FILE_TMP}" --mode "${MODE}" \
         --output-dir "${OUTPUT_DIR}" --final-output-dir "${FINAL_OUTPUT_DIR}" \
         --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}") || return $?
+    # A preserved metadata directory must not retain an owned signed replay.
+    # shellcheck disable=SC2310 # Refuse an unidentifiable planner output.
+    if ! get_path_identity PRIVATE_ARIA2_REPLAY_IDENTITY \
+        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" regular-file; then
+        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        error 'unable to authenticate the private transfer replay.'
+        return 73
+    fi
     for registry in "${RESOURCE_LOCK_ROOTS[@]}"; do
         while read -r lock_mode lock_key; do
             [[ ${lock_mode} == shared || ${lock_mode} == exclusive ]] || return 65
@@ -2083,6 +2098,23 @@ remove_recorded_private_aria2_sensitive_file() {
     rm -f -- "${sensitive_path}"
 }
 
+# Never let the later recursive cleanup discard a replacement. The parent
+# and file are separate authorities even when the basename is unchanged.
+remove_owned_url_batch() {
+    local parent_identity=''
+
+    [[ -n ${YTDLP_BATCH_FILE_TMP} && -n ${YTDLP_BATCH_FILE_IDENTITY} ]] || return 1
+    # shellcheck disable=SC2310 # Either failed observation vetoes removal.
+    get_path_identity parent_identity "${YTDLP_BATCH_FILE_TMP%/*}" directory || return 1
+    [[ ${parent_identity} == "${YTDLP_BATCH_PARENT_IDENTITY}" ]] || return 1
+    # shellcheck disable=SC2310 # Recheck the file immediately before removal.
+    remove_recorded_private_aria2_sensitive_file \
+        "${YTDLP_BATCH_FILE_TMP}" "${YTDLP_BATCH_FILE_IDENTITY}" || return 1
+    YTDLP_BATCH_FILE_TMP=''
+    YTDLP_BATCH_FILE_IDENTITY=''
+    YTDLP_BATCH_PARENT_IDENTITY=''
+}
+
 remove_active_private_aria2_sensitive_metadata() {
     local current_staging_identity=''
     local removal_status=0
@@ -2110,6 +2142,10 @@ remove_active_private_aria2_sensitive_metadata() {
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
         "${PRIVATE_ARIA2_PLAN}" "${PRIVATE_ARIA2_PLAN_IDENTITY}" \
+        || removal_status=1
+    # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
+    remove_recorded_private_aria2_sensitive_file \
+        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
         || removal_status=1
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
@@ -3343,6 +3379,7 @@ prepare_output_directory() {
 
 # Create private path records and aria2/yt-dlp transfer metadata.
 prepare_private_work_files() {
+    local batch_path=''
     local result_name
     local result_parent
     local staging_marker_path
@@ -3456,12 +3493,27 @@ prepare_private_work_files() {
     fi
     finish_signal_registration
 
-    if ! YTDLP_BATCH_FILE_TMP=$(mktemp \
+    # A failed allocator's stdout never grants authority to remove a file.
+    begin_signal_registration
+    if ! batch_path=$(mktemp \
         --tmpdir="${PRIVATE_ARIA2_METADATA}" \
         '.url-batch.XXXXXXXX'); then
+        finish_signal_registration
         error 'unable to create the private yt-dlp URL batch file.'
         exit 13
     fi
+    # shellcheck disable=SC2310 # Authenticate the allocated file before writing the URL.
+    if [[ ${batch_path%/*} != "${PRIVATE_ARIA2_METADATA}" ]] \
+        || ! get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${PRIVATE_ARIA2_METADATA}" directory \
+        || [[ ${YTDLP_BATCH_PARENT_IDENTITY} != "${PRIVATE_ARIA2_METADATA_IDENTITY}" ]] \
+        || ! get_path_identity YTDLP_BATCH_FILE_IDENTITY "${batch_path}" regular-file; then
+        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        finish_signal_registration
+        error 'unable to authenticate the private yt-dlp URL batch file.'
+        exit 13
+    fi
+    YTDLP_BATCH_FILE_TMP=${batch_path}
+    finish_signal_registration
     if ! printf '%s\n' "${URL}" >"${YTDLP_BATCH_FILE_TMP}" \
         || ! chmod 600 -- "${YTDLP_BATCH_FILE_TMP}"; then
         error 'unable to secure the private yt-dlp URL batch file.'
@@ -4145,11 +4197,18 @@ execute_selected_transport() {
             exit "${DOWNLOAD_STATUS}"
         fi
     fi
-    if ! rm -f -- "${YTDLP_BATCH_FILE_TMP}"; then
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Do not retry an ambiguous name in the EXIT trap.
+    if ! remove_owned_url_batch; then
+        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        YTDLP_BATCH_FILE_TMP=''
+        finish_signal_registration
         error 'unable to remove the private yt-dlp URL batch file.'
+        # finalize_download reports the primary transfer failure or cancellation.
+        ((DOWNLOAD_STATUS == 0)) || return 0
         exit 13
     fi
-    YTDLP_BATCH_FILE_TMP=''
+    finish_signal_registration
 }
 
 # Normalize yt-dlp's last reported result and enforce destination containment.

@@ -1110,6 +1110,115 @@ class CoordinationTests(unittest.TestCase):
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
 
+    def test_batch_cleanup_requires_an_owned_file(self):
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+OUTPUT_DIR=$PWD/output
+OUTPUT_LOCK_ROOT=$PWD/runtime
+RESULT_FILE=''
+URL=https://example.invalid/synthetic
+exec 3>&1
+mktemp() {
+    if [[ $CASE == failed && ${!#} == '.url-batch.XXXXXXXX' ]]; then
+        printf 'failed\n' >&3 || exit 81
+        printf '%s\n' "$PWD/neighbour"
+        return 28
+    fi
+    command mktemp "$@"
+}
+trap cleanup EXIT
+prepare_private_work_files
+[[ $CASE != failed ]] || exit 82
+[[ $(<"$YTDLP_BATCH_FILE_TMP") == https://example.invalid/synthetic ]] || exit 83
+PRIVATE_TRANSPORT=native
+YOUTUBE_HLS_FIREFOX=true
+YT_DLP_OPTIONS=()
+YTDLP_BIN=fixture
+MODE=video
+FINAL_OUTPUT_DIR=$OUTPUT_DIR
+get_path_identity FINAL_OUTPUT_IDENTITY "$OUTPUT_DIR" directory
+python3() {
+    if [[ $2 == resource-plan ]]; then
+        printf 'synthetic replay\n' >"$PRIVATE_ARIA2_METADATA/transfer-plan.json"
+        return
+    fi
+    if [[ $2 == resource-state ]]; then
+        return 0
+    fi
+    if [[ $2 == check-native-final ]]; then
+        printf '%s\n' "$OUTPUT_DIR/media.ts"
+        return 0
+    fi
+    command python3 "$@"
+}
+acquire_resource_reservations
+[[ -s $PRIVATE_ARIA2_METADATA/transfer-plan.json ]] || exit 84
+if [[ $CASE == replay ]]; then
+    mv -- "$PRIVATE_ARIA2_METADATA/transfer-plan.json" "$PWD/replay"
+    mv -- "$PWD/neighbour" "$PRIVATE_ARIA2_METADATA/transfer-plan.json"
+elif [[ $CASE != normal ]]; then
+    mv -- "$YTDLP_BATCH_FILE_TMP" "$PWD/original"
+    mv -- "$PWD/neighbour" "$YTDLP_BATCH_FILE_TMP"
+fi
+printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
+[[ $CASE != cleanup && $CASE != replay ]] || exit 42
+run_supervised_ytdlp() { printf 'returned\n'; DOWNLOAD_STATUS=$TRANSFER; }
+execute_selected_transport
+if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
+'''
+        for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', 'replay'):
+            transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as work:
+                root = Path(work)
+                for name in ('output', 'runtime'):
+                    (root / name).mkdir(mode=0o700)
+                neighbour = root / 'neighbour'
+                neighbour.write_bytes(b'other')
+                with neighbour.open('rb') as original:
+                    env = dict(self.env, CASE=case, TRANSFER=str(transfer))
+                    result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root, env=env,
+                                            capture_output=True, timeout=10)
+                    lines = result.stdout.splitlines()
+                    if case == 'failed':
+                        self.assertEqual(lines, [b'failed'])
+                        self.assertEqual(result.returncode, 13)
+                        self.assertIn(b'unable to create the private yt-dlp URL batch file.', result.stderr)
+                    else:
+                        self.assertTrue(lines, (case, result.returncode, result.stderr))
+                        batch = Path(os.fsdecode(lines[0]))
+                        self.assertEqual(batch.parent.parent, root / 'runtime')
+                        self.assertTrue(batch.name.startswith('.url-batch.'))
+                        self.assertEqual(lines[1:], [] if case in ('cleanup', 'replay') else [b'returned'])
+                        if case == 'normal':
+                            self.assertEqual((result.returncode, result.stderr), (0, b''))
+                            self.assertFalse(os.path.lexists(batch))
+                        elif case == 'replay':
+                            neighbour = batch.parent / 'transfer-plan.json'
+                            self.assertFalse(os.path.lexists(batch))
+                            self.assertEqual((root / 'replay').read_bytes(), b'synthetic replay\n')
+                        else:
+                            neighbour = batch
+                            self.assertEqual((root / 'original').read_bytes(), b'https://example.invalid/synthetic\n')
+                    self.assertTrue(neighbour.is_file(), (case, result.returncode, result.stderr))
+                    self.assertTrue(os.path.samestat(os.fstat(original.fileno()), neighbour.lstat()))
+                    self.assertEqual(neighbour.read_bytes(), b'other')
+                    if case not in ('failed', 'normal'):
+                        for name in ('plan.json', 'cookies.txt', 'transfer-plan.json'):
+                            if name == 'transfer-plan.json' and case == 'replay':
+                                continue
+                            self.assertFalse(os.path.lexists(neighbour.parent / name), name)
+                    if case in ('failed', 'normal'):
+                        self.assertEqual(list((root / 'runtime').iterdir()), [])
+                    elif case in ('cleanup', 'replay'):
+                        self.assertEqual(result.returncode, 42)
+                        self.assertIn(b'preserving', result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, transfer or 13)
+                        if transfer:
+                            self.assertIn(f'Download failed with exit code {transfer}.'.encode(), result.stderr)
+                        self.assertIn(b'unable to remove the private yt-dlp URL batch file.', result.stderr)
+
     def test_result_file_checks_the_resolved_parent_before_allocation(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"

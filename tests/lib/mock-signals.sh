@@ -137,6 +137,8 @@ done
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
     >"${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
 open_private_path_record "${PATH_RECORD_TMP}"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 get_path_identity HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file
 exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"
 HLS_REMUX_FD_PATH="/proc/${BASHPID}/fd/${HLS_REMUX_FD}"
@@ -854,6 +856,8 @@ REUSE_CURRENT_SESSION=false
 OUTPUT_LOCK_ROOT=${fixture_root}
 YTDLP_BATCH_FILE_TMP="${fixture_root}/active.url"
 printf 'active private state\n' >"${YTDLP_BATCH_FILE_TMP}"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 exec {OUTPUT_LOCK_FD}>"${fixture_root}/destination.lock"
 flock --exclusive "${OUTPUT_LOCK_FD}"
 trap cleanup EXIT

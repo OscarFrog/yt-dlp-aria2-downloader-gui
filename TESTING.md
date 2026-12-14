@@ -2620,6 +2620,12 @@ The automated suite checks, among other things:
   GUI and the engine before handing off to the destination lock.
   For `--result-file`, reject a resolved parent containing CR or LF before
   allocating the receipt. Keep a valid sibling present to detect redirection.
+  Fail the URL batch allocator after it prints a neighbour's path. Replace a
+  registered batch before normal removal and before EXIT. Verify the original
+  status, neighbour inode and bytes, and normal disposal of an owned batch.
+  Preserve failed transfer and cancellation statuses over secondary removal
+  errors. A retained directory must lose the registered plan, replay and
+  cookies while a replaced replay stays untouched.
   At completion, exercise the engine, GUI and progress monitor separately.
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid

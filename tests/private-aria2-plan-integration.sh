@@ -4002,6 +4002,8 @@ PRIVATE_ARIA2_HELPER={shlex.quote(str(project / 'private-aria2-plan.py'))}
 PRIVATE_ARIA2_METADATA={shlex.quote(str(root / 'private'))}
 PRIVATE_ARIA2_PLAN="${{PRIVATE_ARIA2_METADATA}}/plan.json"
 YTDLP_BATCH_FILE_TMP="${{PRIVATE_ARIA2_METADATA}}/request"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${{YTDLP_BATCH_FILE_TMP%/*}}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${{YTDLP_BATCH_FILE_TMP}}" regular-file
 OUTPUT_DIR={shlex.quote(str(output))}
 FINAL_OUTPUT_DIR=${{OUTPUT_DIR}}
 FINAL_OUTPUT_IDENTITY={shlex.quote(f'{identity.st_dev}:{identity.st_ino}')}
@@ -4191,6 +4193,8 @@ PRIVATE_ARIA2_HELPER={shlex.quote(str(shim))}
 PRIVATE_ARIA2_METADATA={shlex.quote(str(case / 'private'))}
 PRIVATE_ARIA2_PLAN="${{PRIVATE_ARIA2_METADATA}}/plan.json"
 YTDLP_BATCH_FILE_TMP="${{PRIVATE_ARIA2_METADATA}}/request"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${{YTDLP_BATCH_FILE_TMP%/*}}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${{YTDLP_BATCH_FILE_TMP}}" regular-file
 OUTPUT_DIR={shlex.quote(str(output))}
 FINAL_OUTPUT_DIR=${{OUTPUT_DIR}}
 FINAL_OUTPUT_IDENTITY=$(stat -c '%d:%i' -- "${{OUTPUT_DIR}}")

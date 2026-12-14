@@ -702,7 +702,14 @@ unsafe headers, URL user information, unrepresentable formats, and HTTPS on an
 aria2 build that lacks the required safety capability stay on yt-dlp's native
 transport. Cleanup revalidates the recorded filesystem identities of the
 transaction-owned plan, cookie jar, aria2 input, and transfer manifest
-immediately before pathname removal. The temporary HLS remux is kept open from
+immediately before pathname removal. Only a successful batch allocation
+can register the URL file for cleanup. Both the post-transfer and EXIT
+paths recheck its parent and file identities. An ambiguous removal also
+prevents recursive disposal of the metadata directory. Remove the registered
+replay by identity along with the other known secrets even in that case.
+An earlier transfer failure or cancellation takes priority over a secondary
+batch removal error. On a successful transfer that error is fatal (13).
+The temporary HLS remux is kept open from
 before FFmpeg starts, the result record is likewise opened and authenticated,
 and their primary no-overwrite publications are bound to those descriptors
 instead of their mutable names. A replacement that is visible at an identity
