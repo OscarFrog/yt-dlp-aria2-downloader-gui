@@ -3949,6 +3949,12 @@ Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting
 the second registry must emit no paths. An output failure on `/dev/full`
 must report the original I/O error with status 70.
+At the Bash boundary, inject a failed read and a successful prefix read.
+Both must return 73 before creating any lock. Verify that a complete
+single-root response after alias deduplication still admits the destination.
+Interrupt a real exclusive key read in each registry separately. Check
+that the read was reached, the engine returned 73 and no admission or
+active checkpoint was published.
 
 Disk-space controls compare inherited and explicit selected metadata at exact
 thresholds, with overrides, null/invalid sizes, approximations and multiple

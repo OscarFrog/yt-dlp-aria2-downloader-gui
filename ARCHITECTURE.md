@@ -334,10 +334,16 @@ cannot select a different namespace after an I/O failure. Both roots must pass
 the private-directory and write-probe checks, otherwise setup refuses with 73.
 Creation uses exclusive names and authenticates existing directory identities;
 physical aliases are deduplicated only after both paths have been validated.
+The engine appends an end marker after a successful helper exit and
+requires a complete final record and marker before opening the first lock.
+This keeps a truncated list distinct from a single authenticated root.
 Every root's exact historical canonical-path lock remains shared throughout
 the transaction, excluding an old instance's exclusive lock in either root
 and either launch order. Fine family locks are acquired in both roots before
 admission; independent families still run concurrently.
+For each registry the engine requires the end marker it appended after
+the planner emitted a nonempty, newline-terminated list. A failed key
+read aborts before any checkpoint becomes active.
 The runtime update lock is unrelated and never spans the media transfer.
 
 Ownership checkpoints additionally bind the destination's incarnation to an

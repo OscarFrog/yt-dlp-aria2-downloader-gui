@@ -841,11 +841,16 @@ resolve_lock_root() {
 
 resolve_coordination_roots() {
     local candidates='' root
-    if ! candidates=$(python3 "${PRIVATE_ARIA2_HELPER}" coordination-roots); then
+    # One root can be valid after alias deduplication. Require the final
+    # delimiter and a separate end marker before trusting a short read.
+    if ! candidates=$(python3 "${PRIVATE_ARIA2_HELPER}" coordination-roots && printf '.'); then
         error 'unable to authenticate every historical coordination directory; refusing admission.'
         return 73
     fi
-    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"
+    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}" || return 73
+    ((${#RESOURCE_LOCK_ROOTS[@]} >= 2)) || return 73
+    [[ ${RESOURCE_LOCK_ROOTS[-1]} == . ]] || return 73
+    unset 'RESOURCE_LOCK_ROOTS[-1]'
     RESOURCE_REGISTRY_OPTIONS=()
     for root in "${RESOURCE_LOCK_ROOTS[@]}"; do
         [[ ${root} == /* && -d ${root} && ! -L ${root} ]] || return 73
@@ -926,17 +931,17 @@ acquire_output_lock() {
 }
 
 acquire_resource_reservations() {
-    local reservation_keys='' lock_mode lock_key resource_fd lock_path registry
+    local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
     local replay_output_template=''
     local opened_identity visible_identity status=0
-    local -a profile_options=()
+    local -a profile_options=() records=()
     [[ ${YOUTUBE_HLS_FIREFOX} != true ]] || profile_options+=(--hls)
     RESOURCE_STATE_FILE="${PRIVATE_ARIA2_METADATA}/resources.json"
     reservation_keys=$(python3 "${PRIVATE_ARIA2_HELPER}" resource-plan \
         --plan "${PRIVATE_ARIA2_PLAN}" --state "${RESOURCE_STATE_FILE}" \
         --url-file "${YTDLP_BATCH_FILE_TMP}" --mode "${MODE}" \
         --output-dir "${OUTPUT_DIR}" --final-output-dir "${FINAL_OUTPUT_DIR}" \
-        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}") || return $?
+        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}" && printf '.') || return $?
     # A preserved metadata directory must not retain an owned signed replay.
     # shellcheck disable=SC2310 # Refuse an unidentifiable planner output.
     if ! get_path_identity PRIVATE_ARIA2_REPLAY_IDENTITY \
@@ -945,10 +950,17 @@ acquire_resource_reservations() {
         error 'unable to authenticate the private transfer replay.'
         return 73
     fi
+    # Frame the nonempty list once. A failed read in either registry
+    # must never look like the end of a successfully consumed plan.
+    mapfile -t records <<<"${reservation_keys}" || return 73
+    ((${#records[@]} >= 2)) && [[ ${records[-1]} == . ]] || return 65
+    unset 'records[-1]'
+    ((${#RESOURCE_LOCK_ROOTS[@]} > 0)) || return 73
     for registry in "${RESOURCE_LOCK_ROOTS[@]}"; do
-        while read -r lock_mode lock_key; do
+        for record in "${records[@]}"; do
+            read -r lock_mode lock_key <<<"${record}" || return 73
             [[ ${lock_mode} == shared || ${lock_mode} == exclusive ]] || return 65
-            [[ ${lock_key} =~ ^[a-f0-9]{64}$ ]] || return 65
+            [[ ${lock_key} =~ ^[0123456789abcdef]{64}$ ]] || return 65
             lock_path="${registry}/resource-${lock_key}.lock"
             [[ ! -L ${lock_path} && (! -e ${lock_path} || -f ${lock_path}) ]] || return 73
             begin_signal_registration
@@ -975,7 +987,7 @@ acquire_resource_reservations() {
                 return 73
             fi
             finish_signal_registration
-        done <<<"${reservation_keys}"
+        done
     done
     begin_signal_registration
     # Register cleanup before the helper can publish an active checkpoint.

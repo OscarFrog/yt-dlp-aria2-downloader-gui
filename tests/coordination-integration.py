@@ -42,6 +42,8 @@ root = Path(os.environ['COORDINATION_FIXTURE'])
 real_candidates = m.private_root_candidates
 def candidates(*, disk, no_runtime):
     mapping = {'/tmp': root / 'primary', '/var/tmp': root / 'fallback'}
+    if os.environ.get('COORDINATION_READ_CASE') == 'alias':
+        mapping['/var/tmp'] = mapping['/tmp']
     return [(mapping.get(str(path), path), runtime)
             for path, runtime in real_candidates(disk=disk, no_runtime=no_runtime)]
 m.private_root_candidates = candidates
@@ -1106,6 +1108,7 @@ class CoordinationTests(unittest.TestCase):
             f'{str(HELPER)!r}, *sys.argv[1:]])\n')
         (self.root / 'actor.sh').write_text(ACTOR)
         self.env = dict(os.environ, COORDINATION_FIXTURE=str(self.root),
+                        COORDINATION_READ_CASE='',
                         HOME=str(self.root / 'home'), XDG_RUNTIME_DIR=str(self.root / 'runtime'),
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
@@ -1138,9 +1141,12 @@ YTDLP_BIN=fixture
 MODE=video
 FINAL_OUTPUT_DIR=$OUTPUT_DIR
 get_path_identity FINAL_OUTPUT_IDENTITY "$OUTPUT_DIR" directory
+RESOURCE_LOCK_ROOT=$PWD/registry
+RESOURCE_LOCK_ROOTS=("$RESOURCE_LOCK_ROOT")
 python3() {
     if [[ $2 == resource-plan ]]; then
-        printf 'synthetic replay\n' >"$PRIVATE_ARIA2_METADATA/transfer-plan.json"
+        printf 'synthetic replay\n' >"$PRIVATE_ARIA2_METADATA/transfer-plan.json" || return $?
+        printf 'exclusive %064d\n' 0
         return
     fi
     if [[ $2 == resource-state ]]; then
@@ -1171,7 +1177,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as work:
                 root = Path(work)
-                for name in ('output', 'runtime'):
+                for name in ('output', 'runtime', 'registry'):
                     (root / name).mkdir(mode=0o700)
                 neighbour = root / 'neighbour'
                 neighbour.write_bytes(b'other')
@@ -1208,6 +1214,8 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             if name == 'transfer-plan.json' and case == 'replay':
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
+                    expected_locks = [] if case == 'failed' else ['resource-' + '0' * 64 + '.lock']
+                    self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
                     if case in ('failed', 'normal'):
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case in ('cleanup', 'replay'):
@@ -1256,6 +1264,47 @@ printf 'parent %s\n' "$RESULT_FILE_PARENT"
                     self.assertEqual(list(directory.iterdir()), [], directory)
 
     def test_private_root_records_use_filesystem_bytes(self):
+        # Verify the same root list at the consumer, before any lock is opened.
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+mapfile() {
+    if [[ ${2:-} != RESOURCE_LOCK_ROOTS ]]; then
+        builtin mapfile "$@"
+        return
+    fi
+    if [[ $# != 2 || $1 != -t ]]; then exit 90; fi
+    if [[ $COORDINATION_READ_CASE == prefix ]]; then
+        builtin mapfile -n 1 "$@" || exit 91
+    else
+        builtin mapfile "$@" || exit 92
+    fi
+    printf 'read %s\n' "${RESOURCE_LOCK_ROOTS[0]}" >&2 || exit 93
+    [[ $COORDINATION_READ_CASE != error ]] || return 1
+}
+acquire_output_lock "$PWD/output/$COORDINATION_READ_CASE"
+printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_REGISTRY_OPTIONS[@]}"
+'''
+        for case in ('alias', 'error', 'prefix', 'healthy'):
+            with self.subTest(case=case):
+                (self.output / case).mkdir()
+                before = [set(path.glob('*.lock')) for path in self.registries]
+                env = dict(self.env, COORDINATION_READ_CASE=case)
+                result = subprocess.run(['bash', '-c', actor], cwd=self.root, env=env,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.stderr, b'read ' + os.fsencode(self.registries[0]) + b'\n')
+                roots = self.registries[:1] if case == 'alias' else self.registries
+                self.assertTrue(all(path.is_dir() for path in roots))
+                locks = [len(set(path.glob('*.lock')) - old)
+                         for path, old in zip(self.registries, before, strict=True)]
+                if case in ('healthy', 'alias'):
+                    args = [] if case == 'alias' else ['--registry', roots[1]]
+                    expected = b''.join(os.fsencode(value) + b'\0' for value in [*roots, '--', roots[0], *args])
+                    self.assertEqual((result.returncode, result.stdout), (0, expected))
+                    self.assertEqual(locks, [1, 0] if case == 'alias' else [1, 1])
+                else:
+                    self.assertEqual((result.returncode, result.stdout, locks), (73, b'', [0, 0]))
+
         runtime = self.root / 'été'
         runtime.mkdir(mode=0o700)
         leaf = self.registries[0].name
@@ -1480,6 +1529,32 @@ printf 'parent %s\n' "$RESULT_FILE_PARENT"
                 self.finish(owner, release=True)
 
     def test_unreadable_lock_identities_refuse_before_admission_and_preserve_owner(self):
+        # Return failure after consuming a real key. An ordinary EOF has no key.
+        inject = r'''
+read() {
+    if [[ $# == 3 && $1 == -r && $2 == lock_mode && $3 == lock_key &&
+          $registry == "$COORDINATION_DROP_ROOT" ]]; then
+        builtin read "$@" || exit 91
+        [[ $lock_mode == exclusive && $lock_key =~ ^[0-9a-f]{64}$ ]] || exit 92
+        printf 'DROPPED_KEY\n' >&2 || exit 93
+        return 1
+    fi
+    builtin read "$@"
+}
+'''
+        anchor = 'acquire_resource_reservations\n'
+        self.assertEqual(ACTOR.count(anchor), 1)
+        (self.root / 'actor.sh').write_text(ACTOR.replace(anchor, inject + anchor))
+        for index, registry in enumerate(self.registries):
+            with self.subTest(dropped_key=index), mock.patch.dict(self.env, COORDINATION_DROP_ROOT=str(registry)):
+                actor = self.launch(f'family-{index}.mp4')
+                process = actor['process']
+                output, _ = process.communicate(timeout=10)
+                self.assertEqual(actor['diagnostic'].read_bytes().splitlines().count(b'DROPPED_KEY'), 1)
+                self.assertEqual((process.returncode, b'ADMITTED|' in output), (73, False))
+                self.assertEqual(self.checkpoints(), {})
+
+        (self.root / 'actor.sh').write_text(ACTOR)
         owner = self.admitted(self.launch())
         before = {path: path.read_bytes() for path in self.checkpoints()}
         for kind in ('historical', 'fine'):
