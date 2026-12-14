@@ -177,6 +177,9 @@ Use completion notifications or space polls according to observed duration.
 Fetch the first failed step and its relevant log excerpt before downloading
 large artifacts. Keep raw evidence privately once per attempt. A failed
 request, an incomplete page or an empty result leaves the decision open.
+Compare [complete snapshots](#verify-review-improvements) by repository,
+head, workflow path, event, run ID, attempt, status and conclusion. Retain
+old attempts when a run disappears or restarts.
 
 Collect all applicable events. A pull-request-only filter can omit dynamic
 CodeQL runs. At completion check pagination, required names, latest attempts,
@@ -273,6 +276,15 @@ with the selection, rejecting duplicates and omissions. Revisit affected
 groups when callers, dependencies, fixtures or assumptions change. A shared
 proof never makes an unobserved site count as executed.
 
+Use the [trusted helper module](#one-verification-pass-per-evidence-set)
+with nonempty string IDs. Build `selected` independently from the verified
+caller or callee lookup. Pass lists or tuples, preserving duplicates.
+`helpers["site_partition"](selected, groups, pending)` maps each site back
+to its proof ID or `None`. Supply a mapping from unique proof IDs to
+nonempty site lists. Reject duplicate keys before constructing a mapping.
+An empty selection, substitution, overlap or omission raises `ValueError`.
+The helper checks membership only. Verify each proof and its scope separately.
+
 Calibrate Bash tracing on the paths being counted. In an `EXIT` handler,
 `BASH_COMMAND` seen by a `DEBUG` trap can still describe the preceding
 command. Check normal and explicit exits against independent effects. If
@@ -288,6 +300,14 @@ evidence. Compare the sites and categories whose coverage or verdict could
 change. Reuse verified results for the rest. Adding a decision under an
 unchanged method requires only the normal review of that decision and its
 dependencies.
+
+For repeated comparisons, load `scripts/review-index.py` from the same
+[trusted checkout](#one-verification-pass-per-evidence-set) with
+`runpy.run_path`. Call its `record_delta(before, after)` on complete lists
+of normalized JSON rows. Keep original receipts. Resolve the returned
+`before` and `after` ranges as zero-based half-open intervals in each
+list. Check `order_changed` separately. Preserve multiplicity and missing
+rows. An empty delta only establishes equal input records.
 
 1. **Establish the baseline.** Identify the repeated work or missed case,
    candidate commit and tree, local changes, selected paths, tool versions
@@ -1020,6 +1040,9 @@ hide duplicates or make referenced attributes look unused. Compare findings
 by rule, symbol and source context after accounting for moves. If inputs or
 settings differ, label the result separately and repeat only the affected
 comparison on matching inputs. See [Verify review improvements](#verify-review-improvements).
+For compact deltas include the path, owner, rule, severity, diagnostic and
+matched source context. Keep unmatched or ambiguous moves visible. Check
+the tool's exit status and complete output before comparing any rows.
 
 | Tool | Evidence to collect |
 | --- | --- |
@@ -1558,6 +1581,19 @@ completion events to rank slow suites. Compare individual scenarios only
 when timestamps cover those scenarios on equivalent inputs and settings.
 Missing completion leaves the duration unknown. Preserve stress repetitions,
 signal ordering, isolation and assertions when testing a scheduling change.
+
+For independent local checks only, use the [trusted helper module](#one-verification-pass-per-evidence-set).
+`order, original_ms, proposed_ms = helpers["plan_checks"](timings, workers)`
+takes a nonempty ordered mapping of unique job IDs to positive integer
+milliseconds and a worker limit from 1 to 4. Validate the complete job list
+and equivalent resources first. Give repetitions distinct IDs. Missing or
+incomparable samples require the original order. The helper assigns the next
+job to the first free worker and keeps the original order unless longest
+first reduces the estimate. Measure actual elapsed time separately.
+Never use an estimate to alter FULL, CI, deadlines or required coverage.
+Use the existing locked observer build cache in `tests/observer_build.py`
+under the same verified environment. Keep the Cargo checks and their own
+results even on a cache hit.
 
 For a shorter development loop, run the static checks and the integration
 suites marked as fast:

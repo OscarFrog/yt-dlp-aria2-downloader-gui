@@ -23,6 +23,58 @@ _NAMED_KINDS = frozenset({
 })
 
 
+def site_partition(expected: Sequence[str], groups: Mapping[str, Sequence[str]],
+                   pending: Sequence[str]) -> dict[str, str | None]:
+    """Invert an exact partition of selected sites. A proof ID is a link, never a verdict."""
+    def checked(ids: Sequence[str]) -> Sequence[str]:
+        if not isinstance(ids, (tuple, list)) or not all(isinstance(s, str) and s.strip() for s in ids):
+            raise ValueError("invalid site list")
+        return ids
+
+    selected = set(checked(expected))
+    if not selected or len(selected) != len(expected):
+        raise ValueError("empty or duplicate selection")
+    links: dict[str, str | None] = {}
+    for proof, sites in groups.items():
+        if not isinstance(proof, str) or not proof.strip() or not checked(sites):
+            raise ValueError("invalid proof group")
+        for site in sites:
+            if site in links:
+                raise ValueError("repeated site")
+            links[site] = proof
+    for site in checked(pending):
+        if site in links:
+            raise ValueError("repeated site")
+        links[site] = None
+    if links.keys() != selected:
+        raise ValueError("site selection mismatch")
+    return links
+
+
+def plan_checks(durations_ms: Mapping[str, int], workers: int) -> tuple[list[str], int, int]:
+    """Advise on independent local checks. Return order, original and proposed estimates in ms."""
+    if type(workers) is not int or not 1 <= workers <= 4 or not durations_ms:
+        raise ValueError("invalid worker count or empty plan")
+    for name, duration in durations_ms.items():
+        if not isinstance(name, str) or not name.strip() or type(duration) is not int or duration <= 0:
+            raise ValueError("invalid timing")
+
+    def estimate(order: list[str]) -> int:
+        loads = [0] * workers
+        for name in order:
+            slot = min(range(workers), key=loads.__getitem__)
+            loads[slot] += durations_ms[name]
+        return max(loads)
+
+    original = list(durations_ms)
+    longest_first = sorted(original, key=durations_ms.__getitem__, reverse=True)
+    baseline = estimate(original)
+    proposed = estimate(longest_first)
+    if proposed < baseline:
+        return longest_first, baseline, proposed
+    return original, baseline, baseline
+
+
 def _event(line: str, started: dict, expected: Mapping[str, str]) -> None:
     match = _EVENT.fullmatch(line)
     if not match:

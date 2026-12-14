@@ -104,7 +104,8 @@ evidence. For a small edit the diff and its focused check usually suffice.
   and record each site's arguments, result handling and exceptions. Keep body
   review, argument binding, behavior and observed execution distinct.
   [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
-  contract and path. Split exceptions and reconcile the distinct site IDs.
+  contract and path. Split exceptions. Use `site_partition` to reconcile
+  reviewed groups and pending IDs against the independent selection.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,
@@ -160,7 +161,8 @@ evidence. For a small edit the diff and its focused check usually suffice.
   in progress and designate one owner to collect its result. Preserve first
   failures and state what a retry will establish.
   [Size parallel work](TESTING.md#fast-feedback-timing-and-concurrency) from
-  measured durations and effective resource limits. Reserve capacity for
+  measured durations and effective resource limits. Use `plan_checks` only
+  for independent local checks with comparable timings. Reserve capacity for
   observers and signal handling. Serialize shared fixtures. Prefer bounded observation
   of readiness to fixed delays. Measure repeated I/O, conversions and external
   calls before optimizing application code. Preserve failure paths, locale

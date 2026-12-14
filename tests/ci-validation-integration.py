@@ -4598,6 +4598,42 @@ def load_review_evidence():
 
 
 class ReviewEvidenceTests(unittest.TestCase):
+    def test_partition_binds_every_site_exactly_once_even_when_counts_match(self):
+        partition = self.reader.site_partition
+        self.assertEqual(partition(["a", "b", "c"], {"p": ("b", "a")}, ["c"]),
+                         {"a": "p", "b": "p", "c": None})
+        self.assertEqual(partition(["a"], {}, ["a"]), {"a": None})
+        for selected, groups, pending, reason in (
+                ([], {}, [], "empty or duplicate selection"),
+                (["a", "a"], {}, ["a"], "empty or duplicate selection"),
+                (["a"], {"p": ["b"]}, [], "site selection mismatch"),
+                (["a"], {}, [], "site selection mismatch"),
+                (["a"], {"p": []}, ["a"], "invalid proof group"),
+                (["a"], {" ": ["a"]}, [], "invalid proof group"),
+                (["a"], {"p": "a"}, [], "invalid site list"),
+                (["a"], {"p": ["a"], "q": ["a"]}, [], "repeated site"),
+                (["a"], {"p": ["a"]}, ["a"], "repeated site"),
+                (["a"], {}, ["a", "a"], "repeated site")):
+            with self.subTest(selected=selected, groups=groups, pending=pending):
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    partition(selected, groups, pending)
+
+    def test_plan_preserves_jobs_ties_and_better_original_schedule(self):
+        plan = self.reader.plan_checks
+        self.assertEqual(plan({"b": 1, "a": 1, "c": 3}, 2), (["c", "b", "a"], 4, 3))
+        # A balanced 6 + 6 split would become 7 + 5 under longest-first.
+        self.assertEqual(plan({"a": 3, "b": 2, "c": 2, "d": 3, "e": 2}, 2),
+                         (["a", "b", "c", "d", "e"], 6, 6))
+        self.assertEqual(plan({"a": 1, "b": 2}, 1), (["a", "b"], 3, 3))
+        for workers in (0, 5, True):
+            with self.assertRaisesRegex(ValueError, "invalid worker count"):
+                plan({"a": 2}, workers)
+        with self.assertRaisesRegex(ValueError, "empty plan"):
+            plan({}, 2)
+        for times in ({"a": 0}, {"a": True}, {"a": -1}, {"": 1}):
+            with self.assertRaisesRegex(ValueError, "invalid timing"):
+                plan(times, 2)
+
     def setUp(self):
         self.reader = load_review_evidence()
         self.log = [
