@@ -11,7 +11,7 @@ umask 077
 
 usage() {
     printf '%s\n' \
-        'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit'
+        'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit|attest-production-audit'
 }
 
 main() {
@@ -51,7 +51,8 @@ main() {
 
     # The maintenance receipt must see the same Git configuration as the
     # subsequent normal push. Only the fixed attestation actions use this route.
-    if [[ ${action} == attest-push || ${action} == attest-test-oracles || ${action} == attest-test-audit ]]; then
+    if [[ ${action} == attest-push || ${action} == attest-test-oracles ||
+        ${action} == attest-test-audit || ${action} == attest-production-audit ]]; then
         current_dir=$(pwd -P) || return "$?"
         [[ ${current_dir} == "${project_dir}" ]] || {
             printf 'Error: push attestation requires the candidate checkout root.\n' >&2
