@@ -2645,7 +2645,7 @@ The automated suite checks, among other things:
   batch removal after collection. Require escalation without a new deferred
   status and exit 129 for both owned and replaced batches.
   A retained directory must lose each owned plan, replay and cookie file.
-  Replace the original plan, ARTE selection and replay in turn. Check the
+  Replace the original plan, selected plan and replay in turn. Check the
   neighbour's inode and bytes, and reject removal of an occupied selection
   after failed creation. Neither an expectation nor an options collision
   may leave a newly published selected plan.
