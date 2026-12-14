@@ -52,6 +52,13 @@ does not implement a second download pipeline.
 | Portable launcher management | `install-gui.sh` plus `private-launcher-manager.py` | Run from a Git checkout or ZIP | Validate the request, then install or remove the current user's desktop launcher through anchored filesystem operations |
 | Fedora bootstrap | `install-fedora.sh` | Published beside release packages | Authenticate a release RPM on Fedora 45, install dependencies and the package, then prepare managed runtimes |
 
+The engine, GUI, runtime manager and Fedora installer select their own
+exit statuses for invalid input or failed startup. A failed diagnostic write
+must preserve that decision. Isolate the stderr writer from SIGPIPE without
+changing signal handling in the parent or its workers. The same rule applies
+to fallback dialog messages and EXIT warnings. Requested help on stdout
+and machine-readable outputs retain their own delivery contracts.
+
 Native packages keep implementation files under a private libexec directory.
 `packaging/install-tree.sh` creates the shared RPM payload, public symlinks,
 desktop entry, icon, manpages, and user documentation. Python helpers remain

@@ -394,7 +394,15 @@ EOF_USAGE
 }
 
 error() {
-    printf 'Error: %s\n' "$*" >&2
+    # A closed pipe can kill the writer. Keep the caller's status decision.
+    (printf 'Error: %s\n' "$*" >&2) || :
+}
+
+exit_usage_error() {
+    error "$1"
+    # shellcheck disable=SC2310 # Only the supplemental usage text is best-effort.
+    usage >&2 || :
+    exit 2
 }
 
 print_human_line() {
@@ -2877,9 +2885,7 @@ parse_arguments() {
                 break
                 ;;
             -*)
-                error "unknown option: $1"
-                usage >&2
-                exit 2
+                exit_usage_error "unknown option: $1"
                 ;;
             *)
                 POSITIONAL_ARGUMENTS+=("$1")
@@ -2953,14 +2959,10 @@ resolve_requested_url() {
         fi
     else
         if ((${#POSITIONAL_ARGUMENTS[@]} == 0)); then
-            error 'a video URL is required.'
-            usage >&2
-            exit 2
+            exit_usage_error 'a video URL is required.'
         fi
         if ((${#POSITIONAL_ARGUMENTS[@]} != 1)); then
-            error 'exactly one video URL is required.'
-            usage >&2
-            exit 2
+            exit_usage_error 'exactly one video URL is required.'
         fi
         URL=${POSITIONAL_ARGUMENTS[0]}
     fi
@@ -3079,8 +3081,8 @@ initialize_runtime_dependencies() {
     for command_name in aria2c env ffmpeg ffprobe python3 sed stdbuf tr realpath grep ln mktemp mv rm rmdir chmod flock mkdir sha256sum stat setsid sleep timeout find; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             error "required command \"${command_name}\" was not found."
-            printf '%s\n' \
-                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.' >&2
+            (printf '%s\n' \
+                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.' >&2) || :
             exit 127
         fi
     done
@@ -3093,7 +3095,7 @@ initialize_runtime_dependencies() {
     }
     script_dir=${script_path%/*}
     if [[ ! -f ${script_dir}/private-process-signals.sh || -L ${script_dir}/private-process-signals.sh || ! -r ${script_dir}/private-process-signals.sh ]]; then
-        printf '%s\n' 'Error: process signal library is missing or unsafe.' >&2
+        error 'process signal library is missing or unsafe.'
         exit 66
     fi
     # shellcheck source=private-process-signals.sh

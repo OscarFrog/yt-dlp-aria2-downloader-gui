@@ -139,6 +139,102 @@ IFS= read -r action
 '''
 
 
+class DiagnosticStatusTests(unittest.TestCase):
+    def test_primary_status_survives_diagnostic_write_failure(self):
+        # Load the entry points without main. Refuse each input before any
+        # download, update, graphical action or package transaction.
+        probe = """validate_active_runtimes() { validate_ytdlp /usr/bin/true; }
+run_ytdlp_probe() {
+    [[ $# == 2 && $1 == /usr/bin/true && $2 == --version ]] || exit 81
+    printf 'probe reached\\n' >&3
+    printf 'probe detail\\n'
+    return 17
+}
+require_runtime 3>&1
+exit $?"""
+        runtime_exit = """RUNTIME_TEMP_PATHS[work]=foreign
+RUNTIME_TEMP_IDENTITIES[work]=0:0
+trap cleanup_runtime_manager EXIT
+exit 75"""
+        installer_exit = """remove_root_stage() { [[ $1 == synthetic ]] || exit 81; printf 'stage checked\\n'; return 1; }
+ROOT_APPLICATION_STAGE=synthetic
+trap cleanup EXIT
+exit 74"""
+        dialog = """run_zenity_capture() { ZENITY_STATUS=1; printf 'dialog failed\\n'; }
+show_error fixture
+exit 73"""
+        diagnostic = """resolve_viewable_diagnostic() { printf -v "$1" '%s' safe; }
+run_zenity_capture() { ZENITY_STATUS=5; printf 'dialog failed\\n'; }
+show_diagnostic_dialog test fixture retained root file
+exit 74"""
+        cases = (
+            ('download-video.sh', 'parse_arguments --mode', 2, b'Error: option --mode requires a value.\n'),
+            ('download-video.sh', 'parse_arguments --unknown', 2, b'Error: unknown option: --unknown\n'),
+            ('download-video.sh', 'parse_arguments; resolve_requested_url', 2, b'Error: a video URL is required.\n'),
+            ('download-video.sh', 'parse_arguments a b; resolve_requested_url', 2, b'Error: exactly one video URL is required.\n'),
+            ('download-video.sh', 'is_supported_download_platform() { return 0; }\nPATH=/nonexistent\ninitialize_runtime_dependencies',
+             127, b'Error: required command "aria2c" was not found.\n'),
+            ('runtime-manager.sh', 'dispatch_runtime_command prepare', 2,
+             b'Error: prepare requires exactly one action: update or require.\n'),
+            ('runtime-manager.sh', 'dispatch_runtime_command unknown', 2, b'Usage: actor '),
+            ('runtime-manager.sh', probe, 69, b'probe detail\n'),
+            ('runtime-manager.sh', runtime_exit, 75, b'Warning: preserving an identity-changed runtime temporary path: foreign\n'),
+            ('install-fedora.sh', 'initialize_fedora_paths missing.rpm ignored', 66, b'Error: RPM not found: missing.rpm\n'),
+            ('install-fedora.sh', 'parse_fedora_arguments allow rpm', 2, b'Usage:\n'),
+            ('install-fedora.sh', installer_exit, 74, b'Warning: unable to remove root-owned application staging: synthetic\n'),
+            ('download-video-gui.sh', dialog, 73, b'Error: fixture\n'),
+            ('download-video-gui.sh', diagnostic, 74, b'Warning: the diagnostic dialog could not be displayed.\n'),
+            ('download-video-gui.sh', 'is_supported_gui_platform() { return 1; }\nmain', 69,
+             b'Error: the GUI requires Fedora 45 x86_64.\n'),
+            ('download-video-gui.sh', 'PATH=/nonexistent\ninitialize_gui_environment', 127,
+             b'Error: required command "mktemp" was not found.\n'),
+        )
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            foreign = Path(root) / 'foreign'
+            foreign.write_bytes(b'preserve')
+            original = foreign.lstat()
+            for filename, code, expected, message in cases:
+                source = (PROJECT / filename).read_text(encoding='utf-8')
+                self.assertTrue(source.endswith('main "$@"\n'))
+                (Path(root) / 'definitions').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+                for sink, target in (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
+                                     ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(script=filename, path=code.splitlines()[0], sink=sink):
+                        actor = 'source ./definitions\nprintf "ready\\n"\n'
+                        if sink == 'closed':
+                            actor += 'exec 2>&-\n'
+                        result = subprocess.run(['bash', '-c', actor + code + '\nexit 91', 'actor'], cwd=root,
+                                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                stderr=target, timeout=5)
+                        markers = b'ready\n'
+                        if code in (dialog, diagnostic):
+                            markers += b'dialog failed\n'
+                        elif code == installer_exit:
+                            markers += b'stage checked\n'
+                        elif code == probe:
+                            markers += b'probe reached\n'
+                        self.assertEqual(result.stdout, markers)
+                        if sink == 'normal':
+                            if message.startswith(b'Usage:'):
+                                self.assertTrue(result.stderr.startswith(message), result.stderr)
+                            else:
+                                # realpath can print its own localized diagnostic first.
+                                self.assertIn(message, result.stderr.splitlines(keepends=True))
+                            if code == diagnostic:
+                                self.assertIn(b'Error: fixture\n', result.stderr.splitlines(keepends=True))
+                            if code.endswith('resolve_requested_url') or code == 'parse_arguments --unknown':
+                                self.assertIn(b'Usage:\n', result.stderr.splitlines(keepends=True))
+                            if expected == 127:
+                                self.assertIn(b'[DEPENDENCY_MISSING]', result.stderr)
+                        self.assertEqual(result.returncode, expected)
+                        self.assertTrue(os.path.samestat(original, foreign.lstat()))
+                        self.assertEqual(foreign.read_bytes(), b'preserve')
+
+
 class WorkspaceCleanupTests(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)

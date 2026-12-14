@@ -201,13 +201,19 @@ initialize_gui_paths() {
     readonly CONFIG_DIR STATE_DIR CONFIG_FILE
 }
 
+# These lines are supplemental. Keep the status selected by startup or by
+# the dialog's caller even when the diagnostic pipe has lost its reader.
+gui_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 resolve_runtime_tmpdir() {
     local output_variable=$1
     local helper_path="${SCRIPT_DIR}/private-aria2-plan.py"
     local resolved_candidate=''
 
     if [[ -L ${helper_path} || ! -f ${helper_path} || ! -r ${helper_path} ]]; then
-        printf '%s\n' 'Error: the private storage helper is missing or unsafe.' >&2
+        gui_stderr 'Error: the private storage helper is missing or unsafe.'
         return 1
     fi
     # GUI URL input and live diagnostics need the same local-filesystem and
@@ -258,7 +264,7 @@ show_error() {
         --ok-label='Close' \
         --width=520
     if ((ZENITY_STATUS != 0)); then
-        printf 'Error: %s\n' "${message}" >&2
+        gui_stderr "Error: ${message}"
     fi
 
     return 0
@@ -336,7 +342,7 @@ initialize_zenity_command() {
     # Its successful charmap protocol is exactly one nonempty line.
     if ! charmap=$(locale charmap 2>&1) \
         || [[ -z ${charmap} || ${charmap} == *$'\n'* ]]; then
-        printf '%s\n' 'Error: unable to inspect the character encoding for Zenity.' >&2
+        gui_stderr 'Error: unable to inspect the character encoding for Zenity.'
         return 69
     fi
     if [[ ${charmap} == UTF-8 || ${charmap} == UTF8 ]]; then
@@ -353,7 +359,7 @@ initialize_zenity_command() {
     done
     if [[ -z ${selected} ]]; then
         if ! available=$(LC_ALL=C locale -a 2>/dev/null); then
-            printf '%s\n' 'Error: unable to enumerate installed locales for Zenity.' >&2
+            gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
             return 69
         fi
         while IFS= read -r candidate; do
@@ -366,7 +372,7 @@ initialize_zenity_command() {
         done <<<"${available}"
     fi
     if [[ -z ${selected} ]]; then
-        printf '%s\n' 'Error: Zenity requires an installed UTF-8 locale to preserve Unicode text and paths.' >&2
+        gui_stderr 'Error: Zenity requires an installed UTF-8 locale to preserve Unicode text and paths.'
         return 69
     fi
     ZENITY_COMMAND=(env -u LC_ALL "LC_CTYPE=${selected}")
@@ -1574,9 +1580,8 @@ ${notice}" \
             ;;
         1) ;;
         *)
-            printf 'Error: %s\n' "${message}" >&2
-            printf '%s\n' \
-                'Warning: the diagnostic dialog could not be displayed.' >&2
+            gui_stderr "Error: ${message}" \
+                'Warning: the diagnostic dialog could not be displayed.'
             ;;
     esac
     return 0
@@ -2549,10 +2554,8 @@ initialize_gui_environment() {
     # an artificial diagnostic log.
     for command_name in mktemp python3 realpath rm stat tail zenity env locale; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
-            printf 'Error: required command "%s" was not found.\n' \
-                "${command_name}" >&2
-            printf '%s\n' \
-                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.' >&2
+            gui_stderr "Error: required command \"${command_name}\" was not found." \
+                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.'
             exit 127
         fi
     done
@@ -2566,12 +2569,12 @@ initialize_gui_environment() {
     # Resolve the shared storage helper before any dialog captures user input.
     # shellcheck disable=SC2310 # The resolver explicitly checks each command.
     if ! resolve_script_dir SCRIPT_DIR SCRIPT_PATH; then
-        printf '%s\n' 'Error: unable to determine the script directory.' >&2
+        gui_stderr 'Error: unable to determine the script directory.'
         exit 1
     fi
     readonly SCRIPT_DIR SCRIPT_PATH
     if [[ ! -f ${SCRIPT_DIR}/private-process-signals.sh || -L ${SCRIPT_DIR}/private-process-signals.sh || ! -r ${SCRIPT_DIR}/private-process-signals.sh ]]; then
-        printf '%s\n' 'Error: process signal library is missing or unsafe.' >&2
+        gui_stderr 'Error: process signal library is missing or unsafe.'
         exit 66
     fi
     # shellcheck source=private-process-signals.sh
@@ -2579,13 +2582,13 @@ initialize_gui_environment() {
     if [[ ! -f ${SCRIPT_DIR}/private-process-supervisor.py ||
         -L ${SCRIPT_DIR}/private-process-supervisor.py ]] \
         || ! python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" --check-capabilities; then
-        printf '%s\n' 'Error: Linux process supervision is unavailable; refusing to open a download session.' >&2
+        gui_stderr 'Error: Linux process supervision is unavailable; refusing to open a download session.'
         exit 69
     fi
 
     # shellcheck disable=SC2310 # Both preferred and fallback roots are checked.
     if ! resolve_runtime_tmpdir RUNTIME_TMPDIR; then
-        printf '%s\n' 'Error: no safe local private temporary directory is available.' >&2
+        gui_stderr 'Error: no safe local private temporary directory is available.'
         exit 1
     fi
     readonly RUNTIME_TMPDIR
@@ -3596,7 +3599,7 @@ main() {
 
     # shellcheck disable=SC2310 # Refuse before opening any dialog or storing preferences.
     if ! is_supported_gui_platform; then
-        printf '%s\n' 'Error: the GUI requires Fedora 45 x86_64.' >&2
+        gui_stderr 'Error: the GUI requires Fedora 45 x86_64.'
         return 69
     fi
     initialize_gui_environment

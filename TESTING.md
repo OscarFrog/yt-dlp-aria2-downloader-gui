@@ -2542,6 +2542,13 @@ The automated suite checks, among other things:
   exact private marker even after GUI exit, rechecking it after pidfd binding.
   Inspection of readable process environments is a snapshot. Missing evidence
   and secondary cleanup errors cannot convert the first failure into success;
+- `DiagnosticStatusTests` loads the engine, GUI, runtime manager and Fedora
+  installer without running their entry points automatically. Exercise usage,
+  dependency and platform refusals, a failed runtime probe with nonempty
+  output, dialog fallback and EXIT cleanup with
+  ordinary stderr, closed stderr, `/dev/full` and a pipe without readers.
+  Require the selected status, ordinary message, fixture markers and survival
+  of an unrelated inode and its bytes. No install or download is attempted;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,

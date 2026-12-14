@@ -172,12 +172,17 @@ install_runtime_staged_file() {
     return "${install_status}"
 }
 
+# Isolate SIGPIPE so a diagnostic cannot interrupt cleanup or select a status.
+runtime_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 error() {
-    printf 'Error: %s\n' "$*" >&2
+    runtime_stderr "Error: $*"
 }
 
 warning() {
-    printf 'Warning: %s\n' "$*" >&2
+    runtime_stderr "Warning: $*"
 }
 
 validate_bounded_uint() {
@@ -593,10 +598,9 @@ print_probe_diagnostic() {
 
     [[ -n ${diagnostic} ]] || return 0
     if ((${#diagnostic} > RUNTIME_DIAGNOSTIC_MAX_CHARS)); then
-        printf '%s\n[diagnostic truncated]\n' \
-            "${diagnostic:0:RUNTIME_DIAGNOSTIC_MAX_CHARS}" >&2
+        runtime_stderr "${diagnostic:0:RUNTIME_DIAGNOSTIC_MAX_CHARS}" '[diagnostic truncated]'
     else
-        printf '%s\n' "${diagnostic}" >&2
+        runtime_stderr "${diagnostic}"
     fi
 }
 
@@ -1362,7 +1366,7 @@ bootstrap_ytdlp_version() {
     if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
-        printf '%s\n' "${gpg_output}" >&2
+        runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1370,7 +1374,7 @@ bootstrap_ytdlp_version() {
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
-        printf '%s\n' "${gpg_output}" >&2
+        runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1603,7 +1607,7 @@ rollback_component() {
         error "unable to activate a verified previous ${component} runtime."
         return 1
     }
-    printf 'Rolled back %s to %s.\n' "${component}" "${previous_target}" >&2
+    runtime_stderr "Rolled back ${component} to ${previous_target}."
     return 0
 }
 
@@ -1960,8 +1964,7 @@ dispatch_runtime_command() {
             print_runtime_versions
             ;;
         *)
-            printf 'Usage: %s {require|ensure|update|prepare update|prepare require|path yt-dlp|path deno|rollback yt-dlp|rollback deno|versions}\n' \
-                "${0##*/}" >&2
+            runtime_stderr "Usage: ${0##*/} {require|ensure|update|prepare update|prepare require|path yt-dlp|path deno|rollback yt-dlp|rollback deno|versions}"
             exit 2
             ;;
     esac

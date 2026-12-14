@@ -45,7 +45,8 @@ finish_stage_registration() {
 }
 
 error() {
-    printf 'Error: %s\n' "$*" >&2
+    # Keep a failed diagnostic or SIGPIPE separate from the installer status.
+    (printf 'Error: %s\n' "$*" >&2) || :
 }
 
 usage() {
@@ -157,8 +158,8 @@ cleanup() {
     if [[ -n ${ROOT_APPLICATION_STAGE} ]]; then
         # shellcheck disable=SC2310 # Cleanup is explicitly best-effort on exit.
         if ! remove_root_stage "${ROOT_APPLICATION_STAGE}"; then
-            printf 'Warning: unable to remove root-owned application staging: %s\n' \
-                "${ROOT_APPLICATION_STAGE}" >&2
+            (printf 'Warning: unable to remove root-owned application staging: %s\n' \
+                "${ROOT_APPLICATION_STAGE}" >&2) || :
         fi
         ROOT_APPLICATION_STAGE=''
         STAGED_APPLICATION_RPM=''
@@ -179,7 +180,8 @@ parse_fedora_arguments() {
         shift
     fi
     if (($# != 1)); then
-        usage
+        # shellcheck disable=SC2310 # The usage text cannot replace the argument error.
+        usage || :
         exit 2
     fi
     parsed_rpm_argument=$1
