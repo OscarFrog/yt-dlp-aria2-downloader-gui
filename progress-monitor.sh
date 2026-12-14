@@ -913,6 +913,17 @@ process_line() {
     esac
 }
 
+# Preserve the record delimiter so a newline cannot select a sibling path.
+resolve_progress_path() {
+    (($# == 2)) || return 2
+    local canonical=''
+    canonical=$(realpath -e -- "$2" 2>/dev/null && printf '.') || return 1
+    [[ ${canonical} == /*$'\n.' ]] || return 1
+    canonical=${canonical%$'\n.'}
+    [[ ${canonical} != *$'\n'* && ${canonical} != *$'\r'* ]] || return 1
+    printf -v "$1" '%s' "${canonical}"
+}
+
 result_file_confirms_output() {
     local candidate=''
     local final_path=''
@@ -925,9 +936,10 @@ result_file_confirms_output() {
         fi
     done <"${RESULT_FILE}"
 
-    [[ -n ${final_path} ]] || return 1
-    resolved_path=$(realpath -e -- "${final_path}" 2>/dev/null) || return 1
-    [[ -f ${resolved_path} ]] || return 1
+    [[ -n ${final_path} && ! -L ${final_path} ]] || return 1
+    # shellcheck disable=SC2310 # A malformed record cannot justify completion.
+    resolve_progress_path resolved_path "${final_path}" || return 1
+    [[ -f ${resolved_path} && ! -L ${resolved_path} ]] || return 1
     [[ ${OUTPUT_DIR} == / || ${resolved_path} == "${OUTPUT_DIR}"/* ]]
 }
 
@@ -1051,7 +1063,8 @@ initialize_progress_inputs() {
     profile=$4
     output_dir=$5
 
-    if ! output_dir=$(realpath -e -- "${output_dir}" 2>/dev/null) \
+    # shellcheck disable=SC2310 # Each resolution failure rejects the supplied directory.
+    if ! resolve_progress_path output_dir "${output_dir}" \
         || [[ ! -d ${output_dir} ]]; then
         printf 'Error: invalid output directory: %s\n' "$5" >&2
         exit 2

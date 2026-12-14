@@ -297,6 +297,12 @@ to the current single native-audio profile.
    descriptor; the filesystem-compatibility fallback revalidates the parent and
    temporary pathname immediately before a no-clobber rename.
 
+The engine, GUI and progress monitor may resolve directory aliases. The
+reported media file itself must not be a symlink. Each reader rejects CR
+or LF in the canonical name before rewriting a record, starting a remux or
+announcing completion. A record descriptor identifies the receipt alone.
+It does not establish ownership of a different file named through a link.
+
 ### Shared destination reservations
 
 The engine implements the same protocol for GUI and standalone CLI. Before

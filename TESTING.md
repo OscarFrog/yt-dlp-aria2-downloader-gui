@@ -2620,6 +2620,10 @@ The automated suite checks, among other things:
   GUI and the engine before handing off to the destination lock.
   For `--result-file`, reject a resolved parent containing CR or LF before
   allocating the receipt. Keep a valid sibling present to detect redirection.
+  At completion, exercise the engine, GUI and progress monitor separately.
+  A symlink in place of the media file or a multiline resolved path must
+  not authorize a remux, success dialog or 100% progress. Include a valid
+  directory alias and require an unchanged receipt on rejection.
   A failed or multiline XDG probe must not select a directory even when
   its first line names an existing one. Check the YouTube menu under C,
   C.UTF-8 and Turkish UTF-8 when available. Require ASCII host matching

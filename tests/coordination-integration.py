@@ -347,6 +347,86 @@ exit "$status"
                     self.assertTrue(os.path.samestat(original, saved.lstat()))
                     self.assertEqual(saved.read_bytes(), b'profile=video\n')
 
+    def test_completion_never_substitutes_another_media_path(self):
+        actions = {
+            'download-video.sh': r'''
+OUTPUT_DIR=$PWD
+PATH_RECORD_FD_PATH=$PWD/receipt
+DOWNLOAD_STATUS=0
+YOUTUBE_HLS_FIREFOX=true
+remux_hls_result() { printf 'remux %s\n' "$(<"$PATH_RECORD_FD_PATH")"; exit 0; }
+finalize_download
+exit 81
+''',
+            'download-video-gui.sh': r'''
+OUTPUT_DIR=$PWD
+RESULT_FILE=$PWD/receipt
+WORKER_STATUS=0
+show_success_dialog() { printf 'success %s\n' "$1"; }
+show_error_with_log() {
+    [[ $1 == 'Download failed' && $2 == *'final media file could not be confirmed'* ]] || exit 82
+    printf 'unconfirmed\n'
+}
+handle_worker_result
+''',
+            'progress-monitor.sh': r'''
+initialize_progress_inputs receipt "$$" "$PWD/receipt" video "$PWD"
+display_percent=37
+report_progress_completion
+''',
+        }
+        with tempfile.TemporaryDirectory() as work, ExitStack() as opened:
+            root = Path(work).resolve()
+            receipt = root / 'receipt'
+            ordinary = root / 'film été.ts'
+            ordinary.write_bytes(b'other')
+            for name in ('film été.ts\n', 'film été.ts\r'):
+                (root / name).write_bytes(b'different')
+            (root / 'safe').symlink_to('.')
+            (root / 'nested\nfolder').mkdir()
+            (root / 'nested\nfolder' / 'film.ts').write_bytes(b'nested')
+            (root / 'alias').symlink_to('nested\nfolder')
+            originals = {ordinary: b'other', root / 'film été.ts\n': b'different',
+                         root / 'film été.ts\r': b'different', root / 'nested\nfolder/film.ts': b'nested'}
+            handles = {path: opened.enter_context(path.open('rb')) for path in originals}
+            media = os.fsencode(ordinary)
+            accepted = {
+                'download-video.sh': b'remux ' + media + b'\n',
+                'download-video-gui.sh': b'success ' + media + b'\n',
+                'progress-monitor.sh': b'99\n# Verifying the final media file...\n100\n# Download complete.\n',
+            }
+            refused = {
+                'download-video.sh': (1, b'', b'Error: yt-dlp did not report a valid final media path '
+                                            b'inside the destination directory.\n'),
+                'download-video-gui.sh': (1, b'unconfirmed\n', b''),
+                'progress-monitor.sh': (0, b'37\n# Download ended before the final file was confirmed.\n', b''),
+            }
+            for script, action in actions.items():
+                source = (PROJECT / script).read_bytes()
+                self.assertTrue(source.endswith(b'main "$@"\n'))
+                actor = source.removesuffix(b'main "$@"\n') + action.encode()
+                for target in (None, 'safe/film été.ts', 'film été.ts', 'film été.ts\n', 'film été.ts\r', 'alias/film.ts'):
+                    with self.subTest(script=script, target=target):
+                        selected = ordinary
+                        valid = target in (None, 'safe/film été.ts')
+                        if target in ('alias/film.ts', 'safe/film été.ts'):
+                            selected = root / target
+                        elif target is not None:
+                            selected = root / 'reported.ts'
+                            selected.unlink(missing_ok=True)
+                            selected.symlink_to(target)
+                        self.assertTrue(selected.is_file())
+                        record = os.fsencode(selected) + b'\n'
+                        receipt.write_bytes(record)
+                        result = subprocess.run(['bash', '-s'], input=actor, cwd=root, capture_output=True, timeout=5)
+                        expected = (0, accepted[script], b'') if valid else refused[script]
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
+                        normalized = valid and script == 'download-video.sh'
+                        self.assertEqual(receipt.read_bytes(), media + b'\n' if normalized else record)
+                        for path, handle in handles.items():
+                            self.assertTrue(os.path.samestat(os.fstat(handle.fileno()), path.lstat()))
+                            self.assertEqual(path.read_bytes(), originals[path])
+
     def test_completion_requires_successful_path_resolution(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

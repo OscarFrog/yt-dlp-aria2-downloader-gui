@@ -2765,11 +2765,15 @@ normalize_path_record() {
         fi
     done <"${record_file}"
 
-    [[ -n ${final_path} ]] || return 1
-    if ! final_path=$(realpath -e -- "${final_path}" 2>/dev/null); then
+    # A reported symlink cannot authorize remux or cleanup of its target.
+    [[ -n ${final_path} && ! -L ${final_path} ]] || return 1
+    if ! final_path=$(realpath -e -- "${final_path}" 2>/dev/null && printf '.') \
+        || [[ ${final_path} != /*$'\n.' ]]; then
         return 1
     fi
-    [[ -f ${final_path} ]] || return 1
+    final_path=${final_path%$'\n.'}
+    [[ ${final_path} != *$'\n'* && ${final_path} != *$'\r'* &&
+        -f ${final_path} && ! -L ${final_path} ]] || return 1
     if [[ ${output_dir} != / && ${final_path} != "${output_dir}"/* ]]; then
         return 1
     fi

@@ -3536,10 +3536,12 @@ resolve_confirmed_final_path() {
         done <"${RESULT_FILE}"
     fi
 
-    if [[ -n ${candidate} ]]; then
-        resolved=$(realpath -e -- "${candidate}" 2>/dev/null) || return 1
-    fi
-    [[ -n ${resolved} && -f ${resolved} ]] || return 1
+    [[ -n ${candidate} && ! -L ${candidate} ]] || return 1
+    resolved=$(realpath -e -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    [[ ${resolved} == /*$'\n.' ]] || return 1
+    resolved=${resolved%$'\n.'}
+    [[ ${resolved} != *$'\n'* && ${resolved} != *$'\r'* &&
+        -f ${resolved} && ! -L ${resolved} ]] || return 1
     [[ ${OUTPUT_DIR} == / || ${resolved} == "${OUTPUT_DIR}"/* ]] || return 1
 
     printf -v "${output_name}" '%s' "${resolved}"
