@@ -1581,6 +1581,12 @@ ${notice}" \
     return 0
 }
 
+# A failed write or SIGPIPE must not interrupt shutdown, log retention or
+# private session cleanup. Only the warning writer runs in a subshell.
+gui_cleanup_warning() {
+    (printf 'Warning: %s\n' "$@" >&2) || :
+}
+
 retain_sanitized_log_impl() {
     local final_log_name=''
     local final_log_path=''
@@ -1620,38 +1626,38 @@ retain_sanitized_log_impl() {
         || return 0
 
     log_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-snapshot.XXXXXX) || {
-        printf 'Warning: unable to create a private diagnostic snapshot.\n' >&2
+        gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
         return 0
     }
     retention_files+=("${log_snapshot}")
     truncated_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-truncated.XXXXXX) || {
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to create a private diagnostic snapshot.\n' >&2
+        gui_cleanup_warning 'unable to create a private diagnostic snapshot.'
         return 0
     }
     retention_files+=("${truncated_snapshot}")
     sanitized_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-sanitized.XXXXXX) || {
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to create a private sanitized snapshot.\n' >&2
+        gui_cleanup_warning 'unable to create a private sanitized snapshot.'
         return 0
     }
     retention_files+=("${sanitized_snapshot}")
     identity_snapshot=$(mktemp --tmpdir="${TEMP_DIR}" log-identity.XXXXXX) || {
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to create private log identity metadata.\n' >&2
+        gui_cleanup_warning 'unable to create private log identity metadata.'
         return 0
     }
     retention_files+=("${identity_snapshot}")
     if ! tail -c "$((LOG_MAX_BYTES + 1))" -- "${LOG_FILE}" \
         >"${log_snapshot}" 2>/dev/null; then
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to snapshot the diagnostic log.\n' >&2
+        gui_cleanup_warning 'unable to snapshot the diagnostic log.'
         return 0
     fi
     if ! snapshot_size=$(stat -c '%s' -- "${log_snapshot}" 2>/dev/null) \
         || [[ ! ${snapshot_size} =~ ^[0-9]+$ ]]; then
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to inspect the diagnostic snapshot.\n' >&2
+        gui_cleanup_warning 'unable to inspect the diagnostic snapshot.'
         return 0
     fi
 
@@ -1663,7 +1669,7 @@ retain_sanitized_log_impl() {
         if ! tail -c "${LOG_MAX_BYTES}" -- "${log_snapshot}" \
             | sed '1d' >"${truncated_snapshot}"; then
             rm -f -- "${retention_files[@]}" || true
-            printf 'Warning: unable to bound the diagnostic snapshot.\n' >&2
+            gui_cleanup_warning 'unable to bound the diagnostic snapshot.'
             return 0
         fi
         sanitization_input=${truncated_snapshot}
@@ -1675,13 +1681,13 @@ retain_sanitized_log_impl() {
         -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
         -- "${sanitization_input}" >"${sanitized_snapshot}"; then
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to sanitize the diagnostic log.\n' >&2
+        gui_cleanup_warning 'unable to sanitize the diagnostic log.'
         return 0
     fi
     if [[ ! -s ${sanitized_snapshot} ]] \
         || ! LC_ALL=C grep -q '[^[:space:]]' -- "${sanitized_snapshot}"; then
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: the sanitized diagnostic payload has no useful content.\n' >&2
+        gui_cleanup_warning 'the sanitized diagnostic payload has no useful content.'
         return 0
     fi
 
@@ -1693,7 +1699,7 @@ retain_sanitized_log_impl() {
             -- "${resolved_state}" 2>/dev/null) \
         || [[ ${state_identity_after} != "${state_identity}" ]]; then
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: the diagnostic state directory changed during retention.\n' >&2
+        gui_cleanup_warning 'the diagnostic state directory changed during retention.'
         return 0
     fi
 
@@ -1701,13 +1707,13 @@ retain_sanitized_log_impl() {
         --tmpdir="${resolved_state}" \
         ".download-${LOG_TIMESTAMP:-unknown}-XXXXXXXX.log.part") || {
         rm -f -- "${retention_files[@]}" || true
-        printf 'Warning: unable to create a sanitized diagnostic staging file.\n' >&2
+        gui_cleanup_warning 'unable to create a sanitized diagnostic staging file.'
         return 0
     }
     retained_file_identity=$(stat -c '%d:%i' \
         -- "${retained_file}" 2>/dev/null) || {
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to identify the diagnostic staging file.\n' >&2
+        gui_cleanup_warning 'unable to identify the diagnostic staging file.'
         return 0
     }
     retained_file_owner=$(stat -c '%u' -- "${retained_file}" 2>/dev/null) \
@@ -1718,7 +1724,7 @@ retain_sanitized_log_impl() {
         ${retained_file_owner} != "${EUID}" ||
         ${retained_file_mode} != 600 ]]; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: the diagnostic staging file is not private.\n' >&2
+        gui_cleanup_warning 'the diagnostic staging file is not private.'
         return 0
     fi
     final_log_name=${retained_file##*/}
@@ -1728,7 +1734,7 @@ retain_sanitized_log_impl() {
     if [[ ${final_log_name} != download-*.log ||
         -e ${final_log_path} || -L ${final_log_path} ]]; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to reserve a unique final diagnostic name.\n' >&2
+        gui_cleanup_warning 'unable to reserve a unique final diagnostic name.'
         return 0
     fi
 
@@ -1736,21 +1742,21 @@ retain_sanitized_log_impl() {
     if ! write_retained_log_identity \
         "${identity_snapshot}" "${final_log_path}"; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to write final diagnostic log identity.\n' >&2
+        gui_cleanup_warning 'unable to write final diagnostic log identity.'
         return 0
     fi
     if ! identity_size=$(stat -c '%s' -- "${identity_snapshot}" 2>/dev/null) \
         || [[ ! ${identity_size} =~ ^[0-9]+$ ]] \
         || ((identity_size <= 0 || identity_size >= LOG_MAX_BYTES)); then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: invalid final diagnostic log identity size.\n' >&2
+        gui_cleanup_warning 'invalid final diagnostic log identity size.'
         return 0
     fi
     payload_limit=$((LOG_MAX_BYTES - identity_size))
     final_payload_snapshot=$(mktemp \
         --tmpdir="${TEMP_DIR}" log-final-payload.XXXXXX) || {
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to create the final diagnostic payload.\n' >&2
+        gui_cleanup_warning 'unable to create the final diagnostic payload.'
         return 0
     }
     retention_files+=("${final_payload_snapshot}")
@@ -1760,12 +1766,12 @@ retain_sanitized_log_impl() {
         || ! LC_ALL=C grep -q '[^[:space:]]' \
             -- "${final_payload_snapshot}"; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: the bounded diagnostic payload has no useful content.\n' >&2
+        gui_cleanup_warning 'the bounded diagnostic payload has no useful content.'
         return 0
     fi
     if ! exec {retained_fd}>"${retained_file}"; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to open the diagnostic staging file.\n' >&2
+        gui_cleanup_warning 'unable to open the diagnostic staging file.'
         return 0
     fi
     if ! tail -c "${payload_limit}" -- "${final_payload_snapshot}" \
@@ -1774,12 +1780,12 @@ retain_sanitized_log_impl() {
             >&"${retained_fd}"; then
         exec {retained_fd}>&-
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to assemble the sanitized diagnostic log.\n' >&2
+        gui_cleanup_warning 'unable to assemble the sanitized diagnostic log.'
         return 0
     fi
     if ! exec {retained_fd}>&-; then
         rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        printf 'Warning: unable to close the diagnostic staging file.\n' >&2
+        gui_cleanup_warning 'unable to close the diagnostic staging file.'
         return 0
     fi
     rm -f -- "${retention_files[@]}" || true
@@ -1803,7 +1809,7 @@ retain_sanitized_log_impl() {
         || ! retained_log_identity_matches \
             "${retained_file}" "${final_log_path}"; then
         rm -f -- "${retained_file}" || true
-        printf 'Warning: the assembled diagnostic log failed validation.\n' >&2
+        gui_cleanup_warning 'the assembled diagnostic log failed validation.'
         return 0
     fi
 
@@ -1820,7 +1826,7 @@ retain_sanitized_log_impl() {
         if [[ ${source_identity_after} == "${retained_file_identity}" ]]; then
             rm -f -- "${retained_file}" || true
         fi
-        printf 'Warning: the state directory changed before log publication.\n' >&2
+        gui_cleanup_warning 'the state directory changed before log publication.'
         return 0
     fi
 
@@ -1839,10 +1845,9 @@ retain_sanitized_log_impl() {
         if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
             rm -f -- "${final_log_path}" || true
         fi
-        printf 'Warning: unable to publish the sanitized diagnostic log atomically.\n' >&2
+        gui_cleanup_warning 'unable to publish the sanitized diagnostic log atomically.'
         if ((mv_status != 0)); then
-            printf 'Warning: log publication command exited with status %d.\n' \
-                "${mv_status}" >&2
+            gui_cleanup_warning "log publication command exited with status ${mv_status}."
         fi
         return 0
     fi
@@ -1854,7 +1859,7 @@ retain_sanitized_log_impl() {
         if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
             rm -f -- "${final_log_path}" || true
         fi
-        printf 'Warning: the published diagnostic log failed final validation.\n' >&2
+        gui_cleanup_warning 'the published diagnostic log failed final validation.'
         return 0
     fi
 
@@ -1933,13 +1938,13 @@ append_session_diagnostic() {
             -- "${source_file}" \
             | sed '1d' >"${diagnostic_snapshot}"; then
             rm -f -- "${diagnostic_snapshot}"
-            printf 'Warning: unable to bound a private session diagnostic.\n' >&2
+            gui_cleanup_warning 'unable to bound a private session diagnostic.'
             return 0
         fi
     elif ! tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
         -- "${source_file}" >"${diagnostic_snapshot}"; then
         rm -f -- "${diagnostic_snapshot}"
-        printf 'Warning: unable to copy a private session diagnostic.\n' >&2
+        gui_cleanup_warning 'unable to copy a private session diagnostic.'
         return 0
     fi
 
@@ -1953,7 +1958,7 @@ append_session_diagnostic() {
     fi
     rm -f -- "${diagnostic_snapshot}"
     if [[ ${append_failed} == true ]]; then
-        printf 'Warning: unable to append a private session diagnostic.\n' >&2
+        gui_cleanup_warning 'unable to append a private session diagnostic.'
     fi
     return 0
 }
@@ -1966,7 +1971,7 @@ remove_temporary_zenity_diagnostic() {
     [[ -n ${diagnostic_dir} ]] || return 0
     [[ ${diagnostic_dir} == /* && ${diagnostic_dir} != / &&
         ${diagnostic_dir##*/} == zenity-diagnostic.* ]] || {
-        printf 'Warning: refusing to remove an invalid Zenity diagnostic path.\n' >&2
+        gui_cleanup_warning 'refusing to remove an invalid Zenity diagnostic path.'
         return 1
     }
 
@@ -1978,7 +1983,7 @@ remove_temporary_zenity_diagnostic() {
         ZENITY_DIAGNOSTIC_DIR=''
         removed=true
     else
-        printf 'Warning: unable to remove the private Zenity diagnostic.\n' >&2
+        gui_cleanup_warning 'unable to remove the private Zenity diagnostic.'
     fi
     if [[ ${registered} == true ]]; then
         finish_signal_registration
@@ -2009,16 +2014,16 @@ cleanup() {
         # surviving process group until every descendant has exited.
         # shellcheck disable=SC2310
         if ! stop_worker; then
-            printf 'Warning: worker shutdown could not be confirmed after SIGKILL.\n' >&2
             shutdown_confirmed=false
+            gui_cleanup_warning 'worker shutdown could not be confirmed after SIGKILL.'
         fi
     fi
 
     if [[ -n ${ZENITY_PID} || -n ${PROGRESS_MONITOR_PID} ]]; then
         # shellcheck disable=SC2310 # Failure is reported after bounded KILL.
         if ! stop_gui_children; then
-            printf 'Warning: a GUI child did not terminate after SIGKILL.\n' >&2
             shutdown_confirmed=false
+            gui_cleanup_warning 'a GUI child did not terminate after SIGKILL.'
         fi
     fi
 
@@ -2026,7 +2031,7 @@ cleanup() {
         # A network syscall can outlive bounded signal escalation. Preserve
         # files still reachable by the engine, monitor or dialog until their
         # shutdown is known; a failed wait never grants unlink authority.
-        printf '%s\n' 'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.' >&2
+        gui_cleanup_warning 'preserving active private GUI temporary files because shutdown remains unconfirmed.'
         exit "${status}"
     fi
 
@@ -3251,7 +3256,7 @@ start_download_worker() {
     if ((pgid_status != 0)); then
         # shellcheck disable=SC2310
         if ! stop_worker; then
-            printf 'Warning: the failed worker could not be reaped after SIGKILL.\n' >&2
+            gui_cleanup_warning 'the failed worker could not be reaped after SIGKILL.'
         fi
         if ((pgid_status == 1)) \
             && [[ ${WAITED_WORKER_STATUS} =~ ^[0-9]+$ ]]; then
@@ -3312,8 +3317,8 @@ run_progress_dialog() {
         # of waiting indefinitely for a defective monitor.
         # shellcheck disable=SC2310
         if ! stop_gui_children; then
-            printf 'Warning: the progress monitor did not terminate after SIGKILL.\n' >&2
             shutdown_confirmed=false
+            gui_cleanup_warning 'the progress monitor did not terminate after SIGKILL.'
         fi
         monitor_status=0
     else
@@ -3337,9 +3342,9 @@ run_progress_dialog() {
         if stop_worker; then
             worker_status=${WAITED_WORKER_STATUS:-143}
         else
-            printf 'Warning: the canceled worker did not terminate after SIGKILL.\n' >&2
             worker_status=143
             shutdown_confirmed=false
+            gui_cleanup_warning 'the canceled worker did not terminate after SIGKILL.'
         fi
         if [[ ${shutdown_confirmed} != true ]]; then
             cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
@@ -3391,7 +3396,7 @@ run_progress_dialog() {
     if ((monitor_status != 0)); then
         # shellcheck disable=SC2310
         if ! stop_worker; then
-            printf 'Warning: the worker could not be reaped after a monitor failure.\n' >&2
+            gui_cleanup_warning 'the worker could not be reaped after a monitor failure.'
         fi
         append_session_diagnostic \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
@@ -3409,7 +3414,7 @@ run_progress_dialog() {
         else
             # shellcheck disable=SC2310
             if ! stop_worker; then
-                printf 'Warning: the worker did not terminate after the progress dialog closed.\n' >&2
+                gui_cleanup_warning 'the worker did not terminate after the progress dialog closed.'
             fi
             show_error_with_log \
                 'Download failed' \

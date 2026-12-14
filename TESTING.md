@@ -2462,6 +2462,12 @@ The automated suite checks, among other things:
   routine with signal, identity and wait doubles. Check their call order,
   the checkpoint and workspace calls, the HLS preservation veto, descriptor
   warnings, exact ordinary diagnostics and the original exit status;
+- the same suite runs the GUI EXIT trap with those sinks and closed stderr.
+  A failed log snapshot must still allow removal of the private URL after
+  shutdown. With two simulated active children, require both stop attempts
+  and preserve the original URL inode and bytes if shutdown is uncertain.
+  Simulate dialog cancellation with an unconfirmed worker and require the
+  notification and status 130. Check event order and normal warnings separately;
 - `WorkspaceCleanupTests` checks that a filesystem root and a final `..`
   return 65 with `CLEANUP_PRESERVED` before any parent lookup. A valid child
   reaches the injected parent I/O error and returns 70 with `IO_ERROR`;

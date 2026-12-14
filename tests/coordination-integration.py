@@ -830,6 +830,81 @@ exit "$2"
                         if sink == 'normal':
                             self.assertEqual(result.stderr, warning)
 
+    def test_gui_cleanup_survives_lost_warning_output(self):
+        """A warning cannot interrupt either child shutdown or private URL removal."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        (self.root / 'gui-functions.sh').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+        actor = r'''
+source ./gui-functions.sh
+TEMP_DIR=$1
+STATE_DIR=$PWD
+LOG_FILE=$TEMP_DIR/live.log
+exec 3>&1
+if [[ $3 == closed ]]; then exec 2>&-; fi
+# Do not signal a real process. Observe both stop attempts independently.
+signal_gui_children() { printf '%s\n' "$1"; }
+stop_worker() { printf 'worker\n'; return 1; }
+stop_gui_children() { printf 'gui\n'; return 1; }
+mktemp() {
+    [[ $# == 2 && $1 == "--tmpdir=$TEMP_DIR" && $2 == log-snapshot.XXXXXX ]] || exit 81
+    printf 'snapshot\n' >&3
+    return 71
+}
+if [[ $2 == active ]]; then WORKER_PID=synthetic; ZENITY_PID=synthetic; fi
+trap cleanup EXIT
+if [[ $2 == cancel ]]; then
+    ZENITY_COMMAND=(false)
+    PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+    PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
+    WORKER_PID=synthetic RESULT_FILE=$TEMP_DIR/result OUTPUT_DIR=$PWD
+    stop_gui_children() {
+        wait "${PROGRESS_MONITOR_PID}" || exit 82
+        PROGRESS_MONITOR_PID=''
+        printf 'monitor\n'
+    }
+    wait_for_worker_exit() { [[ $1 == 2 ]] || exit 83; return 1; }
+    run_zenity_capture() { [[ $2 == --info ]] || exit 84; printf 'notice\n'; }
+    run_progress_dialog
+fi
+exit 7
+'''
+        worker = b'Warning: worker shutdown could not be confirmed after SIGKILL.\n'
+        preserved = b'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.\n'
+        with ExitStack() as stack:
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe()
+            stack.callback(os.close, writer)
+            os.close(reader)
+            for mode, status, events, warnings in (
+                ('stopped', 7, b'TERM\nsnapshot\n', b'Warning: unable to create a private diagnostic snapshot.\n'),
+                ('active', 7, b'TERM\nworker\ngui\n',
+                 worker + b'Warning: a GUI child did not terminate after SIGKILL.\n' + preserved),
+                ('cancel', 130, b'monitor\nworker\nnotice\nTERM\nworker\n',
+                 b'Warning: the canceled worker did not terminate after SIGKILL.\n' + worker + preserved),
+            ):
+                for sink, target in (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
+                                     ('full', full), ('broken-pipe', writer)):
+                    with self.subTest(mode=mode, sink=sink):
+                        session = self.root / f'{mode}-{sink}'
+                        session.mkdir(mode=0o700)
+                        url = session / 'url.txt'
+                        url.write_bytes(b'private fixture\n')
+                        with url.open('rb') as original:
+                            (session / 'live.log').write_bytes(b'diagnostic\n')
+                            result = subprocess.run(
+                                ['bash', '-c', actor, 'gui-cleanup', str(session), mode, sink],
+                                cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=target, timeout=10, check=False,
+                            )
+                            present = session in self.root.iterdir()
+                            if present:
+                                self.assertTrue(os.path.samestat(os.fstat(original.fileno()), url.lstat()))
+                                self.assertEqual(original.read(), b'private fixture\n')
+                            self.assertEqual((result.returncode, result.stdout, present), (status, events, mode != 'stopped'))
+                        if sink == 'normal':
+                            self.assertEqual(result.stderr, warnings)
+
     def test_failed_first_save_still_attempts_the_other_owned_registry(self):
         def snapshot(path):
             info = path.stat()
