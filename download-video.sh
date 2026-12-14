@@ -3386,8 +3386,18 @@ prepare_private_work_files() {
         fi
 
         if [[ -z ${result_name} || ${result_name} == . || ${result_name} == .. ]] \
-            || ! result_parent=$(realpath -e -- "${result_parent}" 2>/dev/null) \
-            || [[ ! -d ${result_parent} || ! -w ${result_parent} || ! -x ${result_parent} ]]; then
+            || ! result_parent=$(realpath -e -- "${result_parent}" 2>/dev/null && printf '.') \
+            || [[ ${result_parent} != /*$'\n.' ]]; then
+            error 'the result-file directory is not writable.'
+            exit 13
+        fi
+        # A trailing LF in a symlink target must never redirect the receipt to a sibling.
+        result_parent=${result_parent%$'\n.'}
+        if [[ ${result_parent} == *$'\n'* || ${result_parent} == *$'\r'* ]]; then
+            error 'the result-file path must not contain line breaks.'
+            exit 2
+        fi
+        if [[ ! -d ${result_parent} || ! -w ${result_parent} || ! -x ${result_parent} ]]; then
             error 'the result-file directory is not writable.'
             exit 13
         fi

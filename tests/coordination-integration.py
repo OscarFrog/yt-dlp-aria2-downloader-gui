@@ -972,6 +972,42 @@ class CoordinationTests(unittest.TestCase):
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
 
+    def test_result_file_checks_the_resolved_parent_before_allocation(self):
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+OUTPUT_DIR=$PWD/output
+OUTPUT_LOCK_ROOT=$PWD/runtime
+RESULT_FILE=$PWD/alias/receipt
+URL=https://example.invalid/synthetic
+exec 3>&1
+mktemp() {
+    if [[ ${!#} == '.yt-dlp-result.XXXXXXXX' ]]; then
+        printf 'allocate\n' >&3 || exit 81
+    fi
+    command mktemp "$@"
+}
+trap cleanup EXIT
+prepare_private_work_files
+printf 'parent %s\n' "$RESULT_FILE_PARENT"
+'''
+        for suffix in ('', '\n', '\r', '\nother'):
+            with self.subTest(suffix=suffix):
+                parent = self.root / ('dossier été %' + suffix)
+                parent.mkdir(mode=0o700)
+                self.alias.unlink()
+                self.alias.symlink_to(parent)
+                result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=self.root, env=self.env,
+                                        capture_output=True, timeout=10)
+                if suffix:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (2, b'', b'Error: the result-file path must not contain line breaks.\n'))
+                else:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, b'allocate\nparent ' + os.fsencode(parent) + b'\n', b''))
+                for directory in (self.output, self.root / 'runtime', parent, self.root / 'dossier été %'):
+                    self.assertEqual(list(directory.iterdir()), [], directory)
+
     @staticmethod
     def stop_actor_group(process):
         if process.poll() is None:

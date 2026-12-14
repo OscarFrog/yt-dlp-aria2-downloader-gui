@@ -243,6 +243,8 @@ remplacez `./download-video.sh` par `yt-dlp-aria2-downloader`.
 Remplacez l'adresse d'exemple par votre URL et conservez les guillemets.
 Choisissez une destination sans saut de ligne. L’interface graphique et la
 ligne de commande vérifient le chemin fourni et la cible des liens symboliques.
+Avec `--result-file`, la même règle vaut pour le nom du fichier et le
+chemin résolu de son dossier parent.
 
 Vidéo complète :
 
