@@ -6844,10 +6844,28 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 setsid, waitpid = os.setsid, os.waitpid
 marker = Path(sys.argv[2])
-if marker.name in ('refused', 'cancelled'):
+live_fault = marker.name in ('live-fault', 'cancel-fault')
+if live_fault or marker.name in ('refused', 'cancelled', 'double-fault'):
     import errno
+    import time
     probe = module.check_capabilities
     refusal = OSError(errno.EAGAIN, 'fork refused')
+    original_mask = signal.pthread_sigmask
+    owner = os.getpid()
+    def fail_restore(how, values):
+        if how == signal.SIG_BLOCK and marker.name == 'cancel-fault':
+            # Record SIGINT before blocking it. A merely pending signal is different.
+            os.kill(owner, signal.SIGINT)
+        if how == signal.SIG_SETMASK and os.getpid() == owner:
+            if live_fault:
+                deadline = time.monotonic() + 3
+                while not marker.exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('missing child marker')
+                    time.sleep(.005)
+            print('restore', flush=True)
+            raise PermissionError(errno.EPERM, 'private restore marker')
+        return original_mask(how, values)
     def deny():
         print('fork', flush=True)
         if marker.name == 'cancelled':
@@ -6855,8 +6873,12 @@ if marker.name in ('refused', 'cancelled'):
         raise refusal
     def admit():
         probe()
-        os.fork = deny
+        if not live_fault:
+            os.fork = deny
+        if live_fault or marker.name == 'double-fault':
+            signal.pthread_sigmask = fail_restore
     module.check_capabilities = admit
+if marker.name in ('refused', 'cancelled', 'double-fault'):
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     try:
         status = module.supervise(['/bin/false'], 1, .1)
@@ -6864,6 +6886,8 @@ if marker.name in ('refused', 'cancelled'):
         if error is not refusal:
             raise
         status = 81
+    if marker.name == 'double-fault':
+        original_mask(signal.SIG_SETMASK, previous)
     if signal.pthread_sigmask(signal.SIG_BLOCK, []) != previous:
         sys.exit(82)
     sys.exit(status)
@@ -6874,7 +6898,9 @@ def hold():
     if (os.getsid(0) == pid) != (marker.name == 'after'):
         os._exit(81)
     signal.alarm(8)
-    marker.write_text(str(pid), encoding='ascii')
+    temporary = marker.with_suffix('.tmp')
+    temporary.write_text(str(pid), encoding='ascii')
+    temporary.replace(marker)
     signal.pause()
     os._exit(82)
 def collect(pid, options):
@@ -6884,15 +6910,17 @@ def collect(pid, options):
     return result
 os.setsid, os.waitpid = hold, collect
 sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
-                          6 if marker.name == 'before' else .3, .15))
+                          6 if marker.name == 'before' or live_fault else .3, .15))
 ''', encoding='utf-8')
-        for phase, expected_status in (('refused', 81), ('cancelled', 130), ('before', 130), ('after', 137)):
+        for phase, expected_status in (('refused', 81), ('cancelled', 130), ('double-fault', 81),
+                                       ('before', 130), ('after', 137), ('live-fault', 69), ('cancel-fault', 130)):
             with self.subTest(startup=phase):
                 pending = self.launch([sys.executable, '-I', '-B', str(startup),
                                        str(PROJECT / 'private-process-supervisor.py'), str(self.root / phase)])
-                if phase in ('refused', 'cancelled'):
+                if phase in ('refused', 'cancelled', 'double-fault'):
                     out, err = pending.communicate(timeout=4)
-                    self.assertEqual((out, err), (b'fork\n', b''))
+                    expected = b'fork\nrestore\n' if phase == 'double-fault' else b'fork\n'
+                    self.assertEqual((out, err), (expected, b''))
                     self.assertEqual(pending.returncode, expected_status)
                     continue
                 held = int(self.wait_file(phase, pending))
@@ -6900,7 +6928,15 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
                     pending.send_signal(signal.SIGINT)
                 out, err = pending.communicate(timeout=4)
                 self.assertEqual(pending.returncode, expected_status, (out, err))
-                self.assertEqual((out, err), (f'{held} {-signal.SIGKILL}\n'.encode('ascii'), b''))
+                expected = f'{held} {-signal.SIGKILL}\n'.encode('ascii')
+                if phase in ('live-fault', 'cancel-fault'):
+                    expected = b'restore\n' + expected
+                self.assertEqual(out, expected)
+                if phase == 'live-fault':
+                    self.assertEqual(err, b'Error: required Linux process supervision capabilities are unavailable. '
+                                          b'cause=PermissionError errno=1\n')
+                else:
+                    self.assertEqual(err, b'')
                 self.assertFalse(self.sample_consumers()['live'])
 
     def test_observer_intentionally_opened_external_application(self):

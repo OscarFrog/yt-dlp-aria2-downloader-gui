@@ -462,7 +462,12 @@ with shutdown signals blocked, creates a private SID and checks that its owner
 is still the parent before unblocking and executing the command. Cancellation
 and timeout cover registration. If the command fork fails, the parent
 restores its signal mask. A recorded cancellation takes precedence, otherwise
-the original fork error propagates. Until the private SID or leader exit is
+the original fork error propagates even if restoring the mask also fails.
+If the parent cannot restore its mask after a successful fork, retirement
+starts immediately with the normal grace period. The supervisor retains
+ownership through collection before reporting capability failure (69).
+An already recorded cancellation still takes precedence.
+Until the private SID or leader exit is
 observed, only the unreaped direct child can be targeted through its pidfd.
 On handoff, newly created descendants receive the outstanding request.
 A successful direct delivery excludes that leader from this one replay.

@@ -246,10 +246,13 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
     try:
         pid = os.fork()
-    except OSError:
+    except OSError as primary:
         # A request queued during fork runs its handler on mask restoration.
         # No child exists to reap, but cancellation keeps its usual priority.
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        except OSError:
+            primary.add_note('signal mask restoration failed after fork refusal')
         if requested:
             return 128 + requested
         raise
@@ -265,8 +268,14 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
         except OSError:
             os._exit(127)
     session = pid
-    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-    deadline = time.monotonic() + seconds
+    mask_failure = None
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    except OSError as error:
+        # The command already owns resources. Start ordinary TERM/grace/KILL
+        # retirement now and report the failure only after collecting it.
+        mask_failure = error
+    deadline = time.monotonic() + (0 if mask_failure is not None else seconds)
     starting = True
     escalation = None
     timed_out = False
@@ -309,6 +318,9 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             _, status = os.waitpid(pid, 0)
             if requested:
                 return 128 + requested
+            if mask_failure is not None:
+                report_capability_error(mask_failure)
+                return 69
             if timed_out:
                 return 137 if killed else 124
             result = os.waitstatus_to_exitcode(status)

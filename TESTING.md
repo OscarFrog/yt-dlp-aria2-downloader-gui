@@ -3801,6 +3801,12 @@ probe child's sleep raises, it exits immediately without running caller code.
 After a successful probe, refuse the command fork with EAGAIN. Require the
 original exception without cancellation and status 130 with SIGINT queued
 during fork. Both cases must reach the injection and restore the original mask.
+Refuse the parent mask restoration separately after fork refusal and after
+a real child stalls before setsid. Check the original fork exception by
+identity in the first case. In the second, require the injection marker,
+the child's actual KILL wait result before the original timeout, status 69,
+an allowlisted diagnostic and no surviving consumer. With SIGINT already
+recorded before blocking, require the same collection followed by 130.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,
