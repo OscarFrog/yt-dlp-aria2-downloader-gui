@@ -2552,7 +2552,11 @@ The automated suite checks, among other things:
   of an unrelated inode and its bytes. Exercise planning, cancellation,
   duration loss and media rejection. On HLS identity mismatches require
   the workspace cleanup veto, cleared registrations and release of the
-  remux descriptor. No install or download is attempted;
+  remux descriptor. Refuse removal of a private Zenity capture after a real
+  child writes synthetic input. Verify the retry on EXIT or before the next
+  dialog, preservation of the dialog and shell statuses, absence of the input
+  in diagnostics, refusal to overwrite a persistent registration and survival
+  of a replacement directory. No install or download is attempted;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,

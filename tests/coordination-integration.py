@@ -140,6 +140,111 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_zenity_capture_retains_ownership_after_failed_removal(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+mode=$1
+exec 3>&1
+trap cleanup EXIT
+trap 'handle_gui_signal 143' TERM
+zenity() {
+    printf 'dialog %s\n' "$1" >&3
+    printf 'PRIVATE_FIXTURE\n'
+    return 1
+}
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- && $3 == "$PWD"/zenity-capture.???????? ]] || exit 81
+    [[ -d $3 && ! -L $3 && $(<"$3/stdout") == PRIVATE_FIXTURE ]] || exit 82
+    printf 'remove %s\n' "$CLEANUP_DONE"
+    if [[ ! -e refused ]]; then
+        : >refused
+        printf 'PRIVATE_FIXTURE\n' >&2
+        return 1
+    fi
+    [[ $mode != persistent ]] || return 1
+    command rm "$@" || exit 86
+    if [[ $mode == signal ]]; then
+        kill -TERM "$BASHPID" || exit 87
+        printf 'signal %s\n' "$DEFERRED_SIGNAL_STATUS"
+    fi
+}
+run_zenity_capture answer --entry
+[[ $answer == PRIVATE_FIXTURE && $ZENITY_STATUS == 1 && -z $ZENITY_PID ]] || exit 83
+if [[ $mode == replace ]]; then
+    mv -- "$ZENITY_CAPTURE_DIR" original
+    mkdir -- "$ZENITY_CAPTURE_DIR"
+    printf 'foreign\n' >"$ZENITY_CAPTURE_DIR/stdout"
+elif [[ $mode != exit ]]; then
+    next=old
+    run_zenity_capture next --info
+    [[ $mode != signal ]] || exit 88
+    if [[ $mode == persistent ]]; then
+        [[ $ZENITY_STATUS == 70 && -z $next ]] || exit 84
+    else
+        [[ $ZENITY_STATUS == 1 && $next == PRIVATE_FIXTURE ]] || exit 85
+    fi
+fi
+exit 143
+'''
+        refusal = b'Warning: unable to remove the private Zenity capture.\n'
+        unknown = b'Warning: unable to confirm the private Zenity capture identity.\n'
+        first = b'dialog --entry\nremove false\n'
+        for mode, actions, warnings, remaining in (
+            ('exit', b'remove true\n', refusal, []),
+            ('next', b'remove false\ndialog --info\nremove false\n', refusal, []),
+            ('signal', b'remove false\nsignal 143\n', refusal, []),
+            ('persistent', b'remove false\nremove true\n', refusal * 3, [b'PRIVATE_FIXTURE\n']),
+            ('replace', b'', refusal + unknown, [b'foreign\n']),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = subprocess.run(['bash', '-s', '--', mode], cwd=root, input=actor.encode('utf-8'),
+                                        capture_output=True, timeout=10, check=False)
+                self.assertEqual((result.returncode, result.stdout), (143, first + actions))
+                self.assertTrue((root / 'refused').is_file())
+                self.assertEqual(result.stderr, warnings)
+                self.assertEqual([(p / 'stdout').read_bytes() for p in root.glob('zenity-capture.*')], remaining)
+                if mode == 'replace':
+                    self.assertEqual((root / 'original/stdout').read_bytes(), b'PRIVATE_FIXTURE\n')
+
+    def test_zenity_capture_rejects_an_unconfirmed_directory(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+trap cleanup EXIT
+mktemp() { printf '%s/zenity-capture.abcdefgh\n' "$PWD"; }
+zenity() { exit 83; }
+rm() { exit 84; }
+if [[ $1 == denied ]]; then
+    stat() { printf 'refused\n' >>stat-calls; return 1; }
+fi
+for attempt in 1 2; do
+    answer=old
+    run_zenity_capture answer --entry
+    [[ -z $answer && $ZENITY_STATUS == 70 && -n $ZENITY_CAPTURE_DIR ]] || exit 85
+done
+exit 19
+'''
+        for mode in ('denied', 'link'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                capture = root / 'zenity-capture.abcdefgh'
+                if mode == 'link':
+                    capture.symlink_to(root)
+                else:
+                    capture.mkdir(mode=0o700)
+                result = subprocess.run(['bash', '-s', '--', mode], cwd=root, input=actor.encode('utf-8'),
+                                        capture_output=True, timeout=10, check=False)
+                self.assertEqual((result.returncode, result.stdout), (19, b''))
+                self.assertTrue(capture.is_dir())
+                self.assertEqual(capture.is_symlink(), mode == 'link')
+                self.assertFalse((capture / 'stdout').exists() or (capture / 'stderr').exists())
+                if mode == 'denied':
+                    self.assertTrue((root / 'stat-calls').read_bytes().startswith(b'refused\n'))
+
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. Refuse each input before any
         # download, update, graphical action or package transaction.

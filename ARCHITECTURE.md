@@ -167,7 +167,12 @@ claiming post-return immutability.
    published in the persistent log directory; an unconfirmed shutdown can
    separately require preservation of the private live session.
 6. Run captured Zenity dialogs as registered children with 64 KiB in-memory
-   ingestion bounds. On cancellation, HUP, INT, TERM, or failure, signal and
+   ingestion bounds. Record the private capture directory's device and inode
+   before writing. If removal fails, keep that registration for the next
+   dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
+   is uncertain. This check detects a replaced directory at inspection time
+   and does not exclude a concurrent same-UID rename.
+   On cancellation, HUP, INT, TERM, or failure, signal and
    reap Zenity and the monitor, and stop the worker's consumers before retiring
    the engine. Graceful delivery covers authenticated worker groups; KILL
    escalation is delegated with CONT to the authenticated engine launched with

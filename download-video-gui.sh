@@ -49,6 +49,7 @@ ZENITY_STATUS=0
 ZENITY_ERROR=''
 ZENITY_PID=''
 ZENITY_CAPTURE_DIR=''
+ZENITY_CAPTURE_IDENTITY=''
 ZENITY_DIAGNOSTIC_DIR=''
 PROGRESS_MONITOR_PID=''
 PROGRESS_PIPE=''
@@ -387,6 +388,46 @@ initialize_zenity_command() {
     ZENITY_COMMAND+=(zenity)
 }
 
+read_zenity_capture_identity() {
+    local output_variable=$1
+    local directory=${ZENITY_CAPTURE_DIR}
+    local metadata=''
+
+    [[ ${RUNTIME_TMPDIR} == /* &&
+        ${directory} == "${RUNTIME_TMPDIR%/}"/zenity-capture.???????? &&
+        -d ${directory} && ! -L ${directory} ]] || return 1
+    metadata=$(LC_ALL=C stat -c '%d:%i' -- "${directory}" 2>/dev/null) || return 1
+    [[ ${metadata} =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    printf -v "${output_variable}" '%s' "${metadata}"
+}
+
+# Keep ownership across an unsuccessful removal. A later dialog or EXIT
+# may retry only the same directory, never a replacement at that name.
+remove_zenity_capture() {
+    local identity=''
+    local removed=false
+
+    [[ -n ${ZENITY_CAPTURE_DIR} ]] || return 0
+    if [[ ${CLEANUP_DONE} != true ]]; then
+        begin_signal_registration
+    fi
+    # shellcheck disable=SC2310 # An unconfirmed directory must be preserved.
+    if ! read_zenity_capture_identity identity \
+        || [[ ${identity} != "${ZENITY_CAPTURE_IDENTITY}" ]]; then
+        gui_cleanup_warning 'unable to confirm the private Zenity capture identity.'
+    elif rm -rf -- "${ZENITY_CAPTURE_DIR}" 2>/dev/null; then
+        ZENITY_CAPTURE_DIR=''
+        ZENITY_CAPTURE_IDENTITY=''
+        removed=true
+    else
+        gui_cleanup_warning 'unable to remove the private Zenity capture.'
+    fi
+    if [[ ${CLEANUP_DONE} != true ]]; then
+        finish_signal_registration
+    fi
+    [[ ${removed} == true ]]
+}
+
 run_zenity_capture() {
     local output_variable=$1
     shift
@@ -400,19 +441,39 @@ run_zenity_capture() {
 
     ZENITY_ERROR=''
 
+    # shellcheck disable=SC2310 # Do not lose a pending capture to a new dialog.
+    if ! remove_zenity_capture; then
+        ZENITY_STATUS=70
+        ZENITY_ERROR='A previous Zenity capture could not be removed.'
+        printf -v "${output_variable}" '%s' ''
+        return 0
+    fi
+    begin_signal_registration
     ZENITY_CAPTURE_DIR=$(mktemp -d \
         --tmpdir="${RUNTIME_TMPDIR}" zenity-capture.XXXXXXXX) || {
+        ZENITY_CAPTURE_DIR=''
+        finish_signal_registration
         ZENITY_STATUS=70
         ZENITY_ERROR='Unable to create the temporary Zenity capture directory.'
         printf -v "${output_variable}" '%s' ''
         return 0
     }
+    # shellcheck disable=SC2310 # Withhold writes and deletion on failed admission.
+    if ! read_zenity_capture_identity ZENITY_CAPTURE_IDENTITY; then
+        ZENITY_CAPTURE_IDENTITY=''
+        finish_signal_registration
+        ZENITY_STATUS=70
+        ZENITY_ERROR='Unable to identify the temporary Zenity capture directory.'
+        printf -v "${output_variable}" '%s' ''
+        return 0
+    fi
+    finish_signal_registration
     output_file="${ZENITY_CAPTURE_DIR}/stdout"
     error_file="${ZENITY_CAPTURE_DIR}/stderr"
     error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"
     if ! : >"${output_file}" || ! : >"${error_file}"; then
-        rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-        ZENITY_CAPTURE_DIR=''
+        # shellcheck disable=SC2310 # Keep the original creation error.
+        remove_zenity_capture || true
         ZENITY_STATUS=70
         ZENITY_ERROR='Unable to create the temporary Zenity capture files.'
         printf -v "${output_variable}" '%s' ''
@@ -463,8 +524,8 @@ run_zenity_capture() {
     else
         output=$(<"${output_file}")
     fi
-    rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-    ZENITY_CAPTURE_DIR=''
+    # shellcheck disable=SC2310 # Preserve the collected dialog status.
+    remove_zenity_capture || true
 
     case ${status} in
         0 | 1 | 5)
@@ -2046,10 +2107,8 @@ cleanup() {
     # shellcheck disable=SC2310 # EXIT cleanup remains best-effort after an internally reported removal failure.
     remove_temporary_zenity_diagnostic || true
 
-    if [[ -n ${ZENITY_CAPTURE_DIR} && -d ${ZENITY_CAPTURE_DIR} ]]; then
-        rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-    fi
-    ZENITY_CAPTURE_DIR=''
+    # shellcheck disable=SC2310 # The incoming exit status takes precedence.
+    remove_zenity_capture || true
 
     if [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} ]]; then
         rm -rf -- "${TEMP_DIR}" || true
@@ -3520,10 +3579,8 @@ show_success_dialog() {
                     'A temporary interface diagnostic could not be removed before starting a new download.'
                 return 1
             fi
-            if [[ -n ${ZENITY_CAPTURE_DIR} && -d ${ZENITY_CAPTURE_DIR} ]]; then
-                rm -rf -- "${ZENITY_CAPTURE_DIR}"
-            fi
-            ZENITY_CAPTURE_DIR=''
+            # shellcheck disable=SC2310 # Re-exec would discard ownership.
+            remove_zenity_capture || return 1
             if [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} ]]; then
                 rm -rf -- "${TEMP_DIR}"
             fi
