@@ -244,6 +244,10 @@ to the current single native-audio profile.
    actual mode `0600` before secrets are written. The allocator opens directory
    components without symlink traversal, validates owner/mode and filesystem
    on descriptors, and never changes existing user-directory permissions.
+   The helper sends each validated root to Bash as filesystem bytes followed
+   by LF, independent of Python's stdout encoding. All coordination roots
+   must pass admission before the first record is emitted. Callers discard
+   the entire response if the helper fails.
    `XDG_RUNTIME_DIR`, `/tmp`, `/var/tmp` are metadata candidates; disk workspaces
    use existing XDG/default cache directories, then `/var/tmp`, excluding tmpfs.
    Export the private session as yt-dlp's TMPDIR/TMP/TEMP so Firefox temporary

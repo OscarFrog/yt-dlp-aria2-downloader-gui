@@ -1008,6 +1008,35 @@ printf 'parent %s\n' "$RESULT_FILE_PARENT"
                 for directory in (self.output, self.root / 'runtime', parent, self.root / 'dossier été %'):
                     self.assertEqual(list(directory.iterdir()), [], directory)
 
+    def test_private_root_records_use_filesystem_bytes(self):
+        runtime = self.root / 'été'
+        runtime.mkdir(mode=0o700)
+        leaf = self.registries[0].name
+        sibling = self.root / 't' / leaf
+        sibling.mkdir(mode=0o700, parents=True)
+        for encoding in ('utf-8', 'ascii:ignore', 'utf-16'):
+            for action, expected in (('private-root', [runtime / leaf]), ('coordination-roots', self.registries)):
+                with self.subTest(encoding=encoding, action=action):
+                    result = subprocess.run([sys.executable, '-B', str(self.root / 'helper.py'), str(HELPER), action],
+                                            env=dict(self.env, XDG_RUNTIME_DIR=str(runtime), PYTHONIOENCODING=encoding),
+                                            capture_output=True, timeout=10)
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertTrue(all(path.is_dir() for path in expected))
+                    self.assertEqual(result.stdout, b''.join(os.fsencode(path) + b'\n' for path in expected))
+        command = [sys.executable, '-B', str(self.root / 'helper.py'), str(HELPER)]
+        refused = subprocess.run([*command, 'coordination-roots'],
+                                 env=dict(self.env, COORDINATION_PROBE_FAILURE='fallback'),
+                                 capture_output=True, timeout=10)
+        self.assertEqual((refused.returncode, refused.stdout), (70, b''))
+        self.assertIn(b'INJECTED_PROBE_ENOSPC', refused.stderr)
+        self.assertIn(b'[IO_ERROR]', refused.stderr)
+        with open('/dev/full', 'wb') as sink:
+            failed = subprocess.run([*command, 'private-root'], env=self.env, stdout=sink,
+                                    stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(failed.returncode, 70)
+        self.assertIn(b'[IO_ERROR]', failed.stderr)
+        self.assertIn(f'errno={errno.ENOSPC}'.encode(), failed.stderr)
+
     @staticmethod
     def stop_actor_group(process):
         if process.poll() is None:

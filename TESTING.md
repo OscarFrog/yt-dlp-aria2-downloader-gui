@@ -3932,6 +3932,11 @@ the actual disk is never filled. A failed or unreadable registry must not become
 a new coordination namespace. Cancellation retains both sets of descriptors
 until consumers are confirmed stopped.
 
+Check the exact bytes emitted by `private-root` and `coordination-roots`
+under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting
+the second registry must emit no paths. An output failure on `/dev/full`
+must report the original I/O error with status 70.
+
 Disk-space controls compare inherited and explicit selected metadata at exact
 thresholds, with overrides, null/invalid sizes, approximations and multiple
 formats. The actual engine admission branch must refuse before transport and

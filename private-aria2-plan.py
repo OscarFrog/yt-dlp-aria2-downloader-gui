@@ -399,8 +399,21 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
     raise PlanError(f"no safe writable {kind} is available; check local storage and permissions")
 
 
+def write_root_records(roots: list[Path]) -> None:
+    """Deliver admitted filesystem names to Bash before reporting success."""
+    if sys.stdout is None:
+        raise OSError(errno.EBADF, "private root output is unavailable")
+    descriptor = sys.stdout.fileno()
+    remaining = memoryview(b"".join(os.fsencode(root) + b"\n" for root in roots))
+    while remaining:
+        written = os.write(descriptor, remaining)
+        if written <= 0:
+            raise OSError(errno.EIO, "private root output made no write progress")
+        remaining = remaining[written:]
+
+
 def private_root(args: argparse.Namespace) -> int:
-    print(select_private_root(disk=args.disk, no_runtime=args.no_runtime))
+    write_root_records([select_private_root(disk=args.disk, no_runtime=args.no_runtime)])
     return 0
 
 
@@ -417,8 +430,7 @@ def coordination_roots(_args: argparse.Namespace) -> int:
             identities.add(identity)
     if not roots:
         raise PlanError('no coordination directory is available')
-    for root in roots:
-        print(root)
+    write_root_records(roots)
     return 0
 
 
