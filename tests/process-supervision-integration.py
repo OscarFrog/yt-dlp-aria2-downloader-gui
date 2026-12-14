@@ -6572,6 +6572,47 @@ if os.read(int(sys.argv[2]), 1) != b'R': raise SystemExit(70)
         self.assertTrue((self.root / 'term').exists())
         self.assertFalse(self.sample_consumers()['live'], 'timeout returned before last FD holder stopped')
 
+        # A child can stall on either side of setsid, before exec. Capture
+        # the real wait result so pipe EOF or a rescue cannot pass as KILL.
+        startup = self.root / 'startup.py'
+        startup.write_text('''import importlib.util, os, signal, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('timed', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+setsid, waitpid = os.setsid, os.waitpid
+marker = Path(sys.argv[2])
+def hold():
+    if marker.name == 'after':
+        setsid()
+    pid = os.getpid()
+    if (os.getsid(0) == pid) != (marker.name == 'after'):
+        os._exit(81)
+    signal.alarm(8)
+    marker.write_text(str(pid), encoding='ascii')
+    signal.pause()
+    os._exit(82)
+def collect(pid, options):
+    result = waitpid(pid, options)
+    if marker.exists():
+        print(result[0], os.waitstatus_to_exitcode(result[1]), flush=True)
+    return result
+os.setsid, os.waitpid = hold, collect
+sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
+                          6 if marker.name == 'before' else .3, .15))
+''', encoding='utf-8')
+        for phase, expected_status in (('before', 130), ('after', 137)):
+            with self.subTest(startup=phase):
+                pending = self.launch([sys.executable, '-I', '-B', str(startup),
+                                       str(PROJECT / 'private-process-supervisor.py'), str(self.root / phase)])
+                held = int(self.wait_file(phase, pending))
+                if phase == 'before':
+                    pending.send_signal(signal.SIGINT)
+                out, err = pending.communicate(timeout=4)
+                self.assertEqual(pending.returncode, expected_status, (out, err))
+                self.assertEqual((out, err), (f'{held} {-signal.SIGKILL}\n'.encode('ascii'), b''))
+                self.assertFalse(self.sample_consumers()['live'])
+
     def test_observer_intentionally_opened_external_application(self):
         child = self.child()
         p = self.launch(['env', 'YTDLP_QUALIFICATION_EXTERNAL=1', sys.executable, str(child)])

@@ -446,8 +446,14 @@ any sibling thread can still use resources.
 The engine and GUI load `private-process-signals.sh` beside the physical entry point. It defines the identity-bound signal and escalation functions. Each caller owns its traps, grace periods and cleanup decisions.
 
 Timed runtime and FFprobe commands use `private-process-supervisor.py`. It
-remains in its caller's outer SID while its direct child creates a private SID
-before restoring signal dispositions and executing the command. The helper pins
+remains in its caller's outer SID. Its direct child resets signal dispositions
+with shutdown signals blocked, creates a private SID and checks that its owner
+is still the parent before unblocking and executing the command. Cancellation
+and timeout cover registration. Until the private SID or leader exit is
+observed, only the unreaped direct child can be targeted through its pidfd.
+On handoff, newly created descendants receive the outstanding request.
+A successful direct delivery excludes that leader from this one replay.
+Registration never restarts the grace period or limits KILL. The helper pins
 that child with `waitid(WNOWAIT)`, including after early leader exit. This
 unreaped session leader authenticates signaling across every process group in
 the private SID. Each target is attached to a pidfd before PID/start/SID

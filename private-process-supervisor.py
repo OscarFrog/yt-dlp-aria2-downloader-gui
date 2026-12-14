@@ -75,13 +75,15 @@ def session_alive(session: int) -> bool:
     return False
 
 
-def signal_session(session: int, number: int) -> None:
+def signal_session(session: int, number: int, *, skip_leader: bool = False) -> None:
     """The unreaped direct child pins this private SID, including subgroups."""
     try:
         paths = process_paths()
     except OSError:
         return
     for path in paths:
+        if skip_leader and path.parent.name == str(session):
+            continue
         descriptor = None
         try:
             fields = process_stat(path)
@@ -238,32 +240,34 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     # ordinary waiting parent. Duplicate graceful delivery from GUI and engine
     # must not shorten the command's TERM grace period.
     signal.signal(signal.SIGCONT, force)
-    # Block only the fork/registration window. The command's new session keeps
-    # terminal/outer-group signals from racing its restoration of dispositions.
+    # The child keeps these signals blocked until its dispositions and SID
+    # are ready. The parent must remain cancellable during registration.
+    owner = os.getpid()
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-    ready_read, ready_write = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        raise
     if pid == 0:
         try:
-            os.close(ready_read)
-            os.setsid()
             for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
                 signal.signal(number, signal.SIG_DFL)
-            os.write(ready_write, b'1')
-            os.close(ready_write)
+            os.setsid()
+            if os.getppid() != owner:
+                os._exit(127)
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
             os.execvp(command[0], command)
         except OSError:
             os._exit(127)
-    os.close(ready_write)
-    os.read(ready_read, 1)
-    os.close(ready_read)
     session = pid
     signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
     deadline = time.monotonic() + seconds
+    starting = True
     escalation = None
     timed_out = False
     sent_count = 0
+    queued = None
     killed = False
     while True:
         # WNOWAIT pins the direct child's PID even after early leader exit.
@@ -275,7 +279,20 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             # A capability can fail after admission. Do not abandon the private
             # SID or its resources. Retry observation while retaining our child.
             leader = None
-        alive = session_alive(session)
+        handoff = False
+        if starting:
+            # The direct child is pinned across this observation. A missing
+            # SID before setsid must never be treated as an empty session.
+            if leader is not None:
+                starting = False
+            else:
+                try:
+                    fields = process_stat(Path(f'/proc/{pid}/stat'))
+                    starting = fields[3] != str(pid) and fields[0] not in ('Z', 'X')
+                except (OSError, ValueError, IndexError):
+                    pass
+            handoff = not starting and escalation is not None
+        alive = starting or session_alive(session)
         if leader is None and not alive:
             try:
                 fields = process_stat(Path(f'/proc/{pid}/stat'))
@@ -294,6 +311,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             return result if result >= 0 else 128 - result
         now = time.monotonic()
         delivery = None
+        skip_leader = False
         if requested and sent_count != count:
             delivery = requested
             sent_count = count
@@ -303,14 +321,31 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             timed_out = True
             delivery = signal.SIGTERM
             escalation = now + grace
+        elif handoff:
+            # Descendants may have appeared after our pre-setsid sample.
+            # Include the leader only if the direct request did not reach it.
+            delivery = requested or signal.SIGTERM
+            skip_leader = queued == delivery
         if escalation is not None and (now >= escalation or force_requested):
             delivery = signal.SIGKILL
+            skip_leader = False
         if delivery is not None:
             try:
-                signal_session(session, delivery)
-            except ProcessLookupError:
+                if starting:
+                    # Queue the request on our unreaped child only. It can
+                    # complete setsid concurrently. Keep the original grace
+                    # and check its entire SID even after an early exit.
+                    descriptor = os.pidfd_open(pid)
+                    try:
+                        signal.pidfd_send_signal(descriptor, delivery)
+                        queued = delivery
+                    finally:
+                        os.close(descriptor)
+                else:
+                    signal_session(session, delivery, skip_leader=skip_leader)
+            except OSError:
                 pass
-            if delivery == signal.SIGKILL:
+            if delivery == signal.SIGKILL and (not starting or queued == delivery):
                 killed = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
