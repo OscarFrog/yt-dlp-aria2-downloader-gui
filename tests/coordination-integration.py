@@ -140,6 +140,55 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_settings_publication_requires_both_writes(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+CONFIG_DIR="$PWD/config"
+CONFIG_FILE="$CONFIG_DIR/gui.conf"
+refuse=$1
+exec 3>&1
+printf() {
+    case $1 in
+        'output_dir=%s\n') [[ $# == 2 && $2 == "$PWD" ]] || exit 81; field=folder ;;
+        'profile=%s\n') [[ $# == 2 && $2 == audio ]] || exit 82; field=profile ;;
+        *) builtin printf "$@"; return ;;
+    esac
+    if [[ $field == "$refuse" ]]; then
+        builtin printf 'partial' || exit 83
+        builtin printf 'refused %s\n' "$field" >&3 || exit 84
+        return 74
+    fi
+    builtin printf "$@"
+}
+set +e
+save_settings "$PWD" audio
+status=$?
+set -e
+builtin printf 'returned %s\n' "$status"
+exit "$status"
+'''
+        for field in ('folder', 'profile', 'none'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory(prefix='gui preferences % ') as work:
+                root = Path(work).resolve()
+                config = root / 'config'
+                config.mkdir(mode=0o700)
+                saved = config / 'gui.conf'
+                saved.write_bytes(b'profile=video\n')
+                original = saved.lstat()
+                result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(list(config.iterdir()), [saved])
+                if field == 'none':
+                    self.assertEqual((result.returncode, result.stdout), (0, b'returned 0\n'))
+                    self.assertEqual(saved.read_bytes(), b'output_dir=' + os.fsencode(root) + b'\nprofile=audio\n')
+                    self.assertEqual(stat.S_IMODE(saved.lstat().st_mode), 0o600)
+                else:
+                    self.assertEqual(result.stdout, f'refused {field}\nreturned 1\n'.encode('ascii'))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertTrue(os.path.samestat(original, saved.lstat()))
+                    self.assertEqual(saved.read_bytes(), b'profile=video\n')
+
     def test_completion_requires_successful_path_resolution(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

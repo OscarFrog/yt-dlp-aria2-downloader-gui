@@ -2199,8 +2199,8 @@ save_settings() {
 
     temporary_file=$(mktemp --tmpdir="${CONFIG_DIR}" gui.conf.XXXXXX) || return 1
     if ! {
-        printf 'output_dir=%s\n' "${output_dir}"
-        printf 'profile=%s\n' "${profile}"
+        printf 'output_dir=%s\n' "${output_dir}" \
+            && printf 'profile=%s\n' "${profile}"
     } >"${temporary_file}"; then
         rm -f -- "${temporary_file}" || true
         return 1

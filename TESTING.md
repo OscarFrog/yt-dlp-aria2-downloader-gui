@@ -2611,6 +2611,9 @@ The automated suite checks, among other things:
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed
   stderr, `/dev/full` and a pipe without readers. Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
+  Fail each preference write separately after a partial write and require
+  the old inode and contents to survive without a staging file. Check both
+  records and mode 0600 on success.
   Require the selected status, ordinary message, fixture markers and survival
   of an unrelated inode and its bytes. Exercise planning, cancellation,
   duration loss and media rejection. On HLS identity mismatches require
