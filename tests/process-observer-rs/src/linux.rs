@@ -341,22 +341,36 @@ impl Dir {
 
 /// Read through an actual EOF. Keep received bytes even when a later read fails.
 pub fn read_arguments(reader: &mut impl Read, bytes: &mut Vec<u8>, max: usize) -> Result<()> {
+    // Read straight into the result. In particular, do not copy a short
+    // prefix before asking procfs for EOF while the task may be reaped.
     bytes.clear();
-    let mut block = [0; 4096];
+    let mut used = 0;
     let mut attempt = 0_u32;
     loop {
+        if used == bytes.len() {
+            let room = 4096.min((max - used).saturating_add(1));
+            bytes.resize(used + room, 0);
+        }
         attempt = attempt.saturating_add(1);
-        let capacity = block.len().min((max - bytes.len()).saturating_add(1));
-        match reader.read(&mut block[..capacity]) {
-            Ok(0) => return Ok(()),
+        match reader.read(&mut bytes[used..]) {
+            Ok(0) => {
+                bytes.truncate(used);
+                return Ok(());
+            }
+            Ok(n) if n > bytes.len() - used => {
+                bytes.truncate(used);
+                return Err(Fault::new("cmdline_read", EIO));
+            }
             Ok(n) => {
-                bytes.extend_from_slice(&block[..n]);
-                if bytes.len() > max {
+                used += n;
+                if used > max {
+                    bytes.truncate(used);
                     return Err(Fault::new("limit", LIMIT));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
+                bytes.truncate(used);
                 let mut fault = Fault::io("cmdline_read", e);
                 fault.cmdline = Some(Box::new(CmdlineRead {
                     attempt,
@@ -653,6 +667,55 @@ mod tests {
         // Count complete file acquisitions separately from partial reads of one open file.
         pub(super) static STAT_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
+    #[test]
+    fn short_argv_reads_continue_in_place_until_a_real_eof() {
+        struct Short {
+            calls: usize,
+            buffers: [*const u8; 2],
+        }
+        impl Read for Short {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(!buf.is_empty());
+                self.buffers[self.calls] = buf.as_ptr();
+                self.calls += 1;
+                if self.calls == 1 {
+                    buf[..75].fill(b'x');
+                    return Ok(75);
+                }
+                Ok(0)
+            }
+        }
+        let mut reader = Short {
+            calls: 0,
+            buffers: [std::ptr::null(); 2],
+        };
+        let mut bytes = Vec::with_capacity(4096);
+        read_arguments(&mut reader, &mut bytes, 4096).unwrap();
+        assert_eq!(reader.calls, 2);
+        assert_eq!(bytes, [b'x'; 75]);
+        assert!(
+            reader.buffers[0] == bytes.as_ptr(),
+            "prefix used a staging buffer"
+        );
+        assert!(
+            reader.buffers[1] == bytes[75..].as_ptr(),
+            "EOF probe did not follow the prefix"
+        );
+    }
+
+    #[test]
+    fn argv_limit_keeps_the_received_prefix_and_one_overflow_byte() {
+        for max in [0, 1, 4095, 4096, 4097, 8192] {
+            let input = vec![b'x'; max + 2];
+            let mut bytes = vec![b'z'; 23];
+            read_arguments(&mut &input[..max], &mut bytes, max).unwrap();
+            assert_eq!(bytes, input[..max]);
+            let error = read_arguments(&mut input.as_slice(), &mut bytes, max).unwrap_err();
+            assert_eq!((error.op, error.errno), ("limit", LIMIT));
+            assert_eq!(bytes, input[..=max]);
+        }
+    }
+
     #[test]
     fn stat_refusals_identify_the_field_without_disclosing_its_content() {
         let fields = [
