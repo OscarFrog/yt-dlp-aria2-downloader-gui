@@ -141,10 +141,10 @@ class ShfmtBootstrapTests(unittest.TestCase):
             signal.signal(fatal, signal.SIG_IGN)
         raise BootstrapInterrupted(128 + number)
 
-    def start_process(self, arguments, extra=None, pass_fds=()):
+    def start_process(self, arguments, *, env, pass_fds=()):
         self.deferring_signal = True
         try:
-            child = subprocess.Popen(arguments, env=dict(self.env, **(extra or {})),
+            child = subprocess.Popen(arguments, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
                                      start_new_session=True)
@@ -156,7 +156,8 @@ class ShfmtBootstrapTests(unittest.TestCase):
                 self.interrupt(self.pending_signal)
 
     def start(self, extra=None, pass_fds=()):
-        return self.start_process(["bash", str(self.script)], extra, pass_fds)
+        return self.start_process(["bash", str(self.script)],
+                                  env=dict(self.env, **(extra or {})), pass_fds=pass_fds)
 
     @staticmethod
     def drain_interrupted(child, timeout):
@@ -410,23 +411,33 @@ class ShfmtBootstrapTests(unittest.TestCase):
 
     def test_interrupted_test_runner_cleans_separate_fixture_sessions(self):
         driver = textwrap.dedent('''
-            import json, runpy, sys, unittest
+            import json, os, runpy, select, sys, time, unittest
             module = runpy.run_path(sys.argv[1])
             class InterruptedCase(module["ShfmtBootstrapTests"]):
                 def setUp(self):
                     super().setUp()
+                    self.lock_probes = []
                     self.version_dir.mkdir(parents=True)
                     print(json.dumps(str(self.version_dir / ".shfmt.lock")), flush=True)
                     if sys.stdin.readline() != "locked\\n":
                         raise RuntimeError("parent did not acquire the fixture lock")
-                def start(self, *args, **kwargs):
-                    child = super().start(*args, **kwargs)
+                def start(self):
+                    reader, writer = self.pipe()
+                    child = super().start({"BOOTSTRAP_TEST_LOCK_READY_FD": str(writer)}, (writer,))
+                    self.lock_probes.append(reader)
                     print(json.dumps(child.pid), flush=True)
                     return child
                 def finish(self, child):
+                    # A receipt from one session cannot stand in for another.
+                    deadline = time.monotonic() + 8
+                    for index, reader in enumerate(self.lock_probes, 1):
+                        remaining = max(0, deadline - time.monotonic())
+                        if not select.select([reader], [], [], remaining)[0] or os.read(reader, 1) != b"R":
+                            print(json.dumps(f"missing lock entry {index}"), flush=True)
+                            self.fail("bootstrap did not enter the lock wrapper")
                     self.active = child
                     try:
-                        print(json.dumps("waiting"), flush=True)
+                        print(json.dumps(["waiting", len(self.lock_probes)]), flush=True)
                         return super().finish(child)
                     finally:
                         self.active = None
@@ -445,7 +456,10 @@ class ShfmtBootstrapTests(unittest.TestCase):
         ''')
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=number):
-                child = self.start_process([sys.executable, "-I", "-B", "-c", driver, __file__])
+                # The driver builds its own PATH. Inheriting the outer stubs
+                # makes them resolve themselves as the real mkdir and flock.
+                child = self.start_process([sys.executable, "-I", "-B", "-c", driver, __file__],
+                                           env=None)
 
                 def read_message(stream=child.stdout):
                     # Do not mix TextIO read-ahead with descriptor readiness:
@@ -463,19 +477,27 @@ class ShfmtBootstrapTests(unittest.TestCase):
                     fcntl.flock(held, fcntl.LOCK_EX)
                     child.stdin.write("locked\n")
                     child.stdin.flush()
-                    fixtures = []
+                    fixtures = {}
                     for _ in range(6):
                         pid = read_message()
-                        self.assertIsInstance(pid, int)
+                        self.assertIs(type(pid), int)
                         self.assertGreater(pid, 1)
+                        self.assertNotIn(pid, fixtures)
                         identity = self.fixture_identity(pid)
                         self.assertIsNotNone(identity, "fixture exited before interruption probe")
                         self.addCleanup(self.stop_observed_fixture, pid, identity)
-                        fixtures.append(pid)
-                    self.assertEqual(len(set(fixtures)), 6)
-                    self.assertEqual(read_message(), "waiting")
+                        fixtures[pid] = identity
+                    self.assertEqual(read_message(), ["waiting", 6])
+                    for pid, identity in fixtures.items():
+                        self.assertEqual(self.fixture_identity(pid), identity,
+                                         "fixture changed before interruption")
                     os.killpg(child.pid, number)
-                    stdout, stderr = child.communicate(timeout=10)
+                    try:
+                        stdout, stderr = child.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        live = sum(self.fixture_identity(pid) == stamp for pid, stamp in fixtures.items())
+                        self.fail(f"nested collection timed out, driver status {child.poll()}, "
+                                  f"{live} of 6 original leaders still live")
                     self.assertEqual(child.returncode, 128 + number, stdout + stderr)
                     for pid in fixtures:
                         self.assertIsNone(self.observed_entry(Path(f"/proc/{pid}")),

@@ -1310,8 +1310,12 @@ an unsafe mutant or invalid diagnostic cannot silently pass with assertions
 disabled by the caller's environment.
 
 In the shfmt bootstrap interruption test, the outer process holds the lock
-until the nested runner exits. Require six distinct live session leaders and
-a first wait-phase receipt before delivering HUP, INT or TERM. The signal
+until the nested runner exits. Start the nested driver with the test session's
+original PATH so its mkdir and flock wrappers resolve the real utilities.
+Require six distinct session leaders, one flock wrapper receipt per session
+on separate pipes, and the first wait-phase receipt. Recheck all six live
+identities before delivering HUP, INT or TERM. The receipts establish wrapper
+entry, not lock acquisition or a particular point inside communicate. The signal
 handler must unwind the active operation before cleanup touches its child.
 Check the cleanup receipt, the original signal status and disappearance of
 all six leaders separately before releasing the lock. A separate injection during
