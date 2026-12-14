@@ -1362,6 +1362,10 @@ The doctor integration checks require private signal receipts from the
 synthetic aria2 version probe. The unbounded writer must encounter a closed
 pipe and the stalled producer must receive TERM. An immediate tool failure can
 also yield `unavailable`, so that report alone cannot prove either limit.
+Start with absent receipts and require exactly one line for each signal.
+The stalled Bash producer waits on its own private FIFO with the read builtin.
+This keeps trap delivery independent of a foreground child's exit. The runner
+owns the FIFO and receipts until its normal or interrupted cleanup.
 Reset and unblock the expected signal (PIPE or TERM) only for the bounded
 doctor invocation. An inherited ignore or block can prevent the mock's trap
 from recording the signal. Preserve the runner's own signal dispositions.

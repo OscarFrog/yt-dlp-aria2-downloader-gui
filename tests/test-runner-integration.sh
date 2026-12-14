@@ -4365,6 +4365,7 @@ test_run_all_doctor_contract() {
     # Only the explicit probe cases may select an injection or write a receipt.
     local -x DOCTOR_MOCK_VERSION='' DOCTOR_VERSION_RECEIPT=''
     local -x DOCTOR_MOCK_LOOPBACK='' DOCTOR_LOOPBACK_RECEIPT=''
+    local -x DOCTOR_MOCK_ARIA2_MODE='' DOCTOR_BOUND_RECEIPT=''
     local doctor_mock_bin="${TEST_RUNNER_LOG_DIR}/doctor-bin"
     local offline_shfmt_root="${TEST_RUNNER_LOG_DIR}/offline-shfmt-cache"
     local project_dir=${SCRIPT_DIR%/*}
@@ -4373,7 +4374,7 @@ test_run_all_doctor_contract() {
     local private_probe_result=''
     local -a doctor_format_arguments=()
     local project_has_git_metadata=false
-    local aria2_probe_mode='' expected_signal=''
+    local aria2_probe_mode='' expected_signal='' signal_receipt=''
     local command_name=''
     local command_path=''
     local managed_shfmt=''
@@ -4475,8 +4476,12 @@ case ${DOCTOR_MOCK_ARIA2_MODE:-normal} in
         ;;
     stall)
         [[ $# == 1 && $1 == --version ]] || exit 64
-        trap 'printf "%s\n" TERM >>"${DOCTOR_BOUND_RECEIPT:?}"; exit 143' TERM
-        sleep 30
+        # A foreground sleep can defer Bash's trap until after the kill grace.
+        # Keep the wait and its first TERM receipt in the same process.
+        [[ -p ${DOCTOR_BOUND_RECEIPT:?}.fifo ]] || exit 70
+        trap 'trap "" TERM; printf "%s\n" TERM >>"${DOCTOR_BOUND_RECEIPT}"; exit 143' TERM
+        IFS= read -r -t 30 _ <>"${DOCTOR_BOUND_RECEIPT}.fifo"
+        exit 70
         ;;
     normal)
         exec "${DOCTOR_REAL_ARIA2:?}" "$@"
@@ -4897,16 +4902,21 @@ PY_CONTROL_JSON_DOCTOR
     done
 
     for aria2_probe_mode in flood stall; do
+        signal_receipt="${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal"
+        [[ ! -e ${signal_receipt} && ! -L ${signal_receipt} ]] \
+            || test_error "doctor ${aria2_probe_mode} signal receipt already exists"
         expected_signal=PIPE
         if [[ ${aria2_probe_mode} == stall ]]; then
             expected_signal=TERM
+            mkfifo -- "${signal_receipt}.fifo" \
+                || test_error 'Cannot prepare the private doctor stall FIFO.'
         fi
         # A non-interactive Bash cannot trap a signal ignored on entry.
         # Unblock and reset just the signal this isolated producer must report.
         assert_status 0 "doctor bounds ${aria2_probe_mode} version output" \
             timeout --signal=TERM --kill-after=1s 8s \
             env --default-signal="${expected_signal}" \
-            DOCTOR_BOUND_RECEIPT="${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal" \
+            DOCTOR_BOUND_RECEIPT="${signal_receipt}" \
             DOCTOR_MOCK_ARIA2_MODE="${aria2_probe_mode}" \
             DOCTOR_REAL_ARIA2="${real_aria2}" \
             DOCTOR_REAL_GIT="${real_git}" \
@@ -4914,10 +4924,10 @@ PY_CONTROL_JSON_DOCTOR
             PATH="${doctor_mock_bin}:${PATH}" \
             SHFMT_TOOL_ROOT="${managed_shfmt_root}" \
             "${run_all}" --doctor --json
-        [[ -s ${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal ]] \
-            || fail "doctor ${aria2_probe_mode} did not reach its expected limit"
-        assert_runner_receipt "${TEST_RUNNER_LOG_DIR}/${aria2_probe_mode}.signal" "${expected_signal}" \
-            "doctor ${aria2_probe_mode} did not reach its expected limit"
+        [[ -s ${signal_receipt} ]] \
+            || fail "doctor ${aria2_probe_mode} produced no ${expected_signal} receipt"
+        assert_runner_receipt "${signal_receipt}" "${expected_signal}" \
+            "doctor ${aria2_probe_mode} expected exactly one ${expected_signal} line"
         doctor_output=${ASSERT_OUTPUT}
         if ! python3 -I -B - "${doctor_output}" <<'PY_BOUNDED_VERSION_DOCTOR'
 import json
