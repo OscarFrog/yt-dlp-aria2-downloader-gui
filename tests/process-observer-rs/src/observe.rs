@@ -749,6 +749,21 @@ impl Group {
     }
 }
 
+// Give each newly attributed cgroup generation a first privacy observation
+// before revisiting known groups. Keep PID order within both partitions and
+// leave the ancestry-only observer's order unchanged.
+fn sampling_order<'a>(
+    groups: &'a BTreeMap<u32, Group>,
+    known: &'a BTreeSet<Identity>,
+    leaf: bool,
+) -> impl Iterator<Item = &'a Group> {
+    let fresh = move |group: &&Group| leaf && !known.contains(&group.key);
+    groups
+        .values()
+        .filter(fresh)
+        .chain(groups.values().filter(move |g| !fresh(g)))
+}
+
 #[derive(Default)]
 pub struct Session {
     marker: Vec<u8>,
@@ -1008,7 +1023,8 @@ impl Session {
             }
         }
         let mut reports = BTreeMap::new();
-        for (&pid, g) in &mut self.groups {
+        for g in sampling_order(&self.groups, &self.known, self.leaf.is_some()) {
+            let pid = g.key.0;
             if g.external {
                 continue;
             }
@@ -1983,6 +1999,52 @@ mod tests {
         assert_eq!(child.process.wait().unwrap().code(), Some(37));
         group.close().unwrap();
         root.close().unwrap();
+    }
+
+    #[test]
+    fn short_lived_new_member_is_not_queued_behind_a_known_group() {
+        let (root_a, group_a, child_a) = fixture();
+        let (root_b, group_b, child_b) = fixture();
+        // Always put the older observation first in numeric order, even at PID wrap.
+        let ((known, mut survivor), (fresh, mut short)) = if group_a.key < group_b.key {
+            ((group_a, child_a), (group_b, child_b))
+        } else {
+            ((group_b, child_b), (group_a, child_a))
+        };
+        let old_key = known.key;
+        let new_key = fresh.key;
+        let mut session = Session::default();
+        session.known.insert(old_key);
+        session.known.insert((new_key.0, new_key.1 ^ 1));
+        session.groups.insert(old_key.0, known);
+        session.groups.insert(new_key.0, fresh);
+        let ordinary = sampling_order(&session.groups, &session.known, false).map(|g| g.key);
+        assert!(ordinary.eq([old_key, new_key]));
+        let mut visited = Vec::new();
+        for group in sampling_order(&session.groups, &session.known, true) {
+            if group.key == old_key {
+                drop(short.process.stdin.take());
+                assert_eq!(short.process.wait().unwrap().code(), Some(37));
+            }
+            group
+                .sample_arguments(None, Some("test"), || group.row())
+                .unwrap();
+            visited.push(group.key);
+        }
+        assert!(
+            session.groups[&new_key.0].url_observed.get(),
+            "missed new member URL"
+        );
+        assert_eq!(visited, [new_key, old_key]);
+        assert!(session.groups[&old_key.0].url_observed.get());
+        session.known.insert(new_key);
+        let repeated = sampling_order(&session.groups, &session.known, true).map(|g| g.key);
+        assert!(repeated.eq([old_key, new_key]));
+        drop(survivor.process.stdin.take());
+        assert_eq!(survivor.process.wait().unwrap().code(), Some(37));
+        session.close().unwrap();
+        root_a.close().unwrap();
+        root_b.close().unwrap();
     }
 
     #[test]

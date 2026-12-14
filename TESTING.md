@@ -4214,6 +4214,13 @@ the consumer's open resource and both live pidfds. A refused post-signal STAT
 for either process remains the test error even if releasing the fixture then
 lets the launcher collect its child normally.
 
+After cgroup membership confirmation, sample newly discovered generations
+before revisiting known ones. Use both PID and start tick for this decision.
+Explicit registrations are already known. Each internal group is still
+sampled once per pass, in PID order within each partition. This ordering
+limits queueing for short-lived children. It cannot cover a process which
+has already released its arguments. The ancestry-only order is unchanged.
+
 For a cgroup trial the observer reads the leader's arguments for privacy
 immediately after the first live pidfd check, through the procfs directory
 already bound to that generation. This read has no engine query. Only a
