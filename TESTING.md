@@ -2692,7 +2692,16 @@ The automated suite checks, among other things:
   registered batch before normal removal and before EXIT. Verify the original
   status, neighbour inode and bytes, and normal disposal of an owned batch.
   Preserve failed transfer and cancellation statuses over secondary removal
-  errors. Inject HUP with a registered worker, then TERM at entry to URL
+  errors. Replace the private aria2 input after registration. For simulated
+  transfer statuses 0, 29 and 143 require engine exits 13, 29 and 143,
+  respectively, the cleanup diagnostic, and only the untouched replacement
+  and ownership marker in the metadata directory.
+  Occupy both build names in turn, then replace each after the real
+  builder returns and before registration. With modes 0600 and 0640
+  require no transfer, no chmod and no removal of the replacement.
+  Drop the final receipt byte and require preservation without launching
+  aria2. Force ENOSPC on the output stream and require rollback instead.
+  Inject HUP with a registered worker, then TERM at entry to URL
   batch removal after collection. Require escalation without a new deferred
   status and exit 129 for both owned and replaced batches.
   A retained directory must lose each owned plan, replay and cookie file.
@@ -3161,6 +3170,9 @@ retains its outer watchdog. Blocked progress separately bounds preparation and
 shutdown to eight seconds each, with all readiness markers sharing the first
 deadline and an additional 6000-ms shutdown assertion. A single readiness
 observation requires the GUI PID file, worker and Zenity markers together.
+Keep the start and post-delivery uptime, observed exit duration and total
+through reap and custodian shutdown separate. Only the complete elapsed
+time determines the additional shutdown assertion.
 Include the two pre-created call counters in this observation for phase
 diagnosis without recording arguments. An empty set or a missing member
 cannot satisfy the marker predicate, even if the first path exists.

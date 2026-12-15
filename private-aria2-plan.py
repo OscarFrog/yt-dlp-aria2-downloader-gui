@@ -940,19 +940,22 @@ def build_plan(args: argparse.Namespace) -> int:
         "items": manifest_items,
     }
 
-    with private_output(aria2_input_path, "\n".join(input_lines) + "\n", hold_identity=True):
-        write_private_new(
-            manifest_path,
-            json.dumps(
-                manifest,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            + "\n",
-        )
+    payload = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with private_output(aria2_input_path, "\n".join(input_lines) + "\n", hold_identity=True) as owned_input:
+        if getattr(args, 'with_identities', False):
+            with private_output(manifest_path, payload, hold_identity=True) as owned_manifest:
+                write_machine_output(ownership_header(owned_input, owned_manifest) + b".")
+            return 0
+        write_private_new(manifest_path, payload)
 
     write_machine_output(f"transfer_count={len(manifest_items)}\n".encode("ascii"))
     return 0
+
+
+def ownership_header(first: os.stat_result, second: os.stat_result) -> bytes:
+    """Report the creator's two descriptor identities in the caller's order."""
+    return (f"owned {first.st_dev}:{first.st_ino} "
+            f"{second.st_dev}:{second.st_ino}\n").encode("ascii")
 
 
 def normalized_resource_name(name: str) -> str:
@@ -1216,9 +1219,7 @@ def resource_plan(args: argparse.Namespace) -> int:
         records = sorted(keys, key=lambda item: item[1])
         payload = b"".join(f"{mode} {key}\n".encode("ascii") for mode, key in records)
         if getattr(args, 'with_identities', False):
-            receipt = (f"owned {owned_state.st_dev}:{owned_state.st_ino} "
-                       f"{owned_replay.st_dev}:{owned_replay.st_ino}\n")
-            payload = receipt.encode('ascii') + payload + b"."
+            payload = ownership_header(owned_state, owned_replay) + payload + b"."
         write_machine_output(payload)
     return 0
 
@@ -2457,6 +2458,7 @@ def create_parser() -> argparse.ArgumentParser:
     build.add_argument("--private-dir", required=True)
     build.add_argument("--aria2-input", required=True)
     build.add_argument("--manifest", required=True)
+    build.add_argument('--with-identities', action='store_true', help='return engine input and manifest identities')
     build.add_argument("--allow-https-direct", action="store_true")
     build.add_argument("--final-output-dir")
     build.add_argument("--final-output-identity")

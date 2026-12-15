@@ -21,6 +21,7 @@ readonly YTDLP_NO_PLUGINS=1
 export YTDLP_NO_PLUGINS
 readonly PRIVATE_ARIA2_STAGING_MARKER='.yt-dlp-aria2-owner-v1'
 readonly PRIVATE_ARIA2_STAGING_MARKER_VALUE='yt-dlp-aria2-private-staging-v1'
+readonly PRIVATE_OUTPUT_IDENTITIES='^owned ([0123456789]+:[0123456789]+) ([0123456789]+:[0123456789]+)$'
 
 VERSION_AT_LEAST=false
 VERSION_PARSE_VALID=false
@@ -983,7 +984,6 @@ acquire_resource_reservations() {
     local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
     local pending_state="${PRIVATE_ARIA2_METADATA}/resources.json"
     local state_identity='' replay_identity=''
-    local ownership_pattern='^owned ([0123456789]+:[0123456789]+) ([0123456789]+:[0123456789]+)$'
     local replay_output_template=''
     local opened_identity visible_identity status=0
     local -a profile_options=() records=()
@@ -1000,7 +1000,7 @@ acquire_resource_reservations() {
     fi
     # Only the producer can identify its exclusive creations. A later stat
     # confirms that receipt, never grants ownership of a different file.
-    if [[ ${reservation_keys} == *$'\n'* && ${reservation_keys%%$'\n'*} =~ ${ownership_pattern} ]]; then
+    if [[ ${reservation_keys} == *$'\n'* && ${reservation_keys%%$'\n'*} =~ ${PRIVATE_OUTPUT_IDENTITIES} ]]; then
         state_identity=${BASH_REMATCH[1]}
         PRIVATE_ARIA2_REPLAY_IDENTITY=${BASH_REMATCH[2]}
     else
@@ -2229,11 +2229,14 @@ remove_active_private_aria2_sensitive_metadata() {
     [[ -z ${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY} &&
         -n ${PRIVATE_ARIA2_COOKIE_JAR} ]] \
         && unrecorded_sensitive_names+=(cookies.txt)
-    [[ -z ${PRIVATE_ARIA2_INPUT_IDENTITY} && -n ${PRIVATE_ARIA2_INPUT} ]] \
-        && unrecorded_sensitive_names+=(aria2.input)
-    [[ -z ${PRIVATE_ARIA2_MANIFEST_IDENTITY} &&
-        -n ${PRIVATE_ARIA2_MANIFEST} ]] \
-        && unrecorded_sensitive_names+=(manifest.json)
+    # A directory marker cannot authorize removal of a failed exclusive
+    # creation, or a name reused after its registered file was removed.
+    if [[ -z ${PRIVATE_ARIA2_INPUT_IDENTITY} &&
+        (-e ${PRIVATE_ARIA2_METADATA}/aria2.input || -L ${PRIVATE_ARIA2_METADATA}/aria2.input) ]] \
+        || [[ -z ${PRIVATE_ARIA2_MANIFEST_IDENTITY} &&
+            (-e ${PRIVATE_ARIA2_METADATA}/manifest.json || -L ${PRIVATE_ARIA2_METADATA}/manifest.json) ]]; then
+        removal_status=1
+    fi
 
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
@@ -2331,7 +2334,7 @@ remove_marked_private_aria2_sensitive_metadata() {
 
     for sensitive_name in "${sensitive_names[@]}"; do
         case ${sensitive_name} in
-            plan.json | cookies.txt | aria2.input | manifest.json) ;;
+            plan.json | cookies.txt) ;;
             *) return 2 ;;
         esac
         sensitive_path="${candidate}/${sensitive_name}"
@@ -4128,6 +4131,7 @@ configure_download_reporting() {
 execute_selected_transport() {
     local aria2_status
     local build_status=0
+    local build_receipt='' visible_files=''
     local commit_status
     local native_preflight_status=0
     local native_output_template=''
@@ -4159,16 +4163,17 @@ execute_selected_transport() {
                 --final-extension mkv
             )
         fi
-        python3 "${PRIVATE_ARIA2_HELPER}" build \
+        begin_signal_registration
+        build_receipt=$(python3 "${PRIVATE_ARIA2_HELPER}" build --with-identities \
             "${builder_security_options[@]}" \
             --plan "${PRIVATE_ARIA2_PLAN}" \
             --output-dir "${OUTPUT_DIR}" \
             --staging-dir "${PRIVATE_ARIA2_STAGING}" \
             --private-dir "${PRIVATE_ARIA2_METADATA}" \
             --aria2-input "${PRIVATE_ARIA2_INPUT}" \
-            --manifest "${PRIVATE_ARIA2_MANIFEST}" \
-            >/dev/null || build_status=$?
+            --manifest "${PRIVATE_ARIA2_MANIFEST}") || build_status=$?
         if ((build_status != 0)); then
+            finish_signal_registration
             if ((build_status == 1)); then
                 error 'final media destination already exists; refusing to overwrite it.'
                 exit "${build_status}"
@@ -4176,22 +4181,27 @@ execute_selected_transport() {
             error 'unable to build the private aria2 transfer plan.'
             exit 65
         fi
-        # shellcheck disable=SC2310 # Failure rejects an unbound sensitive file.
-        if ! chmod 600 -- "${PRIVATE_ARIA2_INPUT}" \
-            || ! get_path_identity \
-                PRIVATE_ARIA2_INPUT_IDENTITY \
-                "${PRIVATE_ARIA2_INPUT}" regular-file; then
-            error 'unable to secure the private aria2 input file.'
+        # Register both exclusive creations before checking either path. A
+        # replacement must never receive chmod or authorize recursive cleanup.
+        if [[ ${build_receipt} == *$'\n.' && ${build_receipt%$'\n.'} =~ ${PRIVATE_OUTPUT_IDENTITIES} ]]; then
+            PRIVATE_ARIA2_INPUT_IDENTITY=${BASH_REMATCH[1]}
+            PRIVATE_ARIA2_MANIFEST_IDENTITY=${BASH_REMATCH[2]}
+        else
+            finish_signal_registration
+            error 'invalid ownership receipt for the private aria2 transfer files.'
+            exit 65
+        fi
+        # Check both private modes and identities in one probe, without following links.
+        if [[ -L ${PRIVATE_ARIA2_INPUT} || ! -f ${PRIVATE_ARIA2_INPUT} ||
+            -L ${PRIVATE_ARIA2_MANIFEST} || ! -f ${PRIVATE_ARIA2_MANIFEST} ]] \
+            || ! visible_files=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_MANIFEST}") \
+            || [[ ${visible_files} != "${PRIVATE_ARIA2_INPUT_IDENTITY}:${EUID}:600"$'\n'"${PRIVATE_ARIA2_MANIFEST_IDENTITY}:${EUID}:600" ]]; then
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+            finish_signal_registration
+            error 'unable to authenticate the private aria2 transfer files.'
             exit 13
         fi
-        # shellcheck disable=SC2310 # Failure rejects an unbound sensitive file.
-        if ! chmod 600 -- "${PRIVATE_ARIA2_MANIFEST}" \
-            || ! get_path_identity \
-                PRIVATE_ARIA2_MANIFEST_IDENTITY \
-                "${PRIVATE_ARIA2_MANIFEST}" regular-file; then
-            error 'unable to secure the private aria2 transfer manifest.'
-            exit 13
-        fi
+        finish_signal_registration
 
         # Redact every HTTP(S) token from aria2 diagnostics.
         # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
@@ -4241,6 +4251,8 @@ execute_selected_transport() {
         if ! remove_recorded_private_aria2_sensitive_file \
             "${PRIVATE_ARIA2_INPUT}" "${PRIVATE_ARIA2_INPUT_IDENTITY}"; then
             error 'unable to remove the private aria2 input file.'
+            # Preserve the primary transfer status for finalize_download.
+            ((aria2_status == 0)) || return 0
             exit 13
         fi
         PRIVATE_ARIA2_INPUT=''

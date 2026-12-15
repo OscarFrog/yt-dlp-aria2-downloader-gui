@@ -4793,6 +4793,7 @@ test_mock_signal_gui_blocked_progress() {
     local pre_env_proc_fd pre_env_identity pre_env_keeper pre_env_writer pre_env_reader
     local pre_env_address pre_env_elapsed_ns pre_env_launch_budget
     local +x pre_env_ticket
+    local observed_ms sent_at
     local controller_pid controller_start elapsed_milliseconds expected_status gui_pid gui_status
     local index observer_status preparation_started signal_log signal_name signal_pid_file
     local shutdown_budget_milliseconds=6000
@@ -4867,15 +4868,24 @@ test_mock_signal_gui_blocked_progress() {
         read -r signal_started_at unused </proc/uptime
         send_mock_pre_env_signal "${signal_name}" "${gui_pid}" "${controller_start}" \
             "${signal_started_at}" 8 "blocked-progress-${signal_name}" "${signal_log}"
+        observed_ms=''
+        read -r sent_at unused </proc/uptime || sent_at=unavailable
         observer_status=0
         # shellcheck disable=SC2310 # Expiration remains failure after diagnostic rescue.
-        read_mock_pre_env_result elapsed_milliseconds \
+        read_mock_pre_env_result observed_ms \
             "${controller_pid}" "${controller_start}" "${parent_pid}" \
             "${signal_started_at}" 8 "blocked-progress-${signal_name}-shutdown" \
             "${signal_log}" "${worker_termination_marker}" "${zenity_termination_marker}" \
             || observer_status=$?
         reap_mock_pre_env_child "${controller_pid}" "${controller_start}" gui_status \
             "blocked-progress-${signal_name}-shutdown" observer_status "${signal_started_at}" 8 elapsed_milliseconds
+        # The total includes reaping and closing custody. Keep the earlier
+        # observation separate so late collection is distinguishable from a late exit.
+        if ! (printf 'Blocked-progress %s start_s=%s sent_s=%s observed_ms=%s total_ms=%s\n' \
+            "${signal_name}" "${signal_started_at}" "${sent_at}" \
+            "${observed_ms:-unavailable}" "${elapsed_milliseconds:-unavailable}"); then
+            ((observer_status != 0)) || observer_status=65
+        fi
         if ((observer_status != 0)); then
             fail "Blocked-progress ${signal_name} shutdown observer failed with status ${observer_status}; child=${gui_status}."
         fi

@@ -743,8 +743,11 @@ The initial yt-dlp pass resolves formats and filenames but does not download.
   The engine rejects NUL, CR, extra lines and records reaching 65,536 bytes
   including the marker. Only the framing reader uses the C locale;
 - `build` converts the validated plan into a mode-`0600` aria2 input file and a
-  version-2 manifest inside the separate mode-`0700` metadata directory;
-  media component staging stays in a private child of the processing directory.
+  version-2 manifest inside the separate mode-`0700` metadata directory.
+  Media staging stays in a private child of the processing directory.
+  With `--with-identities`, it reports the input and manifest in that
+  order using the ownership line described below and a final period.
+  Without this flag it reports the transfer count as before.
   The manifest binds output/staging identities and existing component and
   assembled PLAN names are refused. For ordinary direct video, a preflight also
   checks the known MKV result in the actual final directory by descriptor and
@@ -857,7 +860,15 @@ by identity. A failure closing the last replay pin can leave private
 state without signed URLs in a preserved directory. Standalone callers without
 `--with-identities` still receive only lock records.
 An earlier transfer failure or cancellation takes priority over a secondary
-batch removal error. On a successful transfer that error is fatal (13).
+error removing the URL batch or the private aria2 input. After a successful
+transfer either removal error is fatal (13). A changed input blocks commit
+and recursive cleanup regardless of transfer status. The engine registers
+both build identities before replaying deferred signals. A single stat
+must confirm both identities, owner and mode 0600 before launching aria2.
+Neither build pathname is eligible for marker-only cleanup. If the receipt
+is missing or truncated, unregistered files stay in the private directory
+for recovery. An output error inside the helper rolls back both creations
+by identity. A failure closing the last input pin can leave the manifest.
 The temporary HLS remux is kept open from
 before FFmpeg starts, the result record is likewise opened and authenticated,
 and their primary no-overwrite publications are bound to those descriptors

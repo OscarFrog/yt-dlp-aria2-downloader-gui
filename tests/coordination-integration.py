@@ -1383,6 +1383,113 @@ exit 91
                         self.assertIn(b'code=ENOSPC', result.stderr)
                         self.assertFalse(os.path.lexists(batch.parent))
 
+    def test_input_cleanup_preserves_transfer_status(self):
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
+OUTPUT_DIR=$PWD/output
+OUTPUT_LOCK_ROOT=$PWD/runtime
+RESULT_FILE=''
+URL=https://example.invalid/synthetic
+trap cleanup EXIT
+prepare_private_work_files
+PRIVATE_TRANSPORT=direct
+MODE=audio
+MACHINE_PROGRESS=false
+ARIA2_DIRECT_OPTIONS=()
+printf '%s\n' "$FIXTURE_PLAN" >"$PRIVATE_ARIA2_PLAN"
+exec 3>&1
+replace() {
+    mv -T -- "$PWD/neighbour" "$PRIVATE_ARIA2_METADATA/$TARGET" || exit 81
+    printf '%s\n' "$PRIVATE_ARIA2_METADATA/$TARGET" >&3
+}
+python3() {
+    if [[ $1 == "$PRIVATE_ARIA2_HELPER" && $2 == build ]]; then
+        if [[ $PHASE == collision ]]; then replace; fi
+        if [[ $PHASE == short ]]; then
+            receipt=$(command python3 "$@") || exit 82
+            [[ $receipt == *$'\n.' ]] || exit 84
+            printf '%s\n' "$PRIVATE_ARIA2_INPUT" >&3
+            printf '%s' "${receipt%.}"
+            return
+        fi
+        if [[ $PHASE == output ]]; then
+            printf '%s\n' "$PRIVATE_ARIA2_INPUT" >&3
+            command python3 "$@" >/dev/full || return $?
+            exit 86
+        fi
+        command python3 "$@" || return $?
+        if [[ $PHASE == registration* ]]; then replace; fi
+    else
+        command python3 "$@"
+    fi
+}
+run_supervised_command() {
+    [[ $PHASE == transfer && $1 == bash && $5 == aria2c &&
+       $6 == "--input-file=$PRIVATE_ARIA2_INPUT" ]] || exit 83
+    replace
+    DOWNLOAD_STATUS=$TRANSFER
+}
+execute_selected_transport
+finalize_download
+exit 85
+'''
+        cases = [('transfer', 'aria2.input', status) for status in (0, 29, 143)]
+        cases.extend((phase, 'aria2.input', 0) for phase in ('short', 'output'))
+        cases.extend((phase, name, 0) for phase in ('collision', 'registration', 'registration-private')
+                     for name in ('aria2.input', 'manifest.json'))
+        for phase, name, status in cases:
+            with self.subTest(phase=phase, name=name, status=status), \
+                    tempfile.TemporaryDirectory(dir=self.root) as work:
+                root = Path(work)
+                for directory in ('output', 'runtime'):
+                    (root / directory).mkdir(mode=0o700)
+                plan = {'requested_downloads': [{'filename': str(root / 'output/audio.m4a'),
+                                                  'url': 'http://example.invalid/audio',
+                                                  'protocol': 'http'}]}
+                neighbour = root / 'neighbour'
+                neighbour.write_bytes(b'other')
+                mode = 0o640 if phase == 'registration' else 0o600
+                neighbour.chmod(mode)
+                with neighbour.open('rb') as original:
+                    env = dict(self.env, TRANSFER=str(status), PHASE=phase, TARGET=name,
+                               FIXTURE_PLAN=json.dumps(plan))
+                    result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root,
+                                            env=env, capture_output=True, timeout=12)
+                    self.assertEqual(len(result.stdout.splitlines()), 1, result.stderr)
+                    path = Path(os.fsdecode(result.stdout.splitlines()[0]))
+                    self.assertEqual(path.parent.parent, root / 'runtime')
+                    self.assertEqual(path.name, name)
+                    if phase in ('short', 'output'):
+                        self.assertEqual(result.returncode, 65, result.stderr)
+                        if phase == 'short':
+                            self.assertIn(b'invalid ownership receipt', result.stderr)
+                            self.assertEqual({p.name for p in path.parent.iterdir()},
+                                             {'aria2.input', 'manifest.json', '.yt-dlp-aria2-owner-v1'})
+                        else:
+                            self.assertIn(b'code=ENOSPC', result.stderr)
+                            self.assertFalse(os.path.lexists(path.parent))
+                        continue
+                    self.assertTrue(os.path.lexists(path), result.stderr)
+                    surviving = path.lstat()
+                    self.assertTrue(os.path.samestat(surviving, os.fstat(original.fileno())))
+                    self.assertEqual(stat.S_IMODE(surviving.st_mode), mode)
+                    self.assertEqual(path.read_bytes(), b'other')
+                    marker = path.parent / '.yt-dlp-aria2-owner-v1'
+                    self.assertEqual(marker.read_bytes(), b'yt-dlp-aria2-private-staging-v1\n')
+                    self.assertEqual(set(path.parent.iterdir()), {path, marker})
+                    if phase == 'transfer':
+                        self.assertIn(b'unable to remove the private aria2 input file.', result.stderr)
+                        self.assertEqual(result.returncode, status or 13)
+                        if status:
+                            self.assertIn(f'Download failed with exit code {status}.'.encode(), result.stderr)
+                    elif phase == 'collision':
+                        self.assertIn(b'unable to build the private aria2 transfer plan.', result.stderr)
+                        self.assertEqual(result.returncode, 65)
+                    else:
+                        self.assertIn(b'unable to authenticate the private aria2 transfer files.', result.stderr)
+                        self.assertEqual(result.returncode, 13)
+
     def test_batch_cleanup_requires_an_owned_file(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
