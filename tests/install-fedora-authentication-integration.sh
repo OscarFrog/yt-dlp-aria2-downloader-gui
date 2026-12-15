@@ -566,6 +566,19 @@ run_root() {
 }
 mktemp() {
     local created='' identity=''
+    if [[ ${slot} == bootstrap && $* == -d ]]; then
+        case ${phase} in
+            mktemp-error)
+                printf 'injected bootstrap allocator failure\n' >&2
+                printf '%s\n' "${case_root}/foreign"
+                return 1
+                ;;
+            empty)
+                printf 'injected empty bootstrap allocation\n' >&2
+                return 0
+                ;;
+        esac
+    fi
     created=$(command /usr/bin/mktemp "$@") || return $?
     if ! identity=$(LC_ALL=C stat -c '%d:%i' -- "${created}") ||
         ! printf '%s\0%s\0' "${created}" "${identity}" >>"${case_root}/paths"; then
@@ -582,7 +595,7 @@ mktemp() {
 }
 record_stage_owner() {
     if [[ ${BASH_COMMAND} == 'resolved_stage_path=$(run_root mktemp '* ||
-        ${BASH_COMMAND} == 'bootstrap_root=$(mktemp '* ]]; then
+        ${BASH_COMMAND} == 'pending_bootstrap=$(mktemp '* ]]; then
         stage_test_owner=${BASHPID}
     fi
 }
@@ -638,7 +651,7 @@ def remaining_stages(case, slot, phase):
         if not stat.S_ISDIR(info.st_mode) or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity:
             raise RuntimeError('replaced staging directory')
         pending.append((path, info))
-    expected = ['bootstrap'] if slot != 'application' else []
+    expected = ['bootstrap'] if slot == 'rpmfusion' or (slot == 'bootstrap' and phase == 'acquisition') else []
     if slot != 'bootstrap' and phase not in ('mktemp-error', 'unsafe-path'):
         expected.append(slot)
     if roles != expected:
@@ -647,9 +660,12 @@ def remaining_stages(case, slot, phase):
 
 
 for slot in ('application', 'rpmfusion', 'bootstrap'):
-    phases = ('acquisition',) if slot == 'bootstrap' else ('acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
+    phases = ('acquisition', 'mktemp-error', 'empty') if slot == 'bootstrap' else (
+        'acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
     for phase in phases:
         names = ('HUP', 'INT', 'TERM') if phase in ('acquisition', 'registered') else ('TERM',)
+        if slot == 'bootstrap' and phase != 'acquisition':
+            names = ('none',)
         for name in names:
             case = root / f'stage-{slot}-{phase}-{name}'
             case.mkdir()
@@ -662,9 +678,15 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
             try:
                 result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
                                         env=environment, capture_output=True, timeout=10, check=False)
-                expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path') else 128 + getattr(signal, 'SIG'+name)
+                expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path', 'empty') else 128 + getattr(signal, 'SIG'+name)
                 if result.returncode != expected:
                     raise RuntimeError((slot, phase, name, result.returncode, expected, result.stderr))
+                if slot == 'bootstrap' and phase != 'acquisition':
+                    marker = (b'injected bootstrap allocator failure\n' if phase == 'mktemp-error'
+                              else b'injected empty bootstrap allocation\n')
+                    if (result.stderr.count(marker) != 1
+                            or b'unable to create the RPM Fusion verification directory.' not in result.stderr):
+                        raise RuntimeError(('bootstrap failure not observed', result.stderr))
                 if (foreign/'keep').read_text() != 'unowned input\n':
                     raise RuntimeError((slot, phase, 'foreign path was changed'))
                 if remaining_stages(case, slot, phase):
@@ -694,6 +716,7 @@ main() {
     local staged_rpmfusion_path=''
     local quoted_rpm='' quoted_key='' imported_key=''
     local rpmfusion_originals='' source_role='' comparison=0
+    local path_case=''
 
     for command_name in bash chmod cmp ln mktemp python3 rm rmdir sed stat; do
         require_test_command "${command_name}"
@@ -709,6 +732,23 @@ main() {
     mock_bin="${TEST_ROOT}/bin"
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
+    # A terminal LF in a symlink target must not select its RPM sibling.
+    path_case=${TEST_ROOT}/$'path\n'
+    mkdir -- "${path_case}"
+    printf 'ordinary\n' >"${path_case}/candidate.rpm"
+    printf 'other\n' >"${path_case}/candidate.rpm"$'\n'
+    ln -s -- $'candidate.rpm\n' "${path_case}/alias.rpm"
+    # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
+    assert_status 64 'a non-RPM symlink target keeps its terminal newline' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; if [[ ${resolved} -ef $3 ]]; then exit 91; fi; exit 92' \
+        bash "${library_copy}" "${path_case}/alias.rpm" "${path_case}/candidate.rpm"
+    [[ ${ASSERT_OUTPUT} == 'Error: not an RPM file: '* ]] \
+        || fail 'The resolved RPM name must fail the suffix check.'
+    # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
+    assert_status 0 'a valid RPM below a directory ending in LF stays usable' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $2 ]] && printf resolved' \
+        bash "${library_copy}" "${path_case}/candidate.rpm"
+    assert_equals resolved "${ASSERT_OUTPUT}" 'valid resolved RPM identity'
     test_staging_signal_registration "${library_copy}" "${mock_bin}"
 
     assert_status 0 'authenticated RPM Fusion bootstrap' \

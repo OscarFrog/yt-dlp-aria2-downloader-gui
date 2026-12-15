@@ -2629,6 +2629,13 @@ The automated suite checks, among other things:
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
   the unchanged staged bytes;
+- RPM Fusion staging tests that emit an unowned directory on an allocator
+  failure or return success without a name. Require the exact injection,
+  diagnostic and status 70, no acquisition and an intact unrelated file.
+  Keep the HUP, INT and TERM checks for successful allocation separate;
+- a resolved target ending in `.rpm` followed by LF must not select the
+  neighbouring `.rpm` file. A valid RPM below a parent ending in LF must
+  still resolve to the requested inode;
 - an independent release-CI negative test that repeats the wrong-signer attack
   against a copy of the actual signed release RPM before publication;
 

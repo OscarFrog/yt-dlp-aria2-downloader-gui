@@ -207,16 +207,21 @@ initialize_fedora_paths() {
     local script_path=''
     local resolved_rpm=''
 
-    script_path=$(realpath -e -- "${BASH_SOURCE[0]}") || {
+    # Preserve newlines in the resolved name before splitting or checking the suffix.
+    if ! script_path=$(realpath -e -- "${BASH_SOURCE[0]}" && printf '.') \
+        || [[ ${script_path} != /*$'\n.' ]]; then
         error 'unable to resolve Fedora installer path.'
         exit 66
-    }
+    fi
+    script_path=${script_path%$'\n.'}
     readonly SCRIPT_DIR=${script_path%/*}
 
-    resolved_rpm=$(realpath -e -- "${rpm_argument}") || {
+    if ! resolved_rpm=$(realpath -e -- "${rpm_argument}" && printf '.') \
+        || [[ ${resolved_rpm} != /*$'\n.' ]]; then
         error "RPM not found: ${rpm_argument}"
         exit 66
-    }
+    fi
+    resolved_rpm=${resolved_rpm%$'\n.'}
     [[ ${resolved_rpm} == *.rpm ]] || {
         error "not an RPM file: ${resolved_rpm}"
         exit 64
@@ -628,6 +633,7 @@ enable_rpm_fusion() {
     ensure_rpm_fusion_bootstrap_tools
     (
         local bootstrap_root=''
+        local pending_bootstrap=''
         local gpg_output=''
         local key_path=''
         local release_rpm=''
@@ -637,16 +643,18 @@ enable_rpm_fusion() {
         local gpg_home=''
         local rpm_verify_keyring=''
 
-        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; rm -rf -- "${bootstrap_root:-}"' EXIT
+        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; if [[ -n ${bootstrap_root:-} ]]; then rm -rf -- "${bootstrap_root}"; fi' EXIT
         trap 'request_shutdown 129' HUP
         trap 'request_shutdown 130' INT
         trap 'request_shutdown 143' TERM
         STAGE_REGISTRATION_ACTIVE=true
-        bootstrap_root=$(mktemp -d) || {
+        # A failed allocator can still emit a name. EXIT owns only successful allocations.
+        if ! pending_bootstrap=$(mktemp -d) || [[ -z ${pending_bootstrap} ]]; then
             error 'unable to create the RPM Fusion verification directory.'
             finish_stage_registration
             exit 70
-        }
+        fi
+        bootstrap_root=${pending_bootstrap}
         finish_stage_registration
         chmod 700 -- "${bootstrap_root}"
 
