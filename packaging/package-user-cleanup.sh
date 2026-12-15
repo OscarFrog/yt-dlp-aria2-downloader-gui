@@ -292,41 +292,42 @@ legacy_desktop_matches_template() {
     local desktop_path=$1
     local desktop_exec=$2
     local comment_schema=$3
+    local -a comments=()
+    local -a comparison=()
 
     case ${comment_schema} in
-        french | english | bilingual) ;;
+        french) comments=('Comment=Télécharger une vidéo ou extraire une piste audio') ;;
+        english) comments=('Comment=Download a video or extract an audio track') ;;
+        bilingual)
+            comments=(
+                'Comment=Download a video or extract an audio track'
+                'Comment[fr]=Télécharger une vidéo ou extraire une piste audio'
+            )
+            ;;
         *) return 2 ;;
     esac
 
-    LC_ALL=C cmp -s -- "${desktop_path}" <(
-        printf '%s\n' \
-            '[Desktop Entry]' \
-            'Type=Application' \
-            'Version=1.0' \
-            'Name=yt-dlp aria2 downloader'
-        case ${comment_schema} in
-            french)
-                printf '%s\n' \
-                    'Comment=Télécharger une vidéo ou extraire une piste audio'
-                ;;
-            english)
-                printf '%s\n' \
-                    'Comment=Download a video or extract an audio track'
-                ;;
-            bilingual)
-                printf '%s\n' \
-                    'Comment=Download a video or extract an audio track' \
-                    'Comment[fr]=Télécharger une vidéo ou extraire une piste audio'
-                ;;
-            *) ;;
-        esac
-        printf '%s\n' \
-            "Exec=${desktop_exec}" \
-            "Icon=${LEGACY_PORTABLE_ICON}" \
-            'Terminal=false' \
-            'Categories=AudioVideo;' \
-            'StartupNotify=true'
-    )
+    # Only a complete reference and a clean mismatch allow another schema.
+    # Even pipefail can mask a failed writer behind cmp status 1.
+    printf '%s\n' \
+        '[Desktop Entry]' \
+        'Type=Application' \
+        'Version=1.0' \
+        'Name=yt-dlp aria2 downloader' \
+        "${comments[@]}" \
+        "Exec=${desktop_exec}" \
+        "Icon=${LEGACY_PORTABLE_ICON}" \
+        'Terminal=false' \
+        'Categories=AudioVideo;' \
+        'StartupNotify=true' \
+        | LC_ALL=C cmp -s -- "${desktop_path}" -
+    comparison=("${PIPESTATUS[@]}")
+    [[ ${comparison[0]} == 0 ]] || return 2
+    case ${comparison[1]} in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 safe_direct_desktop_exec() {
@@ -364,7 +365,7 @@ legacy_portable_desktop_is_exact() {
     local final_identity=''
     local stable_desktop_exec=''
     local direct_desktop_exec=''
-    local matched=false
+    local comparison_status=1
     local -a desktop_lines=()
 
     [[ -f ${desktop_path} && ! -L ${desktop_path} ]] || return 1
@@ -379,39 +380,38 @@ legacy_portable_desktop_is_exact() {
     # Earlier releases used one of three fixed comment schemas with a direct
     # GUI path. Every other field and the final newline remain exact.
     if [[ ${launcher_path} != *'%'* && ${launcher_path} != *'='* ]]; then
-        serialize_stable_desktop_exec stable_desktop_exec "${launcher_path}"
-        if legacy_desktop_matches_template \
-            "${desktop_path}" "${stable_desktop_exec}" bilingual; then
-            matched=true
-        fi
+        serialize_stable_desktop_exec stable_desktop_exec "${launcher_path}" || return 1
+        comparison_status=0
+        legacy_desktop_matches_template \
+            "${desktop_path}" "${stable_desktop_exec}" bilingual || comparison_status=$?
+        ((comparison_status <= 1)) || return 1
     fi
 
-    if [[ ${matched} == false ]]; then
+    if ((comparison_status == 1)); then
         mapfile -t -n 13 desktop_lines <"${desktop_path}" || return 1
         case ${#desktop_lines[@]} in
             10)
-                if safe_direct_desktop_exec \
-                    direct_desktop_exec "${home}" "${desktop_lines[5]}" \
-                    && { legacy_desktop_matches_template \
-                        "${desktop_path}" "${direct_desktop_exec}" french \
-                        || legacy_desktop_matches_template \
-                            "${desktop_path}" "${direct_desktop_exec}" english; }; then
-                    matched=true
+                safe_direct_desktop_exec \
+                    direct_desktop_exec "${home}" "${desktop_lines[5]}" || return 1
+                comparison_status=0
+                legacy_desktop_matches_template \
+                    "${desktop_path}" "${direct_desktop_exec}" french || comparison_status=$?
+                ((comparison_status <= 1)) || return 1
+                if ((comparison_status == 1)); then
+                    legacy_desktop_matches_template \
+                        "${desktop_path}" "${direct_desktop_exec}" english || return 1
                 fi
                 ;;
             11)
-                if safe_direct_desktop_exec \
-                    direct_desktop_exec "${home}" "${desktop_lines[6]}" \
-                    && legacy_desktop_matches_template \
-                        "${desktop_path}" "${direct_desktop_exec}" bilingual; then
-                    matched=true
-                fi
+                safe_direct_desktop_exec \
+                    direct_desktop_exec "${home}" "${desktop_lines[6]}" || return 1
+                legacy_desktop_matches_template \
+                    "${desktop_path}" "${direct_desktop_exec}" bilingual || return 1
                 ;;
-            *) ;;
+            *) return 1 ;;
         esac
     fi
 
-    [[ ${matched} == true ]] || return 1
     final_identity=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
         || return 1
     [[ ${final_identity} == "${initial_identity}" ]]

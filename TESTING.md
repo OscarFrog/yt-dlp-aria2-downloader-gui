@@ -2867,7 +2867,12 @@ The automated suite checks, among other things:
   U+0085 must be preserved even with an otherwise valid sentinel. Verify
   rejection of the marker and completion of default cleanup separately.
   A lost reader must not interrupt default cleanup after a malformed
-  marker or change the result of an exact legacy launcher migration;
+  marker or change the result of an exact legacy launcher migration.
+  Fail stable Exec serialization against an empty Exec field and fail the
+  template writer after a complete write against an exact desktop file.
+  With an otherwise eligible direct launcher, fail the first writer or
+  comparison and verify that an alternative schema cannot authorize removal.
+  Require one fault receipt per case and preserve the original inode and bytes;
 - refusal to traverse symlinked intermediate cleanup components beneath
   authorized XDG roots, covered once by each full-suite environment;
 - explicit production RPM-v4 pinning plus a dedicated RPM-v6 fixture that

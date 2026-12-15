@@ -306,6 +306,8 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
     local outside_data="${outside_home}/.local/share"
     local outside_desktop="${outside_data}/applications/${APP_ID}.desktop"
     local outside_target="${root}/outside-source/download-video-gui.sh"
+    local fault='' failed_home='' failed_data='' failed_desktop='' receipt=''
+    local source_copy="${root}/migration-source.sh"
 
     write_portable_desktop \
         "${current_desktop}" "${current_data}" "${APP_ID}"
@@ -356,6 +358,64 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
         "${outside_desktop}" "${outside_target}" video-x-generic french
     bash "${HELPER}" --user-home-migrate-launcher "${outside_home}"
     assert_present "${outside_desktop}"
+
+    sed '$d' "${HELPER}" >"${source_copy}"
+    for fault in writer assignment fallback compare; do
+        failed_home="${root}/home-${fault}"
+        failed_data="${failed_home}/.local/share"
+        failed_desktop="${failed_data}/applications/${APP_ID}.desktop"
+        receipt="${root}/${fault}.receipt"
+        if [[ ${fault} == fallback || ${fault} == compare ]]; then
+            write_historical_portable_desktop \
+                "${failed_desktop}" "${failed_home}/source/download-video-gui.sh" \
+                video-x-generic english
+        else
+            write_portable_desktop "${failed_desktop}" "${failed_data}" video-x-generic
+        fi
+        if [[ ${fault} == assignment ]]; then
+            sed -i 's/^Exec=.*/Exec=/' "${failed_desktop}"
+            grep -Fxq 'Exec=' "${failed_desktop}" || test_error 'Missing empty Exec fixture.'
+        fi
+        ln -PT -- "${failed_desktop}" "${receipt}.pin"
+        cp -T -- "${failed_desktop}" "${receipt}.bytes"
+        printf '%s\n' "${fault}" >"${receipt}.expected"
+
+        # shellcheck disable=SC2016 # Inject only in the isolated helper shell.
+        assert_status_split 0 "migration skips an unverified reference (${fault})" \
+            bash -c '
+                source "$1" || exit 78
+                fault=$2
+                receipt=$3
+                printf() {
+                    if [[ $fault == assignment && ${1-} == -v && ${2-} == stable_desktop_exec ]]; then
+                        builtin printf "%s\n" assignment >>"$receipt" || return 75
+                        return 74
+                    fi
+                    if [[ ( $fault == writer || $fault == fallback ) && ! -e $receipt && ${*: -1} == StartupNotify=true ]]; then
+                        builtin printf "$@" || return 75
+                        builtin printf "%s\n" "$fault" >>"$receipt" || return 75
+                        return 74
+                    fi
+                    builtin printf "$@"
+                }
+                cmp() {
+                    if [[ $fault == compare && ! -e $receipt ]]; then
+                        local result=0
+                        command cmp "$@" || result=$?
+                        [[ $result == 1 ]] || return 78
+                        builtin printf "%s\n" compare >>"$receipt" || return 75
+                        return 2
+                    fi
+                    command cmp "$@"
+                }
+                migrate_legacy_portable_launcher "$4"
+            ' bash "${source_copy}" "${fault}" "${receipt}" "${failed_home}"
+        cmp -s -- "${receipt}.expected" "${receipt}" || fail "Missing or repeated ${fault} injection."
+        [[ ! -L ${failed_desktop} && ${failed_desktop} -ef ${receipt}.pin ]] \
+            || fail "Migration lost the desktop entry after ${fault} failure."
+        cmp -s -- "${failed_desktop}" "${receipt}.bytes" \
+            || fail "Migration altered the desktop contents after ${fault} failure."
+    done
 }
 
 initialize_cleanup_test_workspace() {

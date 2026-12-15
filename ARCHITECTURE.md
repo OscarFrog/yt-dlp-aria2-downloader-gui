@@ -1348,7 +1348,10 @@ builders wrap that tree:
   beneath HOME ending in `download-video-gui.sh`. The final erase scriptlet
   removes proven package-managed per-user data; migration preserves the
   portable launcher link and any current, modified, symbolic-link, or
-  non-regular desktop candidate observed during validation. Automatic launcher
+  non-regular desktop candidate observed during validation. Each match requires
+  successful Exec serialization, complete reference generation and an exact
+  byte comparison, including the final newline. Only a clean mismatch permits
+  comparison with another historical schema. Automatic launcher
   migration skips accounts whose login shell ends in `/nologin`, `/false`,
   `/sync`, `/shutdown`, or `/halt`, without imposing UID or HOME-location
   restrictions on other accounts. This filter does not apply to final-erase
