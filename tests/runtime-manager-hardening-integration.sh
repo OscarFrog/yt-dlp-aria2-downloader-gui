@@ -666,6 +666,10 @@ test_xdg_data_home_hardening() {
     local shared_data_home="${TEST_ROOT}/shared-data"
     local symlink_data_home="${TEST_ROOT}/symlink-xdg"
     local symlink_target="${TEST_ROOT}/symlink-xdg-target"
+    local neighbor="${TEST_ROOT}/xdg-neighbor"
+    local line_target="${neighbor}"$'\n'
+    local alias_home="${TEST_ROOT}/xdg-alias-home"
+    local entry=''
     local status=0
 
     mkdir -p -- "${canonical_data_home}" "${dotdot_parent}"
@@ -695,6 +699,32 @@ test_xdg_data_home_hardening() {
     [[ -d ${symlink_target}/yt-dlp-aria2-downloader/runtime ]] \
         || fail 'symlinked XDG data home was not anchored at its physical target'
     assert_mock_receipt "${registry_marker}" "${symlink_target}" 'symlinked XDG registry marker'
+
+    # The spelling submitted to the manager contains no control character.
+    # Only the physical target can reveal the final LF.
+    mkdir -p -- "${neighbor}" "${line_target}" "${alias_home}/.local"
+    ln -s -- "${line_target}" "${alias_home}/.local/share"
+    status=0
+    "${runtime_env[@]}" XDG_DATA_HOME="${alias_home}/.local/share" \
+        "${RUNTIME_MANAGER}" path yt-dlp >"${TEST_ROOT}/alias.stdout" \
+        2>"${TEST_ROOT}/alias.stderr" || status=$?
+    [[ ${status} == 73 && ! -s ${TEST_ROOT}/alias.stdout ]] \
+        || fail "line-unsafe physical XDG root returned ${status} or published a path"
+    assert_file_contains "${TEST_ROOT}/alias.stderr" \
+        'XDG_DATA_HOME did not resolve to a safe absolute non-root path' 'physical XDG refusal'
+    assert_mock_receipt "${registry_marker}" "${symlink_target}" 'refusal preserves prior registry'
+
+    # An unsafe optional registry must not prevent use of a valid runtime.
+    "${runtime_env[@]}" HOME="${alias_home}" "${RUNTIME_MANAGER}" path yt-dlp \
+        >"${TEST_ROOT}/optional.stdout" 2>"${TEST_ROOT}/optional.stderr"
+    assert_mock_receipt "${TEST_ROOT}/optional.stdout" \
+        "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" 'runtime lookup despite registry refusal'
+    assert_file_contains "${TEST_ROOT}/optional.stderr" \
+        'unsafe runtime-location registry parent' 'physical registry refusal'
+    for entry in "${neighbor}" "${line_target}"; do
+        [[ ! -e ${entry}/yt-dlp-aria2-downloader && ! -L ${entry}/yt-dlp-aria2-downloader ]] \
+            || fail 'a line-unsafe alias wrote into its target or its neighbor'
+    done
 }
 
 # These fixtures emit ASCII. Count the complete stream, including its trailing newlines.

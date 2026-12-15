@@ -2804,6 +2804,8 @@ The automated suite checks, among other things:
   binaries after transient probes or comparison errors, and verified repair of
   a damaged same-version binary without a rollback target, canonical and
   non-replaceable XDG path chains, independent registry-path validation,
+  rejection of physical targets ending in LF without touching the neighboring
+  name, continued offline lookup when only the optional registry is unsafe,
   exact single-line registry markers without symlinks, offline preparation
   with unchanged empty curl logs and a five-record stdout attestation even
   when an unsafe optional registry triggers a warning on stderr,

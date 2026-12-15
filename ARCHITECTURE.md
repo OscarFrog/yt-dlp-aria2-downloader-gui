@@ -1228,7 +1228,9 @@ when the old target directory is gone, activation/recovery retain a real earlier
 previous target or remove only its unusable pointer, never publish a dangling link.
 
 The selected XDG data root is resolved once to a canonical physical path before
-use. Every existing component of that resolved path must be owned by root or
+use. Preserve a final newline in a symlink target until the line-safe path
+check rejects it. The optional registry uses the same resolution rule.
+Every existing component of that resolved path must be owned by root or
 the current user and must not be replaceable by another user; later operations
 never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the

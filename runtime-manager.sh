@@ -283,10 +283,13 @@ canonicalize_runtime_data_home() {
     local output_variable=$2
     local physical_path=''
 
-    physical_path=$(realpath -m -- "${candidate}" 2>/dev/null) || {
+    # Keep any trailing LF introduced by a symlink until the safety check.
+    if ! physical_path=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') \
+        || [[ ${physical_path} != *$'\n.' ]]; then
         error 'unable to resolve XDG_DATA_HOME.'
         return 73
-    }
+    fi
+    physical_path=${physical_path%$'\n.'}
     if [[ ${physical_path} != /* || ${physical_path} == / ||
         ${physical_path} == *$'\n'* || ${physical_path} == *$'\r'* ]]; then
         error 'XDG_DATA_HOME did not resolve to a safe absolute non-root path.'
