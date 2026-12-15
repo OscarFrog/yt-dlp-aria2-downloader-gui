@@ -492,6 +492,19 @@ LOCK_FILE="${RUNTIME_ROOT}/update.lock"
 RUNTIME_LOCK_WAIT_SECONDS=1
 ensure_private_directory "${RUNTIME_ROOT}/probes" || exit 92
 validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 99
+# A failed split must not authorize an unchecked directory chain.
+split_calls=0
+read() {
+    [[ $# == 3 && $1 == -r && $2 == -a && $3 == components &&
+        ${IFS} == / ]] || exit 100
+    ((split_calls += 1))
+    return 1
+}
+status=0
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || status=$?
+[[ ${split_calls} == 1 && ${status} == 73 ]] || exit 101
+unset -f read
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 102
 acquire_runtime_lock || exit 93
 for probe_fault in owner empty malformed; do
     : >"${RUNTIME_ROOT}/hits" || exit 94

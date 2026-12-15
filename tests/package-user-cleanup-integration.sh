@@ -450,6 +450,7 @@ test_multiline_marker_rejection() {
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local custom_data="${root}/custom-multiline"
+    local sentinel="${custom_data}/${APP_ID}/${SENTINEL}"
 
     mkdir -p \
         "${default_data}/${APP_ID}" \
@@ -461,6 +462,34 @@ test_multiline_marker_rejection() {
     chmod 600 -- "${marker}"
 
     bash "${HELPER}" --user-home "${home}"
+    assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
+    assert_absent "${marker}"
+
+    # A NUL can hide a suffix from the Bash variable while the preceding
+    # bytes still name a genuine registered runtime.
+    mkdir -p -- "${default_data}/${APP_ID}"
+    printf '%s\0foreign\n' "${custom_data}" >"${marker}"
+    chmod 600 -- "${marker}"
+    assert_status_split 0 'binary marker does not authorize removal' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        "ignoring invalid or multi-line runtime location marker: ${marker}" \
+        'binary marker rejected before resolving custom data'
+    assert_absent "${marker}"
+    assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
+
+    mkdir -p -- "${default_data}/${APP_ID}"
+    printf '%s\n' "${custom_data}" >"${marker}"
+    chmod 600 -- "${marker}"
+    printf 'app=%s\nuid=%s\0foreign\nhome=%s\ndata=%s\n' \
+        "${APP_ID}" "${EUID}" "${home}" "${custom_data}" >"${sentinel}"
+    assert_status_split 0 'binary sentinel does not authorize removal' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        "custom runtime marker lacks a matching ownership sentinel; preserving: ${custom_data}" \
+        'valid marker requires a complete ownership record'
+    assert_absent "${marker}"
+    assert_present "${sentinel}"
     assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
 }
 

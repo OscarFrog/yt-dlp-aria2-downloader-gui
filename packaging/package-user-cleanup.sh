@@ -111,9 +111,32 @@ metadata_file_is_bounded() {
     local size=''
 
     [[ -f ${path} && ! -L ${path} ]] || return 1
-    size=$(stat -c '%s' -- "${path}" 2>/dev/null) || return 1
-    [[ ${size} =~ ^[0-9]{1,4}$ ]] || return 1
-    ((10#${size} <= MAX_METADATA_BYTES))
+    size=$(LC_ALL=C stat -c '%s' -- "${path}" 2>/dev/null) || return 1
+    [[ ${size} =~ ^[0123456789]{1,4}$ ]] || return 1
+    ((10#${size} <= MAX_METADATA_BYTES)) || return 1
+    if (($# == 2)); then
+        printf -v "$2" '%s' "${size}" || return 1
+    fi
+}
+
+# Keep delimiters until all bytes have been accounted for. Bash strings
+# cannot represent NUL, so a matching line count alone cannot authorize erase.
+read_metadata_records() {
+    local LC_ALL=C
+    local path=$1
+    local size=$2
+    local expected=$3
+    local -n records=$4
+    local index
+    local bytes=0
+
+    mapfile -n "$((expected + 1))" records <"${path}" || return 1
+    ((${#records[@]} == expected)) || return 1
+    for index in "${!records[@]}"; do
+        bytes=$((bytes + ${#records[index]}))
+        records[index]=${records[index]%$'\n'}
+    done
+    ((bytes == 10#${size}))
 }
 
 home_owned_by_effective_user() {
@@ -407,20 +430,20 @@ custom_runtime_root_is_owned() {
     local sentinel="${base}/${APP_ID}/${RUNTIME_OWNER_SENTINEL}"
     local owner=''
     local mode=''
+    local sentinel_bytes=''
     local -a lines=()
 
     safe_xdg_base "${base}" || return 1
     if path_has_symlink_parent_below_base "${base}" "${sentinel}"; then
         return 1
     fi
-    metadata_file_is_bounded "${sentinel}" || return 1
+    metadata_file_is_bounded "${sentinel}" sentinel_bytes || return 1
 
-    owner=$(stat -c '%u' -- "${sentinel}" 2>/dev/null) || return 1
-    mode=$(stat -c '%a' -- "${sentinel}" 2>/dev/null) || return 1
+    owner=$(LC_ALL=C stat -c '%u' -- "${sentinel}" 2>/dev/null) || return 1
+    mode=$(LC_ALL=C stat -c '%a' -- "${sentinel}" 2>/dev/null) || return 1
     [[ ${owner} == "${EUID}" && ${mode} == 600 ]] || return 1
 
-    mapfile -t -n 5 lines <"${sentinel}" || return 1
-    ((${#lines[@]} == 4)) || return 1
+    read_metadata_records "${sentinel}" "${sentinel_bytes}" 4 lines || return 1
     [[ ${lines[0]} == "app=${APP_ID}" ]] || return 1
     [[ ${lines[1]} == "uid=${EUID}" ]] || return 1
     [[ ${lines[2]} == "home=${home}" ]] || return 1
@@ -436,6 +459,7 @@ discover_cleanup_data_homes() {
     local marker="${default_data}/${APP_ID}/${MARKER_NAME}"
     local candidate=''
     local marker_parent_safe=true
+    local marker_bytes=''
     local -a marker_lines=()
 
     discovered_data_homes=("${default_data}")
@@ -447,9 +471,8 @@ discover_cleanup_data_homes() {
 
     if [[ ${marker_parent_safe} == true &&
         -f ${marker} && ! -L ${marker} ]]; then
-        if metadata_file_is_bounded "${marker}" \
-            && mapfile -t -n 2 marker_lines <"${marker}" \
-            && ((${#marker_lines[@]} == 1)); then
+        if metadata_file_is_bounded "${marker}" marker_bytes \
+            && read_metadata_records "${marker}" "${marker_bytes}" 1 marker_lines; then
             candidate=${marker_lines[0]}
         else
             candidate=''

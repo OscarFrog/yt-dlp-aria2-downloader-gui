@@ -1543,6 +1543,9 @@ test_runtime_updates() {
     local stable_inode_after=''
     local stable_inode_before=''
     local downgrade_error=''
+    local split_field=''
+    local split_log="${TEST_ROOT}/version-split.log"
+    local split_error="${TEST_ROOT}/version-split.err"
 
     # Scenario group: exact-tag stable update, Deno update, nightly opt-in, then stable.
     : >"${URL_LOG}"
@@ -1573,6 +1576,42 @@ test_runtime_updates() {
         <<<"${downgrade_error}" || fail 'yt-dlp downgrade refusal diagnostic is missing'
     grep -Fq 'refusing to downgrade the active Deno runtime' \
         <<<"${downgrade_error}" || fail 'Deno downgrade refusal diagnostic is missing'
+
+    # Neither a failed candidate read nor a failed current read proves
+    # that it is safe to replace the active version.
+    for split_field in candidate_components current_components; do
+        : >"${split_log}"
+        : >"${URL_LOG}"
+        "${runtime_env[@]}" \
+            MOCK_YTDLP_STABLE_VERSION=2026.06.09 MOCK_DENO_LATEST_VERSION=2.8.0 \
+            bash -s -- "${RUNTIME_MANAGER}" "${split_field}" "${split_log}" \
+            >/dev/null 2>"${split_error}" <<'SH_VERSION_READ'
+fault_field=$2
+fault_log=$3
+read() {
+    if [[ ${FUNCNAME[1]:-} == version_is_older &&
+        $# == 3 && $1 == -r && $2 == -a && $3 == "${fault_field}" && $IFS == . ]]; then
+        # Return a failure with valid data so a length check cannot mask it.
+        builtin read "$@" || exit 98
+        printf '%s\n' "${FUNCNAME[2]}" >>"${fault_log}" || exit 99
+        return 1
+    fi
+    builtin read "$@"
+}
+source "$1" update
+SH_VERSION_READ
+        cmp -s -- "${split_log}" <(printf '%s\n' update_ytdlp update_deno) \
+            || fail "version read fault was not reached for both updates: ${split_field}"
+        assert_file_contains "${split_error}" 'yt-dlp update check failed' 'yt-dlp comparison failed'
+        assert_file_contains "${split_error}" 'Deno update check failed' 'Deno comparison failed'
+        cmp -s -- "${URL_LOG}" <(
+            printf '%s\n' \
+                'https://github.com/yt-dlp/yt-dlp/releases/latest' \
+                'https://github.com/denoland/deno/releases/latest'
+        ) || fail 'comparison failure must permit only the two latest-version lookups'
+        assert_link_target "${ytdlp_root}/current" 2026.07.04 'unverified yt-dlp comparison'
+        assert_link_target "${deno_root}/current" 2.9.5 'unverified Deno comparison'
+    done
 
     YTDLP_ARIA2_YTDLP_CHANNEL=nightly "${runtime_env[@]}" "${RUNTIME_MANAGER}" update >/dev/null
     assert_link_target "${ytdlp_root}/current" 2026.08.20.123456 'stable -> nightly failed'

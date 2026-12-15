@@ -1230,6 +1230,7 @@ previous target or remove only its unusable pointer, never publish a dangling li
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path
 check rejects it. The optional registry uses the same resolution rule.
+Failure to split the path into components stops admission with status 73.
 Every existing component of that resolved path must be owned by root or
 the current user and must not be replaceable by another user; later operations
 never follow the original XDG spelling again. Lock acquisition
@@ -1242,12 +1243,17 @@ decimal strings against fixed bounds before external operations.
 Mutating `ensure` and `update` operations repair an
 invalid active runtime through a verified bootstrap when no valid rollback is
 available, while `require` remains strictly offline. Automatic updates refuse
-a same-channel version downgrade; an explicit rollback remains available.
+a same-channel version downgrade. An indeterminate comparison fails that
+component's update check and preserves the verified active runtime. Explicit
+rollback and yt-dlp channel changes remain available.
 
 The manager records an ownership sentinel for custom XDG data roots. Its
 secondary registry under HOME is resolved and checked independently, including
 after directory creation, before writing a location marker. Package cleanup
-uses that evidence to avoid deleting unrelated user data.
+uses that evidence to avoid deleting unrelated user data. Before admitting a
+custom root, cleanup checks the byte count of the complete marker and sentinel
+records, including line endings. A short read or a NUL hidden by Bash must
+not turn a partial record into permission to erase a runtime.
 
 Bootstrap work directories, temporary GnuPG homes, and staged executables are
 registered with an open descriptor and inode identity. Under the runtime lock,

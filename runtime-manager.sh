@@ -248,7 +248,7 @@ validate_runtime_path_chain() {
         return 73
     fi
 
-    IFS=/ read -r -a components <<<"${path#/}"
+    IFS=/ read -r -a components <<<"${path#/}" || return 73
     for component in "${components[@]}"; do
         [[ -n ${component} ]] || continue
         current_path+="/${component}"
@@ -871,6 +871,7 @@ is_valid_ytdlp_version() {
     [[ ${1:-} =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}([.][0-9]{6})?$ ]]
 }
 
+# Status 0 means older, 1 means equal or newer, and 2 means indeterminate.
 version_is_older() {
     local candidate=$1
     local current=$2
@@ -881,8 +882,8 @@ version_is_older() {
     local -a candidate_components=()
     local -a current_components=()
 
-    IFS=. read -r -a candidate_components <<<"${candidate}"
-    IFS=. read -r -a current_components <<<"${current}"
+    IFS=. read -r -a candidate_components <<<"${candidate}" || return 2
+    IFS=. read -r -a current_components <<<"${current}" || return 2
     ((${#candidate_components[@]} == ${#current_components[@]})) || return 2
 
     for ((index = 0; index < ${#candidate_components[@]}; index++)); do
@@ -1513,10 +1514,13 @@ update_ytdlp() {
     is_valid_ytdlp_version "${current_version}" || return 1
     latest_ytdlp_version latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
-    if [[ ${current_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] \
-        && version_is_older "${latest_version}" "${current_version}"; then
-        warning "refusing to downgrade the active ${YTDLP_CHANNEL} yt-dlp runtime from ${current_version} to ${latest_version}."
-        return 0
+    if [[ ${current_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]]; then
+        if version_is_older "${latest_version}" "${current_version}"; then
+            warning "refusing to downgrade the active ${YTDLP_CHANNEL} yt-dlp runtime from ${current_version} to ${latest_version}."
+            return 0
+        elif (($? != 1)); then
+            return 1
+        fi
     fi
     bootstrap_ytdlp_version "${latest_version}"
 }
@@ -1533,6 +1537,8 @@ update_deno() {
     if version_is_older "${latest_version}" "${current_version}"; then
         warning "refusing to downgrade the active Deno runtime from ${current_version} to ${latest_version}."
         return 0
+    elif (($? != 1)); then
+        return 1
     fi
     bootstrap_deno_version "${latest_version}"
 }

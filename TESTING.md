@@ -2831,10 +2831,13 @@ The automated suite checks, among other things:
   after EXIT and exercise both a partial and a successful install on fresh names.
   Inject the first failure only after verifying the installed file and bytes.
   Under a UTF-8 caller locale, require the C locale for runtime identity
-  probes. Reject successful stat calls that return an empty root owner or
-  two equal but empty or malformed lock identities. Verify each injection
-  and repeat the real lock check before releasing the descriptor. Require
-  the final cleanup marker even when the child returns zero.
+  probes. Refuse an unreadable component list with status 73 between two
+  successful checks of the same path. Reject stat calls that return an
+  empty root owner or two equal but empty or malformed lock identities.
+  Verify each injection and repeat the real lock check before releasing
+  the descriptor. Require the final cleanup marker even when the child
+  returns zero. Fail each version split in turn for both update paths.
+  Require both update warnings, no asset request and unchanged active links.
 - package reinstall plus real previous-immutable-release -> current upgrade
   validation for RPM, using the exact previously published package
   bytes rather than rebuilding the previous version from source;
@@ -2848,7 +2851,7 @@ The automated suite checks, among other things:
 - automatic launcher migration skips disabled-login and maintenance shells
   while retaining root, low-UID users, custom homes, and empty or unknown login
   shells; final-erase enumeration retains its existing account coverage;
-- adversarial cleanup coverage for forged, multi-line, and oversized
+- adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
   runtime symlinks, overflowing UID/GID text, and refusal of direct root cleanup
   for a non-root HOME. Break each diagnostic pipe before launching the
