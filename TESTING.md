@@ -2611,6 +2611,11 @@ The automated suite checks, among other things:
 - refusal of pre-existing direct-transfer destinations before aria2 starts,
   with a second no-overwrite check at commit; duplicate staging sources and
   foreign-owner private state are rejected before publication;
+- for an unowned partial transfer, set an old access time and require
+  `DestinationExistsError` on admission. Compare the original entry and all
+  three timestamps at nanosecond precision before reading the bytes. The
+  test's own read may update access time. Removing the fixture must allow
+  the same request to acquire its reservation;
 - private plan fixtures compare the complete component bytes for each role,
   including localized format IDs, and check that staging names disappear
   after commit. Failure cases check the specific diagnostic on stderr and

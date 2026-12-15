@@ -4585,9 +4585,17 @@ for processing_limit, final_limit in ((255, 254), (254, 255)):
 args, _ = plan('resume.mp4')
 part = output / 'resume.mp4.part'
 part.write_bytes(b'ambiguous legacy state')
-before = part.stat()
+# On relatime a stale access time exposes a read even within the same second.
+os.utime(part, ns=(0, part.stat().st_mtime_ns))
+before = part.lstat()
 rejected(module.DestinationExistsError, state, args, 'admit')
-assert part.read_bytes() == b'ambiguous legacy state' and part.stat() == before
+# Snapshot before our own read can update atime on a relatime mount.
+after = part.lstat()
+assert after == before, 'admission changed the unowned partial file metadata'
+assert (after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns) == (
+    before.st_atime_ns, before.st_mtime_ns, before.st_ctime_ns
+), 'admission changed the unowned partial file timestamps'
+assert part.read_bytes() == b'ambiguous legacy state', 'admission changed the unowned partial file contents'
 part.unlink()
 state(args, 'admit')
 part.write_bytes(b'owned partial transfer')
