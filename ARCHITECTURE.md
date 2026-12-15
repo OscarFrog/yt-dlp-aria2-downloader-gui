@@ -703,6 +703,16 @@ cannot interrupt the wait, checkpoint or cleanup, or replace the saved status.
 | `RESULT_FILE_TMP` / `INTERNAL_PATH_FILE_TMP` / `PATH_RECORD_TMP` | Exactly one first-choice temporary is allocated: beside the requested result record, or internally when none was requested. `PATH_RECORD_TMP` selects that same inode; its identity/FD bind yt-dlp reporting and validation | Finalization publishes the external record or removes the internal record; EXIT uses the common selected path, not three independent files |
 | `LOG_FILE` / `RETAINED_LOG_FILE` | GUI owns the private live log and separately published sanitized snapshot | Confirmed shutdown permits session cleanup; snapshot retention never removes a live producer's path |
 
+HLS recovery defers shutdown while registering the repaired source and
+while moving a verified remux into retention. EXIT needs the path and
+identity together to protect each file during workspace cleanup. If the
+first identity check after FFmpeg fails, the engine leaves the uncertain
+path in place and disables workspace removal. A later successful lookup
+cannot establish duration parity or validate the selected tracks. Once
+publication starts, `HLS_REMUX_PUBLICATION_PENDING` directs EXIT to retain
+the verified remux even if a signal interrupts the collision diagnostic.
+Only confirming the final inode restores ordinary temporary removal.
+
 `run_supervised_command` normally returns shell status zero even when its
 command fails: this lets the caller handle failures under `set -e` without
 disabling error handling throughout supervision. The command/startup/requested

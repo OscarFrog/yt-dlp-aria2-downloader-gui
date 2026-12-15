@@ -2852,6 +2852,15 @@ The automated suite checks, among other things:
   creation-time descriptor prevents inode-number reuse from authorizing a
   replacement, failure cleanup cannot remove it, and an identity-changed
   publication is never accepted as an application result;
+- `WorkspaceCleanupTests.test_remux_retention_handoff` injects TERM
+  between path and identity registration for each retained file and just
+  after the recovery rename. Require the injection marker, status 143,
+  the original inodes and cleanup of unrelated workspace scratch files
+  when present. A separate transient lookup failure after simulated FFmpeg
+  must return 13 without publishing or claiming verification. Also inject
+  TERM during that failed lookup and during the late collision diagnostic.
+  Require 143 and preservation under the unverified and retained names,
+  respectively;
 - hermetic real-tool direct HTTP, AAC/M4A, Opus/WebM, combined-source audio,
   attached-cover audio, HLS and DASH transfers using generated media and loopback HTTP servers, with
   transparent shims proving that real aria2c is used for direct transfers and

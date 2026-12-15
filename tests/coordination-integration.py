@@ -983,6 +983,108 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_remux_retention_handoff(self):
+        """A deferred shutdown must see complete keep pairs, even after mv."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''source ../definitions
+mode=$1
+PRIVATE_ARIA2_HELPER=$2
+MEDIA_WORKSPACE=$PWD
+MACHINE_PROGRESS=false
+PATH_RECORD_FD_PATH=../record
+get_path_identity MEDIA_WORKSPACE_IDENTITY "$PWD" directory || exit 81
+trap cleanup EXIT
+trap 'request_shutdown TERM 143' TERM
+probe_duration_microseconds() {
+    printf -v "$1" '%s' 1000000
+}
+run_supervised_command() {
+    [[ $1 == ffmpeg && ${!#} == "$HLS_REMUX_TMP" ]] || exit 82
+    printf 'remux' >"$HLS_REMUX_TMP"
+    ln -- "$HLS_REMUX_TMP" ../anchor
+    DOWNLOAD_STATUS=0
+    if [[ $mode == unverified || $mode == lookup-term ]]; then
+        stat() {
+            if [[ ${!#} == "$HLS_REMUX_TMP" && ! -e ../injected ]]; then
+                printf '%s' "$mode" >../injected
+                if [[ $mode == lookup-term ]]; then kill -TERM "$$"; fi
+                return 1
+            fi
+            command stat "$@"
+        }
+    else
+        printf 'owned scratch' >scratch
+        printf 'occupied' >clip.mkv
+        if [[ $mode == collision ]]; then
+            error() {
+                [[ $1 == 'the final MKV appeared during publication;'* ]] || exit 85
+                printf 'collision' >../injected
+                kill -TERM "$BASHPID"
+            }
+        fi
+    fi
+}
+mv() {
+    [[ $1 == -nT && $3 == "$HLS_REMUX_TMP" && $4 == "$PWD"/.yt-dlp-retained-remux.*.mkv ]] || exit 83
+    command mv "$@" || exit 84
+    if [[ $mode == moved ]]; then
+        printf 'moved' >../injected
+        kill -TERM "$BASHPID"
+    fi
+}
+if [[ $mode == source || $mode == pair ]]; then
+    count=1
+    if [[ $mode == pair ]]; then count=2; fi
+    set -T
+    trap 'if ((${#MEDIA_RETAINED_PATHS[@]} == count && ${#MEDIA_RETAINED_IDENTITIES[@]} < count)); then
+              trap - DEBUG
+              printf "%s" "$mode" >../injected
+              kill -TERM "$BASHPID"
+          fi' DEBUG
+fi
+remux_hls_result
+exit 91
+'''
+        for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                work = root / 'media'
+                work.mkdir(mode=0o700)
+                (root / 'definitions').write_text(engine.removesuffix('main "$@"\n'), encoding='utf-8')
+                source = work / 'clip.mp4'
+                source.write_bytes(b'repaired')
+                original = source.lstat()
+                (root / 'record').write_text(f'{source}\n', encoding='utf-8')
+                result = subprocess.run(
+                    ['bash', '-c', actor, 'actor', mode, str(HELPER)], cwd=work, timeout=8,
+                    stdin=subprocess.DEVNULL, capture_output=True, check=False,
+                )
+                self.assertEqual((root / 'injected').read_bytes(), mode.encode('ascii'), result.stderr)
+                self.assertEqual(result.returncode, 13 if mode == 'unverified' else 143, result.stderr)
+                self.assertNotIn(b'unbound variable', result.stderr)
+                self.assertNotIn(b'workspace cleanup was incomplete', result.stderr)
+                self.assertTrue(os.path.samestat(original, source.lstat()))
+                self.assertEqual(source.read_bytes(), b'repaired')
+                self.assertEqual((root / 'record').read_bytes(), os.fsencode(source) + b'\n')
+                if mode == 'source':
+                    self.assertFalse((root / 'anchor').exists())
+                    continue
+                if mode in ('unverified', 'lookup-term'):
+                    if mode == 'unverified':
+                        self.assertIn(b'changed while FFmpeg was running', result.stderr)
+                    self.assertNotIn(b'verified remuxed MKV', result.stderr)
+                    self.assertFalse(os.path.lexists(work / 'clip.mkv'))
+                    pattern = '.yt-dlp-remux.*.mkv'
+                else:
+                    self.assertFalse(os.path.lexists(work / 'scratch'))
+                    pattern = '.yt-dlp-retained-remux.*.mkv'
+                files = list(work.glob(pattern))
+                self.assertEqual(len(files), 1, result.stderr)
+                retained = files[0]
+                self.assertTrue(os.path.samestat((root / 'anchor').lstat(), retained.lstat()))
+                self.assertEqual(retained.read_bytes(), b'remux')
+
     def setUp(self):
         spec = importlib.util.spec_from_file_location('workspace_cleanup_helper', HELPER)
         assert spec is not None and spec.loader is not None

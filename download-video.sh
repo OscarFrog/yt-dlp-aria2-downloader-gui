@@ -46,6 +46,7 @@ HLS_REMUX_TMP=''
 HLS_REMUX_TMP_IDENTITY=''
 HLS_REMUX_FD=''
 HLS_REMUX_FD_PATH=''
+HLS_REMUX_PUBLICATION_PENDING=false
 HLS_SOURCE_TO_CLEAN=''
 HLS_SOURCE_TO_CLEAN_IDENTITY=''
 YTDLP_BATCH_FILE_TMP=''
@@ -210,7 +211,10 @@ cleanup() {
         { exec {PATH_RECORD_FD}>&-; } 2>/dev/null || true
     fi
     if [[ -n ${HLS_REMUX_TMP} ]]; then
-        if declare -F remove_owned_hls_remux_temp >/dev/null 2>&1; then
+        if [[ ${HLS_REMUX_PUBLICATION_PENDING} == true ]]; then
+            # A signal can interrupt publication before its failure handler.
+            preserve_verified_hls_remux
+        elif declare -F remove_owned_hls_remux_temp >/dev/null 2>&1; then
             # shellcheck disable=SC2310 # Cleanup preserves a changed inode.
             if ! remove_owned_hls_remux_temp; then
                 MEDIA_WORKSPACE_CLEANUP_SAFE=false
@@ -4522,18 +4526,17 @@ preserve_verified_hls_remux() {
     local retained_remux_identity=''
 
     [[ -n ${retained_remux_path} ]] || return 0
+    # EXIT must see either the original temporary or the complete retained
+    # pair. In particular it must not sweep the workspace after mv but before
+    # the new name and identity have been registered.
+    begin_signal_registration
     # shellcheck disable=SC2310 # A replacement must not be moved or removed.
-    if ! hls_remux_temp_identity_matches; then
+    if ! hls_remux_temp_identity_matches \
+        || [[ -L ${retained_remux_path} || ! -f ${retained_remux_path} ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         engine_stderr "Warning: preserving a changed temporary HLS remux in place: ${retained_remux_path}"
-        HLS_REMUX_TMP=''
-        HLS_REMUX_TMP_IDENTITY=''
-        close_hls_remux_fd
-        return 0
-    fi
-
-    retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
-    if [[ ! -L ${retained_remux_path} && -f ${retained_remux_path} ]]; then
+    else
+        retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
         retained_remux_dir=${retained_remux_path%/*}
         retained_remux_name=${retained_remux_path##*/}
         if [[ ${retained_remux_name} == .yt-dlp-remux.*.mkv ]]; then
@@ -4556,24 +4559,23 @@ preserve_verified_hls_remux() {
             || [[ ${current_retained_identity} != "${retained_remux_identity}" ]]; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
             engine_stderr "Warning: preserving an identity-changed retained HLS remux: ${retained_remux_path}"
-            HLS_REMUX_TMP=''
-            HLS_REMUX_TMP_IDENTITY=''
-            close_hls_remux_fd
-            return 0
+        else
+            if [[ -n ${MEDIA_WORKSPACE} ]]; then
+                MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
+                MEDIA_RETAINED_IDENTITIES+=("${retained_remux_identity}")
+            fi
+            engine_stderr "The verified remuxed MKV was retained at: ${retained_remux_path}"
         fi
-        HLS_REMUX_TMP=''
-        HLS_REMUX_TMP_IDENTITY=''
-        close_hls_remux_fd
-        if [[ -n ${MEDIA_WORKSPACE} ]]; then
-            MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
-            MEDIA_RETAINED_IDENTITIES+=("${retained_remux_identity}")
-        fi
-        engine_stderr "The verified remuxed MKV was retained at: ${retained_remux_path}"
     fi
+    HLS_REMUX_TMP=''
+    HLS_REMUX_TMP_IDENTITY=''
+    close_hls_remux_fd
+    finish_signal_registration
     return 0
 }
 
 publish_hls_remux_result() {
+    HLS_REMUX_PUBLICATION_PENDING=true
     local source_path=$1
     local final_path=$2
     local source_identity=$3
@@ -4643,6 +4645,7 @@ publish_hls_remux_result() {
     fi
     # The final name now anchors the verified inode. Remove only an unchanged
     # temporary name; an injected replacement remains external state.
+    HLS_REMUX_PUBLICATION_PENDING=false
     # shellcheck disable=SC2310 # A changed path is deliberately preserved.
     if ! remove_owned_hls_remux_temp && [[ -n ${HLS_REMUX_TMP} ]]; then
         engine_stderr "Warning: unable to remove the published HLS remux temporary name: ${HLS_REMUX_TMP}"
@@ -4718,8 +4721,10 @@ remux_hls_result() {
         exit 13
     fi
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
+        begin_signal_registration
         MEDIA_RETAINED_PATHS+=("${hls_source_path}")
         MEDIA_RETAINED_IDENTITIES+=("${hls_source_identity}")
+        finish_signal_registration
     fi
     if [[ ${ARTE_ENABLED} == true ]]; then
         hls_final_path="${hls_source_dir}/${hls_source_stem}.tracks.mkv"
@@ -4814,13 +4819,22 @@ remux_hls_result() {
         engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
         exit "${ffmpeg_status}"
     fi
+    # Register any cleanup veto before replaying a signal from the probe.
+    begin_signal_registration
     # shellcheck disable=SC2310 # A replacement must never reach FFprobe or mv.
     if ! hls_remux_temp_identity_matches; then
+        # A later identity check cannot supply the missing duration and
+        # track checks. Leave the uncertain name in place, outside cleanup.
+        MEDIA_WORKSPACE_CLEANUP_SAFE=false
+        HLS_REMUX_TMP=''
+        HLS_REMUX_TMP_IDENTITY=''
+        close_hls_remux_fd
+        finish_signal_registration
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'the temporary HLS remux changed while FFmpeg was running.'
-        preserve_verified_hls_remux
         exit 13
     fi
+    finish_signal_registration
 
     probe_duration_microseconds \
         hls_final_duration_us "${HLS_REMUX_TMP}" 2>/dev/null
