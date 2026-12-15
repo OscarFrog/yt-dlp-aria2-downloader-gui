@@ -73,10 +73,10 @@ register_runtime_temporary() {
     esac
     exec {temporary_fd}<"${path}" || return 73
     fd_path="/proc/${BASHPID}/fd/${temporary_fd}"
-    opened_identity=$(stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
-    current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-    owner=$(stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
-    if [[ ! ${opened_identity} =~ ^[0-9]+:[0-9]+$ ||
+    opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
+    current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+    owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
+    if [[ ! ${opened_identity} =~ ^[0123456789]+:[0123456789]+$ ||
         ${opened_identity} != "${current_identity}" || ${owner} != "${EUID}" ||
         -L ${path} ]]; then
         exec {temporary_fd}>&- || true
@@ -99,7 +99,7 @@ remove_runtime_temporary() {
 
     [[ -n ${path} ]] || return 0
     if [[ -e ${path} || -L ${path} ]]; then
-        current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+        current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
         if [[ -L ${path} ||
             ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
             warning "preserving an identity-changed runtime temporary path: ${path}"
@@ -112,7 +112,7 @@ remove_runtime_temporary() {
         else
             # Agent shutdown is an external command: revalidate the pathname
             # before removal while the held descriptor prevents inode reuse.
-            current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+            current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
             if [[ -L ${path} ||
                 ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
                 warning "preserving an identity-changed runtime temporary path: ${path}"
@@ -239,7 +239,8 @@ validate_runtime_path_chain() {
     local mode_value=0
     local -a components=()
 
-    root_owner=$(stat -c '%u' -- / 2>/dev/null) || return 73
+    root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) || return 73
+    [[ ${root_owner} =~ ^[0123456789]{1,10}$ ]] || return 73
     logical_path=$(realpath -ms -- "${path}" 2>/dev/null) || return 1
     physical_path=$(realpath -m -- "${path}" 2>/dev/null) || return 1
     if [[ ${logical_path} != "${path}" || ${physical_path} != "${path}" ]]; then
@@ -256,13 +257,13 @@ validate_runtime_path_chain() {
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
-        owner=$(stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
-        mode=$(stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
+        owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
+        mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
         if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
             error "managed-runtime path component has an unexpected owner: ${current_path}"
             return 73
         fi
-        if [[ ! ${mode} =~ ^[0-7]{3,4}$ ]]; then
+        if [[ ! ${mode} =~ ^[01234567]{3,4}$ ]]; then
             error "unable to validate managed-runtime path permissions: ${current_path}"
             return 73
         fi
@@ -315,7 +316,7 @@ ensure_private_directory() {
         error "managed-runtime path became unsafe: ${path}"
         return 73
     fi
-    owner=$(stat -c '%u' -- "${path}" 2>/dev/null) || {
+    owner=$(LC_ALL=C stat -c '%u' -- "${path}" 2>/dev/null) || {
         error "unable to inspect managed-runtime directory ownership: ${path}"
         return 73
     }
@@ -443,14 +444,15 @@ runtime_lock_identity_is_safe() {
     local path_identity=''
 
     [[ -n ${LOCK_FD} && -f ${fd_path} ]] || return 1
-    fd_owner=$(stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_mode=$(stat -Lc '%a' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_identity=$(stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_mode=$(LC_ALL=C stat -Lc '%a' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
+    [[ ${fd_identity} =~ ^[0123456789]+:[0123456789]+$ ]] || return 1
     [[ ${fd_owner} == "${EUID}" ]] || return 1
     [[ ${require_mode} != true || ${fd_mode} == 600 ]] || return 1
 
     [[ ! -L ${LOCK_FILE} && -f ${LOCK_FILE} ]] || return 1
-    path_identity=$(stat -Lc '%d:%i' -- "${LOCK_FILE}" 2>/dev/null) || return 1
+    path_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${LOCK_FILE}" 2>/dev/null) || return 1
     [[ ${path_identity} == "${fd_identity}" ]]
 }
 

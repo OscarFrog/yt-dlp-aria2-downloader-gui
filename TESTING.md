@@ -2828,6 +2828,11 @@ The automated suite checks, among other things:
   an existing file, directory or dangling link. Verify identities and contents
   after EXIT and exercise both a partial and a successful install on fresh names.
   Inject the first failure only after verifying the installed file and bytes.
+  Under a UTF-8 caller locale, require the C locale for runtime identity
+  probes. Reject successful stat calls that return an empty root owner or
+  two equal but empty or malformed lock identities. Verify each injection
+  and repeat the real lock check before releasing the descriptor. Require
+  the final cleanup marker even when the child returns zero.
 - package reinstall plus real previous-immutable-release -> current upgrade
   validation for RPM, using the exact previously published package
   bytes rather than rebuilding the previous version from source;

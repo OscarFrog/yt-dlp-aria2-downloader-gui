@@ -471,6 +471,43 @@ exit 7
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT
+# Compare real values first. A successful stat with missing or malformed
+# output must never make two unverified identities look equal.
+export LC_ALL=C.UTF-8
+probe_fault=none
+stat() {
+    [[ ${LC_ALL} == C ]] || return 90
+    case "${probe_fault}:${2}" in
+        owner:%u|empty:%d:%i|malformed:%d:%i)
+            printf '%s\n' "${probe_fault}" >>"${RUNTIME_ROOT}/hits" || exit 91
+            if [[ ${probe_fault} == malformed ]]; then
+                printf '12,3:45\n'
+            fi
+            return 0
+            ;;
+    esac
+    command stat "$@"
+}
+LOCK_FILE="${RUNTIME_ROOT}/update.lock"
+RUNTIME_LOCK_WAIT_SECONDS=1
+ensure_private_directory "${RUNTIME_ROOT}/probes" || exit 92
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 99
+acquire_runtime_lock || exit 93
+for probe_fault in owner empty malformed; do
+    : >"${RUNTIME_ROOT}/hits" || exit 94
+    status=0
+    if [[ ${probe_fault} == owner ]]; then
+        validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || status=$?
+        [[ ${status} == 73 ]] || exit 95
+    else
+        runtime_lock_identity_is_safe true || status=$?
+        [[ ${status} == 1 ]] || exit 96
+    fi
+    [[ -s ${RUNTIME_ROOT}/hits && ${LC_ALL} == C.UTF-8 ]] || exit 97
+done
+probe_fault=none
+runtime_lock_identity_is_safe true || exit 98
+release_runtime_lock
 install_calls=0
 install() {
     ((install_calls += 1))
@@ -497,11 +534,14 @@ install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.second.new" || exit 82
 remove_runtime_temporary staged || exit 83
 [[ ! -e ${RUNTIME_ROOT}/.second.new && ${install_calls} == 2 ]] || exit 84
+printf 'staging cleanup complete\n' || exit 100
 '''
-    completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case)],
+    completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case.resolve(strict=True))],
                                capture_output=True,text=True,timeout=5)
     if completed.returncode:
         raise AssertionError(('staging admission and cleanup',completed.returncode,completed.stderr))
+    if completed.stdout != 'staging cleanup complete\n':
+        raise AssertionError('missing or invalid final staging cleanup marker')
     for path, before in zip((occupied, directory, dangling), identities, strict=True):
         if not os.path.samestat(before, path.lstat()):
             raise AssertionError('staging entry was replaced')
