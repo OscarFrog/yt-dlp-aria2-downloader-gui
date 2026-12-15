@@ -3496,7 +3496,12 @@ worker's returned status independently.
 The manifest binds one random campaign ID to the ordered leaf identities and the complete source inventory. Each child runs
 the ordinary scenario, screenshot and pre-rescue checks as PID 1 of its own
 Bubblewrap PID namespace, with a private Xwayland, D-Bus, temporary and state
-roots, and only its own admission. On return the parent waits for an empty
+roots, and only its own admission. Before launch, copy just the executable
+returned by the observer build helper into the new private temporary root.
+Check the copied bytes before granting owner-only execute permission. Each
+worker still resolves its own source and toolchain key and checks the binary.
+Do not share writable caches between trials or skip the Rust checks.
+On return the parent waits for an empty
 `cgroup.procs` and `populated 0`, rechecks both leaf inodes and verifies the
 original trial report. The campaign records a returned worker status before
 releasing either socket, its temporary staging or its admission. A worker

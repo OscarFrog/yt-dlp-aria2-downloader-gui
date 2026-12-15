@@ -506,6 +506,24 @@ class IsolatedCampaignTests(unittest.TestCase):
 
     def test_isolated_worker_releases_preserve_its_status_and_ordered_failures(self):
         opts = SimpleNamespace(watch_diagnostics=False, observer_diagnostics=False, observer_identity_diagnostics=False)
+        builder = load_module('trial_build', PROJECT / 'tests/observer_build.py')
+        binary = builder.observer_binary()
+        original = hashlib.sha256(binary.read_bytes()).digest()
+
+        def truncate(source, target):
+            target.write(source.read(1))
+
+        with (tempfile.TemporaryDirectory() as temporary, ExitStack() as trial,
+              (Path(temporary) / 'members').open('wb') as member,
+              mock.patch.object(CHECK.shutil, 'copyfileobj', side_effect=truncate) as transfer,
+              mock.patch.object(CHECK.subprocess, 'run') as launch):
+            with self.assertRaisesRegex(ValueError, '^Incomplete private observer copy$'):
+                CHECK.isolated_trial('success', member, Path(temporary) / 'output', [], 'a' * 32,
+                                     lambda resource, phase: trial.enter_context(resource))
+            transfer.assert_called_once()
+            launch.assert_not_called()
+            self.assertFalse(member.closed)
+
         cases = ((37, ('receiver',)), (0, ('staging',)), ('refused', ('staging',)),
                  ('refused', ('receiver', 'sender', 'staging', 'admission')),
                  (37, ('receiver', 'sender', 'staging', 'admission')))
@@ -513,6 +531,7 @@ class IsolatedCampaignTests(unittest.TestCase):
             with self.subTest(result=result, faults=faults), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 events = []
+                copies = []
                 real_temp, real_pair = tempfile.TemporaryDirectory, socket.socketpair
 
                 class Resource:
@@ -542,6 +561,15 @@ class IsolatedCampaignTests(unittest.TestCase):
 
                 def worker(command, *, stdin, timeout):
                     self.assertEqual((command[0], timeout), ('/usr/bin/bwrap', 300))
+                    mount = command.index('/tmp')
+                    self.assertEqual(command[mount - 2], '--bind')
+                    fixtures = Path(command[mount - 1])
+                    staged = fixtures / binary.relative_to('/tmp')
+                    if staged.is_file():
+                        contents = set(fixtures.rglob('*'))
+                        expected_paths = {staged, *staged.parents[:3]}
+                        copies.append((staged.is_symlink(), staged.samefile(binary), staged.stat().st_mode & 0o7777,
+                                       hashlib.sha256(staged.read_bytes()).digest(), contents == expected_paths))
                     data, received, flags, _ = socket.recv_fds(stdin, 1024, 1)
                     with ExitStack() as release:
                         for fd in received:
@@ -566,6 +594,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                     self.assertEqual(CHECK.isolated_campaign(opts, ExitStack(), root), 1)
                 summary = json.loads((root / 'summary.json').read_bytes())
                 trial = summary['trials'][0]
+                self.assertEqual(copies, [(False, False, 0o700, original, True)], 'private observer copy')
                 self.assertEqual(events, ['worker', 'receiver', 'sender', 'staging', 'admission'])
                 self.assertFalse(any(root.glob('zenity-worker-*')))
                 evidence.assert_not_called()

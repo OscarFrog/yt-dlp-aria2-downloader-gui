@@ -1654,6 +1654,26 @@ def trial_resource(resource, phase, record_failure):
                     raise
 
 
+def stage_trial_observer(fixtures):
+    """Seed the worker's private /tmp with only the checked executable, never a shared inode."""
+    builder = load_module('trial_observer_build', 'observer_build.py')
+    binary = builder.observer_binary()
+    require(binary.resolve(strict=True) == binary, 'Unexpected observer cache link')
+    relative = binary.relative_to('/tmp')
+    parent = fixtures
+    for name in relative.parts[:-1]:
+        parent = parent / name
+        parent.mkdir(mode=0o700)
+    target = parent / binary.name
+    with binary.open('rb') as source, target.open('xb+') as staged:
+        shutil.copyfileobj(source, staged)
+        source.seek(0)
+        staged.seek(0)
+        require(hashlib.file_digest(source, 'sha256').digest() == hashlib.file_digest(staged, 'sha256').digest(),
+                'Incomplete private observer copy')
+        os.fchmod(staged.fileno(), 0o700)
+
+
 def isolated_trial(label, admission, output, options, campaign, acquire, *, channel=None):
     # The outer namespace already owns its display endpoint, filtered environment
     # and read-only candidate. Shadow all writable fixture roots for each trial.
@@ -1663,6 +1683,7 @@ def isolated_trial(label, admission, output, options, campaign, acquire, *, chan
     work.mkdir(mode=0o700)
     for name in ('home', 'config', 'state', 'data', 'cache', 'runtime', 'fixtures', 'var-tmp', 'record'):
         (work / name).mkdir(mode=0o700)
+    stage_trial_observer(work / 'fixtures')
     output.mkdir(mode=0o700)
     command = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--as-pid-1',
                '--new-session', '--die-with-parent', '--cap-drop', 'ALL', '--dev-bind', '/', '/',
