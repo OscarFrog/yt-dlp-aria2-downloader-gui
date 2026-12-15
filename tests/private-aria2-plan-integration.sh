@@ -2170,6 +2170,53 @@ def publish_result(arguments):
     return status, stdout.getvalue(), stderr.getvalue()
 
 
+def check_fifo_substitution(command):
+    source, output, arguments = prepare("fifo-" + command)
+    if command == "check-space":
+        source.write_bytes(b'{"requested_downloads":[{"filesize":3}]}')
+    source.chmod(0o600)
+    original = source.with_name("original")
+    opened = []
+
+    def replace_before_open(name, flags, *values, **options):
+        if name != source.name:
+            return real_open(name, flags, *values, **options)
+        assert not opened and os.path.samestat(os.fstat(options["dir_fd"]), source.parent.stat())
+        source.rename(original)
+        os.mkfifo(source, 0o600)
+        # Fail before a regressed reader could wait indefinitely for a writer.
+        if not flags & os.O_NONBLOCK:
+            raise AssertionError(f"{command} would block opening the substituted FIFO")
+        descriptor = real_open(name, flags, *values, **options)
+        opened.append(descriptor)
+        return descriptor
+
+    with patch.object(module.os, "open", replace_before_open):
+        if command == "publish-media":
+            status, stdout, stderr = publish_result(arguments)
+            reason = "[PUB_REFUSED] publication source must be nonempty media owned by the current user"
+        else:
+            out, err = io.StringIO(), io.StringIO()
+            argv = [sys.argv[1], command, "--plan", str(source), "--output-dir", str(output)]
+            with patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+                status = module.main()
+            stdout, stderr = out.getvalue(), err.getvalue()
+            reason = "[PLAN_INVALID] yt-dlp plan changed or is not private"
+    assert len(opened) == 1 and status == 65 and not stdout and reason in stderr
+    assert source.name not in stderr and source.is_fifo() and not list(output.iterdir())
+    assert identity(original) == arguments.source_identity
+    try:
+        os.fstat(opened[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError(f"{command} leaked the FIFO descriptor")
+
+
+for operation in ("check-space", "publish-media"):
+    check_fifo_substitution(operation)
+
+
 def guarded_case(name):
     source, output, arguments = prepare(name)
     unrelated = output / "existing user file"

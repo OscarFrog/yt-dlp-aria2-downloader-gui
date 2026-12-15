@@ -839,6 +839,10 @@ ext2/3/4/XFS/Btrfs/ZFS allowlist; metadata also permit tmpfs. Filesystem identit
 is checked on opened descriptors, not inferred from HOME/TMPDIR or a `cifs`
 name alone. The disk-space estimate is three times known component bytes plus
 64 MiB; unknown sizes and later ENOSPC remain explicit runtime limitations.
+The planner opens private JSON inputs and local media sources with
+`O_NONBLOCK` so a substituted FIFO cannot stall the open waiting for a writer.
+It checks the open descriptor for a regular file before reading any bytes.
+This does not bound ordinary disk I/O.
 Cleanup requires a child name under a verified physical parent. It rejects
 a filesystem root or a final `..` before opening the parent. It then
 authenticates the live session's workspace identity and snapshots its tree;

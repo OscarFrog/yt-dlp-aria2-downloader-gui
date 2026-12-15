@@ -4121,6 +4121,11 @@ That scenario also checks the exact filesystem bytes and final LF from
 `publish-media` under lossy ASCII. Direct its result to `/dev/full` after
 a real local copy and require 70, `PUB_UNCERTAIN`, stage `result-record`
 and ENOSPC. Check both file contents and preserve the original source.
+In the private roots and publication scenario, replace a valid plan and a
+local media source with writerless FIFOs at their respective opens. Guard
+against a blocking open before entering the kernel. Require a real open in
+each case, descriptor closure, status 65 with the specific refusal, empty
+stdout, an untouched destination and preservation of both original inodes.
 In the copy-phase check, distinguish the staged media descriptor from
 the result stream. Force a one-byte initial result write and require
 the remaining bytes exactly once after the complete file appears.

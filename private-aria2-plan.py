@@ -573,7 +573,7 @@ def read_json(path: Path, label: str) -> object:
         with directory_descriptor(path.parent, trusted_chain=True) as parent_fd:
             require_local_filesystem(parent_fd)
             descriptor = os.open(
-                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent_fd
             )
             with release_private_resource("Private JSON descriptor close", partial(os.close, descriptor)):
                 # The descriptor remains owned even if stream construction fails.
@@ -1799,7 +1799,7 @@ def publish_media(args: argparse.Namespace) -> int:
                     raise DestinationExistsError("final media destination already exists")
                 stage = "source-open"
                 source_fd = os.open(
-                    source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                     dir_fd=source_dir_fd,
                 )
                 source_error = None
