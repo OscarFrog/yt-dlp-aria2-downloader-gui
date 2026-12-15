@@ -3662,7 +3662,17 @@ Each scenario records source/environment identity, mapped-window and monotonic
 event evidence, dialog responses, GUI status, output assertions, privacy
 observations and attributed process topology. Captures contain only owned
 fixture windows in PPM format, with dimensions and SHA-256 identity; uniform
-images are rejected. Dialog classification combines the application's dialog
+images are rejected. For the first autonomous dialog frame, a completely
+read but uniform image may precede GTK's first paint. Discard that image
+and check the same unique mapped window within the original 15-second
+readiness budget, including the time to read the frame. The adapter binds
+the progress capture and dialog action to that admitted window ID.
+The first distinct frame records any discarded count in
+`initial_uniform_frames`. A changed or ambiguous window, an X11 error or
+an expired wait fails the trial. No action or later capture is retried.
+Dialog adapter failures retain a bounded phase and category without exception
+text. Check this event before attributing an early exit to a missed signal.
+Dialog classification combines the application's dialog
 arguments with the real response and actual output state. Progress records
 identify the monitor's values and capture the painted real dialog; only the
 explicit post-publication 100% barrier withholds a value from that dialog.

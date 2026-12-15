@@ -2249,7 +2249,9 @@ class AdapterFailureTests(unittest.TestCase):
                             journal.assert_called_once_with(str(self.record), event='dialog-signal',
                                                             signal=signal.SIGTERM, **fields)
                         else:
-                            journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue', **fields)
+                            journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue',
+                                                            adapter_phase='display-open', adapter_category='OSError',
+                                                            **fields)
                     if route == 'dialog-signal' and not journal_fails:
                         self.assertEqual(result, 143)
                     else:
@@ -2258,6 +2260,127 @@ class AdapterFailureTests(unittest.TestCase):
                         notes = (['Could not record the private graphical adapter failure']
                                  if route != 'dialog-signal' and journal_fails else [])
                         self.assertEqual(getattr(observed_error, '__notes__', []), notes)
+
+    def test_initial_paint_must_belong_to_one_mapped_window(self):
+        title = 'qualification:new-download:error'
+        for outcome in ('painted', 'uniform', 'replaced', 'ambiguous', 'x-error'):
+            with self.subTest(outcome=outcome):
+                self.record.unlink(missing_ok=True)
+                child = SimpleNamespace(returncode=1, poll=mock.Mock(return_value=1),
+                                        communicate=mock.Mock(return_value=(b'', None)),
+                                        stdin=None, stdout=io.BytesIO())
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.display = 11
+                display.wait_window = mock.Mock(return_value=17)
+                display.action, display.close = mock.Mock(), mock.Mock()
+                first = [dict(title=title, window=17)]
+                other = [dict(title=title, window=18)]
+                later = {'replaced': other, 'ambiguous': first + other}.get(outcome, first)
+                display.mapped_windows = mock.Mock(side_effect=[first, later])
+                display.x = mock.Mock(spec_set=['XGetWindowAttributes', 'XGetImage', 'XGetPixel', 'XDestroyImage'])
+                image = ctypes.pointer(ADAPTER.Image(red_mask=0xff0000, green_mask=0xff00, blue_mask=0xff))
+                display.x.XGetImage.return_value = image
+                display.x.XGetPixel.side_effect = [0, 0, 0, 0xff0000]
+                fault = RuntimeError('private display diagnostic')
+                display.synchronize = mock.Mock(side_effect=fault if outcome == 'x-error' else None)
+
+                def dimensions(handle, window, pointer):
+                    self.assertEqual((handle, window), (11, 17))
+                    pointer._obj.width, pointer._obj.height = 2, 1
+                    return 1
+
+                display.x.XGetWindowAttributes.side_effect = dimensions
+                clock = [21.0]
+
+                def advance(delay):
+                    clock[0] += 15 if outcome == 'uniform' else delay
+
+                with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child) as launch,
+                      mock.patch.object(ADAPTER.time, 'monotonic', side_effect=lambda: clock[0]),
+                      mock.patch.object(ADAPTER.time, 'sleep', side_effect=advance) as pause,
+                      mock.patch.object(ADAPTER.sys, 'stdout', SimpleNamespace(buffer=io.BytesIO()))):
+                    if outcome == 'painted':
+                        self.assertEqual(ADAPTER.autonomous_dialog(['--error']), 1)
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            ADAPTER.autonomous_dialog(['--error'])
+                launch.assert_called_once()
+                display.close.assert_called_once_with()
+                self.assertTrue(child.stdout.closed)
+                self.assertEqual(display.x.XDestroyImage.call_args_list,
+                                 [mock.call(image)] * (2 if outcome == 'painted' else 1))
+                if outcome == 'painted':
+                    mapped, terminal = self.events()
+                    self.assertEqual((mapped['event'], mapped['window'], mapped['initial_uniform_frames']),
+                                     ('window-mapped', 17, 1))
+                    pixels = b'P6\n2 1\n255\n' + bytes((0, 0, 0, 255, 0, 0))
+                    self.assertEqual((self.root / mapped['screenshot']).read_bytes(), pixels)
+                    self.assertEqual(mapped['screenshot_sha256'], hashlib.sha256(pixels).hexdigest())
+                    self.assertEqual(terminal['status'], 1)
+                    display.action.assert_called_once_with(title, 'window-close', str(self.record),
+                                                           extra_buttons=0, expected_window=17)
+                    child.communicate.assert_called_once_with(timeout=10)
+                else:
+                    failure, = self.events()
+                    self.assertEqual((failure['event'], failure['adapter_phase']),
+                                     ('adapter-failed-before-rescue', 'first-paint'))
+                    self.assertEqual(failure['adapter_category'],
+                                     'UnpaintedWindow' if outcome == 'uniform' else 'RuntimeError')
+                    self.assertNotIn('private display diagnostic', self.record.read_text())
+                    if outcome == 'x-error':
+                        self.assertIs(caught.exception, fault)
+                        pause.assert_not_called()
+                    elif outcome == 'uniform':
+                        self.assertIsInstance(caught.exception, ADAPTER.UnpaintedWindow)
+                    else:
+                        self.assertIn('window identity', str(caught.exception))
+                    display.action.assert_not_called()
+                    child.communicate.assert_not_called()
+
+    def test_first_frame_deadline_and_identity_hold_through_input(self):
+        title = 'qualification:new-download:error'
+        for fault in ('map', 'frame', 'before-action'):
+            with self.subTest(fault=fault):
+                self.record.unlink(missing_ok=True)
+                now = [30.0]
+                child = SimpleNamespace(returncode=1, poll=mock.Mock(return_value=1),
+                                        communicate=mock.Mock(return_value=(b'', None)),
+                                        stdin=None, stdout=io.BytesIO())
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.close, display.x = mock.Mock(), mock.Mock()
+                display.display, display.synchronize = 11, mock.Mock()
+                display.x.XInternAtom.return_value = 1
+                display.mapped_windows = mock.Mock(return_value=[dict(title=title, window=18)])
+
+                def map_dialog(_title):
+                    now[0] += 15 if fault == 'map' else 14.99
+                    return 17
+
+                def paint(_title, _record, *, expected_window):
+                    self.assertEqual(expected_window, 17)
+                    if fault == 'frame':
+                        now[0] += .11
+                    return dict(window=17, real_window=True)
+
+                display.wait_window = mock.Mock(side_effect=map_dialog)
+                display.capture = mock.Mock(side_effect=paint)
+                with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      mock.patch.object(ADAPTER.time, 'monotonic', side_effect=lambda: now[0])):
+                    if fault == 'before-action':
+                        with self.assertRaisesRegex(AssertionError, 'changed before input'):
+                            ADAPTER.autonomous_dialog(['--error'])
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'first paint'):
+                            ADAPTER.autonomous_dialog(['--error'])
+                display.wait_window.assert_called_once_with(title)
+                self.assertEqual(display.capture.call_count, int(fault != 'map'))
+                self.assertEqual(display.mapped_windows.call_count, int(fault == 'before-action'))
+                self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                self.assertFalse(any(row['event'] == 'input-action' for row in self.events()))
+                display.x.XSendEvent.assert_not_called()
+                child.communicate.assert_not_called()
 
     def test_capture_disposes_only_the_image_allocated_before_xsync_failed(self):
         for allocated in (True, False):
@@ -2576,7 +2699,9 @@ class Display:
                 raise RuntimeError('child readiness timeout')
             time.sleep(.01)
         return 123
-    def capture(self, _title, _record):
+    def capture(self, _title, _record, *, expected_window=None):
+        if expected_window != 123:
+            raise RuntimeError('unbound first capture')
         return {'window':123, 'real_window':True}
     def close(self):
         pass

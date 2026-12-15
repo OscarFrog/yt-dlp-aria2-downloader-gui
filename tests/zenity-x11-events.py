@@ -28,6 +28,9 @@ import traceback
 from urllib.parse import unquote, urlsplit
 
 
+WINDOW_READY_SECONDS = 15
+
+
 def read_display_number(read_fd):
     # Xwayland can write the digits and newline separately. Keep
     # the reader open until the complete displayfd reply arrives.
@@ -165,6 +168,10 @@ class XErrorEvent(c.Structure):
                 ('request_code', c.c_ubyte), ('minor_code', c.c_ubyte)]
 
 
+class UnpaintedWindow(RuntimeError):
+    """A complete X11 image with no distinguishable pixels."""
+
+
 class WindowReadError(RuntimeError):
     """Xlib reported an unsuccessful per-window reply."""
 
@@ -244,7 +251,7 @@ class Display:
             raise RuntimeError('X11 request failed')
 
     def wait_window(self, title):
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + WINDOW_READY_SECONDS
         while time.monotonic() < deadline:
             matches = [row['window'] for row in self.mapped_windows() if row['title'] == title]
             if len(matches) > 1:
@@ -371,9 +378,15 @@ class Display:
                 self.x.XFree(value)
         return None
 
-    def capture(self, title, record):
+    def capture(self, title, record, *, expected_window=None):
         """Retain pixels from a known fixture window, never the desktop root."""
-        window = self.wait_window(title)
+        if expected_window is None:
+            window = self.wait_window(title)
+        else:
+            windows = [row['window'] for row in self.mapped_windows() if row['title'] == title]
+            if windows != [expected_window]:
+                raise RuntimeError('Dialog window identity changed')
+            window = expected_window
         attrs = Attributes()
         if not self.x.XGetWindowAttributes(self.display, window, c.byref(attrs)):
             raise RuntimeError('Cannot inspect the qualification window')
@@ -398,7 +411,7 @@ class Display:
                                   for mask, shift, maximum in zip(masks, shifts, maxima))
             first_pixel = pixels[:3]
             if all(pixels[index:index + 3] == first_pixel for index in range(0, len(pixels), 3)):
-                raise RuntimeError('Qualification window rendered no distinguishable pixels')
+                raise UnpaintedWindow('Qualification window rendered no distinguishable pixels')
             data = f'P6\n{attrs.width} {attrs.height}\n255\n'.encode() + pixels
             name = f'window-{window}-{time.monotonic_ns()}.ppm'
             with (Path(record).parent / name).open('xb') as output:
@@ -801,6 +814,30 @@ def stop_adapter_child(process):
             process.wait(timeout=10)
 
 
+def first_dialog_frame(display, title, record, window, deadline):
+    """Only uniform initial images can wait within the original mapping budget."""
+    uniform = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Dialog first paint deadline expired')
+        try:
+            frame = display.capture(title, record, expected_window=window)
+        except UnpaintedWindow:
+            uniform += 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(.02, remaining))
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Dialog first paint deadline expired')
+            if uniform:
+                frame['initial_uniform_frames'] = uniform
+            return frame
+
+
 def autonomous_dialog(args):
     with ExitStack() as cleanup:
         return drive_autonomous_dialog(args, cleanup)
@@ -851,6 +888,7 @@ def drive_autonomous_dialog(args, cleanup):
             process.wait(timeout=10)
         raise DialogSignal(number)
 
+    phase = 'dialog-start'
     try:
         if classification == 'success':
             expected = Path(os.environ['FIXTURE_EXPECTED_FINAL'])
@@ -877,13 +915,17 @@ def drive_autonomous_dialog(args, cleanup):
         cleanup.enter_context(startup_cleanup(lambda: stop_adapter_child(process), 'dialog child'))
         for number in watched_signals:
             old_handlers[number] = signal.signal(number, forward_signal)
+        phase = 'display-open'
         display = Display()
         cleanup.enter_context(startup_cleanup(display.close, 'dedicated adapter display'))
-        display.wait_window(title)
-        # A mapped window can precede GTK's first paint. This bounded readiness
-        # pause does not retry an action or extend its ten-second result budget.
-        time.sleep(.1)
-        record_event(record, event='window-mapped', **common, **display.capture(title, record))
+        phase = 'window-map'
+        deadline = time.monotonic() + WINDOW_READY_SECONDS
+        window = display.wait_window(title)
+        phase = 'first-paint'
+        frame = first_dialog_frame(display, title, record, window, deadline)
+        phase = 'map-receipt'
+        record_event(record, event='window-mapped', **common, **frame)
+        phase = 'dialog-events'
         if kind == 'progress':
             pending = b''
             captured_progress = False
@@ -935,8 +977,10 @@ def drive_autonomous_dialog(args, cleanup):
                         record_event(record, event='progress-value', value=value, **common)
                         if 5 <= value < 100 and not captured_progress:
                             time.sleep(.05)
+                            phase = 'progress-paint'
                             record_event(record, event='progress-rendered', value=value,
-                                         **common, **display.capture(title, record))
+                                         **common, **display.capture(title, record, expected_window=window))
+                            phase = 'dialog-events'
                             captured_progress = True
             output = process.stdout.read()
             selected = None
@@ -949,7 +993,7 @@ def drive_autonomous_dialog(args, cleanup):
             selected = ('new-download' if scenario == 'new-download' and classification == 'success'
                         else 'open-folder' if scenario == 'open-folder' and classification == 'success'
                         else 'cancel' if kind == 'entry' else 'window-close')
-            display.action(title, selected, record,
+            display.action(title, selected, record, expected_window=window,
                            extra_buttons=sum(arg.startswith('--extra-button=') for arg in args))
             output, _ = process.communicate(timeout=10)
             if selected == 'new-download':
@@ -967,7 +1011,10 @@ def drive_autonomous_dialog(args, cleanup):
         record_event(record, event='dialog-signal', signal=stopped.number, **common)
         return 128 + stopped.number
     except BaseException as first:
-        record_adapter_failure(record, first, **common)
+        categories = (UnpaintedWindow, WindowChanged, WindowReadError, RuntimeError,
+                      AssertionError, TimeoutError, OSError, subprocess.TimeoutExpired)
+        category = next((cls.__name__ for cls in categories if isinstance(first, cls)), 'other')
+        record_adapter_failure(record, first, adapter_phase=phase, adapter_category=category, **common)
         raise
 
 
