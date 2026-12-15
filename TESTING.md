@@ -4087,7 +4087,11 @@ independent families, transient write-probe failure and recovery. Checkpoint
 controls cover the other registry's active/ambiguous record, passive ownership,
 partial activation and nonce-bound cleanup. ENOSPC is injected at the probe;
 the actual disk is never filled. A failed or unreadable registry must not become
-a new coordination namespace. Cancellation retains both sets of descriptors
+a new coordination namespace. During save, pair a missing root or corrupt JSON
+with an ambiguous entry in the remaining owner's inventory. Check the original
+ENOENT or JSON decoding cause, the collision note, the untouched checkpoints
+and the preserved symlink.
+Cancellation retains both sets of descriptors
 until consumers are confirmed stopped.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`

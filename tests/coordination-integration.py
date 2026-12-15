@@ -2258,6 +2258,44 @@ exit 7
                                for path in self.registries}
         primary = next(path for path in self.checkpoints() if path.is_relative_to(self.registries[0]))
         primary_before = snapshot(primary)
+        # A second failure must neither replace the first nor erase its
+        # original cause. The collision note proves the other root was tried.
+        spec = importlib.util.spec_from_file_location('checkpoint_save_plan', HELPER)
+        assert spec is not None and spec.loader is not None
+        plan = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plan)
+        missing = self.root / 'missing-registry'
+        args = SimpleNamespace(action='save', state=str(owner['state_path']),
+                               registry=[str(missing), str(self.registries[1])])
+        before = {path: snapshot(path) for path in self.checkpoints()}
+        ambiguous = self.output / 'same-media.mp4.part'
+        ambiguous.symlink_to('absent')
+        try:
+            with self.assertRaises(FileNotFoundError) as caught:
+                plan.resource_state(args)
+            self.assertEqual(caught.exception.errno, errno.ENOENT)
+            self.assertEqual(caught.exception.filename, missing.name)
+            self.assertIsNone(caught.exception.__cause__)
+            note = 'Further checkpoint failure (DESTINATION_EXISTS).'
+            self.assertIn(note, getattr(caught.exception, '__notes__', ()))
+            damaged = self.root / 'damaged-registry'
+            damaged.mkdir(mode=0o700)
+            invalid = plan.resource_registry(damaged, owner['state']) / primary.name
+            with invalid.open('xb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(b'{')
+            invalid_before = snapshot(invalid)
+            args.registry[0] = str(damaged)
+            with self.assertRaisesRegex(plan.PlanError, 'unable to read valid JSON from resource ownership') as bad:
+                plan.resource_state(args)
+            self.assertIsInstance(bad.exception.__cause__, json.JSONDecodeError)
+            self.assertIs(bad.exception.__context__, bad.exception.__cause__)
+            self.assertIn(note, getattr(bad.exception, '__notes__', ()))
+            self.assertEqual(snapshot(invalid), invalid_before)
+            self.assertEqual(ambiguous.readlink(), Path('absent'))
+            self.assertEqual({path: snapshot(path) for path in self.checkpoints()}, before)
+        finally:
+            ambiguous.unlink()
         failed_save = self.helper('resource-state', '--state', str(owner['state_path']), '--action', 'save',
                                   '--registry', str(self.registries[0]), '--registry', str(self.registries[1]),
                                   expected=70, save='primary')

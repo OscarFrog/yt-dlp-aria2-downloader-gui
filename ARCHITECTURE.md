@@ -412,7 +412,10 @@ handle contradicts the path. Admission activates both
 registries with the same transaction nonce before any media command launches.
 Partial activation grants no transfer authority. Cleanup attempts each registry,
 making passive only its own active nonce after confirmed consumer shutdown;
-a failure remains a nonzero helper result even if another copy is saved. As with
+a failure remains a nonzero helper result even if another copy is saved. A
+failure opening or reading a registry determines the save diagnostic even if
+the shared inventory or a later write also fails. A note on the first failure
+identifies that secondary error without replacing the original cause. As with
 other cleanup failures, the engine warns and preserves its original exit status.
 No active or ambiguous historical record is moved or silently adopted. This coordinates
 new/old engines while their locks exist and leaves active records in both roots

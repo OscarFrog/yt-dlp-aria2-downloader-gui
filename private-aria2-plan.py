@@ -1357,10 +1357,28 @@ def resource_state(args: argparse.Namespace) -> int:
             # it still makes the overall save fail, never an apparent success.
             if failure is None:
                 failure = exc
-    if not registries:
-        if failure is not None:
-            raise failure
-        return 0
+    if registries:
+        try:
+            checkpoint_resources(args, state_path, state, registries)
+        except (OSError, PlanError) as later:
+            if failure is None:
+                raise
+            # Do not replace the first failure's original cause or context.
+            # Record only a controlled identifier, never the path or payload.
+            reason = (f'errno {diagnostic_errno(later.errno)}' if isinstance(later, OSError)
+                      else later.diagnostic_id)
+            failure.add_note(f'Further checkpoint failure ({reason}).')
+    if failure is not None:
+        raise failure
+    return 0
+
+
+def checkpoint_resources(
+    args: argparse.Namespace, state_path: Path, state: dict,
+    registries: list[tuple[Path, Path]],
+) -> None:
+    """Make one decision for all admitted roots, retaining the first failed write."""
+    failure = None
     # Keep this authenticated inode alive until checkpoint publication. Closing
     # the observation FD before the decision would permit inode recycling
     # between the generation proof and the pathname-based resource snapshot.
@@ -1479,7 +1497,6 @@ def resource_state(args: argparse.Namespace) -> int:
                     failure = exc
         if failure is not None:
             raise failure
-        return 0
 
 
 def owned_native_input(path: Path, ownership: str | None) -> bool:
