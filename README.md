@@ -229,6 +229,8 @@ For audio selected as **Undetermined language**, the MKV may omit the language t
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
+If FFmpeg drops repeated cues with identical timing during the subtitle check, the downloader stops
+before transferring audio or video. Choose another subtitle track or **No subtitles**.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.
 

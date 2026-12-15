@@ -1072,8 +1072,9 @@ basic text markup, NOTE, unused STYLE/REGION and overlapping cues. Original
 settings remain in the private reference. Standard UTF-8 SRT deliberately drops
 positioning; active CSS, regions, ruby/karaoke or an unsupported clock change
 cause a controlled refusal. Only proven repetitions across neighbouring raw
-HLS fragments are deduplicated. Timestamps map onto the common 90 kHz clock
-once; the native merged VTT is compared with this independent reference rather
+HLS fragments are deduplicated. Compare both endpoints on the common 90 kHz
+clock before rounding to SubRip milliseconds. Timestamps are mapped once.
+The native merged VTT is compared with this independent reference rather
 than trusted as a cue-count oracle. No rounded EXTINF accumulation or
 first-cue rebasing occurs. SubRip millisecond quantization rounds mapped ticks
 to the nearest millisecond. Ambiguous clock resets without a shared anchor
@@ -1082,8 +1083,12 @@ are refused.
 A small STYLE/REGION conversion fixture probes the installed FFmpeg's actual
 output. A decoder that cannot preserve the fixture uses the bounded controlled
 SRT writer. A capable decoder's real conversion is checked against the source
-reference; successful exit alone is never sufficient. Truly empty selected
-sources have a distinct error. Original VTT, fragments, generated SRT and cue
+reference. When several cues share both text and millisecond endpoints, a
+local FFmpeg stream copy also checks the prepared SRT before the audio or
+video transfer. Its demuxer can silently drop a repeated packet even with a
+successful exit. The independent final MKV check still compares every cue.
+Truly empty selected sources have a distinct error.
+Original VTT, fragments, generated SRT and cue
 references remain in the private metadata session until the normal cleanup.
 This data policy follows the [WebVTT specification](https://www.w3.org/TR/webvtt1/)
 and the timestamp-map boundary in [HLS section 3.5](https://www.rfc-editor.org/rfc/rfc8216#section-3.5).
