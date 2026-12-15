@@ -900,6 +900,7 @@ the fallback must never offer the raw live log.
 | Direct-transfer manifest | `build` / `commit` | JSON version `2`, six top-level fields described below; no v1 compatibility. Unknown keys are ignored, not a strict closed-key schema |
 | aria2 input | `build` / aria2c | aria2's line format: one URL followed by indented `out=...` and allowed `header=...` options per item. Contains sensitive replay data; it is not the manifest and never belongs on a shared destination |
 | Build / commit summaries | Helper stdout / discarded by engine | One LF-terminated `transfer_count=N` / `published_count=N` line respectively. The engine redirects these summaries to `/dev/null`; success is established by exit status and subsequent validation |
+| Published media path | `publish-media` / engine | Filesystem bytes followed by a single LF. A failed result write returns 70 with `PUB_UNCERTAIN` at `result-record`. The destination can already exist. Preserve the local source and inspect the destination before retrying. |
 | Native final preflight | `check-native-final` / engine | One absolute yt-dlp output template plus LF, frozen basename with literal-template escaping; dynamic video extension, literal validated audio extension paired with the final format selector. Used as the last output option; nonzero status aborts before native download |
 
 The manifest producer emits `version` (integer 2), `output_dir` and

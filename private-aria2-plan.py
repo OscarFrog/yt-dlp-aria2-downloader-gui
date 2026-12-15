@@ -133,6 +133,7 @@ PUBLICATION_OPERATIONS = {
     "rename": "publishing the final name atomically",
     "link": "publishing the final name with an atomic hard link",
     "confirmation": "confirming the published result",
+    "result-record": "reporting the published path",
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
 }
@@ -401,7 +402,7 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
 
 
 def write_path_records(paths: Sequence[Path | str]) -> None:
-    """Deliver admitted roots and templates to Bash independently of text I/O settings."""
+    """Deliver checked filesystem paths to Bash independently of text I/O settings."""
     if sys.stdout is None:
         raise OSError(errno.EBADF, "path output is unavailable")
     descriptor = sys.stdout.fileno()
@@ -1932,7 +1933,13 @@ def publish_media(args: argparse.Namespace) -> int:
         for number, previous in previous_handlers.items():
             signal.signal(number, previous)
     checkpoint()
-    print(output / source.name)
+    # The final name already exists. Never report a different path after
+    # lossy stdout conversion, or acknowledge a failed result record.
+    stage = "result-record"
+    try:
+        write_path_records([output / source.name])
+    except OSError as exc:
+        raise publication_error(exc)
     return 0
 
 

@@ -4113,6 +4113,13 @@ an empty private workspace. A failing helper retains its own HLS status.
 The valid control checks both output arguments in the final transfer.
 The resource resume scenario verifies the exact non-ASCII template bytes
 with and without ownership under `ascii:ignore` and `utf-16` stdout settings.
+That scenario also checks the exact filesystem bytes and final LF from
+`publish-media` under lossy ASCII. Direct its result to `/dev/full` after
+a real local copy and require 70, `PUB_UNCERTAIN`, stage `result-record`
+and ENOSPC. Check both file contents and preserve the original source.
+In the copy-phase check, distinguish the staged media descriptor from
+the result stream. Force a one-byte initial result write and require
+the remaining bytes exactly once after the complete file appears.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting

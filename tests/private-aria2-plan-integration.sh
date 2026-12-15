@@ -1933,10 +1933,19 @@ else:
 source, output, args = prepare("copy-phases")
 real_write = module.os.write
 seen_copy = False
+result_path = output / source.name
+record = os.fsencode(result_path) + b"\n"
+record_writes = []
 
 
 def inspect_copy(descriptor, data):
     global seen_copy
+    if descriptor == receipt.fileno():
+        assert seen_copy and result_path.read_bytes() == source.read_bytes()
+        assert data == record[sum(record_writes):]
+        count = real_write(descriptor, data if record_writes else data[:1])
+        record_writes.append(count)
+        return count
     seen_copy = True
     assert source.exists() and not (output / source.name).exists()
     assert len(list(output.iterdir())) == 1
@@ -1944,8 +1953,11 @@ def inspect_copy(descriptor, data):
     return real_write(descriptor, data)
 
 
-with patch.object(module.os, "write", inspect_copy):
+with tempfile.TemporaryFile() as receipt, redirect_stdout(receipt), patch.object(module.os, "write", inspect_copy):
     assert module.publish_media(args) == 0
+    assert record_writes[0] == 1 and len(record_writes) >= 2
+    receipt.seek(0)
+    assert receipt.read() == record
 assert seen_copy and source.read_bytes() == (output / source.name).read_bytes()
 assert len(list(output.iterdir())) == 1
 
@@ -4565,9 +4577,11 @@ info = assembled.stat()
 publish_arguments = [sys.argv[1], 'publish-media', '--source', str(assembled),
     '--source-identity', f'{info.st_dev}:{info.st_ino}', '--output-dir', str(shared),
     '--output-identity', literal.final_output_identity]
-status, stdout, stderr = publish(publish_arguments)
 final_media = shared / 'ARTE français 日本語.mkv'
-assert status == 0 and stdout == str(final_media) + '\n', (status, stdout, stderr)
+result = subprocess.run([sys.executable, '-B', *publish_arguments], timeout=10,
+                        capture_output=True, env=dict(os.environ, PYTHONIOENCODING='ascii:ignore'))
+assert result.returncode == 0 and result.stderr == b'', (result.returncode, result.stderr)
+assert result.stdout == os.fsencode(final_media) + b'\n', 'publication lost filesystem bytes'
 assert final_media.read_bytes() == source_before[0]
 assert file_snapshot(assembled) == source_before and file_snapshot(witness) == witness_before
 final_before = file_snapshot(final_media)
@@ -4579,6 +4593,20 @@ assert file_snapshot(final_media) == final_before, 'Unicode collision replaced t
 assert file_snapshot(assembled) == source_before and file_snapshot(witness) == witness_before
 assert set(shared.iterdir()) == {final_media, witness}
 assert [path.read_bytes() for path in components] == component_payloads
+no_receipt = root / 'missing receipt'
+no_receipt.mkdir(mode=0o700)
+folder = no_receipt.stat()
+with open('/dev/full', 'wb', buffering=0) as sink:
+    failed = subprocess.run([sys.executable, '-B', *publish_arguments[:-4],
+                             '--output-dir', no_receipt, '--output-identity', f'{folder.st_dev}:{folder.st_ino}'],
+                            stdout=sink, stderr=subprocess.PIPE, timeout=10,
+                            env=dict(os.environ, PYTHONUNBUFFERED='0', PYTHONIOENCODING='utf-8'))
+assert failed.returncode == 70 and b'[PUB_UNCERTAIN]' in failed.stderr, (failed.returncode, failed.stderr)
+assert b'stage=result-record' in failed.stderr and b'errno=28' in failed.stderr
+assert b'A destination result may already exist' in failed.stderr and os.fsencode(assembled.name) not in failed.stderr
+assert list(no_receipt.iterdir()) == [no_receipt / assembled.name]
+assert (no_receipt / assembled.name).read_bytes() == source_before[0]
+assert file_snapshot(assembled) == source_before and file_snapshot(final_media) == final_before
 staging.rmdir()
 
 def check_component_budget(name_limit):
