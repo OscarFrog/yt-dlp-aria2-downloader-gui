@@ -711,6 +711,24 @@ class MediaValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(MEDIA.MediaError, "one independently identified audio"):
                 MEDIA.check_audio_only({"streams": streams})
 
+    def test_nested_accessibility_error_remains_a_private_media_refusal(self) -> None:
+        nested: dict = {"title": "private-sentinel"}
+        for _ in range(15):
+            nested = {"metadata": nested}
+        self.expected["audio"][0]["metadata"] = nested
+        with self.assertRaisesRegex(MEDIA.MediaError, "^Track accessibility metadata is invalid$") as caught:
+            MEDIA.checked_expected(self.expected)
+        self.assertIsInstance(caught.exception.__cause__, MEDIA.track_validator().ArteError)
+        self.assertEqual(str(caught.exception.__cause__), "Track metadata nesting exceeds its limit")
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.json"
+            write_json(probe, {"streams": [{"codec_type": "audio", "disposition": {}, "tags": nested}]})
+            result = subprocess.run([sys.executable, "-IB", str(PROJECT / "private-art-media.py"),
+                                     "check-audio", "--probe", str(probe)], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"Error [MEDIA_VALIDATION]: Track accessibility metadata is invalid.\n")
+
     def test_empty_subtitle_and_extraction_metadata_are_rejected(self) -> None:
         self.probe["packet_evidence"]["2"]["count"] = 0
         with self.assertRaisesRegex(MEDIA.MediaError, "no packets"):

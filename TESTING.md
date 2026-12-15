@@ -2939,6 +2939,9 @@ before the first selection dialog, with a generic public refusal in each case.
 Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. A late audio partial replacement must invalidate resume
 authority. Check stream titles and dispositions on audio-only output as well.
+Excessive metadata nesting in either an expectation or a probe must yield
+a controlled media refusal. Check the original classifier exception internally
+and a single fixed diagnostic with status 65 and empty stdout at the CLI.
 Generic `transcribes-spoken-dialog` does not exclude a full translation.
 Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,

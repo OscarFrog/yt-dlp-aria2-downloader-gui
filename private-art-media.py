@@ -182,7 +182,7 @@ def checked_expected(expected: dict) -> None:
             if type(track.get("default")) is not bool:
                 raise MediaError("Default disposition is invalid")
             allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
-            if track.get("role") not in allowed_roles or track_validator().accessibility_role(track, kind):
+            if track.get("role") not in allowed_roles or excluded_track(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (track["role"] == "forced")):
@@ -203,6 +203,15 @@ def track_validator():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def excluded_track(track: dict, kind: str) -> bool:
+    """Keep the classifier's private exception inside the media error boundary."""
+    module = track_validator()
+    try:
+        return module.accessibility_role(track, kind) is not None
+    except module.ArteError as exc:
+        raise MediaError("Track accessibility metadata is invalid") from exc
 
 
 def validate_provenance(plan: dict, expected: dict) -> None:
@@ -423,7 +432,7 @@ def check_stream_role(stream: dict, kind: str) -> None:
             type(disposition.get(key, 0)) is not int or disposition.get(key, 0) != 0
             for key in ("hearing_impaired", "visual_impaired", "descriptions", "captions")):
         raise MediaError("Output contains an excluded accessibility disposition")
-    if track_validator().accessibility_role(stream, kind):
+    if excluded_track(stream, kind):
         raise MediaError("Output contains excluded accessibility metadata")
 
 
