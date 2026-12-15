@@ -810,18 +810,22 @@ process_has_worker_group_identity() {
     [[ $# == 2 || (-z ${expected_start_time} && $3 == member_start) ]] || return 2
     local observed_start_time=''
     local process_session=''
-    local process_stat=''
+    local -a process_stat=()
     local process_state=''
     local -a process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ &&
         ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${process_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
+    # A member's comm can span lines. Keep the stricter token-only
+    # leader check from process_is_session_group_leader.
+    [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
     # stop_worker runs as a predicate. A failed split can still assign fields.
-    read -r -a process_fields <<<"${process_stat##*) }" || return 1
+    read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_session=${process_fields[3]}
@@ -1231,17 +1235,17 @@ signal_worker_tree() {
     # timeout and timed probes can own another group in this session. A
     # successful main-group signal does not cover them. Each extra target
     # must independently prove the inherited token and unchanged identity.
-    local process_dir process_pid process_stat member_start=''
-    local -a process_fields=()
+    local process_dir process_pid member_start=''
+    local -a process_fields=() process_stat=()
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
         if process_has_worker_group_identity "${process_pid}" '' member_start; then
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat##*) }" || continue
+            read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
             # A second stat may be short or describe a replacement without the token.
             [[ ${process_fields[19]:-} == "${member_start}" && ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
             # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
@@ -1285,9 +1289,9 @@ signal_worker_tree() {
 }
 
 signal_worker_consumers_kill() {
-    local process_dir process_pid process_stat leader_start='' member_start=''
+    local process_dir process_pid leader_start='' member_start=''
     local consumers_alive=false
-    local -a fields=()
+    local -a fields=() process_stat=()
 
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
@@ -1302,15 +1306,22 @@ signal_worker_consumers_kill() {
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
-        process_stat=''
-        if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+            || [[ ${process_stat[0]-} != *$'\n' ]]; then
             [[ ! -d ${process_dir} ]] || consumers_alive=true
             continue
         fi
-        if ! read -r -a fields <<<"${process_stat##*) }" || ((${#fields[@]} <= 3)); then
+        if ! read -r -a fields <<<"${process_stat[0]##*) }" || ((${#fields[@]} < 20)); then
             consumers_alive=true
-        elif [[ ${fields[3]} == "${WORKER_PGID}" && ${fields[0]} != Z && ${fields[0]} != X ]]; then
-            consumers_alive=true
+        elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
+            # A terminal thread-group leader can still share open files
+            # with a live sibling. Missing proof keeps the retirement veto.
+            # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
+            if [[ ${fields[0]} != Z && ${fields[0]} != X ]] \
+                || [[ ! ${fields[19]} =~ ^[1-9][0-9]*$ ]] \
+                || ! process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
+                consumers_alive=true
+            fi
         fi
     done
     [[ ${consumers_alive} == false ]] || return 0
@@ -1322,9 +1333,10 @@ signal_worker_consumers_kill() {
     fi
     # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        if { IFS= read -r process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null; then
-            read -r -a fields <<<"${process_stat##*) }" || return 0
-            ((${#fields[@]} > 3)) || return 0
+        if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
+            && [[ ${process_stat[0]-} == *$'\n' ]]; then
+            read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+            [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
             escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
         fi
     fi

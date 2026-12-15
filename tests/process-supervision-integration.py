@@ -5460,6 +5460,8 @@ esac
                        gui.index('worker_group_is_current() {')]
         identity += gui[gui.index('process_is_direct_child_of() {'):
                        gui.index('worker_group_has_identity_token() {')]
+        identity += gui[gui.index('process_threads_are_quiescent() {'):
+                        gui.index('worker_group_has_live_member() {')]
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
 WORKER_PGID=515151
@@ -5491,6 +5493,9 @@ write_stat() {
 mkdir 900001
 write_stat 12345
 scenario=$2
+if [[ $scenario == multiline ]]; then
+    write_stat 12345 $'part) \nhelper'
+fi
 token=fixture
 [[ $scenario != unmarked ]] || token=other
 printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
@@ -5498,6 +5503,16 @@ if [[ $scenario == veto ]]; then
     # A live consumer without a token cannot be signaled but still bars leader retirement.
     mkdir 900002
     { printf '900002 (user) S 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
+elif [[ $scenario == veto_short ]]; then
+    mkdir 900002
+    printf '900002 (user) S 1 900002 90000\n' >900002/stat
+elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+    mkdir -p 900002/task/900002 900002/task/900003
+    { printf '900002 (user) Z 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
+    cp 900002/stat 900002/task/900002/stat
+    state=S
+    [[ $scenario != retired ]] || state=Z
+    { printf '900003 (child) %s 1 900002 900001' "$state"; printf ' 0%.0s' {1..15}; printf ' 67891\n'; } >900002/task/900003/stat
 fi
 reads=0
 injected=false
@@ -5520,10 +5535,28 @@ read() {
         [[ ${fields[3]} == 515151 ]] || exit 86
         printf 'wrapper split failed\n'
         return 1
-    elif [[ ${*: -1} == process_stat && $scenario != unmarked && $scenario != veto ]] && ((++reads == 2)); then
+    elif [[ ${*: -1} == fields && ${FUNCNAME[1]} == signal_worker_consumers_kill ]]; then
+        if [[ $scenario == veto_short ]]; then
+            [[ ${#fields[@]} == 4 && ${fields[3]} == 90000 ]] || exit 89
+            printf 'short veto\n'
+        elif [[ $scenario == veto_thread || $scenario == retired ]]; then
+            [[ ${fields[0]} == Z && ${fields[19]} == 67890 ]] || exit 90
+            printf 'consumer checked\n'
+        fi
+    fi
+}
+mapfile() {
+    builtin mapfile "$@" || exit 88
+    if [[ ${*: -1} == process_stat && $scenario == wrapper_replaced ]]; then
+        [[ ${process_stat[0]} == *$' 12345\n' ]] || exit 91
+        process_stat[0]=${process_stat[0]%12345*}$'67890\n'
+        printf 'wrapper generation changed\n'
+    elif [[ ${*: -1} == process_stat && $scenario != unmarked && $scenario != veto* && $scenario != retired ]] && ((++reads == 2)); then
         printf 'observed %s\n' "$scenario"
         case $scenario in
-            short) write_stat 12345 $'new\nname' ;;
+            short) printf '900001 (short) S 1 515152 515151\n' >900001/stat ;;
+            no_lf) printf '%s' "${process_stat[0]%$'\n'}" >900001/stat ;;
+            renamed) write_stat 12345 $'new\nname' ;;
             replaced) write_stat 67890; : >900001/environ ;;
         esac
     fi
@@ -5542,13 +5575,15 @@ exit 143
                  ('KILL', 'leader', 'escalate|900001|12345|900001\n'),
                  ('KILL', 'wrapper', 'escalate|900001|12345|515151\n'))
         for action, role, call in cases:
-            scenarios = ['stable', 'short', 'replaced', 'unmarked', 'recheck']
+            scenarios = ['stable', 'short', 'no_lf', 'renamed', 'replaced', 'unmarked', 'recheck']
+            if role == 'member':
+                scenarios.append('multiline')
             if action == 'TERM':
                 scenarios.append('subgroup')
             elif role == 'leader':
-                scenarios.append('veto')
+                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'retired'))
             elif role == 'wrapper':
-                scenarios = ['stable', 'wrapper']
+                scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
             for scenario in scenarios:
                 with (self.subTest(action=action, role=role, scenario=scenario),
                       tempfile.TemporaryDirectory(dir=self.root) as root):
@@ -5558,14 +5593,22 @@ exit 143
                     self.assertEqual(result.stderr, '')
                     observed = 'token read\n'
                     if role == 'wrapper':
-                        observed = '' if scenario == 'stable' else 'wrapper split failed\n'
+                        observed = {'wrapper': 'wrapper split failed\n',
+                                    'wrapper_replaced': 'wrapper generation changed\n'}.get(scenario, '')
                     elif scenario == 'veto':
                         observed = 'partial session\n'
+                    elif scenario == 'veto_short':
+                        observed = 'short veto\n'
+                    elif scenario in ('veto_thread', 'retired'):
+                        observed = 'consumer checked\n' + ('token read\n' if scenario == 'retired' else '')
                     elif scenario != 'unmarked':
                         observed += f'observed {scenario}\n'
                         if scenario in ('recheck', 'subgroup'):
                             observed += 'split failed\n'
-                    delivery = call if scenario == 'stable' else ''
+                    # A token-only group leader still needs an unambiguous name.
+                    deliver = scenario in ('stable', 'multiline', 'retired') or (
+                        scenario == 'renamed' and role == 'member')
+                    delivery = call if deliver else ''
                     self.assertEqual(result.stdout, f'{observed}{delivery}completed\n')
 
     def test_shell_quiescence_rechecks_complete_inventory(self):
