@@ -5561,11 +5561,22 @@ class IncrementalSyntaxTests(unittest.TestCase):
         for spelling, expected in (
                 ("module::checked::<Row>", "checked"),
                 ("confirm_leaf_member::<()>", "confirm_leaf_member"),
+                ("Option::<u8>::map::<u16, _>", "map"),
+                ("Option::<Vec<u8>>::map::<Vec<u16>, _>", "map"),
+                ("Type::<A>::convert::<fn(u8) -> std::option::Option<u8>>", "convert"),
+                ("H::<u8>::été::<u8>", "été"),
                 ("Vec::<T>::new", "new")):
+            with self.subTest(spelling=spelling):
+                raw = spelling.encode("utf-8")
+                site = {"callee": [1, 0, 1, len(raw)]}
+                self.assertEqual(reader.index_labels("rust", [raw], site),
+                                 {spelling, expected, "@indirect"})
+        for spelling in ("Type::<A>::f::<{ 8 >> 1 }>", "f::<T /* > */>", "f::<m::C::<'<'>>",
+                         "Option::<u8>::map::/* explicit parameters */<u16, _>"):
             with self.subTest(spelling=spelling):
                 site = {"callee": [1, 0, 1, len(spelling)]}
                 self.assertEqual(reader.index_labels("rust", [spelling.encode("ascii")], site),
-                                 {spelling, expected, "@indirect"})
+                                 {spelling, "@indirect"})
 
     def test_reader_change_reopens_index_without_reparsing_sources(self):
         """A reader-only edit must invalidate pointers while preserving the original scan."""

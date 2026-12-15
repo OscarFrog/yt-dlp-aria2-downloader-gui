@@ -616,6 +616,10 @@ proofs. Flags describe presence, not order or depth. `direct` means no
 recognized enclosing guard. An earlier return can still prevent entry.
 These hints do not resolve a target, prove execution or close a contract.
 
+For a Rust call such as `Option::<u8>::map::<u16, _>`, look up `map`,
+the full expression and `@indirect`. The reader counts nested type brackets
+from the end and skips function arrows. Complex arguments such as const
+blocks or comments may leave only the full expression and `@indirect`.
 Check `@indirect` for computed, complex or oversized callees and `@unowned`
 for records without a lexical owner. For older Python scans a dynamic
 boundary can inherit the owner of a single call at the identical span.
