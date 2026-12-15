@@ -2555,8 +2555,10 @@ The automated suite checks, among other things:
   while preserving victim files and rejecting false success; allocation fault
   cleanup and exact current/legacy stale namespaces are covered, with
   close-name, wrong-type, unknown-content, mount-boundary, and non-UTF-8 path
-  cases preserved,
-  overlapping install/uninstall transactions must follow a serial order, each
+  cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
+  original directory, link and target while removing owned temporary files.
+  An open failure after successful creation must remove the new stage.
+  Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
   and validator output must remain bounded, and cleanup must retain the primary

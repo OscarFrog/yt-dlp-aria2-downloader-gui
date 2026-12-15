@@ -125,6 +125,9 @@ An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.
 Stale cleanup recognizes only the current and legacy private token formats.
+After that sweep, transaction cleanup owns a launcher stage only once its
+`mkdir` succeeds, even if opening the new directory subsequently fails.
+A name collision leaves the existing directory and its contents untouched.
 File-shaped artifacts are never treated as directories. A launcher stage's
 contents are inspected and removed non-recursively only when its mount identity
 matches the parent and they contain at most the single expected `launch`

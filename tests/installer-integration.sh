@@ -2672,6 +2672,7 @@ import errno
 import importlib.util
 import pathlib
 import sys
+from unittest import mock
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -2764,6 +2765,50 @@ else:
 finally:
     module.open_child_directory = original_open_child
 assert_no_staging(data_home)
+
+
+def check_stage_collision(with_link: bool) -> None:
+    data_home = test_root / ("occupied-link" if with_link else "occupied-empty")
+    token = "a" * 24
+    occupied = data_home / module.APP_ID / f".install.{token}"
+    link = occupied / "launch"
+    target = data_home / "other-launcher"
+    prior = {}
+
+    def occupy_stage() -> None:
+        # Arrive after stale cleanup, before the installer's real mkdir.
+        occupied.mkdir(mode=0o700)
+        prior[occupied] = occupied.lstat()
+        if with_link:
+            target.write_bytes(b"retain")
+            link.symlink_to(target)
+            prior[link] = link.lstat()
+            prior[target] = target.lstat()
+
+    with mock.patch.object(module.secrets, "token_hex", return_value=token):
+        try:
+            module.install_launcher(
+                str(data_home), launcher_target, str(test_root / "missing-icon.svg"),
+                after_anchor=occupy_stage,
+            )
+        except FileExistsError as error:
+            if error.errno != errno.EEXIST or error.filename != occupied.name or occupied not in prior:
+                raise
+        else:
+            raise AssertionError("launcher staging collision was not reported")
+    for path, original in prior.items():
+        if not path.exists(follow_symlinks=False) or not module.os.path.samestat(path.lstat(), original):
+            raise AssertionError(f"failed allocation changed the unowned entry: {path.name}")
+    if with_link:
+        if link.readlink() != target or target.read_bytes() != b"retain":
+            raise AssertionError("failed allocation changed the unowned launcher target")
+        link.unlink()
+    occupied.rmdir()
+    assert_no_staging(data_home)
+
+
+check_stage_collision(False)
+check_stage_collision(True)
 
 data_home = test_root / "first-write"
 original_write = module.os.write

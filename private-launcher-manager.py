@@ -1362,8 +1362,10 @@ def install_launcher(
                     icon_content,
                 )
             with defer_shutdown_interruptions():
-                launcher_temporary = f".install.{secrets.token_hex(12)}"
-                os.mkdir(launcher_temporary, mode=0o700, dir_fd=launcher_fd)
+                candidate = f".install.{secrets.token_hex(12)}"
+                os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
+                # Only a successful mkdir transfers cleanup responsibility.
+                launcher_temporary = candidate
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
