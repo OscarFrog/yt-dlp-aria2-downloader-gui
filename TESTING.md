@@ -2700,6 +2700,13 @@ The automated suite checks, among other things:
   neighbour's inode and bytes, and reject removal of an occupied selection
   after failed creation. Neither an expectation nor an options collision
   may leave a newly published selected plan.
+  In coordination integration, occupy each resource-plan output before
+  creation, replace each before registration and truncate the identity
+  line before its LF. Require a refusal before locking, intact neighbour
+  bytes and inode, and disposal of independently owned secrets. Send the
+  receipt to `/dev/full` and inject a late close failure on each identity
+  pin separately. Require one matching injection, the original error and
+  no signed replay at its original path.
   For a result parent with non-ASCII bytes, check that the engine reads
   the path and descriptor identities under the C locale, agrees with the filesystem
   and preserves the caller's C.UTF-8 locale. For both lock types require

@@ -845,6 +845,17 @@ can register the URL file for cleanup. Both the post-transfer and EXIT
 paths recheck its parent and file identities. An ambiguous removal also
 prevents recursive disposal of the metadata directory. Remove the registered
 replay by identity along with the other known secrets even in that case.
+For resource planning the engine requests a framed receipt. The helper
+pins its exclusive creations, writes an ASCII `owned DEV:INO DEV:INO` line
+(initial state, signed replay), then the sorted lock records and a final
+period. The engine defers signal handling through registration and compares
+both identities with regular files before taking any lock. A collision or
+an incomplete identity line cannot authorize removal. A mismatched replay
+stays untouched. The initial state can later be replaced by checkpointing.
+On output or state close failure the helper rolls back the signed replay
+by identity. A failure closing the last replay pin can leave private
+state without signed URLs in a preserved directory. Standalone callers without
+`--with-identities` still receive only lock records.
 An earlier transfer failure or cancellation takes priority over a secondary
 batch removal error. On a successful transfer that error is fatal (13).
 The temporary HLS remux is kept open from

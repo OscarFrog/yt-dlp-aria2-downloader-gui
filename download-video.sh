@@ -981,24 +981,45 @@ read_native_output_template() {
 
 acquire_resource_reservations() {
     local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
+    local pending_state="${PRIVATE_ARIA2_METADATA}/resources.json"
+    local state_identity='' replay_identity=''
+    local ownership_pattern='^owned ([0123456789]+:[0123456789]+) ([0123456789]+:[0123456789]+)$'
     local replay_output_template=''
     local opened_identity visible_identity status=0
     local -a profile_options=() records=()
     [[ ${YOUTUBE_HLS_FIREFOX} != true ]] || profile_options+=(--hls)
-    RESOURCE_STATE_FILE="${PRIVATE_ARIA2_METADATA}/resources.json"
+    begin_signal_registration
     reservation_keys=$(python3 "${PRIVATE_ARIA2_HELPER}" resource-plan \
-        --plan "${PRIVATE_ARIA2_PLAN}" --state "${RESOURCE_STATE_FILE}" \
+        --plan "${PRIVATE_ARIA2_PLAN}" --state "${pending_state}" \
         --url-file "${YTDLP_BATCH_FILE_TMP}" --mode "${MODE}" \
         --output-dir "${OUTPUT_DIR}" --final-output-dir "${FINAL_OUTPUT_DIR}" \
-        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}" && printf '.') || return $?
-    # A preserved metadata directory must not retain an owned signed replay.
-    # shellcheck disable=SC2310 # Refuse an unidentifiable planner output.
-    if ! get_path_identity PRIVATE_ARIA2_REPLAY_IDENTITY \
-        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" regular-file; then
+        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}" --with-identities) || status=$?
+    if ((status != 0)); then
+        finish_signal_registration
+        return "${status}"
+    fi
+    # Only the producer can identify its exclusive creations. A later stat
+    # confirms that receipt, never grants ownership of a different file.
+    if [[ ${reservation_keys} == *$'\n'* && ${reservation_keys%%$'\n'*} =~ ${ownership_pattern} ]]; then
+        state_identity=${BASH_REMATCH[1]}
+        PRIVATE_ARIA2_REPLAY_IDENTITY=${BASH_REMATCH[2]}
+    else
+        finish_signal_registration
+        return 65
+    fi
+    # shellcheck disable=SC2310 # Refuse either missing or replaced planner output.
+    if ! get_path_identity visible_identity "${pending_state}" regular-file \
+        || [[ ${visible_identity} != "${state_identity}" ]] \
+        || ! get_path_identity replay_identity "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" regular-file \
+        || [[ ${replay_identity} != "${PRIVATE_ARIA2_REPLAY_IDENTITY}" ]]; then
         PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        error 'unable to authenticate the private transfer replay.'
+        finish_signal_registration
+        error 'unable to authenticate the private transfer plan or replay.'
         return 73
     fi
+    RESOURCE_STATE_FILE=${pending_state}
+    finish_signal_registration
+    reservation_keys=${reservation_keys#*$'\n'}
     # Frame the nonempty list once. A failed read in either registry
     # must never look like the end of a successfully consumed plan.
     mapfile -t records <<<"${reservation_keys}" || return 73
@@ -2228,10 +2249,20 @@ remove_active_private_aria2_sensitive_metadata() {
         # Atomic creation can fail because this name already belongs to someone else.
         removal_status=1
     fi
-    # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
-    remove_recorded_private_aria2_sensitive_file \
-        "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
-        || removal_status=1
+    if [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]]; then
+        # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
+        remove_recorded_private_aria2_sensitive_file \
+            "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
+            || removal_status=1
+    elif [[ -e ${PRIVATE_ARIA2_METADATA}/transfer-plan.json ||
+        -L ${PRIVATE_ARIA2_METADATA}/transfer-plan.json ]]; then
+        removal_status=1
+    fi
+    # A failed exclusive create cannot grant ownership to the EXIT sweep.
+    if [[ -z ${RESOURCE_STATE_FILE} &&
+        (-e ${PRIVATE_ARIA2_METADATA}/resources.json || -L ${PRIVATE_ARIA2_METADATA}/resources.json) ]]; then
+        removal_status=1
+    fi
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
         "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}" \

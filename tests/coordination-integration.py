@@ -50,6 +50,10 @@ m.private_root_candidates = candidates
 real_write = m.os.write
 def write(descriptor, data):
     target = Path(os.readlink(f'/proc/self/fd/{descriptor}'))
+    if descriptor == 1 and target == Path('/dev/full') and sys.argv[1] == 'resource-plan':
+        state = Path(sys.argv[sys.argv.index('--state') + 1])
+        if state.is_file() and state.with_name('transfer-plan.json').is_file():
+            print('INJECTED_RESERVATION_OUTPUT', file=sys.stderr, flush=True)
     failing = os.environ.get('COORDINATION_PROBE_FAILURE', '')
     if (failing and target.name.startswith('.probe-')
             and target.is_relative_to(root / failing)):
@@ -57,6 +61,17 @@ def write(descriptor, data):
         raise OSError(errno.ENOSPC, 'fixture private-root probe is full')
     return real_write(descriptor, data)
 m.os.write = write
+if os.environ.get('COORDINATION_LATE_CLOSE') and sys.argv[1:2] == ['resource-plan']:
+    import fcntl
+    real_close = os.close
+    def close(fd):
+        held = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH
+        target = Path(os.readlink(f'/proc/self/fd/{fd}')).name if held else ''
+        real_close(fd)
+        if target == os.environ['COORDINATION_LATE_CLOSE']:
+            print('INJECTED_PIN_CLOSE', file=sys.stderr, flush=True)
+            raise OSError(errno.EIO, 'late close')
+    m.os.close = close
 real_replace = m.replace_private_json
 activated = 0
 def replace(path, payload):
@@ -1280,6 +1295,94 @@ class CoordinationTests(unittest.TestCase):
                         PYTHONDONTWRITEBYTECODE='1', YTDLP_ARIA2_SUPERVISED_SESSION='false')
         self.actors = []
 
+    def test_replay_creation_and_output_failure_keep_distinct_owners(self):
+        prefix, entry, _ = ACTOR.partition('\nacquire_resource_reservations\n')
+        self.assertTrue(entry)
+        actor = prefix + r'''
+printf '%s\n' "$YTDLP_BATCH_FILE_TMP"
+if [[ $CASE == transfer-plan.json || $CASE == resources.json ]]; then
+    mv -- "$COORDINATION_FIXTURE/neighbour" "$PRIVATE_ARIA2_METADATA/$CASE"
+else
+    python3() {
+        if [[ $2 != resource-plan || $CASE == close-* ]]; then
+            command python3 "$@"
+        elif [[ $CASE == output ]]; then
+            command python3 "$@" >/dev/full
+        elif [[ $CASE == short-receipt ]]; then
+            local replay=$PRIVATE_ARIA2_METADATA/transfer-plan.json state=$PRIVATE_ARIA2_METADATA/resources.json
+            mv -- "$COORDINATION_FIXTURE/neighbour" "$replay" || return 95
+            printf 'unregistered' >"$state" || return 96
+            printf 'owned %s %s' "$(stat -c '%d:%i' -- "$state")" "$(stat -c '%d:%i' -- "$replay")"
+        else
+            command python3 "$@" || return 92
+            mv -- "$PRIVATE_ARIA2_METADATA/$CASE_TARGET" "$COORDINATION_FIXTURE/$CASE" || return 93
+            mv -- "$COORDINATION_FIXTURE/neighbour" "$PRIVATE_ARIA2_METADATA/$CASE_TARGET" || return 94
+        fi
+    }
+fi
+acquire_resource_reservations
+exit 91
+'''
+        for case in ('transfer-plan.json', 'resources.json', 'swap-replay', 'swap-state',
+                     'short-receipt', 'close-replay', 'close-state', 'output'):
+            with self.subTest(case=case):
+                swapped = case.startswith('swap-')
+                late = case.startswith('close-')
+                target = {'state': 'resources.json', 'replay': 'transfer-plan.json',
+                          'receipt': 'transfer-plan.json'}.get(case.split('-')[-1], case)
+                other = self.root / ('neighbour' if not late else case)
+                self.assertFalse(os.path.lexists(other))
+                other.write_bytes(b'other')
+                with other.open('rb') as original:
+                    result = subprocess.run(
+                        ['bash', '-s'], input=actor.encode(),
+                        env=dict(self.env, COORDINATION_OUTPUT=str(self.output),
+                                 COORDINATION_NAME='test.mp4', CASE=case, CASE_TARGET=target,
+                                 COORDINATION_LATE_CLOSE=target if late else ''),
+                        capture_output=True, timeout=12)
+                    line, = result.stdout.splitlines()
+                    batch = Path(os.fsdecode(line))
+                    self.assertTrue(batch.name.startswith('.url-batch.'))
+                    self.assertFalse(os.path.lexists(batch))
+                    self.assertTrue(batch.parent.is_relative_to(self.root))
+                    for registry in self.registries:
+                        self.assertEqual([p for p in registry.iterdir() if p.name.startswith('resource-')], [])
+                    if late:
+                        self.assertEqual(result.returncode, 70, result.stderr)
+                        self.assertEqual(result.stderr.count(b'INJECTED_PIN_CLOSE'), 1)
+                        self.assertIn(b'code=EIO', result.stderr)
+                        if case == 'close-state':
+                            self.assertFalse(os.path.lexists(batch.parent / 'resources.json'))
+                        for name in ('transfer-plan.json', 'cookies.txt', 'plan.json'):
+                            self.assertFalse(os.path.lexists(batch.parent / name), name)
+                    elif case != 'output':
+                        neighbour = batch.parent / target
+                        if swapped:
+                            self.assertTrue((self.root / case).is_file())
+                            self.assertEqual(result.returncode, 73, result.stderr)
+                            self.assertIn(b'unable to authenticate the private transfer', result.stderr)
+                        elif case == 'short-receipt':
+                            self.assertEqual(result.returncode, 65, result.stderr)
+                            self.assertTrue((batch.parent / 'resources.json').is_file(), result.stderr)
+                            self.assertEqual((batch.parent / 'resources.json').read_bytes(), b'unregistered')
+                        else:
+                            self.assertEqual(result.returncode, 65, result.stderr)
+                            self.assertIn(b'[PRIVATE_STORAGE]', result.stderr)
+                            self.assertIn(b'code=EEXIST', result.stderr)
+                        self.assertTrue(neighbour.is_file(), result.stderr)
+                        self.assertTrue(os.path.samestat(neighbour.lstat(), os.fstat(original.fileno())))
+                        self.assertEqual(neighbour.read_bytes(), b'other')
+                        self.assertIn(b'preserving ambiguous private aria2', result.stderr)
+                        for name in ('plan.json', 'cookies.txt', 'aria2.input', 'manifest.json',
+                                     'transfer-plan.json', 'resources.json'):
+                            if name != target and not ((swapped or case == 'short-receipt') and name == 'resources.json'):
+                                self.assertFalse(os.path.lexists(batch.parent / name), name)
+                    else:
+                        self.assertEqual(result.returncode, 70, result.stderr)
+                        self.assertEqual(result.stderr.count(b'INJECTED_RESERVATION_OUTPUT'), 1)
+                        self.assertIn(b'code=ENOSPC', result.stderr)
+                        self.assertFalse(os.path.lexists(batch.parent))
+
     def test_batch_cleanup_requires_an_owned_file(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
@@ -1324,8 +1427,12 @@ python3() {
         if [[ $CASE == arte-* ]]; then
             [[ $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] || return 90
         fi
-        printf 'synthetic replay\n' >"$PRIVATE_ARIA2_METADATA/transfer-plan.json" || return $?
-        printf 'exclusive %064d\n' 0
+        [[ ${!#} == --with-identities ]] || return 93
+        local state="$PRIVATE_ARIA2_METADATA/resources.json" replay="$PRIVATE_ARIA2_METADATA/transfer-plan.json"
+        printf 'synthetic state\n' >"$state" || return $?
+        printf 'synthetic replay\n' >"$replay" || return $?
+        printf 'owned %s %s\nexclusive %064d\n.' "$(stat -c '%d:%i' -- "$state")" \
+            "$(stat -c '%d:%i' -- "$replay")" 0
         return
     fi
     if [[ $2 == resource-state ]]; then

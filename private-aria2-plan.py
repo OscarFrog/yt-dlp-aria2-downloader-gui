@@ -769,7 +769,11 @@ def private_output(path: Path, payload: str, *, hold_identity: bool):
         # close consumes the descriptor number, including on a late Linux error.
         closing, descriptor = descriptor, None
         os.close(closing)
-        yield
+        yield created
+        if pin is not None:
+            # A late close failure must still run the identity-checked rollback.
+            closing, pin = pin, None
+            os.close(closing)
     except BaseException as primary:
         if created is not None:
             try:
@@ -789,9 +793,6 @@ def private_output(path: Path, payload: str, *, hold_identity: bool):
                 except OSError as cleanup:
                     primary.add_note(f"Private file cleanup also failed (errno {cleanup.errno}).")
         raise
-    else:
-        if pin is not None:
-            os.close(pin)
 
 
 def write_private_new(path: Path, payload: str) -> None:
@@ -1194,7 +1195,6 @@ def resource_plan(args: argparse.Namespace) -> int:
              'transaction': secrets.token_hex(32),
              'output': str(output), 'final': str(final), 'identity': expected,
              'final_name': final_name, 'key': keys[-1][1], 'owned': {}}
-    write_private_new(Path(args.state), json.dumps(state))
     # load-info-json can retry a failed plan by extracting webpage_url again.
     # Remove that fallback from the replay only, preserving the original plan
     # for classification and ownership. Names and selected formats stay frozen.
@@ -1204,9 +1204,22 @@ def resource_plan(args: argparse.Namespace) -> int:
     replay['formats'] = [{key: value for key, value in item.items()
                           if key not in ('webpage_url', 'original_url')}
                          for item in formats]
-    write_private_new(Path(args.state).with_name('transfer-plan.json'), json.dumps(replay))
-    records = sorted(keys, key=lambda item: item[1])
-    write_machine_output(b"".join(f"{mode} {key}\n".encode("ascii") for mode, key in records))
+    # Keep both exclusive creations reversible until the reservation records
+    # are delivered. The engine must not adopt a later occupant of either name.
+    state_path = Path(args.state)
+    replay_path = state_path.with_name('transfer-plan.json')
+    # Release the signed replay last so a late state close failure unwinds it.
+    with (
+        private_output(replay_path, json.dumps(replay), hold_identity=True) as owned_replay,
+        private_output(state_path, json.dumps(state), hold_identity=True) as owned_state,
+    ):
+        records = sorted(keys, key=lambda item: item[1])
+        payload = b"".join(f"{mode} {key}\n".encode("ascii") for mode, key in records)
+        if getattr(args, 'with_identities', False):
+            receipt = (f"owned {owned_state.st_dev}:{owned_state.st_ino} "
+                       f"{owned_replay.st_dev}:{owned_replay.st_ino}\n")
+            payload = receipt.encode('ascii') + payload + b"."
+        write_machine_output(payload)
     return 0
 
 
@@ -2403,6 +2416,7 @@ def create_parser() -> argparse.ArgumentParser:
         resources.add_argument('--' + option, required=True)
     resources.add_argument('--mode', choices=('video', 'audio'), required=True)
     resources.add_argument('--hls', action='store_true')
+    resources.add_argument('--with-identities', action='store_true', help='frame engine records with file identities')
     resources.set_defaults(handler=resource_plan)
     progress = subparsers.add_parser('progress-plan', help='emit the bounded frozen component progress plan')
     progress.add_argument('--plan', required=True)
