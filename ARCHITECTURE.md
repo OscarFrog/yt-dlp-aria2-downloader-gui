@@ -1368,6 +1368,11 @@ directory or executable still permits local recovery from a valid previous
 runtime before bootstrap. The three-field activation journal remains compatible:
 when the old target directory is gone, activation/recovery retain a real earlier
 previous target or remove only its unusable pointer, never publish a dangling link.
+Journal records split at the first `=` to preserve an exact target name.
+The historical `old=-` and `previous=-` still mean an absent link. Only a
+literal dash in an existing link uses `old-literal=-` or `previous-literal=-`.
+Each spelling occupies the same field and duplicates are invalid. An older
+journal cannot distinguish a pre-existing literal dash from absence.
 
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path

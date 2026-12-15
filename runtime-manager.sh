@@ -745,15 +745,18 @@ write_activation_journal() {
     local new_target=$4
     local journal="${root}/.activation-journal"
     local temporary="${root}/.activation-journal.$$.new"
+    local old_key=old previous_key=previous
 
     [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
     [[ -z ${previous_target} ]] || runtime_target_is_safe "${previous_target}" || return 1
     runtime_target_is_safe "${new_target}" || return 1
 
-    [[ -n ${old_target} ]] || old_target='-'
-    [[ -n ${previous_target} ]] || previous_target='-'
-    if ! printf 'old=%s\nprevious=%s\nnew=%s\n' \
-        "${old_target}" "${previous_target}" "${new_target}" >"${temporary}"; then
+    # Keep the existing missing-link marker. A damaged link can itself
+    # point to a literal dash, so distinguish it before recording absence.
+    [[ ${old_target} != '-' ]] || old_key=old-literal
+    [[ ${previous_target} != '-' ]] || previous_key=previous-literal
+    if ! printf '%s=%s\n%s=%s\nnew=%s\n' \
+        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}"; then
         rm -f -- "${temporary}" || true
         return 1
     fi
@@ -771,8 +774,7 @@ recover_activation_transaction() {
     local old_target=''
     local previous_before=''
     local new_target=''
-    local key=''
-    local value=''
+    local record=''
     local seen_old=false
     local seen_previous=false
     local seen_new=false
@@ -787,21 +789,24 @@ recover_activation_transaction() {
         return 1
     fi
 
-    while IFS='=' read -r key value || [[ -n ${key}${value} ]]; do
-        case ${key} in
-            old)
+    # Split once. IFS field splitting can drop a trailing '=' from a name.
+    while IFS= read -r record || [[ -n ${record} ]]; do
+        case ${record} in
+            old=* | old-literal=-)
                 [[ ${seen_old} == false ]] || return 1
-                old_target=${value}
+                old_target=${record#*=}
+                [[ ${record} != old=- ]] || old_target=''
                 seen_old=true
                 ;;
-            previous)
+            previous=* | previous-literal=-)
                 [[ ${seen_previous} == false ]] || return 1
-                previous_before=${value}
+                previous_before=${record#*=}
+                [[ ${record} != previous=- ]] || previous_before=''
                 seen_previous=true
                 ;;
-            new)
+            new=*)
                 [[ ${seen_new} == false ]] || return 1
-                new_target=${value}
+                new_target=${record#*=}
                 seen_new=true
                 ;;
             *) return 1 ;;
@@ -812,8 +817,6 @@ recover_activation_transaction() {
         error "incomplete runtime activation journal: ${journal}"
         return 1
     }
-    [[ ${old_target} != '-' ]] || old_target=''
-    [[ ${previous_before} != '-' ]] || previous_before=''
     [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
     [[ -z ${previous_before} ]] || runtime_target_is_safe "${previous_before}" || return 1
     runtime_target_is_safe "${new_target}" || return 1

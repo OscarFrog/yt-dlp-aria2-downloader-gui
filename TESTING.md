@@ -4725,6 +4725,10 @@ recovery matrices without imposing one serial deadline on all independent
 fixtures. The runner-manifest and phase-coverage controls require their union to
 execute every original phase exactly once. This retains stateful transaction
 stress without multiplying ten internal cycles by ten complete-suite wrappers.
+The recovery group replays both old and previous links named `-` or `v=`
+with a real `v` sibling. It checks both links and the journal after replay.
+Duplicate fields across spellings and invalid literal values must return 1
+with the journal and links intact, even when current matches the new version.
 Deterministic package-cleanup scenarios are already covered in the full suite
 on each supported environment and have no separate stress repetition. The
 required aggregate check covers all shards/runtime plus the other four complete

@@ -1461,10 +1461,58 @@ test_structurally_missing_active_recovery() {
 
 test_missing_old_activation_journal() {
     local component phase previous_state data_home root previous new_version status
+    local field target old invalid
     local source_copy="${TEST_ROOT}/runtime-activation-functions.sh"
     local -a phases=()
 
     sed '$d' "${RUNTIME_MANAGER}" >"${source_copy}"
+    # A broken current or previous link can contain an ordinary single
+    # component that is not a version. Replay before the current-link swap
+    # must compare and restore exact names, even with a real shorter sibling.
+    for field in old previous; do
+        for target in '-' 'v='; do
+            root="${TEST_ROOT}/journal-exact-${field}-${target}"
+            mkdir -p -- "${root}/v" "${root}/${target}" "${root}/2.7.0" "${root}/2.8.0" "${root}/2.9.5"
+            old=2.8.0
+            previous=2.7.0
+            if [[ ${field} == old ]]; then
+                old=${target}
+            else
+                previous=${target}
+            fi
+            ln -s -- "${old}" "${root}/current"
+            ln -s -- "${old}" "${root}/previous"
+            bash -c 'source "$1"; write_activation_journal "$2" "$3" "$4" 2.9.5' \
+                bash "${source_copy}" "${root}" "${old}" "${previous}"
+            [[ -f ${root}/.activation-journal && ! -L ${root}/.activation-journal ]] \
+                || fail 'missing exact-target activation journal'
+            bash -c 'source "$1"; recover_activation_transaction "$2"' \
+                bash "${source_copy}" "${root}"
+            assert_link_target "${root}/current" "${old}" 'journal altered uncommitted current'
+            assert_link_target "${root}/previous" "${previous}" 'journal changed the exact previous name'
+            assert_activation_journal_cleared "${root}" 'exact-target replay retained its journal'
+        done
+    done
+    root="${TEST_ROOT}/journal-invalid"
+    mkdir -p -- "${root}/2.7.0" "${root}/2.8.0"
+    ln -s 2.8.0 "${root}/current"
+    ln -s 2.7.0 "${root}/previous"
+    # The committed new target matches current even if a duplicate overrides
+    # old. A missed rejection would therefore complete replay, not fail later.
+    for invalid in $'old=2.7.0\nold-literal=-\nprevious=-' \
+        $'old=2.7.0\nprevious=-\nprevious-literal=-' \
+        $'old-literal=2.7.0\nprevious=-' \
+        $'old=2.7.0\nprevious-literal=2.8.0'; do
+        printf '%s\nnew=2.8.0\n' "${invalid}" >"${root}/.activation-journal"
+        status=0
+        bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+            bash "${source_copy}" "${root}" || status=$?
+        assert_equals 1 "${status}" 'invalid literal journal field'
+        assert_file_text_lf "${root}/.activation-journal" "${invalid}"$'\nnew=2.8.0' \
+            'invalid literal changed the journal' 'cannot inspect the rejected journal'
+        assert_link_target "${root}/current" 2.8.0 'invalid literal changed current'
+        assert_link_target "${root}/previous" 2.7.0 'invalid literal changed previous'
+    done
     for component in yt-dlp deno; do
         for previous_state in valid absent; do
             phases=(before-current after-current)
