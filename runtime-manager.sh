@@ -735,6 +735,12 @@ publish_activation_previous() {
             return $?
         fi
     done
+    # Recovery can run long after the previous link was inspected. Never
+    # remove a regular file that now occupies the reserved link name.
+    if [[ ! -L ${root}/previous ]]; then
+        [[ ! -e ${root}/previous ]] || return 1
+        return 0
+    fi
     rm -f -- "${root}/previous"
 }
 

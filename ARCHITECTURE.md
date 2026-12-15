@@ -1373,6 +1373,8 @@ The historical `old=-` and `previous=-` still mean an absent link. Only a
 literal dash in an existing link uses `old-literal=-` or `previous-literal=-`.
 Each spelling occupies the same field and duplicates are invalid. An older
 journal cannot distinguish a pre-existing literal dash from absence.
+When no earlier target is usable, recovery removes only a symbolic link.
+An ordinary file at `previous` blocks replay and leaves the journal intact.
 
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path

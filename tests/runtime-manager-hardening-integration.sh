@@ -1513,6 +1513,24 @@ test_missing_old_activation_journal() {
         assert_link_target "${root}/current" 2.8.0 'invalid literal changed current'
         assert_link_target "${root}/previous" 2.7.0 'invalid literal changed previous'
     done
+    root="${TEST_ROOT}/journal-occupied"
+    mkdir -- "${root}"
+    printf 'old=-\nprevious=-\nnew=2.9.5\n' >"${root}/.activation-journal"
+    printf 'keep\n' >"${root}/previous"
+    status=0
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}" || status=$?
+    assert_equals 1 "${status}" 'journal recovery accepted an occupied previous path'
+    [[ -f ${root}/previous && ! -L ${root}/previous ]] || fail 'journal removed an ordinary file'
+    assert_file_text_lf "${root}/previous" keep 'journal modified previous' 'cannot inspect previous'
+    assert_file_text_lf "${root}/.activation-journal" $'old=-\nprevious=-\nnew=2.9.5' \
+        'occupied previous changed the journal' 'cannot inspect the blocked journal'
+    rm -- "${root}/previous"
+    ln -s 2.7.0 "${root}/previous"
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}"
+    [[ ! -e ${root}/previous && ! -L ${root}/previous ]] || fail 'dangling previous link retained'
+    assert_activation_journal_cleared "${root}" 'unblocked replay retained its journal'
     for component in yt-dlp deno; do
         for previous_state in valid absent; do
             phases=(before-current after-current)
