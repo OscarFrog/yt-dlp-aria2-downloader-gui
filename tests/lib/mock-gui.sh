@@ -2135,10 +2135,13 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         elif exit_code == 65:
             if case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
-            elif case_id.startswith('invalid-public-'):
-                reason = ('Hearing-impaired tracks are excluded; analyse and select again'
-                          if case_id.startswith('invalid-public-role-')
-                          else 'Catalogue has invalid track identifiers')
+            elif case_id.startswith(('invalid-public-', 'excluded-audio-')) or case_id == 'obsolete-policy':
+                if case_id == 'obsolete-policy':
+                    reason = 'Catalogue is obsolete or invalid; analyse the URL again'
+                elif case_id.startswith(('invalid-public-role-', 'excluded-audio-')):
+                    reason = 'An accessibility track is forbidden by engine policy; analyse and select again'
+                else:
+                    reason = 'Catalogue has invalid track identifiers'
                 diagnostic = f'[TRACK_SELECTION] {reason}\n'.encode('utf-8')
                 if (directory / 'live.log').read_bytes() != diagnostic:
                     raise AssertionError(case_id + ': wrong private catalogue refusal')

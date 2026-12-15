@@ -1318,6 +1318,38 @@ class CatalogueTests(unittest.TestCase):
                         self.assertEqual(ARTE.role_of({"language": spoken, "default": True, "forced": True,
                                                       **evidence}, kind), (expected, False))
 
+    def test_adapted_track_labels_and_ordinary_language_homonyms(self):
+        for kind, role, labels in (
+            ("subtitle", "hearing_impaired", ("Sottotitoli accessibili", "Persone sorde", "Difficoltà uditive",
+                                               "Accessible subtitles", "Dificultades auditivas",
+                                               "Sous-titres adaptés", "Napisy dla słabosłyszących")),
+            ("audio", "audio_comfort", ("Klare Sprache", "Enhanced audio intelligibility", "Intelligibilité renforcée",
+                                          "Diálogo mejorado", "Audio chiaro", "Wzmocnione dialogi")),
+            ("audio", "audio_description", ("Hörfilm", "Avec audiodescription", "Audio-described",
+                                              "AD – Deutsch", "Audiodescrizione", "Z audiodeskrypcją"))):
+            for label in labels:
+                with self.subTest(label=label):
+                    self.assertEqual(ARTE.role_of({"name": label}, kind)[0], role)
+        for lang in ("fr-CA", "sme", "mal", "sdh"):
+            for kind, role in (("audio", "main"), ("subtitle", "full")):
+                with self.subTest(lang=lang, kind=kind):
+                    self.assertEqual(ARTE.role_of({"language": lang, "name": lang}, kind)[0], role)
+        for marker in ("fr-SME", "de-SDH", "es_acc", "fr-CA-acc", "en-MAL"):
+            for evidence in ({"language": marker.lower(), "name": marker},
+                             {"hls": {"LANGUAGE": marker, "NAME": marker}},
+                             {"resource_path": "/vod/track_" + marker + ".vtt"},
+                             {"format_id": marker}):
+                with self.subTest(marker=marker, evidence=evidence):
+                    self.assertEqual(ARTE.role_of(evidence, "subtitle"), ("hearing_impaired", False))
+        for lang in ("sme-NO", "sdh-IQ", "mal-IN", "ca", "fr-CA", "fr-AD", "en-CC"):
+            with self.subTest(regional=lang):
+                self.assertEqual(ARTE.role_of({"language": lang, "name": lang}, "subtitle"), ("full", False))
+                code_only = {"language": lang, "format_id": lang, "resource_path": "/vod/" + lang + ".vtt"}
+                self.assertEqual(ARTE.role_of(code_only, "subtitle"), ("full", False))
+                self.assertEqual(ARTE.role_of(dict(code_only, role="SDH"), "subtitle")[0], "hearing_impaired")
+        for code in ("VF-STMF", "VA-STMA"):
+            self.assertEqual(ARTE.role_of({"format_id": code + "-audio_0-Français"}, "audio")[0], "main")
+
     def test_markers_are_scoped_to_their_technical_context(self):
         for marker in ("VF-STMF", "VA-STMA", "STSM", "STMF", "STMA", "SDH", "SME", "MAL", "VF-MAL", "VA-MAL"):
             with self.subTest(marker=marker):

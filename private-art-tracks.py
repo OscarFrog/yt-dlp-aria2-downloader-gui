@@ -73,8 +73,9 @@ FIELD_FLAGS = {
     "visualimpaired": "audio_description", "visuallyimpaired": "audio_description",
     "describesvideo": "audio_description", "descriptions": "audio_description",
 }
-TRACK_FIELDS = frozenset(FIELD_FLAGS) | {
-    "language", "name", "label", "title", "displayname", "trackname", "shortlabel", "handlername",
+TITLE_FIELDS = frozenset(("name", "label", "title", "displayname", "trackname", "shortlabel", "handlername"))
+TRACK_FIELDS = frozenset(FIELD_FLAGS) | TITLE_FIELDS | {
+    "language",
     "role", "roles", "characteristics", "default", "forced", "original", "formatid",
     "audiotrack", "subtitletrack", "accessibility", "disposition", "tags", "metadata",
     "dash", "hls", "representationid", "kind", "versioncode", "audiopurpose", "accessibilityrole", "track", "rendition",
@@ -86,10 +87,10 @@ HEARING_LABEL = re.compile(
     r"geh(?:o|oe)rlose\w*|schwerh(?:o|oe)rige?\w*|h(?:o|oe)rgesch(?:a|ae)digte\w*|"
     r"h(?:o|oe)rbehinderte\w*|deaf|hard of hearing|hearing impaired|closed captions?|"
     r"sord[oa]s?|discapacidad auditiva|dificultades auditivas|subtitulado accesible|hipoacusicos?|"
-    r"non udenti|sordi|ipo ?udenti|disabilita uditiva|"
+    r"non udenti|sord[ie]|ipo ?udenti|disabilita uditiva|difficolta uditive|sottotitoli accessibili|accessible subtitles?|"
     r"nieslyszac\w*|slaboslyszac\w*|gluchych|surdos?|deficiencia auditiva|slechthorenden)\b")
 COMFORT_LABEL = re.compile(
-    r"\b(?:confort (?:audio|auditif|d ecoute)|audio (?:confort|comfort|intelligibilite renforcee)|voix renforcees?|"
+    r"\b(?:confort (?:audio|auditif|d ecoute)|audio (?:confort|comfort|chiaro)|intelligibilite renforcee|voix renforcees?|"
     r"klare sprache|h(?:o|oe)rkomfort|sprachverstandlichkeit|"
     r"clear (?:speech|dialogue?)|clean audio|enhanced (?:dialogue?|speech|audio intelligibility)|"
     r"enhances speech intelligibility|dialogue? enhancement|"
@@ -97,7 +98,7 @@ COMFORT_LABEL = re.compile(
     r"voce chiara|dialoghi (?:chiari|migliorati)|ascolto facilitato|"
     r"wyrazn[ay] (?:mowa|dialog)|wzmocnione dialogi|lepsza zrozumialosc mowy)\b")
 DESCRIPTION_LABEL = re.compile(
-    r"\b(?:audio ?(?:descriptions?|deskription|descripcion|descrizione|deskrypcj[aei]|descricao|descriptie)|"
+    r"\b(?:audio ?(?:descriptions?|described|deskription|descripcion|descrizione|deskrypcj[aei]|descricao|descriptie)|"
     r"h(?:o|oe)rfilm|described (?:video|audio)|describes video|visual(?:ly)? impaired|"
     r"blind and (?:partially sighted|low vision)|aveugles et malvoyants|"
     r"fur blinde|para (?:personas )?ciegas|per non vedenti|dla niewidomych)\b")
@@ -516,7 +517,7 @@ def folded(value: str) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", text).split())
 
 
-def label_role(value: str, kind: str, field: str) -> str | None:
+def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
     if field == "resourcepath":
         # Query strings, hosts and programme directory names are not track
         # attributes. CA denotes comfort only in a provider audio filename.
@@ -528,16 +529,29 @@ def label_role(value: str, kind: str, field: str) -> str | None:
         # The prefix before the rendition group describes a global version.
         value = re.split(r"-(?:audio|subtitles?)_\d+-", value, maxsplit=1, flags=re.I)[-1]
     text = folded(value)
-    title = field in ("name", "trackname", "title", "label", "displayname", "shortlabel", "handlername")
+    title = field in TITLE_FIELDS
     technical = field in ("role", "roles", "kind", "accessibility", "accessibilityrole", "characteristics", "audiopurpose")
     # Rendered titles can begin with a raw language code, including sdh.
     # Do not reinterpret that language as a role during replay or probing.
     if title and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})? — (?:original audio|audio|(?:full|forced) subtitles)"
                               r"(?: \(variant [0-9a-f]{10}\))?", value):
         return None
+    if title or field in ("formatid", "resourcepath"):
+        # A key may also be copied into NAME or the language field. Only a
+        # track-specific title, format ID or filename can confirm the suffix.
+        stem = re.sub(r"\.(?:m3u8|vtt|webvtt|srt|ttml|xml)$", "", value, flags=re.I) if field == "resourcepath" else value
+        suffix = SDH_SUFFIX.search(stem)
+        if (not suffix and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", lang)
+                and stem.strip().casefold().replace("_", "-") == lang):
+            return None
+        if kind == "subtitle" and suffix:
+            prefix = stem[:suffix.start()]
+            pattern = r"[a-z]{2,3}(?:[-_](?:[a-z]{2}|[0-9]{3}))?$"
+            if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.I):
+                return "hearing_impaired"
     if kind == "audio":
         if (DESCRIPTION_LABEL.search(text) or VERSION_DESCRIPTION.search(text)
-                or (title and text == "ad")
+                or (title and (text == "ad" or re.match(r"^\s*ad\s*[-–—:|/]", value, re.I)))
                 or (technical and text in ("ad", "description", "descriptions", "descriptive audio", "visually impaired"))
                 or re.search(r"\(\s*ad\s*\)", value, re.I)):
             return "audio_description"
@@ -554,14 +568,17 @@ def label_role(value: str, kind: str, field: str) -> str | None:
 
 def accessibility_role(evidence: dict, kind: str) -> str | None:
     """A positive on one rendition overrides default, original and forced hints."""
-    def inspect(value, field, depth):
+    def inspect(value, field, depth, lang=""):
         if depth > 12:
             raise ArteError("Track metadata nesting exceeds its limit")
         if isinstance(value, list):
             for entry in value:
-                if role := inspect(entry, field, depth + 1):
+                if role := inspect(entry, field, depth + 1, lang):
                     return role
         elif isinstance(value, dict):
+            declared = value.get("language") or value.get("LANGUAGE")
+            if isinstance(declared, str):
+                lang = declared.casefold().replace("_", "-")
             scheme = value.get("schemeIdUri", value.get("@schemeIdUri", ""))
             if isinstance(scheme, str) and scheme.casefold() == "urn:tva:metadata:cs:audiopurposecs:2007":
                 purpose = str(value.get("value", value.get("@value")))
@@ -579,7 +596,7 @@ def accessibility_role(evidence: dict, kind: str) -> str | None:
                         "subtitletrack", "label", "name", "characteristics"):
                     tag = field
                 if tag in TRACK_FIELDS or tag == "resourcepath":
-                    if role := inspect(child, tag, depth + 1):
+                    if role := inspect(child, tag, depth + 1, lang):
                         return role
         elif isinstance(value, str) and field not in ("language", "default", "forced", "original"):
             if field in ("role", "roles", "accessibility", "accessibilityrole", "characteristics"):
@@ -587,7 +604,7 @@ def accessibility_role(evidence: dict, kind: str) -> str | None:
                     if role := label_role(token, kind, field):
                         return role
             else:
-                return label_role(value, kind, field)
+                return label_role(value, kind, field, lang)
         return None
 
     return inspect(evidence, "", 0)

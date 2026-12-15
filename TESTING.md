@@ -2933,6 +2933,9 @@ automatic, custom or all-track selection, at replay and on older checkpoints.
 Keep unmarked neighbours, ordinary translations and forced tracks. No eligible
 audio must stop planning. Audio-only replay must contain one admitted format.
 Local HLS fixtures check actual requests independently of the final track count.
+An ordinary title repeating its language code must remain selectable. Check
+the exact private reason for forbidden tracks, stale policies and invalid IDs
+before the first selection dialog, with a generic public refusal in each case.
 Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. A late audio partial replacement must invalidate resume
 authority. Check stream titles and dispositions on audio-only output as well.
