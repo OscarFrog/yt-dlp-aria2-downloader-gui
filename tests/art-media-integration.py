@@ -1241,15 +1241,17 @@ FINAL_OUTPUT_DIR=$1/output
 FINAL_OUTPUT_IDENTITY=identity
 RESOURCE_STATE_FILE=ownership
 MODE=video
-ARTE_EXPECTATION=expected
+ARTE_EXPECTATION=$1/expected
 ARTE_TRACKS_HELPER=tracks
 PRIVATE_ARIA2_HELPER=resource
 MACHINE_PROGRESS=true
 qualification_calls=$1/helper-calls
+tracks_path=$2
 python3() {
     printf '%s\0' "$#" "$@" >> "${qualification_calls}"
     case "$1 $2" in
-        'tracks check-replay' | 'resource check-native-final' | 'tracks subtitle-languages') return 0 ;;
+        'tracks check-replay' | 'resource check-native-final') return 0 ;;
+        'tracks subtitle-languages') command python3 -B "$tracks_path" "${@:2}" ;;
         *) return 99 ;;
     esac
 }
@@ -1262,18 +1264,23 @@ prepare_arte_subtitles
         with tempfile.TemporaryDirectory() as directory:
             calls = Path(directory) / "helper-calls"
             calls.touch(mode=0o600)
-            result = subprocess.run(["bash", "-s", "--", directory], input=source + program,
+            expectation = Path(directory) / "expected"
+            expectation.touch(mode=0o600)
+            expectation.write_text(json.dumps({"version": 1, "policy": "arte-no-hearing-impaired-v1",
+                                                "subtitles": []}), encoding="utf-8")
+            result = subprocess.run(["bash", "-s", "--", directory, PROJECT / "private-art-tracks.py"],
+                                    input=source + program, env=dict(os.environ, PYTHONIOENCODING="cp037"),
                                     text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
             self.assertEqual(result.stderr, "")
             expected_calls = [
                 ["tracks", "check-replay", "--plan", "plan", "--replay", f"{directory}/metadata/transfer-plan.json",
-                 "--expectation", "expected"],
+                 "--expectation", str(expectation)],
                 ["resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
                  "--final-output-dir", f"{directory}/output", "--final-output-identity", "identity",
                  "--mode", "video", "--ownership", "ownership"],
-                ["tracks", "subtitle-languages", "--expected", "expected"],
+                ["tracks", "subtitle-languages", "--expected", str(expectation)],
             ]
             expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
                                 for argument in [str(len(call)), *call])

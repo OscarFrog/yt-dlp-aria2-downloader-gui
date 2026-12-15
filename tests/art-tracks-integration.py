@@ -985,7 +985,7 @@ class CatalogueTests(unittest.TestCase):
                          "incomplete": incomplete}[name]
                 self.assertIs(raised.exception.__cause__, cause)
                 if name in ("read-close", "first-read-close"):
-                    self.assertEqual(first.__notes__, ["Could not close the private track response"])
+                    self.assertEqual(getattr(first, "__notes__", None), ["Could not close the private track response"])
 
     def test_fetch_closes_http_error_responses_without_losing_the_http_failure(self):
         for close_fails in (False, True):
@@ -1338,6 +1338,40 @@ class CatalogueTests(unittest.TestCase):
                         self.assertEqual(result.returncode, status)
                         self.assertTrue(result.stdout == stdout, "Unexpected ARTE version command output")
                         self.assertTrue(result.stderr == stderr, "Unexpected ARTE version command diagnostic")
+                        if name == "subtitle-languages" and status == 0:
+                            for encoding in ("utf-16", "cp037"):
+                                with self.subTest(encoding=encoding):
+                                    emitted = subprocess.run(
+                                        [sys.executable, "-B", str(ROOT / "private-art-tracks.py"), name, flag, path],
+                                        env=dict(os.environ, PYTHONIOENCODING=encoding), capture_output=True, timeout=5)
+                                    self.assertEqual((emitted.returncode, emitted.stdout, emitted.stderr), (0, b"fr\n", b""))
+            empty = Path(directory) / "none.json"
+            ARTE.write_json(empty, dict(expected, subtitles=[]))
+            args = [str(ROOT / "private-art-tracks.py"), "subtitle-languages", "--expected", str(empty)]
+            emitted = subprocess.run([sys.executable, "-B", *args], env=dict(os.environ, PYTHONIOENCODING="cp037"),
+                                     capture_output=True, timeout=5)
+            self.assertEqual((emitted.returncode, emitted.stdout, emitted.stderr), (0, b"\n", b""))
+            output = mock.Mock(spec=io.TextIOWrapper)
+            output.fileno.return_value = 1
+            selected = Path(directory) / "selected.json"
+            ARTE.write_json(selected, expected)
+            args[-1] = str(selected)
+            for stream in (output, None):
+                diagnostic = io.StringIO()
+                previous = os.umask(0o077)
+                try:
+                    with (self.subTest(available=stream is not None), mock.patch.object(sys, "argv", args),
+                          contextlib.redirect_stdout(stream), contextlib.redirect_stderr(diagnostic),
+                          mock.patch.object(os, "write", return_value=1) as writer):
+                        self.assertEqual(ARTE.main(), 65)
+                        if stream is None:
+                            writer.assert_not_called()
+                        else:
+                            writer.assert_called_once_with(1, b"fr\n")
+                        self.assertEqual(diagnostic.getvalue(), "[TRACK_SELECTION] Unable to read or create private "
+                                         "track state; analyse and select again.\n")
+                finally:
+                    os.umask(previous)
 
     def test_unmatched_extra_subtitle_is_not_silently_dropped(self):
         self.plan["subtitles"]["en"] = [{"url": BASE + "english.vtt", "ext": "vtt"}]

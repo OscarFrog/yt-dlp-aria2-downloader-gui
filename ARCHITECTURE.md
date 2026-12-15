@@ -1005,8 +1005,10 @@ supervision before freezing child playlists and the execution plan. Proven
 duplicates collapse; differing resources remain distinct. The verified track
 summary precedes media transfer. It preserves literal Unicode format IDs. Native yt-dlp
 replay uses that restricted format list and exact literal selectors with audio
-multistreams. An earlier subtitle-only native pass uses an explicit normalized
-subtitle list and preserves the original WebVTT and raw fragments in private
+multistreams. The track helper sends the engine one ASCII record of comma-separated
+subtitle IDs followed by LF. An empty selection sends LF alone. An incomplete
+write fails before acquisition. An earlier subtitle-only native pass uses this
+explicit list and preserves the original WebVTT and raw fragments in private
 storage. Frozen child playlists bind HLS fragment/mapping evidence; excluded
 renditions are filtered before these requests. Neither pass extracts the
 webpage again, selects all formats, or requests unfiltered subtitle languages.

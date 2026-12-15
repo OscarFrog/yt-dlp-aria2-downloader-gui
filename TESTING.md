@@ -2985,8 +2985,11 @@ audios/four admissible subtitles, and one video/one audio/no subtitles.
 The no-subtitle scenarios also exercise automatic and all-audio CLI choices:
 HTTP request records must contain no subtitle playlists or WebVTT payloads,
 no subtitle preparation/conversion progress may appear, and FFprobe must
-report zero subtitle streams. A direct engine boundary regression refuses
-any subtitle workspace creation or helper invocation for an empty selection.
+report zero subtitle streams. The engine boundary regression runs the real
+language selector with `PYTHONIOENCODING=cp037`. Empty selection must bypass
+workspace creation, acquisition and reference construction. The track CLI
+test checks the exact ASCII records under UTF-16 and cp037. A short write
+or absent stdout must fail with status 65 and the controlled diagnostic.
 The raw synthetic alias includes conflicting own-language metadata; requests
 to its second origin must remain absent, including when every admissible track
 is selected. Decoded audio and re-extracted complete SRT cue lists verify real associations,

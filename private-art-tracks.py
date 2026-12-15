@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, redirect_stderr, suppress
 import copy
 import ctypes
+import errno
 import hashlib
 import http.client
 import io
@@ -1384,7 +1385,11 @@ def run_cli() -> int:
             identifiers = [item.get("id") for item in subtitles if isinstance(item, dict)]
             if len(identifiers) != len(subtitles) or any(not isinstance(item, str) or not KEY_RE.fullmatch(item) for item in identifiers):
                 raise ArteError("Subtitle identifiers are invalid")
-            print(",".join(identifiers))
+            # One bounded ASCII record for Bash. Even an empty choice needs
+            # an exact LF, independent of the inherited text stream encoding.
+            record = ",".join(identifiers).encode("ascii") + b"\n"
+            if sys.stdout is None or os.write(sys.stdout.fileno(), record) != len(record):
+                raise OSError(errno.EIO, "Incomplete subtitle language record")
         elif args.command == "options":
             options = read_json(args.options)
             argv = options.get("argv")
