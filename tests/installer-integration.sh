@@ -282,6 +282,59 @@ test_installer_failure_modes() {
     local shared_data_home shared_victim
 
     # Scenario group: explicit installation failures.
+    assert_status 0 'installer diagnostics preserve the initial refusal' \
+        python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PYTHON_INSTALLER_STDERR'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+installer, root = map(Path, sys.argv[1:])
+bin_dir = root / "installer-bin"
+bin_dir.mkdir()
+env = {"PATH": str(bin_dir), "XDG_DATA_HOME": str(root / "refused-home")}
+
+
+def check(args, status, marker):
+    command = ["/usr/bin/bash", str(installer), *args]
+    target = root / env["XDG_DATA_HOME"]
+    # Prove which rejection is reached before making the diagnostic unreadable.
+    for sink in ("capture", "closed", "broken"):
+        writer = subprocess.PIPE
+        argv = command
+        if sink == "closed":
+            argv = ["/usr/bin/bash", "-c", 'exec 2>&-; exec "$@"', "close-stderr", *command]
+        elif sink == "broken":
+            reader, writer = os.pipe()
+            os.close(reader)
+        try:
+            result = subprocess.run(
+                argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=writer,
+                timeout=10, check=False,
+            )
+        finally:
+            if sink == "broken":
+                os.close(writer)
+        if os.path.lexists(target):
+            raise RuntimeError(f"{marker!r} with {sink} stderr created the refused data path")
+        if result.returncode != status or result.stdout:
+            raise RuntimeError(f"{marker!r} with {sink} stderr returned {result.returncode}")
+        if sink == "capture" and marker not in result.stderr:
+            raise RuntimeError(f"did not reach the expected diagnostic {marker!r}")
+
+
+(bin_dir / "cat").symlink_to("/usr/bin/cat")
+check(["install"], 127, b'required command "python3"')
+for tool in ("python3", "realpath", "grep", "rpm"):
+    (bin_dir / tool).symlink_to(Path("/usr/bin", tool))
+(bin_dir / "uname").symlink_to("/usr/bin/false")
+check([], 2, b"Usage:")
+check(["unknown"], 2, b"Usage:")
+check(["install"], 69, b"requires Fedora 45")
+env["XDG_DATA_HOME"] = "relative"
+check(["uninstall"], 1, b"must resolve to an absolute path")
+PYTHON_INSTALLER_STDERR
+
     readonly MISSING_PROJECT="${TEST_ROOT}/missing-gui-project"
     mkdir -p -- "${MISSING_PROJECT}"
     cp -- "${PROJECT_DIR}/install-gui.sh" "${MISSING_PROJECT}/"

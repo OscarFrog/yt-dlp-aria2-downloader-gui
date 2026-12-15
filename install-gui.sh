@@ -16,8 +16,14 @@ INSTALLER_HELPER_REGISTRATION_ACTIVE=false
 INSTALLER_REQUESTED_SIGNAL=''
 INSTALLER_REQUESTED_EXIT_STATUS=''
 
+# A failed diagnostic must not replace the refusal. Only the writer may
+# receive SIGPIPE when the caller has stopped reading.
+installer_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 usage() {
-    cat <<EOF_USAGE
+    cat >&2 <<EOF_USAGE || :
 Usage:
   ${SCRIPT_NAME} install
   ${SCRIPT_NAME} uninstall
@@ -52,7 +58,7 @@ resolve_script_dir() {
 
 validate_install_environment() {
     if [[ -z ${HOME:-} && -z ${XDG_DATA_HOME:-} ]]; then
-        printf 'Error: HOME or XDG_DATA_HOME must be defined.\n' >&2
+        installer_stderr 'Error: HOME or XDG_DATA_HOME must be defined.'
         exit 1
     fi
 }
@@ -62,8 +68,7 @@ require_installer_commands() {
 
     for command_name in cat python3 realpath; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
-            printf 'Error: required command "%s" was not found.\n' \
-                "${command_name}" >&2
+            installer_stderr "Error: required command \"${command_name}\" was not found."
             exit 127
         fi
     done
@@ -71,7 +76,7 @@ require_installer_commands() {
 
 validate_install_arguments() {
     if (($# != 1)); then
-        usage >&2
+        usage
         exit 2
     fi
 }
@@ -85,7 +90,7 @@ initialize_install_paths() {
     resolve_status=$?
     set -e
     if ((resolve_status != 0)); then
-        printf 'Error: unable to resolve the script directory.\n' >&2
+        installer_stderr 'Error: unable to resolve the script directory.'
         exit 1
     fi
     readonly SCRIPT_DIR
@@ -95,12 +100,11 @@ initialize_install_paths() {
 
     data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
     if [[ ${data_home} != /* ]]; then
-        printf 'Error: XDG_DATA_HOME must resolve to an absolute path: %s\n' \
-            "${data_home}" >&2
+        installer_stderr "Error: XDG_DATA_HOME must resolve to an absolute path: ${data_home}"
         exit 1
     fi
     if [[ ${data_home} == / ]]; then
-        printf 'Error: refusing the filesystem root as XDG data home.\n' >&2
+        installer_stderr 'Error: refusing the filesystem root as XDG data home.'
         exit 1
     fi
     readonly DATA_HOME=${data_home}
@@ -109,14 +113,14 @@ initialize_install_paths() {
 
 validate_launcher_target() {
     if [[ ! -x ${GUI_SCRIPT} ]]; then
-        printf 'Error: %s is absent or not executable.\n' "${GUI_SCRIPT}" >&2
+        installer_stderr "Error: ${GUI_SCRIPT} is absent or not executable."
         exit 1
     fi
 
     if [[ ${LAUNCHER_LINK} == *'%'* || ${LAUNCHER_LINK} == *'='* ||
         ${LAUNCHER_LINK} == *$'\n'* || ${LAUNCHER_LINK} == *$'\r'* ]]; then
-        printf 'Error: the XDG data path cannot be represented safely in a desktop Exec key: %s\n' \
-            "${LAUNCHER_LINK}" >&2
+        installer_stderr \
+            "Error: the XDG data path cannot be represented safely in a desktop Exec key: ${LAUNCHER_LINK}"
         exit 1
     fi
 
@@ -126,8 +130,7 @@ validate_private_launcher_helper() {
     if [[ -L ${PRIVATE_LAUNCHER_HELPER} ||
         ! -f ${PRIVATE_LAUNCHER_HELPER} ||
         ! -r ${PRIVATE_LAUNCHER_HELPER} ]]; then
-        printf 'Error: private launcher helper is missing or unsafe: %s\n' \
-            "${PRIVATE_LAUNCHER_HELPER}" >&2
+        installer_stderr "Error: private launcher helper is missing or unsafe: ${PRIVATE_LAUNCHER_HELPER}"
         return 1
     fi
 }
@@ -226,7 +229,7 @@ is_supported_install_platform() (
 install_launcher() {
     # shellcheck disable=SC2310 # Check before creating the launcher or its directories.
     if ! is_supported_install_platform; then
-        printf '%s\n' 'Error: launcher installation requires Fedora 45 x86_64.' >&2
+        installer_stderr 'Error: launcher installation requires Fedora 45 x86_64.'
         return 69
     fi
     validate_launcher_target
@@ -248,7 +251,7 @@ dispatch_install_action() {
         install) install_launcher ;;
         uninstall) uninstall_launcher ;;
         *)
-            usage >&2
+            usage
             exit 2
             ;;
     esac

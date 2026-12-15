@@ -2527,6 +2527,10 @@ The automated suite checks, among other things:
   ASCII decimal without leading zeroes, with a default of 20 for an unset or
   empty value. The wait compares elapsed seconds with the requested duration.
   An out-of-range value fails before the GIO launch.
+- Check the portable installer's own refusals with captured, closed and
+  broken stderr. Confirm each diagnostic on the working stream, preserve
+  status 2 for usage, 127 for a missing command, 69 for an unsupported
+  platform and 1 for an invalid data path, with no stdout or installation.
 - After installer cancellation, check the exit status and rollback separately
   from the captured diagnostics. Require a readable regular log without a
   symlink. An empty log is valid. A traceback in the wrapper or process-group
