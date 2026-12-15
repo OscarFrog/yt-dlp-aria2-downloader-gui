@@ -1310,6 +1310,7 @@ FINAL_OUTPUT_DIR=$OUTPUT_DIR
 get_path_identity FINAL_OUTPUT_IDENTITY "$OUTPUT_DIR" directory
 RESOURCE_LOCK_ROOT=$PWD/registry
 RESOURCE_LOCK_ROOTS=("$RESOURCE_LOCK_ROOT")
+template_phase=first
 python3() {
     if [[ $1 == tracks-fixture ]]; then
         case $2 in
@@ -1331,6 +1332,20 @@ python3() {
         return 0
     fi
     if [[ $2 == check-native-final ]]; then
+        if [[ $TEMPLATE_CASE == "$template_phase"-* ]]; then
+            printf '%s\n' "$TEMPLATE_CASE" >>"$PWD/template-receipt" || return 91
+            case $TEMPLATE_CASE in
+                first-relative) printf 'local.ts\n' ;;
+                first-truncated) printf '%s' "$OUTPUT_DIR/media.ts" ;;
+                last-empty) return 0 ;;
+                last-split) printf '%s\nother\n' "$OUTPUT_DIR/media.ts" ;;
+                last-nul) printf '%s\0.ts\n' "$OUTPUT_DIR/media" ;;
+                last-nul-failure) printf '%s\0.ts\n' "$OUTPUT_DIR/media"; return 70 ;;
+                last-failure) return 70 ;;
+                *) return 92 ;;
+            esac
+            return
+        fi
         printf '%s\n' "$OUTPUT_DIR/media.ts"
         return 0
     fi
@@ -1363,6 +1378,7 @@ if [[ $CASE == arte-* ]]; then
         $(<"$PRIVATE_ARIA2_PLAN") == 'selected plan' ]] || exit 89
 fi
 acquire_resource_reservations
+template_phase=last
 [[ -s $PRIVATE_ARIA2_METADATA/transfer-plan.json ]] || exit 84
 if [[ $CASE == replay || $CASE == arte-* ]]; then
     mv -- "$PRIVATE_ARIA2_METADATA/$REPLACE" "$PWD/replay"
@@ -1382,6 +1398,11 @@ inject_second_signal() {
 }
 run_supervised_ytdlp() {
     printf 'returned\n'
+    if [[ $CASE == normal ]]; then
+        [[ $# == 7 && $2 == --output && $3 == "$OUTPUT_DIR/media.ts" &&
+            $4 == --output && $5 == "$3" && $6 == --load-info-json &&
+            $7 == "$PRIVATE_ARIA2_METADATA/transfer-plan.json" ]] || exit 93
+    fi
     if [[ $CASE == cancel-* ]]; then
         signal_download_worker() { printf 'worker %s\n' "$1"; }
         DOWNLOAD_WORKER_PID=$BASHPID
@@ -1404,8 +1425,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
             'arte-selected': ('arte-plan.json', b'selected plan\n'),
             'arte-refused': ('arte-plan.json', None),
         }
+        invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
+                             'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
         for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
-                     'cancel-owned', 'cancel-replaced'):
+                     'cancel-owned', 'cancel-replaced', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             interrupted = case.startswith('cancel-')
@@ -1417,11 +1440,20 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                 neighbour = root / 'neighbour'
                 neighbour.write_bytes(b'other')
                 with neighbour.open('rb') as original:
-                    env = dict(self.env, CASE=case, TRANSFER=str(transfer), REPLACE=replace)
+                    invalid = case in invalid_templates
+                    env = dict(self.env, CASE='normal' if invalid else case, TRANSFER=str(transfer),
+                               REPLACE=replace, TEMPLATE_CASE=case if invalid else '')
                     result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root, env=env,
                                             capture_output=True, timeout=10)
                     lines = result.stdout.splitlines()
-                    if case == 'failed':
+                    if invalid:
+                        self.assertEqual((root / 'template-receipt').read_bytes(), (case + '\n').encode())
+                        expected_status = 70 if case in ('last-failure', 'last-nul-failure') else 65
+                        self.assertEqual(result.returncode, expected_status)
+                        self.assertEqual(len(lines), int(case.startswith('last-')))
+                        if lines:
+                            self.assertEqual(Path(os.fsdecode(lines[0])).parent.parent, root / 'runtime')
+                    elif case == 'failed':
                         self.assertEqual(lines, [b'failed'])
                         self.assertEqual(result.returncode, 13)
                         self.assertIn(b'unable to create the private yt-dlp URL batch file.', result.stderr)
@@ -1456,7 +1488,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     self.assertTrue(neighbour.is_file(), (case, result.returncode, result.stderr))
                     self.assertTrue(os.path.samestat(os.fstat(original.fileno()), neighbour.lstat()))
                     self.assertEqual(neighbour.read_bytes(), b'other')
-                    if case != 'failed' and not owned:
+                    if case != 'failed' and not owned and not invalid:
                         for name in ('plan.json', 'arte-plan.json', 'cookies.txt', 'transfer-plan.json'):
                             if name == replace:
                                 continue
@@ -1464,7 +1496,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     before_reservation = case in ('failed', 'arte-refused')
                     expected_locks = [] if before_reservation else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
-                    if case == 'failed' or owned:
+                    if case == 'failed' or owned or invalid:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case == 'cleanup' or replace:
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)

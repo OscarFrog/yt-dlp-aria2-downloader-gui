@@ -29,7 +29,7 @@ import signal
 import stat
 import sys
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, redirect_stderr
@@ -400,21 +400,21 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
     raise PlanError(f"no safe writable {kind} is available; check local storage and permissions")
 
 
-def write_root_records(roots: list[Path]) -> None:
-    """Deliver admitted filesystem names to Bash before reporting success."""
+def write_path_records(paths: Sequence[Path | str]) -> None:
+    """Deliver admitted roots and templates to Bash independently of text I/O settings."""
     if sys.stdout is None:
-        raise OSError(errno.EBADF, "private root output is unavailable")
+        raise OSError(errno.EBADF, "path output is unavailable")
     descriptor = sys.stdout.fileno()
-    remaining = memoryview(b"".join(os.fsencode(root) + b"\n" for root in roots))
+    remaining = memoryview(b"".join(os.fsencode(path) + b"\n" for path in paths))
     while remaining:
         written = os.write(descriptor, remaining)
         if written <= 0:
-            raise OSError(errno.EIO, "private root output made no write progress")
+            raise OSError(errno.EIO, "path output made no write progress")
         remaining = remaining[written:]
 
 
 def private_root(args: argparse.Namespace) -> int:
-    write_root_records([select_private_root(disk=args.disk, no_runtime=args.no_runtime)])
+    write_path_records([select_private_root(disk=args.disk, no_runtime=args.no_runtime)])
     return 0
 
 
@@ -431,7 +431,7 @@ def coordination_roots(_args: argparse.Namespace) -> int:
             identities.add(identity)
     if not roots:
         raise PlanError('no coordination directory is available')
-    write_root_records(roots)
+    write_path_records(roots)
     return 0
 
 
@@ -1516,7 +1516,7 @@ def check_native_final(args: argparse.Namespace) -> int:
     """Refuse a known existing native media path and bind retries to its basename."""
     ownership = getattr(args, 'ownership', None)
     if not ownership:
-        print(native_final_template(args))
+        write_path_records([native_final_template(args)])
         return 0
     ownership_path = Path(ownership)
     original = read_json(ownership_path, 'resource admission')
@@ -1529,7 +1529,7 @@ def check_native_final(args: argparse.Namespace) -> int:
     replace_private_json(ownership_path, invalidated)
     template = native_final_template(args)
     replace_private_json(ownership_path, original)
-    print(template)
+    write_path_records([template])
     return 0
 
 

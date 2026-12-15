@@ -3903,15 +3903,15 @@ test_static_release_contracts() {
         'coordination requires both authenticated historical roots' \
         'def private_root_candidates(' \
         'candidates.extend(((Path("/tmp"), False), (Path("/var/tmp"), False)))' \
-        'def write_root_records(' \
-        'os.fsencode(root) + b"\n" for root in roots' \
+        'def write_path_records(' \
+        'os.fsencode(path) + b"\n" for path in paths' \
         'os.write(descriptor, remaining)' \
         'def coordination_roots(' \
         'for parent, runtime in private_root_candidates(disk=False, no_runtime=True):' \
         'root = prepare_private_root(parent, runtime=runtime, disk=False)' \
         'roots.append(root)' \
         'if not roots:' \
-        $'\n    write_root_records(roots)\n'
+        $'\n    write_path_records(roots)\n'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'worker_group_has_identity_token() {' \
         'worker group remains authenticated after session-leader exit'

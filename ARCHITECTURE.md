@@ -692,6 +692,12 @@ The initial yt-dlp pass resolves formats and filenames but does not download.
   the latter with `(ba/b)[ext=EXT]` as the last format option. Literal percent and dollar characters are escaped for
   yt-dlp's template/environment expansion. The engine passes this override last
   so refreshed native metadata cannot select a different basename;
+  both replay admission and native transfer require one absolute template
+  with a final LF. The helper uses filesystem bytes even when Python's text
+  stream would replace or drop characters. A marker after successful output
+  keeps that LF observable.
+  The engine rejects NUL, CR, extra lines and records reaching 65,536 bytes
+  including the marker. Only the framing reader uses the C locale;
 - `build` converts the validated plan into a mode-`0600` aria2 input file and a
   version-2 manifest inside the separate mode-`0700` metadata directory;
   media component staging stays in a private child of the processing directory.

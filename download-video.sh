@@ -940,6 +940,44 @@ acquire_output_lock() {
     return 0
 }
 
+# Assign one absolute template to the caller only after the producer and the
+# frame both succeed. Keep the final LF observable across command substitution.
+read_native_output_template() {
+    local output_variable=$1 frame=''
+    local -a statuses=()
+    frame=$(
+        set -o pipefail
+        {
+            python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
+                --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
+                --final-output-dir "${FINAL_OUTPUT_DIR}" \
+                --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
+                --ownership "${RESOURCE_STATE_FILE}" && printf '.'
+        } | (
+            # Normal EOF leaves a short unterminated record. Success means
+            # NUL or the byte limit, both invalid before Bash can discard NUL.
+            if IFS= LC_ALL=C read -r -d '' -n 65536 frame; then
+                exit 65
+            elif (($? != 1)); then
+                exit 65
+            fi
+            printf '%s' "${frame}" || exit 65
+        ) || {
+            statuses=("${PIPESTATUS[@]}")
+            # A malformed response must not hide an explicit helper error.
+            # A rejecting reader can itself break the producer's pipe.
+            if ((statuses[0] != 0 && (statuses[0] != 141 || statuses[1] == 0))); then
+                exit "${statuses[0]}"
+            fi
+            exit 65
+        }
+    ) || return $?
+    [[ ${frame} == /*$'\n.' ]] || return 65
+    frame=${frame%$'\n.'}
+    [[ ${frame} != */ && ${frame} != *$'\n'* && ${frame} != *$'\r'* ]] || return 65
+    printf -v "${output_variable}" '%s' "${frame}"
+}
+
 acquire_resource_reservations() {
     local reservation_keys='' record lock_mode lock_key resource_fd lock_path registry
     local replay_output_template=''
@@ -1015,12 +1053,8 @@ acquire_resource_reservations() {
         # Loading an info JSON can transform its title again (notably for live
         # media). Bind direct replay as well as native transfer to the admitted
         # basename, before any media command can write outside its family.
-        replay_output_template=$(python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
-            --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
-            --final-output-dir "${FINAL_OUTPUT_DIR}" \
-            --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
-            --ownership "${RESOURCE_STATE_FILE}") || return $?
-        [[ -n ${replay_output_template} && ${replay_output_template} != *$'\n'* ]] || return 65
+        # shellcheck disable=SC2310 # Propagate the checked helper or framing failure before replay.
+        read_native_output_template replay_output_template || return $?
         YT_DLP_OPTIONS+=(--output "${replay_output_template}")
     fi
     return "${status}"
@@ -4166,44 +4200,31 @@ execute_selected_transport() {
             DOWNLOAD_STATUS=${aria2_status}
         fi
     else
-        if [[ ${YOUTUBE_HLS_FIREFOX} != true ]]; then
-            # No-overwrites does not prevent yt-dlp's metadata postprocessor
-            # from rewriting an existing MKV or native audio input. Bind every
-            # native extraction/retry to the preflighted basename before transfer.
-            native_output_template=$(python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
-                --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
-                --final-output-dir "${FINAL_OUTPUT_DIR}" \
-                --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
-                --ownership "${RESOURCE_STATE_FILE}") \
-                || native_preflight_status=$?
-            if ((native_preflight_status == 1)); then
-                error 'final media destination already exists; refusing to overwrite it.'
-                exit 1
-            elif ((native_preflight_status != 0)) \
-                || [[ -z ${native_output_template} || ${native_output_template} == *$'\n'* ]]; then
-                error 'unable to validate the native media destination.'
+        # No-overwrites does not prevent yt-dlp's metadata postprocessor
+        # from rewriting an existing MKV or native audio input. Bind every
+        # native extraction/retry to the preflighted basename before transfer.
+        # shellcheck disable=SC2310 # Preserve the helper status for the profile-specific refusal below.
+        read_native_output_template native_output_template || native_preflight_status=$?
+        if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
+            ((native_preflight_status == 0)) || exit "${native_preflight_status}"
+        elif ((native_preflight_status == 1)); then
+            error 'final media destination already exists; refusing to overwrite it.'
+            exit 1
+        elif ((native_preflight_status != 0)); then
+            error 'unable to validate the native media destination.'
+            exit 65
+        fi
+        native_output_options=(--output "${native_output_template}")
+        if [[ ${MODE} == audio ]]; then
+            native_audio_extension=${native_output_template##*.}
+            if [[ ! ${native_audio_extension} =~ ^[A-Za-z0-9]+$ ]]; then
+                error 'unable to validate the native audio extension.'
                 exit 65
             fi
-            native_output_options=(--output "${native_output_template}")
-            if [[ ${MODE} == audio ]]; then
-                native_audio_extension=${native_output_template##*.}
-                if [[ ! ${native_audio_extension} =~ ^[A-Za-z0-9]+$ ]]; then
-                    error 'unable to validate the native audio extension.'
-                    exit 65
-                fi
-                # A metadata refresh may change the available audio container.
-                # Keep selection and its checked input name paired; fail before
-                # transfer rather than reuse a different existing audio file.
-                native_output_options+=(--format "(ba/b)[ext=${native_audio_extension}]")
-            fi
-        fi
-        if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
-            native_output_template=$(python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
-                --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
-                --final-output-dir "${FINAL_OUTPUT_DIR}" \
-                --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
-                --ownership "${RESOURCE_STATE_FILE}") || exit $?
-            native_output_options=(--output "${native_output_template}")
+            # A metadata refresh may change the available audio container.
+            # Keep selection and its checked input name paired; fail before
+            # transfer rather than reuse a different existing audio file.
+            native_output_options+=(--format "(ba/b)[ext=${native_audio_extension}]")
         fi
         if [[ ${ARTE_ENABLED} == true ]]; then
             # Retain each selected component until per-download packet evidence

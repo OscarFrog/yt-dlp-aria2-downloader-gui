@@ -4094,6 +4094,15 @@ and the preserved symlink.
 Cancellation retains both sets of descriptors
 until consumers are confirmed stopped.
 
+The batch cleanup actor checks both consumers of the native output template.
+Inject a relative or unterminated record on admission, then an empty,
+multiline or NUL-containing response at the last Firefox HLS preflight
+in separate runs. Require an injection receipt, status 65, no transfer and
+an empty private workspace. A failing helper retains its own HLS status.
+The valid control checks both output arguments in the final transfer.
+The resource resume scenario verifies the exact non-ASCII template bytes
+with and without ownership under `ascii:ignore` and `utf-16` stdout settings.
+
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting
 the second registry must emit no paths. An output failure on `/dev/full`

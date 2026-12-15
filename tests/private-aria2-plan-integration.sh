@@ -4373,6 +4373,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -4724,18 +4725,21 @@ assert foreign.read_bytes() == b'preserve on interruption'
 foreign.unlink()
 
 # Successful preflight restores authority for a legitimate interrupted transfer.
-legitimate, _ = plan('legitimate-native.mp4')
+legitimate, _ = plan('legitimate-été.mp4')
 state(legitimate, 'admit')
-preflight = argparse.Namespace(plan=legitimate.plan, output_dir=str(output),
-    final_output_dir=str(output), final_output_identity=legitimate.final_output_identity,
-    mode='video', ownership=legitimate.state)
-with contextlib.redirect_stdout(io.StringIO()):
-    assert module.check_native_final(preflight) == 0
+command = [sys.executable, '-B', sys.argv[1], 'check-native-final', '--plan', legitimate.plan,
+           '--output-dir', str(output), '--final-output-dir', str(output),
+           '--final-output-identity', legitimate.final_output_identity, '--mode', 'video']
+for encoding, options in [('ascii:ignore', ['--ownership', legitimate.state]), ('utf-16', [])]:
+    result = subprocess.run([*command, *options], env=dict(os.environ, PYTHONIOENCODING=encoding),
+                            capture_output=True, timeout=10)
+    assert (result.returncode, result.stderr) == (0, b''), (encoding, result.returncode)
+    assert result.stdout == os.fsencode(output / 'legitimate-été.%(ext)s') + b'\n', encoding
 assert json.loads(Path(legitimate.state).read_text())['binding'] is not None
-partial = output / 'legitimate-native.mp4.part'
+partial = output / 'legitimate-été.mp4.part'
 partial.write_bytes(b'legitimate partial')
 state(legitimate, 'save')
-retry, _ = plan('legitimate-native.mp4')
+retry, _ = plan('legitimate-été.mp4')
 state(retry, 'admit')
 state(retry, 'save')
 assert partial.read_bytes() == b'legitimate partial'
