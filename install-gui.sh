@@ -136,7 +136,7 @@ validate_private_launcher_helper() {
 }
 
 installer_helper_is_direct_child() {
-    local pid=$1
+    local pid=$1 output_variable=$2
     local -a stat_record=() process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
@@ -149,20 +149,22 @@ installer_helper_is_direct_child() {
     fi
     read -r -a process_fields <<<"${stat_record[0]##*) }" || return 2
     ((${#process_fields[@]} >= 20)) || return 2
-    [[ ${process_fields[1]} == "${BASHPID}" ]]
+    [[ ${process_fields[1]} == "${BASHPID}" ]] || return 1
+    [[ ${process_fields[19]} =~ ^[0-9]+$ ]] || return 2
+    printf -v "${output_variable}" '%s' "${process_fields[19]}" || return 2
 }
 
 terminate_installer_helper_if_child() {
-    local probe_status=0
+    local probe_status=0 helper_start='' wrapper_pid=${BASHPID}
 
     [[ -n ${INSTALLER_HELPER_PID} ]] || return 1
     # One fresh observation after an unreadable record. A known non-child
     # or a second inconclusive read never authorizes a signal.
     # shellcheck disable=SC2310 # The probe distinguishes absence from read failure.
-    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" || probe_status=$?
+    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" helper_start || probe_status=$?
     if ((probe_status == 2)); then
         # shellcheck disable=SC2310 # Delivery requires a positive result.
-        installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" || return 1
+        installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" helper_start || return 1
     elif ((probe_status != 0)); then
         return 1
     fi
@@ -170,8 +172,32 @@ terminate_installer_helper_if_child() {
     # A background child may inherit SIGINT ignored before Python installs its
     # handlers. TERM is the reliable internal cancellation signal; the wrapper
     # still returns the caller's original conventional status.
-    kill -TERM -- "${INSTALLER_HELPER_PID}" 2>/dev/null || true
-    return 0
+    # Pin delivery before checking parent and start again. A reused PID
+    # must never redirect TERM, even if the child exits after this check.
+    python3 -I -B - "${INSTALLER_HELPER_PID}" "${wrapper_pid}" "${helper_start}" <<'PY_INSTALLER_TERM'
+import os
+import signal
+import sys
+
+pid, parent, start = map(int, sys.argv[1:])
+try:
+    if pid == os.getpid() or parent != os.getppid():
+        sys.exit(3)
+    descriptor = os.pidfd_open(pid)
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stream:
+            record = stream.read()
+        fields = record.rsplit(b") ", 1)[1].split()
+        if not record.endswith(b"\n") or len(fields) < 20:
+            sys.exit(2)
+        if int(fields[1]) != parent or int(fields[19]) != start:
+            sys.exit(3)
+        signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+    finally:
+        os.close(descriptor)
+except (AttributeError, IndexError, OSError, ValueError, OverflowError):
+    sys.exit(2)
+PY_INSTALLER_TERM
 }
 
 request_installer_shutdown() {

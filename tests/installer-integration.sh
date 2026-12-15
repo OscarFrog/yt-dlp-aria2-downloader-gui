@@ -2272,7 +2272,7 @@ assert_installer_signal_log() {
 test_installer_signal_supervision() {
     local data_home decoy_pid decoy_survived=false index installer_source_copy
     local launcher_pid launcher_status registration_status=0 signal_log signal_name
-    local stale_status=0 waiting_status=0
+    local stale_status=0 waiting_status=0 identity_status=0
     local python_shim_bin real_python shim_pid validator_bin validator_pid validator_started
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
@@ -2313,6 +2313,53 @@ test_installer_signal_supervision() {
         request_installer_shutdown INT 130
         [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
     ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
+    # Make the first observation look admissible, then require a fresh
+    # rejection for the wrong parent and for a different child generation.
+    # shellcheck disable=SC2016 # Variables belong to the nested source probe.
+    bash -c '
+        set -euo pipefail
+        source "$1"
+        mapfile() {
+            local tail prefix
+            local -a fields=()
+            builtin mapfile "$@" || return 1
+            ((++probes))
+            tail=${stat_record[0]##*) }
+            prefix=${stat_record[0]%"$tail"}
+            read -r -a fields <<<"$tail" || return 1
+            if [[ $mode == parent ]]; then
+                [[ ${fields[1]} != "$BASHPID" ]] || exit 91
+                fields[1]=$BASHPID
+            else
+                [[ ${fields[1]} == "$BASHPID" ]] || exit 92
+                fields[19]=$((fields[19] + 1))
+            fi
+            printf -v "stat_record[0]" "%s%s\n" "$prefix" "${fields[*]}"
+        }
+        INSTALLER_HELPER_PID=$2
+        for mode in parent start; do
+            if [[ $mode == start ]]; then
+                coproc WITNESS {
+                    trap "exit 93" TERM
+                    printf "ready\n"
+                    IFS= read -r -t 10 request && [[ $request == release ]]
+                }
+                INSTALLER_HELPER_PID=$WITNESS_PID
+                exec {release_fd}>&"${WITNESS[1]}"
+                IFS= read -r -t 10 -u "${WITNESS[0]}" reply && [[ $reply == ready ]] || exit 94
+            fi
+            probes=0
+            result=0
+            terminate_installer_helper_if_child || result=$?
+            if [[ $mode == start ]]; then
+                released=false
+                (printf "release\n" >&"$release_fd") 2>/dev/null && released=true
+                exec {release_fd}>&-
+                wait "$INSTALLER_HELPER_PID" 2>/dev/null && [[ $released == true ]] || exit 95
+            fi
+            [[ $probes == 1 && $result == 3 ]] || exit 96
+        done
+    ' bash "${installer_source_copy}" "${decoy_pid}" || identity_status=$?
     # shellcheck disable=SC2016 # Variables belong to the nested source probe.
     bash -c '
         set -euo pipefail
@@ -2330,6 +2377,8 @@ test_installer_signal_supervision() {
         'installer ignores a deferred signal for a retained non-child PID'
     assert_equals 0 "${waiting_status}" \
         'installer rechecks a failed observation without abandoning the first signal or wait'
+    assert_equals 0 "${identity_status}" \
+        'installer rejects changed parent and start after the first observation'
     assert_equals 143 "${stale_status}" \
         'installer rejects a retained non-child helper PID'
     [[ ${decoy_survived} == true ]] \
@@ -2401,6 +2450,9 @@ EOF_SIGNAL_VALIDATOR
     cat >"${python_shim_bin}/python3" <<'EOF_SIGNAL_PYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    exec "${REAL_PYTHON:?}" "$@"
+fi
 exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
 EOF_SIGNAL_PYTHON
     cat >"${python_shim_bin}/delay.sh" <<'EOF_SIGNAL_DELAY'

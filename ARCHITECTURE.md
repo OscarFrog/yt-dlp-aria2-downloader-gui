@@ -103,7 +103,10 @@ HUP, INT, and TERM retain their public 129/130/143 statuses. Before forwarding
 TERM the wrapper checks the direct parent in the complete procfs stat record.
 The process name may contain a newline or a closing parenthesis. A failed
 read permits one fresh check. Neither an unverified PID nor an observed
-non-child is signalled. PID lookup and delivery are not atomic.
+non-child is signalled. The isolated signal sender checks its own parent,
+opens a Linux pidfd and rechecks the target's direct parent and start ticks.
+Only that descriptor can receive TERM. A changed identity or unavailable
+pidfd operation never triggers a numeric PID fallback.
 During registration the first signal is deferred. Once the helper starts,
 only Bash's `wait -p` result confirms collection. The wrapper resumes an
 interrupted wait even if procfs was unreadable. Persistent observation

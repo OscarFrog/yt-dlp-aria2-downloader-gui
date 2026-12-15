@@ -2542,6 +2542,10 @@ The automated suite checks, among other things:
   Exercise registration, waiting and idle separately with a retained
   non-child PID. During the wait, inject one failed read, require exactly
   one fresh probe and preserve the first status across a second signal.
+  Supply a stale parent and stale start ticks separately at the first
+  observation. Require identity refusal after pidfd binding in each case.
+  The child with mismatched ticks must accept a release and exit normally.
+  The delayed helper shim must let the isolated signal sender run directly.
   A missing log or failed search is a harness error (exit 2).
   Check the Python launcher's validation status 65 on a broken pipe and
   with stderr absent. Require empty stdout. Inject HUP followed by TERM
