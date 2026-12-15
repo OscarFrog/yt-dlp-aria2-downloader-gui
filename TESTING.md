@@ -2535,6 +2535,13 @@ The automated suite checks, among other things:
   from the captured diagnostics. Require a readable regular log without a
   symlink. An empty log is valid. A traceback in the wrapper or process-group
   cases, or an installation announcement after early INT, fails the test.
+  In the early INT case, verify a real helper name containing both LF and
+  a closing delimiter. Its TERM handler must acknowledge the same PID
+  as the readiness marker. Check that the helper existed before INT
+  and is gone after the wrapper exits with status 130.
+  Exercise registration, waiting and idle separately with a retained
+  non-child PID. During the wait, inject one failed read, require exactly
+  one fresh probe and preserve the first status across a second signal.
   A missing log or failed search is a harness error (exit 2).
   Check the Python launcher's validation status 65 on a broken pipe and
   with stderr absent. Require empty stdout. Inject HUP followed by TERM

@@ -12,7 +12,7 @@ umask 077
 readonly APP_ID='yt-dlp-aria2-downloader'
 readonly SCRIPT_NAME="${0##*/}"
 INSTALLER_HELPER_PID=''
-INSTALLER_HELPER_REGISTRATION_ACTIVE=false
+INSTALLER_HELPER_PHASE=idle
 INSTALLER_REQUESTED_SIGNAL=''
 INSTALLER_REQUESTED_EXIT_STATUS=''
 
@@ -137,24 +137,35 @@ validate_private_launcher_helper() {
 
 installer_helper_is_direct_child() {
     local pid=$1
-    local process_fields=''
-    local process_parent=''
-    local process_stat=''
+    local -a stat_record=() process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
-        return 1
+    [[ -r /proc/${pid}/stat ]] || return 2
+    # Linux comm can contain both LF and ") ". Only split the fields after
+    # the last delimiter of a complete record.
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        return 2
     fi
-    process_fields=${process_stat##*) }
-    read -r _ process_parent _ <<<"${process_fields}"
-    [[ ${process_parent} == "${BASHPID}" ]]
+    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 2
+    ((${#process_fields[@]} >= 20)) || return 2
+    [[ ${process_fields[1]} == "${BASHPID}" ]]
 }
 
 terminate_installer_helper_if_child() {
+    local probe_status=0
+
     [[ -n ${INSTALLER_HELPER_PID} ]] || return 1
-    # shellcheck disable=SC2310 # Direct-child validation is an expected predicate.
-    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" || return 1
+    # One fresh observation after an unreadable record. A known non-child
+    # or a second inconclusive read never authorizes a signal.
+    # shellcheck disable=SC2310 # The probe distinguishes absence from read failure.
+    installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" || probe_status=$?
+    if ((probe_status == 2)); then
+        # shellcheck disable=SC2310 # Delivery requires a positive result.
+        installer_helper_is_direct_child "${INSTALLER_HELPER_PID}" || return 1
+    elif ((probe_status != 0)); then
+        return 1
+    fi
 
     # A background child may inherit SIGINT ignored before Python installs its
     # handlers. TERM is the reliable internal cancellation signal; the wrapper
@@ -172,26 +183,27 @@ request_installer_shutdown() {
     if [[ -n ${INSTALLER_REQUESTED_EXIT_STATUS} ]]; then
         return 0
     fi
-    INSTALLER_REQUESTED_SIGNAL=${signal_name}
     INSTALLER_REQUESTED_EXIT_STATUS=${exit_status}
 
-    if [[ ${INSTALLER_HELPER_REGISTRATION_ACTIVE} == true ]]; then
-        return 0
-    fi
-    # shellcheck disable=SC2310 # Absence of a live child is an expected race.
-    if terminate_installer_helper_if_child; then
-        return 0
-    fi
-    exit "${exit_status}"
+    case ${INSTALLER_HELPER_PHASE} in
+        starting) INSTALLER_REQUESTED_SIGNAL=${signal_name} ;;
+        waiting)
+            # A failed identity probe must not abandon the outstanding wait.
+            # shellcheck disable=SC2310 # The helper may already have exited.
+            terminate_installer_helper_if_child || true
+            ;;
+        *) exit "${exit_status}" ;;
+    esac
 }
 
 run_private_launcher_helper() {
     local helper_status=0
+    local completed_pid
 
-    INSTALLER_HELPER_REGISTRATION_ACTIVE=true
+    INSTALLER_HELPER_PHASE=starting
     python3 "${PRIVATE_LAUNCHER_HELPER}" "$@" &
     INSTALLER_HELPER_PID=$!
-    INSTALLER_HELPER_REGISTRATION_ACTIVE=false
+    INSTALLER_HELPER_PHASE=waiting
 
     if [[ -n ${INSTALLER_REQUESTED_SIGNAL} ]]; then
         # shellcheck disable=SC2310 # The helper may already have exited.
@@ -200,13 +212,20 @@ run_private_launcher_helper() {
 
     while true; do
         helper_status=0
-        wait "${INSTALLER_HELPER_PID}" || helper_status=$?
-        # shellcheck disable=SC2310 # A non-child means wait already reaped it.
-        if ! installer_helper_is_direct_child "${INSTALLER_HELPER_PID}"; then
+        # Bash sets the PID only when it obtains the child's status. A
+        # trapped signal can interrupt wait with the same code as a child.
+        wait -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
+        if [[ -v completed_pid ]]; then
+            break
+        fi
+        if ((helper_status <= 128)); then
+            installer_stderr 'Error: unable to collect the launcher helper status.'
+            helper_status=1
             break
         fi
     done
     INSTALLER_HELPER_PID=''
+    INSTALLER_HELPER_PHASE=idle
 
     if [[ -n ${INSTALLER_REQUESTED_EXIT_STATUS} ]]; then
         return "${INSTALLER_REQUESTED_EXIT_STATUS}"

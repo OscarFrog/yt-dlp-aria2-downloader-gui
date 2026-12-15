@@ -2272,8 +2272,8 @@ assert_installer_signal_log() {
 test_installer_signal_supervision() {
     local data_home decoy_pid decoy_survived=false index installer_source_copy
     local launcher_pid launcher_status registration_status=0 signal_log signal_name
-    local stale_status=0
-    local python_shim_bin real_python validator_bin validator_pid validator_started
+    local stale_status=0 waiting_status=0
+    local python_shim_bin real_python shim_pid validator_bin validator_pid validator_started
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
 
@@ -2288,10 +2288,31 @@ test_installer_signal_supervision() {
     bash -c '
         set -euo pipefail
         source "$1"
+        INSTALLER_HELPER_PHASE=starting
+        request_installer_shutdown TERM 143
+        [[ ${INSTALLER_REQUESTED_SIGNAL} == TERM ]] || exit 98
         INSTALLER_HELPER_PID=$2
-        INSTALLER_REQUESTED_SIGNAL=TERM
+        INSTALLER_HELPER_PHASE=waiting
         terminate_installer_helper_if_child || true
     ' bash "${installer_source_copy}" "${decoy_pid}" || registration_status=$?
+    # Force one read failure, then require a fresh check of the actual
+    # non-child. A signal in the waiting phase must return to the wait.
+    # shellcheck disable=SC2016 # Variables belong to the nested source probe.
+    bash -c '
+        set -euo pipefail
+        source "$1"
+        probes=0
+        mapfile() {
+            ((++probes))
+            ((probes > 1)) || return 1
+            builtin mapfile "$@"
+        }
+        INSTALLER_HELPER_PID=$2
+        INSTALLER_HELPER_PHASE=waiting
+        request_installer_shutdown TERM 143
+        request_installer_shutdown INT 130
+        [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
+    ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
     # shellcheck disable=SC2016 # Variables belong to the nested source probe.
     bash -c '
         set -euo pipefail
@@ -2307,6 +2328,8 @@ test_installer_signal_supervision() {
     wait "${decoy_pid}" 2>/dev/null || true
     assert_equals 0 "${registration_status}" \
         'installer ignores a deferred signal for a retained non-child PID'
+    assert_equals 0 "${waiting_status}" \
+        'installer rechecks a failed observation without abandoning the first signal or wait'
     assert_equals 143 "${stale_status}" \
         'installer rejects a retained non-child helper PID'
     [[ ${decoy_survived} == true ]] \
@@ -2373,26 +2396,35 @@ EOF_SIGNAL_VALIDATOR
     python_shim_bin="${TEST_ROOT}/signal-python-shim-bin"
     real_python=$(command -v python3)
     mkdir -p -- "${python_shim_bin}"
+    # Exercise an actual kernel comm with an internal delimiter and LF.
+    ln -s -- /usr/bin/bash "${python_shim_bin}/"$'delay) \nshim'
     cat >"${python_shim_bin}/python3" <<'EOF_SIGNAL_PYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
+exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
+EOF_SIGNAL_PYTHON
+    cat >"${python_shim_bin}/delay.sh" <<'EOF_SIGNAL_DELAY'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(<"/proc/$$/comm") == $'delay) \nshim' ]] || exit 70
 delay_pid=''
 terminate_delay() {
     if [[ -n ${delay_pid} ]]; then
         kill -TERM -- "${delay_pid}" 2>/dev/null || true
         wait "${delay_pid}" 2>/dev/null || true
     fi
+    printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}.term"
     exit 143
 }
 trap terminate_delay TERM
-printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}"
 sleep 0.8 &
 delay_pid=$!
+printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}"
 wait "${delay_pid}"
 delay_pid=''
 trap - TERM
 exec "${REAL_PYTHON:?}" "$@"
-EOF_SIGNAL_PYTHON
+EOF_SIGNAL_DELAY
     chmod +x -- "${python_shim_bin}/python3"
     data_home="${TEST_ROOT}/installer-pre-python-INT"
     validator_started="${TEST_ROOT}/installer-python-shim-INT.pid"
@@ -2413,11 +2445,20 @@ EOF_SIGNAL_PYTHON
     done
     [[ -s ${validator_started} ]] \
         || fail 'Installer delayed python3 shim did not start.'
+    IFS= read -r shim_pid <"${validator_started}" \
+        || test_error 'Cannot read the delayed helper PID.'
+    [[ ${shim_pid} =~ ^[1-9][0-9]*$ && -r /proc/${shim_pid}/stat ]] \
+        || test_error 'Expected a live delayed helper before INT.'
     kill -INT -- "${launcher_pid}"
     launcher_status=0
     wait "${launcher_pid}" || launcher_status=$?
     assert_equals 130 "${launcher_status}" \
         'installer pre-Python INT status'
+    assert_file_text_lf "${validator_started}.term" "${shim_pid}" \
+        'The delayed helper did not acknowledge TERM with its own PID.' \
+        'Cannot read the delayed helper TERM acknowledgement.'
+    [[ ! -e /proc/${shim_pid}/stat ]] \
+        || fail 'The delayed helper was still present after the wrapper exited.'
     assert_no_launcher_leaves_at "${data_home}" \
         'installer pre-Python INT cancellation'
     assert_no_install_temporary_files_at "${data_home}" \

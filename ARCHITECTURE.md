@@ -99,10 +99,17 @@ the original error takes precedence and the close failure is a warning.
 The Bash entrypoint isolates diagnostic writes so a closed descriptor or a
 broken pipe cannot replace the original refusal. It supervises the Python
 helper and keeps ordinary helper failures normalized to status 1.
-HUP, INT, and TERM retain their public
-129/130/143 statuses. Before forwarding TERM or retrying an interrupted wait,
-the wrapper proves that its retained PID is still a direct child, so PID reuse
-cannot redirect cancellation. The Python handler records the first request without
+HUP, INT, and TERM retain their public 129/130/143 statuses. Before forwarding
+TERM the wrapper checks the direct parent in the complete procfs stat record.
+The process name may contain a newline or a closing parenthesis. A failed
+read permits one fresh check. Neither an unverified PID nor an observed
+non-child is signalled. PID lookup and delivery are not atomic.
+During registration the first signal is deferred. Once the helper starts,
+only Bash's `wait -p` result confirms collection. The wrapper resumes an
+interrupted wait even if procfs was unreadable. Persistent observation
+failure can prevent cancellation, so the helper may finish normally while
+the wrapper preserves the requested signal status.
+The Python handler records the first request without
 raising at an arbitrary bytecode; explicit checkpoints convert it into a
 transaction exception only after the affected resource is registered. Later
 catchable requests leave that first flag unchanged and return without mutating
