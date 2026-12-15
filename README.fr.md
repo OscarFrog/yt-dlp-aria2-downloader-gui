@@ -221,8 +221,13 @@ continuer depuis les sous-titres lance le téléchargement.
   activables ou désactivables dans votre lecteur.
 
 Les listes contiennent les pistes distinctes admissibles après filtrage et déduplication.
-Les sous-titres pour personnes sourdes ou malentendantes et les pistes explicitement
-identifiées comme confort audio sont exclus. L'audiodescription reste disponible.
+Le téléchargeur écarte les sous-titres identifiés comme destinés aux personnes
+sourdes ou malentendantes et les pistes de confort audio. L'audiodescription
+est également exclue. Cette règle vaut pour la sélection automatique ou manuelle,
+le choix de toutes les pistes et l’audio seul. Les autres pistes de la même
+langue restent admissibles. Sans piste audio admissible, le téléchargement
+s’arrête. Relancez l’analyse avant de reprendre une ancienne sélection.
+Sans indication distinctive, certaines pistes restent impossibles à reconnaître.
 La disponibilité dépend du programme, du territoire et des droits.
 
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.

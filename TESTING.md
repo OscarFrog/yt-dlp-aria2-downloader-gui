@@ -2925,8 +2925,17 @@ dialog and progress monitor slots independently through both shutdown phases.
 The catalogue suite belongs to the canonical static schedule and keeps raw
 ambiguous track/manifests in its fixtures: Japanese audio under a French global
 version, full versus forced translations, German MAL mixed into `de-forced`,
-the Japanese-labelled French alias, comfort audio and Unicode format IDs.
-It tests policy before selection and again before executing a frozen plan.
+the Japanese-labelled French alias, comfort audio, audio description and Unicode
+format IDs. French, German, English, Spanish, Italian and Polish labels are
+tested independently of the track language. Technical roles, dispositions,
+resource names and multilingual labels must exclude the same tracks before
+automatic, custom or all-track selection, at replay and on older checkpoints.
+Keep unmarked neighbours, ordinary translations and forced tracks. No eligible
+audio must stop planning. Audio-only replay must contain one admitted format.
+Local HLS fixtures check actual requests independently of the final track count.
+Synthetic DASH descriptors test representation attribution and refusal of
+ambiguous identities. A late audio partial replacement must invalidate resume
+authority. Check stream titles and dispositions on audio-only output as well.
 Generic `transcribes-spoken-dialog` does not exclude a full translation.
 Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,
@@ -3055,7 +3064,8 @@ Multitrack final validation uses each video/audio stream's own timeline and pack
 tail, plus the selected-source expectation. A long subtitle or container does
 not compensate for a truncated media stream. Every selected subtitle must
 contain packets. Plan provenance and policy are required even when the MKV
-does not carry a hearing-impaired disposition. The exact subtitle contents and
+does not carry an accessibility disposition. Inspect both source and final
+stream tags and dispositions so remuxing cannot hide positive evidence. The exact subtitle contents and
 decoded audio are checked by synthetic qualification, not by downloading the
 source media twice in production.
 

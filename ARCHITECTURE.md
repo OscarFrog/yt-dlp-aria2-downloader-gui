@@ -953,9 +953,21 @@ supervised engine with private `--track-catalog` and `--track-selection` paths.
 After metadata extraction the
 engine calls `private-art-tracks.py` inside a timed supervised worker. The
 helper reads the HLS rendition metadata, normalizes languages and roles,
-excludes hearing-impaired subtitles and explicit comfort audio, and identifies
-technical variants and exact resource aliases without acquiring subtitle payloads.
-Audio description remains distinct.
+excludes hearing-impaired subtitles, comfort audio and audio description before
+ranking or deduplication, and identifies exact aliases without fetching subtitles.
+Positive evidence follows a resource across its aliases. Language alone never
+establishes a role. The extractor may mix ordinary and adapted tracks under
+one key. Explicit evidence localizes the adapted resource in a mixed group.
+For a supplied DASH manifest only an exact representation can inherit its
+adaptation set's roles and audio purpose. Ambiguous identities stop discovery.
+The diagnostic contains counts by role only. Absent or indistinguishable
+metadata cannot establish a role from the contents of a recording.
+On a direct programme URL, plain video uses automatic audio without subtitles.
+Audio-only replay is restricted to one eligible source. Recheck partial files
+before transfer and the output stream roles with the final duration probe.
+An indirect extraction
+without the required selection binding fails before transfer. Reanalyse old
+catalogues and plans to obtain the new policy and source identities.
 Track language takes precedence over a global version label. Complete and
 forced subtitles remain separate; `transcribes-spoken-dialog` alone is not
 an exclusion. Explicit provider-specific rendition roles take precedence over
@@ -1084,8 +1096,9 @@ disabled; fixups and metadata passes that could rebase streams are disabled. Ret
 native A/V components supply independent packet-clock evidence for each
 merged stream. FFmpeg copies the A/V streams and adds only the selected,
 verified SRT inputs, then explicitly sets language, title and
-default/forced/audio-description dispositions while stripping extraction
-metadata and chapters. FFprobe omits the Matroska stream language for `und`.
+default and forced dispositions while stripping extraction metadata and chapters.
+The source component, merged streams and final MKV are checked for excluded
+roles before publication, including stream dispositions and surviving titles. FFprobe omits the Matroska stream language for `und`.
 Final validation accepts its absence only for audio bound to that exact language
 by the authenticated selection. The engine reuses its authenticated temporary inode,
 remux supervision and no-overwrite publication machinery. The distinct final

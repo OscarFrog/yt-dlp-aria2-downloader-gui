@@ -41,10 +41,11 @@ explain why. Forced subtitles never replace a full translation.
 .TP
 .B --all-tracks
 For compatible video sources, select all distinct admissible audio and subtitle
-tracks after filtering and deduplication. Hearing-impaired subtitles and
-explicitly identified comfort audio are excluded. Audio description remains a
-separate available category. Publish one validated MKV without re-encoding
-audio or video.
+tracks after filtering and deduplication. Exclude identified hearing-impaired
+subtitles, comfort audio and audio description in every selection mode,
+including audio-only downloads. Keep ordinary tracks of the same language.
+Without admissible audio the download stops. Analyse older selections again.
+Publish one validated MKV without re-encoding audio or video.
 .TP
 .B --no-subtitles
 Select audio automatically with no subtitle tracks. Also combine with

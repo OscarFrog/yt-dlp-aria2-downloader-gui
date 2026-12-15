@@ -1974,7 +1974,7 @@ class FixtureCatalogue(TypedDict):
 
 
 catalogue: FixtureCatalogue = {
-    'version': 1, 'id': 'a' * 64, 'policy': 'arte-no-hearing-impaired-v1',
+    'version': 1, 'id': 'a' * 64, 'policy': 'ordinary-tracks-v2',
     'audio': [
         {'id': 'ja', 'label': 'Japanese — original', 'language': 'ja', 'role': 'main', 'original': True},
         {'id': 'fr', 'label': 'French', 'language': 'fr', 'role': 'main', 'original': False},
@@ -2331,6 +2331,14 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         injected = copy.deepcopy(catalogue)
         injected['subtitles'][0][field] = value
         run('invalid-public-' + field + '-' + str(value), {}, 65, injected, count=0)
+
+    for field, value in (('role', 'description'), ('role', 'audio_comfort'), ('label', 'Deutsch (Hörfilm)')):
+        injected = copy.deepcopy(catalogue)
+        injected['audio'][0][field] = value
+        run('excluded-audio-' + field + '-' + str(value), {}, 65, injected, count=0)
+    obsolete = copy.deepcopy(catalogue)
+    obsolete['policy'] = 'arte-no-hearing-impaired-v1'
+    run('obsolete-policy', {}, 65, obsolete, count=0)
 
     hosts = r'''
 source "$1"

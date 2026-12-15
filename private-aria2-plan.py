@@ -1177,6 +1177,8 @@ def resource_plan(args: argparse.Namespace) -> int:
             # including subtitle roles and default dispositions. Old records
             # without this binding cannot admit an ARTE multitrack resume.
             binding_fields['arte_selection'] = root['arte_selection']
+        if root.get('arte_audio_selection') is not None:
+            binding_fields['arte_audio_selection'] = root['arte_audio_selection']
         binding = hashlib.sha256(json.dumps(binding_fields, sort_keys=True).encode()).hexdigest()
     legacy_binding = binding
     if binding is not None and incarnation is not None:
@@ -1555,7 +1557,7 @@ def native_final_template(args: argparse.Namespace) -> str:
     state = None
     if getattr(args, 'ownership', None):
         state = checked_resource_location(read_json(Path(args.ownership), 'resource admission'))
-    if root.get('arte_selection') is not None and state is not None:
+    if state is not None and (root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None):
         # check_native_final revoked the binding before entering this preflight.
         if resource_snapshot(state) != state.get('owned'):
             raise DestinationExistsError('Resource family changed after admission; preserved')
@@ -1616,6 +1618,14 @@ def write_classification(transport: str, count: int) -> int:
 def classify_plan(args: argparse.Namespace) -> int:
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
+    assert isinstance(plan, dict)  # Already required by selected_download.
+    # An indirect URL can resolve to the provider without the engine having
+    # selected a track route. Never download the extractor's unchecked default.
+    if any(item.get("extractor_key") in ("ArteTV", "ArteTVEmbed")
+           or item.get("extractor") in ("ArteTV", "arte:tv", "arte") for item in (plan, root)):
+        binding = root.get("arte_selection") or root.get("arte_audio_selection")
+        if not isinstance(binding, dict) or binding.get("policy") != "ordinary-tracks-v2":
+            raise PlanError("track filtering is required; analyse the programme using its direct page")
 
     requested_formats = root.get("requested_formats")
 

@@ -5085,7 +5085,7 @@ formats = [{'format_id': key, 'ext': 'mp4' if index == 0 else 'm4a',
             'protocol': 'm3u8_native', 'url': f'https://media.invalid/component-{index}?token=PRIVATE_ARTE_TOKEN'}
            for index, key in enumerate(ids)]
 binding = {
-    'version': 1, 'policy': 'arte-no-hearing-impaired-v1',
+    'version': 1, 'policy': 'ordinary-tracks-v2',
     'selection': {'version': 1, 'catalogue_id': 'a' * 64,
                   'audio': ['ja', 'fr', 'de'], 'subtitles': ['fr', 'fr-forced', 'de', 'de-forced'],
                   'default_audio': 'ja', 'default_subtitle': 'fr'},
@@ -5094,7 +5094,7 @@ binding = {
     'postprocess': {'container': 'mkv', 'video': 'copy', 'audio': 'copy', 'subtitle': 'srt'},
 }
 
-def plan(name, selection=binding):
+def plan(name, selection=binding, *, audio=False):
     global sequence
     sequence += 1
     private = root / f'arte-{sequence}'
@@ -5103,7 +5103,10 @@ def plan(name, selection=binding):
     payload = {'id': 'ring-fixture', 'extractor': 'ArteTV', 'extractor_key': 'ArteTV', 'is_live': False,
                'requested_formats': formats, 'webpage_url': 'https://www.arte.tv/fr/videos/example/',
                'requested_downloads': [{'filename': str(output / name)}]}
-    if selection is not None:
+    if audio:
+        payload.pop('requested_formats')
+        payload.update(formats[1], vcodec="none", arte_audio_selection=selection)
+    elif selection is not None:
         payload['arte_selection'] = selection
     source.write_text(json.dumps(payload), encoding='utf-8')
     source.chmod(0o600)
@@ -5112,14 +5115,14 @@ def plan(name, selection=binding):
     request.chmod(0o600)
     args = argparse.Namespace(output_dir=str(output), final_output_dir=str(output),
         final_output_identity=f'{identity.st_dev}:{identity.st_ino}', plan=str(source),
-        state=str(private / 'resources.json'), url_file=str(request), mode='video', hls=False)
+        state=str(private / 'resources.json'), url_file=str(request), mode='audio' if audio else 'video', hls=False)
     with open(os.devnull, 'wb') as sink, contextlib.redirect_stdout(sink):
         module.resource_plan(args)
     replay = json.loads((private / 'transfer-plan.json').read_text())
-    assert [item['format_id'] for item in replay['formats']] == ids
-    assert replay.get('arte_selection') == selection
+    assert [item['format_id'] for item in replay['formats']] == ([ids[1]] if audio else ids)
+    assert replay.get('arte_audio_selection' if audio else 'arte_selection') == selection
     state = json.loads(Path(args.state).read_text())
-    expected_name = Path(name).stem + ('.tracks.mkv' if selection is not None else '.mkv')
+    expected_name = name if audio else Path(name).stem + ('.tracks.mkv' if selection is not None else '.mkv')
     assert state['final_name'] == expected_name
     return args
 
@@ -5214,6 +5217,33 @@ with patch.object(module, "replace_private_json", wraps=module.replace_private_j
 assert snapshot(late_subtitle) == before
 state(late, 'save')
 refused(plan('Late été.mkv'), late_subtitle)
+
+# A resumed audio input can change while the final output is still absent.
+voice = {'policy': 'ordinary-tracks-v2', 'source_identity': 'ordinary'}
+current = plan('Voice.m4a', voice, audio=True)
+state(current, 'admit')
+partial = output / 'Voice.m4a.part'
+partial.write_bytes(b'ordinary audio')
+state(current, 'save')
+refused(plan('Voice.m4a', {**voice, 'source_identity': 'other'}, audio=True), partial)
+current = plan('Voice.m4a', voice, audio=True)
+state(current, 'admit')
+replacement = root / 'replacement'
+replacement.write_bytes(b'foreign audio')
+replacement.replace(partial)
+before = snapshot(partial)
+try:
+    module.check_native_final(argparse.Namespace(
+        plan=current.plan, output_dir=str(output), final_output_dir=str(output),
+        final_output_identity=current.final_output_identity, mode='audio', ownership=current.state))
+except module.DestinationExistsError as exc:
+    assert 'Resource family changed after admission' in str(exc)
+else:
+    raise AssertionError('late audio replacement reached native yt-dlp')
+assert json.loads(Path(current.state).read_bytes())['binding'] is None
+state(current, 'save')
+assert snapshot(partial) == before
+refused(plan('Voice.m4a', voice, audio=True), partial)
 
 source = Path(owner.plan)
 result = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],

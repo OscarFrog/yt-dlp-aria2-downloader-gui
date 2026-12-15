@@ -15,7 +15,7 @@ from collections import deque
 from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
 import errno
-from functools import partial
+from functools import cache, partial
 import hashlib
 from heapq import merge
 import importlib.util
@@ -38,7 +38,7 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_STREAMS = 48
-POLICY = "arte-no-hearing-impaired-v1"
+POLICY = "ordinary-tracks-v2"
 LANGUAGES = {
     "ja": "jpn", "jpn": "jpn", "fr": "fra", "fra": "fra", "fre": "fra",
     "de": "deu", "deu": "deu", "ger": "deu", "en": "eng", "eng": "eng",
@@ -181,8 +181,8 @@ def checked_expected(expected: dict) -> None:
                 raise MediaError("Track title is invalid")
             if type(track.get("default")) is not bool:
                 raise MediaError("Default disposition is invalid")
-            allowed_roles = {"main", "description"} if kind == "audio" else {"full", "forced"}
-            if track.get("role") not in allowed_roles:
+            allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
+            if track.get("role") not in allowed_roles or track_validator().accessibility_role(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (track["role"] == "forced")):
@@ -193,8 +193,8 @@ def checked_expected(expected: dict) -> None:
         raise MediaError("Selection contains several default subtitles")
 
 
-def validate_provenance(plan: dict, expected: dict) -> None:
-    checked_expected(expected)
+@cache
+def track_validator():
     source = Path(__file__).with_name("private-art-tracks.py")
     spec = importlib.util.spec_from_file_location("art_tracks_validation", source)
     if spec is None or spec.loader is None:
@@ -202,6 +202,12 @@ def validate_provenance(plan: dict, expected: dict) -> None:
     sys.dont_write_bytecode = True
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def validate_provenance(plan: dict, expected: dict) -> None:
+    checked_expected(expected)
+    module = track_validator()
     try:
         module.validate_plan_provenance(plan, expected)
     except module.ArteError as exc:
@@ -279,8 +285,6 @@ def remux_arguments(expected: dict, plan: dict, reference: Path | None = None) -
                 disposition.append("default")
             if track["role"] == "forced":
                 disposition.append("forced")
-            if track["role"] == "description":
-                disposition.append("visual_impaired")
             result.extend([
                 f"-metadata:s:{kind}:{index}", f"language={language(track['language'])}",
                 f"-metadata:s:{kind}:{index}", f"title={track['title']}",
@@ -412,6 +416,25 @@ def tolerance(duration: Decimal) -> Decimal:
     return min(Decimal(5), max(Decimal(1), duration / 50))
 
 
+def check_stream_role(stream: dict, kind: str) -> None:
+    """Check incoming metadata before remux strips it and again after remux."""
+    disposition = stream.get("disposition", {})
+    if not isinstance(disposition, dict) or any(
+            type(disposition.get(key, 0)) is not int or disposition.get(key, 0) != 0
+            for key in ("hearing_impaired", "visual_impaired", "descriptions", "captions")):
+        raise MediaError("Output contains an excluded accessibility disposition")
+    if track_validator().accessibility_role(stream, kind):
+        raise MediaError("Output contains excluded accessibility metadata")
+
+
+def check_audio_only(probe: dict) -> None:
+    streams = probe.get("streams")
+    if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+            or streams[0].get("codec_type") != "audio" or not isinstance(streams[0].get("disposition"), dict)):
+        raise MediaError("Expected one independently identified audio stream")
+    check_stream_role(streams[0], "audio")
+
+
 def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
     streams = probe.get("streams")
     if not isinstance(streams, list) or not 2 <= len(streams) <= MAX_STREAMS:
@@ -431,6 +454,8 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
             raise MediaError("Output contains an invalid disposition")
         if kind not in categories or disposition.get("attached_pic", 0):
             raise MediaError("Output contains an unexpected stream or attachment")
+        if kind in ("audio", "subtitle"):
+            check_stream_role(stream, kind)
         categories[kind].append(stream)
     return categories["video"], categories["audio"], categories["subtitle"]
 
@@ -562,6 +587,8 @@ def probe_components(plan: dict, expected: dict) -> dict:
         if not isinstance(streams, list) or len(streams) != 1 or streams[0].get("codec_type") != kind:
             raise MediaError("Source component contains unexpected streams")
         stream = streams[0]
+        if kind == "audio":
+            check_stream_role(stream, kind)
         duration = duration_from_stream(stream) or decimal_value(selected.get("duration"), positive=True)
         if duration is None:
             raise MediaError("Source component duration is unavailable")
@@ -724,8 +751,6 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                                     ("subtitle", subtitles, expected["subtitles"])):
         for stream, track in zip(streams, selected):
             disposition = stream.get("disposition") or {}
-            if not isinstance(disposition, dict) or disposition.get("hearing_impaired", 0):
-                raise MediaError("Output contains an excluded hearing-impaired track")
             tags = stream.get("tags") or {}
             if not isinstance(tags, dict):
                 raise MediaError("Output contains invalid track metadata")
@@ -752,8 +777,6 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             forced = track.get("forced", False)
             if disposition.get("forced", 0) != int(forced):
                 raise MediaError("Output forced subtitle disposition differs from the selection")
-            if disposition.get("visual_impaired", 0) != int(track["role"] == "description"):
-                raise MediaError("Audio-description disposition differs from the selection")
     if not source:
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues") or {}
@@ -1048,6 +1071,8 @@ def run_cli() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Validate private media assembly")
     commands = parser.add_subparsers(dest="command", required=True)
+    audio = commands.add_parser("check-audio")
+    audio.add_argument("--probe", type=Path, required=True)
     options = commands.add_parser("remux-arguments")
     options.add_argument("--expected", type=Path, required=True)
     options.add_argument("--plan", type=Path, required=True)
@@ -1076,6 +1101,9 @@ def run_cli() -> int:
     cleanup.add_argument("--records", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "check-audio":
+            check_audio_only(read_private_json(args.probe))
+            return 0
         expected = read_private_json(args.expected)
         if args.command == "probe-components":
             write_private_json(args.output, probe_components(read_private_json(args.plan), expected))

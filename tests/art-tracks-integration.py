@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from unittest import mock
 import urllib.request
@@ -746,7 +747,7 @@ class CatalogueTests(unittest.TestCase):
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         selected["_arte_sources"]["subtitle_aliases"][0]["evidence"]["hearing_impaired"] = True
         expected["plan_digest"] = ARTE.canonical_digest(selected)
-        with self.assertRaisesRegex(ARTE.ArteError, "hearing-impaired track is forbidden"):
+        with self.assertRaisesRegex(ARTE.ArteError, "accessibility track is forbidden"):
             ARTE.validate_plan_provenance(selected, expected)
 
     def test_obsolete_catalogue_policy_cannot_authorize_apply_or_resume(self):
@@ -1278,15 +1279,196 @@ class CatalogueTests(unittest.TestCase):
         self.plan["formats"].append(item)
         self.resources[MASTER] += (f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio_0",LANGUAGE="fr",NAME="{name}",CHARACTERISTICS="{characteristic}",URI="{suffix}.m3u8"\n').encode()
 
-    def test_comfort_audio_excluded_but_description_preserved(self):
+    def test_all_excludes_comfort_and_description(self):
         self.add_audio("français (confort audio)", "public.accessibility.enhances-speech-intelligibility", "comfort")
         self.add_audio("français (audiodescription)", "public.accessibility.describes-video", "description")
         catalogue = self.catalogue()
-        self.assertEqual(len(catalogue["audio"]), 4)
-        self.assertIn("fr-description", ARTE.choose(catalogue, "all")["audio"])
-        self.assertIn({"kind": "audio", "id": "VF-audio-comfort", "role": "hearing_impaired"},
+        self.assertEqual(ARTE.choose(catalogue, "all")["audio"], ["ja", "de", "fr"])
+        self.assertIn({"kind": "audio", "id": "VF-audio-description", "role": "audio_description"},
                       catalogue["_private"]["excluded"])
-        self.assertEqual(len(catalogue["_private"]["excluded"]), 2)
+        self.assertIn({"kind": "audio", "id": "VF-audio-comfort", "role": "audio_comfort"},
+                      catalogue["_private"]["excluded"])
+        self.assertEqual(len(catalogue["_private"]["excluded"]), 3)
+
+    def test_multilingual_accessibility_evidence_is_track_local(self):
+        names = {
+            "fr": ("Sourds et malentendants", "confort audio", "Audio-description"),
+            "de": ("Für Gehörlose und Schwerhörige", "Klare Sprache", "Hörfilm"),
+            "en": ("Deaf and hard of hearing", "Enhanced dialogue", "Audio description"),
+            "es": ("Para personas con discapacidad auditiva", "Voz clara", "Audiodescripción"),
+            "it": ("Per sordi e ipo udenti", "Dialoghi chiari", "Audiodescrizione"),
+            "pl": ("Dla osób niesłyszących", "Wyraźna mowa", "Audiodeskrypcja"),
+        }
+        markers = (
+            ("subtitle", "hearing_impaired", "hearing_impaired", "describes-music-and-sound", "x_st_VA-MAL_7.m3u8"),
+            ("audio", "audio_comfort", "audio_comfort", "enhances-speech-intelligibility", "p_aud_VOF-FRA_2_37_CA.m3u8"),
+            ("audio", "audio_description", "visual_impaired", "describes-video", "p_aud_VAAUD-AUD_3_44.m3u8"),
+        )
+        for locale, labels in names.items():
+            spoken = "de" if locale == "fr" else "fr"
+            for label, (kind, expected, flag, characteristic, filename) in zip(labels, markers, strict=True):
+                crossed = unicodedata.normalize("NFD", label.upper().replace(" ", " –_ "))
+                for evidence in ({"name": label}, {"audio_track": {"displayName": f"({crossed})"}},
+                                 {"roles": ["main", {"value": flag}]}, {"metadata": {flag: True}},
+                                 {"resource_path": "/" + filename}, {"format_id": "VF-STF-audio_0-" + crossed},
+                                 {"hls": {"ROLE": "main", "NAME": label, "LANGUAGE": spoken,
+                                          "CHARACTERISTICS": "public.accessibility." + characteristic}},
+                                 {"hls": {"CHARACTERISTICS": "public.accessibility." + characteristic}}):
+                    with self.subTest(locale=locale, kind=kind, evidence=evidence):
+                        self.assertEqual(ARTE.role_of({"language": spoken, "default": True, "forced": True,
+                                                      **evidence}, kind), (expected, False))
+
+    def test_markers_are_scoped_to_their_technical_context(self):
+        for marker in ("VF-STMF", "VA-STMA", "STSM", "STMF", "STMA", "SDH", "SME", "MAL", "VF-MAL", "VA-MAL"):
+            with self.subTest(marker=marker):
+                self.assertEqual(ARTE.role_of({"role": marker}, "subtitle")[0], "hearing_impaired")
+        for marker in ("VFAUD", "VAAUD", "AD", "description", "audio_description", "audio-description"):
+            self.assertEqual(ARTE.role_of({"roles": ["original", marker]}, "audio"), ("audio_description", False))
+        for marker in ("audio_comfort", "comfort", "enhanced-audio-intelligibility", "clear speech", "Hörkomfort"):
+            self.assertEqual(ARTE.role_of({"roles": ["default", marker]}, "audio"), ("audio_comfort", False))
+        for code, role in (("1", "audio_description"), ("2", "audio_comfort"), ("8", "audio_comfort")):
+            descriptor = {"schemeIdUri": "urn:tva:metadata:cs:AudioPurposeCS:2007", "value": code}
+            self.assertEqual(ARTE.role_of({"accessibility": [descriptor]}, "audio")[0], role)
+            self.assertEqual(ARTE.role_of({"accessibility": [{"value": code}]}, "audio")[0], "main")
+        for lang in ("fr-CA", "fr-AD", "mal", "sme", "ca", "cc", "en", "en-CC", "de-AT", "es-419"):
+            with self.subTest(language=lang):
+                source = {"url": BASE + "movie_CA.m3u8?version=VFAUD", "language": lang,
+                          "format_note": "audiodescription [VFAUD]", "format_id": "VF-STMF-audio_0-VO",
+                          "audio_description": False, "hearing_impaired": 0}
+                self.assertEqual(ARTE.role_of(ARTE.own_evidence(source), "audio")[0], "main")
+                self.assertEqual(ARTE.role_of({"language": lang, "role": "forced",
+                                              "hls": {"CHARACTERISTICS": "public.accessibility.transcribes-spoken-dialog"}},
+                                             "subtitle"), ("forced", False))
+
+    def test_exclusion_precedes_alias_collapse_and_reaches_every_choice(self):
+        for key in ("de-forced", "de-acc"):
+            with self.subTest(key=key):
+                self.plan, self.resources = raw_fixture()
+                self.fetch = FakeFetch(self.resources)
+                resource = self.plan["subtitles"]["de-forced"][1]
+                self.plan["subtitles"].setdefault(key, []).append(dict(resource, roles=["forced"]))
+                self.plan["subtitles"]["de-forced"].append(dict(resource, hearing_impaired=True))
+                self.add_audio("Französisch (Audiodeskription)", "public.accessibility.describes-video", "ad")
+                self.add_audio("Französisch (Klare Sprache)", "public.accessibility.enhances-speech-intelligibility", "ca")
+                catalogue = self.catalogue()
+                visible = ARTE.public_catalogue(catalogue)
+                self.assertEqual({row["id"] for row in visible["audio"]}, {"ja", "de", "fr"})
+                self.assertEqual({row["id"] for row in visible["subtitles"]}, {"de", "de-forced", "fr", "fr-forced"})
+                for choice in (ARTE.choose(visible), ARTE.choose(visible, "all"),
+                               ARTE.choose(visible, "custom", ["fr"], ["de-forced"])):
+                    selected, expected, _ = self.apply(catalogue, choice)
+                    ARTE.validate_plan_provenance(selected, expected)
+                    self.assertTrue(all(track["role"] == "main" for track in expected["audio"]))
+                    self.assertNotIn("VA-MAL", json.dumps(selected["subtitles"]))
+                self.assertFalse(any("VA-MAL" in url for url in self.fetch.calls))
+                for identifier in ("fr-description", "fr-comfort"):
+                    with self.assertRaisesRegex(ARTE.ArteError, "unavailable or excluded"):
+                        ARTE.choose(visible, "custom", [identifier], [])
+                ordinary = ARTE.choose(visible, "custom", ["fr"], [])
+                selected, expected, _ = self.apply(catalogue, ordinary)
+                selected["requested_formats"][1]["visual_impaired"] = True
+                expected["plan_digest"] = ARTE.canonical_digest(selected)
+                with self.assertRaisesRegex(ARTE.ArteError, "forbidden"):
+                    ARTE.validate_plan_provenance(selected, expected)
+                for document in (catalogue, expected):
+                    document["policy"] = "arte-no-hearing-impaired-v1"
+                with self.assertRaisesRegex(ARTE.ArteError, "obsolete"):
+                    ARTE.choose(catalogue, "all")
+                with self.assertRaisesRegex(ARTE.ArteError, "does not match"):
+                    ARTE.validate_plan_provenance(selected, expected)
+
+    def test_dash_descriptors_inherit_only_within_their_adaptation_set(self):
+        manifest = BASE + "movie.mpd"
+        self.plan["formats"] = [
+            {"url": manifest, "manifest_url": manifest, "vcodec": "none", "language": "fr",
+             "format_id": key} for key in ("ordinary", "described", "comfort", "original")]
+        self.plan["subtitles"] = {"fr": [
+            {"url": manifest, "manifest_url": manifest, "format_id": key, "ext": "vtt"}
+            for key in ("ordinary_sub", "sdh")]}
+        self.resources[manifest] = b"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>
+          <AdaptationSet><Role value="main"/>
+            <Representation id="ordinary"/>
+            <Representation id="described"><Role value="description"/></Representation>
+            <Representation id="original"><Label>Version originale</Label></Representation>
+          </AdaptationSet>
+          <AdaptationSet><Accessibility schemeIdUri="urn:tva:metadata:cs:AudioPurposeCS:2007" value="8"/>
+            <Representation id="comfort"/>
+          </AdaptationSet>
+          <AdaptationSet><Representation id="ordinary_sub"/><Representation id="sdh">
+            <Role schemeIdUri="urn:mpeg:dash:role:2011" value="caption"/>
+          </Representation></AdaptationSet>
+        </Period></MPD>"""
+        catalogue = self.catalogue()
+        self.assertEqual({row["role"] for row in catalogue["_private"]["excluded"]},
+                         {"hearing_impaired", "audio_comfort", "audio_description"})
+        for kind, allowed in (("audio", {"ordinary", "original"}), ("subtitles", {"ordinary_sub"})):
+            self.assertEqual({i["source"]["format_id"] for i in catalogue["_private"][kind].values()}, allowed)
+        self.assertEqual(self.fetch.calls, [manifest])
+        self.plan["formats"][0]["format_id"] = "unattributed"
+        with self.assertRaisesRegex(ARTE.ArteError, "bind the track"):
+            self.catalogue()
+        self.resources[manifest] = b'<!DOCTYPE MPD [<!ENTITY x "x">]><MPD/>'
+        with self.assertRaisesRegex(ARTE.ArteError, "Unsafe DASH"):
+            self.catalogue()
+
+    def test_audio_fragment_alias_keeps_master_role(self):
+        self.add_audio("Französisch", "public.accessibility.describes-video", "neutral")
+        self.plan["formats"][-1]["url"] += "#other-name"
+        catalog = self.catalogue()
+        self.assertEqual(ARTE.choose(catalog, "all")["audio"], ["ja", "de", "fr"])
+        self.assertIn({"kind": "audio", "id": "VF-audio-neutral", "role": "audio_description"},
+                      catalog["_private"]["excluded"])
+
+    def test_short_titles_are_not_language_codes(self):
+        for lang in ("sme", "mal", "sdh", "fr-CA"):
+            self.plan["subtitles"][lang] = [{"url": BASE + "document-" + str(len(self.plan["subtitles"])) + ".vtt"}]
+        chosen = ARTE.choose(self.catalogue(), "all")
+        self.assertTrue({"sme", "mal", "sdh", "fr-ca"}.issubset(chosen["subtitles"]))
+        for label in ("SME – Français", "Deutsch [SME] 2", "Polski SME"):
+            self.assertEqual(ARTE.role_of({"NAME": label}, "subtitle"), ("hearing_impaired", False))
+        for kind, token, role in (("subtitle", "SME", "hearing_impaired"),
+                                  ("audio", "AD", "audio_description")):
+            for field in ("NAME", "title"):
+                self.assertEqual(ARTE.role_of({field: token}, kind), (role, False))
+                self.assertEqual(ARTE.role_of({"LANGUAGE": token}, kind),
+                                 ("main" if kind == "audio" else "full", False))
+
+    def test_mixed_accessibility_key_and_fragment_alias(self):
+        for suffix in ("acc", "SDH", "sme"):
+            with self.subTest(suffix=suffix):
+                plan, resources = raw_fixture()
+                ordinary, adapted = plan["subtitles"].pop("de-forced")
+                plan["subtitles"]["de-" + suffix] = [ordinary, adapted]
+                plan["subtitles"]["de"].append(dict(adapted, url=adapted["url"] + "#alias"))
+                catalogue = ARTE.build_catalogue(plan, FakeFetch(resources))
+                sources = catalogue["_private"]["subtitles"]
+                self.assertEqual(sources["de-forced"]["source"]["url"], ordinary["url"])
+                self.assertNotIn(adapted["url"], json.dumps(sources))
+
+    def test_no_accessibility_fallback_in_audio_only_or_video(self):
+        self.add_audio("Commentaire", "public.accessibility.describes-video", "described")
+        excluded = self.plan["formats"][-1]
+        self.plan["requested_downloads"] = [{**excluded, "filename": "/private/example.mp4"}]
+        self.plan["title"] = "Audiodescription – Klare Sprache"
+        selected = ARTE.audio_plan(self.plan, self.fetch)
+        self.assertEqual(len(selected["formats"]), 1)
+        self.assertEqual(selected["formats"][0]["language"], "ja")
+        self.assertNotIn(excluded["url"], json.dumps(selected))
+        replay = {k: v for k, v in selected.items() if k not in ("webpage_url", "original_url")}
+        replay["formats"] = [{k: v for k, v in replay.items() if k not in ("formats", "requested_downloads")}]
+        ARTE.check_audio_replay(selected, replay)
+        for change in ({"visual_impaired": True}, {"url": excluded["url"]}):
+            altered = copy.deepcopy(selected)
+            altered["formats"][0].update(change)
+            with self.assertRaisesRegex(ARTE.ArteError, "obsolete or differs|forbidden"):
+                ARTE.check_audio_replay(altered, replay)
+        replay["formats"].append(excluded)
+        with self.assertRaisesRegex(ARTE.ArteError, "obsolete or differs"):
+            ARTE.check_audio_replay(selected, replay)
+        self.plan["formats"] = [excluded]
+        for action in (ARTE.build_catalogue, ARTE.audio_plan):
+            with self.assertRaisesRegex(ARTE.ArteError, "No admissible audio"):
+                action(self.plan, self.fetch)
 
     def test_ambiguous_ordinary_audio_mixes_remain_distinct(self):
         original = next(item["format_id"] for item in self.plan["formats"] if item.get("language") == "fr")

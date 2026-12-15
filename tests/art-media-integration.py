@@ -683,14 +683,33 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
-    def test_description_is_a_distinct_allowed_audio_role(self) -> None:
-        self.expected["audio"][0]["role"] = "description"
-        self.probe["streams"][1]["disposition"]["visual_impaired"] = 1
-        MEDIA.validate_media(self.probe, self.expected, {})
-        arguments = MEDIA.remux_arguments(self.expected, {})
-        audio_dispositions = [arguments[index + 1] for index, option in enumerate(arguments)
-                              if option == "-disposition:a:0"]
-        self.assertEqual(audio_dispositions, ["default+visual_impaired"])
+    def test_excluded_tracks_cannot_be_authorized_by_remux_metadata(self) -> None:
+        for role in ("description", "audio_description", "audio_comfort"):
+            expected = copy.deepcopy(self.expected)
+            expected["audio"][0]["role"] = role
+            with self.subTest(role=role), self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
+                MEDIA.remux_arguments(expected, {})
+        for index, field, value in ((1, "disposition", {"visual_impaired": 1}),
+                                    (1, "disposition", {"descriptions": 1}),
+                                    (2, "disposition", {"hearing_impaired": 1}),
+                                    (1, "tags", {"title": "Hörfilm"}),
+                                    (1, "tags", {"title": "Klare Sprache"}),
+                                    (2, "tags", {"title": "Dla osób niesłyszących"})):
+            probe = copy.deepcopy(self.probe)
+            probe["streams"][index][field].update(value)
+            with self.subTest(value=value), self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
+                MEDIA.validate_media(probe, self.expected, {})
+
+    def test_audio_only_dispositions_and_titles_are_checked_before_publication(self) -> None:
+        ordinary = {"codec_type": "audio", "disposition": {"visual_impaired": 0}, "tags": {"language": "fr-CA"}}
+        MEDIA.check_audio_only({"streams": [ordinary]})
+        for extra in ({"disposition": {"visual_impaired": 1}}, {"tags": {"title": "Audiodescripción"}},
+                      {"tags": {"handler_name": "Klare Sprache"}}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(MEDIA.MediaError, "excluded accessibility"):
+                MEDIA.check_audio_only({"streams": [{**ordinary, **extra}]})
+        for streams in ([], [ordinary, ordinary], [{"codec_type": "audio"}]):
+            with self.assertRaisesRegex(MEDIA.MediaError, "one independently identified audio"):
+                MEDIA.check_audio_only({"streams": streams})
 
     def test_empty_subtitle_and_extraction_metadata_are_rejected(self) -> None:
         self.probe["packet_evidence"]["2"]["count"] = 0
@@ -1266,7 +1285,7 @@ prepare_arte_subtitles
             calls.touch(mode=0o600)
             expectation = Path(directory) / "expected"
             expectation.touch(mode=0o600)
-            expectation.write_text(json.dumps({"version": 1, "policy": "arte-no-hearing-impaired-v1",
+            expectation.write_text(json.dumps({"version": 1, "policy": "ordinary-tracks-v2",
                                                 "subtitles": []}), encoding="utf-8")
             result = subprocess.run(["bash", "-s", "--", directory, PROJECT / "private-art-tracks.py"],
                                     input=source + program, env=dict(os.environ, PYTHONIOENCODING="cp037"),
@@ -1293,6 +1312,7 @@ parse_arguments "$@"
 URL_HOST=arte.tv
 validate_mode_selection
 printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
+if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
 '''
         cases = [
             (["--tracks-auto"], 0, "auto|false|true"),
@@ -1306,7 +1326,7 @@ printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
             (["--no-subtitles", "--track-selection", "selection.json"], 64, ""),
             (["--mode", "audio", "--no-subtitles"], 64, ""),
             (["--mode", "audio"], 0, "|false|false"),
-            ([], 0, "|false|false"),
+            ([], 0, "auto|true|true"),
         ]
         for arguments, status, output in cases:
             with self.subTest(arguments=arguments):
@@ -1355,8 +1375,9 @@ def create_hls_fixture(web: Path, base: str, *, duration: int = 4, gop: int = 10
     renditions = []
     for number, (lang, name, role) in enumerate((
             ("ja", "japonais (VO)", "main"), ("fr", "français", "main"),
-            ("de", "allemand", "main"), ("de", "Deutsch confort audio", "hearing_impaired"))):
-        stem = "comfort" if role != "main" else lang
+            ("de", "allemand", "main"), ("de", "Deutsch confort audio", "comfort"),
+            ("fr", "Französisch (Audiodeskription)", "description"))):
+        stem = role if role != "main" else lang
         audio = web / stem
         audio.mkdir()
         command(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
@@ -1365,8 +1386,8 @@ def create_hls_fixture(web: Path, base: str, *, duration: int = 4, gop: int = 10
                  f"{5 + 0.02 * (number + 1) + 1024 / 48000:.9f}", "-muxdelay", "0",
                  "-f", "hls", "-hls_time", "1",
                  "-hls_playlist_type", "vod", str(audio / "index.m3u8")])
-        attributes = (',CHARACTERISTICS="public.accessibility.describes-music-and-sound"'
-                      if role != "main" else "")
+        characteristics = {"comfort": "enhances-speech-intelligibility", "description": "describes-video"}
+        attributes = f',CHARACTERISTICS="public.accessibility.{characteristics[role]}"' if role != "main" else ""
         renditions.append(f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{name}",LANGUAGE="{lang}",'
                           f'AUTOSELECT=YES,DEFAULT={"YES" if lang == "ja" else "NO"},URI="{stem}/index.m3u8"{attributes}')
         formats.append({
@@ -1805,7 +1826,9 @@ if REAL_TOOLS:
             start_requests = len(RequestHandler.requests)
             selection_arguments = ["--all-tracks" if preset == "all" else "--tracks-auto"]
             on_tick = None
-            if preset == "all-none":
+            if preset == "implicit":
+                selection_arguments = []
+            elif preset == "all-none":
                 selection_arguments = ["--all-tracks", "--no-subtitles"]
             elif preset == "auto-none":
                 selection_arguments = ["--no-subtitles"]
@@ -1934,8 +1957,12 @@ if REAL_TOOLS:
                                   b"[SUBTITLE_VALIDATION]", b"selected-subtitles/", b"SubtitleConvertor"):
                     self.assertNotIn(forbidden, output)
             prefix = getattr(self, "source_prefix", "")
-            self.assertFalse(any(path.startswith(prefix + "/comfort/") for path in requests), requests)
-            self.assertFalse(any("VA-MAL" in path for path in requests if path.endswith(".vtt")), requests)
+            self.assertFalse(any(path.startswith((prefix + "/comfort/", prefix + "/description/"))
+                                 for path in requests), requests)
+            for stream in audios + subtitles:
+                for flag in ("hearing_impaired", "visual_impaired", "descriptions", "captions"):
+                    self.assertEqual(stream["disposition"].get(flag, 0), 0)
+            self.assertFalse(any("VA-MAL" in path for path in requests), requests)
             self.assertTrue(any(path.startswith(prefix + "/video/") and path.endswith(".ts") for path in requests))
             self.assertTrue(any(path.startswith(prefix + "/ja/") and path.endswith(".ts") for path in requests))
             return final
@@ -2166,6 +2193,32 @@ if REAL_TOOLS:
 
         def test_automatic_audio_without_subtitle_requests(self) -> None:
             self.run_scenario("auto-none", ("jpn",), [])
+            self.run_scenario("implicit", ("jpn",), [])
+            # Rank a described mix first in the unfiltered ba/b plan. The
+            # second invocation must see only one ordinary frozen format.
+            plan = json.loads(self.seed.read_bytes())
+            for item in plan["formats"]:
+                if "/description/" in item["url"]:
+                    item["preference"] = 100
+            seed = self.root / "audio-only.json"
+            write_json(seed, plan)
+            directory = self.root / "audio-only"
+            directory.mkdir(mode=0o700)
+            result = self.root / "audio-only.result"
+            first = len(RequestHandler.requests)
+            completed = capture_engine([
+                "bash", str(PROJECT / "download-video.sh"), "--mode", "audio", "--output-dir", str(directory),
+                "--result-file", str(result), "--machine-progress", "https://www.arte.tv/fr/videos/133131-synthetic/"],
+                dict(self.environment, ARTE_FIXTURE_SEED=str(seed)), self.root)
+            self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr).decode(errors="replace")[-4000:])
+            final = Path(result.read_text().strip())
+            self.assertEqual(list(directory.iterdir()), [final])
+            streams = json.loads(command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(final)]).stdout)["streams"]
+            self.assertEqual([item["codec_type"] for item in streams], ["audio"])
+            requests = RequestHandler.requests[first:]
+            self.assertTrue(any(path.startswith("/ja/") and path.endswith(".ts") for path in requests), requests)
+            self.assertFalse(any(path.startswith(("/comfort/", "/description/", "/video/")) or "MAL" in path
+                                 or path.endswith(".vtt") for path in requests), requests)
 
         def test_selected_audio_unavailable_never_falls_back_to_excluded(self) -> None:
             directory = self.root / "unavailable"
@@ -2230,7 +2283,7 @@ if REAL_TOOLS:
                 self.assertFalse(result.exists())
                 requests = RequestHandler.requests[start_requests:]
                 self.assertIn("/ja/index.m3u8", requests)
-                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/", "/description/")) for path in requests))
             except BaseException as error:
                 primary = error
                 raise

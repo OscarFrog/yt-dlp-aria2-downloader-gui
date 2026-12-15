@@ -3067,7 +3067,8 @@ wait_for_arte_catalogue() {
 
 # Export only bounded labels and verified choices, never extraction data.
 arte_gui_catalogue() {
-    python3 -I -B - "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
+    python3 -I -B - "${SCRIPT_DIR}/private-art-tracks.py" "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
+import importlib.util
 import json
 import os
 import re
@@ -3111,13 +3112,22 @@ def read_private(path):
             primary.add_note(f'Private track close also failed (errno {later.errno}).')
 
 try:
+    spec = importlib.util.spec_from_file_location('public_tracks', sys.argv.pop(1))
+    if spec is None or spec.loader is None:
+        raise ValueError('missing track validator')
+    tracks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tracks)
     catalogue = json.loads(read_private(sys.argv[1]))
     if (not isinstance(catalogue, dict) or catalogue.get('version') != 1
-            or catalogue.get('policy') != 'arte-no-hearing-impaired-v1'
+            or catalogue.get('policy') != tracks.POLICY
             or not re.fullmatch(r'[0-9a-f]{64}', catalogue.get('id', ''))):
         raise ValueError('invalid catalogue')
+    try:
+        tracks.validate_catalogue(catalogue)
+    except tracks.ArteError as failure:
+        raise ValueError('inadmissible public catalogue') from failure
     groups = {}
-    for kind, allowed in [('audio', {'main', 'description'}), ('subtitles', {'full', 'forced'})]:
+    for kind, allowed in [('audio', {'main'}), ('subtitles', {'full', 'forced'})]:
         rows = catalogue.get(kind)
         if not isinstance(rows, list) or len(rows) > 32 or (kind == 'audio' and not rows):
             raise ValueError('invalid tracks')

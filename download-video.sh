@@ -51,6 +51,7 @@ YTDLP_BATCH_FILE_TMP=''
 YTDLP_BATCH_FILE_IDENTITY=''
 YTDLP_BATCH_PARENT_IDENTITY=''
 ARTE_ENABLED=false
+ARTE_AUDIO_ONLY=false
 ARTE_CATALOG=''
 ARTE_SELECTION=''
 ARTE_PRESET=''
@@ -2453,14 +2454,21 @@ capture_media_probe() {
 probe_media_summary() {
     local summary_variable=$1 media_path=$2
     local summary_value='' probe_status=0
+    local probe_fields='format=start_time,duration:stream=codec_type:stream_disposition=attached_pic'
+    if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        probe_fields='format=start_time,duration:stream=codec_type:stream_disposition:stream_tags'
+    fi
 
     # shellcheck disable=SC2310 # Probe failures become explicit validation results.
     capture_media_probe -v error \
-        -show_entries 'format=start_time,duration:stream=codec_type:stream_disposition=attached_pic' \
+        -show_entries "${probe_fields}" \
         -of json \
         "${media_path}" || probe_status=$?
     ((probe_status != 124 && probe_status != 137)) || return 124
     ((probe_status == 0)) || return 1
+    if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        python3 "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || return 1
+    fi
     summary_value=$(python3 -c '
 import json
 import sys
@@ -3136,6 +3144,21 @@ validate_mode_selection() {
         fi
         ARTE_PRESET=${ARTE_PRESET:-auto}
     fi
+    # A missing track option must not reopen an unfiltered extractor fallback.
+    # Preserve the ordinary CLI default of no subtitles.
+    if [[ -z ${ARTE_CATALOG}${ARTE_SELECTION}${ARTE_PRESET} ]]; then
+        case ${URL_HOST} in
+            arte.tv | *.arte.tv)
+                if [[ ${MODE} == audio ]]; then
+                    ARTE_AUDIO_ONLY=true
+                else
+                    ARTE_PRESET=auto
+                    ARTE_NO_SUBTITLES=true
+                fi
+                ;;
+            *) ;;
+        esac
+    fi
     if [[ -n ${ARTE_CATALOG}${ARTE_SELECTION}${ARTE_PRESET} ]]; then
         if [[ ${MODE} != video || ${YOUTUBE_HLS_FIREFOX} == true ]]; then
             error 'track selection requires the ordinary video profile.'
@@ -3220,7 +3243,7 @@ initialize_runtime_dependencies() {
     ARTE_TRACKS_HELPER="${script_dir}/private-art-tracks.py"
     ARTE_MEDIA_HELPER="${script_dir}/private-art-media.py"
     ARTE_SUBTITLES_HELPER="${script_dir}/private-art-subtitle.py"
-    if [[ ${ARTE_ENABLED} == true ]]; then
+    if [[ ${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true ]]; then
         for command_name in "${ARTE_TRACKS_HELPER}" "${ARTE_MEDIA_HELPER}" "${ARTE_SUBTITLES_HELPER}"; do
             if [[ ! -f ${command_name} || -L ${command_name} || ! -r ${command_name} ]]; then
                 error 'a track helper is missing or unsafe.'
@@ -3820,15 +3843,7 @@ prepare_arte_selection() {
         error 'track selection could not be verified; no audio or video was downloaded.'
         exit "${DOWNLOAD_STATUS}"
     fi
-    begin_signal_registration
-    # shellcheck disable=SC2310 # Bind the selected plan before any further consumer.
-    if ! get_path_identity ARTE_PLAN_IDENTITY "${selected_plan}" regular-file; then
-        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
-        finish_signal_registration
-        error 'unable to authenticate the transfer plan.'
-        exit 65
-    fi
-    finish_signal_registration
+    register_arte_plan "${selected_plan}"
     python3 "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" >&2
     python3 "${ARTE_TRACKS_HELPER}" options --options "${options}" >"${arguments}"
@@ -3844,7 +3859,22 @@ prepare_arte_selection() {
         --abort-on-unavailable-fragments
         --postprocessor-args 'Merger+ffmpeg_i1:-copyts'
         --postprocessor-args 'Merger+ffmpeg_o:-avoid_negative_ts disabled')
+}
+
+# Authenticate both selected video and audio-only plans for cleanup.
+register_arte_plan() {
+    local selected_plan=$1
+
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Bind the selected plan before any further consumer.
+    if ! get_path_identity ARTE_PLAN_IDENTITY "${selected_plan}" regular-file; then
+        PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
+        finish_signal_registration
+        error 'unable to authenticate the transfer plan.'
+        exit 65
+    fi
     PRIVATE_ARIA2_PLAN=${selected_plan}
+    finish_signal_registration
 }
 
 # Retain original WebVTT and native HLS fragments in the private metadata
@@ -3945,6 +3975,15 @@ plan_selected_transport() {
 
     if [[ ${ARTE_ENABLED} == true ]]; then
         prepare_arte_selection
+    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
+            --timeout 180 --grace 2 -- python3 "${ARTE_TRACKS_HELPER}" audio-plan \
+            --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
+        if ((DOWNLOAD_STATUS != 0)); then
+            error 'unable to select an admissible audio track. No media was downloaded.'
+            exit "${DOWNLOAD_STATUS}"
+        fi
+        register_arte_plan "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
     fi
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
         classifier_security_options+=(--allow-https-direct)
@@ -4006,7 +4045,7 @@ plan_selected_transport() {
             exit 65
             ;;
     esac
-    if [[ ${ARTE_ENABLED} == true ]]; then
+    if [[ ${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true ]]; then
         # HLS video, audio and WebVTT are all handled by the native downloader.
         PRIVATE_TRANSPORT=native
     fi
@@ -4062,6 +4101,9 @@ execute_selected_transport() {
     if [[ ${ARTE_ENABLED} == true ]]; then
         python3 "${ARTE_TRACKS_HELPER}" check-replay --plan "${PRIVATE_ARIA2_PLAN}" \
             --replay "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" --expectation "${ARTE_EXPECTATION}"
+    elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
+        python3 "${ARTE_TRACKS_HELPER}" check-audio-replay --plan "${PRIVATE_ARIA2_PLAN}" \
+            --replay "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
     fi
     if [[ ${PRIVATE_TRANSPORT} == direct ]]; then
         if [[ ${MACHINE_PROGRESS} == true ]]; then
