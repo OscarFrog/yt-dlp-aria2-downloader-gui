@@ -917,6 +917,9 @@ version and identity arrays to expected values and validates required shapes;
 it does not separately enforce every producer's JSON numeric type. It rejects
 changed directory identities, unsafe paths, empty/nonregular/symbolic sources,
 remaining `.aria2` control files and existing destinations before publication.
+Before resolving either directory, `commit` rejects embedded NUL or a path
+that cannot be encoded for the filesystem. The filename checks still apply
+separately to each destination.
 The manifest contains no URL, cookie or header. JSON whitespace has no meaning;
 neither plan nor manifest parsing has a pre-parse size bound.
 

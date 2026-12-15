@@ -5199,15 +5199,27 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     manifest.chmod(0o600)
     if not number:
         original_manifest = manifest.read_text()
-        wrong_version = json.loads(original_manifest)
-        wrong_version['version'] = 2.0
-        manifest.write_text(json.dumps(wrong_version))
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
-                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            status = module.main()
-        if status != 65 or stdout.getvalue() or destination.exists() or not source.exists():
-            raise AssertionError('invalid transfer manifest version published a component')
+        invalid = [('version', 2.0, 'unsupported transfer manifest version')]
+        for field in ('output_dir', 'staging_dir'):
+            for suffix in ('\x00', '\ud800'):
+                invalid.append((field, str(output) + '/PRIVATE_MARKER' + suffix,
+                                'invalid transfer manifest directory'))
+        for field, value, reason in invalid:
+            changed = json.loads(original_manifest)
+            changed[field] = value
+            manifest.write_text(json.dumps(changed))
+            stderr = io.StringIO()
+            with tempfile.TemporaryFile() as stdout, \
+                    patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = module.main()
+                stdout.seek(0)
+                if status != 65 or stdout.read() or f'[PLAN_INVALID] {reason}' not in stderr.getvalue():
+                    raise AssertionError(f'wrong refusal for manifest {field}')
+            if ('PRIVATE_MARKER' in stderr.getvalue() or os.path.lexists(destination) or source.is_symlink()
+                    or source.read_bytes() != b'synthetic committed component\n'
+                    or (source.stat().st_dev, source.stat().st_ino) != identity):
+                raise AssertionError(f'invalid manifest {field} leaked data or changed a component')
         manifest.write_text(original_manifest)
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}

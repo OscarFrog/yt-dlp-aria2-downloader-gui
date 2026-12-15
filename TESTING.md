@@ -4126,6 +4126,10 @@ requires a complete UTF-8 plan and a controlled status 70 on `/dev/full`.
 The resource and late-signal cases check exact ASCII build and commit counts
 with CP037 text streams. A pending signal during handler restoration must
 preserve the committed components and suppress the success record.
+The same commit fixture substitutes NUL and an unencodable surrogate in
+each manifest directory. Require status 65, a controlled validation reason,
+empty stdout, a private path absent from diagnostics, unchanged staging
+content and identity, and no destination entry.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting

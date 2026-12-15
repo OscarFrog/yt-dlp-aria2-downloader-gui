@@ -2212,6 +2212,14 @@ def commit_plan(args: argparse.Namespace) -> int:
     if not isinstance(raw_staging_dir, str):
         raise PlanError("manifest staging_dir is invalid")
 
+    # JSON escapes can represent NUL or unencodable surrogates. Preserve
+    # filesystem bytes accepted by surrogateescape when checking the paths.
+    try:
+        if b"\x00" in os.fsencode(raw_output_dir) or b"\x00" in os.fsencode(raw_staging_dir):
+            raise PlanError("invalid transfer manifest directory")
+    except UnicodeEncodeError as exc:
+        raise PlanError("invalid transfer manifest directory") from exc
+
     output_dir = resolve_output_directory(raw_output_dir)
     staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
     if (
