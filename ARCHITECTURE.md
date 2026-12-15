@@ -874,6 +874,9 @@ For a missing registered file or a marker fallback, confirm absence with
 `lstat`. Check unclaimed names together before allowing a recursive sweep.
 Only ENOENT counts as absent. A dangling link, an inaccessible parent,
 failure of the probe or an empty reply vetoes that cleanup.
+This also applies to the temporary path record and HLS remux. An
+inconclusive lookup protects the corresponding workspace. The remux
+name, identity and open descriptor remain available for EXIT cleanup.
 The temporary HLS remux is kept open from
 before FFmpeg starts, the result record is likewise opened and authenticated,
 and their primary no-overwrite publications are bound to those descriptors

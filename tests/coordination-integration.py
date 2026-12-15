@@ -1394,6 +1394,40 @@ printf 'recorded=%s\n' "$status"
 status=0
 remove_active_private_aria2_sensitive_metadata || status=$?
 printf 'unregistered=%s\n' "$status"
+PATH_RECORD_IDENTITY=$3
+status=0
+remove_owned_path_record_temp "$2" || status=$?
+printf 'record=%s\n' "$status"
+HLS_REMUX_TMP=$2
+HLS_REMUX_TMP_IDENTITY=$3
+exec {HLS_REMUX_FD}<&"$5" || exit 81
+opened_fd=$HLS_REMUX_FD
+opened_path="/proc/${BASHPID}/fd/${opened_fd}"
+HLS_REMUX_FD_PATH=$opened_path
+[[ $opened_path -ef /proc/${BASHPID}/fd/$5 ]] || exit 82
+status=0
+remove_owned_hls_remux_temp || status=$?
+printf 'remux=%s safe=%s\n' "$status" "$MEDIA_WORKSPACE_CLEANUP_SAFE"
+if [[ $status == 1 ]]; then
+    [[ $HLS_REMUX_TMP == "$2" && $HLS_REMUX_TMP_IDENTITY == "$3" &&
+        $HLS_REMUX_FD == "$opened_fd" && $HLS_REMUX_FD_PATH == "$opened_path" &&
+        $opened_path -ef /proc/${BASHPID}/fd/$5 ]] || exit 83
+    close_hls_remux_fd
+else
+    [[ -z $HLS_REMUX_TMP && -z $HLS_REMUX_TMP_IDENTITY ]] || exit 84
+fi
+[[ -z $HLS_REMUX_FD && -z $HLS_REMUX_FD_PATH ]] || exit 85
+# A shell redirection could itself reuse the descriptor under test.
+python3 -I -S -B -c '
+import os, sys
+os.stat(sys.argv[2])
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit(86)
+' "$opened_path" "/proc/$BASHPID/fd/$5" || exit $?
 if [[ $4 == last ]]; then
     OUTPUT_LOCK_ROOT=${1%/*}
     status=0
@@ -1420,29 +1454,34 @@ fi
                 with self.assertRaises(OSError) as exc:
                     target.lstat()
                 self.assertEqual(exc.exception.errno, lookup_errno)
-                result = subprocess.run(['bash', '-s', '--', directory, target, identity, phase],
-                                        input=actor.encode(), env=self.env, capture_output=True, timeout=8)
+                descriptor = original.fileno()
+                result = subprocess.run(
+                    ['bash', '-s', '--', directory, target, identity, phase, str(descriptor)],
+                    pass_fds=(descriptor,), input=actor.encode(), env=self.env, capture_output=True, timeout=8,
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
                 if phase == 'last':
                     self.assertEqual(result.stderr, b'injected\n')
 
+            refused = b'recorded=1\nunregistered=1\nrecord=1\nremux=1 safe=false\n'
+            absent = b'record=0\nremux=0 safe=true\n'
             with self.subTest(case='not-directory'):
-                observe(path / 'leaf', b'recorded=1\nunregistered=1\n', errno.ENOTDIR)
+                observe(path / 'leaf', refused, errno.ENOTDIR)
             if os.geteuid() != 0:
                 directory.chmod(0o600)
                 try:
                     with self.subTest(case='denied'):
-                        observe(path, b'recorded=1\nunregistered=1\n', errno.EACCES)
+                        observe(path, refused, errno.EACCES)
                 finally:
                     directory.chmod(0o700)
             self.assertTrue(os.path.samestat(path.lstat(), stamp))
             self.assertEqual(path.read_bytes(), b'other')
             path.unlink()
-            observe(path, b'recorded=0\nunregistered=0\n', errno.ENOENT)
+            observe(path, b'recorded=0\nunregistered=0\n' + absent, errno.ENOENT)
             last = directory / 'resources.json'
             last.symlink_to('absent')
-            observe(path, b'recorded=0\nunregistered=1\nmarked=0\nempty=1\n', errno.ENOENT, 'last')
+            observe(path, b'recorded=0\nunregistered=1\n' + absent + b'marked=0\nempty=1\n', errno.ENOENT, 'last')
             self.assertEqual(os.readlink(last), 'absent')
 
     def test_input_cleanup_preserves_transfer_status(self):

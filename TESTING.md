@@ -2702,7 +2702,10 @@ The automated suite checks, among other things:
   Drop the final receipt byte and require preservation without launching
   aria2. Force ENOSPC on the output stream and require rollback instead.
   Distinguish ENOENT from ENOTDIR and, as a non-root user, EACCES in
-  private cleanup. Place a dangling link last in the group of unclaimed
+  private cleanup, including the result record and temporary HLS remux.
+  Check the retained remux name, identity, descriptor and workspace veto
+  on lookup errors, then descriptor closure on confirmed absence.
+  Place a dangling link last in the group of unclaimed
   names. Verify marker fallback accepts genuine absence and rejects a
   successful probe with no reply.
   Inject HUP with a registered worker, then TERM at entry to URL

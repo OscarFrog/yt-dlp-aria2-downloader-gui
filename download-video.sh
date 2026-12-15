@@ -1421,6 +1421,8 @@ remove_owned_path_record_temp() {
     local record_path=$1
 
     if [[ ! -e ${record_path} && ! -L ${record_path} ]]; then
+        # shellcheck disable=SC2310 # The caller preserves the parent on lookup failure.
+        private_paths_are_absent "${record_path}" || return 1
         return 0
     fi
     # shellcheck disable=SC2310 # A changed pathname is external state.
@@ -4481,6 +4483,11 @@ close_hls_remux_fd() {
 remove_owned_hls_remux_temp() {
     [[ -n ${HLS_REMUX_TMP} ]] || return 0
     if [[ ! -e ${HLS_REMUX_TMP} && ! -L ${HLS_REMUX_TMP} ]]; then
+        # shellcheck disable=SC2310 # Keep the name and descriptor for EXIT on failure.
+        if ! private_paths_are_absent "${HLS_REMUX_TMP}"; then
+            MEDIA_WORKSPACE_CLEANUP_SAFE=false
+            return 1
+        fi
         HLS_REMUX_TMP=''
         HLS_REMUX_TMP_IDENTITY=''
         close_hls_remux_fd
