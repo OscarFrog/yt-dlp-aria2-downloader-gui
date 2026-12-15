@@ -2803,6 +2803,7 @@ import os
 import pathlib
 import sys
 import time
+from unittest import mock
 
 helper_path, test_root_raw = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -2969,6 +2970,81 @@ else:
 diagnostic = validator_diagnostic.getvalue()
 if "validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000:
     raise SystemExit(1)
+
+# Use the actual validator child and wait for it before simulating a late
+# wait error. Inspect its pipe before closing anything on the fixture's behalf.
+real_wait = original_popen.wait
+real_members = module.validator_group_has_live_member
+for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
+    capture_fault = OSError(errno.EMFILE, "injected capture failure")
+    group_fault = module.LauncherError("injected group observation failure")
+    wait_fault = OSError(errno.EIO, "injected late wait failure")
+    events = []
+    children = []
+
+    def launch(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    def fail_capture(*args):
+        events.append("capture")
+        raise capture_fault
+
+    def inspect_group(pid):
+        if pid != children[0].pid:
+            raise AssertionError("wrong validator group")
+        if real_members(pid):
+            return True
+        events.append("group")
+        if failure in ("capture", "group", "timeout-group"):
+            raise group_fault
+        return False
+
+    def wait_then_fail(child, *, timeout):
+        if child is not children[0]:
+            raise AssertionError("wrong validator child")
+        status = real_wait(child, timeout=timeout)
+        events.append("wait")
+        if failure == "timeout-group":
+            return status
+        raise wait_fault
+
+    deadline = failure.startswith("timeout-")
+    expected = {"capture": capture_fault, "group": group_fault, "wait": wait_fault}.get(failure)
+    try:
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            if failure == "capture":
+                patches.enter_context(mock.patch.object(module.select, "select", fail_capture))
+            if deadline:
+                patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
+            patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
+            patches.enter_context(mock.patch.object(module, "validator_group_has_live_member", inspect_group))
+            patches.enter_context(mock.patch.object(original_popen, "wait", wait_then_fail))
+            try:
+                module.validate_desktop_file(applications_fd, temporary_name)
+            except (OSError, module.LauncherError) as error:
+                if deadline:
+                    if type(error) is not module.TemporaryLauncherError or "safety limit" not in str(error):
+                        raise AssertionError(f"validator lost its deadline: {failure}") from error
+                elif error is not expected:
+                    raise AssertionError(f"validator lost its first failure: {failure}") from error
+            else:
+                raise AssertionError("validator accepted a failed wait")
+        if events != (["capture"] if failure == "capture" else []) + ["group", "wait"]:
+            raise AssertionError(f"validator injections not reached in order: {events}")
+        child, = children
+        if child.returncode is None or not child.stdout.closed:
+            raise AssertionError("validator did not reap its child and close its pipe")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                real_wait(child, timeout=2)
+            if not child.stdout.closed:
+                child.stdout.close()
+
 module.VALIDATOR_TIMEOUT_SECONDS = original_validator_timeout
 module.shutil.which = original_which
 os.close(applications_fd)

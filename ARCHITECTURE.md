@@ -110,6 +110,9 @@ cannot publish only a subset of the three managed leaves. Validator cleanup
 observes child exit with `waitid(WNOWAIT)` without releasing the leader's PID.
 It sends KILL only while that unreaped child still anchors the session group,
 checks group quiescence, and then reaps the leader and closes captured output.
+Capture, exit observation and deadline failures retain priority over later
+group and wait errors. A failed wait still closes the capture pipe. Neither
+closing it nor reporting a warning establishes successful child reaping.
 A descendant retaining stdout or the directory FD cannot hide behind leader exit.
 Once all mutation,
 cleanup, and diagnostic work is finished, the helper atomically enables

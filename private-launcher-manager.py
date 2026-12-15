@@ -897,29 +897,38 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                     except ProcessLookupError:
                         pass
                     except (LauncherError, OSError) as exc:
-                        wait_error = exc
+                        # A capture exception may still be unwinding through
+                        # this finally block. The timeout is reported below.
+                        if operation_interrupted or timed_out:
+                            report_diagnostic(
+                                "Warning: desktop-file-validate group cleanup also failed."
+                            )
+                        else:
+                            wait_error = exc
                 try:
                     process.wait(timeout=2)
-                except subprocess.TimeoutExpired as exc:
-                    if operation_interrupted:
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    if operation_interrupted or timed_out or wait_error is not None:
                         report_diagnostic(
-                            "Warning: interrupted desktop-file-validate could not "
-                            "be reaped after SIGKILL."
+                            "Warning: desktop-file-validate wait also failed."
                         )
-                    else:
+                    elif isinstance(exc, subprocess.TimeoutExpired):
                         wait_error = TemporaryLauncherError(
                             "desktop-file-validate could not be reaped after "
                             "termination"
                         )
                         wait_error.__cause__ = exc
-                if process.stdout is not None:
-                    try:
-                        process.stdout.close()
-                    except OSError as exc:
-                        report_diagnostic(
-                            "Warning: unable to close desktop-file-validate output: "
-                            f"{exc}."
-                        )
+                    else:
+                        wait_error = exc
+                finally:
+                    if process.stdout is not None:
+                        try:
+                            process.stdout.close()
+                        except OSError as exc:
+                            report_diagnostic(
+                                "Warning: unable to close desktop-file-validate output: "
+                                f"{exc}."
+                            )
                 if wait_error is not None:
                     raise wait_error
 

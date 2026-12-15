@@ -2560,6 +2560,9 @@ The automated suite checks, among other things:
   error on the inspected inode only. Icon, executable and directory refusals
   and an interrupted target inspection must survive it even with closed stderr.
   A close error after successful inspection must still fail the operation.
+  The bounded validator fixture combines capture, group inspection and wait
+  faults with a real child. It checks the first exception by identity, the
+  injection order, reaping and pipe closure before fixture cleanup.
   Wrapper-only and foreground-group HUP/INT/TERM must return
   129/130/143 only after validator reaping and rollback, including deterministic
   retained-non-child PID rejection, already-reaped validator-group rejection,
