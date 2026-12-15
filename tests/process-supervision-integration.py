@@ -4662,7 +4662,7 @@ unset -f read
 '''
         # A truncated entry can name a different, otherwise eligible child.
         # Keep that PID's stat identical for the positive and negative controls.
-        children = r'''
+        launch = r'''
 mkdir -p 900005/task/900005 900006
 list=900005/task/900005/children
 for pid in 900005 900006; do
@@ -4676,6 +4676,8 @@ for pid in 900005 900006; do
         printf ' 12345\n'
     } >"$pid/stat"
 done
+'''
+        children = launch + r'''
 mapfile() {
     if [[ $mode == error && ${*: -1} == child_pids ]]; then
         child_pids=('900006 ')
@@ -4690,16 +4692,106 @@ for mode in valid prefix error; do
     status=0
 '''
         recovered = '0 900006 12345\n1 - -\nfailed\n1 - -\n'
+        # An old setsid parent and its child need independent generations.
+        # Keep the child valid while replacing the wrapper during discovery.
+        generation = launch + r'''
+PGID_WAIT_ATTEMPTS=1
+sleep() { [[ $1 == 0.1 ]] || exit 89; }
+kill() {
+    [[ $1 == -0 ]] || exit 90
+    if [[ $3 == -900006 && $case == swapped && $fired == false ]]; then
+        printf '%s\n' "$replacement" >900005/stat
+        fired=true
+    fi
+}
+wrapper=$(<900005/stat)
+child=$(<900006/stat)
+printf '%s\n' "${child%12345}23456" >900006/stat
+mapfile() {
+    builtin mapfile "$@" || exit 116
+    if [[ $route == direct* && $case == swapped && $fired == false &&
+        ${*: -1} == stat_record && ${FUNCNAME[1]} == process_is_direct_child_of ]]; then
+        [[ ${stat_record[0]} == "$wrapper"$'\n' ]] || exit 117
+        printf '%s\n' "$replacement" >900005/stat
+        fired=true
+    fi
+}
+for route in children marker direct ${extra-}; do
+    expected=900006
+    expected_ticks=23456
+    record=missing
+    : >"$list"
+    if [[ $route == direct* ]]; then
+        expected=900005
+        expected_ticks=12345
+        wrapper=${wrapper//700000/900005}
+    fi
+    if [[ $route == children ]]; then
+        printf '900006 ' >"$list"
+    elif [[ $route != direct_unpublished ]]; then
+        record=marker
+        printf '%s\n' "$expected" >marker
+    fi
+    replacement=${wrapper%12345}12346
+    for case in original stale missing swapped; do
+        printf '%s\n' "$wrapper" >900005/stat
+        fired=false
+        ticks=12345
+        [[ $case != stale ]] || ticks=12344
+        [[ $case != missing ]] || ticks=''
+        status=0
+        discover
+        [[ $case != swapped || $fired == true ]] || exit 91
+        if [[ $case == original ]]; then
+            [[ $status == 0 && $actual == "$expected $expected_ticks" ]] || exit 92
+        else
+            [[ $status == "$refusal" && $actual == '- -' ]] || exit 93
+        fi
+        printf '%s %s\n' "$route" "$case"
+    done
+done
+'''
+        cases = ('original', 'stale', 'missing', 'swapped')
+        admissions = ''.join(f'{route} {case}\n' for route in ('children', 'marker', 'direct') for case in cases)
         for filename, names, checks, expected_output in (
+            ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current'), r'''
+discover() {
+    DOWNLOAD_WORKER_PID=900005 DOWNLOAD_WORKER_START_TIME=$ticks DOWNLOAD_PGID_FILE=$record
+    DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=- refusal=1
+    recover_download_pgid || status=$?
+    actual="$DOWNLOAD_WORKER_PGID $DOWNLOAD_WORKER_PGID_START_TIME"
+}
+''' + generation, admissions),
+            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
+                                                'wait_for_worker_pgid'), r'''
+extra=direct_unpublished
+discover() {
+    WORKER_PID=900005 WORKER_PID_START_TIME=$ticks WORKER_PGID=- WORKER_PGID_START_TIME=-
+    refusal=2
+    [[ $record != marker || $case != swapped ]] || refusal=3
+    wait_for_worker_pgid "$record" "$WORKER_PID" || status=$?
+    actual="$WORKER_PGID $WORKER_PGID_START_TIME"
+}
+''' + generation, admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
             ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'signal_download_worker'), children + r'''
+    DOWNLOAD_WORKER_START_TIME=12345
     DOWNLOAD_WORKER_PID=900005 DOWNLOAD_PGID_FILE='' DOWNLOAD_WORKER_PGID=- DOWNLOAD_WORKER_PGID_START_TIME=-
     recover_download_pgid || status=$?
     printf '%s %s %s\n' "$status" "$DOWNLOAD_WORKER_PGID" "$DOWNLOAD_WORKER_PGID_START_TIME"
 done
 unset -f mapfile
 : >"$list"
-REUSE_CURRENT_SESSION=false DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_START_TIME=12345
+REUSE_CURRENT_SESSION=false DOWNLOAD_WORKER_PGID='' DOWNLOAD_WORKER_PGID_START_TIME=''
+original=$(<900005/stat)
+printf '%s\n' "${original//700000/900005}" >900005/stat
+download_group_is_current() { exit 111; }
+for DOWNLOAD_WORKER_START_TIME in '' 12344; do
+    signal_download_worker TERM
+    [[ -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WORKER_PGID_START_TIME ]] || exit 112
+done
+printf '%s\n' "$original" >900005/stat
+DOWNLOAD_WORKER_START_TIME=12345
 escalate_owned_process() { (($# == 3)) || exit 98; printf 'force %s\n' "$*"; }
 signal_download_worker KILL
 read() {
@@ -4739,7 +4831,42 @@ signal_download_worker KILL
     process_has_worker_group_identity() { return 1; }
     signal_worker_tree TERM || exit 97
 done
-''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'),
+wrapper=$(<900005/stat)
+child=$(<900006/stat)
+printf '900006 ' >"$list"
+mapfile() {
+    builtin mapfile "$@" || exit 113
+    [[ ${*: -1} == child_pids ]] || return 0
+    [[ ${child_pids[0]} == '900006 ' ]] || exit 114
+    printf '%s\n' "${wrapper%12345}12346" >900005/stat
+    printf 'wrapper changed\n'
+}
+for group in 900006 700000; do
+    printf '%s\n' "$wrapper" >900005/stat
+    printf '%s\n' "${child/900005 900006/900005 "$group"}" >900006/stat
+    signal_worker_tree TERM || exit 115
+done
+''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'
+                 'wrapper changed\nwrapper changed\n'),
+            ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit'), r'''
+DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
+mkdir 900004
+{ printf '900004 (pre) S %s 700000 700000' "$BASHPID"; printf ' 0%.0s' {1..15}; printf ' 12345\n'; } >900004/stat
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME='' DOWNLOAD_WORKER_PGID=''
+DOWNLOAD_WAITED_STATUS=''
+download_group_has_live_member() { return 1; }
+download_group_is_current() { return 1; }
+download_group_is_absent() { return 0; }
+wait() { exit 94; }
+sleep() { [[ $1 == 0.1 ]] || exit 95; printf 'held\n'; }
+result=0
+wait_for_download_exit 1 || result=$?
+[[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 96
+DOWNLOAD_WORKER_START_TIME=12344
+wait() { [[ $1 == 900004 ]] || exit 97; printf 'collected\n'; return 23; }
+wait_for_download_exit 1
+[[ -z $DOWNLOAD_WORKER_PID && $DOWNLOAD_WAITED_STATUS == 23 ]] || exit 98
+''', 'held\ncollected\n'),
             ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
             ('download-video.sh', direct + ('signal_download_session_members',), common + r'''
@@ -4801,6 +4928,14 @@ for generation in '' 12345; do
     printf 'retained worker %s\n' "${generation:-unknown}"
 done
 unset -f mapfile
+WORKER_PID=900003 WORKER_PID_START_TIME=''
+worker_group_may_be_alive() {
+    [[ $WORKER_PGID == 900003 && -z $WORKER_PGID_START_TIME ]] || exit 109
+    printf 'early veto\n'
+}
+result=0
+wait_for_worker_exit 1 || result=$?
+[[ $result == 1 && $WORKER_PID == 900003 && -z $WORKER_PGID && -z $WAITED_WORKER_STATUS ]] || exit 110
 WORKER_PID=900003 WORKER_PID_START_TIME=12345 WORKER_PGID=900003 WORKER_PGID_START_TIME=12345
 worker_group_may_be_alive() { printf 'group veto\n'; return 0; }
 result=0
@@ -4816,7 +4951,7 @@ for saved in '' 143; do
         $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
 done
 ''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
-                 'retained worker unknown\nretained worker 12345\ngroup veto\ncollected\ncollected\n'),
+                 'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'),
             ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
                                           'test_runner_read_active_child_start_time',
                                           'test_runner_pid_has_group_identity'), r'''

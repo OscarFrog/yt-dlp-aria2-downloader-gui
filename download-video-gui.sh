@@ -630,9 +630,13 @@ recover_worker_pgid() {
 
     # With monitor mode disabled, the direct worker becomes the new session
     # leader without an intermediate setsid supervisor.
+    # shellcheck disable=SC2310 # Bind both discovery routes to the captured direct child.
+    worker_pid_is_current false || return 1
+    [[ ${worker_pid} == "${WORKER_PID}" ]] || return 1
     # shellcheck disable=SC2310 # This predicate authenticates the recovered group.
     if process_is_session_group_leader \
-        "${worker_pid}" "${BASHPID}" candidate_start_time false; then
+        "${worker_pid}" "${BASHPID}" candidate_start_time false \
+        && [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]]; then
         WORKER_PGID=${worker_pid}
         WORKER_PGID_START_TIME=${candidate_start_time}
         return 0
@@ -651,7 +655,8 @@ recover_worker_pgid() {
         candidate_start_time=''
         # shellcheck disable=SC2310 # This predicate authenticates the recovered group.
         if process_is_session_group_leader \
-            "${candidate}" "${worker_pid}" candidate_start_time false; then
+            "${candidate}" "${worker_pid}" candidate_start_time false \
+            && worker_pid_is_current false; then
             WORKER_PGID=${candidate}
             WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
@@ -1220,8 +1225,7 @@ signal_worker_tree() {
         fi
     fi
 
-    # Do not treat a successful existence probe as successful delivery.
-    # kill itself is the authoritative, race-free result.
+    # A successful existence probe cannot establish delivery.
     if [[ -n ${WORKER_PGID} ]]; then
         # shellcheck disable=SC2310 # Identity and liveness gate negative-PGID delivery.
         if worker_group_is_current \
@@ -1267,11 +1271,13 @@ signal_worker_tree() {
             # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
             if process_is_session_group_leader \
                 "${candidate}" "${WORKER_PID}" candidate_start_time false; then
-                if kill "-${signal_name}" -- "-${candidate}" 2>/dev/null; then
+                # shellcheck disable=SC2310 # The launcher may have changed since the snapshot.
+                if worker_pid_is_current false && kill "-${signal_name}" -- "-${candidate}" 2>/dev/null; then
                     signaled_target=true
                 fi
             elif process_is_direct_child_of \
                 "${candidate}" "${WORKER_PID}" candidate_start_time false \
+                && worker_pid_is_current false \
                 && kill "-${signal_name}" -- "${candidate}" 2>/dev/null; then
                 signaled_target=true
             fi
@@ -1369,6 +1375,11 @@ wait_for_worker_exit() {
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
             if process_is_running "${WORKER_PID}"; then
                 worker_alive=true
+            elif [[ -z ${WORKER_PGID} ]] \
+                && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
+                # The no-fork leader can exit before publishing its PGID.
+                # Its possible session vetoes cleanup only for this probe.
+                group_alive=true
             elif [[ ${group_alive} == false ]]; then
                 set +e
                 wait "${WORKER_PID}" 2>/dev/null
@@ -2643,8 +2654,10 @@ wait_for_worker_pgid() {
     local candidate_start_time=''
     local expected_parent=''
 
+    [[ ${worker_pid} == "${WORKER_PID}" ]] || return 3
     for ((attempt = 0; attempt < PGID_WAIT_ATTEMPTS; attempt++)); do
-        if [[ -f ${pgid_file} ]]; then
+        # shellcheck disable=SC2310 # Never adopt a marker from a recycled launch.
+        if [[ -f ${pgid_file} ]] && worker_pid_is_current false; then
             candidate=''
             if { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
                 && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
@@ -2658,6 +2671,12 @@ wait_for_worker_pgid() {
                 if process_is_session_group_leader \
                     "${candidate}" "${expected_parent}" \
                     candidate_start_time false; then
+                    if [[ ${candidate} == "${worker_pid}" ]]; then
+                        [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
+                    else
+                        # shellcheck disable=SC2310 # The published child must belong to this launch.
+                        worker_pid_is_current false || return 3
+                    fi
                     WORKER_PGID=${candidate}
                     WORKER_PGID_START_TIME=${candidate_start_time}
                     return 0
@@ -2685,6 +2704,7 @@ wait_for_worker_pgid() {
 
     # Status 1 means the worker exited before its process group was published;
     # status 2 is the bounded publication timeout while the worker stayed live.
+    # Status 3 rejects an identity change during marker authentication.
     return 2
 }
 

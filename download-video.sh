@@ -1063,8 +1063,8 @@ acquire_resource_reservations() {
 
 process_is_running() {
     local pid=$1
-    local -a stat_record=()
-    local process_state=''
+    local expected_start=${2-}
+    local -a stat_record=() fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     kill -0 -- "${pid}" 2>/dev/null || return 1
@@ -1075,9 +1075,10 @@ process_is_running() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${stat_record[0]##*) }
-        process_state=${process_state%% *}
-        [[ ${process_state} != Z && ${process_state} != X ]] || return 1
+        read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
+        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
         return 0
     fi
 
@@ -1413,6 +1414,8 @@ recover_download_pgid() {
     local children_file=''
     local -a child_pids=()
 
+    # shellcheck disable=SC2310 # A failed launch probe cannot authorize discovery.
+    download_worker_is_current false || return 1
     if [[ -n ${DOWNLOAD_PGID_FILE} && -f ${DOWNLOAD_PGID_FILE} ]]; then
         if { IFS= read -r candidate <"${DOWNLOAD_PGID_FILE}"; } 2>/dev/null \
             && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
@@ -1426,6 +1429,12 @@ recover_download_pgid() {
             if process_is_session_group_leader \
                 "${candidate}" "${expected_parent}" \
                 candidate_start_time false; then
+                if [[ ${candidate} == "${DOWNLOAD_WORKER_PID}" ]]; then
+                    [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]] || return 1
+                else
+                    # shellcheck disable=SC2310 # A numeric parent alone cannot authenticate a forked session.
+                    download_worker_is_current false || return 1
+                fi
                 DOWNLOAD_WORKER_PGID=${candidate}
                 DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
                 return 0
@@ -1446,7 +1455,8 @@ recover_download_pgid() {
                 # shellcheck disable=SC2310 # Failure rejects an unrelated child.
                 if process_is_session_group_leader \
                     "${candidate}" "${DOWNLOAD_WORKER_PID}" \
-                    candidate_start_time false; then
+                    candidate_start_time false \
+                    && download_worker_is_current false; then
                     DOWNLOAD_WORKER_PGID=${candidate}
                     DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
                     return 0
@@ -1521,7 +1531,8 @@ signal_download_worker() {
         if [[ -n ${DOWNLOAD_WORKER_PID} ]] \
             && process_is_session_group_leader \
                 "${DOWNLOAD_WORKER_PID}" "${BASHPID}" \
-                candidate_start_time false; then
+                candidate_start_time false \
+            && [[ ${candidate_start_time} == "${DOWNLOAD_WORKER_START_TIME}" ]]; then
             DOWNLOAD_WORKER_PGID=${DOWNLOAD_WORKER_PID}
             DOWNLOAD_WORKER_PGID_START_TIME=${candidate_start_time}
         fi
@@ -1641,7 +1652,6 @@ wait_for_download_exit() {
     local attempts=$1
     local attempt
     local worker_alive=false
-    local worker_current=false
     local group_alive=false
     local wait_status=0
 
@@ -1652,20 +1662,16 @@ wait_for_download_exit() {
             signal_download_worker KILL
         fi
         worker_alive=false
-        worker_current=false
         group_alive=false
 
         if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
             # Never explicitly reap an observable leader while its authenticated
             # group still has live members. The standalone sentinel normally
             # remains alive itself until every descendant is quiescent.
-            # shellcheck disable=SC2310 # Failure revokes direct-PID authority.
-            if download_worker_is_current true; then
-                worker_current=true
-            fi
-            # shellcheck disable=SC2310 # Predicate success means it is still alive.
-            if [[ ${worker_current} == true ]] \
-                && process_is_running "${DOWNLOAD_WORKER_PID}"; then
+            # Missing launch ticks revoke signal authority, but cannot make
+            # wait safe while the child is alive and has not called setsid.
+            # shellcheck disable=SC2310 # A live worker vetoes collection independently.
+            if process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
                 worker_alive=true
             fi
         fi

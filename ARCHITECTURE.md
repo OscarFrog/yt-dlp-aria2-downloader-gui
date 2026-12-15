@@ -639,6 +639,13 @@ status. An admitted engine continues waiting with its reservation FDs; the GUI
 may report unconfirmed closure and preserve its session. Before using a PID or
 negative process-group target, the supervisor revalidates its direct
 parent where applicable and its Linux PID, PGID, SID, and start-time identity.
+Discovery binds the direct session leader to the launch ticks captured at
+registration. For a forked session the child has its own ticks. The parent
+must still match the launch before discovery and after the child probe.
+Neither a marker nor a child list can restore a missing launch identity.
+An unreadable identity does not authorize a blocking wait on a live child.
+The GUI checks the possible no-fork session even if publication never
+completed, without turning that observation into permission to signal.
 GUI, engine (including GUI session reuse) and CLI sentinel quiescence checks
 require two complete scans with identical zombie PID/start identities; any live
 consumer, changed inventory or uncertain observation vetoes cleanup.
