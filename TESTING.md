@@ -4140,7 +4140,10 @@ old records, alias convergence and refusal when handle identity is unavailable.
 A bounded real inode-reuse experiment complements the deterministic checkpoint
 oracle; failure to obtain reuse is inconclusive, not a successful witness.
 The descriptor barrier replaces the visible destination after observation and
-requires refusal while the authenticated inode remains pinned. The real shared
+requires refusal while the authenticated inode remains pinned. A second
+replacement at the inventory's first successful identity observation must
+never redirect the directory listing. Verify the injection, identity refusal
+and preservation of the replacement file. The real shared
 matrix compares checkpoint digests before and after its own cycles: its records
 must become passive, while older active records must remain byte-identical.
 Resume cases keep the request, filename and formats

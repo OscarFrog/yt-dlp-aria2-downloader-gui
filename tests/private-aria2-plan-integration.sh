@@ -3936,7 +3936,8 @@ with patch.object(module, 'directory_incarnation', side_effect=lambda *args: cop
         assert (after.st_dev, after.st_ino) == identity, 'old inode lost its FD anchor'
         assert (output.stat().st_dev, output.stat().st_ino) != identity
         barrier.append((descriptor, identity))
-        return real_snapshot(state)
+        with patch.object(module.os, 'listdir', side_effect=AssertionError('listed before authenticating the destination')):
+            return real_snapshot(state)
 
     with patch.object(module, 'directory_descriptor', tracked_descriptor), \
             patch.object(module, 'resource_snapshot', replaced_snapshot):
@@ -3945,6 +3946,42 @@ with patch.object(module, 'directory_incarnation', side_effect=lambda *args: cop
     assert pinned_record.read_bytes() == pinned_bytes
     assert (output / 'pin-barrier.webm.part').read_bytes() == b'foreign replacement must remain untouched'
     assert not list(registry.glob('resources-*/' + module.resource_record_name(json.loads(Path(replaced.state).read_text()))))
+
+# Replace the visible path just after the snapshot observes the directory.
+# Neither listing a different generation nor returning a stale inventory is safe.
+snapshot_dir = root / 'snapshot'
+snapshot_dir.mkdir(mode=0o700)
+original = snapshot_dir.stat()
+expected = (original.st_dev, original.st_ino)
+switched = []
+real_listdir = os.listdir
+
+def switch_after_stat(descriptor):
+    observed = real_fstat(descriptor)
+    if not switched and (observed.st_dev, observed.st_ino) == expected:
+        snapshot_dir.rename(root / 'snapshot-moved')
+        snapshot_dir.mkdir(mode=0o700)
+        (snapshot_dir / 'film.webm.part').write_bytes(b'unrelated generation')
+        switched.append(descriptor)
+    elif switched and (observed.st_dev, observed.st_ino) != expected:
+        pinned = real_fstat(switched[0])
+        assert (pinned.st_dev, pinned.st_ino) == expected, 'snapshot lost its original descriptor'
+    return observed
+
+def list_authenticated(descriptor):
+    metadata = real_fstat(descriptor)
+    assert (metadata.st_dev, metadata.st_ino) == expected, 'snapshot listed the replacement'
+    return real_listdir(descriptor)
+
+with patch.object(module.os, 'fstat', switch_after_stat), patch.object(module.os, 'listdir', list_authenticated):
+    try:
+        module.resource_snapshot({'final': str(snapshot_dir), 'identity': list(expected), 'family': 'film'})
+    except module.PlanError as error:
+        assert type(error) is module.PlanError and str(error) == 'resource destination identity changed'
+    else:
+        raise AssertionError('snapshot accepted a changed destination')
+assert len(switched) == 1, 'snapshot replacement not reached'
+assert (snapshot_dir / 'film.webm.part').read_bytes() == b'unrelated generation'
 
 print('Incarnation provider, conservative fallback, independent checkpoints and authenticated legacy resume passed.')
 PY_DIRECTORY_INCARNATION

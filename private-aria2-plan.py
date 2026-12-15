@@ -1215,10 +1215,14 @@ def progress_plan(args: argparse.Namespace) -> int:
 
 def resource_snapshot(state: dict) -> dict:
     final = Path(state['final'])
-    if directory_identity(final) != tuple(state['identity']):
-        raise PlanError('resource destination identity changed')
+    expected = tuple(state['identity'])
     result = {}
     with directory_descriptor(final) as descriptor:
+        # Authenticate the descriptor used for every lookup. Keep it pinned
+        # through the final path check so a rename cannot mix generations.
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != expected:
+            raise PlanError('resource destination identity changed')
         for name in os.listdir(descriptor):
             normalized = normalized_resource_name(name)
             if normalized != state['family'] and not normalized.startswith(state['family'] + '.'):
@@ -1227,6 +1231,8 @@ def resource_snapshot(state: dict) -> dict:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                 raise DestinationExistsError('ambiguous pre-existing resource; preserved for inspection')
             result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        if directory_identity(final) != expected:
+            raise PlanError('resource destination identity changed')
     return result
 
 

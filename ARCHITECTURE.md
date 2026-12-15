@@ -375,6 +375,10 @@ Ownership checkpoints additionally bind the destination's incarnation to an
 opaque Linux file handle obtained from its authenticated open descriptor.
 The destination descriptor stays open through admission or checkpoint saving,
 so the inode cannot be recycled between that observation and the decision.
+Each resource inventory checks the device and inode of its own open directory
+before listing entries through that descriptor. It keeps the descriptor open
+while verifying the physical path again before returning the inventory.
+These observations cannot prevent a subsequent rename.
 This leaves lock keys unchanged across aliases and keeps records for distinct
 incarnations separate. Two valid handles from the same provider establish that
 an inode reused for a newly created directory is not the older destination.
