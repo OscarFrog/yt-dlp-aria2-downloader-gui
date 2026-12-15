@@ -1645,7 +1645,11 @@ Every static step and integration suite reports its elapsed time. The read-only
 shfmt check, static behavioral validation, and four ShellCheck inventories
 share the requested job limit. Parallel output is buffered separately and
 printed in canonical manifest order, so completion races do not produce
-interleaved logs. The integration manifest starts the latency-dominant signal
+interleaved logs. With four workers, launch the test ShellCheck inventory,
+CI validation and Zenity contract checks immediately after starting shfmt
+and source validation. Preserve the static manifest order for reporting and
+failure selection. Other worker counts retain the original launch order.
+The integration manifest starts the latency-dominant signal
 and runner suites first. Separate compact start/completion events expose the
 already recorded monotonic timestamps and statuses as tasks progress, so an
 outer timeout cannot erase the distinction between completed and active tasks.

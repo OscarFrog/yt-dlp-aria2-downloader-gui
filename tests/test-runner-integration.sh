@@ -3916,6 +3916,7 @@ test_run_all_manifest_execution() {
     local real_bash=''
     local output_line=''
     local -a launch_ids=()
+    local -a static_starts=()
     local output_line_number=0
     local private_report_order=0
     local previous_report_order=0
@@ -4007,11 +4008,12 @@ if [[ ${1:-} == -B && ${2:-} == ./tests/*-integration.py ]]; then
     if [[ ${RUN_ALL_MANIFEST_FAILURE_MODE:-} == python-ordered ]]; then
         case $2 in
             ./tests/shfmt-version-handoff-integration.py)
-                # release-docs is static validation index 3 in the manifest.
-                /bin/bash "${0%/*}/wait-completion" static-3
+                # CI validation starts first with four workers but comes later
+                # than this task in the manifest (index 9 versus 2).
+                /bin/bash "${0%/*}/wait-completion" static-9
                 exit 19
                 ;;
-            ./tests/release-docs-integration.py) exit 29 ;;
+            ./tests/ci-validation-integration.py) exit 29 ;;
         esac
     fi
     exit 0
@@ -4037,7 +4039,7 @@ EOF_MANIFEST_PYTHON
                     RUN_ALL_MANIFEST_FAILURE_MODE=python-ordered \
                     "${real_bash}" "${SCRIPT_DIR}/run-all.sh" \
                     --fast --jobs "${jobs}"
-                assert_manifest_failure_order static shfmt-version-handoff 19 release-docs 29
+                assert_manifest_failure_order static shfmt-version-handoff 19 ci-validation 29
                 assert_text_not_contains "${ASSERT_OUTPUT}" 'Starting: Runtime-manager integration' \
                     'failed Python validation prevents the integration phase'
                 assert_text_not_contains "${ASSERT_OUTPUT}" 'Runner event: phase=integration ' \
@@ -4054,11 +4056,15 @@ EOF_MANIFEST_PYTHON
 
             if [[ ${profile} == full && ${jobs} == 4 ]]; then
                 launch_ids=()
+                static_starts=()
                 output_line_number=0
                 private_report_order=0
                 previous_report_order=0
                 while IFS= read -r output_line; do
                     output_line_number=$((output_line_number + 1))
+                    if [[ ${output_line} =~ ^Runner\ event:\ phase=static\ task=([^[:space:]]+)\ event=start\  ]]; then
+                        static_starts+=("${BASH_REMATCH[1]}")
+                    fi
                     if [[ ${output_line} =~ ^Runner\ event:\ phase=integration\ task=([^[:space:]]+)\ event=start\  ]]; then
                         launch_ids+=("${BASH_REMATCH[1]}")
                     fi
@@ -4068,6 +4074,12 @@ EOF_MANIFEST_PYTHON
                         previous_report_order=${output_line_number}
                     fi
                 done <<<"${ASSERT_OUTPUT}"
+                [[ ${static_starts[0]:-} == shfmt &&
+                    ${static_starts[1]:-} == static &&
+                    ${static_starts[2]:-} == shellcheck-tests &&
+                    ${static_starts[3]:-} == ci-validation &&
+                    ${static_starts[4]:-} == zenity-autonomous ]] \
+                    || fail 'four workers did not prioritize the long static checks'
                 [[ ${launch_ids[0]:-} == mock-signals &&
                     ${launch_ids[1]:-} == test-runner &&
                     ${launch_ids[2]:-} == runtime-manager-hardening &&
