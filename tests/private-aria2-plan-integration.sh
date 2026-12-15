@@ -4543,12 +4543,14 @@ staging = local / '.unicode-components'
 staging.mkdir(mode=0o700)
 components = [local / 'ARTE français 日本語.fVOF-audio_0-français.mp4',
               local / 'ARTE français 日本語.fＡudio:日本語.mp4']
-with contextlib.redirect_stdout(io.StringIO()):
+with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
     assert module.build_plan(argparse.Namespace(plan=literal.plan, output_dir=str(local),
         staging_dir=str(staging), private_dir=str(private), aria2_input=str(private / 'input'),
         manifest=str(private / 'manifest.json'), allow_https_direct=False,
         final_output_dir=str(shared), final_output_identity=literal.final_output_identity,
         final_extension='mkv')) == 0
+    receipt.seek(0)
+    assert receipt.buffer.read() == b'transfer_count=2\n', 'build summary bytes'
 manifest = json.loads((private / 'manifest.json').read_text())
 assert [item['destination'] for item in manifest['items']] == [str(path) for path in components], 'component ID was normalized or case-folded'
 replay = json.loads((private / 'transfer-plan.json').read_text())
@@ -4556,8 +4558,10 @@ assert [item['format_id'] for item in replay['formats']] == identifiers
 component_payloads = [b'audio fixture', b'video fixture']
 for index, payload in enumerate(component_payloads):
     (staging / f'item-{index:03d}.download').write_bytes(payload)
-with contextlib.redirect_stdout(io.StringIO()):
+with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
     assert module.commit_plan(argparse.Namespace(manifest=str(private / 'manifest.json'))) == 0
+    receipt.seek(0)
+    assert receipt.buffer.read() == b'published_count=2\n', 'commit summary bytes'
 assert [path.read_bytes() for path in components] == component_payloads
 assert not list(staging.iterdir()) and not list(shared.iterdir())
 
@@ -4566,10 +4570,12 @@ def file_snapshot(path):
     return path.read_bytes(), (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 def publish(arguments):
-    stdout, stderr = io.StringIO(), io.StringIO()
-    with patch.object(sys, 'argv', arguments), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+    stderr = io.StringIO()
+    with tempfile.TemporaryFile('w+', encoding='utf-8') as stdout, patch.object(sys, 'argv', arguments), \
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         status = module.main()
-    return status, stdout.getvalue(), stderr.getvalue()
+        stdout.seek(0)
+        return status, stdout.buffer.read(), stderr.getvalue()
 
 assembled = local / 'ARTE français 日本語.mkv'
 assembled.write_bytes(b'assembled fixture\n' + b'|'.join(path.read_bytes() for path in components))
@@ -4901,6 +4907,7 @@ assert not (private / 'input').exists() and not (private / 'manifest.json').exis
 witness.unlink()
 status, stdout, stderr = publish(build_arguments)
 assert status == 0, (status, stderr)
+assert stdout == b'transfer_count=1\n', 'unexpected build summary after collision'
 component = staging / 'item-000.download'
 component.write_bytes(b'completed synthetic component')
 component_before = file_snapshot(component)
@@ -5166,6 +5173,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import tempfile
 from unittest.mock import patch
 
 helper, root = map(Path, sys.argv[1:])
@@ -5211,16 +5219,19 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             os.kill(os.getpid(), number)
         return original(sig, handler)
 
-    stdout, stderr = io.StringIO(), io.StringIO()
-    with patch.object(module.signal, 'signal', side_effect=restore), \
+    stderr = io.StringIO()
+    with tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
+            patch.object(module.signal, 'signal', side_effect=restore), \
             patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         status = module.main()
+        stdout.seek(0)
+        summary = stdout.buffer.read()
     expected = 128 + number if number else 0
     if status != expected:
         raise AssertionError(f'late signal {number} returned {status}, expected {expected}: {stderr.getvalue()}')
-    if stdout.getvalue() != ('' if number else 'published_count=1\n'):
-        raise AssertionError('late interrupted commit emitted a success record')
+    if summary != (b'' if number else b'published_count=1\n'):
+        raise AssertionError('unexpected commit summary for late signal case')
     if destination.read_bytes() != b'synthetic committed component\n' or source.exists():
         raise AssertionError('late cancellation rolled back committed content')
     if (destination.stat().st_dev, destination.stat().st_ino) != identity:

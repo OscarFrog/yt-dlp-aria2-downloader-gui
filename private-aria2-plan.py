@@ -941,7 +941,7 @@ def build_plan(args: argparse.Namespace) -> int:
             + "\n",
         )
 
-    print(f"transfer_count={len(manifest_items)}")
+    write_machine_output(f"transfer_count={len(manifest_items)}\n".encode("ascii"))
     return 0
 
 
@@ -2330,7 +2330,7 @@ def commit_plan(args: argparse.Namespace) -> int:
     # A request recorded while handlers were restored must not report success.
     # The transaction is already committed here; preserve its published files.
     check_interruption()
-    print(f"published_count={len(moved)}")
+    write_machine_output(f"published_count={len(moved)}\n".encode("ascii"))
     return 0
 
 

@@ -4123,6 +4123,9 @@ the remaining bytes exactly once after the complete file appears.
 The frozen replay scenario checks direct classification bytes and the
 engine's reservation handoff with CP037 stdout. The multitrack progress case
 requires a complete UTF-8 plan and a controlled status 70 on `/dev/full`.
+The resource and late-signal cases check exact ASCII build and commit counts
+with CP037 text streams. A pending signal during handler restoration must
+preserve the committed components and suppress the success record.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting
