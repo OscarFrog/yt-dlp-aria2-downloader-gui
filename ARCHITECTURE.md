@@ -1019,6 +1019,9 @@ An empty subtitle selection bypasses child subtitle playlists, alias payload
 requests, the subtitle workspace, native subtitle pass, cue-reference builder
 and conversion. Media remuxing/validation requires no subtitle reference and
 rejects any subtitle stream; an old nonempty resume plan cannot be reused.
+Native and remux argument arrays use UTF-8 bytes and a NUL after every
+element. The helpers check the complete write. A missing, short or failed
+output returns 65 before the engine reads the file into a Bash array.
 The expected-result file
 binds the actual plan digest and source identities. `arte_selection` also
 enters the filename-family resume binding with the exclusion policy, default

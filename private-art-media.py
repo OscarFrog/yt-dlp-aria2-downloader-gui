@@ -14,6 +14,7 @@ from bisect import bisect_left
 from collections import deque
 from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
+import errno
 from functools import partial
 import hashlib
 from heapq import merge
@@ -300,7 +301,9 @@ def finish_media_probe(process, selector, primary: BaseException | None) -> None
             if failure is None:
                 failure = error
             else:
-                number = error.errno if isinstance(error, OSError) and type(error.errno) is int else 'unknown'
+                number = getattr(error, 'errno', None) if isinstance(error, OSError) else None
+                if type(number) is not int:
+                    number = 'unknown'
                 failure.add_note(f'Media probe cleanup also failed during {phase} (errno {number}).')
             return False
 
@@ -1082,7 +1085,10 @@ def run_cli() -> int:
             write_private_json(args.output, probe_media(args.input, expected, source=args.source, reference=args.reference))
         elif args.command == "remux-arguments":
             arguments = remux_arguments(expected, read_private_json(args.plan), args.reference)
-            sys.stdout.buffer.write(b"\0".join(argument.encode() for argument in arguments) + b"\0")
+            # Only a complete record can authorize the caller's FFmpeg invocation.
+            payload = b"".join(argument.encode("utf-8") + b"\0" for argument in arguments)
+            if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
+                raise OSError(errno.EIO, "Incomplete remux arguments")
         else:
             validate_media(read_private_json(args.probe), expected, read_private_json(args.plan), source=args.source,
                            baseline=read_private_json(args.baseline) if args.baseline else None, reference=args.reference,

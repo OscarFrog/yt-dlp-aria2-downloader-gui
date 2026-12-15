@@ -15,11 +15,13 @@ import copy
 import hashlib
 import http.client
 import errno
+import fcntl
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
@@ -446,6 +448,65 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(expected["subtitles"], [])
         self.assertEqual(selected["subtitles"], {})
         self.assertIn("--no-embed-subs", options["argv"])
+        # Both argument streams must reach their consumer before CLI success.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, value in (("plan", selected), ("expected", expected), ("options", options)):
+                ARTE.write_json(root / name, value)
+            remux = [
+                "-copyts", "-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled",
+                "-map_metadata", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1",
+                "-disposition:v:0", "default", "-metadata:s:a:0", "language=jpn",
+                "-metadata:s:a:0", "title=" + expected["audio"][0]["title"], "-disposition:a:0", "default",
+            ]
+            cases = (
+                ("private-art-tracks.py", ["options", "--options", root / "options"], options["argv"],
+                 b"[TRACK_SELECTION] Unable to read or create private track state; analyse and select again.\n"),
+                ("private-art-media.py", ["remux-arguments", "--expected", root / "expected", "--plan", root / "plan"],
+                 remux, b"Error [MEDIA_VALIDATION]: Media validation could not read valid private data.\n"),
+            )
+            for helper, arguments, records, diagnostic in cases:
+                cmd = [sys.executable, "-B", ROOT / helper, *arguments]
+                env = dict(os.environ, PYTHONUNBUFFERED="0", PYTHONIOENCODING="utf-8")
+                healthy = subprocess.run(cmd, capture_output=True, env=env, timeout=5)
+                self.assertEqual((healthy.returncode, healthy.stderr), (0, b""))
+                payload = ("\0".join(records) + "\0").encode("utf-8")
+                self.assertEqual(healthy.stdout, payload)
+                self.assertGreater(len(payload), 1)
+                main = runpy.run_path(str(ROOT / helper))["main"]
+                output = mock.Mock(spec=io.TextIOWrapper)
+                output.fileno.return_value = 1
+                for stream in (output, None):
+                    errors = io.StringIO()
+                    with (self.subTest(helper=helper, sink="short" if stream is not None else "absent"),
+                          mock.patch.object(sys, "argv", list(map(os.fspath, cmd[2:]))),
+                          contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors),
+                          mock.patch.object(os, "write", return_value=1) as writer):
+                        previous = os.umask(0o077)
+                        try:
+                            self.assertEqual(main(), 65)
+                        finally:
+                            os.umask(previous)
+                        if stream is None:
+                            writer.assert_not_called()
+                        else:
+                            writer.assert_called_once_with(1, payload)
+                        self.assertEqual(errors.getvalue().encode("utf-8"), diagnostic)
+                with self.subTest(helper=helper, sink="full"), open("/dev/full", "wb", buffering=0) as sink:
+                    failed = subprocess.run(cmd, stdout=sink, stderr=subprocess.PIPE, env=env, timeout=5)
+                    self.assertEqual((failed.returncode, failed.stderr), (65, diagnostic))
+                with self.subTest(helper=helper, sink="pipe"), contextlib.ExitStack() as stack:
+                    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                    stack.callback(os.close, reader)
+                    stack.callback(os.close, writer)
+                    capacity = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
+                    filler = b"x" * capacity
+                    self.assertGreater(capacity, 0)
+                    self.assertEqual(os.write(writer, filler), capacity)
+                    failed = subprocess.run(cmd, stdout=writer, stderr=subprocess.PIPE, timeout=5,
+                                            env=dict(env, PYTHONUNBUFFERED="1"))
+                    self.assertEqual(os.read(reader, capacity), filler)
+                    self.assertEqual((failed.returncode, failed.stderr), (65, diagnostic))
 
     def test_explicit_excluded_selection_fails(self):
         with self.assertRaisesRegex(ARTE.ArteError, "excluded"):

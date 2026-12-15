@@ -2993,6 +2993,11 @@ language selector with `PYTHONIOENCODING=cp037`. Empty selection must bypass
 workspace creation, acquisition and reference construction. The track CLI
 test checks the exact ASCII records under UTF-16 and cp037. A short write
 or absent stdout must fail with status 65 and the controlled diagnostic.
+The same empty-selection fixture checks both argument-producing CLIs using
+a healthy stream, a one-byte write, absent stdout, buffered output to
+`/dev/full` and unbuffered output to a full nonblocking pipe. Check the
+complete expected array, write arguments or pipe fill, application status
+and exact diagnostic before accepting the result.
 The raw synthetic alias includes conflicting own-language metadata; requests
 to its second origin must remain absent, including when every admissible track
 is selected. Decoded audio and re-extracted complete SRT cue lists verify real associations,

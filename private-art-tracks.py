@@ -1409,9 +1409,11 @@ def run_cli() -> int:
                         or not isinstance(remaining[5], str) or not 1 <= len(remaining[5].split(",")) <= MAX_TRACKS
                         or any(not KEY_RE.fullmatch(item) for item in remaining[5].split(","))):
                     raise ArteError("Native subtitle options are invalid")
-            # This is a data handoff into a Bash array, never a shell command.
-            for argument in argv:
-                sys.stdout.buffer.write(text_value(argument, limit=8192).encode() + b"\0")
+            # Validate the whole array before exposing any prefix to Bash.
+            # Report a failed handoff here, before interpreter shutdown.
+            payload = b"".join(text_value(argument, limit=8192).encode("utf-8") + b"\0" for argument in argv)
+            if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
+                raise OSError(errno.EIO, "Incomplete native arguments")
         elif args.command == "summary":
             catalogue, selection = read_json(args.catalogue), read_json(args.selection)
             validate_selection(catalogue, selection)
