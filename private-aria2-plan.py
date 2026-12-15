@@ -2285,7 +2285,13 @@ def commit_plan(args: argparse.Namespace) -> int:
             )
 
         aria2_control = Path(f"{source}.aria2")
-        if os.path.lexists(aria2_control):
+        # Only a missing control entry establishes completion. Propagate
+        # inspection failures before publishing any component in the plan.
+        try:
+            os.lstat(aria2_control)
+        except FileNotFoundError:
+            pass
+        else:
             raise PlanError(
                 f"aria2 transfer is incomplete: {staging_name}"
             )

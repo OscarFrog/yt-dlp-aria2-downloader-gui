@@ -4130,6 +4130,10 @@ The same commit fixture substitutes NUL and an unencodable surrogate in
 each manifest directory. Require status 65, a controlled validation reason,
 empty stdout, a private path absent from diagnostics, unchanged staging
 content and identity, and no destination entry.
+In the two-component staging fixture, inject EIO while inspecting the
+second `.aria2` entry. Require the exact injected exception before any
+publication attempt. Verify the control and both components, then check
+the independent duplicate-name refusal.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting

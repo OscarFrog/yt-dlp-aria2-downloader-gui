@@ -917,6 +917,9 @@ version and identity arrays to expected values and validates required shapes;
 it does not separately enforce every producer's JSON numeric type. It rejects
 changed directory identities, unsafe paths, empty/nonregular/symbolic sources,
 remaining `.aria2` control files and existing destinations before publication.
+Only a missing control entry allows that component to proceed. A dangling
+link counts as present. Any other lookup failure stops the entire plan
+with an I/O error before the first publication.
 Before resolving either directory, `commit` rejects embedded NUL or a path
 that cannot be encoded for the filesystem. The filename checks still apply
 separately to each destination.

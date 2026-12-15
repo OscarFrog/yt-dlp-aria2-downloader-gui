@@ -1111,8 +1111,10 @@ test_private_plan_duplicate_staging_names() {
     # not after moving a component and relying on filesystem rollback.
     python3 -I -B - "${HELPER}" "${MANIFEST}" <<'PY_DUPLICATE_STAGING'
 import argparse
+import errno
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -1125,15 +1127,39 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-manifest["items"][1]["staging_name"] = manifest["items"][0]["staging_name"]
-manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+staging = Path(manifest["staging_dir"])
+control = staging / "item-001.download.aria2"
+with control.open("xb") as handle:
+    handle.write(b"unfinished")
+original_lstat = os.lstat
+inspection_failure = OSError(errno.EIO, "synthetic control check failure")
+
+
+def fail_control_check(path, *args, **kwargs):
+    if path == control:
+        raise inspection_failure
+    return original_lstat(path, *args, **kwargs)
 
 
 def unexpected_publication(*_args):
-    raise SystemExit("duplicate staging source reached publication")
+    raise SystemExit("failed staging preflight reached publication")
 
 
 with patch.object(module, "publish_without_overwrite", unexpected_publication):
+    # Even the first component must stay in staging on a later inspection fault.
+    with patch.object(os, "lstat", fail_control_check):
+        try:
+            module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
+        except OSError as exc:
+            if exc is not inspection_failure:
+                raise
+        else:
+            raise SystemExit("control file inspection failure was ignored")
+    if control.read_bytes() != b"unfinished":
+        raise AssertionError("failed staging preflight changed the control file")
+    control.unlink()
+    manifest["items"][1]["staging_name"] = manifest["items"][0]["staging_name"]
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     try:
         module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
     except module.PlanError as exc:
@@ -1147,7 +1173,6 @@ for item in manifest["items"]:
     except FileNotFoundError:
         continue
     raise AssertionError("duplicate staging source created a destination")
-staging = Path(manifest["staging_dir"])
 assert not (staging / "item-000.download").is_symlink()
 assert (staging / "item-000.download").read_bytes() == b"first component\n"
 assert not (staging / "item-001.download").is_symlink()
