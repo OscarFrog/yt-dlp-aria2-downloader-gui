@@ -1135,7 +1135,7 @@ class CheckpointVersionTests(unittest.TestCase):
         plan = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plan)
         token = {'provider': 'linux-file-handle', 'schema': 1, 'type': 1, 'handle': '01'}
-        snapshot = {'film.webm.part': [7, 9, 8, 20, 21]}
+        snapshot = {'film.webm.part': [7, 9, 1, 20, 21]}
         state = dict(final='/fixture/media', output='/fixture/media', final_name='film.webm',
                      family='film', identity=[7, 8], incarnation=token, key='a' * 64,
                      transaction='b' * 64, binding='c' * 64, legacy_binding='d' * 64, owned={})
@@ -1148,7 +1148,7 @@ class CheckpointVersionTests(unittest.TestCase):
         current = dict(common, incarnation=token, binding=state['binding'], version=2)
         legacy = dict(common, binding=state['legacy_binding'], version=1)
 
-        def examine(records, outcome):
+        def examine(records, outcome, *, target=name, provider=token):
             before = {path: json.dumps(value, sort_keys=True) for path, value in records.items()}
             with ExitStack() as stack:
                 def patch(obj, attr, **kwargs):
@@ -1160,7 +1160,7 @@ class CheckpointVersionTests(unittest.TestCase):
                 patch(plan, 'directory_descriptor', side_effect=lambda path, **_kwargs: nullcontext(path))
                 patch(plan, 'require_private_directory_descriptor', return_value=None)
                 patch(plan.os, 'fstat', return_value=SimpleNamespace(st_dev=7, st_ino=8, st_mode=stat.S_IFDIR))
-                patch(plan, 'directory_incarnation', return_value=token)
+                patch(plan, 'directory_incarnation', return_value=provider)
                 patch(plan.os, 'listdir', side_effect=lambda root: [p.name for p in records if p.parent == root])
                 patch(plan, 'read_resource_record', side_effect=lambda path, **_kwargs: records.get(path, {}))
                 patch(plan, 'resource_snapshot', return_value=snapshot)
@@ -1168,7 +1168,7 @@ class CheckpointVersionTests(unittest.TestCase):
                 if outcome == 'admit':
                     self.assertEqual(plan.resource_state(args), 0)
                     self.assertEqual([call.args[0] for call in write.call_args_list],
-                                     [state_path, roots[0] / name, roots[1] / name])
+                                     [state_path, roots[0] / target, roots[1] / target])
                     self.assertEqual(write.call_args_list[0].args[1]['owned'], snapshot)
                 else:
                     exc, message = {
@@ -1195,6 +1195,31 @@ class CheckpointVersionTests(unittest.TestCase):
                               ('different family', {'family': 'other'})):
             with self.subTest(version=1, shape=shape):
                 examine({roots[0] / name: dict(legacy, binding=state['binding'], **fields)}, 'ambiguous')
+        # A digest alone cannot establish that the fields beside it agree.
+        for shape, fields in (('identity', {'identity': [7, 18]}),
+                              ('family', {'family': 'other'}),
+                              ('incarnation', {'incarnation': dict(token, handle='02')}),
+                              ('schema type', {'incarnation': dict(token, schema=True)})):
+            with self.subTest(version=2, shape=shape):
+                examine({roots[0] / name: {**current, **fields}}, 'ambiguous')
+        for size in (True, 1.0):
+            malformed = {'film.webm.part': [7, 9, size, 20, 21]}
+            for key, model in ((legacy_name, legacy), (name, current)):
+                with self.subTest(version=model['version'], size_type=type(size)):
+                    examine({roots[0] / key: dict(model, owned=malformed)}, 'ambiguous')
+            invalid = dict(state, owned=malformed)
+            with self.assertRaisesRegex(plan.PlanError, 'invalid resource ownership inventory'):
+                plan.checked_resource_location(invalid)
+            with mock.patch.object(plan, 'read_json', return_value=invalid), \
+                    mock.patch.object(Path, 'stat', side_effect=AssertionError('invalid evidence reached stat')), \
+                    self.assertRaisesRegex(plan.PlanError, 'invalid native ownership evidence'):
+                plan.owned_native_input(Path('/fixture/media/film.webm.part'), str(state_path))
+        with mock.patch.dict(state):
+            del state['legacy_binding']
+            examine({roots[0] / legacy_name: dict(legacy, version=2, binding=state['binding'])}, 'ambiguous')
+            state['incarnation'] = None
+            state['binding'] = legacy['binding']
+            examine({roots[0] / legacy_name: legacy}, 'admit', target=legacy_name, provider=None)
         for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
             with self.subTest(veto=kind):
                 examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)

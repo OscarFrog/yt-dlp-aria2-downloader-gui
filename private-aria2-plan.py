@@ -1266,11 +1266,20 @@ def valid_resource_identity(value: object) -> bool:
             and all(type(part) is int and part >= 0 for part in value))
 
 
+def valid_resource_inventory(value: object) -> bool:
+    # JSON booleans and floats may compare equal to integer stat fields.
+    # Timestamps can predate the epoch. Compare their exact values separately.
+    return isinstance(value, dict) and all(
+        isinstance(entry, list) and len(entry) == 5 and all(type(field) is int for field in entry)
+        for entry in value.values()
+    )
+
+
 def checked_resource_location(state: object) -> dict:
     """Validate the fields shared by reservation and native preflight."""
     if not isinstance(state, dict) or not valid_resource_identity(state.get('identity')):
         raise PlanError('invalid resource plan identity')
-    if not isinstance(state.get('owned'), dict):
+    if not valid_resource_inventory(state.get('owned')):
         raise PlanError('invalid resource ownership inventory')
     for name in ('final', 'output'):
         raw = state.get(name)
@@ -1411,15 +1420,22 @@ def resource_state(args: argparse.Namespace) -> int:
                 version = previous.get('version')
                 if type(version) is not int or version not in (1, 2):
                     continue
-                legacy_resume = (previous.get('incarnation') is None and
-                                 previous.get('active') is False and
-                                 previous.get('identity') == state['identity'] and
-                                 previous.get('family') == state['family'])
-                if version == 1 and not legacy_resume:
+                if (previous.get('active') is not False or
+                        previous.get('identity') != state['identity'] or
+                        previous.get('family') != state['family']):
                     continue
-                expected_binding = state.get('legacy_binding', state['binding']) if legacy_resume else state['binding']
-                if (previous.get('active') is False and
-                        previous.get('binding') == expected_binding and
+                recorded = previous.get('incarnation')
+                if recorded is None:
+                    # Only a plan without an incarnation already has the
+                    # original binding in its current binding field.
+                    expected_binding = (state.get('legacy_binding') if state.get('incarnation') is not None
+                                        else state['binding'])
+                elif version == 2 and valid_directory_incarnation(recorded) and recorded == state.get('incarnation'):
+                    expected_binding = state['binding']
+                else:
+                    continue
+                if (expected_binding is not None and previous.get('binding') == expected_binding and
+                        valid_resource_inventory(previous.get('owned')) and
                         previous.get('owned') == snapshot):
                     resumable = True
             # A .part name is no proof. Only this protocol's previous quiescent
@@ -1457,7 +1473,7 @@ def owned_native_input(path: Path, ownership: str | None) -> bool:
     if not ownership:
         return False
     state = read_json(Path(ownership), 'resource admission')
-    if (not isinstance(state, dict) or not isinstance(state.get('owned'), dict)
+    if (not isinstance(state, dict) or not valid_resource_inventory(state.get('owned'))
             or not isinstance(state.get('output'), str) or not isinstance(state.get('final'), str)):
         raise PlanError('resource admission contains invalid native ownership evidence')
     info = path.stat(follow_symlinks=False)

@@ -388,8 +388,13 @@ identity remain uncertain; they cannot authorize clearing a reservation.
 Only the integer checkpoint versions 1 and 2 can authorize a resume. Version 1
 uses the original binding and carries no directory incarnation. Records of other
 or missing versions still supply active-owner and completed-file vetoes.
-A passive legacy checkpoint still needs the complete media binding and unchanged
-file snapshots to authorize resumption. No file handle is used to open a file
+A passive checkpoint must also identify the same directory and filename family.
+When present, its incarnation must be valid and match the current one. Records
+without an incarnation require the original media binding. Each saved file
+must match all five integer stat fields exactly, including both timestamps.
+Boolean or floating point values cannot establish ownership. These checks
+apply to positive evidence and preserve independent active and completed-file
+vetoes. No file handle is used to open a file
 or bypass path, permission, publication or ownership checks.
 
 Under all reservations, admission reads the complete checkpoint inventories

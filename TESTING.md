@@ -4139,6 +4139,13 @@ from an active checkpoint for an older directory while retaining lock keys,
 old records, alias convergence and refusal when handle identity is unavailable.
 A bounded real inode-reuse experiment complements the deterministic checkpoint
 oracle; failure to obtain reuse is inconclusive, not a successful witness.
+Keep the media digest fixed and vary the checkpoint's directory, family,
+incarnation and schema type independently. For current and legacy records,
+substitute JSON `true` and `1.0` for a one-byte size. Require the precise
+ambiguity refusal before any write, with valid positive controls and vetoes
+from the other registry still exercised. Reject invalid stat types at both
+plan reads. A plan with a directory incarnation but no original binding
+cannot adopt an older record. Keep a positive original-plan control.
 The descriptor barrier replaces the visible destination after observation and
 requires refusal while the authenticated inode remains pinned. A second
 replacement at the inventory's first successful identity observation must
