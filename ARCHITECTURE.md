@@ -869,6 +869,11 @@ Neither build pathname is eligible for marker-only cleanup. If the receipt
 is missing or truncated, unregistered files stay in the private directory
 for recovery. An output error inside the helper rolls back both creations
 by identity. A failure closing the last input pin can leave the manifest.
+Negative shell file tests cannot distinguish absence from a lookup error.
+For a missing registered file or a marker fallback, confirm absence with
+`lstat`. Check unclaimed names together before allowing a recursive sweep.
+Only ENOENT counts as absent. A dangling link, an inaccessible parent,
+failure of the probe or an empty reply vetoes that cleanup.
 The temporary HLS remux is kept open from
 before FFmpeg starts, the result record is likewise opened and authenticated,
 and their primary no-overwrite publications are bound to those descriptors

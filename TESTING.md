@@ -2701,6 +2701,10 @@ The automated suite checks, among other things:
   require no transfer, no chmod and no removal of the replacement.
   Drop the final receipt byte and require preservation without launching
   aria2. Force ENOSPC on the output stream and require rollback instead.
+  Distinguish ENOENT from ENOTDIR and, as a non-root user, EACCES in
+  private cleanup. Place a dangling link last in the group of unclaimed
+  names. Verify marker fallback accepts genuine absence and rejects a
+  successful probe with no reply.
   Inject HUP with a registered worker, then TERM at entry to URL
   batch removal after collection. Require escalation without a new deferred
   status and exit 129 for both owned and replaced batches.

@@ -2178,6 +2178,32 @@ PY_YTDLP_DIAGNOSTICS
     ' bash "${diagnostic_filter}" "$@"
 }
 
+# Bash file predicates also return false on EACCES and I/O errors. Require
+# an explicit ENOENT result for each name before treating it as absent.
+private_paths_are_absent() {
+    (($# > 0)) || return 2
+    local result=''
+    if ! result=$(
+        python3 -I -S -B - "$@" <<'PY_PRIVATE_ABSENCE'
+import os
+import sys
+
+for path in sys.argv[1:]:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    except OSError:
+        raise SystemExit(1) from None
+    raise SystemExit(1)
+print("absent")
+PY_PRIVATE_ABSENCE
+    ); then
+        return 1
+    fi
+    [[ ${result} == absent ]]
+}
+
 remove_recorded_private_aria2_sensitive_file() {
     local sensitive_path=$1
     local recorded_identity=$2
@@ -2185,6 +2211,8 @@ remove_recorded_private_aria2_sensitive_file() {
 
     [[ -n ${sensitive_path} && -n ${recorded_identity} ]] || return 0
     if [[ ! -e ${sensitive_path} && ! -L ${sensitive_path} ]]; then
+        # shellcheck disable=SC2310 # A lookup failure vetoes removal explicitly.
+        private_paths_are_absent "${sensitive_path}" || return 1
         return 0
     fi
     # shellcheck disable=SC2310 # Failure preserves the sensitive pathname.
@@ -2214,7 +2242,7 @@ remove_owned_url_batch() {
 remove_active_private_aria2_sensitive_metadata() {
     local current_staging_identity=''
     local removal_status=0
-    local -a unrecorded_sensitive_names=()
+    local -a unrecorded_sensitive_names=() unowned_paths=()
 
     [[ -n ${PRIVATE_ARIA2_METADATA_IDENTITY} ]] || return 1
     # shellcheck disable=SC2310 # Failure preserves the complete staging tree.
@@ -2231,12 +2259,8 @@ remove_active_private_aria2_sensitive_metadata() {
         && unrecorded_sensitive_names+=(cookies.txt)
     # A directory marker cannot authorize removal of a failed exclusive
     # creation, or a name reused after its registered file was removed.
-    if [[ -z ${PRIVATE_ARIA2_INPUT_IDENTITY} &&
-        (-e ${PRIVATE_ARIA2_METADATA}/aria2.input || -L ${PRIVATE_ARIA2_METADATA}/aria2.input) ]] \
-        || [[ -z ${PRIVATE_ARIA2_MANIFEST_IDENTITY} &&
-            (-e ${PRIVATE_ARIA2_METADATA}/manifest.json || -L ${PRIVATE_ARIA2_METADATA}/manifest.json) ]]; then
-        removal_status=1
-    fi
+    [[ -n ${PRIVATE_ARIA2_INPUT_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/aria2.input")
+    [[ -n ${PRIVATE_ARIA2_MANIFEST_IDENTITY} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/manifest.json")
 
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
@@ -2247,25 +2271,20 @@ remove_active_private_aria2_sensitive_metadata() {
         remove_recorded_private_aria2_sensitive_file \
             "${PRIVATE_ARIA2_METADATA}/arte-plan.json" "${ARTE_PLAN_IDENTITY}" \
             || removal_status=1
-    elif [[ -e ${PRIVATE_ARIA2_METADATA}/arte-plan.json ||
-        -L ${PRIVATE_ARIA2_METADATA}/arte-plan.json ]]; then
+    else
         # Atomic creation can fail because this name already belongs to someone else.
-        removal_status=1
+        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/arte-plan.json")
     fi
     if [[ -n ${PRIVATE_ARIA2_REPLAY_IDENTITY} ]]; then
         # shellcheck disable=SC2310 # Keep cleaning independent secrets after a mismatch.
         remove_recorded_private_aria2_sensitive_file \
             "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" "${PRIVATE_ARIA2_REPLAY_IDENTITY}" \
             || removal_status=1
-    elif [[ -e ${PRIVATE_ARIA2_METADATA}/transfer-plan.json ||
-        -L ${PRIVATE_ARIA2_METADATA}/transfer-plan.json ]]; then
-        removal_status=1
+    else
+        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
     fi
     # A failed exclusive create cannot grant ownership to the EXIT sweep.
-    if [[ -z ${RESOURCE_STATE_FILE} &&
-        (-e ${PRIVATE_ARIA2_METADATA}/resources.json || -L ${PRIVATE_ARIA2_METADATA}/resources.json) ]]; then
-        removal_status=1
-    fi
+    [[ -n ${RESOURCE_STATE_FILE} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/resources.json")
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
         "${PRIVATE_ARIA2_COOKIE_JAR}" "${PRIVATE_ARIA2_COOKIE_JAR_IDENTITY}" \
@@ -2286,6 +2305,12 @@ remove_active_private_aria2_sensitive_metadata() {
         && ! remove_marked_private_aria2_sensitive_metadata \
             "${PRIVATE_ARIA2_METADATA}" \
             "${unrecorded_sensitive_names[@]}"; then
+        removal_status=1
+    fi
+    # One probe for every unclaimed name, only if a sweep is still possible.
+    # shellcheck disable=SC2310 # Any inconclusive lookup vetoes the sweep.
+    if ((removal_status == 0 && ${#unowned_paths[@]} > 0)) \
+        && ! private_paths_are_absent "${unowned_paths[@]}"; then
         removal_status=1
     fi
     return "${removal_status}"
@@ -2339,6 +2364,8 @@ remove_marked_private_aria2_sensitive_metadata() {
         esac
         sensitive_path="${candidate}/${sensitive_name}"
         if [[ ! -e ${sensitive_path} && ! -L ${sensitive_path} ]]; then
+            # shellcheck disable=SC2310 # Aggregate failed lookups and continue with other secrets.
+            private_paths_are_absent "${sensitive_path}" || removal_status=1
             continue
         fi
         if [[ -L ${sensitive_path} || ! -f ${sensitive_path} ]]; then

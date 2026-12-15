@@ -1383,6 +1383,68 @@ exit 91
                         self.assertIn(b'code=ENOSPC', result.stderr)
                         self.assertFalse(os.path.lexists(batch.parent))
 
+    def test_cleanup_distinguishes_absence_from_failed_lookup(self):
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+PRIVATE_ARIA2_METADATA=$1
+get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY "$1" directory || exit 80
+status=0
+remove_recorded_private_aria2_sensitive_file "$2" "$3" || status=$?
+printf 'recorded=%s\n' "$status"
+status=0
+remove_active_private_aria2_sensitive_metadata || status=$?
+printf 'unregistered=%s\n' "$status"
+if [[ $4 == last ]]; then
+    OUTPUT_LOCK_ROOT=${1%/*}
+    status=0
+    remove_marked_private_aria2_sensitive_metadata "$1" plan.json || status=$?
+    printf 'marked=%s\n' "$status"
+    python3() { printf 'injected\n' >&2; return 0; }
+    status=0
+    remove_marked_private_aria2_sensitive_metadata "$1" plan.json || status=$?
+    printf 'empty=%s\n' "$status"
+fi
+'''
+        directory = self.root / '.yt-dlp-aria2.a1234567'
+        directory.mkdir(mode=0o700)
+        marker = directory / '.yt-dlp-aria2-owner-v1'
+        marker.write_bytes(b'yt-dlp-aria2-private-staging-v1\n')
+        marker.chmod(0o600)
+        path = directory / 'aria2.input'
+        path.write_bytes(b'other')
+        with path.open('rb') as original:
+            stamp = os.fstat(original.fileno())
+            identity = f'{stamp.st_dev}:{stamp.st_ino}'
+
+            def observe(target, expected, lookup_errno, phase='normal'):
+                with self.assertRaises(OSError) as exc:
+                    target.lstat()
+                self.assertEqual(exc.exception.errno, lookup_errno)
+                result = subprocess.run(['bash', '-s', '--', directory, target, identity, phase],
+                                        input=actor.encode(), env=self.env, capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+                if phase == 'last':
+                    self.assertEqual(result.stderr, b'injected\n')
+
+            with self.subTest(case='not-directory'):
+                observe(path / 'leaf', b'recorded=1\nunregistered=1\n', errno.ENOTDIR)
+            if os.geteuid() != 0:
+                directory.chmod(0o600)
+                try:
+                    with self.subTest(case='denied'):
+                        observe(path, b'recorded=1\nunregistered=1\n', errno.EACCES)
+                finally:
+                    directory.chmod(0o700)
+            self.assertTrue(os.path.samestat(path.lstat(), stamp))
+            self.assertEqual(path.read_bytes(), b'other')
+            path.unlink()
+            observe(path, b'recorded=0\nunregistered=0\n', errno.ENOENT)
+            last = directory / 'resources.json'
+            last.symlink_to('absent')
+            observe(path, b'recorded=0\nunregistered=1\nmarked=0\nempty=1\n', errno.ENOENT, 'last')
+            self.assertEqual(os.readlink(last), 'absent')
+
     def test_input_cleanup_preserves_transfer_status(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
