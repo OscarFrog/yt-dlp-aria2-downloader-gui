@@ -2840,7 +2840,10 @@ The automated suite checks, among other things:
 - adversarial cleanup coverage for forged, multi-line, and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
   runtime symlinks, overflowing UID/GID text, and refusal of direct root cleanup
-  for a non-root HOME;
+  for a non-root HOME. Break each diagnostic pipe before launching the
+  helper. Check that the warning cannot replace status 64 for an invalid
+  HOME. A lost reader must not interrupt default cleanup after a malformed
+  marker or change the result of an exact legacy launcher migration;
 - refusal to traverse symlinked intermediate cleanup components beneath
   authorized XDG roots, covered once by each full-suite environment;
 - explicit production RPM-v4 pinning plus a dedicated RPM-v6 fixture that

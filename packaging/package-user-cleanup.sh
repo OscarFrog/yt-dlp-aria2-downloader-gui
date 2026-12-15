@@ -32,8 +32,9 @@ readonly MAX_LINUX_ID=4294967294
 
 SELF=''
 
+# A lost diagnostic reader must not interrupt cleanup or select a new status.
 warn() {
-    printf 'Warning: %s\n' "$*" >&2
+    (printf 'Warning: %s\n' "$*" >&2) || :
 }
 
 initialize_cleanup_helper_path() {
@@ -174,7 +175,7 @@ remove_exact() {
             warn "unable to remove: ${path}"
             return 73
         fi
-        printf 'Removed: %s\n' "${path}"
+        (printf 'Removed: %s\n' "${path}") || :
     fi
 
     return 0
@@ -203,7 +204,7 @@ remove_exact_nondirectory() {
             warn "unable to remove: ${path}"
             return 73
         fi
-        printf 'Removed obsolete launcher override: %s\n' "${path}"
+        (printf 'Removed obsolete launcher override: %s\n' "${path}") || :
     fi
 
     return 0

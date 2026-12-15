@@ -158,6 +158,36 @@ require_cleanup_test_environment() {
     [[ -x ${HELPER} ]] || fail "cleanup helper is not executable: ${HELPER}"
 }
 
+# Close the only reader before exec so a broken pipe is deterministic.
+check_cleanup_broken_pipe() {
+    python3 -IB - "${HELPER}" "$@" <<'PY_CLEANUP_PIPE'
+import os
+import subprocess
+import sys
+
+helper, channel, mode, home, expected = sys.argv[1:]
+if channel not in ("stdout", "stderr"):
+    raise SystemExit("unknown cleanup channel")
+reader, writer = os.pipe()
+try:
+    os.close(reader)
+    child = subprocess.run(
+        ["bash", helper, mode, home], stdin=subprocess.DEVNULL,
+        stdout=writer if channel == "stdout" else subprocess.PIPE,
+        stderr=writer if channel == "stderr" else subprocess.PIPE,
+        timeout=15, check=False,
+    )
+finally:
+    os.close(writer)
+if child.returncode != int(expected):
+    raise SystemExit(f"{mode} on broken {channel}: got {child.returncode}, expected {expected}")
+if (channel == "stderr" and (b"Warning:" in child.stdout or b"\x1b" in child.stdout)) or (
+    channel == "stdout" and b"\x1b" in child.stderr
+):
+    raise SystemExit("invalid cleanup diagnostic on the surviving channel")
+PY_CLEANUP_PIPE
+}
+
 test_legacy_portable_launcher_migration() {
     local home="${root}/home-launcher-migration"
     local data_home="${home}/.local/share"
@@ -173,8 +203,15 @@ test_legacy_portable_launcher_migration() {
     write_portable_desktop \
         "${desktop_path}" "${data_home}" video-x-generic
 
-    bash "${HELPER}" --user-home-migrate-launcher "${home}"
-
+    assert_status_split 0 'legacy launcher migration completes' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+    assert_equals "Removed obsolete launcher override: ${desktop_path}" \
+        "${ASSERT_STDOUT}" 'migration announcement on stdout'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning on an exact legacy match'
+    assert_absent "${desktop_path}"
+    write_portable_desktop \
+        "${desktop_path}" "${data_home}" video-x-generic
+    check_cleanup_broken_pipe stdout --user-home-migrate-launcher "${home}" 0
     assert_absent "${desktop_path}"
     assert_present "${launcher_dir}/launch"
     assert_present "${launcher_target}"
@@ -467,6 +504,8 @@ test_terminal_runtime_symlink() {
 
 test_control_character_marker() {
     local home="${root}/home-control-marker"
+    local channel=''
+    local mode=''
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local control_candidate="${root}/control"$'\033'"candidate"
@@ -546,6 +585,23 @@ PY_MARKER_CHANNELS
         missing) fail 'cleanup did not diagnose a control-character marker as invalid' ;;
         *) test_error 'Invalid marker output observation.' ;;
     esac
+
+    assert_absent "${marker}"
+    for channel in stderr stdout; do
+        mkdir -p -- "${default_data}/${APP_ID}"
+        printf '%s\n' "${control_candidate}" >"${marker}"
+        chmod 600 -- "${marker}"
+        check_cleanup_broken_pipe "${channel}" --user-home "${home}" 0
+        assert_absent "${marker}"
+        assert_absent "${default_data}/${APP_ID}"
+    done
+    for mode in --user-home --user-home-migrate-launcher; do
+        assert_status_split 64 'relative HOME refused' bash "${HELPER}" "${mode}" relative
+        assert_equals 'Warning: refusing invalid HOME: relative' \
+            "${ASSERT_STDERR}" 'invalid HOME diagnostic on stderr'
+        assert_equals '' "${ASSERT_STDOUT}" 'no announcement for invalid HOME'
+        check_cleanup_broken_pipe stderr "${mode}" relative 64
+    done
 }
 
 test_unavailable_home() {

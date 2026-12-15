@@ -1340,7 +1340,9 @@ builders wrap that tree:
   migration skips accounts whose login shell ends in `/nologin`, `/false`,
   `/sync`, `/shutdown`, or `/halt`, without imposing UID or HOME-location
   restrictions on other accounts. This filter does not apply to final-erase
-  enumeration or explicitly requested single-home operations;
+  enumeration or explicitly requested single-home operations. Warnings and
+  removal notices are best effort. A broken output pipe must preserve the
+  helper's status and let independent cleanup continue;
 
 The RPM jobs test install/remove/reinstall and an upgrade from the
 previous immutable release. Each workflow selects its own predecessor, then
