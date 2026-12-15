@@ -535,6 +535,8 @@ test_control_character_marker() {
     local home="${root}/home-control-marker"
     local channel=''
     local mode=''
+    local probe_locale=''
+    local control_root="${root}/control"$'\xc2\x85'"root"
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local control_candidate="${root}/control"$'\033'"candidate"
@@ -631,6 +633,23 @@ PY_MARKER_CHANNELS
         assert_equals '' "${ASSERT_STDOUT}" 'no announcement for invalid HOME'
         check_cleanup_broken_pipe stderr "${mode}" relative 64
     done
+
+    # Even matching ownership records cannot authorize a root containing U+0085.
+    mkdir -p -- "${control_root}/${APP_ID}/runtime"
+    touch -- "${control_root}/${APP_ID}/runtime/keep"
+    write_valid_sentinel "${control_root}" "${home}"
+    for probe_locale in C C.UTF-8; do
+        mkdir -p -- "${default_data}/${APP_ID}"
+        printf '%s\n' "${control_root}" >"${marker}"
+        chmod 600 -- "${marker}"
+        assert_status_split 0 'invalid root must not abort ordinary cleanup' \
+            env LC_ALL="${probe_locale}" bash "${HELPER}" --user-home "${home}"
+        assert_equals "Warning: ignoring invalid or multi-line runtime location marker: ${marker}" \
+            "${ASSERT_STDERR}" 'reject the control character before using the custom root'
+        assert_absent "${marker}"
+        assert_present "${control_root}/${APP_ID}/runtime/keep"
+        assert_present "${control_root}/${APP_ID}/${SENTINEL}"
+    done
 }
 
 test_unavailable_home() {
@@ -722,6 +741,25 @@ test_launcher_migration_account_selection() {
                 source "$1"
                 fixture_root=$2
 
+                # Exercise the predicate only, never dispatch real excluded homes.
+                [[ $# == 7 ]] || exit 86
+                for excluded in /nonexistent /nonexistent/ /var/empty /var/empty/; do
+                    if safe_home "${excluded}"; then
+                        exit 87
+                    else
+                        [[ $? == 1 ]] || exit 88
+                    fi
+                done
+                safe_home "${fixture_root}/valid/"
+                safe_home "$4"
+                for path in "${@:5}"; do
+                    if safe_absolute_path "${path}"; then
+                        exit 89
+                    else
+                        [[ $? == 1 ]] || exit 90
+                    fi
+                done
+
                 getent() {
                     [[ $# == 1 && $1 == passwd ]] || return 2
                     printf "%s\n" \
@@ -752,7 +790,8 @@ test_launcher_migration_account_selection() {
                 }
 
                 enumerate_users "$3"
-            ' bash "${cleanup_source_copy}" "${fixture_root}" "${helper_mode}"
+            ' bash "${cleanup_source_copy}" "${fixture_root}" "${helper_mode}" \
+            $'/name/\xff-café' $'/name/\xff\xc2\x85' $'/name/\xe2\x80\xa8' $'/name/\xe2\x80\xa9'
 
         expected=$(printf '%s\n' \
             "0:0:${fixture_root}/root:${helper_mode}" \

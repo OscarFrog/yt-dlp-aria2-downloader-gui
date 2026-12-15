@@ -46,13 +46,19 @@ initialize_cleanup_helper_path() {
 }
 
 safe_absolute_path() {
+    local LC_ALL=C
     local path=$1
     local rest=''
     local component=''
 
+    # Match C0, DEL, UTF-8 C1 and line/paragraph separators bytewise.
+    # An unrelated non-UTF-8 filename byte must not hide a control.
     [[ ${path} == /* &&
         ${path} != / &&
-        ${path} != *[[:cntrl:]]* ]] || return 1
+        ${path} != *[[:cntrl:]]* &&
+        ${path} != *$'\xc2'[$'\x80'-$'\x9f']* &&
+        ${path} != *$'\xe2\x80\xa8'* &&
+        ${path} != *$'\xe2\x80\xa9'* ]] || return 1
 
     rest=${path#/}
     while [[ -n ${rest} ]]; do
@@ -75,8 +81,8 @@ safe_absolute_path() {
 safe_home() {
     local home=$1
     safe_absolute_path "${home}" \
-        && [[ ${home} != /nonexistent &&
-            ${home} != /var/empty ]]
+        && [[ ${home%/} != /nonexistent &&
+            ${home%/} != /var/empty ]]
 }
 
 safe_xdg_base() {
@@ -144,7 +150,7 @@ home_owned_by_effective_user() {
     local owner=''
 
     [[ -d ${home} ]] || return 1
-    owner=$(stat -Lc '%u' -- "${home}" 2>/dev/null) || return 1
+    owner=$(LC_ALL=C stat -Lc '%u' -- "${home}" 2>/dev/null) || return 1
     [[ ${owner} == "${EUID}" ]]
 }
 
@@ -365,7 +371,7 @@ legacy_portable_desktop_is_exact() {
     path_has_symlink_parent_below_base "${home}" "${desktop_path}" && return 1
     metadata_file_is_bounded "${desktop_path}" || return 1
 
-    initial_identity=$(stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
+    initial_identity=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
         || return 1
     [[ ${initial_identity} == *":${EUID}:644" ]] || return 1
 
@@ -406,7 +412,7 @@ legacy_portable_desktop_is_exact() {
     fi
 
     [[ ${matched} == true ]] || return 1
-    final_identity=$(stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
+    final_identity=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
         || return 1
     [[ ${final_identity} == "${initial_identity}" ]]
 }

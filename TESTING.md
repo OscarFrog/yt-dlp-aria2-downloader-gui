@@ -2860,7 +2860,13 @@ The automated suite checks, among other things:
   runtime symlinks, overflowing UID/GID text, and refusal of direct root cleanup
   for a non-root HOME. Break each diagnostic pipe before launching the
   helper. Check that the warning cannot replace status 64 for an invalid
-  HOME. A lost reader must not interrupt default cleanup after a malformed
+  HOME. Test both excluded home names with and without a trailing slash
+  through the predicate alone. Include a non-UTF-8 byte in both an allowed
+  name and one with a control character. Check both UTF-8 line separators.
+  Under `C` and `C.UTF-8`, a root containing
+  U+0085 must be preserved even with an otherwise valid sentinel. Verify
+  rejection of the marker and completion of default cleanup separately.
+  A lost reader must not interrupt default cleanup after a malformed
   marker or change the result of an exact legacy launcher migration;
 - refusal to traverse symlinked intermediate cleanup components beneath
   authorized XDG roots, covered once by each full-suite environment;

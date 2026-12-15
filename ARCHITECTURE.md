@@ -1352,7 +1352,11 @@ builders wrap that tree:
   migration skips accounts whose login shell ends in `/nologin`, `/false`,
   `/sync`, `/shutdown`, or `/halt`, without imposing UID or HOME-location
   restrictions on other accounts. This filter does not apply to final-erase
-  enumeration or explicitly requested single-home operations. Warnings and
+  enumeration or explicitly requested single-home operations. Both modes
+  reject the placeholder homes `/nonexistent` and `/var/empty` even with a
+  trailing slash. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
+  UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
+  The caller's locale does not affect the decision. Warnings and
   removal notices are best effort. A broken output pipe must preserve the
   helper's status and let independent cleanup continue;
 
