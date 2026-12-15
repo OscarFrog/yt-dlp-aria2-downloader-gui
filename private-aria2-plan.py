@@ -55,6 +55,7 @@ DIRECT_REPLAY_SAFE_HEADERS = frozenset(
 FORMAT_ID_RE = re.compile(r"^[\w.:-]+$")
 EXTENSION_RE = re.compile(r"^[A-Za-z0-9]+$")
 STAGING_NAME_RE = re.compile(r"^item-[0-9]{3}\.download$")
+RESOURCE_BUSY_MESSAGE = 'media resources remain reserved after an unconfirmed shutdown; inspect the preserved session'
 LOCAL_DISK_FILESYSTEMS = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x2FC12FC1})
 LOCAL_MEMORY_FILESYSTEMS = frozenset({0x01021994})
 NO_REPLACE_UNSUPPORTED = frozenset(
@@ -1397,7 +1398,7 @@ def resource_state(args: argparse.Namespace) -> int:
                     family = other.get('family', '')
                     if (family == state['family'] or family.startswith(state['family'] + '.')
                             or state['family'].startswith(family + '.')):
-                        raise ResourceBusyError('media resources remain reserved after an unconfirmed shutdown; inspect the preserved session')
+                        raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
         if state.get('incarnation') is not None and incarnation != state['incarnation']:
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
         snapshot = resource_snapshot(state)
@@ -1414,6 +1415,11 @@ def resource_state(args: argparse.Namespace) -> int:
             previous_records = []
             for registry, record in registries:
                 previous = read_resource_record(record)
+                # The inventory can legitimately exclude independent families
+                # and older generations at other names. None of those claims
+                # authorizes overwriting an active record at this exact path.
+                if previous.get('active'):
+                    raise ResourceBusyError(RESOURCE_BUSY_MESSAGE)
                 legacy_record = registry / (state['key'] + '.resume.json')
                 if not previous and legacy_record != record:
                     previous = read_resource_record(legacy_record)

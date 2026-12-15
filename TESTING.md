@@ -4150,6 +4150,9 @@ Exercise both directions of a handle availability change with coexisting
 records in one registry. A completed file in either history must prevent
 admission before any write. Verify that a proven different incarnation
 does not veto and that a superseded partial cannot grant a resume.
+At the target checkpoint path, contradict the active owner's identity,
+family and handle independently. Require a busy refusal before any write.
+Keep the positive control for an older generation under its own name.
 The descriptor barrier replaces the visible destination after observation and
 requires refusal while the authenticated inode remains pinned. A second
 replacement at the inventory's first successful identity observation must

@@ -1239,6 +1239,16 @@ class CheckpointVersionTests(unittest.TestCase):
                 'admit')
         examine({roots[0] / name: current, roots[1] / name: older}, 'completed')
         examine({roots[0] / name: dict(current, binding=None), roots[0] / legacy_name: legacy}, 'ambiguous')
+        # An active record at the very name we would replace cannot be
+        # dismissed on the strength of contradictory fields inside it.
+        active = dict(current, active=True, owned={}, transaction='e' * 64)
+        for field, value in (('identity', [7, 18]), ('family', 'other'),
+                             ('incarnation', older['incarnation'])):
+            with self.subTest(active_mismatch=field):
+                examine({roots[0] / name: current, roots[1] / name: {**active, field: value}}, 'active')
+        old_name = plan.resource_record_name(dict(state, incarnation=older['incarnation']))
+        examine({roots[0] / name: current, roots[1] / old_name: dict(active, incarnation=older['incarnation'])},
+                'admit')
 
 
 class CoordinationTests(unittest.TestCase):

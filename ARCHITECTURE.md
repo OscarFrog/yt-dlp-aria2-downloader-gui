@@ -406,7 +406,9 @@ completed names across coexisting records in the same root when directory
 handle support changes. A record for a proven different generation under its
 own distinct name does not veto. A completed name read at the selected record
 path remains a veto even if the embedded identity is inconsistent. A superseded
-record cannot grant additional resume authority. Admission activates both
+record cannot grant additional resume authority. An active record at the
+exact path to be replaced blocks admission even if its identity, family or
+handle contradicts the path. Admission activates both
 registries with the same transaction nonce before any media command launches.
 Partial activation grants no transfer authority. Cleanup attempts each registry,
 making passive only its own active nonce after confirmed consumer shutdown;
