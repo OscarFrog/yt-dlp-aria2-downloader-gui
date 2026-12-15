@@ -4670,6 +4670,8 @@ class ReviewEvidenceTests(unittest.TestCase):
             (["Runner event: malformed"], "malformed runner event"),
             ([start, end, label + " (skipped: unavailable)", group], "invalid mock label"),
             ([start, label, group], "incomplete runner tasks"),
+            ([label, group, start, end], "runner event after mock replay"),
+            ([start, label, end, group], "runner event after mock replay"),
             ([start, start, end, label, group], "invalid task start"),
             ([start, end, end, label, group], "invalid task completion"),
             ([start, end[:-1] + "1", label, group], "invalid task completion"),
@@ -5471,6 +5473,28 @@ class IncrementalSyntaxTests(unittest.TestCase):
                 ledger.write_bytes(data)
                 digest = hashlib.sha256(data).hexdigest()
                 self.index_command("index", "--notes", str(ledger), digest, error=error)
+
+    def test_python_lookup_preserves_spelling_and_matches_normalized_identifiers(self):
+        """Check name and attribute pointers independently of the emitted label set."""
+        path = self.root / "aliases.py"
+        path.write_text("def Kelvin(): pass\nKelvin(); obj.Kelvin(); Ⅳ.Kelvin()\n"
+                        "Kelvin(); kelvin()\n", encoding="utf-8")
+        scan = self.scan(self.root, path.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        expected = {"Kelvin": [0, 1, 2, 3], "Kelvin": [0, 1, 2],
+                    "obj.Kelvin": [1], "IV.Kelvin": [2], "kelvin": [4]}
+        report = json.loads(self.index_command(
+            "lookup", "--index", str(index), "--sha256", hashlib.sha256(image).hexdigest(),
+            "--", *expected,
+        ))
+        for label, ordinals in expected.items():
+            with self.subTest(label=label):
+                refs = report["matches"][label].get("possible_target", [])
+                self.assertCountEqual([report["references"][str(i)] for i in refs],
+                                      [[0, "sites", n, 2 if n < 3 else 3] for n in ordinals])
 
     def test_index_keeps_python_dynamic_boundaries_with_the_lexical_caller(self):
         """An indirect invocation and the lookup that supplies it belong to the method."""

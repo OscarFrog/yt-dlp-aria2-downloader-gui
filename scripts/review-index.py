@@ -20,6 +20,7 @@ import stat
 import sys
 import tokenize
 from typing import NamedTuple
+import unicodedata
 
 
 class ContractReader(NamedTuple):
@@ -144,6 +145,12 @@ def qualified_labels(language, spelling):
     labels = {spelling}
     if parts[-1].isidentifier():
         labels.add(parts[-1])
+        # Python normalizes each identifier, including attributes. Keep
+        # source spellings and never normalize a computed receiver as code.
+        if language == "python" and not spelling.isascii():
+            labels.add(unicodedata.normalize("NFKC", parts[-1]))
+            if all(part.isidentifier() for part in parts):
+                labels.add(".".join(unicodedata.normalize("NFKC", part) for part in parts))
     elif language == "rust":
         # A terminal turbofish belongs to the function, whereas in
         # Vec::<T>::new the callable is the final path segment.

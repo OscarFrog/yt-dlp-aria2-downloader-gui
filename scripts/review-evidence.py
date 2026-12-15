@@ -109,6 +109,9 @@ def _outcomes(lines: Iterable[str], tasks: Mapping[str, str],
     pending: list[str] = []
     for line in lines:
         if line.startswith("Runner event:"):
+            # The runner collects every worker before replaying any mock log.
+            if pending or observed:
+                raise ValueError("runner event after mock replay")
             _event(line, started, tasks)
         elif line.startswith("Mock scenario:"):
             label = line.removeprefix("Mock scenario: ")

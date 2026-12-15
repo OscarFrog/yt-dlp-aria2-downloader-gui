@@ -582,7 +582,9 @@ a 128 MiB limit. Split oversized selections and check cross-batch callers.
 
 Batch up to 256 distinct labels. `matches` groups reference numbers by label
 and role. `declaration` includes homonyms. `owned` includes lexical calls,
-exits and boundaries. `possible_target` is a spelling candidate. `note`
+exits and boundaries. `possible_target` is a spelling candidate. Python
+lookups retain the source spelling and index NFKC aliases for identifier
+suffixes and dotted identifier paths. Case remains significant. `note`
 points into a ledger. A selected path also gives its complete `file` group.
 In `references`, each number maps to
 `[path index, section, ordinal, source line]`. Use zero-based indices for
@@ -1548,6 +1550,8 @@ cleanup separately. Supply the complete decoded log as lines without their
 terminators. Pin the task-to-phase mapping and ordered labels per mock group
 from the reviewed selection independently of that log. Each group needs its
 own `mock-<group>` integration task. The same label can belong to two groups.
+The runner collects all workers before replaying their logs. Any runner
+event after the first mock scenario invalidates the report.
 Reconcile selection changes before reuse. A conditional skip such as missing
 procfs child visibility for `delayed-pgid-publication` prevents a complete
 report. Retain the skip and its cause.
