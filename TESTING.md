@@ -3159,7 +3159,15 @@ order. A static ordered-source assertion binds that composed regression to
 independently deliver real HUP, INT, and TERM signals. The blocked-entry scenario
 retains its outer watchdog. Blocked progress separately bounds preparation and
 shutdown to eight seconds each, with all readiness markers sharing the first
-deadline and an additional 6000-ms shutdown assertion. Its test-only observer
+deadline and an additional 6000-ms shutdown assertion. A single readiness
+observation requires the GUI PID file, worker and Zenity markers together.
+Include the two pre-created call counters in this observation for phase
+diagnosis without recording arguments. An empty set or a missing member
+cannot satisfy the marker predicate, even if the first path exists.
+Exercise the predicate independently of the real timeout. Clear inherited
+progress capture for this blocked dialog only. Otherwise the worker can
+wait for a progress read that Zenity defers until worker readiness.
+The test-only observer
 pins the direct child identity and preserves the real Bash wait status. Both
 scenarios retain watchdog status 124 as failure even if diagnostic rescue later
 produces an expected signal status. This separation avoids the version-specific
