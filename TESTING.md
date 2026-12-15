@@ -4146,6 +4146,10 @@ ambiguity refusal before any write, with valid positive controls and vetoes
 from the other registry still exercised. Reject invalid stat types at both
 plan reads. A plan with a directory incarnation but no original binding
 cannot adopt an older record. Keep a positive original-plan control.
+Exercise both directions of a handle availability change with coexisting
+records in one registry. A completed file in either history must prevent
+admission before any write. Verify that a proven different incarnation
+does not veto and that a superseded partial cannot grant a resume.
 The descriptor barrier replaces the visible destination after observation and
 requires refusal while the authenticated inode remains pinned. A second
 replacement at the inventory's first successful identity observation must

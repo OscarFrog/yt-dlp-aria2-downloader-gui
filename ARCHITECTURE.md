@@ -401,7 +401,12 @@ Under all reservations, admission reads the complete checkpoint inventories
 from both roots before deciding once. A conflicting active checkpoint remains
 a refusal (75); malformed or unreadable observations fail explicitly. A passive
 checkpoint in either historical root may prove an unchanged resume, but a
-completed-file veto in the other root still applies. Admission activates both
+completed-file veto in the other root still applies. Admission also checks
+completed names across coexisting records in the same root when directory
+handle support changes. A record for a proven different generation under its
+own distinct name does not veto. A completed name read at the selected record
+path remains a veto even if the embedded identity is inconsistent. A superseded
+record cannot grant additional resume authority. Admission activates both
 registries with the same transaction nonce before any media command launches.
 Partial activation grants no transfer authority. Cleanup attempts each registry,
 making passive only its own active nonce after confirmed consumer shutdown;

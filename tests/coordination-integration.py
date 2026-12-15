@@ -1223,6 +1223,22 @@ class CheckpointVersionTests(unittest.TestCase):
         for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
             with self.subTest(veto=kind):
                 examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)
+        # A change in handle availability can leave both histories in one
+        # registry. Neither name may hide a completed file in the other.
+        completed = {'completed': 'film.webm.part'}
+        with self.subTest(completed_record='legacy'):
+            examine({roots[0] / name: current, roots[0] / legacy_name: {**legacy, **completed}}, 'completed')
+        with self.subTest(completed_record='current'), mock.patch.dict(
+                state, incarnation=None, binding=state['legacy_binding']):
+            examine({roots[0] / legacy_name: legacy, roots[0] / name: {**current, **completed}},
+                    'completed', target=legacy_name, provider=None)
+        # A proven different directory generation is independent. A second
+        # partial record alone still cannot override a current mismatch.
+        older = dict(current, incarnation=dict(token, handle='02'), **completed)
+        examine({roots[0] / name: current, roots[0] / plan.resource_record_name(dict(state, **older)): older},
+                'admit')
+        examine({roots[0] / name: current, roots[1] / name: older}, 'completed')
+        examine({roots[0] / name: dict(current, binding=None), roots[0] / legacy_name: legacy}, 'ambiguous')
 
 
 class CoordinationTests(unittest.TestCase):

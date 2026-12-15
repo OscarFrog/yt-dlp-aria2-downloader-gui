@@ -1369,6 +1369,7 @@ def resource_state(args: argparse.Namespace) -> int:
                 not stat.S_ISDIR(pinned.st_mode)):
             raise PlanError('resource destination changed before checkpoint decision')
         incarnation = directory_incarnation(Path(state['final']), tuple(state['identity']))
+        completed_names: set[str] = set()
         if args.action == 'admit':
             # A failed/uncertain stop must retain protection even if a consumer
             # closed inherited lock descriptors. These are per-resource ownership
@@ -1383,10 +1384,16 @@ def resource_state(args: argparse.Namespace) -> int:
                 checkpoints.extend(read_resource_record(registry / name, missing_ok=False)
                                    for name in names if name.endswith('.resume.json'))
             for other in checkpoints:
-                if other.get('active') and other.get('identity') == state['identity']:
-                    if (incarnation == state.get('incarnation') and
-                            different_directory_incarnations(other.get('incarnation'), incarnation)):
-                        continue
+                if other.get('identity') != state['identity']:
+                    continue
+                if (incarnation == state.get('incarnation') and
+                        different_directory_incarnations(other.get('incarnation'), incarnation)):
+                    continue
+                # All applicable histories can veto, even if a different
+                # record takes precedence for positive resume evidence.
+                if isinstance(other.get('completed'), str):
+                    completed_names.add(other['completed'])
+                if other.get('active'):
                     family = other.get('family', '')
                     if (family == state['family'] or family.startswith(state['family'] + '.')
                             or state['family'].startswith(family + '.')):
@@ -1442,8 +1449,8 @@ def resource_state(args: argparse.Namespace) -> int:
             # checkpoint, media/request/format binding and unchanged file identities can
             # authorize a local native resumption. Network workspaces still restart.
             final_alias = normalized_resource_name(state['final_name'])
-            completed_names = {item.get('completed') for item in previous_records
-                               if isinstance(item.get('completed'), str)}
+            completed_names.update(item['completed'] for item in previous_records
+                                   if isinstance(item.get('completed'), str))
             for name in snapshot:
                 if (normalized_resource_name(name) == final_alias or
                         name in completed_names):
