@@ -4120,6 +4120,9 @@ and ENOSPC. Check both file contents and preserve the original source.
 In the copy-phase check, distinguish the staged media descriptor from
 the result stream. Force a one-byte initial result write and require
 the remaining bytes exactly once after the complete file appears.
+The frozen replay scenario checks direct classification bytes and the
+engine's reservation handoff with CP037 stdout. The multitrack progress case
+requires a complete UTF-8 plan and a controlled status 70 on `/dev/full`.
 
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting

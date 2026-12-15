@@ -683,7 +683,11 @@ The initial yt-dlp pass resolves formats and filenames but does not download.
   replay plan; `resource-state` admits under those locks and checkpoints owned
   files only after confirmed shutdown;
 - `classify` validates the plan and selects `direct` only for representable
-  direct HTTP(S) formats whose headers can be safely replayed;
+  direct HTTP(S) formats whose headers can be safely replayed. Its records
+  and reservation keys use ASCII, while the progress plan uses UTF-8.
+  The helper writes every byte before indicating success. Output failure
+  returns 70 even if the private plan files were already written. The
+  engine maps a failed classification to status 65 before any transfer.
 - `check-native-final` refuses an existing ordinary-video MKV or planned native
   audio input filename (`--mode audio`) in the actual
   final directory using its recorded identity and an opened descriptor. On

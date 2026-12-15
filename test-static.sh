@@ -3903,9 +3903,13 @@ test_static_release_contracts() {
         'coordination requires both authenticated historical roots' \
         'def private_root_candidates(' \
         'candidates.extend(((Path("/tmp"), False), (Path("/var/tmp"), False)))' \
-        'def write_path_records(' \
-        'os.fsencode(path) + b"\n" for path in paths' \
+        'def write_machine_output(' \
+        'remaining = memoryview(payload)' \
         'os.write(descriptor, remaining)' \
+        'if written <= 0:' \
+        'remaining = remaining[written:]' \
+        'def write_path_records(' \
+        'write_machine_output(b"".join(os.fsencode(path) + b"\n" for path in paths))' \
         'def coordination_roots(' \
         'for parent, runtime in private_root_candidates(disk=False, no_runtime=True):' \
         'root = prepare_private_root(parent, runtime=runtime, disk=False)' \

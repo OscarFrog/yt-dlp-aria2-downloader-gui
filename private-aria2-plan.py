@@ -401,17 +401,22 @@ def select_private_root(*, disk: bool = False, no_runtime: bool = False) -> Path
     raise PlanError(f"no safe writable {kind} is available; check local storage and permissions")
 
 
-def write_path_records(paths: Sequence[Path | str]) -> None:
-    """Deliver checked filesystem paths to Bash independently of text I/O settings."""
+def write_machine_output(payload: bytes) -> None:
+    """Deliver the complete byte protocol or fail before reporting success."""
     if sys.stdout is None:
-        raise OSError(errno.EBADF, "path output is unavailable")
+        raise OSError(errno.EBADF, "machine output is unavailable")
     descriptor = sys.stdout.fileno()
-    remaining = memoryview(b"".join(os.fsencode(path) + b"\n" for path in paths))
+    remaining = memoryview(payload)
     while remaining:
         written = os.write(descriptor, remaining)
         if written <= 0:
-            raise OSError(errno.EIO, "path output made no write progress")
+            raise OSError(errno.EIO, "machine output made no write progress")
         remaining = remaining[written:]
+
+
+def write_path_records(paths: Sequence[Path | str]) -> None:
+    """Keep filesystem bytes, including names outside the text encoding."""
+    write_machine_output(b"".join(os.fsencode(path) + b"\n" for path in paths))
 
 
 def private_root(args: argparse.Namespace) -> int:
@@ -1189,8 +1194,8 @@ def resource_plan(args: argparse.Namespace) -> int:
                           if key not in ('webpage_url', 'original_url')}
                          for item in formats]
     write_private_new(Path(args.state).with_name('transfer-plan.json'), json.dumps(replay))
-    for mode, key in sorted(keys, key=lambda item: item[1]):
-        print(mode, key)
+    records = sorted(keys, key=lambda item: item[1])
+    write_machine_output(b"".join(f"{mode} {key}\n".encode("ascii") for mode, key in records))
     return 0
 
 
@@ -1211,7 +1216,7 @@ def progress_plan(args: argparse.Namespace) -> int:
         raise PlanError('duplicate progress format identifier')
     # This is the UTF-8 machine protocol consumed by the Bash progress parser.
     payload = 'YTDLP_PLAN_V2|' + str(len(identifiers)) + '|' + '|'.join(identifiers) + '\n'
-    sys.stdout.buffer.write(payload.encode('utf-8'))
+    write_machine_output(payload.encode('utf-8'))
     return 0
 
 
@@ -1594,6 +1599,11 @@ def native_final_template(args: argparse.Namespace) -> str:
     return template + ("." + extension if args.mode == "audio" else ".%(ext)s")
 
 
+def write_classification(transport: str, count: int) -> int:
+    write_machine_output(f"transport={transport}\ntransfer_count={count}\n".encode("ascii"))
+    return 0
+
+
 def classify_plan(args: argparse.Namespace) -> int:
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
@@ -1623,9 +1633,7 @@ def classify_plan(args: argparse.Namespace) -> int:
                 not format_id_is_representable(raw_format.get("format_id"))
                 or not extension_is_representable(raw_format.get("ext"))
             ):
-                print("transport=native")
-                print(f"transfer_count={len(requested_formats)}")
-                return 0
+                return write_classification("native", len(requested_formats))
 
             transfers.append(raw_format)
 
@@ -1633,28 +1641,18 @@ def classify_plan(args: argparse.Namespace) -> int:
         protocol = transfer.get("protocol")
 
         if not isinstance(protocol, str) or protocol not in {"http", "https"}:
-            print("transport=native")
-            print(f"transfer_count={len(transfers)}")
-            return 0
+            return write_classification("native", len(transfers))
 
         _url, url_scheme, has_userinfo = validate_url(transfer.get("url"))
         if has_userinfo:
-            print("transport=native")
-            print(f"transfer_count={len(transfers)}")
-            return 0
+            return write_classification("native", len(transfers))
         if url_scheme == "https" and not args.allow_https_direct:
-            print("transport=native")
-            print(f"transfer_count={len(transfers)}")
-            return 0
+            return write_classification("native", len(transfers))
         headers = validate_headers(transfer.get("http_headers"))
         if not direct_headers_are_replay_safe(headers):
-            print("transport=native")
-            print(f"transfer_count={len(transfers)}")
-            return 0
+            return write_classification("native", len(transfers))
 
-    print("transport=direct")
-    print(f"transfer_count={len(transfers)}")
-    return 0
+    return write_classification("direct", len(transfers))
 
 
 def load_manifest(path: Path) -> dict[str, object]:

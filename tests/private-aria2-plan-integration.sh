@@ -3655,11 +3655,11 @@ import copy
 import ctypes
 import errno
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -3784,10 +3784,10 @@ def plan(name, request='same-request'):
                               output_dir=str(output), final_output_dir=str(output),
                               final_output_identity=f'{identity[0]}:{identity[1]}',
                               url_file=str(url), mode='audio', hls=False)
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
+    with tempfile.TemporaryFile() as captured, contextlib.redirect_stdout(captured):
         module.resource_plan(args)
-    return args, captured.getvalue()
+        captured.seek(0)
+        return args, captured.read().decode('ascii')
 
 def action(args, name):
     return module.resource_state(argparse.Namespace(state=args.state, registry=str(registry), action=name))
@@ -4006,7 +4006,6 @@ import argparse
 import contextlib
 import copy
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -4070,7 +4069,9 @@ acquire_output_lock "${{OUTPUT_DIR}}"
 acquire_resource_reservations
 printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
 ''')
-    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30)
+    environment = dict(os.environ, PYTHONIOENCODING='cp037' if label == 'live' else 'utf-8')
+    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30,
+                            env=environment)
     downloads = plan['requested_downloads']
     assert isinstance(downloads, list) and len(downloads) == 1
     planned = downloads[0]['filename']
@@ -4090,10 +4091,11 @@ printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
             'av', 'mp4', 'http', plan['url']), 'inherited format was lost during replay freezing'
         # Classification and component publication must agree with the same
         # effective selected format, not merely the requested_downloads delta.
-        capture = io.StringIO()
-        with contextlib.redirect_stdout(capture):
-            module.classify_plan(argparse.Namespace(plan=str(plan_file), allow_https_direct=True))
-        assert 'transport=direct' in capture.getvalue()
+        classified = subprocess.run([sys.executable, '-B', project / 'private-aria2-plan.py', 'classify',
+                                     '--plan', plan_file, '--allow-https-direct'], capture_output=True,
+                                    env=dict(os.environ, PYTHONIOENCODING='cp037'), timeout=10)
+        assert classified.returncode == 0 and classified.stderr == b'', classified.stderr
+        assert classified.stdout == b'transport=direct\ntransfer_count=1\n', 'classification protocol changed'
         ownership = root / 'private/resources.json'
         state_args = argparse.Namespace(state=str(ownership), registry=str(root / 'registry'), action='admit')
         module.resource_state(state_args)
@@ -4111,7 +4113,7 @@ printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
                 state=str(candidate / 'resources.json'), url_file=str(candidate / 'request'),
                 output_dir=str(output), final_output_dir=str(output),
                 final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video', hls=False)
-            with contextlib.redirect_stdout(io.StringIO()):
+            with open(os.devnull, 'wb') as sink, contextlib.redirect_stdout(sink):
                 module.resource_plan(args)
             try:
                 module.resource_state(argparse.Namespace(state=args.state,
@@ -4387,6 +4389,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('resources', sys.argv[1])
@@ -4422,12 +4425,13 @@ def plan(name, request='one', directory=output, formats=None, mode='video', *,
     args = argparse.Namespace(output_dir=str(directory), final_output_dir=str(final),
         final_output_identity=f'{info.st_dev}:{info.st_ino}', plan=str(source),
         state=str(private / 'resources.json'), url_file=str(url), mode=mode, hls=False)
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
+    with tempfile.TemporaryFile() as captured, contextlib.redirect_stdout(captured):
         module.resource_plan(args)
+        captured.seek(0)
+        records = captured.read().decode('ascii')
     frozen = json.loads((private / 'transfer-plan.json').read_text())
     assert 'webpage_url' not in frozen, 'replay can reextract outside its plan'
-    return args, [line.split() for line in captured.getvalue().splitlines()]
+    return args, [line.split() for line in records.splitlines()]
 
 def acquire(keys):
     opened = []
@@ -4945,8 +4949,8 @@ import argparse
 import contextlib
 import copy
 import importlib.util
-import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -4994,7 +4998,7 @@ def plan(name, selection=binding):
     args = argparse.Namespace(output_dir=str(output), final_output_dir=str(output),
         final_output_identity=f'{identity.st_dev}:{identity.st_ino}', plan=str(source),
         state=str(private / 'resources.json'), url_file=str(request), mode='video', hls=False)
-    with contextlib.redirect_stdout(io.StringIO()):
+    with open(os.devnull, 'wb') as sink, contextlib.redirect_stdout(sink):
         module.resource_plan(args)
     replay = json.loads((private / 'transfer-plan.json').read_text())
     assert [item['format_id'] for item in replay['formats']] == ids
@@ -5098,11 +5102,16 @@ refused(plan('Late été.mkv'), late_subtitle)
 
 source = Path(owner.plan)
 result = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],
-                        capture_output=True, text=True, check=False)
+                        capture_output=True, check=False, timeout=10)
 assert result.returncode == 0, result.stderr
-assert result.stdout == 'YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n'
-assert 'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
-assert 'https://' not in result.stdout + result.stderr
+assert result.stdout == ('YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n').encode('utf-8')
+assert b'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
+assert b'https://' not in result.stdout + result.stderr
+with open('/dev/full', 'wb', buffering=0) as sink:
+    failed = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],
+                            stdout=sink, stderr=subprocess.PIPE, timeout=10)
+assert failed.returncode == 70 and b'[IO_ERROR]' in failed.stderr and b'errno=28' in failed.stderr
+assert b'PRIVATE_ARTE_TOKEN' not in failed.stderr and b'https://' not in failed.stderr
 # The plan reader exposes the same controlled CLI refusal for syntactically
 # invalid JSON and for a document the interpreter cannot represent.
 json_command = [sys.executable, '-I', '-B', '-X', 'int_max_str_digits=640',
