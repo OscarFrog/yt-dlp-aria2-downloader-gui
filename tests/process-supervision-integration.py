@@ -4303,12 +4303,21 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                                     raise
                                 primary.add_note('Fixture observation descriptor cleanup also failed.')
 
+    @staticmethod
+    def process_predicates(code, filename):
+        # Never execute the signal or exit entry point in the test controller.
+        tree = ast.parse(code, filename)
+        tree.body = [node for node in tree.body if isinstance(
+            node, (ast.Import, ast.ImportFrom, ast.FunctionDef))]
+        namespace = {}
+        exec(compile(tree, filename, 'exec'), namespace)
+        return namespace
+
     def test_procfs_enumeration_failure_is_unknown(self):
         module = self.supervisor_module()
         namespaces = []
         for filename, code in self.escalation_sources():
-            namespace = {}
-            exec(compile(code.rsplit('\ntry:\n    retire', 1)[0], filename, 'exec'), namespace)
+            namespace = self.process_predicates(code, filename)
             namespaces.append((filename, namespace))
         self.assertCountEqual([name for name, _ in namespaces], ('download-video.sh', 'download-video-gui.sh'))
         failures = ((PermissionError, 'denied'), (FileNotFoundError, 'missing'), (OSError, 'I/O failure'))
@@ -5003,13 +5012,7 @@ done
                                  ('private-process-signals.sh', 'PY_ESCALATE_OWNED')):
             source = (PROJECT / filename).read_text(encoding='utf-8')
             code = source.split(f"<<'{marker}'\n", 1)[1].split(f'\n{marker}', 1)[0]
-            tree = ast.parse(code)
-            # Execute actual reusable production predicates, excluding the
-            # entrypoint that would signal or exit this test controller.
-            tree.body = [node for node in tree.body if isinstance(
-                node, (ast.Import, ast.ImportFrom, ast.FunctionDef))]
-            namespace = {}
-            exec(compile(tree, f'{filename}:{marker}', 'exec'), namespace)
+            namespace = self.process_predicates(code, f'{filename}:{marker}')
             predicates.append((filename, marker, namespace))
         worker = r'''import ctypes, os, sys, threading
 def named_thread():
@@ -5915,6 +5918,129 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
+
+    def test_signal_helpers_preserve_failure_when_pidfd_close_fails(self):
+        source = self.loaded_signal_functions('download-video.sh')
+        row = '900001 (member) S 1 800001 700001' + ' 0' * 15 + ' 17\n'
+        for marker in ('PY_SIGNAL_OWNED', 'PY_ESCALATE_OWNED'):
+            opening = f"<<'{marker}'\n"
+            self.assertEqual(source.count(opening), 1)
+            program = source.split(opening)[1].split(f'\n{marker}\n', 1)[0]
+            direct = marker == 'PY_SIGNAL_OWNED'
+            argv = ['-', '900001', '17', '700001'] + (['TERM'] if direct else [])
+            first = signal.SIGTERM if direct else signal.SIGSTOP
+            for fault in ('interrupted', 'denied', 'close'):
+                with self.subTest(helper=marker, fault=fault), ExitStack() as stack:
+                    interrupt = KeyboardInterrupt()
+                    denied = PermissionError(errno.EPERM, 'delivery')
+                    failure = OSError(errno.EIO, 'close')
+                    rows = [row]
+                    sends = [None]
+                    expected = [mock.call(91, first)]
+                    if fault == 'denied':
+                        sends = [denied]
+                    elif direct and fault == 'interrupted':
+                        sends = [interrupt]
+                    elif not direct:
+                        # Interrupt after STOP, or return safely on a quiescent leader.
+                        if fault == 'interrupted':
+                            rows.append(interrupt)
+                            sends.append(ProcessLookupError(errno.ESRCH, 'resume'))
+                            expected.append(mock.call(91, signal.SIGCONT))
+                        else:
+                            rows = [row.replace(') S ', ') Z ')] * 5
+                            task = Path('/proc/900001/task/900001')
+                            stack.enter_context(mock.patch.object(Path, 'iterdir', return_value=[task]))
+                            expected = []
+                    stack.enter_context(mock.patch.object(sys, 'argv', argv))
+                    reads = stack.enter_context(mock.patch.object(Path, 'read_text', side_effect=rows))
+                    opened = stack.enter_context(mock.patch.object(os, 'pidfd_open', return_value=91))
+                    sent = stack.enter_context(mock.patch.object(signal, 'pidfd_send_signal', side_effect=sends))
+                    closed = stack.enter_context(mock.patch.object(os, 'close', side_effect=failure))
+                    with self.assertRaises(KeyboardInterrupt if fault == 'interrupted' else SystemExit) as caught:
+                        exec(compile(program, marker, 'exec'), {})
+                    opened.assert_called_once_with(900001)
+                    self.assertEqual(reads.call_count, len(rows))
+                    self.assertEqual(sent.call_args_list, expected)
+                    closed.assert_called_once_with(91)
+                    if fault == 'interrupted':
+                        self.assertIs(caught.exception, interrupt)
+                    else:
+                        self.assertEqual(caught.exception.code, 1)
+                        self.assertIs(caught.exception.__context__, denied if fault == 'denied' else failure)
+                    if fault != 'close':
+                        original = denied if not direct and fault == 'denied' else caught.exception
+                        self.assertEqual(original.__notes__, [f'pidfd close failed (errno {errno.EIO})'])
+
+    def test_signal_helpers_reject_partial_process_identities(self):
+        source = self.loaded_signal_functions('download-video.sh')
+        for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent'):
+            for direct in (True, False):
+                if direct and scenario not in ('complete', 'short-stat'):
+                    continue
+                marker = 'PY_SIGNAL_OWNED' if direct else 'PY_ESCALATE_OWNED'
+                opening = f"<<'{marker}'\n"
+                self.assertEqual(source.count(opening), 1)
+                program = source.split(opening)[1].split(f'\n{marker}\n', 1)[0]
+                argv = ['-', '900001', '17', '700001'] + (['TERM'] if direct else [])
+                events = []
+                injected = []
+                bound = []
+
+                def pin(pid):
+                    bound.append(pid)
+                    return pid
+
+                def read(path, *args, **kwargs):
+                    pid = int(path.parent.name)
+                    if path.name == 'children':
+                        if pid != 900001 or (90000, signal.SIGKILL) in events:
+                            return ''
+                        if scenario == 'short-child':
+                            injected.append(scenario)
+                            return '90000'  # Prefix of 900006 matches a different live PID.
+                        return '90000 '
+                    self.assertEqual(path.name, 'stat')
+                    parent = 1 if pid == 900001 else 900001
+                    if pid == 90000 and (scenario == 'foreign-parent' or
+                                         (scenario == 'changed-parent' and pid in bound)):
+                        parent = 123
+                        injected.append(scenario)
+                    state = 'T' if (pid, signal.SIGSTOP) in events else 'S'
+                    row = f'{pid} (worker) {state} {parent} 700001 700001' + ' 0' * 15 + ' 17'
+                    if scenario == 'short-stat':
+                        injected.append(scenario)
+                        return row  # Missing suffix can truncate the actual start time.
+                    return row + '\n'
+
+                with self.subTest(scenario=scenario, helper=marker), ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(sys, 'argv', argv))
+                    stack.enter_context(mock.patch.object(Path, 'read_text', read))
+                    stack.enter_context(mock.patch.object(Path, 'iterdir', lambda p: iter([p / p.parent.name])))
+                    stack.enter_context(mock.patch.object(os, 'pidfd_open', side_effect=pin))
+                    stack.enter_context(mock.patch.object(signal, 'pidfd_send_signal',
+                                                         side_effect=lambda fd, sig: events.append((fd, sig))))
+                    closed = stack.enter_context(mock.patch.object(os, 'close'))
+                    if scenario == 'complete':
+                        exec(compile(program, marker, 'exec'), {})
+                        expected = ([(900001, signal.SIGTERM)] if direct else [
+                            (900001, signal.SIGSTOP), (90000, signal.SIGSTOP),
+                            (90000, signal.SIGKILL), (900001, signal.SIGKILL)])
+                    else:
+                        status = None
+                        try:
+                            exec(compile(program, marker, 'exec'), {})
+                        except SystemExit as refused:
+                            status = refused.code
+                        self.assertIn(scenario, injected)
+                        expected = [] if scenario == 'short-stat' else [
+                            (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
+                    self.assertEqual(events, expected)
+                    if scenario != 'complete':
+                        self.assertEqual(status, 1)
+                    self.assertEqual(bound, [900001, 90000] if len(expected) == 4 or
+                                     scenario == 'changed-parent' else [900001])
+                    self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in reversed(bound)])
 
     def escalation_sources(self):
         for filename in ('download-video.sh', 'download-video-gui.sh'):

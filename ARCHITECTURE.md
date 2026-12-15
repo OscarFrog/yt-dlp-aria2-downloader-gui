@@ -572,7 +572,10 @@ authenticated PID, checks its start identity and SID, sends STOP through the
 pidfd and verifies a stopped state (`T`/`t`) with unchanged identity. While the
 target is frozen, two complete task inventories must find every thread stopped
 and the same nonempty set of task IDs/start identities. Children of every thread
-are inspected. Authenticated children in the same session are stopped recursively
+are inspected. A stat record needs its numeric PID prefix and final newline,
+and each child ID needs its terminating space. A child must name the frozen
+parent both before and after the child pidfd is opened. Authenticated children
+in the same session are stopped recursively
 while their parent remains frozen, preventing a startup wrapper from recreating
 a sleep between escalation attempts. Child state is then rechecked; only stopped
 zombies or absent same-session children permit parent retirement. A child in a
@@ -585,6 +588,10 @@ window between inspection and KILL. The path requires Python's
 `os.pidfd_open` and `signal.pidfd_send_signal` plus kernel support; missing APIs,
 errors or failed stop/identity checks refuse force delivery and leave uncertain
 resources protected. A stop already sent is released with CONT when possible.
+Both shared signal helpers close each acquired pidfd once, even after a
+failed resume. A close error alone yields status 1. During exception unwinding
+it adds only an errno note to the original exception. Callers still observe
+process liveness independently of the helper status.
 Process names or a shared UID never authorize a target. Admission reads the stat
 of each visible process and validates its session/start identity fields before
 starting work; only vanished pathnames are skipped. An already unreadable or

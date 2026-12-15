@@ -2501,6 +2501,12 @@ The automated suite checks, among other things:
   authenticated target through a pidfd, then checks every thread's stopped
   state, identity and children in two stable inventories before leaf KILL or
   parent CONT;
+- the two shared signal helpers close a simulated pidfd once. Inject a close
+  failure alone, after a denied delivery and during interruption. Check the
+  original exception by identity, the secondary errno and the CONT attempt
+  after STOP even when the target disappears before resume. Reject truncated
+  stat and child records, a wrong parent, and a parent that changes only after
+  pidfd binding. The complete control must signal child before parent on KILL;
 - FFprobe rejection of missing or structurally invalid expected media streams;
 - canonical destination validation before the progress monitor emits 100 percent;
 - no-target-directory publication when a destination changes into a directory;
