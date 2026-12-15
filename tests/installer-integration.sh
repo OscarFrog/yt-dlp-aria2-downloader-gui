@@ -2009,6 +2009,75 @@ try:
             finally:
                 for fd in set(owned) - set(attempts):
                     real_close(fd)
+
+    # Fail only the close of the inspected inode, never a borrowed anchor or
+    # an intermediate directory released while walking the path.
+    asset = root / "oversized-icon"
+    with asset.open("xb") as stream:
+        stream.truncate(module.MAX_ASSET_BYTES + 1)
+    asset.chmod(0o600)
+    target = root / "executable-target"
+    target.write_bytes(b"fixture")
+    target.chmod(0o700)
+    mismatches = []
+
+    def check_inspection(path, operation, expected):
+        inspected = path.stat()
+        closed = []
+        late = OSError(errno.EIO, "injected inspection close failure")
+
+        def close_inspected(fd):
+            if fd == anchor:
+                raise AssertionError("borrowed anchor was closed")
+            # A second fstat would raise EBADF, which best-effort cleanup can absorb.
+            if fd in closed:
+                raise AssertionError("retried close of the inspected descriptor")
+            selected = os.path.samestat(real_fstat(fd), inspected)
+            real_close(fd)
+            if selected:
+                closed.append(fd)
+                raise late
+
+        with (mock.patch.object(os, "close", side_effect=close_inspected),
+              mock.patch.object(sys, "stderr", closed_stderr)):
+            try:
+                operation()
+            except module.LauncherError as error:
+                if type(error) is not module.LauncherError or str(error) != expected:
+                    raise
+            except KeyboardInterrupt as error:
+                if error is not expected:
+                    raise
+            except OSError as error:
+                if error is not late:
+                    raise
+                if expected is not None:
+                    mismatches.append(expected)
+            else:
+                raise AssertionError("inspection accepted a failed close")
+        if len(closed) != 1 or not os.path.samestat(real_fstat(anchor), root.stat()):
+            raise AssertionError("inspection close not injected exactly once or anchor lost")
+
+    check_inspection(asset, lambda: module.read_icon_content(str(asset)),
+                     "icon source exceeds the one-MiB safety limit")
+    check_inspection(asset, lambda: module.open_launcher_target(str(asset)),
+                     f"launcher target is not a regular executable file: {asset}")
+    interruption = KeyboardInterrupt("injected target inspection interruption")
+    with mock.patch.object(os, "fstat", side_effect=interruption):
+        check_inspection(target, lambda: module.open_launcher_target(str(target)), interruption)
+    check_inspection(target, lambda: module.validate_launcher_target_identity(str(target), anchor),
+                     f"launcher target changed during the transaction: {target}")
+    check_inspection(child, lambda: module.validate_data_home_path_identity(str(child), anchor),
+                     "XDG data home changed during the launcher transaction")
+    for previous, change in ((None, "appeared"), (anchor, "changed")):
+        check_inspection(child, lambda: module.validate_directory_branch_identity(
+            anchor, str(root), (child.name,), previous
+        ), f"managed launcher directory {change} during the transaction: {child.name}")
+    # Without a primary failure the close error itself must escape.
+    check_inspection(root, lambda: module.validate_data_home_path_identity(str(root), anchor), None)
+    check_inspection(target, lambda: module.read_icon_content(str(target)), None)
+    if mismatches:
+        raise AssertionError(f"late close displaced validation failures: {mismatches}")
 finally:
     real_close(anchor)
 PY_DIRECTORY_OWNERSHIP

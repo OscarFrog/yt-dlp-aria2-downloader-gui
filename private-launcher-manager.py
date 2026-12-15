@@ -364,7 +364,7 @@ def close_fd_best_effort(descriptor: int) -> None:
 
 
 @contextmanager
-def owned_directory_descriptor(descriptor: int) -> Iterator[None]:
+def owned_descriptor(descriptor: int) -> Iterator[None]:
     """Close exactly once, retaining an inspection failure if close also fails."""
     try:
         yield
@@ -479,17 +479,10 @@ def validate_data_home_path_identity(data_home: str, anchored_fd: int) -> None:
     if current_fd is None:
         raise LauncherError("XDG data home changed during the launcher transaction")
 
-    try:
+    with owned_descriptor(current_fd):
         validate_user_directory(current_fd, data_home)
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError("XDG data home changed during the launcher transaction")
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError("XDG data home changed during the launcher transaction")
 
 
 def validate_directory_branch_identity(
@@ -511,36 +504,28 @@ def validate_directory_branch_identity(
             + "/".join(components)
         ) from exc
 
-    if anchored_fd is None:
-        if current_fd is not None:
-            os.close(current_fd)
-            raise LauncherError(
-                "managed launcher directory appeared during the transaction: "
-                + "/".join(components)
-            )
-        return
     if current_fd is None:
+        if anchored_fd is None:
+            return
         raise LauncherError(
             "managed launcher directory disappeared during the transaction: "
             + "/".join(components)
         )
 
-    try:
+    with owned_descriptor(current_fd):
+        if anchored_fd is None:
+            raise LauncherError(
+                "managed launcher directory appeared during the transaction: "
+                + "/".join(components)
+            )
         validate_user_directory(
             current_fd, child_display_path(data_home, "/".join(components))
         )
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError(
-            "managed launcher directory changed during the transaction: "
-            + "/".join(components)
-        )
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError(
+                "managed launcher directory changed during the transaction: "
+                + "/".join(components)
+            )
 
 
 def validate_managed_path_identities(
@@ -580,7 +565,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
     except OSError as exc:
         raise LauncherError(f"unable to open {label}") from exc
 
-    try:
+    with owned_descriptor(descriptor):
         source_stat = os.fstat(descriptor)
         if not stat.S_ISREG(source_stat.st_mode):
             raise LauncherError(f"{label} is not a regular non-symlink file")
@@ -598,8 +583,6 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
             if total > MAX_ASSET_BYTES:
                 raise LauncherError(f"{label} exceeds the one-MiB safety limit")
         return b"".join(chunks)
-    finally:
-        os.close(descriptor)
 
 
 def read_icon_content(path: str) -> bytes:
@@ -644,8 +627,8 @@ def open_launcher_target(path: str) -> int:
             raise LauncherError(
                 f"launcher target is not a regular executable file: {path}"
             )
-    except Exception:
-        os.close(descriptor)
+    except BaseException:
+        close_fd_best_effort(descriptor)
         raise
     return descriptor
 
@@ -657,16 +640,9 @@ def validate_launcher_target_identity(path: str, anchored_fd: int) -> None:
         raise LauncherError(
             f"launcher target changed during the transaction: {path}"
         ) from exc
-    try:
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError(f"launcher target changed during the transaction: {path}")
+    with owned_descriptor(current_fd):
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError(f"launcher target changed during the transaction: {path}")
 
 
 def quote_desktop_exec_path(value: str) -> str:
@@ -1085,7 +1061,7 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 return
             raise
 
-        with owned_directory_descriptor(child_fd):
+        with owned_descriptor(child_fd):
             child_stat = os.fstat(child_fd)
             parent_stat = os.fstat(parent_fd)
             parent_mount_id = descriptor_mount_id(parent_fd)

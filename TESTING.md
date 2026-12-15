@@ -2556,7 +2556,11 @@ The automated suite checks, among other things:
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits
   and validator output must remain bounded, and cleanup must retain the primary
-  failure diagnostic; wrapper-only and foreground-group HUP/INT/TERM must return
+  failure diagnostic. The descriptor ownership fixture injects a late close
+  error on the inspected inode only. Icon, executable and directory refusals
+  and an interrupted target inspection must survive it even with closed stderr.
+  A close error after successful inspection must still fail the operation.
+  Wrapper-only and foreground-group HUP/INT/TERM must return
   129/130/143 only after validator reaping and rollback, including deterministic
   retained-non-child PID rejection, already-reaped validator-group rejection,
   pre-Python, post-open, post-hardlink, post-publication, post-validator-fork,

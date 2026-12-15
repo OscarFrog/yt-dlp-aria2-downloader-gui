@@ -93,6 +93,9 @@ stale cleanup, before publication/removal, and during final validation; refusal
 never attempts to repair permissions on an unsafe ancestor. A refusal before
 stale cleanup preserves the pre-existing temporary artifacts as well as the
 managed leaves.
+Inspections close their temporary descriptors exactly once. A failed close
+after a successful inspection reports an I/O failure. After a failed inspection,
+the original error takes precedence and the close failure is a warning.
 The Bash entrypoint supervises the Python helper and keeps ordinary helper
 failures normalized to status 1. HUP, INT, and TERM retain their public
 129/130/143 statuses. Before forwarding TERM or retrying an interrupted wait,
