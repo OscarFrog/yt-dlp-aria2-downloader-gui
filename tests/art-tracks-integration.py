@@ -822,6 +822,21 @@ class CatalogueTests(unittest.TestCase):
         for parent in (None, MASTER):
             with self.subTest(parent=parent), self.assertRaisesRegex(ARTE.ArteError, "change of origin"):
                 ARTE.resource_headers({"url": OTHER + "track.vtt"}, parent, scoped)
+        # A public header set may cross origins but never waives URL admission.
+        for authority, reason in (("@example.invalid", "without user information"),
+                                  (":@example.invalid", "without user information"),
+                                  ("example.invalid:abc", "valid HTTP(S) URL"),
+                                  ("example.invalid:65536", "valid HTTP(S) URL")):
+            with self.subTest(authority=authority):
+                target = f"https://{authority}/master.m3u8?private=fixture"
+                fetch = ARTE.Fetcher()
+                with (io.BytesIO(b"ok") as body, mock.patch.object(fetch.opener, "open", return_value=body) as opened,
+                      self.assertRaises(ARTE.ArteError) as failed):
+                    fetch(target, safe, 2)
+                self.assertIn(reason, str(failed.exception))
+                self.assertNotIn("fixture", str(failed.exception))
+                opened.assert_not_called()
+                self.assertEqual((fetch.total, fetch.cache), (0, {}))
 
     def test_private_subtitle_headers_are_refused_before_native_handoff(self):
         catalogue = self.catalogue()
@@ -1855,6 +1870,16 @@ class PrivateHandoffTests(unittest.TestCase):
         redirected = handler.redirect_request(req=public, fp=None, code=302, msg="Found",
                                               headers={}, newurl=OTHER + "master.m3u8")
         self.assertEqual(redirected.full_url, OTHER + "master.m3u8")
+        for authority in ("@example.invalid", "example.invalid:65536"):
+            with self.subTest(authority=authority), io.BytesIO() as intermediate:
+                with self.assertRaises(ARTE.ArteError):
+                    handler.redirect_request(public, intermediate, 302, "Found", {},
+                                             f"https://{authority}/master.m3u8")
+                self.assertTrue(intermediate.closed)
+        for authority in ("example.invalid:443", "[::1]:65535"):
+            with self.subTest(authority=authority):
+                target = f"https://{authority}/master.m3u8"
+                self.assertEqual(handler.redirect_request(public, None, 302, "Found", {}, target).full_url, target)
 
 
 if __name__ == "__main__":

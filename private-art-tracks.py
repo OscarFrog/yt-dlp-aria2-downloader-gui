@@ -247,9 +247,12 @@ def source_url(value: object) -> str:
     value = text_value(value, limit=8192)
     try:
         parsed = urllib.parse.urlsplit(value)
+        # urlsplit defers port validation until the parsed port is read.
+        _ = parsed.port
     except ValueError:
         raise ArteError("Source requires a valid HTTP(S) URL") from None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
         raise ArteError("Source requires an HTTP(S) URL without user information")
     return value
 

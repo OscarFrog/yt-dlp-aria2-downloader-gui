@@ -2747,6 +2747,9 @@ The automated suite checks, among other things:
   stdout and no input or manifest entry, including dangling links. A failed
   inspection invalidates the test;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
+- source and redirect admission with public headers, including an empty
+  user field, invalid ports, preserved IPv6 targets, no opener or cache
+  entry for rejected sources and closure of rejected redirect responses;
 - an unsafe helper mutation proving the cross-origin credential-replay risk when
   that native-fallback guard is removed, while protected runs keep secrets out
   of aria2 argv and captured output;
