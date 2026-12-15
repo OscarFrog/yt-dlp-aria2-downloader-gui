@@ -2611,6 +2611,10 @@ The automated suite checks, among other things:
 - refusal of pre-existing direct-transfer destinations before aria2 starts,
   with a second no-overwrite check at commit; duplicate staging sources and
   foreign-owner private state are rejected before publication;
+- inject a lookup error on the last direct component, each private plan output,
+  a native input and an ownership record. Require the exact injected error,
+  unchanged record identity and bytes, no private outputs and no attempt to
+  publish an earlier component. Then exercise the successful transaction;
 - for an unowned partial transfer, set an old access time and require
   `DestinationExistsError` on admission. Compare the original entry and all
   three timestamps at nanosecond precision before reading the bytes. The

@@ -4568,12 +4568,45 @@ staging = local / '.unicode-components'
 staging.mkdir(mode=0o700)
 components = [local / 'ARTE français 日本語.fVOF-audio_0-français.mp4',
               local / 'ARTE français 日本語.fＡudio:日本語.mp4']
+build_args = argparse.Namespace(plan=literal.plan, output_dir=str(local),
+    staging_dir=str(staging), private_dir=str(private), aria2_input=str(private / 'input'),
+    manifest=str(private / 'manifest.json'), allow_https_direct=False,
+    final_output_dir=str(shared), final_output_identity=literal.final_output_identity,
+    final_extension='mkv')
+
+
+def refuse_lookup_failure(target, operation, *operands):
+    failure = OSError(errno.EIO, 'synthetic directory entry inspection failure')
+
+    def intercept(original):
+        def inspect(path, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)) == target:
+                raise failure
+            return original(path, *args, **kwargs)
+        return inspect
+
+    with patch.object(os, 'stat', intercept(os.stat)), patch.object(os, 'lstat', intercept(os.lstat)):
+        try:
+            operation(*operands)
+        except OSError as exc:
+            if exc is not failure:
+                raise
+        else:
+            raise AssertionError(f'{operation.__name__} ignored failed lookup of {target.name}')
+
+
+record = private / 'untrusted.json'
+record.write_bytes(b'preserve this record')
+record.chmod(0o644)
+before_record = record.lstat()
+refuse_lookup_failure(record, module.replace_private_json, record, {})
+assert os.path.samestat(record.lstat(), before_record) and record.read_bytes() == b'preserve this record'
+for entry in (components[-1], private / 'input', private / 'manifest.json'):
+    refuse_lookup_failure(entry, module.build_plan, build_args)
+    assert {'input', 'manifest.json'}.isdisjoint(os.listdir(private))
+refuse_lookup_failure(components[-1], module.native_final_template, literal)
 with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
-    assert module.build_plan(argparse.Namespace(plan=literal.plan, output_dir=str(local),
-        staging_dir=str(staging), private_dir=str(private), aria2_input=str(private / 'input'),
-        manifest=str(private / 'manifest.json'), allow_https_direct=False,
-        final_output_dir=str(shared), final_output_identity=literal.final_output_identity,
-        final_extension='mkv')) == 0
+    assert module.build_plan(build_args) == 0
     receipt.seek(0)
     assert receipt.buffer.read() == b'transfer_count=2\n', 'build summary bytes'
 manifest = json.loads((private / 'manifest.json').read_text())
@@ -4583,8 +4616,11 @@ assert [item['format_id'] for item in replay['formats']] == identifiers
 component_payloads = [b'audio fixture', b'video fixture']
 for index, payload in enumerate(component_payloads):
     (staging / f'item-{index:03d}.download').write_bytes(payload)
+commit_args = argparse.Namespace(manifest=str(private / 'manifest.json'))
+with patch.object(module, 'publish_without_overwrite', side_effect=AssertionError('premature publication')):
+    refuse_lookup_failure(components[-1], module.commit_plan, commit_args)
 with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
-    assert module.commit_plan(argparse.Namespace(manifest=str(private / 'manifest.json'))) == 0
+    assert module.commit_plan(commit_args) == 0
     receipt.seek(0)
     assert receipt.buffer.read() == b'published_count=2\n', 'commit summary bytes'
 assert [path.read_bytes() for path in components] == component_payloads

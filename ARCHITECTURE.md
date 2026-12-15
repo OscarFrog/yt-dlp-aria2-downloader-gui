@@ -718,6 +718,12 @@ The initial yt-dlp pass resolves formats and filenames but does not download.
 Private plans, manifests, and staging directories must belong to the effective
 user. Commit rejects duplicate staging sources before publishing any component,
 and still handles destination collisions that appear after the build check.
+When checking direct destinations, private plan outputs, native inputs or an
+ownership record, only a missing entry establishes absence. A lookup error
+stops preparation, replacement or publication before changing the checked
+entry. Native preflight still invalidates its resume binding first. Dangling
+links count as present. These checks do not replace exclusive creation,
+ownership validation or atomic publication.
 The early assembled-name check prevents a known final from triggering fresh
 component downloads or metadata rewriting, and does not report existing media
 as a newly validated success. It is not an atomic publication mechanism: direct

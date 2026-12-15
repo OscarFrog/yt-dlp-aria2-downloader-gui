@@ -532,6 +532,15 @@ def resolve_staging_directory(raw_path: str, output_dir: Path) -> Path:
     return resolved
 
 
+def entry_present(path: Path) -> bool:
+    """Treat dangling links as present and propagate inconclusive lookups."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) -> Path:
     path = Path(raw_path)
 
@@ -551,7 +560,7 @@ def resolve_private_output_path(raw_path: str, staging_dir: Path, label: str) ->
 
     resolved = resolved_parent / path.name
 
-    if os.path.lexists(resolved):
+    if entry_present(resolved):
         raise PlanError(f"{label} already exists")
 
     return resolved
@@ -864,7 +873,7 @@ def build_plan(args: argparse.Namespace) -> int:
     # Reject known collisions before downloading. Commit must still enforce
     # no-overwrite publication against destinations created after this check.
     for destination in dict.fromkeys([root_destination, *destinations]):
-        if os.path.lexists(destination):
+        if entry_present(destination):
             raise DestinationExistsError(
                 "destination already exists"
             )
@@ -1246,7 +1255,7 @@ def resource_snapshot(state: dict) -> dict:
 def replace_private_json(path: Path, payload: dict) -> None:
     with directory_descriptor(path.parent, trusted_chain=True) as descriptor:
         require_private_directory_descriptor(descriptor)
-        if path.exists() or path.is_symlink():
+        if entry_present(path):
             require_private_regular_file(path, 'resource ownership record')
         temporary = path.with_name('.ownership-' + secrets.token_hex(16))
         with private_output(temporary, json.dumps(payload, sort_keys=True), hold_identity=True):
@@ -1567,7 +1576,7 @@ def native_final_template(args: argparse.Namespace) -> str:
     if root.get('requested_formats'):
         inputs.extend(component_destination(destination, item) for item in root['requested_formats'])
     for candidate in inputs:
-        if (candidate.exists() or candidate.is_symlink()) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
+        if entry_present(candidate) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
             raise DestinationExistsError('native input already exists without authorized ownership; preserved')
     expected_identity = parse_identity(args.final_output_identity)
     final_output = Path(args.final_output_dir)
@@ -2285,18 +2294,12 @@ def commit_plan(args: argparse.Namespace) -> int:
             )
 
         aria2_control = Path(f"{source}.aria2")
-        # Only a missing control entry establishes completion. Propagate
-        # inspection failures before publishing any component in the plan.
-        try:
-            os.lstat(aria2_control)
-        except FileNotFoundError:
-            pass
-        else:
+        if entry_present(aria2_control):
             raise PlanError(
                 f"aria2 transfer is incomplete: {staging_name}"
             )
 
-        if os.path.lexists(destination):
+        if entry_present(destination):
             raise DestinationExistsError(
                 "destination already exists"
             )
