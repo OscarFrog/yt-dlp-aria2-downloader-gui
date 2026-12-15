@@ -2824,6 +2824,10 @@ The automated suite checks, among other things:
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
   finish; SIGKILL and probe-capture residue collection are outside this guarantee.
+  At the staging boundary, require status 73 without invoking install for
+  an existing file, directory or dangling link. Verify identities and contents
+  after EXIT and exercise both a partial and a successful install on fresh names.
+  Inject the first failure only after verifying the installed file and bytes.
 - package reinstall plus real previous-immutable-release -> current upgrade
   validation for RPM, using the exact previously published package
   bytes rather than rebuilding the previous version from source;

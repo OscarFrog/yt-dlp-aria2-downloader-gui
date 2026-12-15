@@ -461,16 +461,33 @@ exit 7
                         if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
     partial_case = root/'partial-install'
     partial_case.mkdir(mode=0o700)
+    occupied = partial_case/'.occupied.new'
+    occupied.write_bytes(b'old staged file\n')
+    directory = partial_case/'.directory.new'
+    directory.mkdir()
+    dangling = partial_case/'.dangling.new'
+    dangling.symlink_to('absent')
+    identities = [path.lstat() for path in (occupied, directory, dangling)]
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT
 install_calls=0
 install() {
     ((install_calls += 1))
-    command install "$@" || return $?
+    # Only a completed copy may trigger the simulated partial-install error.
+    command install "$@" || exit 86
+    [[ -f ${!#} && ! -L ${!#} ]] || exit 87
+    cmp -s -- "${RUNTIME_ROOT}/candidate" "${!#}" || exit 88
     ((install_calls != 1))
 }
-printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate"
+printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate" || exit 80
+for entry in .occupied.new .directory.new .dangling.new; do
+    status=0
+    install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
+        "${RUNTIME_ROOT}/${entry}" || status=$?
+    [[ ${status} == 73 && ${install_calls} == 0 &&
+        -z ${RUNTIME_TEMP_PATHS[staged]:-} ]] || exit 85
+done
 status=0
 install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.first.new" || status=$?
@@ -479,11 +496,17 @@ install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
 install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.second.new" || exit 82
 remove_runtime_temporary staged || exit 83
-[[ ! -e ${RUNTIME_ROOT}/.second.new ]] || exit 84
+[[ ! -e ${RUNTIME_ROOT}/.second.new && ${install_calls} == 2 ]] || exit 84
 '''
     completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case)],
                                capture_output=True,text=True,timeout=5)
-    assert completed.returncode == 0, ('partial install cleanup',completed.returncode,completed.stderr)
+    if completed.returncode:
+        raise AssertionError(('staging admission and cleanup',completed.returncode,completed.stderr))
+    for path, before in zip((occupied, directory, dangling), identities, strict=True):
+        if not os.path.samestat(before, path.lstat()):
+            raise AssertionError('staging entry was replaced')
+    if occupied.read_bytes() != b'old staged file\n' or list(directory.iterdir()) or os.readlink(dangling) != 'absent':
+        raise AssertionError('staging collision changed an existing entry')
     print(f'{len(cases)} runtime temporary-lifecycle cases and partial-install cleanup passed')
 finally:
     shutil.rmtree(root)

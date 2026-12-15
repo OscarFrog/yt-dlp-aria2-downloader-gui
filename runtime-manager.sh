@@ -155,10 +155,16 @@ install_runtime_staged_file() {
     local install_status=0
 
     [[ -z ${RUNTIME_TEMP_PATHS[staged]:-} ]] || return 70
+    # A reused PID can name residue from an earlier manager. Even a failed
+    # install must not register an existing entry as this transaction's file.
+    if [[ -e ${staged} || -L ${staged} ]]; then
+        error 'runtime staging path is already occupied; preserving the existing entry.'
+        return 73
+    fi
     # GNU install replaces its destination inode. Record only the completed or
     # interrupted install result, before replaying any deferred signal.
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    install -m 0755 -- "${candidate}" "${staged}" || install_status=$?
+    install -m 0755 -T -- "${candidate}" "${staged}" || install_status=$?
     if [[ -e ${staged} || -L ${staged} ]]; then
         register_runtime_temporary staged "${staged}" regular-file \
             || install_status=73

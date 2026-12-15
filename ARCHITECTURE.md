@@ -1248,7 +1248,11 @@ after directory creation, before writing a location marker. Package cleanup
 uses that evidence to avoid deleting unrelated user data.
 
 Bootstrap work directories, temporary GnuPG homes, and staged executables are
-registered with an open descriptor and inode identity. HUP, INT, and TERM are
+registered with an open descriptor and inode identity. Under the runtime lock,
+an occupied staging name, including a dangling link, is refused before
+installation. The manager cannot claim pre-existing residue as a partial
+install. This check assumes cooperating writers under the lock.
+HUP, INT, and TERM are
 deferred while each temporary is created and registered. `run_timed` and
 `run_timed_in_dir` run in subshells which close the inherited runtime update-lock
 FD and directly `exec` the timed helper, without an intermediate waiting shell.
