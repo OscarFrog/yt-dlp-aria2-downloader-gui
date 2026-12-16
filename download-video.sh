@@ -2655,7 +2655,7 @@ print(
     start_microseconds,
     duration_microseconds,
 )
-' <"${PROBE_OUTPUT_FILE}") || return 1
+' 2>/dev/null <"${PROBE_OUTPUT_FILE}") || return 1
     printf -v "${summary_variable}" '%s' "${summary_value}"
 }
 
@@ -2672,8 +2672,8 @@ probe_duration_microseconds() {
 
     # shellcheck disable=SC2310 # Missing duration remains an explicit unknown.
     if capture_media_probe -v error -show_entries format=duration \
-        -of default=noprint_wrappers=1:nokey=1 "${media_path}"; then
-        probe_duration=$(<"${PROBE_OUTPUT_FILE}")
+        -of default=noprint_wrappers=1:nokey=1 "${media_path}" \
+        && { probe_duration=$(<"${PROBE_OUTPUT_FILE}"); } 2>/dev/null; then
         probe_duration=${probe_duration%%$'\n'*}
         if [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
             probe_seconds=${BASH_REMATCH[1]}
@@ -2731,7 +2731,7 @@ except (TypeError, ValueError, json.JSONDecodeError):
 
 if not isinstance(payload, dict):
     raise SystemExit(2)
-packets = payload.get("packets", [])
+packets = payload.get("packets")
 if not isinstance(packets, list) or any(not isinstance(packet, dict) for packet in packets):
     raise SystemExit(2)
 
@@ -2766,10 +2766,13 @@ for packet in packets:
     if endpoint >= threshold:
         raise SystemExit(0)
 
-raise SystemExit(1)
-' "${target_seconds}" <"${PROBE_OUTPUT_FILE}" || parser_status=$?
+# Reserve a distinct internal result for an observed short stream.
+# A failed input redirection or interpreter error can also return 1.
+raise SystemExit(3)
+' "${target_seconds}" 2>/dev/null <"${PROBE_OUTPUT_FILE}" || parser_status=$?
     case ${parser_status} in
-        0 | 1) return "${parser_status}" ;;
+        0) return 0 ;;
+        3) return 1 ;;
         *) return 2 ;;
     esac
 }

@@ -3281,6 +3281,14 @@ packets from a near-tail interval to EOF and is bounded by the same 15-second
 deadline; it does not decode the complete media. If finite timeline metadata is
 unavailable, the structural validation remains the fallback.
 
+Simulate a successful probe whose captured input is missing at read time. A lost
+summary must fail without changing the output variable. A lost HLS duration
+must leave an explicit unknown for the remux guard. A lost video packet
+report must give `probe-tail-error` without trying audio, even when audio
+would reach the threshold. A missing packets array also fails. An explicit
+empty array or a parsed short video permits the audio fallback.
+No case may print the private capture path.
+
 The permanent real-tool regression injects a metadata-parseable physical
 truncation immediately before final validation and requires exit 65 with no
 published result-file. The mock suite separately qualifies the tail threshold.

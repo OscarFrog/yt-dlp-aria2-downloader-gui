@@ -332,7 +332,7 @@ PROBE_OUTPUT_FILE=$1/packets.json
 capture_media_probe() { return 0; }
 validate_stream_tail_reaches_target unused V:0 0 5
 '''
-for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
+for payload, status in (({"packets": []}, 1), ({}, 2), ({"packets": [None]}, 2),
                         ({"packets": {}}, 2), ([], 2),
                         ({"packets": [{"pts_time": "5"}, None]}, 2),
                         ({"packets": [{"pts_time": "1e1000000"}]}, 2),
@@ -365,6 +365,54 @@ for payload, status, expected in (
     assert (result.returncode, result.stdout, result.stderr) == (status, expected, ""), (
         'summary parser', type(payload).__name__, result.returncode, result.stdout,
         'AttributeError' in result.stderr, 'Traceback' in result.stderr)
+
+lost_probe = r'''
+case_dir=$1/$2
+operation=$2
+PROBE_OUTPUT_FILE=$case_dir/missing
+capture_media_probe() {
+    printf '%s\n' "${6:-none}" >>"$case_dir/calls"
+    case ${6:-} in
+        V:0) PROBE_OUTPUT_FILE=$case_dir/video ;;
+        a:0) PROBE_OUTPUT_FILE=$case_dir/audio ;;
+    esac
+    return 0
+}
+value=previous
+status=0
+case $operation in
+    summary) probe_media_summary value unused || status=$? ;;
+    duration) probe_duration_microseconds value unused ;;
+    *)
+        set +e
+        validate_media_tail_consistency unused video 0 6000000
+        status=$?
+        set -e
+        value=$MEDIA_TAIL_VALIDATION_REASON
+        ;;
+esac
+printf '<%s>\n' "$value"
+exit "$status"
+'''
+for operation, expected_status, expected_value, selectors in (
+    ('summary', 1, 'previous', ['json']),
+    ('duration', 0, '', ['default=noprint_wrappers=1:nokey=1']),
+    ('lost-video', 1, 'probe-tail-error', ['V:0']),
+    ('incomplete-video', 1, 'probe-tail-error', ['V:0']),
+    ('short-video', 0, '', ['V:0', 'a:0']),
+):
+    directory = root / operation
+    directory.mkdir(mode=0o700)
+    if operation.endswith('-video'):
+        (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
+    if operation == 'short-video':
+        (directory / 'video').write_text('{"packets":[{"pts_time":"4"}]}', encoding='ascii')
+    elif operation == 'incomplete-video':
+        (directory / 'video').write_text('{}', encoding='ascii')
+    result = run(lost_probe, operation)
+    assert (directory / 'calls').read_text(encoding='ascii').splitlines() == selectors, operation
+    assert (result.returncode, result.stdout, result.stderr) == (
+        expected_status, f'<{expected_value}>\n', ''), (operation, result)
 
 terminal = r'''
 fixture_status=$2
