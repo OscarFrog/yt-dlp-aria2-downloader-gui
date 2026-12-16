@@ -1594,6 +1594,56 @@ class CatalogueTests(unittest.TestCase):
             self.assertNotIn(b"Traceback", result.stderr)
             self.assertRaises(FileNotFoundError, output.lstat)
 
+    def test_gui_rejects_inconsistent_track_state_before_rows_and_choice(self):
+        source = (ROOT / "download-video-gui.sh").read_text(encoding="utf-8")
+        start = "<<'PY_ARTE_GUI'\n"
+        self.assertEqual(source.count(start), 1)
+        program, end, _ = source.split(start, 1)[1].partition("\nPY_ARTE_GUI\n")
+        self.assertTrue(end)
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        selection = ARTE.choose(catalogue)
+        self.assertEqual((selection["audio"], selection["subtitles"]), (["ja"], ["fr"]))
+        public = json.dumps(catalogue)
+        initial = json.dumps(selection)
+        notice = "original_audio_unknown"
+        cases = {
+            "valid": (public, initial),
+            "fractional-version": (public, json.dumps(dict(selection, version=2.0))),
+            "extra-field": (public, json.dumps(dict(selection, obsolete=True))),
+            "unknown-message": (public, json.dumps(dict(selection, messages=["private-sentinel"]))),
+            "repeated-message": (public, json.dumps(dict(selection, messages=[notice, notice]))),
+            "disabled-with-tracks": (public, json.dumps(dict(selection, subtitle_mode="none"))),
+            "duplicate-mode": (public, '{"subtitle_mode":"none",' + initial[1:]),
+            "duplicate-policy": ('{"policy":"obsolete",' + public[1:], initial),
+            "overflow": ('{"extra":1e999,' + public[1:], initial),
+            "too-deep": (public, "[" * 2000 + "]" * 2000),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            inventory, state, answer = (Path(directory) / x for x in ("catalogue", "state", "answer"))
+            for path in (inventory, state, answer):
+                path.touch(mode=0o600)
+            answer.write_bytes(b"ja")
+            for case, (catalogue_text, state_text) in cases.items():
+                inventory.write_text(catalogue_text, encoding="utf-8")
+                state.write_text(state_text, encoding="utf-8")
+                for mode, tail in (("rows", []), ("choice", ["audio", str(answer)])):
+                    with self.subTest(case=case, mode=mode):
+                        result = subprocess.run(
+                            [sys.executable, "-I", "-B", "-", str(ROOT / "private-art-tracks.py"),
+                             str(inventory), mode, str(state), *tail],
+                            input=program.encode("utf-8"), capture_output=True, timeout=5)
+                        if case == "valid":
+                            self.assertEqual((result.returncode, result.stderr), (0, b""))
+                            if mode == "rows":
+                                self.assertEqual(result.stdout.split(b"\0")[:5], [b"ja", b"fr", b"ja", b"fr", b""])
+                            else:
+                                self.assertEqual(result.stdout, b"custom\0ja\0")
+                        else:
+                            self.assertEqual(result.returncode, 65)
+                            self.assertEqual(result.stdout, b"")
+                            self.assertEqual(result.stderr, b"Error: invalid track catalogue or selection; "
+                                             b"analyze the programme again.\n")
+
     def test_serialized_versions_require_json_integers(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue)
@@ -1794,6 +1844,11 @@ class PrivateHandoffTests(unittest.TestCase):
             text = '{"langue":"français","choix":["fr"]}'
             path.write_text(text, encoding="utf-8")
             path.chmod(0o600)
+            alias = path.with_name("alias")
+            alias.hardlink_to(path)
+            with self.subTest(case="shared-inode"), self.assertRaisesRegex(ValueError, "^unsafe private track state$"):
+                read_private(path)
+            alias.unlink()
             for failure in ("none", "read", "close", "both"):
                 with self.subTest(failure=failure):
                     calls, closes = [], []

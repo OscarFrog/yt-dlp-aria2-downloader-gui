@@ -1096,6 +1096,12 @@ The private catalogue retains source/provenance data. A separate public-field
 catalogue contains only bounded labels, track IDs and roles, published
 atomically into the GUI's private session. The engine waits up to 30 minutes
 for confirmation, remaining cancellable through its existing supervision.
+Before rendering rows or accepting a checklist answer, the GUI reads the
+catalogue and the current selection from single-link private files, each
+limited to 65,536 bytes of UTF-8. Both paths use the engine's JSON decoder
+and selection validator on the same snapshots they consume. Duplicate keys,
+nonfinite numbers and inconsistent selection state stop the exchange with
+status 65 before any rows or choices are returned.
 The GUI offers exactly two checklists, each with Cancel and Continue: audio,
 then subtitles with No subtitles as the first row. There is no mode selector
 or confirmation summary between these choices and the existing transfer.

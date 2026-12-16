@@ -3251,14 +3251,11 @@ wait_for_arte_catalogue() {
 arte_gui_catalogue() {
     python3 -I -B - "${SCRIPT_DIR}/private-art-tracks.py" "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
 import importlib.util
-import json
 import os
-import re
 import stat
 import sys
 
 NONE_ID = '__no_subtitles__'
-KEY = re.compile(r'[a-z][a-z0-9-]{0,95}')
 messages = {
     'original_audio_unknown': 'The original audio could not be identified reliably. French or the available default audio is selected.',
     'original_audio_ambiguous': 'The original audio is uncertain. Check the selected audio before continuing.',
@@ -3272,7 +3269,7 @@ def read_private(path):
     primary = None
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                 or info.st_mode & 0o077 or info.st_size > 65536):
             raise ValueError('unsafe private track state')
         payload = bytearray()
@@ -3299,54 +3296,23 @@ try:
         raise ValueError('missing track validator')
     tracks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tracks)
-    catalogue = json.loads(read_private(sys.argv[1]))
-    if (not isinstance(catalogue, dict) or catalogue.get('version') != 1
-            or catalogue.get('policy') != tracks.POLICY
-            or not re.fullmatch(r'[0-9a-f]{64}', catalogue.get('id', ''))):
-        raise ValueError('invalid catalogue')
+    # Validate the exact snapshots used below, including on a second checklist.
     try:
-        tracks.validate_catalogue(catalogue)
+        catalogue = tracks.decode_json_object(read_private(sys.argv[1]))
+        selected = tracks.decode_json_object(read_private(sys.argv[3]))
+        tracks.validate_selection(catalogue, selected)
     except tracks.ArteError as failure:
-        raise ValueError('inadmissible public catalogue') from failure
-    groups = {}
-    for kind, allowed in [('audio', {'main'}), ('subtitles', {'full', 'forced'})]:
-        rows = catalogue.get(kind)
-        if not isinstance(rows, list) or len(rows) > 32 or (kind == 'audio' and not rows):
-            raise ValueError('invalid tracks')
-        seen = set()
-        for row in rows:
-            if not isinstance(row, dict) or row.get('role') not in allowed:
-                raise ValueError('excluded or invalid role')
-            for field in ('id', 'label', 'language'):
-                value = row.get(field)
-                if not isinstance(value, str) or not 1 <= len(value) <= 256 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-                    raise ValueError('invalid track text')
-            if row['id'] in seen or KEY.fullmatch(row['id']) is None:
-                raise ValueError('invalid track ID')
-            seen.add(row['id'])
-        groups[kind] = rows
-    selected = json.loads(read_private(sys.argv[3]))
-    if (not isinstance(selected, dict) or selected.get('version') != 2
-            or selected.get('catalogue_id') != catalogue['id']
-            or selected.get('audio_mode') not in ('auto', 'all', 'custom')
-            or selected.get('subtitle_mode') not in ('auto', 'none', 'all', 'custom')):
-        raise ValueError('stale selection')
-    for kind in groups:
-        wanted = selected.get(kind)
-        lookup = {x['id'] for x in groups[kind]}
-        if (not isinstance(wanted, list) or len(wanted) > 32
-                or any(not isinstance(x, str) or x not in lookup for x in wanted)
-                or len(set(wanted)) != len(wanted) or (kind == 'audio' and not wanted)):
-            raise ValueError('invalid selection')
-        default = selected.get('default_audio' if kind == 'audio' else 'default_subtitle')
-        if default not in wanted and (kind == 'audio' or default is not None):
-            raise ValueError('invalid default')
-    notices = selected.get('messages')
-    if not isinstance(notices, list) or len(notices) > 8 or any(not isinstance(x, str) for x in notices):
-        raise ValueError('invalid selection information')
+        raise ValueError('invalid track state') from failure
+    groups = {kind: catalogue[kind] for kind in ('audio', 'subtitles')}
+    for rows in groups.values():
+        if len(rows) > 32 or any(not row['label'] for row in rows):
+            raise ValueError('invalid checklist rows')
+    notices = selected['messages']
+    if len(notices) > 8:
+        raise ValueError('too many selection messages')
     if sys.argv[2] == 'rows':
         result = ['|'.join(selected['audio']), '|'.join(selected['subtitles']), selected['default_audio'],
-                  selected['default_subtitle'] or '', '\n'.join(messages[item] for item in notices if item in messages)]
+                  selected['default_subtitle'] or '', '\n'.join(messages[item] for item in notices)]
         for kind, rows in groups.items():
             for row in rows:
                 result.extend([kind, row['id'], row['label'], 'TRUE' if row['id'] in selected[kind] else 'FALSE'])

@@ -199,6 +199,11 @@ def read_json(path: str | Path) -> dict:
             os.close(descriptor)
         raise
     os.close(descriptor)
+    return decode_json_object(payload)
+
+
+def decode_json_object(payload: bytes | str) -> dict:
+    """Decode an already bounded document under the same rules in the engine and GUI."""
     def pairs(items):
         result = {}
         for key, value in items:

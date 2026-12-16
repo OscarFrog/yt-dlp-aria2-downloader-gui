@@ -3037,6 +3037,11 @@ Local HLS fixtures check actual requests independently of the final track count.
 An ordinary title repeating its language code must remain selectable. Check
 the exact private reason for forbidden tracks, stale policies and invalid IDs
 before the first selection dialog, with a generic public refusal in each case.
+Exercise the embedded GUI reader in both rows and choice modes. First prove
+the valid Japanese audio and French subtitle exchange, then vary the schema
+version, messages, disabled subtitles, duplicate JSON keys, numeric overflow
+and nesting. Require status 65, empty stdout and the exact public diagnostic
+for malformed state. A second hard link must also invalidate a private file.
 Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. A late audio partial replacement must invalidate resume
 authority. Check stream titles and dispositions on audio-only output as well.
