@@ -5141,6 +5141,9 @@ finalize_download() {
 }
 
 main() {
+    # Engine protocol words and file identities remain literal even when the
+    # launching shell exports nocasematch through BASHOPTS.
+    shopt -u nocasematch
     trap cleanup EXIT
     trap 'request_shutdown HUP 129' HUP
     trap 'request_shutdown INT 130' INT

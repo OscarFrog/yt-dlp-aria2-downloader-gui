@@ -157,6 +157,60 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_engine_protocol_tokens_ignore_inherited_case_matching(self):
+        """A valid receipt must reach identity checks even in a case-folding parent."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = engine.removesuffix('main "$@"\n') + r'''
+cleanup() { :; }
+run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
+python3() {
+    test "$1 $2 $3 $4" = "-I -B helper $phase" || return 92
+    printf 'injected %s\n' "$phase" >&2
+    printf '%s' "$payload"
+}
+get_path_identity() { return 1; }
+parse_arguments() {
+    phase=$1 payload=$2
+    PRIVATE_ARIA2_HELPER=helper PRIVATE_ARIA2_PLAN=/dev/null
+    MODE=audio MACHINE_PROGRESS=false YOUTUBE_HLS_FIREFOX=false
+    OUTPUT_DIR=. YTDLP_BIN=unused YT_DLP_OPTIONS=()
+    PRIVATE_TRANSPORT=direct
+    case $phase in
+        classify) plan_selected_transport; printf '%s %s\n' "$PRIVATE_TRANSPORT" "$PRIVATE_TRANSFER_COUNT" ;;
+        resource-plan) acquire_resource_reservations ;;
+        build) execute_selected_transport ;;
+        *) exit 93 ;;
+    esac
+    exit 0
+}
+shopt -q nocasematch || exit 83
+main "$@"
+'''
+        for command, payload, status, diagnostic in (
+            ('classify', 'transport=direct\ntransfer_count=1\n', 0, ''),
+            ('classify', 'transfer_count=16\ntransport=native\n', 0, ''),
+            ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
+            ('classify', 'TRANSPORT=native\ntransfer_count=1\n', 65, 'unexpected output'),
+            ('classify', 'transport=native\nTRANSFER_COUNT=1\n', 65, 'unexpected output'),
+            ('resource-plan', 'owned 1:2 3:4\n.', 73, 'private transfer plan or replay'),
+            ('resource-plan', 'OWNED 1:2 3:4\n.', 65, ''),
+            ('build', 'owned 1:2 3:4\n.', 13, 'authenticate the private aria2 transfer files'),
+            ('build', 'OWNED 1:2 3:4\n.', 65, 'invalid ownership receipt'),
+        ):
+            with self.subTest(command=command, payload=payload):
+                result = subprocess.run(['bash', '-O', 'nocasematch', '-s', '--', command, payload],
+                                        input=actor, text=True, capture_output=True, timeout=5)
+                marker = f'injected {command}\n'
+                self.assertEqual(result.stderr.count(marker), 1)
+                self.assertEqual(result.returncode, status, result.stderr)
+                expected = 'native 16\n' if payload.startswith('transfer_count=16') else 'direct 1\n'
+                self.assertEqual(result.stdout, expected if status == 0 else '')
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stderr)
+                else:
+                    self.assertEqual(result.stderr, marker)
+
     def test_youtube_menu_uses_ascii_host_matching(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
