@@ -3458,6 +3458,20 @@ payloads are unchanged. Official releases remain separately signed/attested,
 immutable and bound to their authorized tag; CI packages are never promoted as
 those final objects.
 
+The root and non-root Fedora suites exercise both installer command lines
+with a deliberately mismatched architecture and an absent RPM. Require
+identity refusal (77) for root and platform refusal (69) for an ordinary
+account, with exact stderr, empty stdout and no sudo invocation. Exercise
+the transaction body separately for staging, signals and primary errors.
+
+The two disposable RPM matrices create a dedicated ordinary account for
+the public installer. The CI-only sudoers fixture is scoped to the staged
+commands in each test step. The wrong-signer case excludes system transactions.
+Only the PR development install substitutes the unsigned application argument.
+Check the installed runtime owner and versions as the same user, then its
+removal on erase. The independent lifecycle and upgrade tests retain root.
+Never install this fixture on a workstation.
+
 Pull-request CI builds one unsigned x86_64 RPM and proves that the production
 bootstrap rejects it unless `--allow-unsigned-dev` is explicitly selected.
 The separate Fedora RPM Fusion dependency bootstrap never admits an unsigned

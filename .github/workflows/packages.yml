@@ -350,6 +350,7 @@ jobs:
     env:
       TMPDIR: /var/tmp
       PACKAGE_TEST_HOME: /root
+      INSTALLER_HOME: /home/qualification
     strategy:
       fail-fast: true
       matrix:
@@ -374,7 +375,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           dnf --repo=fedora --repo=updates --assumeyes --best distro-sync
-          dnf --repo=fedora --repo=updates install --assumeyes cpio desktop-file-utils findutils git gnupg2 gzip rpm-build rpm-sign tar
+          dnf --repo=fedora --repo=updates install --assumeyes cpio desktop-file-utils findutils git gnupg2 gzip rpm-build rpm-sign shadow-utils sudo tar util-linux
+          useradd --create-home --user-group --home-dir "${INSTALLER_HOME}" qualification
+          [[ $(id -u qualification) != 0 && $(stat -c %u "${INSTALLER_HOME}") == "$(id -u qualification)" ]]
           if [[ ${PACKAGE_SCENARIO} == ffmpeg-free ]]; then
             dnf --repo=fedora --repo=updates install --assumeyes ffmpeg-free
             dnf repoquery --installed --queryformat '%{full_nevra} %{from_repo}\n' ffmpeg-free
@@ -412,6 +415,9 @@ jobs:
           log=$(mktemp)
 
           cleanup_wrong_signer() {
+            if [[ ${test_policy_active:-false} == true ]]; then
+              rm -f -- /etc/sudoers.d/yt-rpm-qualification
+            fi
             if [[ -n ${wrong_fingerprint} ]]; then
               rpmkeys --erase "${wrong_fingerprint}" >/dev/null 2>&1 || true
             fi
@@ -491,8 +497,16 @@ jobs:
             --define "_rpmlock_path ${wrong_verify_keyring}/.rpm.lock" \
             --checksig "${wrong_rpm}"
 
+          # Only the disposable RPM test job uses this fixture.
+          sed '/^# System transactions/,$d' tests/install-fedora-ci.sudoers >"${wrong_home}/signer.sudoers"
+          visudo -cf "${wrong_home}/signer.sudoers"
+          [[ ! -e /etc/sudoers.d/yt-rpm-qualification && ! -L /etc/sudoers.d/yt-rpm-qualification ]]
+          test_policy_active=true
+          install -m 0440 "${wrong_home}/signer.sudoers" /etc/sudoers.d/yt-rpm-qualification
+          chgrp qualification "${wrong_rpm}"
+          chmod 0640 "${wrong_rpm}"
           set +e
-          HOME="${PACKAGE_TEST_HOME}" \
+          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
             bash ./install-fedora.sh "${wrong_rpm}" >"${log}" 2>&1
           status=$?
           set -e
@@ -515,7 +529,8 @@ jobs:
           log=$(mktemp)
           trap 'rm -f -- "${log}"' EXIT
           set +e
-          HOME="${PACKAGE_TEST_HOME}" bash ./install-fedora.sh "${packages[0]}" >"${log}" 2>&1
+          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
+            bash ./install-fedora.sh "${packages[0]}" >"${log}" 2>&1
           status=$?
           set -e
           [[ ${status} -eq 65 ]]
@@ -527,7 +542,16 @@ jobs:
           set -Eeuo pipefail
           shopt -s nullglob; packages=(dist/*.rpm); shopt -u nullglob
           ((${#packages[@]} == 1))
-          HOME="${PACKAGE_TEST_HOME}" bash ./install-fedora.sh             --allow-unsigned-dev             "${packages[0]}"
+          [[ ! -e /etc/sudoers.d/yt-rpm-qualification && ! -L /etc/sudoers.d/yt-rpm-qualification ]]
+          policy=$(mktemp)
+          trap 'rm -f -- "${policy}" /etc/sudoers.d/yt-rpm-qualification' EXIT
+          # Only the unsigned PR application RPM uses this DNF argument.
+          sed 's/--allowerasing --setopt=localpkg_gpgcheck=True/--allowerasing --setopt=localpkg_gpgcheck=False/' \
+            tests/install-fedora-ci.sudoers >"${policy}"
+          visudo -cf "${policy}"
+          install -m 0440 "${policy}" /etc/sudoers.d/yt-rpm-qualification
+          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
+            bash ./install-fedora.sh --allow-unsigned-dev "${packages[0]}"
       - name: Validate installed environment
         shell: bash
         run: |
@@ -544,7 +568,11 @@ jobs:
             exit 65
           fi
           runtime_manager=/usr/libexec/yt-dlp-aria2-downloader/runtime-manager.sh
-          HOME="${PACKAGE_TEST_HOME}" "${runtime_manager}" versions
+          [[ ! -e /etc/sudoers.d/yt-rpm-qualification && ! -L /etc/sudoers.d/yt-rpm-qualification ]]
+          runtime_root="${INSTALLER_HOME}/.local/share/yt-dlp-aria2-downloader/runtime"
+          [[ -d ${runtime_root} && ! -L ${runtime_root} && $(stat -c %u "${runtime_root}") == "$(id -u qualification)" ]]
+          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
+            "${runtime_manager}" versions
           /usr/bin/yt-dlp-aria2-downloader --version
       - name: Remove and re-run exact RPM lifecycle
         shell: bash
@@ -552,7 +580,7 @@ jobs:
           set -Eeuo pipefail
           dnf remove --assumeyes yt-dlp-aria2-downloader-gui
 
-          runtime_root="${PACKAGE_TEST_HOME}/.local/share/yt-dlp-aria2-downloader/runtime"
+          runtime_root="${INSTALLER_HOME}/.local/share/yt-dlp-aria2-downloader/runtime"
           if [[ -e ${runtime_root} || -L ${runtime_root} ]]; then
             printf 'Error: supported Fedora bootstrap runtime survived final RPM removal: %s\n' \
               "${runtime_root}" >&2

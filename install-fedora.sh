@@ -60,21 +60,18 @@ Usage:
   ${0##*/} PACKAGE.rpm
   ${0##*/} --allow-unsigned-dev PACKAGE.rpm
 
+Run as the user who will use the application. The installer invokes sudo itself.
 Release RPMs must carry an OpenPGP signature made by the pinned OscarFrog RPM
 signing certificate. --allow-unsigned-dev is only for local/CI development RPMs.
 EOF
 }
 
 run_root() {
-    if ((EUID == 0)); then
-        "$@"
-    else
-        command -v sudo >/dev/null 2>&1 || {
-            error 'sudo is required for system package installation.'
-            return 127
-        }
-        sudo "$@"
-    fi
+    command -v sudo >/dev/null 2>&1 || {
+        error 'sudo is required for system package installation.'
+        return 127
+    }
+    sudo "$@"
 }
 
 root_stage_path_is_safe() {
@@ -849,7 +846,7 @@ report_fedora_installation() {
     printf 'Deno        : %s\n' "${deno_version}"
 }
 
-main() {
+install_fedora() {
     local allow_unsigned_dev=false
     local rpm_argument=''
     local rpm_path=''
@@ -881,6 +878,16 @@ main() {
     validate_installed_system ffmpeg_vendor
     update_managed_runtimes ytdlp_bin deno_bin
     report_fedora_installation "${ffmpeg_vendor}" "${ytdlp_bin}" "${deno_bin}"
+}
+
+main() {
+    # Runtime updates and version probes belong to the invoking user.
+    # Neither a different HOME nor SUDO_USER changes the process identity.
+    if ((UID == 0 || EUID == 0)); then
+        error 'Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.'
+        exit 77
+    fi
+    install_fedora "$@"
 }
 
 main "$@"

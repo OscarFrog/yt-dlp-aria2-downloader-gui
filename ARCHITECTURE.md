@@ -1618,6 +1618,12 @@ The other persistent paths are:
 
 ## Packaging architecture
 
+The Fedora installer refuses a real or effective UID of zero (status 77)
+before parsing arguments or opening the RPM. This also applies to development
+installs. Only system operations go through sudo. The runtime manager,
+yt-dlp, Deno and all version probes run as the invoking user. A different
+HOME cannot substitute for a different process identity.
+
 The standalone installer authenticates the staged signed application RPM
 against its isolated keyring before configuring RPM Fusion. The persistent
 application key import runs immediately before the signed DNF transaction,

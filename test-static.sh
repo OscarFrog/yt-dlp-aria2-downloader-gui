@@ -3965,8 +3965,20 @@ test_static_release_contracts() {
             $'    container:\n      image: registry.fedoraproject.org/fedora:45@sha256:89fe812033e4b10bb8b05bd573fce914e7a11c2337772ede441c9382f874717b\n      volumes:\n        - /tmp\n        - /var/tmp' \
             "${package_storage_workflow} RPM lifecycle has private local volumes"
         assert_text_contains "${package_storage_block}" \
-            $'    env:\n      TMPDIR: /var/tmp\n      PACKAGE_TEST_HOME: /root' \
+            $'    env:\n      TMPDIR: /var/tmp\n      PACKAGE_TEST_HOME: /root\n      INSTALLER_HOME: /home/qualification' \
             "${package_storage_workflow} RPM fixtures select the local disk volume"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'useradd --create-home --user-group --home-dir "${INSTALLER_HOME}" qualification' \
+            "${package_storage_workflow} prepares a discoverable installer account"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp'$' \\\n''            bash ./install-fedora.sh' \
+            "${package_storage_workflow} exercises the public installer as an ordinary user"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'runtime_root="${INSTALLER_HOME}/.local/share/yt-dlp-aria2-downloader/runtime"' \
+            "${package_storage_workflow} tracks the installer account runtime"
     done
 
     # shellcheck disable=SC2016
@@ -5411,22 +5423,6 @@ test_static_upgrade_and_supply_chain_contracts() {
     assert_file_not_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
         'v2.1.24' \
         'package CI does not hard-code a historical upgrade source version'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
-        'PACKAGE_TEST_HOME: /root' \
-        'package CI uses an NSS-discoverable Fedora package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
-        "HOME=\"\${PACKAGE_TEST_HOME}\" bash ./install-fedora.sh" \
-        'package CI Fedora bootstrap uses the package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'PACKAGE_TEST_HOME: /root' \
-        'release CI uses an NSS-discoverable Fedora package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        "HOME=\"\${PACKAGE_TEST_HOME}\" bash ./install-fedora.sh" \
-        'release Fedora bootstrap uses the package-test HOME'
 
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
         'supported Fedora bootstrap runtime survived final RPM removal' \

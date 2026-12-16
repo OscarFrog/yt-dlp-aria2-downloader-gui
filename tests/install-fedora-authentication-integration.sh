@@ -540,7 +540,7 @@ run_application_stage_mutation() {
         bash -s -- "${library_copy}" "${source_rpm}" "${source_key}" <<'EOF_APPLICATION_STAGE'
 source "$1"
 if [[ -n ${MOCK_FAIL_TRANSACTION} ]]; then
-    main "$2"
+    install_fedora "$2"
     exit 92
 fi
 trap cleanup EXIT
@@ -627,7 +627,7 @@ record_stage_owner() {
 set -T
 trap record_stage_owner DEBUG
 if [[ ${slot} == application ]]; then
-    # Exercise the actual public entrypoint traps without package operations.
+    # Exercise the actual transaction traps without package operations.
     parse_fedora_arguments() { :; }
     require_fedora_installer_commands() { :; }
     initialize_fedora_paths() { :; }
@@ -638,7 +638,7 @@ if [[ ${slot} == application ]]; then
         create_root_stage application ROOT_APPLICATION_STAGE
         exit 99
     }
-    main fixture.rpm
+    install_fedora fixture.rpm
 else
     ensure_rpm_fusion_bootstrap_tools() { :; }
     enable_rpm_fusion 45
@@ -728,6 +728,34 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
                 raise
 print('Fedora staging acquisition, registration, repeated signals and chmod failures passed.')
 PY_STAGING_SIGNALS
+}
+
+test_installer_account() {
+    local mock_bin=$1
+    local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
+    local variant=''
+    local -a arguments=()
+
+    if ((UID == 0 || EUID == 0)); then
+        expected=77
+        diagnostic='Error: Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.'
+    fi
+    for variant in release development; do
+        arguments=()
+        if [[ ${variant} == development ]]; then
+            arguments+=(--allow-unsigned-dev)
+        fi
+        arguments+=("${TEST_ROOT}/absent.rpm")
+        : >"${TEST_ROOT}/entry-sudo.log"
+        assert_status_split "${expected}" "${variant} installer checks identity before platform" \
+            env PATH="${mock_bin}:/usr/bin:/bin" MOCK_KERNEL_ARCH=other MOCK_FEDORA_VERSION=45 \
+            MOCK_ROOT_COMMAND_LOG="${TEST_ROOT}/entry-sudo.log" HOME="${TEST_ROOT}" \
+            bash "${PROJECT_DIR}/install-fedora.sh" "${arguments[@]}"
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "${variant} installer refusal"
+        assert_equals '' "${ASSERT_STDOUT}" "${variant} must not start installation"
+        [[ -f ${TEST_ROOT}/entry-sudo.log && ! -s ${TEST_ROOT}/entry-sudo.log ]] \
+            || fail "${variant} attempted a privileged operation during admission."
+    done
 }
 
 main() {
@@ -893,10 +921,13 @@ main() {
     assert_status 69 'Fedora 45 with a non-x86_64 RPM architecture is refused' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 MOCK_RPM_ARCH=other \
         bash -c 'source "$1"; detect_supported_fedora version' bash "${library_copy}"
+    # Exercise platform admission independently of the public UID check, even
+    # in the root container. A missing RPM makes doing any package work fatal.
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
-    assert_status 69 'a non-x86_64 kernel is refused before opening the requested package' \
+    assert_status 69 'transaction refuses a non-x86_64 kernel before opening the package' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 MOCK_KERNEL_ARCH=other \
-        bash "${PROJECT_DIR}/install-fedora.sh" "${TEST_ROOT}/absent.rpm"
+        bash -c 'source "$1"; install_fedora "$2"' bash "${library_copy}" "${TEST_ROOT}/absent.rpm"
+    test_installer_account "${mock_bin}"
     assert_status 69 'media provisioning rejects a different kernel architecture before download' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_KERNEL_ARCH=other \
         bash "${PROJECT_DIR}/scripts/ci-fedora-media.sh"
@@ -1029,7 +1060,7 @@ main() {
         'dnf-application-content=verified-rpm' \
         'DNF consumes the staged verified package'
     # These two logs serialize each argument with Bash %q. The rpmkeys mock
-    # also checks argv directly when root execution does not pass through sudo.
+    # independently checks the arguments forwarded by the sudo fixture.
     printf -v quoted_rpm '%q' "${source_rpm}"
     printf -v quoted_key '%q' "${source_key}"
     assert_file_not_contains "${TEST_ROOT}/dnf.log" "${quoted_rpm}" \

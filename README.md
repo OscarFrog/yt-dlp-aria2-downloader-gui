@@ -64,6 +64,11 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+Run the installer from your own account, without prefixing it with `sudo`.
+It calls `sudo` for system operations. It refuses to start as root (exit 77),
+including for development RPMs. This keeps runtime installation and version
+checks under the account that will use the application.
+
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
 replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepares
