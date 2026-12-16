@@ -38,12 +38,12 @@ def process_quiescent(pid: int | str, start: int | str) -> bool:
     previous = None
     for attempt in (0, 1):
         fields = process_stat(Path(f'/proc/{pid}/stat'))
-        if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
+        if not fields[19].isdecimal() or fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
             row = process_stat(task / 'stat')
-            if row[0] not in ('Z', 'X'):
+            if row[0] not in ('Z', 'X') or not row[19].isdecimal():
                 return False
             tasks.add((task.name, row[19]))
         if not tasks or (attempt and tasks != previous):
@@ -84,19 +84,21 @@ def signal_session(session: int, number: int, *, skip_leader: bool = False) -> N
         paths = process_paths()
     except OSError:
         return
+    sid = str(session)
     for path in paths:
-        if skip_leader and path.parent.name == str(session):
+        if skip_leader and path.parent.name == sid:
             continue
         descriptor = None
         try:
             fields = process_stat(path)
-            if int(fields[3]) != session:
+            if fields[3] != sid or not fields[19].isdecimal():
                 continue
             # The SID anchor does not pin each member's numeric PID. Acquire
             # the signal handle before revalidating its observed membership.
             descriptor = os.pidfd_open(int(path.parent.name))
             current = process_stat(path)
-            if current[19] == fields[19] and int(current[3]) == session:
+            # Both fields must still match the validated decimal strings.
+            if current[19] == fields[19] and current[3] == sid:
                 signal.pidfd_send_signal(descriptor, number)
         except (AttributeError, OSError, ValueError, IndexError):
             # Failure grants neither disappearance nor cleanup permission.
@@ -191,7 +193,9 @@ def check_capabilities() -> None:
             descriptor = os.pidfd_open(pid)
             signal.pidfd_send_signal(descriptor, 0)
             signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
-            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+            # The probe can exit before STOP takes effect. Observe that exit
+            # without reaping it and reject it instead of awaiting a later stop.
+            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
             if stopped is None or stopped.si_code != os.CLD_STOPPED:
                 raise OSError('unable to observe the supervision probe stop')
             if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:

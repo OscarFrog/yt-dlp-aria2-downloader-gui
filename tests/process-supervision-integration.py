@@ -278,7 +278,7 @@ class ObservationFailureTests(unittest.TestCase):
                      'send-reap-close-restore', 'supervise-send-close',
                      'send-kill-close-restore', 'kill', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
-                     'child-complete', 'child-interrupted'):
+                     'child-complete', 'child-interrupted', 'early-exit'):
             with self.subTest(mode=mode), ExitStack() as patches:
                 events = []
                 denied = PermissionError(errno.EACCES, 'private probe marker')
@@ -314,9 +314,15 @@ class ObservationFailureTests(unittest.TestCase):
 
                 def waitid(kind, pid, options):
                     self.assertEqual((kind, pid), (os.P_PID, 813))
-                    replies = {os.WSTOPPED | os.WNOWAIT: SimpleNamespace(si_code=os.CLD_STOPPED),
+                    first = os.WSTOPPED | os.WEXITED | os.WNOWAIT
+                    if mode == 'early-exit':
+                        self.assertEqual(options, first)
+                        events.append('waitid-exit')
+                        return SimpleNamespace(si_code=os.CLD_EXITED)
+                    replies = {first: SimpleNamespace(si_code=os.CLD_STOPPED),
                                os.WEXITED | os.WNOHANG | os.WNOWAIT: None,
                                os.WEXITED | os.WNOWAIT: SimpleNamespace()}
+                    self.assertIn(options, replies, 'unexpected capability probe wait flags')
                     events.append('waitid')
                     return replies[options]
 
@@ -367,6 +373,9 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(status, 69)
                 elif mode == 'nominal':
                     self.assertIsNone(module.check_capabilities())
+                elif mode == 'early-exit':
+                    with self.assertRaisesRegex(OSError, r'^unable to observe the supervision probe stop\Z'):
+                        module.check_capabilities()
                 else:
                     with self.assertRaises(OSError) as caught:
                         module.check_capabilities()
@@ -375,7 +384,9 @@ class ObservationFailureTests(unittest.TestCase):
                 expected = ['block', 'fork']
                 if 'fork' not in mode:
                     expected.extend(('open', 'send-0'))
-                    if 'send' not in mode:
+                    if mode == 'early-exit':
+                        expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid-exit'))
+                    elif 'send' not in mode:
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
                                          f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
                                          'waitid'))
@@ -397,7 +408,7 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(),
                                      'Error: required Linux process supervision capabilities are unavailable. '
                                      f'cause=PermissionError errno={errno.EACCES}\n')
-                elif mode != 'nominal':
+                elif mode not in ('nominal', 'early-exit'):
                     if 'fork' in mode or 'send' in mode:
                         primary = denied
                     elif 'kill' in mode:
@@ -458,6 +469,34 @@ class ObservationFailureTests(unittest.TestCase):
                     self.assertEqual(anchor_events, [('read', '14'), ('quiescent', '14')] * 2,
                                      'absence requires both observations of the pinned generation')
                 self.assertEqual(observed, must_wait, 'malformed census must keep the owner waiting')
+
+        # No real pidfd or signal is used, even on a regression. The second
+        # observation must match the admitted identity after opening the handle.
+        member = ['S', '101', '101', '101', *foreign[4:]]
+        invalid = [*member[:19], 'bad']
+        malformed_sid = [*member[:3], '1_01', *member[4:]]
+        for case, before, after, opened, sent in (
+                ('current', member, member, True, True),
+                ('bad-start', invalid, invalid, False, False),
+                ('bad-sid', malformed_sid, member, False, False),
+                ('changed-start', member, invalid, True, False),
+                ('changed-sid', member, malformed_sid, True, False)):
+            calls = mock.Mock()
+            calls.pidfd_open.return_value = 912
+            with (self.subTest(signal_case=case),
+                  mock.patch.object(module, 'process_paths', return_value=[other]),
+                  mock.patch.object(module, 'process_stat', side_effect=[before, after]) as observe,
+                  mock.patch.object(module, 'os', calls), mock.patch.object(module, 'signal', calls)):
+                calls.attach_mock(observe, 'identity')
+                module.signal_session(101, signal.SIGTERM)
+                expected = [mock.call.identity(other)]
+                if opened:
+                    expected.extend((mock.call.pidfd_open(102), mock.call.identity(other)))
+                if sent:
+                    expected.append(mock.call.pidfd_send_signal(912, signal.SIGTERM))
+                if opened:
+                    expected.append(mock.call.close(912))
+                self.assertEqual(calls.mock_calls, expected)
 
     def test_hls_retry_barrier_owns_accepted_connection_through_admission(self):
         module = ProcessTests.hls_witness_module()
@@ -4685,6 +4724,22 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                     self.assertIs(namespace['process_quiescent'](42001, '19'), expected)
                 self.assertEqual(reads, paths[:len(records)])
 
+        # A stable token accepted by int() can still be an invalid kernel
+        # start tick. Check both the leader and a distinct sibling thread.
+        sibling = leader / 'task' / '42002'
+        sequence = [leader / 'stat', task / 'stat', sibling / 'stat'] * 2
+        for start, other_start, count, quiet in (
+                ('19', '20', 6, True), ('1_9', '20', 1, False), ('19', '2_0', 3, False)):
+            template = complete.decode('ascii')
+            main_row = template.replace(' 19\n', f' {start}\n')
+            other_row = template.replace('42001', '42002').replace(' 19\n', f' {other_start}\n')
+            with (self.subTest(start=start, other_start=other_start),
+                  mock.patch.object(Path, 'iterdir', return_value=[task, sibling]),
+                  mock.patch.object(Path, 'read_text', autospec=True,
+                                    side_effect=[main_row, main_row, other_row] * 2) as observe):
+                self.assertIs(namespace['process_quiescent'](42001, start), quiet)
+                self.assertEqual([call.args[0] for call in observe.call_args_list], sequence[:count])
+
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
         # A modeled leader can use a multiline name without changing the host's
         # process inventory. Never send a real signal to a synthetic PID.
@@ -6067,9 +6122,10 @@ printf '%s\n' "$status"
 
     def test_signal_helpers_reject_partial_process_identities(self):
         source = self.loaded_signal_functions('download-video.sh')
-        for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent'):
+        for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent',
+                         'bad-start', 'bad-task-start', 'bad-child-start'):
             for direct in (True, False):
-                if direct and scenario not in ('complete', 'short-stat'):
+                if direct and scenario not in ('complete', 'short-stat', 'bad-start'):
                     continue
                 marker = 'PY_SIGNAL_OWNED' if direct else 'PY_ESCALATE_OWNED'
                 opening = f"<<'{marker}'\n"
@@ -6104,6 +6160,13 @@ printf '%s\n' "$status"
                     if scenario == 'short-stat':
                         injected.append(scenario)
                         return row  # Missing suffix can truncate the actual start time.
+                    # int('1_7') equals 17. A malformed generation must not
+                    # authenticate the leader, a frozen task or its child.
+                    if ((scenario == 'bad-start' and pid == 900001 and 'task' not in path.parts)
+                            or (scenario == 'bad-task-start' and 'task' in path.parts)
+                            or (scenario == 'bad-child-start' and pid == 90000)):
+                        injected.append(scenario)
+                        return row.removesuffix('17') + '1_7\n'
                     return row + '\n'
 
                 with self.subTest(scenario=scenario, helper=marker), ExitStack() as stack:
@@ -6126,7 +6189,7 @@ printf '%s\n' "$status"
                         except SystemExit as refused:
                             status = refused.code
                         self.assertIn(scenario, injected)
-                        expected = [] if scenario == 'short-stat' else [
+                        expected = [] if scenario in ('short-stat', 'bad-start') else [
                             (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
                     self.assertEqual(events, expected)
                     if scenario != 'complete':

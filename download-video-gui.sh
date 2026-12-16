@@ -1099,12 +1099,12 @@ def process_quiescent(pid, start):
     previous = None
     for attempt in (0, 1):
         fields = process_stat(Path(f'/proc/{pid}/stat'))
-        if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
+        if not fields[19].isdecimal() or fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
             row = process_stat(task / 'stat')
-            if row[0] not in ('Z', 'X'):
+            if row[0] not in ('Z', 'X') or not row[19].isdecimal():
                 return False
             tasks.add((task.name, row[19]))
         if not tasks or (attempt and tasks != previous):
