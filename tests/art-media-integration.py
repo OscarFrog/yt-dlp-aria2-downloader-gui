@@ -1347,11 +1347,20 @@ python3() {
     [[ $1 == -I && $2 == -B ]] || return 99
     case "$3 $4" in
         'tracks check-replay' | 'resource check-native-final') return 0 ;;
-        'tracks subtitle-languages') command python3 "$1" "$2" "$tracks_path" "${@:4}" ;;
+        'tracks subtitle-languages')
+            if [[ -n ${reply_status} ]]; then
+                cat -- "${reply_file}" || return 99
+                return "${reply_status}"
+            fi
+            command python3 "$1" "$2" "$tracks_path" "${@:4}"
+            ;;
         *) return 99 ;;
     esac
 }
-mkdir() { exit 98; }
+ARTE_SUBTITLE_REFERENCE=stale
+reply_status=${3-}
+reply_file=$1/reply
+mkdir() { printf '%s\n' "${subtitle_languages}"; exit 98; }
 run_supervised_ytdlp() { exit 97; }
 run_supervised_command() { exit 96; }
 prepare_arte_subtitles
@@ -1381,6 +1390,25 @@ prepare_arte_subtitles
             expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
                                 for argument in [str(len(call)), *call])
             self.assertEqual(calls.read_bytes(), expected)
+
+            maximum = b",".join(b"x" * 94 + f"{index:02}".encode("ascii") for index in range(32))
+            for record, status, code in (
+                (b"", 0, 65), (b"\n\n", 0, 65), (b"fr", 0, 65), (b"f\0r\n", 0, 65),
+                (b"fr\nen\n", 0, 65), (b"fr,\n", 0, 65), (b"fr,,es\n", 0, 65),
+                (b"FR\n", 0, 65), (b"x" * 97 + b"\n", 0, 65), (b"x," * 32 + b"x\n", 0, 65),
+                (b"", 73, 73), (b"fr\n", 73, 73), (b"fr,es-2\n", 0, 98), (maximum + b"\n", 0, 98),
+            ):
+                with self.subTest(length=len(record), prefix=record[:10], status=status):
+                    calls.write_bytes(b"")
+                    (Path(directory) / "reply").write_bytes(record)
+                    reply = subprocess.run(
+                        ["bash", "-O", "nocasematch", "-s", "--", directory, "-", str(status)],
+                        input=(source + program).encode("utf-8"), capture_output=True, timeout=5)
+                    self.assertEqual(calls.read_bytes(), expected)
+                    self.assertEqual(reply.returncode, code)
+                    self.assertEqual(reply.stdout, b"YTDLP_PREPARE|subtitles\n" + record if code == 98 else b"")
+                    self.assertEqual(reply.stderr, b"Error: invalid subtitle language selection.\n" if code == 65 else b"")
+                    self.assertFalse((Path(directory) / "metadata").exists())
 
     def test_track_cli_modes_are_independent_and_reject_conflicting_intent(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]

@@ -4067,6 +4067,34 @@ register_arte_plan() {
     finish_signal_registration
 }
 
+# Validate one reply before command substitution can discard NUL or trailing
+# LF. Mark a valid reply with a final dot, including the empty selection.
+# Silence means malformed input. Leave a producer failure visible to pipefail.
+read_arte_subtitle_record() {
+    local LC_ALL=C
+    local record='' key
+    local -a keys=()
+
+    # 32 ASCII keys of at most 96 bytes, 31 commas and one LF.
+    if IFS= read -r -d '' -n 3105 record; then
+        return 0
+    elif (($? != 1)) || [[ ${record} != *$'\n' ]]; then
+        return 0
+    fi
+    record=${record%$'\n'}
+    if [[ -n ${record} ]]; then
+        [[ ${record} != *$'\n'* && ${record} != *, ]] || return 0
+        IFS=, read -r -a keys <<<"${record}" || return 0
+        ((${#keys[@]} <= 32)) || return 0
+        # This reader runs in the capture pipeline's subshell.
+        shopt -u nocasematch
+        for key in "${keys[@]}"; do
+            [[ ${key} =~ ^[a-z][a-z0-9-]{0,95}$ ]] || return 0
+        done
+    fi
+    printf '%s.' "${record}"
+}
+
 # Retain original WebVTT and native HLS fragments in the private metadata
 # workspace. The independently parsed cue reference must precede conversion
 # and media transfer; neither FFmpeg's exit status nor nonempty output proves
@@ -4084,7 +4112,12 @@ prepare_arte_subtitles() {
         --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
         --ownership "${RESOURCE_STATE_FILE}" >/dev/null
     subtitle_languages=$(python3 -I -B "${ARTE_TRACKS_HELPER}" subtitle-languages \
-        --expected "${ARTE_EXPECTATION}")
+        --expected "${ARTE_EXPECTATION}" | read_arte_subtitle_record)
+    if [[ ${subtitle_languages} != *. ]]; then
+        error 'invalid subtitle language selection.'
+        exit 65
+    fi
+    subtitle_languages=${subtitle_languages%.}
     # An explicit empty selection never enters subtitle acquisition, reference
     # construction or conversion. Media validation still requires zero tracks.
     if [[ -z ${subtitle_languages} ]]; then
@@ -4099,29 +4132,23 @@ prepare_arte_subtitles() {
         exit 73
     fi
     ARTE_SUBTITLE_REFERENCE="${subtitle_directory}/reference.json"
-    if [[ -n ${subtitle_languages} ]]; then
-        if [[ ${subtitle_languages} == *$'\n'* || ${#subtitle_languages} -gt 3104 ]]; then
-            error 'invalid subtitle language selection.'
-            exit 65
-        fi
-        # Metadata paths may contain literal template/environment metacharacters.
-        subtitle_template=${subtitle_directory//%/%%}
-        subtitle_template=${subtitle_template//\$/\%\(id\&\$\|\$\)s}
-        subtitle_template+='/source.%(ext)s'
-        print_human_line 'Downloading the selected subtitle sources...'
-        # This pass precedes progress/result reporting and downloads no video or
-        # audio. The same frozen, policy-checked plan and native HLS downloader
-        # supply every original subtitle; conversion/embedding are disabled.
-        run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
-            --skip-download --write-subs --no-write-auto-subs --no-embed-subs \
-            --convert-subs none --no-embed-metadata --keep-fragments \
-            --abort-on-unavailable-fragments --sub-format vtt \
-            --sub-langs "${subtitle_languages}" --output "${subtitle_template}" \
-            --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
-        if ((DOWNLOAD_STATUS != 0)); then
-            error 'subtitle source acquisition failed; no video or audio was downloaded.'
-            exit "${DOWNLOAD_STATUS}"
-        fi
+    # Metadata paths may contain literal template/environment metacharacters.
+    subtitle_template=${subtitle_directory//%/%%}
+    subtitle_template=${subtitle_template//\$/\%\(id\&\$\|\$\)s}
+    subtitle_template+='/source.%(ext)s'
+    print_human_line 'Downloading the selected subtitle sources...'
+    # This pass precedes progress/result reporting and downloads no video or
+    # audio. The same frozen, policy-checked plan and native HLS downloader
+    # supply every original subtitle; conversion/embedding are disabled.
+    run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" \
+        --skip-download --write-subs --no-write-auto-subs --no-embed-subs \
+        --convert-subs none --no-embed-metadata --keep-fragments \
+        --abort-on-unavailable-fragments --sub-format vtt \
+        --sub-langs "${subtitle_languages}" --output "${subtitle_template}" \
+        --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
+    if ((DOWNLOAD_STATUS != 0)); then
+        error 'subtitle source acquisition failed; no video or audio was downloaded.'
+        exit "${DOWNLOAD_STATUS}"
     fi
     print_human_line 'Checking subtitle text and timing before media download...'
     run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \

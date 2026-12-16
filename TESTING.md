@@ -3183,6 +3183,10 @@ for malformed state. A second hard link must also invalidate a private file.
 Synthetic DASH descriptors test representation attribution and refusal of
 ambiguous identities. A late audio partial replacement must invalidate resume
 authority. Check stream titles and dispositions on audio-only output as well.
+Use the real helper for an empty subtitle choice. Inject missing, truncated,
+NUL-bearing and extra records at the engine boundary. Require status 65
+before progress or workspace creation even with case folding enabled. Keep
+producer errors distinct and check the exact list at the 32-key size limit.
 Excessive metadata nesting in either an expectation or a probe must yield
 a controlled media refusal. Check the original classifier exception internally
 and a single fixed diagnostic with status 65 and empty stdout at the CLI.
