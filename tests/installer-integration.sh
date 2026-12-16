@@ -344,6 +344,9 @@ for tool in ("python3", "realpath", "grep", "rpm"):
 (bin_dir / "uname").symlink_to("/usr/bin/false")
 check([], 2, b"Usage:")
 check(["unknown"], 2, b"Usage:")
+env["BASHOPTS"] = "nocasematch"
+check(["UNINSTALL"], 2, b"Usage:")
+del env["BASHOPTS"]
 check(["install"], 69, b"requires Fedora 45")
 env["XDG_DATA_HOME"] = "relative"
 check(["uninstall"], 1, b"must resolve to an absolute path")

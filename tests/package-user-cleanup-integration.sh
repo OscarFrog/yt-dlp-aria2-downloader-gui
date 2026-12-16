@@ -249,7 +249,7 @@ test_historical_direct_launcher_migration() {
                 'French direct-Exec historical desktop fixture size'
         fi
 
-        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+        env BASHOPTS=nocasematch bash "${HELPER}" --user-home-migrate-launcher "${home}"
         assert_absent "${desktop_path}"
     done
 }
@@ -260,12 +260,15 @@ test_direct_launcher_migration_rejects_ambiguous_exec() {
     local desktop_path=''
     local direct_target=''
 
-    for case_name in wrong-basename noncanonical escaped-metacharacter; do
+    for case_name in wrong-basename noncanonical escaped-metacharacter wrong-case; do
         home="${root}/home-ambiguous-direct-${case_name}"
         desktop_path="${home}/.local/share/applications/${APP_ID}.desktop"
         case ${case_name} in
             wrong-basename)
                 direct_target="${home}/source/not-the-gui.sh"
+                ;;
+            wrong-case)
+                direct_target="${home}/source/DOWNLOAD-VIDEO-GUI.SH"
                 ;;
             noncanonical)
                 direct_target="${home}/source/../download-video-gui.sh"
@@ -278,7 +281,7 @@ test_direct_launcher_migration_rejects_ambiguous_exec() {
         write_historical_portable_desktop \
             "${desktop_path}" "${direct_target}" video-x-generic french
 
-        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+        env BASHOPTS=nocasematch bash "${HELPER}" --user-home-migrate-launcher "${home}"
         assert_present "${desktop_path}"
     done
 }
@@ -485,6 +488,21 @@ test_valid_custom_xdg_cleanup() {
         "${default_data}/icons/hicolor/scalable/apps/${APP_ID}.svg"
     [[ -f ${home}/yt-dlp-aria2-downloader-gui-NOTES.txt ]] \
         || fail 'similarly named unrelated file was removed unexpectedly'
+
+    # A direct user invocation can inherit options that the RPM worker clears.
+    local icons="${default_data}/icons/hicolor/scalable/apps"
+    local hidden="${default_data}/icons/hicolor/.cache/apps/yt-dlp-aria2-downloader-gui.svg"
+    mkdir -p -- "${hidden%/*}"
+    touch -- "${hidden}"
+    touch -- "${icons}/yt-dlp-aria2-downloader-gui.svg" "${icons}/YT-DLP-ARIA2-DOWNLOADER-GUI.svg"
+    env SHELLOPTS=noglob BASHOPTS=nocaseglob:failglob:dotglob bash "${HELPER}" --user-home "${home}"
+    assert_absent "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    assert_present "${icons}/YT-DLP-ARIA2-DOWNLOADER-GUI.svg"
+    assert_present "${hidden}"
+    touch -- "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    env GLOBIGNORE='*.svg' bash "${HELPER}" --user-home "${home}"
+    assert_absent "${icons}/yt-dlp-aria2-downloader-gui.svg"
+    assert_present "${hidden}"
 }
 
 test_forged_marker_preservation() {

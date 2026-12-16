@@ -7,6 +7,8 @@
 # ==============================================================================
 
 set -euo pipefail
+# Only the documented lowercase actions may install or remove a launcher.
+shopt -u nocasematch
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'

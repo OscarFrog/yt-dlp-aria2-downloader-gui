@@ -20,6 +20,11 @@
 # Do not use errexit here: every failure is handled explicitly so this
 # best-effort helper cannot abort its package lifecycle scriptlet.
 set -u -o pipefail
+# Explicit single-home operations must match the same exact names and
+# ownership records as the clean environment of an RPM worker.
+set +f
+unset GLOBIGNORE
+shopt -u nocasematch nocaseglob failglob dotglob
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'
