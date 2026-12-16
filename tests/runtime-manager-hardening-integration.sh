@@ -1780,6 +1780,7 @@ test_cached_runtime_file_identity() {
     local scenario='' log='' probe_target='' comparison_target=''
     local identity_before='' identity_after='' expected_hash='' actual_hash=''
     local runtime_status=0
+    local other_release='' expected_yt='' expected_deno='' recovery_root='' first_checks=''
 
     mkdir -m 0700 -- "${comparison_bin}"
     cat >"${comparison_bin}/python3" <<'EOF_RUNTIME_IDENTITY_PROBE'
@@ -1789,6 +1790,13 @@ for argument in "$@"; do
     if [[ -n ${MOCK_IDENTITY_PROBE_TARGET:-} &&
         ${argument} == "${MOCK_IDENTITY_PROBE_TARGET}" &&
         ! -e ${MOCK_IDENTITY_PROBE_MARKER} ]]; then
+        if [[ -n ${MOCK_FIRST_VERSION_PROBE:-} ]]; then
+            if [[ ${!#} != --version || ! -e ${MOCK_FIRST_VERSION_PROBE} ]]; then
+                /usr/bin/python3 "$@" || exit $?
+                printf '%s\n' "${!#}" >>"${MOCK_FIRST_VERSION_PROBE}"
+                exit 0
+            fi
+        fi
         : >"${MOCK_IDENTITY_PROBE_MARKER}"
         printf 'simulated transient executable probe failure\n' >&2
         exit 124
@@ -1903,6 +1911,47 @@ EOF_RUNTIME_IDENTITY_CMP
                     "${component} ${scenario} activates the verified release"
             fi
         done
+
+        # A good first probe does not authorize an update after a local
+        # rollback. Fail only the next version probe of this exact binary.
+        case_data="${case_root}/second-probe"
+        make_recovery_fixture "${case_data}"
+        recovery_root="${case_data}/yt-dlp-aria2-downloader/runtime"
+        component_root="${recovery_root}/${component}"
+        if [[ ${component} == yt-dlp ]]; then
+            other_release='denoland/deno'
+            first_checks=$'--version\n--help\n--list-impersonate-targets'
+            expected_yt=2026.03.17
+            expected_deno=2.8.0
+        else
+            other_release='yt-dlp/yt-dlp'
+            first_checks=--version
+            expected_yt=2026.06.09
+            expected_deno=2.7.0
+        fi
+        "${runtime_env[@]}" XDG_DATA_HOME="${case_data}" PATH="${comparison_bin}:${MOCK_BIN}:${PATH}" \
+            MOCK_IDENTITY_PROBE_TARGET="${component_root}/${old_version}/${asset}" \
+            MOCK_FIRST_VERSION_PROBE="${case_root}/first" MOCK_IDENTITY_PROBE_MARKER="${case_root}/second" \
+            MOCK_NETWORK_FORBIDDEN=1 MOCK_URL_LOG="${case_root}/requests" YTDLP_ARIA2_YTDLP_CHANNEL=stable \
+            "${RUNTIME_MANAGER}" prepare update >"${case_root}/receipt" 2>"${case_root}/recovery.log"
+        assert_file_text_lf "${case_root}/first" "${first_checks}" \
+            "${component} first validation incomplete" 'cannot read initial checks'
+        [[ -f ${case_root}/second ]] || fail "${component} missed second probe injection"
+        assert_file_contains "${case_root}/recovery.log" 'simulated transient executable probe failure' \
+            "${component} missed the injected diagnostic"
+        assert_link_target "${component_root}/current" "${older_version}" "${component} did not recover locally"
+        assert_link_target "${component_root}/previous" "${old_version}" "${component} lost the prior active link"
+        assert_file_text_lf "${case_root}/requests" "https://github.com/${other_release}/releases/latest" \
+            "${component} recovery must only check the other component for updates" 'cannot read update requests'
+        printf 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=%s\ndeno-path=%s\ndeno-version=%s\n' \
+            "${recovery_root}/yt-dlp/${expected_yt}/${YTDLP_ASSET}" "${expected_yt}" \
+            "${recovery_root}/deno/${expected_deno}/deno" "${expected_deno}" >"${case_root}/expected"
+        cmp -s -- "${case_root}/expected" "${case_root}/receipt" || {
+            case $? in
+                1) fail "${component} recovered attestation differs" ;;
+                *) test_error "Cannot compare ${component} recovered attestation." ;;
+            esac
+        }
     done
 }
 

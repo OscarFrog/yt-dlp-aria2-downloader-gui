@@ -1675,6 +1675,7 @@ rollback_component() {
 
 recover_invalid_active_runtime() {
     local component=$1
+    local update_permission=${2:-}
     local active=''
 
     if active=$(component_path "${component}"); then
@@ -1685,6 +1686,11 @@ recover_invalid_active_runtime() {
         esac
     fi
 
+    # A probe can fail after update_runtime's initial admission. Revoke
+    # this component's permission even if recovery reuses the same path.
+    if [[ -n ${update_permission} ]]; then
+        printf -v "${update_permission}" '%s' false || return 1
+    fi
     warning "the active ${component} runtime is invalid; attempting rollback."
     if rollback_component "${component}"; then
         return 0
@@ -1706,11 +1712,12 @@ recover_invalid_active_runtime() {
 }
 
 recover_invalid_active_runtimes() {
-    recover_invalid_active_runtime yt-dlp || {
+    # Only the pre-update pass supplies the two caller-owned flag names.
+    recover_invalid_active_runtime yt-dlp "${1:-}" || {
         error 'the active yt-dlp runtime is invalid and rollback failed.'
         return 1
     }
-    recover_invalid_active_runtime deno || {
+    recover_invalid_active_runtime deno "${2:-}" || {
         error 'the active Deno runtime is invalid and rollback failed.'
         return 1
     }
@@ -1761,7 +1768,7 @@ update_runtime() {
     if active=$(component_path deno) && validate_installed_runtime deno "${active}"; then
         update_deno_allowed=true
     fi
-    ensure_runtime || return 1
+    recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1
 
     if [[ ${update_ytdlp_allowed} == true ]] && ! update_ytdlp; then
         warning 'yt-dlp update check failed; keeping the last verified runtime.'

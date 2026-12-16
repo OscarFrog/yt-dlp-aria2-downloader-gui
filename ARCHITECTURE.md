@@ -1465,7 +1465,10 @@ decimal strings against fixed bounds before external operations.
 Mutating `ensure` and `update` operations repair an
 invalid active runtime through a verified bootstrap when no valid rollback is
 available, while `require` remains strictly offline. Automatic updates refuse
-a same-channel version downgrade. An indeterminate comparison fails that
+a same-channel version downgrade. If a later pre-update probe requires
+recovery, it revokes that component's earlier update decision before
+rollback or bootstrap. The other component keeps its independent decision.
+An indeterminate comparison fails that
 component's update check and preserves the verified active runtime. Explicit
 rollback and yt-dlp channel changes remain available.
 

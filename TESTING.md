@@ -4803,6 +4803,10 @@ can write its marker. An invalid version directory name must prevent that
 probe through the active link, explicit rollback and automatic recovery.
 Recovery with a missing active link also checks the report and both links
 when the verified rollback target is already active.
+The cache-identity fixture fails only the second version probe of an active
+binary. For each component it requires both probe markers, the injected
+diagnostic, a local rollback, a release lookup for the other component
+alone and an exact final engine receipt.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1
