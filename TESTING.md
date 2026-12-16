@@ -3276,7 +3276,10 @@ guidance without restricting technical fixtures or historical release records.
 The subtitle-reference suite belongs to the same canonical schedule. It
 independently parses raw STYLE-before-cue fixtures, BOM/line endings, cue IDs,
 Unicode/entities/line breaks and legitimate overlaps, and tests empty/partial
-conversion despite exit zero. Fragment repetition, nonzero X-TIMESTAMP-MAP,
+conversion despite exit zero. Extra blank separator lines in WebVTT and SRT
+must preserve cue IDs, indentation and internal line breaks. Vary separators
+across a fragment boundary and check both repeated and distinct IDs.
+Fragment repetition, nonzero X-TIMESTAMP-MAP,
 single-application mapping and unsupported discontinuity refusal are explicit
 regressions. Source counts are never obtained through the demuxer under test.
 The standard-mode normalization compares display text with WebVTT entities

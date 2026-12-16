@@ -151,6 +151,11 @@ class ParserTests(unittest.TestCase):
 
     def test_bom_crlf_ids_unicode_entities_markup_lines_and_settings(self):
         parsed = SUBS.parse_webvtt(VTT)
+        for separator in (b"\r\n" * 3, b"\r\n" * 5, b"\r\n\r\n \t\r\n"):
+            with self.subTest(separator=separator):
+                variant = VTT.replace(b"\r\n\r\n", separator)
+                self.assertNotEqual(variant, VTT)
+                self.assertEqual(SUBS.parse_webvtt(variant), parsed)
         self.assertEqual(len(parsed["cues"]), 2)
         first = parsed["cues"][0]
         self.assertEqual(first["id"], "id-é-一")
@@ -164,6 +169,11 @@ class ParserTests(unittest.TestCase):
     def test_legal_overlapping_cues_are_preserved(self):
         cues = SUBS.parse_webvtt(VTT)["cues"]
         self.assertLess(cues[1]["start_ms"], cues[0]["end_ms"])
+        extra = "1\n00:00:46,080 --> 00:00:47,125\n  A\n B\n\n\n2\n00:00:47,000 --> 00:00:48,001\n  C"
+        self.assertEqual(SUBS.parse_srt(extra), [
+            {"start_ms": 46080, "end_ms": 47125, "text": "  A\n B"},
+            {"start_ms": 47000, "end_ms": 48001, "text": "  C"},
+        ])
         self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), [
             {"start_ms": 46080, "end_ms": 47125, "text": "Bonjour & 日本語\nune deuxième ligne"},
             {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
@@ -298,6 +308,15 @@ class ParserTests(unittest.TestCase):
         second = copy.deepcopy(first)
         cues, _timeline = SUBS.normalize_fragments([first, second])
         self.assertEqual(len(cues), 1)
+
+        # A longer separator is not an empty cue identifier.
+        spaced = SUBS.parse_webvtt("WEBVTT\n\n\n00:00:09.000 --> 00:00:11.000\nboundary\n")
+        repeated, _timeline = SUBS.normalize_fragments([first, spaced])
+        self.assertEqual([cue["text"] for cue in repeated], ["boundary"])
+        self.assertIsNone(spaced["cues"][0]["id"])
+        named = SUBS.parse_webvtt("WEBVTT\n\n \t\n  A\n00:00:09.000 --> 00:00:11.000\nboundary\n")
+        distinct, _timeline = SUBS.normalize_fragments([first, named])
+        self.assertEqual([cue["id"] for cue in distinct], [None, "  A"])
 
         # A new local origin at 10 s still maps the same interval at 900000 ticks.
         # Distinct source intervals can share both displayed millisecond values.

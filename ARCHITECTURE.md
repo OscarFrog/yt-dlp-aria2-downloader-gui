@@ -1291,7 +1291,9 @@ a refused foreign resource invalidates resume authority before cleanup.
 
 `private-art-subtitle.py` builds cue references independently of FFmpeg.
 Its bounded UTF-8 parser handles BOM/line endings, cue IDs, text entities,
-basic text markup, NOTE, unused STYLE/REGION and overlapping cues. Original
+basic text markup, NOTE, unused STYLE/REGION and overlapping cues. WebVTT and
+SRT readers consume runs of blank separator lines together after normalizing
+line endings. A missing cue ID stays absent across HLS fragments. Original
 settings remain in the private reference. Standard UTF-8 SRT deliberately drops
 positioning; active CSS, regions, ruby/karaoke or an unsupported clock change
 cause a controlled refusal. Only proven repetitions across neighbouring raw

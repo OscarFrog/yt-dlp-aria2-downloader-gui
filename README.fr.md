@@ -259,7 +259,9 @@ Pour une piste audio sélectionnée comme **Undetermined language** (langue ind�
 Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
 
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne
-et les horaires. Si FFmpeg supprime des répliques identiques aux mêmes horaires pendant la vérification,
+et les horaires. Les lignes vides supplémentaires entre les blocs ne changent
+pas les répliques conservées.
+Si FFmpeg supprime des répliques identiques aux mêmes horaires pendant la vérification,
 le programme s’arrête avant le transfert audio ou vidéo. Choisissez une autre
 piste de sous-titres ou **No subtitles**.
 Les positions de la source ne sont pas conservées ; la présentation

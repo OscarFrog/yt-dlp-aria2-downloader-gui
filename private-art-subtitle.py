@@ -38,6 +38,9 @@ MAX_CUES = 100000
 MAX_FRAGMENTS = 4096
 MAX_TOTAL = 64 * 1024 * 1024
 MPEGTS_WRAP = 1 << 33
+# Consume complete blank lines together. A leftover newline would invent an
+# empty cue ID, changing the identity used to compare neighbouring fragments.
+BLOCK_SEPARATOR = re.compile(r"\n[ \t\n]*\n")
 TIMESTAMP = re.compile(r"(?:(\d{2,4}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})\Z")
 CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
@@ -153,7 +156,7 @@ def parse_settings(value: str) -> dict:
 
 def parse_webvtt(payload: bytes | str) -> dict:
     value = normalized_input(payload)
-    blocks = re.split(r"\n[ \t]*\n", value.rstrip("\n"))
+    blocks = BLOCK_SEPARATOR.split(value.rstrip("\n"))
     if not TRACKS.WEBVTT_HEADER.match(value):
         raise SubtitleError("Source is not a WebVTT file")
     mapping = None
@@ -238,7 +241,7 @@ def parse_srt(payload: bytes | str) -> list[dict]:
     if not value.strip():
         return []
     result = []
-    for block in re.split(r"\n[ \t]*\n", value.rstrip("\n")):
+    for block in BLOCK_SEPARATOR.split(value.rstrip("\n")):
         if not block.strip():
             continue
         lines = block.split("\n")
