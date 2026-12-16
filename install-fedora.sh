@@ -17,13 +17,18 @@ readonly RPM_SIGNING_FINGERPRINT='7B54065FE061E78ED2C96252E3BE996196ABEA7F'
 readonly RPM_SIGNING_SUBKEY_FINGERPRINT='1F5B769CE48A08AAC0A7D9DDECC9894B41830245'
 readonly RPM_FUSION_SUPPORTED_FEDORA='45'
 readonly RPM_FUSION_SIGNING_FINGERPRINT='E9A491A3DE247814E7E067EAE06F8ECDD651FF2E'
-readonly RPM_FUSION_RELEASE_NEVRA='rpmfusion-free-release-45-2.noarch'
+# The Fedora 45 bootstrap URL follows packaging revisions. Match the exact
+# name, epoch, Fedora version and architecture independently of RELEASE.
+readonly RPM_FUSION_RELEASE_ID='rpmfusion-free-release:0:45:noarch'
 readonly RPM_FUSION_KEY_URL='https://download1.rpmfusion.org/free/fedora/RPM-GPG-KEY-rpmfusion-free-fedora-2020'
 readonly RPM_FUSION_RELEASE_URL='https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm'
 
 ROOT_APPLICATION_STAGE=''
 STAGED_APPLICATION_RPM=''
 STAGED_APPLICATION_KEY=''
+APPLICATION_IMPORT_STARTED=false
+FUSION_SETUP_STARTED=false
+PACKAGE_TRANSACTION_STARTED=false
 STAGE_REGISTRATION_ACTIVE=false
 REQUESTED_EXIT_STATUS=''
 
@@ -45,7 +50,8 @@ finish_stage_registration() {
 }
 
 error() {
-    printf 'Error: %s\n' "$*" >&2
+    # Keep a failed diagnostic or SIGPIPE separate from the installer status.
+    (printf 'Error: %s\n' "$*" >&2) || :
 }
 
 usage() {
@@ -54,21 +60,18 @@ Usage:
   ${0##*/} PACKAGE.rpm
   ${0##*/} --allow-unsigned-dev PACKAGE.rpm
 
+Run as the user who will use the application. The installer invokes sudo itself.
 Release RPMs must carry an OpenPGP signature made by the pinned OscarFrog RPM
 signing certificate. --allow-unsigned-dev is only for local/CI development RPMs.
 EOF
 }
 
 run_root() {
-    if ((EUID == 0)); then
-        "$@"
-    else
-        command -v sudo >/dev/null 2>&1 || {
-            error 'sudo is required for system package installation.'
-            return 127
-        }
-        sudo "$@"
-    fi
+    command -v sudo >/dev/null 2>&1 || {
+        error 'sudo is required for system package installation.'
+        return 127
+    }
+    sudo "$@"
 }
 
 root_stage_path_is_safe() {
@@ -154,11 +157,24 @@ cleanup() {
 
     trap '' HUP INT TERM
     trap - EXIT
+    # The shared RPM database has no per-run ownership of keys or packages.
+    # Report possible persistent changes even if the command failed midway.
+    if ((cleanup_status != 0)); then
+        if [[ ${FUSION_SETUP_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: RPM Fusion setup was attempted. Any imported key and repository changes are not rolled back.' >&2) || :
+        fi
+        if [[ ${APPLICATION_IMPORT_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: the OscarFrog signing key may remain in the system RPM database. Key imports are not rolled back.' >&2) || :
+        fi
+        if [[ ${PACKAGE_TRANSACTION_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: system package changes are not rolled back. Review DNF history before retrying.' >&2) || :
+        fi
+    fi
     if [[ -n ${ROOT_APPLICATION_STAGE} ]]; then
         # shellcheck disable=SC2310 # Cleanup is explicitly best-effort on exit.
         if ! remove_root_stage "${ROOT_APPLICATION_STAGE}"; then
-            printf 'Warning: unable to remove root-owned application staging: %s\n' \
-                "${ROOT_APPLICATION_STAGE}" >&2
+            (printf 'Warning: unable to remove root-owned application staging: %s\n' \
+                "${ROOT_APPLICATION_STAGE}" >&2) || :
         fi
         ROOT_APPLICATION_STAGE=''
         STAGED_APPLICATION_RPM=''
@@ -179,7 +195,8 @@ parse_fedora_arguments() {
         shift
     fi
     if (($# != 1)); then
-        usage
+        # shellcheck disable=SC2310 # The usage text cannot replace the argument error.
+        usage || :
         exit 2
     fi
     parsed_rpm_argument=$1
@@ -191,7 +208,7 @@ parse_fedora_arguments() {
 require_fedora_installer_commands() {
     local command_name=''
 
-    for command_name in awk chmod dnf head install mkdir mktemp rm rpm rpmkeys realpath; do
+    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required installer command is absent: ${command_name}"
             exit 127
@@ -205,16 +222,21 @@ initialize_fedora_paths() {
     local script_path=''
     local resolved_rpm=''
 
-    script_path=$(realpath -e -- "${BASH_SOURCE[0]}") || {
+    # Preserve newlines in the resolved name before splitting or checking the suffix.
+    if ! script_path=$(realpath -e -- "${BASH_SOURCE[0]}" && printf '.') \
+        || [[ ${script_path} != /*$'\n.' ]]; then
         error 'unable to resolve Fedora installer path.'
         exit 66
-    }
+    fi
+    script_path=${script_path%$'\n.'}
     readonly SCRIPT_DIR=${script_path%/*}
 
-    resolved_rpm=$(realpath -e -- "${rpm_argument}") || {
+    if ! resolved_rpm=$(realpath -e -- "${rpm_argument}" && printf '.') \
+        || [[ ${resolved_rpm} != /*$'\n.' ]]; then
         error "RPM not found: ${rpm_argument}"
         exit 66
-    }
+    fi
+    resolved_rpm=${resolved_rpm%$'\n.'}
     [[ ${resolved_rpm} == *.rpm ]] || {
         error "not an RPM file: ${resolved_rpm}"
         exit 64
@@ -317,6 +339,7 @@ ensure_rpm_verification_gpg() {
     # before any third-party repository is enabled.
     if ! command -v gpg >/dev/null 2>&1; then
         printf 'Installing GnuPG prerequisite for RPM authentication...\n'
+        PACKAGE_TRANSACTION_STARTED=true
         run_root dnf install --assumeyes gnupg2
     fi
     command -v gpg >/dev/null 2>&1 || {
@@ -478,18 +501,13 @@ verify_signed_rpm() {
         "${rpm_path}" "${key_path}" "${rpm_verify_keyring}"
 }
 
-authenticate_signed_rpm() {
-    local rpm_path=$1
-    local key_path=$2
-    local root_stage=$3
-
-    verify_signed_rpm "${rpm_path}" "${key_path}" "${root_stage}"
-
-    # DNF performs a second verification during the privileged transaction.
-    # Import only after the isolated pinned-certificate verification succeeded.
+import_application_signing_key() {
+    # Keep verification early, but defer the persistent import until DNF
+    # needs the previously authenticated, staged certificate.
     printf 'Importing pinned OscarFrog RPM signing key: %s\n' \
         "${RPM_SIGNING_FINGERPRINT}"
-    run_root rpmkeys --import "${key_path}"
+    APPLICATION_IMPORT_STARTED=true
+    run_root rpmkeys --import "${STAGED_APPLICATION_KEY}"
 }
 
 prepare_application_rpm() {
@@ -520,7 +538,7 @@ prepare_application_rpm() {
         exit 65
     fi
     if [[ ${staged_signature_state} == signed ]]; then
-        authenticate_signed_rpm \
+        verify_signed_rpm \
             "${STAGED_APPLICATION_RPM}" \
             "${STAGED_APPLICATION_KEY}" \
             "${ROOT_APPLICATION_STAGE}"
@@ -547,6 +565,7 @@ ensure_rpm_fusion_bootstrap_tools() {
     command -v gpg >/dev/null 2>&1 || missing_packages+=(gnupg2)
     if ((${#missing_packages[@]} > 0)); then
         printf 'Installing Fedora-repository bootstrap prerequisites...\n'
+        PACKAGE_TRANSACTION_STARTED=true
         run_root dnf install --assumeyes ca-certificates "${missing_packages[@]}"
     fi
     for command_name in curl gpg; do
@@ -590,42 +609,45 @@ validate_rpm_fusion_certificate() {
 
 validate_rpm_fusion_release_identity() {
     local rpm_path=$1
-    local resolved_nevra=''
+    local resolved_id=''
 
     # shellcheck disable=SC2310 # Failure is converted to an identity diagnostic.
-    resolved_nevra=$(LC_ALL=C run_root \
-        rpm -qp --qf '%{NEVRA}\n' \
+    resolved_id=$(LC_ALL=C run_root \
+        rpm -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
         -- "${rpm_path}") || {
         error 'unable to inspect the RPM Fusion bootstrap package.'
         exit 65
     }
-    if [[ ${resolved_nevra} != "${RPM_FUSION_RELEASE_NEVRA}" ]]; then
-        error "unexpected RPM Fusion bootstrap package: ${resolved_nevra:-missing}"
+    if ! builtin test "${resolved_id}" = "${RPM_FUSION_RELEASE_ID}"; then
+        error "unexpected RPM Fusion bootstrap package: ${resolved_id:-missing}"
         exit 65
     fi
 }
 
 enable_rpm_fusion() {
     local fedora_version=$1
-    local installed_nevra=''
+    local installed_id=''
 
     [[ ${fedora_version} == "${RPM_FUSION_SUPPORTED_FEDORA}" ]] || {
         error "no authenticated RPM Fusion bootstrap is pinned for Fedora ${fedora_version}."
         exit 69
     }
-    if installed_nevra=$(rpm -q --qf \
-        '%{NEVRA}\n' \
+    if installed_id=$(LC_ALL=C rpm -q --qf \
+        '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
         rpmfusion-free-release 2>/dev/null); then
-        [[ ${installed_nevra} == "${RPM_FUSION_RELEASE_NEVRA}" ]] || {
-            error "installed RPM Fusion release package is outside the qualified contract: ${installed_nevra:-missing}"
+        builtin test "${installed_id}" = "${RPM_FUSION_RELEASE_ID}" || {
+            error "installed RPM Fusion release package is outside the qualified contract: ${installed_id:-missing}"
             exit 65
         }
         return 0
     fi
 
     ensure_rpm_fusion_bootstrap_tools
+    # The parent also handles interrupted bootstrap transactions.
+    FUSION_SETUP_STARTED=true
     (
         local bootstrap_root=''
+        local pending_bootstrap=''
         local gpg_output=''
         local key_path=''
         local release_rpm=''
@@ -635,16 +657,18 @@ enable_rpm_fusion() {
         local gpg_home=''
         local rpm_verify_keyring=''
 
-        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; rm -rf -- "${bootstrap_root:-}"' EXIT
+        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; if [[ -n ${bootstrap_root:-} ]]; then rm -rf -- "${bootstrap_root}"; fi' EXIT
         trap 'request_shutdown 129' HUP
         trap 'request_shutdown 130' INT
         trap 'request_shutdown 143' TERM
         STAGE_REGISTRATION_ACTIVE=true
-        bootstrap_root=$(mktemp -d) || {
+        # A failed allocator can still emit a name. EXIT owns only successful allocations.
+        if ! pending_bootstrap=$(mktemp -d) || [[ -z ${pending_bootstrap} ]]; then
             error 'unable to create the RPM Fusion verification directory.'
             finish_stage_registration
             exit 70
-        }
+        fi
+        bootstrap_root=${pending_bootstrap}
         finish_stage_registration
         chmod 700 -- "${bootstrap_root}"
 
@@ -652,14 +676,14 @@ enable_rpm_fusion() {
         release_rpm="${bootstrap_root}/rpmfusion-free-release-45.noarch.rpm"
 
         printf 'Downloading authenticated RPM Fusion metadata...\n'
-        curl --fail --location --proto '=https' --tlsv1.2 \
+        curl --disable --fail --location --proto '=https' --tlsv1.2 \
             --connect-timeout 15 --max-time 120 \
             --retry 3 --retry-all-errors \
             --output "${key_path}" "${RPM_FUSION_KEY_URL}" || {
             error 'unable to download the RPM Fusion signing certificate.'
             exit 69
         }
-        curl --fail --location --proto '=https' --tlsv1.2 \
+        curl --disable --fail --location --proto '=https' --tlsv1.2 \
             --connect-timeout 15 --max-time 120 \
             --retry 3 --retry-all-errors \
             --output "${release_rpm}" "${RPM_FUSION_RELEASE_URL}" || {
@@ -702,6 +726,7 @@ enable_rpm_fusion() {
 }
 
 install_media_dependencies() {
+    PACKAGE_TRANSACTION_STARTED=true
     if rpm -q ffmpeg-free >/dev/null 2>&1; then
         printf 'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\n'
         run_root dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg
@@ -717,6 +742,7 @@ install_application_rpm() {
 
     printf 'Installing %s...\n' "${PACKAGE_NAME}"
     if [[ ${signature_state} == signed ]]; then
+        import_application_signing_key
         run_root dnf install --assumeyes --allowerasing --setopt=localpkg_gpgcheck=True "${rpm_path}"
     else
         run_root dnf install --assumeyes --allowerasing --setopt=localpkg_gpgcheck=False "${rpm_path}"
@@ -756,6 +782,7 @@ update_managed_runtimes() {
     local runtime_manager=''
     local managed_ytdlp=''
     local managed_deno=''
+    local detected_ytdlp='' detected_deno=''
 
     runtime_manager="${PRIVATE_DIR}/runtime-manager.sh"
     [[ -x ${runtime_manager} ]] || {
@@ -769,22 +796,33 @@ update_managed_runtimes() {
     managed_ytdlp=$("${runtime_manager}" path yt-dlp)
     managed_deno=$("${runtime_manager}" path deno)
 
-    YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
-        --ignore-config --no-plugin-dirs --no-update --version
-    "${managed_deno}" --version | head -n 1
-    printf -v "${ytdlp_output_variable}" '%s' "${managed_ytdlp}"
-    printf -v "${deno_output_variable}" '%s' "${managed_deno}"
+    # Report the same successful probes without launching either runtime again.
+    detected_ytdlp=$(LC_ALL=C YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
+        --ignore-config --no-plugin-dirs --no-update --version) || return "$?"
+    detected_ytdlp=${detected_ytdlp%%$'\n'*}
+    [[ -n ${detected_ytdlp} ]] || {
+        error 'unable to read the managed yt-dlp version.'
+        return 65
+    }
+    printf '%s\n' "${detected_ytdlp}"
+    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || return "$?"
+    detected_deno=${detected_deno%%$'\n'*}
+    [[ -n ${detected_deno} ]] || {
+        error 'unable to read the managed Deno version.'
+        return 65
+    }
+    printf '%s\n' "${detected_deno}"
+    printf -v "${ytdlp_output_variable}" '%s' "${detected_ytdlp}"
+    printf -v "${deno_output_variable}" '%s' "${detected_deno}"
 }
 
 report_fedora_installation() {
     local ffmpeg_vendor=$1
-    local ytdlp_bin=$2
-    local deno_bin=$3
+    local ytdlp_version=$2
+    local deno_version=$3
     local application_version=''
     local ffmpeg_version=''
     local aria2_version=''
-    local ytdlp_version=''
-    local deno_version=''
 
     application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || {
         error 'unable to read the installed application version.'
@@ -800,16 +838,6 @@ report_fedora_installation() {
         exit 65
     }
     aria2_version=${aria2_version%%$'\n'*}
-    ytdlp_version=$("${ytdlp_bin}" --version) || {
-        error 'unable to read the managed yt-dlp version.'
-        exit 65
-    }
-    ytdlp_version=${ytdlp_version%%$'\n'*}
-    deno_version=$("${deno_bin}" --version) || {
-        error 'unable to read the managed Deno version.'
-        exit 65
-    }
-    deno_version=${deno_version%%$'\n'*}
 
     printf '\nInstallation completed successfully.\n'
     printf 'Application : %s\n' "${application_version}"
@@ -820,7 +848,7 @@ report_fedora_installation() {
     printf 'Deno        : %s\n' "${deno_version}"
 }
 
-main() {
+install_fedora() {
     local allow_unsigned_dev=false
     local rpm_argument=''
     local rpm_path=''
@@ -828,8 +856,8 @@ main() {
     local key_path=''
     local fedora_version=''
     local ffmpeg_vendor=''
-    local ytdlp_bin=''
-    local deno_bin=''
+    local ytdlp_version=''
+    local deno_version=''
 
     trap cleanup EXIT
     trap 'request_shutdown 129' HUP
@@ -850,8 +878,18 @@ main() {
     install_application_rpm "${STAGED_APPLICATION_RPM}" "${signature_state}"
     release_application_stage
     validate_installed_system ffmpeg_vendor
-    update_managed_runtimes ytdlp_bin deno_bin
-    report_fedora_installation "${ffmpeg_vendor}" "${ytdlp_bin}" "${deno_bin}"
+    update_managed_runtimes ytdlp_version deno_version
+    report_fedora_installation "${ffmpeg_vendor}" "${ytdlp_version}" "${deno_version}"
+}
+
+main() {
+    # Runtime updates and version probes belong to the invoking user.
+    # Neither a different HOME nor SUDO_USER changes the process identity.
+    if ((UID == 0 || EUID == 0)); then
+        error 'Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.'
+        exit 77
+    fi
+    install_fedora "$@"
 }
 
 main "$@"

@@ -125,18 +125,29 @@ if [[ ${MOCK_RUNTIME_MANAGER_BLOCK:-0} == 1 ]]; then
         sleep 1
     done
 fi
-if [[ ${MOCK_RUNTIME_ATTESTATION_MALFORMED:-0} == 1 ]]; then
-    printf '%s\n' 'runtime-contract=unsupported'
-    exit 0
-fi
 if (($# != 2)) || [[ $1 != prepare || ($2 != update && $2 != require) ]]; then
     exit 64
 fi
+if [[ ${MOCK_RUNTIME_ATTESTATION_MALFORMED:-0} == 1 ]]; then
+    tee -- "${MOCK_RUNTIME_MANAGER_LOG}.sent" <"${MOCK_RUNTIME_MANAGER_LOG}.reply"
+    exit 0
+fi
+root="${0%/*}/runtime=été test"
+yt_version=${MOCK_MANAGED_YTDLP_VERSION:-2026.06.09}
+case ${yt_version} in
+    2026.06.09 | 2026.06.08) ;;
+    *) exit 64 ;;
+esac
+deno_version=2.3.0
+yt_path="${root}/yt-dlp/${yt_version}/yt-dlp_linux"
+deno_path="${root}/deno/${deno_version}/deno"
+install -Dm 0755 -- "${MOCK_MANAGED_YTDLP_PATH:?}" "${yt_path}"
+install -Dm 0755 -- "${MOCK_MANAGED_DENO_PATH:?}" "${deno_path}"
 printf 'runtime-contract=1\n'
-printf 'yt-dlp-path=%s\n' "${MOCK_MANAGED_YTDLP_PATH:?}"
-printf 'yt-dlp-version=%s\n' "${MOCK_MANAGED_YTDLP_VERSION:-2026.06.09}"
-printf 'deno-path=%s\n' "${MOCK_MANAGED_DENO_PATH:?}"
-printf 'deno-version=%s\n' "${MOCK_MANAGED_DENO_VERSION:-2.3.0}"
+printf 'yt-dlp-path=%s\n' "${yt_path}"
+printf 'yt-dlp-version=%s\n' "${yt_version}"
+printf 'deno-path=%s\n' "${deno_path}"
+printf 'deno-version=%s\n' "${deno_version}"
 EOF_RUNTIME_MANAGER
     chmod 0755 -- "${MANAGED_ENGINE_DIR}/runtime-manager.sh"
 
@@ -466,9 +477,13 @@ if [[ ${probe_operation} == '--help' ]]; then
         '--color STREAM:POLICY'
     if [[ ${MOCK_YTDLP_MISSING_FRAGMENT_ABORT:-0} != 1 ]]; then
         printf '%s\n' '--abort-on-unavailable-fragments'
+    else
+        printf '%s\n' '                                    --abort-on-unavailable-fragments (example)'
     fi
     if [[ ${MOCK_YTDLP_MISSING_AUDIO_QUALITY:-0} != 1 ]]; then
         printf '%s\n' '--audio-quality QUALITY'
+    else
+        printf '%s\n' '                                    --audio-quality 0'
     fi
     exit 0
 fi
@@ -1435,9 +1450,18 @@ fi
 
 # Record the duration bytes actually delivered by the ordinary double. A receipt
 # becomes complete only after both the probe and the write to its consumer succeed.
-if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} ]]; then
+if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} &&
+    ( ${MOCK_FFPROBE_MKV_DURATION_EMPTY:-0} != 1 || ${media_path} == *.mkv ) ]]; then
     reply=$(mktemp --tmpdir="${MOCK_FFPROBE_DURATION_CAPTURE}" 'reply.XXXXXXXX') || exit 70
-    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${MOCK_FFPROBE_DURATION_SOURCE:?} ]] || exit 70
+    if [[ ${MOCK_FFPROBE_MKV_DURATION_EMPTY:-0} == 1 ]]; then
+        # The temporary MKV name is chosen at run time by the engine.
+        mapfile -d '' -t remux_args <"${MOCK_FFMPEG_ARG_LOG:?}" || exit 70
+        ((${#remux_args[@]} > 0)) || exit 70
+        expected_media=${remux_args[-1]}
+    else
+        expected_media=${MOCK_FFPROBE_DURATION_SOURCE:?}
+    fi
+    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${expected_media} ]] || exit 70
     probe_status=0
     delivery_status=0
     MOCK_FFPROBE_DURATION_CAPTURE='' "$0" "$@" >"${reply}" || probe_status=$?
@@ -2188,11 +2212,12 @@ ${before}${anchor}${witness}${after}"
     fi
 fi
 
-if [[ ${MOCK_NETWORK_PERMISSIONS:-0} == 1 &&
-    ${1##*/} == private-aria2-plan.py && ${2:-} == media-local-safe ]]; then
+if [[ ${MOCK_NETWORK_PERMISSIONS:-0} == 1 && $# -ge 4 &&
+    ${3##*/} == private-aria2-plan.py && $4 == media-local-safe ]]; then
+    [[ $1 == -I && $2 == -B ]] || exit 98
     # Run the production classifier with only the selected descriptor's
     # filesystem type simulated. This does not emulate SMB kernel I/O behavior.
-    exec /usr/bin/python3 -I -B - "$@" <<'PY_NETWORK_FILESYSTEM'
+    exec /usr/bin/python3 "$1" "$2" - "${@:3}" <<'PY_NETWORK_FILESYSTEM'
 import importlib.util
 import os
 import sys
@@ -2220,9 +2245,10 @@ module.filesystem_type = network_filesystem_type
 raise SystemExit(module.main())
 PY_NETWORK_FILESYSTEM
 fi
-if [[ -n ${MOCK_NETWORK_PUBLICATION_FAULT:-} &&
-    ${1##*/} == private-aria2-plan.py && ${2:-} == publish-media ]]; then
-    exec /usr/bin/python3 -I -B - "$@" <<'PY_NETWORK_PUBLICATION'
+if [[ -n ${MOCK_NETWORK_PUBLICATION_FAULT:-} && $# -ge 4 &&
+    ${3##*/} == private-aria2-plan.py && $4 == publish-media ]]; then
+    [[ $1 == -I && $2 == -B ]] || exit 98
+    exec /usr/bin/python3 "$1" "$2" - "${@:3}" <<'PY_NETWORK_PUBLICATION'
 import errno
 import hashlib
 import importlib.util
@@ -2263,10 +2289,28 @@ def rename(*arguments, **keywords):
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+def malformed_receipt(paths):
+    expected = Path(sys.argv[sys.argv.index("--output-dir") + 1]) / source.name
+    assert list(paths) == [expected] and expected.read_bytes() == source.read_bytes()
+    payload = os.fsencode(expected)
+    if fault == "receipt-nul":
+        payload += b"\0"
+    elif fault == "receipt-extra":
+        payload += b"\nextra"
+    else:
+        other = expected.with_name("Existing media file.webm")
+        assert other != expected and other.is_file() and len(os.fsencode(other)) == len(payload)
+        payload = os.fsencode(other)
+    module.write_machine_output(payload + b"\n")
+    marker.write_text(fault, encoding="ascii")
+
+
 if fault == "write-enospc":
     module.os.write = write
 elif fault in {"rename-uncertain", "rename-term"}:
     module.rename_without_overwrite = rename
+elif fault in {"receipt-nul", "receipt-extra", "receipt-other"}:
+    module.write_path_records = malformed_receipt
 else:
     raise SystemExit("unknown publication fault")
 raise SystemExit(module.main())

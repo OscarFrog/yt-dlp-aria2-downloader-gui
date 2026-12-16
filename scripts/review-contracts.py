@@ -33,14 +33,6 @@ class RegisterError(ValueError):
 def read_regular(path, limit):
     """Read one bounded regular file from the opened descriptor."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    if fd < 3:
-        # A caller may have closed a standard stream. Keep the executable
-        # separate from the child's stdin, stdout and stderr remapping.
-        original_fd = fd
-        try:
-            fd = fcntl.fcntl(original_fd, fcntl.F_DUPFD_CLOEXEC, 3)
-        finally:
-            os.close(original_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
@@ -276,6 +268,26 @@ def validate_guard(guard, location, flags, bounds):
         raise RegisterError("invalid Bash operator span")
 
 
+def validate_rust_parameters(declaration):
+    """Keep the text and byte geometry of each Rust parameter list together."""
+    kind = declaration["kind"]
+    if kind not in ("Function", "Method", "TraitMethod", "ForeignFunction", "Closure"):
+        if "parameters" in declaration or "parameter_span" in declaration:
+            raise RegisterError("invalid Rust parameter span")
+        return
+    bounds = declaration["span"]
+    loc = declaration.get("parameter_span")
+    text = declaration.get("parameters")
+    if (not valid_span(loc) or loc[:2] < bounds[:2] or loc[2:] > bounds[2:]
+            or not isinstance(text, str) or len(text) < 2
+            or text[0] + text[-1] != ("||" if kind == "Closure" else "()")):
+        raise RegisterError("invalid Rust parameter span")
+    parts = text.encode("utf-8").split(b"\n")
+    end = [loc[0] + len(parts) - 1, len(parts[-1]) + (loc[1] if len(parts) == 1 else 0)]
+    if loc[2:] != end:
+        raise RegisterError("invalid Rust parameter span")
+
+
 def validate_syntax_row(name, row):
     language = source_language(name)
     if language is None or not isinstance(row, dict) or row.get("language") != language:
@@ -309,13 +321,22 @@ def validate_syntax_row(name, row):
                 or not isinstance(identifier, str) or not identifier or identifier in owners
                 or parent is not None and (not isinstance(parent, str) or parent not in owners)):
             raise RegisterError("invalid syntax declaration owner or identity")
+        if language == "rust":
+            validate_rust_parameters(declaration)
         if "cyclomatic" in declaration:
             score = declaration["cyclomatic"]
             if (language != "python" or declaration["kind"] not in ("FunctionDef", "AsyncFunctionDef")
                     or type(score) is not int or score < 1):
                 raise RegisterError("invalid Python complexity score")
         owners.add(identifier)
+    # A chained call can share its start with the receiver. Its complete
+    # extent must still name a distinct site in the source register.
+    seen_calls = set()
     for site in records["sites"]:
+        coordinate = tuple(site["span"])
+        if coordinate in seen_calls:
+            raise RegisterError("duplicate syntax call span")
+        seen_calls.add(coordinate)
         owner = site.get("owner")
         if "owner" not in site or owner is not None and (not isinstance(owner, str) or owner not in owners):
             raise RegisterError("unknown syntax call owner")
@@ -373,6 +394,14 @@ def open_parser(stack, path, expected):
     if path is None or not re.fullmatch(r"[a-f0-9]{64}", expected or ""):
         raise RegisterError("missing parser path or trusted build digest")
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if fd < 3:
+        # A caller may have closed a standard stream. Keep the executable
+        # separate from the child's stdin, stdout and stderr remapping.
+        original_fd = fd
+        try:
+            fd = fcntl.fcntl(original_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        finally:
+            os.close(original_fd)
     stream = stack.enter_context(os.fdopen(fd, "rb"))
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 1024 * 1024 or not info.st_mode & 0o111:
@@ -599,7 +628,8 @@ def json_field(value, expected):
         return None
     if not isinstance(value, str):
         raise RegisterError("invalid structured syntax in register")
-    result = json.loads(value, parse_constant=finite_number, parse_float=finite_number)
+    result = json.loads(value, object_pairs_hook=distinct_keys,
+                        parse_constant=finite_number, parse_float=finite_number)
     if result is not None and not isinstance(result, expected):
         raise RegisterError("invalid structured syntax in register")
     return result
@@ -794,6 +824,34 @@ def query_register(args):
     return report
 
 
+def emit_report(report: dict | bytes) -> None:
+    """Success requires a complete write and flush on the caller's output stream."""
+    out = sys.stdout
+    if out is None:
+        raise RegisterError("missing report output")
+    if isinstance(report, bytes):
+        binary = getattr(out, "buffer", None)
+        if binary is None or binary.write(report) != len(report):
+            raise RegisterError("incomplete index output")
+        binary.flush()
+    else:
+        payload = json.dumps(report, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
+        if out.write(payload) != len(payload):
+            raise RegisterError("incomplete report output")
+        out.flush()
+
+
+def report_error(error: Exception) -> int:
+    """Never redirect a diagnostic into the private result or mask a refusal."""
+    message = str(error) if isinstance(error, RegisterError) else "cannot read or export contract inventory"
+    if sys.stderr is not None:
+        try:
+            print(f"Error: {message}.", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+    return 65
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -840,11 +898,9 @@ def main(argv=None):
             result = query_register(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
-        print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
+        emit_report(result)
     except (OSError, sqlite3.Error, ValueError, SyntaxError, RecursionError) as error:
-        message = str(error) if isinstance(error, RegisterError) else "cannot read or export contract inventory"
-        print(f"Error: {message}.", file=sys.stderr)
-        return 65
+        return report_error(error)
     return 0
 
 

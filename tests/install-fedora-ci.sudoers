@@ -1,0 +1,17 @@
+# Disposable Fedora RPM test containers only. Never install on a workstation.
+# Permit only the bootstrap command forms used by the package and release tests.
+qualification ALL=(root) NOPASSWD: /usr/bin/mktemp ^-d --tmpdir=/tmp yt-dlp-aria2-downloader-(application|rpmfusion)[.]XXXXXXXX$
+qualification ALL=(root) NOPASSWD: /usr/bin/chmod ^700 -- /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}(/(application|rpmfusion)-gnupg /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-rpm-keyring)?$
+qualification ALL=(root) NOPASSWD: /usr/bin/mkdir ^-p -- /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-gnupg /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-rpm-keyring$
+qualification ALL=(root) NOPASSWD: /usr/bin/rm ^-rf -- /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}$
+qualification ALL=(root) NOPASSWD: /usr/bin/install ^-m 0600 -- (/__w/yt-dlp-aria2-downloader-gui/yt-dlp-aria2-downloader-gui/(dist/yt-dlp-aria2-downloader-gui-[0-9.]+-1[.]fc45[.]x86_64[.]rpm|packaging/keys/RPM-GPG-KEY-OscarFrog)|/var/tmp/tmp[.][a-zA-Z0-9]{10}([.]rpm|/RPM-GPG-KEY-rpmfusion-free-fedora-2020|/rpmfusion-free-release-45[.]noarch[.]rpm)) /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application[.]rpm|signing-key[.]asc|rpmfusion-release[.]rpm|rpmfusion-key[.]asc)$
+qualification ALL=(root) NOPASSWD: /usr/bin/rpm ^-qp --qf [^ ]+ -- /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion-release)[.]rpm$
+qualification ALL=(root) NOPASSWD: /usr/bin/gpg ^--homedir /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-gnupg --batch --no-options --with-colons --show-keys --fingerprint /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(signing-key|rpmfusion-key)[.]asc$
+qualification ALL=(root) NOPASSWD: /usr/bin/rpmkeys ^--define _keyring fs --define _keyringpath /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-rpm-keyring --define _keyring_lockpath /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-rpm-keyring/[.]keyring[.]lock --define _rpmlock_path /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(application|rpmfusion)-rpm-keyring/[.]rpm[.]lock --(import|checksig) /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(signing-key[.]asc|rpmfusion-key[.]asc|rpmfusion-release[.]rpm|application[.]rpm)$
+# System transactions below this line are excluded from the signer rejection test.
+qualification ALL=(root) NOPASSWD: /usr/bin/rpmkeys ^--import /tmp/yt-dlp-aria2-downloader-(application|rpmfusion)[.][a-zA-Z0-9]{8}/(signing-key|rpmfusion-key)[.]asc$
+qualification ALL=(root) NOPASSWD: /usr/bin/dnf ^install --assumeyes --setopt=localpkg_gpgcheck=True /tmp/yt-dlp-aria2-downloader-rpmfusion[.][a-zA-Z0-9]{8}/rpmfusion-release[.]rpm$
+qualification ALL=(root) NOPASSWD: /usr/bin/dnf ^install --assumeyes --allowerasing --setopt=localpkg_gpgcheck=True /tmp/yt-dlp-aria2-downloader-application[.][a-zA-Z0-9]{8}/application[.]rpm$
+qualification ALL=(root) NOPASSWD: /usr/bin/dnf install --assumeyes ca-certificates curl
+qualification ALL=(root) NOPASSWD: /usr/bin/dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg
+qualification ALL=(root) NOPASSWD: /usr/bin/dnf install --assumeyes --allowerasing ffmpeg aria2 python3 zenity curl gnupg2 unzip

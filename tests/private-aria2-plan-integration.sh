@@ -1111,8 +1111,10 @@ test_private_plan_duplicate_staging_names() {
     # not after moving a component and relying on filesystem rollback.
     python3 -I -B - "${HELPER}" "${MANIFEST}" <<'PY_DUPLICATE_STAGING'
 import argparse
+import errno
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -1125,15 +1127,39 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-manifest["items"][1]["staging_name"] = manifest["items"][0]["staging_name"]
-manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+staging = Path(manifest["staging_dir"])
+control = staging / "item-001.download.aria2"
+with control.open("xb") as handle:
+    handle.write(b"unfinished")
+original_lstat = os.lstat
+inspection_failure = OSError(errno.EIO, "synthetic control check failure")
+
+
+def fail_control_check(path, *args, **kwargs):
+    if path == control:
+        raise inspection_failure
+    return original_lstat(path, *args, **kwargs)
 
 
 def unexpected_publication(*_args):
-    raise SystemExit("duplicate staging source reached publication")
+    raise SystemExit("failed staging preflight reached publication")
 
 
 with patch.object(module, "publish_without_overwrite", unexpected_publication):
+    # Even the first component must stay in staging on a later inspection fault.
+    with patch.object(os, "lstat", fail_control_check):
+        try:
+            module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
+        except OSError as exc:
+            if exc is not inspection_failure:
+                raise
+        else:
+            raise SystemExit("control file inspection failure was ignored")
+    if control.read_bytes() != b"unfinished":
+        raise AssertionError("failed staging preflight changed the control file")
+    control.unlink()
+    manifest["items"][1]["staging_name"] = manifest["items"][0]["staging_name"]
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     try:
         module.commit_plan(argparse.Namespace(manifest=str(manifest_path)))
     except module.PlanError as exc:
@@ -1147,7 +1173,6 @@ for item in manifest["items"]:
     except FileNotFoundError:
         continue
     raise AssertionError("duplicate staging source created a destination")
-staging = Path(manifest["staging_dir"])
 assert not (staging / "item-000.download").is_symlink()
 assert (staging / "item-000.download").read_bytes() == b"first component\n"
 assert not (staging / "item-001.download").is_symlink()
@@ -1260,6 +1285,8 @@ test_network_media_permissions() {
         --output-dir "${CASE_ROOT}/network destination é" \
         --output-identity "${output_identity}"
     assert_plan_component "${CASE_ROOT}/network destination é/final.mp4" 'downloaded media'
+    assert_path_mode "${CASE_ROOT}/network destination é/final.mp4" 644 'only the published media gains read access'
+    assert_path_mode "${OUTPUT_DIR}/final.mp4" 600 'local publication source stays private'
     file_count=$(find "${CASE_ROOT}/network destination é" -mindepth 1 -maxdepth 1 -printf . | wc -c) \
         || test_error 'Cannot enumerate the media destination.'
     [[ ${file_count} == 1 ]] \
@@ -1302,6 +1329,7 @@ import os
 import sys
 from types import SimpleNamespace
 
+assert sys.flags.isolated and sys.flags.dont_write_bytecode
 assert sys.argv[2] == 'check-space'
 spec = importlib.util.spec_from_file_location('original_helper', sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -1361,7 +1389,10 @@ finalize_download() {{
     printf '%s\\n' publication >>{shlex.quote(str(events))}
     cp -- "${{OUTPUT_DIR}}/media.bin" "${{FINAL_OUTPUT_DIR}}/media.bin"
 }}
-python3() {{ command {shlex.quote(sys.executable)} -I -B {shlex.quote(str(controlled))} "$@"; }}
+python3() {{
+    [[ $# == 8 && $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == check-space ]] || exit 98
+    command {shlex.quote(sys.executable)} "$1" "$2" {shlex.quote(str(controlled))} "${{@:3}}"
+}}
 main "$@"
 ''')
         result = subprocess.run(['bash', str(engine)], env={**os.environ, 'FIXTURE_CAPACITY': str(available)},
@@ -1430,6 +1461,7 @@ def prepare(name):
     output = mkdir(case / "shared output é", 0o777)
     source = local / "media file é &.mp4"
     source.write_bytes(b"verified media bytes\n" * 65537)
+    source.chmod(0o600)
     args = argparse.Namespace(source=str(source), source_identity=identity(source),
                               output_dir=str(output), output_identity=identity(output))
     return source, output, args
@@ -1447,6 +1479,10 @@ def failure(args, expected):
     except expected as error:
         return error
     raise AssertionError("publication unexpectedly succeeded")
+
+
+def no_read_grant():
+    return patch.object(module.os, "fchmod", side_effect=AssertionError("premature read grant"))
 
 
 # Test candidate decisions and real exclusive creation. Only the filesystem
@@ -1933,19 +1969,33 @@ else:
 source, output, args = prepare("copy-phases")
 real_write = module.os.write
 seen_copy = False
+result_path = output / source.name
+record = os.fsencode(result_path) + b"\n"
+record_writes = []
 
 
 def inspect_copy(descriptor, data):
     global seen_copy
+    if descriptor == receipt.fileno():
+        assert seen_copy and result_path.read_bytes() == source.read_bytes()
+        assert result_path.stat().st_mode & 0o444 == 0o444
+        assert data == record[sum(record_writes):]
+        count = real_write(descriptor, data if record_writes else data[:1])
+        record_writes.append(count)
+        return count
     seen_copy = True
     assert source.exists() and not (output / source.name).exists()
     assert len(list(output.iterdir())) == 1
     assert list(output.iterdir())[0].name.endswith(".partial")
+    assert stat.S_IMODE(os.fstat(descriptor).st_mode) == 0o600
     return real_write(descriptor, data)
 
 
-with patch.object(module.os, "write", inspect_copy):
+with tempfile.TemporaryFile() as receipt, redirect_stdout(receipt), patch.object(module.os, "write", inspect_copy):
     assert module.publish_media(args) == 0
+    assert record_writes[0] == 1 and len(record_writes) >= 2
+    receipt.seek(0)
+    assert receipt.read() == record
 assert seen_copy and source.read_bytes() == (output / source.name).read_bytes()
 assert len(list(output.iterdir())) == 1
 
@@ -1970,14 +2020,16 @@ for change_size in (False, True):
                 os.fsync(writer.fileno())
         return count
 
-    with patch.object(module.os, "write", mutate_during_copy):
+    with patch.object(module.os, "write", mutate_during_copy), no_read_grant():
         try:
             module.publish_media(args)
-        except module.PlanError:
-            pass
+        except module.PlanError as error:
+            assert str(error) == "local media changed during publication"
+            assert error.publication_diagnostic == ("copy-validation", "changed", False, False)
         else:
             raise AssertionError(f'in-place source mutation accepted: changed-size={change_size}')
     assert changed and identity(source) == original_inode
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.read_bytes().startswith(b"changed generation")
     assert not list(output.iterdir()), "unstable source published or temporary leaked"
 
@@ -2026,16 +2078,81 @@ finally:
 assert (output / source_one.name).read_bytes() in (source_one.read_bytes(), source_two.read_bytes())
 assert len(list(output.iterdir())) == 1 and source_one.exists() and source_two.exists()
 
-source, output, args = prepare("without-hard-links")
-with patch.object(module.os, "link", fail_with(errno.EOPNOTSUPP)):
-    assert module.publish_media(args) == 0
-assert source.read_bytes() == (output / source.name).read_bytes()
+real_fchmod = os.fchmod
 
-source, output, args = prepare("without-rename-noreplace")
-with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)):
-    assert module.publish_media(args) == 0
-assert source.read_bytes() == (output / source.name).read_bytes()
-assert len(list(output.iterdir())) == 1
+
+def local_media_case(case):
+    source, output, args = prepare("local-read-" + case)
+    args.state = str(source.parent.parent / "state.json")
+    state = dict(final=str(source.parent), output=str(source.parent),
+                 identity=list(map(int, identity(source.parent).split(":"))),
+                 final_name=source.name, family=source.stem.casefold(), owned={})
+    if case == "changed":
+        source.rename(output / "original")
+        source.write_bytes(b"other media")
+        source.chmod(0o600)
+    elif case == "owned":
+        info = source.stat()
+        state["owned"][source.name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    elif case == "alias":
+        os.link(source, source.parent / "other.name")
+    elif case in {"partial", "component"}:
+        target = source.with_suffix(".mp4.part" if case == "partial" else ".f123.mp4")
+        source.rename(target)
+        source = target
+        args.source = str(source)
+    Path(args.state).write_text(json.dumps(state), encoding="utf-8")
+    with no_read_grant(), redirect_stderr(io.StringIO()) as stderr:
+        try:
+            status = module.share_media(args)
+        except module.PlanError as exc:
+            assert str(exc) == {
+                "changed": "local media changed during validation",
+                "owned": "refusing to share an existing resource",
+                "partial": "completed media is outside the reserved destination",
+                "component": "completed media is outside the reserved destination",
+            }[case], (case, exc)
+        else:
+            assert case == "alias" and status == 0 and "[MEDIA_READ_ACCESS]" in stderr.getvalue()
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
+
+
+for reason in ("changed", "owned", "alias", "partial", "component"):
+    local_media_case(reason)
+
+
+def inspect_read_grant(descriptor, mode):
+    # No partial alias may become readable, even during the hard-link fallback.
+    final = output / source.name
+    assert not any(path.name.endswith(".partial") for path in output.iterdir())
+    assert os.path.samestat(os.fstat(descriptor), final.lstat())
+    assert final.read_bytes() == source.read_bytes()
+    assert stat.S_IMODE(final.stat().st_mode) == 0o600 and mode == 0o644
+
+
+def grant_read_access(descriptor, mode):
+    inspect_read_grant(descriptor, mode)
+    real_fchmod(descriptor, mode)
+
+
+for case in ("without-hard-links", "without-rename-noreplace"):
+    source, output, args = prepare(case)
+    with ExitStack() as stack:
+        if case == "without-hard-links":
+            stack.enter_context(patch.object(module.os, "link", fail_with(errno.EOPNOTSUPP)))
+            atomic = stack.enter_context(patch.object(
+                module, "rename_without_overwrite", wraps=module.rename_without_overwrite))
+        else:
+            stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
+            atomic = stack.enter_context(patch.object(module.os, "link", wraps=os.link))
+        grant = stack.enter_context(patch.object(os, "fchmod", side_effect=grant_read_access))
+        assert module.publish_media(args) == 0
+    atomic.assert_called_once()
+    grant.assert_called_once()
+    assert source.read_bytes() == (output / source.name).read_bytes()
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
+    assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o644
+    assert len(list(output.iterdir())) == 1
 
 source, output, args = prepare("no-atomic-primitive")
 with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)), \
@@ -2046,10 +2163,11 @@ assert source.exists() and not list(output.iterdir())
 for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync", errno.EIO)):
     source, output, args = prepare(f"copy-failure-{operation}")
     injected_error = OSError(number, "injected copy failure")
-    with patch.object(module.os, operation, side_effect=injected_error) as injected:
+    with patch.object(module.os, operation, side_effect=injected_error) as injected, no_read_grant():
         error = failure(args, OSError)
     injected.assert_called_once()
     assert error.errno == number and error.__cause__ is injected_error, "copy fault identity or errno changed"
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.exists() and not list(output.iterdir())
 
 source, output, args = prepare("copy-create-permission-denied")
@@ -2081,9 +2199,10 @@ def collide(*positional, **keywords):
     original_rename(*positional, **keywords)
 
 
-with patch.object(module, "rename_without_overwrite", collide):
+with patch.object(module, "rename_without_overwrite", collide), no_read_grant():
     failure(args, module.DestinationExistsError)
 assert (output / source.name).read_bytes() == b"foreign existing media"
+assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o600
 assert len(list(output.iterdir())) == 1 and source.exists()
 
 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -2099,7 +2218,7 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         return result
 
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
-    with patch.object(module.os, "write", interrupt_copy):
+    with patch.object(module.os, "write", interrupt_copy), no_read_grant():
         interruption = failure(args, module.PublicationInterrupted)
     assert signaled, "copy write did not send its signal"
     assert interruption.signal_number == number, "publication reported a different signal"
@@ -2123,14 +2242,66 @@ assert source.read_bytes() == (output / source.name).read_bytes()
 # Exercise the public helper boundary so failure status, empty result output
 # and sanitized diagnostics are independent of its internal exception classes.
 def publish_result(arguments):
-    stdout, stderr = io.StringIO(), io.StringIO()
+    stderr = io.StringIO()
     argv = [sys.argv[1], "publish-media", "--source", arguments.source,
             "--source-identity", arguments.source_identity,
             "--output-dir", arguments.output_dir,
             "--output-identity", arguments.output_identity]
-    with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr):
+    # Keep a real receipt outside both media directories. A TemporaryFile
+    # fallback could hit the injected os.unlink before publication.
+    receipt = Path(arguments.source).parent.parent / "publication-receipt"
+    with receipt.open("x+b") as stdout, patch.object(sys, "argv", argv), \
+            redirect_stdout(stdout), redirect_stderr(stderr):
         status = module.main()
-    return status, stdout.getvalue(), stderr.getvalue()
+        stdout.seek(0)
+        return status, os.fsdecode(stdout.read()), stderr.getvalue()
+
+
+def check_fifo_substitution(command):
+    source, output, arguments = prepare("fifo-" + command)
+    if command == "check-space":
+        source.write_bytes(b'{"requested_downloads":[{"filesize":3}]}')
+    source.chmod(0o600)
+    original = source.with_name("original")
+    opened = []
+
+    def replace_before_open(name, flags, *values, **options):
+        if name != source.name:
+            return real_open(name, flags, *values, **options)
+        assert not opened and os.path.samestat(os.fstat(options["dir_fd"]), source.parent.stat())
+        source.rename(original)
+        os.mkfifo(source, 0o600)
+        # Fail before a regressed reader could wait indefinitely for a writer.
+        if not flags & os.O_NONBLOCK:
+            raise AssertionError(f"{command} would block opening the substituted FIFO")
+        descriptor = real_open(name, flags, *values, **options)
+        opened.append(descriptor)
+        return descriptor
+
+    with patch.object(module.os, "open", replace_before_open):
+        if command == "publish-media":
+            status, stdout, stderr = publish_result(arguments)
+            reason = "[PUB_REFUSED] publication source must be nonempty media owned by the current user"
+        else:
+            out, err = io.StringIO(), io.StringIO()
+            argv = [sys.argv[1], command, "--plan", str(source), "--output-dir", str(output)]
+            with patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+                status = module.main()
+            stdout, stderr = out.getvalue(), err.getvalue()
+            reason = "[PLAN_INVALID] yt-dlp plan changed or is not private"
+    assert len(opened) == 1 and status == 65 and not stdout and reason in stderr
+    assert source.name not in stderr and source.is_fifo() and not list(output.iterdir())
+    assert identity(original) == arguments.source_identity
+    try:
+        os.fstat(opened[0])
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError(f"{command} leaked the FIFO descriptor")
+
+
+for operation in ("check-space", "publish-media"):
+    check_fifo_substitution(operation)
 
 
 def guarded_case(name):
@@ -2219,6 +2390,7 @@ def check_publication_cleanup(fault, temporary_close, source_close):
             assert final.read_bytes() == source.read_bytes()
         temporary = list(output.glob(".yt-dlp-publish.*.partial"))
         assert len(temporary) == int(fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in temporary)
         if temporary_close == "still-open":
             assert os.path.samestat(os.fstat(opened["temporary"]), temporary[0].stat())
     finally:
@@ -2245,18 +2417,42 @@ def unchanged(snapshots):
     for path, contents, before in snapshots:
         after = path.stat()
         assert path.read_bytes() == contents
+        assert after.st_mode == before.st_mode
         assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
             before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
 
 
 real_link, real_stat, real_fsync = module.os.link, module.os.stat, module.os.fsync
-for stage in ("sync", "rename", "link", "confirmation"):
+for delta in (-1, 1):
+    source, output, args, snapshots = guarded_case(f"copy-length-{delta}")
+
+    def resize_copy(descriptor):
+        temporary, = output.glob(".yt-dlp-publish.*.partial")
+        assert os.path.samestat(os.fstat(descriptor), temporary.stat())
+        assert temporary.read_bytes() == snapshots[0][1]
+        os.ftruncate(descriptor, len(snapshots[0][1]) + delta)
+        real_fsync(descriptor)
+
+    with patch.object(os, "fsync", side_effect=resize_copy) as sync, no_read_grant():
+        status, stdout, stderr = publish_result(args)
+    sync.assert_called_once()
+    assert status == 65 and not stdout and "stage=copy-validation" in stderr
+    assert "[PUB_REFUSED] destination copy size differs from the local media" in stderr
+    assert "local media changed" not in stderr and "No new final name" in stderr
+    unchanged(snapshots)
+    assert list(output.iterdir()) == [snapshots[1][0]]
+
+for stage in ("sync", "rename-refused", "rename", "link", "confirmation"):
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         source, output, args, snapshots = guarded_case(f"late-signal-{stage}-{number}")
         delivered = False
 
         def interrupted_operation(*positional, **keywords):
             global delivered
+            if stage == "rename-refused":
+                delivered = True
+                os.kill(os.getpid(), number)
+                raise OSError(errno.EOPNOTSUPP, "unsupported atomic rename")
             operation = {"sync": real_fsync, "rename": original_rename,
                          "link": real_link, "confirmation": real_stat}[stage]
             result = operation(*positional, **keywords)
@@ -2269,22 +2465,83 @@ for stage in ("sync", "rename", "link", "confirmation"):
         with ExitStack() as stack:
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
-            owner, operation = ((module, "rename_without_overwrite") if stage == "rename" else
+            if stage == "rename-refused":
+                fallback = stack.enter_context(patch.object(module.os, "link", wraps=real_link))
+            owner, operation = ((module, "rename_without_overwrite") if stage in ("rename", "rename-refused") else
                                 (module.os, {"sync": "fsync", "link": "link", "confirmation": "stat"}[stage]))
             stack.enter_context(patch.object(owner, operation, interrupted_operation))
             status, stdout, stderr = publish_result(args)
+        if stage == "rename-refused":
+            fallback.assert_not_called()
         assert delivered and status == 128 + number and stdout == "", (
             "late publication signal was reported as success", stage, number, status, stdout, stderr)
         assert "Interrupted: [PUB_INTERRUPTED]" in stderr and "Error:" not in stderr
         assert "The local source passed the copy checks" in stderr
-        assert ("A destination result may already exist" in stderr) == (stage != "sync")
+        before_publication = stage in ("sync", "rename-refused")
+        assert ("A destination result may already exist" in stderr) == (not before_publication)
         unchanged(snapshots)
-        if stage == "sync":
+        if before_publication:
+            assert "No new final name was published by this attempt." in stderr
             assert list(output.iterdir()) == [snapshots[1][0]]
         else:
             assert (output / source.name).read_bytes() == snapshots[0][1]
 
 secret = "https://publication.invalid/media?token=PRIVATE_IO_TOKEN"
+for failed_report in (False, True):
+    source, output, args, snapshots = guarded_case(f"link-cleanup-{failed_report}")
+    final = output / source.name
+
+    def deny_removal(name, *, dir_fd):
+        assert name.endswith(".partial") and os.path.samestat(os.fstat(dir_fd), output.stat())
+        assert os.path.samestat((output / name).stat(), final.stat())
+        raise OSError(errno.EACCES, secret)
+
+    with ExitStack() as stack:
+        stack.enter_context(no_read_grant())
+        stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
+        remove = stack.enter_context(patch.object(os, "unlink", side_effect=deny_removal))
+        report = stack.enter_context(patch.object(module, "report_error", wraps=module.report_error))
+        if failed_report:
+            diagnostic = stack.enter_context(patch.object(
+                module, "render_diagnostic", side_effect=OSError(errno.ENOSPC, secret)))
+        status, stdout, stderr = publish_result(args)
+    remove.assert_called_once()
+    report.assert_called_once()
+    failure_report = report.call_args.args[0]
+    assert status == 70 and not stdout and failure_report.errno == errno.EACCES
+    assert failure_report.publication_diagnostic == ("temporary-cleanup", "copy-checked", True, True)
+    if failed_report:
+        diagnostic.assert_called_once()
+        assert not stderr and failure_report.__notes__ == [
+            f"Reporting this failure also failed (errno {errno.ENOSPC})."]
+    else:
+        assert "[PUB_UNCERTAIN]" in stderr and "stage=temporary-cleanup" in stderr
+        assert "code=EACCES" in stderr and secret not in stderr and source.name not in stderr
+    unchanged(snapshots)
+    temporary, = output.glob(".yt-dlp-publish.*.partial")
+    assert os.path.samestat(temporary.stat(), final.stat()) and final.read_bytes() == snapshots[0][1]
+    assert stat.S_IMODE(final.stat().st_mode) == 0o600
+
+for behavior in ("refused", "ignored"):
+    source, output, args, snapshots = guarded_case("read-access-" + behavior)
+    final = output / source.name
+
+    def unsupported_mode(descriptor, mode):
+        inspect_read_grant(descriptor, mode)
+        if behavior == "refused":
+            raise PermissionError(errno.EACCES, secret, "PRIVATE_FILENAME_TOKEN")
+
+    with patch.object(os, "fchmod", side_effect=unsupported_mode) as grant:
+        status, stdout, warning = publish_result(args)
+    grant.assert_called_once()
+    assert status == 0 and os.fsencode(stdout) == os.fsencode(final) + b"\n"
+    assert warning.count("Warning: [MEDIA_READ_ACCESS]") == 1 and "Error:" not in warning, warning
+    for private in (secret, "PRIVATE_FILENAME_TOKEN", source.name, str(output), str(root)):
+        assert private not in warning
+    unchanged(snapshots)
+    assert set(output.iterdir()) == {snapshots[1][0], final}
+    assert final.read_bytes() == snapshots[0][1] and stat.S_IMODE(final.stat().st_mode) == 0o600
+
 for stage in ("copy-read", "copy-write", "sync", "rename", "link", "confirmation"):
     for number in (errno.EIO, errno.ESTALE, errno.ENOTCONN, errno.EACCES, errno.ENOSPC, errno.EOPNOTSUPP):
         source, output, args, snapshots = guarded_case(f"errno-{stage}-{number}")
@@ -2300,6 +2557,7 @@ for stage in ("copy-read", "copy-write", "sync", "rename", "link", "confirmation
             raise OSError(number, secret, "PRIVATE_FILENAME_TOKEN")
 
         with ExitStack() as stack:
+            stack.enter_context(no_read_grant())
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
             if stage == "rename" and number == errno.EOPNOTSUPP:
@@ -2378,7 +2636,7 @@ def link_collision(*positional, **keywords):
 
 
 with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)), \
-        patch.object(module.os, "link", link_collision):
+        patch.object(module.os, "link", link_collision), no_read_grant():
     status, stdout, stderr = publish_result(args)
 assert status == 1 and not stdout, (status, stderr)
 assert "[DESTINATION_EXISTS]" in stderr
@@ -2397,6 +2655,7 @@ for stage in ("rename", "link"):
             raise OSError(number, secret)
 
         with ExitStack() as stack:
+            stack.enter_context(no_read_grant())
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
             owner, operation = (module, "rename_without_overwrite") if stage == "rename" else (module.os, "link")
@@ -2409,6 +2668,46 @@ for stage in ("rename", "link"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
         assert len(list(output.iterdir())) == (2 if stage == "rename" else 3)
+
+# Even a successful rename does not prove that the name still identifies
+# the copied bytes when read permissions are about to be granted.
+source, output, args, snapshots = guarded_case("published-name-replaced")
+final = output / source.name
+displaced = output / "unconfirmed"
+
+
+def substitute_final(*positional, **keywords):
+    original_rename(*positional, **keywords)
+    final.rename(displaced)
+    final.write_bytes(b"replacement user media")
+    snapshots.append((final, final.read_bytes(), final.stat()))
+
+
+with patch.object(module, "rename_without_overwrite", side_effect=substitute_final) as renamed, no_read_grant():
+    status, stdout, stderr = publish_result(args)
+renamed.assert_called_once()
+assert status == 65 and not stdout and "[PUB_UNCERTAIN]" in stderr and "stage=confirmation" in stderr
+assert displaced.read_bytes() == snapshots[0][1] and stat.S_IMODE(displaced.stat().st_mode) == 0o600
+assert final.read_bytes() == b"replacement user media"
+unchanged(snapshots)
+
+source, output, args, snapshots = guarded_case("replaced-during-grant")
+final = output / source.name
+
+
+def replace_during_grant(descriptor, mode):
+    final.rename(output / "original")
+    final.write_bytes(b"other media")
+    final.chmod(0o600)
+    real_fchmod(descriptor, mode)
+
+
+with patch.object(os, "fchmod", side_effect=replace_during_grant) as replaced:
+    status, stdout, stderr = publish_result(args)
+replaced.assert_called_once()
+assert status == 65 and not stdout and "[PUB_UNCERTAIN]" in stderr and "stage=confirmation" in stderr
+assert final.read_bytes() == b"other media" and stat.S_IMODE(final.stat().st_mode) == 0o600
+unchanged(snapshots)
 
 # A reconnect may expose a different directory at the same path. The pinned
 # original descriptor never authorizes writing into that replacement.
@@ -2425,10 +2724,11 @@ for stage in ("sync", "rename"):
         return result
 
     owner, operation = (module.os, "fsync") if stage == "sync" else (module, "rename_without_overwrite")
-    with patch.object(owner, operation, replace_directory):
+    with patch.object(owner, operation, replace_directory), no_read_grant():
         status, stdout, stderr = publish_result(args)
     assert status == 65 and not stdout, (stage, status, stderr)
     assert (output / source.name).read_bytes() == b"replacement directory user media"
+    assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o600
     assert list(output.iterdir()) == [output / source.name]
     unchanged([snapshots[0], (previous_output / snapshots[1][0].name, *snapshots[1][1:])])
     assert (previous_output / source.name).exists() == (stage == "rename")
@@ -3643,11 +3943,11 @@ import copy
 import ctypes
 import errno
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -3772,10 +4072,10 @@ def plan(name, request='same-request'):
                               output_dir=str(output), final_output_dir=str(output),
                               final_output_identity=f'{identity[0]}:{identity[1]}',
                               url_file=str(url), mode='audio', hls=False)
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
+    with tempfile.TemporaryFile() as captured, contextlib.redirect_stdout(captured):
         module.resource_plan(args)
-    return args, captured.getvalue()
+        captured.seek(0)
+        return args, captured.read().decode('ascii')
 
 def action(args, name):
     return module.resource_state(argparse.Namespace(state=args.state, registry=str(registry), action=name))
@@ -3936,7 +4236,8 @@ with patch.object(module, 'directory_incarnation', side_effect=lambda *args: cop
         assert (after.st_dev, after.st_ino) == identity, 'old inode lost its FD anchor'
         assert (output.stat().st_dev, output.stat().st_ino) != identity
         barrier.append((descriptor, identity))
-        return real_snapshot(state)
+        with patch.object(module.os, 'listdir', side_effect=AssertionError('listed before authenticating the destination')):
+            return real_snapshot(state)
 
     with patch.object(module, 'directory_descriptor', tracked_descriptor), \
             patch.object(module, 'resource_snapshot', replaced_snapshot):
@@ -3945,6 +4246,42 @@ with patch.object(module, 'directory_incarnation', side_effect=lambda *args: cop
     assert pinned_record.read_bytes() == pinned_bytes
     assert (output / 'pin-barrier.webm.part').read_bytes() == b'foreign replacement must remain untouched'
     assert not list(registry.glob('resources-*/' + module.resource_record_name(json.loads(Path(replaced.state).read_text()))))
+
+# Replace the visible path just after the snapshot observes the directory.
+# Neither listing a different generation nor returning a stale inventory is safe.
+snapshot_dir = root / 'snapshot'
+snapshot_dir.mkdir(mode=0o700)
+original = snapshot_dir.stat()
+expected = (original.st_dev, original.st_ino)
+switched = []
+real_listdir = os.listdir
+
+def switch_after_stat(descriptor):
+    observed = real_fstat(descriptor)
+    if not switched and (observed.st_dev, observed.st_ino) == expected:
+        snapshot_dir.rename(root / 'snapshot-moved')
+        snapshot_dir.mkdir(mode=0o700)
+        (snapshot_dir / 'film.webm.part').write_bytes(b'unrelated generation')
+        switched.append(descriptor)
+    elif switched and (observed.st_dev, observed.st_ino) != expected:
+        pinned = real_fstat(switched[0])
+        assert (pinned.st_dev, pinned.st_ino) == expected, 'snapshot lost its original descriptor'
+    return observed
+
+def list_authenticated(descriptor):
+    metadata = real_fstat(descriptor)
+    assert (metadata.st_dev, metadata.st_ino) == expected, 'snapshot listed the replacement'
+    return real_listdir(descriptor)
+
+with patch.object(module.os, 'fstat', switch_after_stat), patch.object(module.os, 'listdir', list_authenticated):
+    try:
+        module.resource_snapshot({'final': str(snapshot_dir), 'identity': list(expected), 'family': 'film'})
+    except module.PlanError as error:
+        assert type(error) is module.PlanError and str(error) == 'resource destination identity changed'
+    else:
+        raise AssertionError('snapshot accepted a changed destination')
+assert len(switched) == 1, 'snapshot replacement not reached'
+assert (snapshot_dir / 'film.webm.part').read_bytes() == b'unrelated generation'
 
 print('Incarnation provider, conservative fallback, independent checkpoints and authenticated legacy resume passed.')
 PY_DIRECTORY_INCARNATION
@@ -3957,7 +4294,6 @@ import argparse
 import contextlib
 import copy
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -4002,6 +4338,8 @@ PRIVATE_ARIA2_HELPER={shlex.quote(str(project / 'private-aria2-plan.py'))}
 PRIVATE_ARIA2_METADATA={shlex.quote(str(root / 'private'))}
 PRIVATE_ARIA2_PLAN="${{PRIVATE_ARIA2_METADATA}}/plan.json"
 YTDLP_BATCH_FILE_TMP="${{PRIVATE_ARIA2_METADATA}}/request"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${{YTDLP_BATCH_FILE_TMP%/*}}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${{YTDLP_BATCH_FILE_TMP}}" regular-file
 OUTPUT_DIR={shlex.quote(str(output))}
 FINAL_OUTPUT_DIR=${{OUTPUT_DIR}}
 FINAL_OUTPUT_IDENTITY={shlex.quote(f'{identity.st_dev}:{identity.st_ino}')}
@@ -4019,7 +4357,9 @@ acquire_output_lock "${{OUTPUT_DIR}}"
 acquire_resource_reservations
 printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
 ''')
-    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30)
+    environment = dict(os.environ, PYTHONIOENCODING='cp037' if label == 'live' else 'utf-8')
+    result = subprocess.run(['bash', str(engine)], capture_output=True, check=True, timeout=30,
+                            env=environment)
     downloads = plan['requested_downloads']
     assert isinstance(downloads, list) and len(downloads) == 1
     planned = downloads[0]['filename']
@@ -4039,10 +4379,11 @@ printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
             'av', 'mp4', 'http', plan['url']), 'inherited format was lost during replay freezing'
         # Classification and component publication must agree with the same
         # effective selected format, not merely the requested_downloads delta.
-        capture = io.StringIO()
-        with contextlib.redirect_stdout(capture):
-            module.classify_plan(argparse.Namespace(plan=str(plan_file), allow_https_direct=True))
-        assert 'transport=direct' in capture.getvalue()
+        classified = subprocess.run([sys.executable, '-B', project / 'private-aria2-plan.py', 'classify',
+                                     '--plan', plan_file, '--allow-https-direct'], capture_output=True,
+                                    env=dict(os.environ, PYTHONIOENCODING='cp037'), timeout=10)
+        assert classified.returncode == 0 and classified.stderr == b'', classified.stderr
+        assert classified.stdout == b'transport=direct\ntransfer_count=1\n', 'classification protocol changed'
         ownership = root / 'private/resources.json'
         state_args = argparse.Namespace(state=str(ownership), registry=str(root / 'registry'), action='admit')
         module.resource_state(state_args)
@@ -4060,7 +4401,7 @@ printf '%s\\0' "${{YT_DLP_OPTIONS[@]}}"
                 state=str(candidate / 'resources.json'), url_file=str(candidate / 'request'),
                 output_dir=str(output), final_output_dir=str(output),
                 final_output_identity=f'{identity.st_dev}:{identity.st_ino}', mode='video', hls=False)
-            with contextlib.redirect_stdout(io.StringIO()):
+            with open(os.devnull, 'wb') as sink, contextlib.redirect_stdout(sink):
                 module.resource_plan(args)
             try:
                 module.resource_state(argparse.Namespace(state=args.state,
@@ -4191,6 +4532,8 @@ PRIVATE_ARIA2_HELPER={shlex.quote(str(shim))}
 PRIVATE_ARIA2_METADATA={shlex.quote(str(case / 'private'))}
 PRIVATE_ARIA2_PLAN="${{PRIVATE_ARIA2_METADATA}}/plan.json"
 YTDLP_BATCH_FILE_TMP="${{PRIVATE_ARIA2_METADATA}}/request"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${{YTDLP_BATCH_FILE_TMP%/*}}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${{YTDLP_BATCH_FILE_TMP}}" regular-file
 OUTPUT_DIR={shlex.quote(str(output))}
 FINAL_OUTPUT_DIR=${{OUTPUT_DIR}}
 FINAL_OUTPUT_IDENTITY=$(stat -c '%d:%i' -- "${{OUTPUT_DIR}}")
@@ -4332,7 +4675,9 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('resources', sys.argv[1])
@@ -4368,12 +4713,13 @@ def plan(name, request='one', directory=output, formats=None, mode='video', *,
     args = argparse.Namespace(output_dir=str(directory), final_output_dir=str(final),
         final_output_identity=f'{info.st_dev}:{info.st_ino}', plan=str(source),
         state=str(private / 'resources.json'), url_file=str(url), mode=mode, hls=False)
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
+    with tempfile.TemporaryFile() as captured, contextlib.redirect_stdout(captured):
         module.resource_plan(args)
+        captured.seek(0)
+        records = captured.read().decode('ascii')
     frozen = json.loads((private / 'transfer-plan.json').read_text())
     assert 'webpage_url' not in frozen, 'replay can reextract outside its plan'
-    return args, [line.split() for line in captured.getvalue().splitlines()]
+    return args, [line.split() for line in records.splitlines()]
 
 def acquire(keys):
     opened = []
@@ -4485,12 +4831,47 @@ staging = local / '.unicode-components'
 staging.mkdir(mode=0o700)
 components = [local / 'ARTE français 日本語.fVOF-audio_0-français.mp4',
               local / 'ARTE français 日本語.fＡudio:日本語.mp4']
-with contextlib.redirect_stdout(io.StringIO()):
-    assert module.build_plan(argparse.Namespace(plan=literal.plan, output_dir=str(local),
-        staging_dir=str(staging), private_dir=str(private), aria2_input=str(private / 'input'),
-        manifest=str(private / 'manifest.json'), allow_https_direct=False,
-        final_output_dir=str(shared), final_output_identity=literal.final_output_identity,
-        final_extension='mkv')) == 0
+build_args = argparse.Namespace(plan=literal.plan, output_dir=str(local),
+    staging_dir=str(staging), private_dir=str(private), aria2_input=str(private / 'input'),
+    manifest=str(private / 'manifest.json'), allow_https_direct=False,
+    final_output_dir=str(shared), final_output_identity=literal.final_output_identity,
+    final_extension='mkv')
+
+
+def refuse_lookup_failure(target, operation, *operands):
+    failure = OSError(errno.EIO, 'synthetic directory entry inspection failure')
+
+    def intercept(original):
+        def inspect(path, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)) == target:
+                raise failure
+            return original(path, *args, **kwargs)
+        return inspect
+
+    with patch.object(os, 'stat', intercept(os.stat)), patch.object(os, 'lstat', intercept(os.lstat)):
+        try:
+            operation(*operands)
+        except OSError as exc:
+            if exc is not failure:
+                raise
+        else:
+            raise AssertionError(f'{operation.__name__} ignored failed lookup of {target.name}')
+
+
+record = private / 'untrusted.json'
+record.write_bytes(b'preserve this record')
+record.chmod(0o644)
+before_record = record.lstat()
+refuse_lookup_failure(record, module.replace_private_json, record, {})
+assert os.path.samestat(record.lstat(), before_record) and record.read_bytes() == b'preserve this record'
+for entry in (components[-1], private / 'input', private / 'manifest.json'):
+    refuse_lookup_failure(entry, module.build_plan, build_args)
+    assert {'input', 'manifest.json'}.isdisjoint(os.listdir(private))
+refuse_lookup_failure(components[-1], module.native_final_template, literal)
+with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
+    assert module.build_plan(build_args) == 0
+    receipt.seek(0)
+    assert receipt.buffer.read() == b'transfer_count=2\n', 'build summary bytes'
 manifest = json.loads((private / 'manifest.json').read_text())
 assert [item['destination'] for item in manifest['items']] == [str(path) for path in components], 'component ID was normalized or case-folded'
 replay = json.loads((private / 'transfer-plan.json').read_text())
@@ -4498,8 +4879,13 @@ assert [item['format_id'] for item in replay['formats']] == identifiers
 component_payloads = [b'audio fixture', b'video fixture']
 for index, payload in enumerate(component_payloads):
     (staging / f'item-{index:03d}.download').write_bytes(payload)
-with contextlib.redirect_stdout(io.StringIO()):
-    assert module.commit_plan(argparse.Namespace(manifest=str(private / 'manifest.json'))) == 0
+commit_args = argparse.Namespace(manifest=str(private / 'manifest.json'))
+with patch.object(module, 'publish_without_overwrite', side_effect=AssertionError('premature publication')):
+    refuse_lookup_failure(components[-1], module.commit_plan, commit_args)
+with tempfile.TemporaryFile('w+', encoding='cp037') as receipt, contextlib.redirect_stdout(receipt):
+    assert module.commit_plan(commit_args) == 0
+    receipt.seek(0)
+    assert receipt.buffer.read() == b'published_count=2\n', 'commit summary bytes'
 assert [path.read_bytes() for path in components] == component_payloads
 assert not list(staging.iterdir()) and not list(shared.iterdir())
 
@@ -4508,10 +4894,12 @@ def file_snapshot(path):
     return path.read_bytes(), (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 def publish(arguments):
-    stdout, stderr = io.StringIO(), io.StringIO()
-    with patch.object(sys, 'argv', arguments), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+    stderr = io.StringIO()
+    with tempfile.TemporaryFile('w+', encoding='utf-8') as stdout, patch.object(sys, 'argv', arguments), \
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         status = module.main()
-    return status, stdout.getvalue(), stderr.getvalue()
+        stdout.seek(0)
+        return status, stdout.buffer.read(), stderr.getvalue()
 
 assembled = local / 'ARTE français 日本語.mkv'
 assembled.write_bytes(b'assembled fixture\n' + b'|'.join(path.read_bytes() for path in components))
@@ -4523,9 +4911,11 @@ info = assembled.stat()
 publish_arguments = [sys.argv[1], 'publish-media', '--source', str(assembled),
     '--source-identity', f'{info.st_dev}:{info.st_ino}', '--output-dir', str(shared),
     '--output-identity', literal.final_output_identity]
-status, stdout, stderr = publish(publish_arguments)
 final_media = shared / 'ARTE français 日本語.mkv'
-assert status == 0 and stdout == str(final_media) + '\n', (status, stdout, stderr)
+result = subprocess.run([sys.executable, '-B', *publish_arguments], timeout=10,
+                        capture_output=True, env=dict(os.environ, PYTHONIOENCODING='ascii:ignore'))
+assert result.returncode == 0 and result.stderr == b'', (result.returncode, result.stderr)
+assert result.stdout == os.fsencode(final_media) + b'\n', 'publication lost filesystem bytes'
 assert final_media.read_bytes() == source_before[0]
 assert file_snapshot(assembled) == source_before and file_snapshot(witness) == witness_before
 final_before = file_snapshot(final_media)
@@ -4537,6 +4927,20 @@ assert file_snapshot(final_media) == final_before, 'Unicode collision replaced t
 assert file_snapshot(assembled) == source_before and file_snapshot(witness) == witness_before
 assert set(shared.iterdir()) == {final_media, witness}
 assert [path.read_bytes() for path in components] == component_payloads
+no_receipt = root / 'missing receipt'
+no_receipt.mkdir(mode=0o700)
+folder = no_receipt.stat()
+with open('/dev/full', 'wb', buffering=0) as sink:
+    failed = subprocess.run([sys.executable, '-B', *publish_arguments[:-4],
+                             '--output-dir', no_receipt, '--output-identity', f'{folder.st_dev}:{folder.st_ino}'],
+                            stdout=sink, stderr=subprocess.PIPE, timeout=10,
+                            env=dict(os.environ, PYTHONUNBUFFERED='0', PYTHONIOENCODING='utf-8'))
+assert failed.returncode == 70 and b'[PUB_UNCERTAIN]' in failed.stderr, (failed.returncode, failed.stderr)
+assert b'stage=result-record' in failed.stderr and b'errno=28' in failed.stderr
+assert b'A destination result may already exist' in failed.stderr and os.fsencode(assembled.name) not in failed.stderr
+assert list(no_receipt.iterdir()) == [no_receipt / assembled.name]
+assert (no_receipt / assembled.name).read_bytes() == source_before[0]
+assert file_snapshot(assembled) == source_before and file_snapshot(final_media) == final_before
 staging.rmdir()
 
 def check_component_budget(name_limit):
@@ -4581,9 +4985,17 @@ for processing_limit, final_limit in ((255, 254), (254, 255)):
 args, _ = plan('resume.mp4')
 part = output / 'resume.mp4.part'
 part.write_bytes(b'ambiguous legacy state')
-before = part.stat()
+# On relatime a stale access time exposes a read even within the same second.
+os.utime(part, ns=(0, part.stat().st_mtime_ns))
+before = part.lstat()
 rejected(module.DestinationExistsError, state, args, 'admit')
-assert part.read_bytes() == b'ambiguous legacy state' and part.stat() == before
+# Snapshot before our own read can update atime on a relatime mount.
+after = part.lstat()
+assert after == before, 'admission changed the unowned partial file metadata'
+assert (after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns) == (
+    before.st_atime_ns, before.st_mtime_ns, before.st_ctime_ns
+), 'admission changed the unowned partial file timestamps'
+assert part.read_bytes() == b'ambiguous legacy state', 'admission changed the unowned partial file contents'
 part.unlink()
 state(args, 'admit')
 part.write_bytes(b'owned partial transfer')
@@ -4675,18 +5087,21 @@ assert foreign.read_bytes() == b'preserve on interruption'
 foreign.unlink()
 
 # Successful preflight restores authority for a legitimate interrupted transfer.
-legitimate, _ = plan('legitimate-native.mp4')
+legitimate, _ = plan('legitimate-été.mp4')
 state(legitimate, 'admit')
-preflight = argparse.Namespace(plan=legitimate.plan, output_dir=str(output),
-    final_output_dir=str(output), final_output_identity=legitimate.final_output_identity,
-    mode='video', ownership=legitimate.state)
-with contextlib.redirect_stdout(io.StringIO()):
-    assert module.check_native_final(preflight) == 0
+command = [sys.executable, '-B', sys.argv[1], 'check-native-final', '--plan', legitimate.plan,
+           '--output-dir', str(output), '--final-output-dir', str(output),
+           '--final-output-identity', legitimate.final_output_identity, '--mode', 'video']
+for encoding, options in [('ascii:ignore', ['--ownership', legitimate.state]), ('utf-16', [])]:
+    result = subprocess.run([*command, *options], env=dict(os.environ, PYTHONIOENCODING=encoding),
+                            capture_output=True, timeout=10)
+    assert (result.returncode, result.stderr) == (0, b''), (encoding, result.returncode)
+    assert result.stdout == os.fsencode(output / 'legitimate-été.%(ext)s') + b'\n', encoding
 assert json.loads(Path(legitimate.state).read_text())['binding'] is not None
-partial = output / 'legitimate-native.mp4.part'
+partial = output / 'legitimate-été.mp4.part'
 partial.write_bytes(b'legitimate partial')
 state(legitimate, 'save')
-retry, _ = plan('legitimate-native.mp4')
+retry, _ = plan('legitimate-été.mp4')
 state(retry, 'admit')
 state(retry, 'save')
 assert partial.read_bytes() == b'legitimate partial'
@@ -4816,6 +5231,7 @@ assert not (private / 'input').exists() and not (private / 'manifest.json').exis
 witness.unlink()
 status, stdout, stderr = publish(build_arguments)
 assert status == 0, (status, stderr)
+assert stdout == b'transfer_count=1\n', 'unexpected build summary after collision'
 component = staging / 'item-000.download'
 component.write_bytes(b'completed synthetic component')
 component_before = file_snapshot(component)
@@ -4864,8 +5280,8 @@ import argparse
 import contextlib
 import copy
 import importlib.util
-import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -4885,7 +5301,7 @@ formats = [{'format_id': key, 'ext': 'mp4' if index == 0 else 'm4a',
             'protocol': 'm3u8_native', 'url': f'https://media.invalid/component-{index}?token=PRIVATE_ARTE_TOKEN'}
            for index, key in enumerate(ids)]
 binding = {
-    'version': 1, 'policy': 'arte-no-hearing-impaired-v1',
+    'version': 1, 'policy': 'ordinary-tracks-v2',
     'selection': {'version': 1, 'catalogue_id': 'a' * 64,
                   'audio': ['ja', 'fr', 'de'], 'subtitles': ['fr', 'fr-forced', 'de', 'de-forced'],
                   'default_audio': 'ja', 'default_subtitle': 'fr'},
@@ -4894,7 +5310,7 @@ binding = {
     'postprocess': {'container': 'mkv', 'video': 'copy', 'audio': 'copy', 'subtitle': 'srt'},
 }
 
-def plan(name, selection=binding):
+def plan(name, selection=binding, *, audio=False):
     global sequence
     sequence += 1
     private = root / f'arte-{sequence}'
@@ -4903,7 +5319,10 @@ def plan(name, selection=binding):
     payload = {'id': 'ring-fixture', 'extractor': 'ArteTV', 'extractor_key': 'ArteTV', 'is_live': False,
                'requested_formats': formats, 'webpage_url': 'https://www.arte.tv/fr/videos/example/',
                'requested_downloads': [{'filename': str(output / name)}]}
-    if selection is not None:
+    if audio:
+        payload.pop('requested_formats')
+        payload.update(formats[1], vcodec="none", arte_audio_selection=selection)
+    elif selection is not None:
         payload['arte_selection'] = selection
     source.write_text(json.dumps(payload), encoding='utf-8')
     source.chmod(0o600)
@@ -4912,14 +5331,14 @@ def plan(name, selection=binding):
     request.chmod(0o600)
     args = argparse.Namespace(output_dir=str(output), final_output_dir=str(output),
         final_output_identity=f'{identity.st_dev}:{identity.st_ino}', plan=str(source),
-        state=str(private / 'resources.json'), url_file=str(request), mode='video', hls=False)
-    with contextlib.redirect_stdout(io.StringIO()):
+        state=str(private / 'resources.json'), url_file=str(request), mode='audio' if audio else 'video', hls=False)
+    with open(os.devnull, 'wb') as sink, contextlib.redirect_stdout(sink):
         module.resource_plan(args)
     replay = json.loads((private / 'transfer-plan.json').read_text())
-    assert [item['format_id'] for item in replay['formats']] == ids
-    assert replay.get('arte_selection') == selection
+    assert [item['format_id'] for item in replay['formats']] == ([ids[1]] if audio else ids)
+    assert replay.get('arte_audio_selection' if audio else 'arte_selection') == selection
     state = json.loads(Path(args.state).read_text())
-    expected_name = Path(name).stem + ('.tracks.mkv' if selection is not None else '.mkv')
+    expected_name = name if audio else Path(name).stem + ('.tracks.mkv' if selection is not None else '.mkv')
     assert state['final_name'] == expected_name
     return args
 
@@ -5015,13 +5434,45 @@ assert snapshot(late_subtitle) == before
 state(late, 'save')
 refused(plan('Late été.mkv'), late_subtitle)
 
+# A resumed audio input can change while the final output is still absent.
+voice = {'policy': 'ordinary-tracks-v2', 'source_identity': 'ordinary'}
+current = plan('Voice.m4a', voice, audio=True)
+state(current, 'admit')
+partial = output / 'Voice.m4a.part'
+partial.write_bytes(b'ordinary audio')
+state(current, 'save')
+refused(plan('Voice.m4a', {**voice, 'source_identity': 'other'}, audio=True), partial)
+current = plan('Voice.m4a', voice, audio=True)
+state(current, 'admit')
+replacement = root / 'replacement'
+replacement.write_bytes(b'foreign audio')
+replacement.replace(partial)
+before = snapshot(partial)
+try:
+    module.check_native_final(argparse.Namespace(
+        plan=current.plan, output_dir=str(output), final_output_dir=str(output),
+        final_output_identity=current.final_output_identity, mode='audio', ownership=current.state))
+except module.DestinationExistsError as exc:
+    assert 'Resource family changed after admission' in str(exc)
+else:
+    raise AssertionError('late audio replacement reached native yt-dlp')
+assert json.loads(Path(current.state).read_bytes())['binding'] is None
+state(current, 'save')
+assert snapshot(partial) == before
+refused(plan('Voice.m4a', voice, audio=True), partial)
+
 source = Path(owner.plan)
 result = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],
-                        capture_output=True, text=True, check=False)
+                        capture_output=True, check=False, timeout=10)
 assert result.returncode == 0, result.stderr
-assert result.stdout == 'YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n'
-assert 'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
-assert 'https://' not in result.stdout + result.stderr
+assert result.stdout == ('YTDLP_PLAN_V2|4|' + '|'.join(ids) + '\n').encode('utf-8')
+assert b'PRIVATE_ARTE_TOKEN' not in result.stdout + result.stderr
+assert b'https://' not in result.stdout + result.stderr
+with open('/dev/full', 'wb', buffering=0) as sink:
+    failed = subprocess.run([sys.executable, '-I', '-B', str(helper), 'progress-plan', '--plan', str(source)],
+                            stdout=sink, stderr=subprocess.PIPE, timeout=10)
+assert failed.returncode == 70 and b'[IO_ERROR]' in failed.stderr and b'errno=28' in failed.stderr
+assert b'PRIVATE_ARTE_TOKEN' not in failed.stderr and b'https://' not in failed.stderr
 # The plan reader exposes the same controlled CLI refusal for syntactically
 # invalid JSON and for a document the interpreter cannot represent.
 json_command = [sys.executable, '-I', '-B', '-X', 'int_max_str_digits=640',
@@ -5076,6 +5527,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import tempfile
 from unittest.mock import patch
 
 helper, root = map(Path, sys.argv[1:])
@@ -5101,15 +5553,27 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     manifest.chmod(0o600)
     if not number:
         original_manifest = manifest.read_text()
-        wrong_version = json.loads(original_manifest)
-        wrong_version['version'] = 2.0
-        manifest.write_text(json.dumps(wrong_version))
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
-                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            status = module.main()
-        if status != 65 or stdout.getvalue() or destination.exists() or not source.exists():
-            raise AssertionError('invalid transfer manifest version published a component')
+        invalid = [('version', 2.0, 'unsupported transfer manifest version')]
+        for field in ('output_dir', 'staging_dir'):
+            for suffix in ('\x00', '\ud800'):
+                invalid.append((field, str(output) + '/PRIVATE_MARKER' + suffix,
+                                'invalid transfer manifest directory'))
+        for field, value, reason in invalid:
+            changed = json.loads(original_manifest)
+            changed[field] = value
+            manifest.write_text(json.dumps(changed))
+            stderr = io.StringIO()
+            with tempfile.TemporaryFile() as stdout, \
+                    patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = module.main()
+                stdout.seek(0)
+                if status != 65 or stdout.read() or f'[PLAN_INVALID] {reason}' not in stderr.getvalue():
+                    raise AssertionError(f'wrong refusal for manifest {field}')
+            if ('PRIVATE_MARKER' in stderr.getvalue() or os.path.lexists(destination) or source.is_symlink()
+                    or source.read_bytes() != b'synthetic committed component\n'
+                    or (source.stat().st_dev, source.stat().st_ino) != identity):
+                raise AssertionError(f'invalid manifest {field} leaked data or changed a component')
         manifest.write_text(original_manifest)
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
@@ -5121,16 +5585,19 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             os.kill(os.getpid(), number)
         return original(sig, handler)
 
-    stdout, stderr = io.StringIO(), io.StringIO()
-    with patch.object(module.signal, 'signal', side_effect=restore), \
+    stderr = io.StringIO()
+    with tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
+            patch.object(module.signal, 'signal', side_effect=restore), \
             patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         status = module.main()
+        stdout.seek(0)
+        summary = stdout.buffer.read()
     expected = 128 + number if number else 0
     if status != expected:
         raise AssertionError(f'late signal {number} returned {status}, expected {expected}: {stderr.getvalue()}')
-    if stdout.getvalue() != ('' if number else 'published_count=1\n'):
-        raise AssertionError('late interrupted commit emitted a success record')
+    if summary != (b'' if number else b'published_count=1\n'):
+        raise AssertionError('unexpected commit summary for late signal case')
     if destination.read_bytes() != b'synthetic committed component\n' or source.exists():
         raise AssertionError('late cancellation rolled back committed content')
     if (destination.stat().st_dev, destination.stat().st_ino) != identity:

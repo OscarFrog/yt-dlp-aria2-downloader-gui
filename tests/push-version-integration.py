@@ -392,17 +392,23 @@ class PushAttestationTests(unittest.TestCase):
         self.assert_refusal()
 
     def test_audit_action_requires_its_own_branch_destination_and_hook(self):
-        action = "attest-test-audit"
-        branch = "audit/tests-apres-fusion"
+        self.assert_audit_route("attest-test-audit", "audit/tests-apres-fusion",
+                                "attest-production-audit", "audit/fonctions-production")
+
+    def test_production_action_requires_its_own_branch_destination_and_hook(self):
+        self.assert_audit_route("attest-production-audit", "audit/fonctions-production",
+                                "attest-test-audit", "audit/tests-apres-fusion")
+
+    def assert_audit_route(self, action, branch, sibling_action, sibling_branch):
         mismatch = b"Error: Candidate checkout or branch does not match the assigned push.\n"
-        for other in (self.branch, "fix/test-oracle-verdicts", "main"):
+        for other in (self.branch, "fix/test-oracle-verdicts", "main", sibling_branch):
             with self.subTest(branch=other):
                 if other != self.branch:
                     self.git("switch", "-c", other)
                 self.assert_refusal(action=action, reason=mismatch)
         self.git("switch", "-c", branch)
         self.assert_receipt(action=action, branch=branch)
-        for other_action in ("attest-push", "attest-test-oracles"):
+        for other_action in ("attest-push", "attest-test-oracles", sibling_action):
             self.assert_refusal(action=other_action, reason=mismatch)
         self.assert_refusal(self.sentinel, action=action, reason=b"Usage:", status=2)
         self.git("remote", "set-url", "origin", self.other)

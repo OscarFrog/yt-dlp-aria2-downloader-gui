@@ -1851,7 +1851,7 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
         self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["10"])
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
-            "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4",
+            "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4",
         ])
         self.assertEqual(job.count("./tests/run-all.sh"), 1)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1871,7 +1871,7 @@ exit "${CHECK_VALIDATION_STATUS}"
                 with self.subTest(status=status, expired=expired):
                     # Compress only the aggregate deadline; execute GNU timeout
                     # with the real TERM/KILL policy and command status handling.
-                    command = commands[0].replace(" 7m ", " 0.05s ") if expired else commands[0]
+                    command = commands[0].replace(" 8m ", " 0.05s ") if expired else commands[0]
                     result = subprocess.run(["bash", "-c", command], cwd=root,
                                             env=dict(os.environ, CHECK_EXPIRED=str(int(expired)),
                                                      CHECK_VALIDATION_STATUS=str(status)),
@@ -3389,7 +3389,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         self.assertEqual(reader.logs, {})
                         reader.close()
                         self.assertEqual(len(attempts), 2)
-                    self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
+                    self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
                     for handle in owned:
                         with self.assertRaises(OSError) as released:
                             os.fstat(handle)
@@ -3431,7 +3431,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         helper.observe(str(diagnostics))
                 self.assertIs(failure.exception, first)
                 self.assertEqual(sorted(attempts), sorted(owned))
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
                 for handle in owned:
                     with self.assertRaises(OSError) as released:
                         os.fstat(handle)
@@ -3468,7 +3468,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 self.assertIs(failure.exception, first)
                 self.assertEqual(set(owned.values()), {str(diagnostics), str(logs)})
                 self.assertEqual(sorted(attempts), sorted(owned))
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
                 link.assert_called_once()
                 self.assertFalse((diagnostics / "logs.json").exists())
                 for handle in owned:
@@ -3530,7 +3530,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError) as failure:
                         reader.attach()
                 self.assertIs(failure.exception, first)
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."])
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EIO})."])
                 self.assertEqual(len(attempts), 1)
                 with self.assertRaises(OSError) as released:
                     os.fstat(attempts[0])
@@ -3766,6 +3766,16 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual(len(rows), 2)
             self.assertTrue(rows[-1]["expired"])
+            # The observer must outlive FULL and its KILL grace, even when
+            # the last suite never produces a completion event.
+            output = io.StringIO()
+            with patch.object(helper.time, "monotonic", side_effect=[0, 490, 490, 509, 509, 510]), \
+                    patch.object(helper.time, "sleep"), contextlib.redirect_stdout(output):
+                self.assertEqual(helper.observe(str(diagnostics)), 70)
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual([(row["elapsed_seconds"], row["expired"]) for row in rows],
+                             [(490, False), (509, False), (510, True)])
+            self.assertEqual(helper.MAX_SAMPLES, 511)
             with patch.object(helper.os, "open", side_effect=PermissionError(13, "secret-token")):
                 self.assertEqual(helper.counter("/proc/stat"), {"error": "PermissionError", "errno": 13})
 
@@ -3887,8 +3897,9 @@ run_integration_suites() { run_static_validation; }
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
         script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
-        command = "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4"
+        command = "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
+        self.assertEqual(script.count("./tests/run-all.sh"), 1)
         fixture = r'''
 umask "${CHECK_INCOMING_UMASK}"
 TMPDIR="${RUNNER_TEMP}"
@@ -3904,7 +3915,7 @@ python3() {
     command python3 "$@"
 }
 timeout() {
-    [[ "$*" == '--signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4' ]] || return 98
+    [[ "$*" == '--signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4' ]] || return 98
     # Exercise the EXIT path before normal collection or log handoff.
     if [[ ${CHECK_COMMAND_STATUS} == 27 ]]; then exit 27; fi
     shift 3
@@ -4539,6 +4550,7 @@ class ContractRegisterTests(unittest.TestCase):
     def test_malformed_operands_are_refused_in_summary_and_detail(self):
         for operands, flow, reason in (('[42]', None, b"invalid source operands"),
                                        (42, None, b"invalid structured syntax"),
+                                       ('[]', '{"path":{"used":false,"used":true}}', b"duplicate key"),
                                        ('[]', '{"x":NaN}', b"invalid numeric value"),
                                        ('[]', '{"x":1e999}', b"invalid numeric value")):
             with contextlib.closing(sqlite3.connect(self.database)) as db:
@@ -4618,6 +4630,76 @@ class ReviewEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"^{reason}$"):
                     partition(selected, groups, pending)
 
+    def test_progress_separates_priority_history_and_unreconciled_fragments(self):
+        source = {"commit": "a" * 40, "tree": "b" * 40}
+        selection = dict(source, direct=["a", "b", "c", "d"], embedded=["e"])
+        rows = [dict(source, id=site, decision=decision, reference="proof", reference_id=site)
+                for site, decision in (("a", "local review"), ("b", "output scope limited"),
+                                       ("c", "historical continuity pending"), ("d", "priority"),
+                                       ("e", "not reconciled"))]
+        progress = self.reader.site_progress
+        report = progress(**selection, rows=iter(rows))
+        self.assertEqual(report["direct"], dict(total=4, reviewed=1, limited=1, continuity=1,
+                                                open=1, priority=1, unreconciled=0, remaining_local=3))
+        self.assertEqual(report["embedded"]["unreconciled"], 1)
+        self.assertEqual(report["all"]["total"], 5)
+        self.assertIsNone(report["all"]["remaining_local"])
+        rows[-1]["decision"] = "open"
+        summary = progress(**selection, rows=reversed(rows))["all"]
+        self.assertEqual((summary["open"], summary["priority"], summary["remaining_local"]), (2, 1, 4))
+
+        for change, reason in (({"id": "b"}, "repeated site"),
+                               ({"id": "z"}, "site selection mismatch"),
+                               ({"decision": "pass"}, "unknown site decision"),
+                               ({"reference_id": ""}, "missing evidence link"),
+                               ({"commit": "c" * 40}, "candidate mismatch"),
+                               ({"tree": "d" * 40}, "candidate mismatch")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                progress(**selection, rows=[{**rows[0], **change}, *rows[1:]])
+        with self.assertRaisesRegex(ValueError, "^empty or duplicate selection$"):
+            progress(**{**selection, "embedded": ["a"]}, rows=rows)
+        with self.assertRaisesRegex(ValueError, "^site selection mismatch$"):
+            progress(**selection, rows=rows[:-1])
+        with self.assertRaisesRegex(ValueError, "^invalid selection$"):
+            progress(**{**selection, "embedded": "e"}, rows=rows)
+        with self.assertRaisesRegex(ValueError, "^invalid candidate$"):
+            progress(**{**selection, "commit": "abc"}, rows=rows)
+
+    def test_owner_rows_keep_embedded_top_level_and_homonyms_distinct(self):
+        source = {"commit": HEAD, "tree": TREE}
+        unit = "host.sh@4:body.py"
+        records = {"declarations": [{"id": "f"}, {"id": "empty"}],
+                   "sites": [{"span": [1, 0, 1, 3], "owner": None},
+                             {"span": [2, 0, 2, 3], "owner": "f"}]}
+        direct = ["host.sh@1:0:1:3", "host.sh@2:0:2:3"]
+        embedded = [unit + "@1:0:1:3", unit + "@2:0:2:3"]
+        rows = [dict(source, id=site, decision=decision, reference="e", reference_id=site)
+                for site, decision in zip(direct + embedded, ("priority", "local review",
+                                          "not reconciled", "historical continuity pending"), strict=True)]
+        inputs = dict(source, direct=direct, embedded=embedded, rows=rows)
+        sources = [("direct", "host.sh", records), ("embedded", unit, records)]
+        report = self.reader.site_progress(**inputs, sources=iter(sources))
+        groups = report.pop("owners")
+        self.assertEqual(report, self.reader.site_progress(**inputs))
+        self.assertEqual([(g["source"], g["owner"], g["total"], g["remaining_local"]) for g in groups],
+                         [("host.sh", None, 1, 1), ("host.sh", "f", 1, 0), ("host.sh", "empty", 0, 0),
+                          (unit, None, 1, None), (unit, "f", 1, 1), (unit, "empty", 0, 0)])
+        self.assertEqual([groups[i][field] for i, field in enumerate(
+            ["priority", "reviewed", "total", "unreconciled", "continuity"])], [1, 1, 0, 1, 1])
+        first, second = records["sites"]
+        for damaged, reason in (
+                (sources[:1], "incomplete owner selection"),
+                (sources + sources[:1], "invalid or duplicate progress source"),
+                ([sources[0], ("direct", unit, records)], "unexpected or repeated owner site"),
+                ([sources[0], ("embedded", unit, dict(records, sites=[first, first]))],
+                 "unexpected or repeated owner site"),
+                ([sources[0], ("embedded", unit, dict(records, declarations=[{"id": "f"}] * 2))],
+                 "invalid or duplicate progress owner"),
+                ([sources[0], ("embedded", unit, dict(records, sites=[first, dict(second, owner="other")]))],
+                 "unknown progress owner")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                self.reader.site_progress(**inputs, sources=damaged)
+
     def test_plan_preserves_jobs_ties_and_better_original_schedule(self):
         plan = self.reader.plan_checks
         self.assertEqual(plan({"b": 1, "a": 1, "c": 3}, 2), (["c", "b", "a"], 4, 3))
@@ -4670,6 +4752,8 @@ class ReviewEvidenceTests(unittest.TestCase):
             (["Runner event: malformed"], "malformed runner event"),
             ([start, end, label + " (skipped: unavailable)", group], "invalid mock label"),
             ([start, label, group], "incomplete runner tasks"),
+            ([label, group, start, end], "runner event after mock replay"),
+            ([start, label, end, group], "runner event after mock replay"),
             ([start, start, end, label, group], "invalid task start"),
             ([start, end, end, label, group], "invalid task completion"),
             ([start, end[:-1] + "1", label, group], "invalid task completion"),
@@ -5123,6 +5207,42 @@ class BashSyntaxTests(unittest.TestCase):
                     self.assertEqual(str(caught.exception), reason)
             parser.assert_not_called()
 
+    def test_missing_word_parts_cannot_invent_a_literal_exit(self):
+        raw = b'exit"$suffix"\n'
+        start, middle, end = ({"Offset": n, "Line": 1, "Col": n + 1} for n in (0, 4, 13))
+        parts = [{"Type": "Lit", "Pos": start, "End": middle},
+                 {"Type": "DblQuoted", "Pos": middle, "End": end}]
+        word = {"Pos": start, "End": end, "Parts": parts}
+        command = {"Type": "CallExpr", "Pos": start, "End": end, "Args": [word]}
+        tree = {"Type": "File", "Stmts": [{"Cmd": command}]}
+        for altered, reason in ((parts, None), (parts[:1], "incomplete Bash word parts"),
+                                (parts[1:], "incomplete Bash word parts"),
+                                ([parts[0], *parts], "invalid Bash word part order or span")):
+            damaged = copy.deepcopy(tree)
+            damaged["Stmts"][0]["Cmd"]["Args"][0]["Parts"] = altered
+            with self.subTest(reason=reason), patch.object(self.backend, "parse_image", return_value=damaged) as injected:
+                if reason:
+                    with self.assertRaisesRegex(self.backend.BashScanError, f"^{reason}$"):
+                        self.backend.scan_bash(raw, 3)
+                else:
+                    records = self.backend.scan_bash(raw, 3)
+                    self.assertIsNone(records["sites"][0]["command"]["literal"])
+                    self.assertEqual(records["exits"], [])
+                injected.assert_called_once_with(raw, 3)
+
+    def test_parser_survives_closed_standard_input(self):
+        source = self.root / "closed.sh"
+        source.write_bytes(b"echo ok\n")
+        # Close only the fixture child's stream, before opening the pinned parser.
+        close = "import os,sys; os.close(0); os.execv(sys.executable,[sys.executable,'-IB',*sys.argv[1:]])"
+        result = subprocess.run([sys.executable, "-IB", "-c", close,
+                                 str(PROJECT / "scripts/review-contracts.py"), "scan", "--details",
+                                 "--shfmt", str(self.cached_parser()), "--", source.name],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15, cwd=self.root)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        site, = json.loads(result.stdout)["files"][source.name]["records"]["sites"]
+        self.assertEqual(site["command"]["literal"], "echo")
+
     def test_pinned_parser_bounds_collect_the_child_and_preserve_the_callers_descriptor(self):
         parser = self.cached_parser()
         pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
@@ -5472,6 +5592,28 @@ class IncrementalSyntaxTests(unittest.TestCase):
                 digest = hashlib.sha256(data).hexdigest()
                 self.index_command("index", "--notes", str(ledger), digest, error=error)
 
+    def test_python_lookup_preserves_spelling_and_matches_normalized_identifiers(self):
+        """Check name and attribute pointers independently of the emitted label set."""
+        path = self.root / "aliases.py"
+        path.write_text("def Kelvin(): pass\nKelvin(); obj.Kelvin(); Ⅳ.Kelvin()\n"
+                        "Kelvin(); kelvin()\n", encoding="utf-8")
+        scan = self.scan(self.root, path.name)
+        self.baseline.write_bytes(json.dumps(scan).encode("ascii"))
+        image = self.index_command("index")
+        index = self.root / "map"
+        index.write_bytes(image)
+        expected = {"Kelvin": [0, 1, 2, 3], "Kelvin": [0, 1, 2],
+                    "obj.Kelvin": [1], "IV.Kelvin": [2], "kelvin": [4]}
+        report = json.loads(self.index_command(
+            "lookup", "--index", str(index), "--sha256", hashlib.sha256(image).hexdigest(),
+            "--", *expected,
+        ))
+        for label, ordinals in expected.items():
+            with self.subTest(label=label):
+                refs = report["matches"][label].get("possible_target", [])
+                self.assertCountEqual([report["references"][str(i)] for i in refs],
+                                      [[0, "sites", n, 2 if n < 3 else 3] for n in ordinals])
+
     def test_index_keeps_python_dynamic_boundaries_with_the_lexical_caller(self):
         """An indirect invocation and the lookup that supplies it belong to the method."""
         path = self.root / "dispatch.py"
@@ -5502,6 +5644,37 @@ class IncrementalSyntaxTests(unittest.TestCase):
         reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reader)
         return reader
+
+    def test_no_success_on_incomplete_or_missing_output(self):
+        reader = self.load_reader()
+        inventory = self.root / "inventory"
+        inventory.write_bytes(b"probe.py\n")
+        args = ["selection", "--inventory", str(inventory), "--inventory-sha256",
+                hashlib.sha256(inventory.read_bytes()).hexdigest()]
+        with contextlib.redirect_stdout(None), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(reader.main(args), 65)
+        self.assertEqual(err.getvalue(), "Error: missing report output.\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(None):
+            self.assertEqual(reader.main([*args[:-1], "0" * 64]), 65)
+        self.assertEqual(out.getvalue(), "")
+        for binary in (False, True):
+            for step in ("write", "flush"):
+                with self.subTest(binary=binary, step=step), patch.object(sys, "stdout") as stream:
+                    stream.isatty.return_value = False
+                    sink = stream.buffer if binary else stream
+                    sink.write.side_effect = len if step == "flush" else lambda data: len(data) - 1
+                    sink.flush.side_effect = OSError(errno.ENOSPC, "synthetic output failure")
+                    with patch.object(reader, "build_index", return_value=b"synthetic index") as build, \
+                            contextlib.redirect_stderr(io.StringIO()) as err:
+                        index = ["index", "--baseline", "unused", "--baseline-sha256", "0" * 64,
+                                 "--commit", HEAD, "--tree", TREE]
+                        self.assertEqual(reader.main(index if binary else args), 65)
+                    self.assertEqual(build.call_count, int(binary))
+                    sink.write.assert_called_once()
+                    self.assertEqual(sink.flush.call_count, int(step == "flush"))
+                    reason = ("cannot read or export contract inventory" if step == "flush" else
+                              "incomplete index output" if binary else "incomplete report output")
+                    self.assertEqual(err.getvalue(), f"Error: {reason}.\n")
 
     def test_index_build_refuses_lost_or_aliased_site_lookups(self):
         """A missing duplicate must fail even when both calls occupy the same source line."""
@@ -5561,11 +5734,22 @@ class IncrementalSyntaxTests(unittest.TestCase):
         for spelling, expected in (
                 ("module::checked::<Row>", "checked"),
                 ("confirm_leaf_member::<()>", "confirm_leaf_member"),
+                ("Option::<u8>::map::<u16, _>", "map"),
+                ("Option::<Vec<u8>>::map::<Vec<u16>, _>", "map"),
+                ("Type::<A>::convert::<fn(u8) -> std::option::Option<u8>>", "convert"),
+                ("H::<u8>::été::<u8>", "été"),
                 ("Vec::<T>::new", "new")):
+            with self.subTest(spelling=spelling):
+                raw = spelling.encode("utf-8")
+                site = {"callee": [1, 0, 1, len(raw)]}
+                self.assertEqual(reader.index_labels("rust", [raw], site),
+                                 {spelling, expected, "@indirect"})
+        for spelling in ("Type::<A>::f::<{ 8 >> 1 }>", "f::<T /* > */>", "f::<m::C::<'<'>>",
+                         "Option::<u8>::map::/* explicit parameters */<u16, _>"):
             with self.subTest(spelling=spelling):
                 site = {"callee": [1, 0, 1, len(spelling)]}
                 self.assertEqual(reader.index_labels("rust", [spelling.encode("ascii")], site),
-                                 {spelling, expected, "@indirect"})
+                                 {spelling, "@indirect"})
 
     def test_reader_change_reopens_index_without_reparsing_sources(self):
         """A reader-only edit must invalidate pointers while preserving the original scan."""
@@ -5879,6 +6063,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         (self.root / "sample.py").write_bytes(b"f(x,y)\ng(z)\n")
         scan = self.scan(self.root, "sample.py")
         for field, reason in (
+                ("duplicate", b"duplicate syntax call span"),
                 ("callee", b"callee outside syntax call"),
                 ("order", b"invalid syntax operand order or range"),
                 ("extent", b"invalid syntax operand order or range"),
@@ -5887,7 +6072,9 @@ class IncrementalSyntaxTests(unittest.TestCase):
                 damaged = copy.deepcopy(scan)
                 row = damaged["files"]["sample.py"]
                 first, second = row["records"]["sites"]
-                if field == "callee":
+                if field == "duplicate":
+                    row["records"]["sites"][1] = copy.deepcopy(first)
+                elif field == "callee":
                     first["callee"] = second["callee"]
                 elif field == "order":
                     first["operands"].reverse()
@@ -5997,6 +6184,7 @@ class RustSyntaxTests(unittest.TestCase):
         complete = header + row + end
         cases = (
             ("valid", complete, 0, None),
+            ("parameter-over-name", complete.replace("4:6", "3:4"), 0, "invalid Rust parameter order"),
             ("empty", "", 0, "Rust parser failed or produced an invalid report size"),
             ("stale", complete.replace("{nonce}", "old"), 0, "Rust syntax report source or request mismatch"),
             ("wrong-source", complete.replace("{ino}", "0"), 0, "Rust syntax report source or request mismatch"),
@@ -6046,6 +6234,20 @@ class RustSyntaxTests(unittest.TestCase):
         spec.loader.exec_module(reader)
         return reader
 
+    def test_duplicate_rust_site_does_not_replace_a_call_with_the_same_start(self):
+        backend = self.review_module("review-rust")
+        source = b"f()()"
+        outer = "C\t-\tCall\t0:5\t0:3\t-\t"
+        inner = "C\t-\tCall\t0:3\t0:1\t-\t"
+        with patch.object(backend, "read_report", return_value=[outer, inner]) as reader:
+            sites = backend.scan_rust(source, -1)["sites"]
+            self.assertEqual([s["span"] for s in sites], [[1, 0, 1, 5], [1, 0, 1, 3]])
+            reader.assert_called_once_with(source, -1)
+        with patch.object(backend, "read_report", return_value=[outer, outer]) as reader:
+            with self.assertRaisesRegex(ValueError, "^duplicate Rust call span$"):
+                backend.scan_rust(source, -1)
+            reader.assert_called_once_with(source, -1)
+
     def test_receiver_must_precede_the_method_in_both_protocols(self):
         """Use x.f() with a real, overlapping or trailing receiver."""
         backend = self.review_module("review-rust")
@@ -6069,6 +6271,18 @@ class RustSyntaxTests(unittest.TestCase):
                         reader.validate_call_ranges("rust", site)
                 else:
                     reader.validate_call_ranges("rust", site)
+
+    def test_rust_parameter_coordinates_include_delimiters_and_utf8_columns(self):
+        reader = self.review_module("review-contracts")
+        entry = dict(kind="Method", span=[1, 0, 3, 5], parameters="(\n    é: T)",
+                     parameter_span=[1, 4, 2, 10])
+        reader.validate_rust_parameters(entry)
+        reader.validate_rust_parameters(dict(entry, kind="Closure", parameters="||", parameter_span=[1, 0, 1, 2]))
+        for change in ({"parameter_span": None}, {"parameter_span": [1, 4, 2, 9]},
+                       {"parameter_span": [3, 1, 4, 10]}, {"parameters": "f"},
+                       {"kind": "Impl"}, {"kind": "Closure"}):
+            with self.subTest(change=change), self.assertRaisesRegex(reader.RegisterError, "^invalid Rust parameter span$"):
+                reader.validate_rust_parameters(entry | change)
 
     def test_rust_call_forms_survive_only_with_complete_protocol_fields(self):
         """A missing kind or receiver must not downgrade a cached method to a call."""
@@ -6100,12 +6314,18 @@ class RustSyntaxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as private:
             (Path(private) / "probe.rs").write_bytes(source)
             (Path(private) / "empty.rs").write_bytes(b"// No declarations.\n")
+            # syn retains this incomplete declaration as opaque tokens.
+            (Path(private) / "opaque.rs").write_bytes(b"impl A { fn absent(); }")
             command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
                        "--details", "--rust-parser", binary, "--rust-parser-sha256", digest,
-                       "--", "probe.rs", "empty.rs"]
+                       "--", "probe.rs", "empty.rs", "opaque.rs"]
             result = subprocess.run(command, cwd=private, capture_output=True, timeout=30)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         files = json.loads(result.stdout)["files"]
+        opaque = files["opaque.rs"]["records"]
+        scope, = opaque["declarations"]
+        self.assertEqual((scope["kind"], scope["name"]), ("Impl", "A"))
+        self.assertEqual(opaque["boundaries"], [{"kind": "Verbatim", "span": [1, 9, 1, 21], "owner": scope["id"]}])
         self.assertEqual(files["empty.rs"]["counts"], {"declarations": 0, "sites": 0, "exits": 0, "boundaries": 0})
         self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
         records = files["probe.rs"]["records"]

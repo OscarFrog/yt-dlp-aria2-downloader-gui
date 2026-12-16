@@ -119,7 +119,7 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
 
 def expected_fixture() -> dict:
     return {
-        "version": 1, "policy": MEDIA.POLICY,
+        "version": 1, "policy": TRACKS.POLICY,
         "video": {"format_id": "video", "duration": 20},
         "audio": [{"id": "ja", "format_id": "audio-日本語", "language": "ja", "role": "main",
                    "title": "Japanese original", "default": True, "duration": 20}],
@@ -276,6 +276,12 @@ class SubtitleReferenceTests(unittest.TestCase):
             # Supply two disposable component paths; the admission and cleanup are real.
             with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
                 if allowed:
+                    tags = records["streams"][1]["tags"]
+                    tags["LANGUAGE"] = "deu"
+                    with self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(path.read_bytes() == b"retained" for path in paths))
+                    del tags["LANGUAGE"]
                     MEDIA.cleanup_components(records, self.expected, {})
                     self.assertTrue(all(not path.exists() for path in paths))
                 else:
@@ -510,14 +516,25 @@ class MediaValidationTests(unittest.TestCase):
             for selected, reported in (("fr", "fr"), ("fra", "FRA"), ("fre", "fre"),
                                        ("fr_CA", "FRE-ca"), ("fr-CA", "fr_CA"),
                                        ("zh-Hant", "chi-Hant"), ("es-419", "spa-419"),
+                                       ("zh-Hans-CN", "zho"), ("ZHO_Hant_419", "chi-Hant-419"),
                                        ("ast", "ast")):
                 with self.subTest(kind=kind, selected=selected, reported=reported):
                     track["language"] = TRACKS.language(selected)
                     tags["language"] = reported
                     MEDIA.validate_media(self.probe, self.expected, {})
             track["language"] = "fr"
+            for other in ("deu", "fra"):
+                tags.update(language="fra", LANGUAGE=other)
+                with self.subTest(kind=kind, duplicate=other), self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+                del tags["LANGUAGE"]
+            tags["Language"] = tags.pop("language")
+            with self.subTest(kind=kind, key="Language"):
+                MEDIA.validate_media(self.probe, self.expected, {})
+            del tags["Language"]
             for invalid in ("fra-!", "fr-", "fr--CA", "fr-C", "fr-abcdefghi", "fr-CA!",
-                            "fr-CA-fr", "fr-éé", "fr-CA\n", "f", "fren", "", None):
+                            "fr-CA-fr", "zh-Han1-CN", "zh-Hans-CHN", "zh-Hans-CN-extra",
+                            "fr-éé", "fr-CA\n", "f", "fren", "", None):
                 with self.subTest(kind=kind, invalid=invalid):
                     tags["language"] = invalid
                     with self.assertRaisesRegex(MEDIA.MediaError, "Track language is"):
@@ -533,7 +550,12 @@ class MediaValidationTests(unittest.TestCase):
         tags = self.probe["streams"][1]["tags"]
         del tags["language"]
         MEDIA.validate_media(self.probe, self.expected, {})
+        tags["LANGUAGE"] = "UND"
+        MEDIA.validate_media(self.probe, self.expected, {})
         tags["language"] = "und"
+        with self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+            MEDIA.validate_media(self.probe, self.expected, {})
+        del tags["LANGUAGE"]
         MEDIA.validate_media(self.probe, self.expected, {})
         for value in ("fra", "", None, "und-!", False, []):
             tags["language"] = value
@@ -620,6 +642,29 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "duration differs"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
+        # A missing requested duration falls back to the measured video.
+        # Both sub-ten-second streams have a one-second tail allowance.
+        self.expected["video"]["duration"] = 9
+        self.probe["packet_evidence"]["0"].update(duration="9", end="9", target="8")
+        stream = self.probe["streams"][1]
+        stream["duration"] = "8.5"
+        head = [{"pts_time": "0", "dts_time": "0", "size": "40"}]
+        for selected, threshold in ((None, "8"), (8.5, "7.5")):
+            with self.subTest(requested=selected):
+                track = self.expected["audio"][0]
+                track["duration"] = selected
+                tail = [{"pts_time": "8.48", "dts_time": "8.48", "duration_time": "0.02", "size": "40"}]
+                with fixture_probe(Path("fixture"), (1, r"0(?:\.0+)?%", {"packets": tail}),
+                                   (1, r"%\+5", {"packets": head})):
+                    packet = MEDIA.stream_evidence(Path("fixture"), stream, track, Decimal(9))
+                self.probe["packet_evidence"]["1"] = packet
+                self.assertEqual(Decimal(packet["end"]), Decimal("8.5"))
+                MEDIA.validate_media(self.probe, self.expected, {})
+                self.assertEqual(Decimal(packet["target"]), Decimal(threshold))
+                packet["end"] = str(Decimal(threshold) - Decimal("0.001"))
+                with self.assertRaisesRegex(MEDIA.MediaError, "^Video or audio packets end before the required duration$"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+
     def test_track_count_prevents_silent_loss_and_extra_streams(self) -> None:
         for change in ("missing", "extra"):
             with self.subTest(change=change):
@@ -646,10 +691,32 @@ class MediaValidationTests(unittest.TestCase):
                     MEDIA.validate_media(candidate, self.expected, {})
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
-        self.probe["streams"][1]["tags"]["language"] = "deu"
         self.probe["streams"].pop()
+        audio = self.probe["streams"][1]
+        for tags in ({}, {"language": "und"}, {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
+            with self.subTest(accepted=tags):
+                audio["tags"] = tags
+                MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+        for tags, reason in (({"language": "deu"}, "language differs"),
+                             ({"LANGUAGE": "deu"}, "language differs"),
+                             ({"language": "jpn", "Language": "deu"}, "duplicate language"),
+                             ({"language": None}, "Track language is missing"),
+                             ([], "invalid track metadata")):
+            with self.subTest(rejected=tags), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                audio["tags"] = tags
+                MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+        final = probe_fixture()
+        for probe in (self.probe, final):
+            for index in (0, 1):
+                probe["streams"][index]["time_base"] = "1/1000"
+                probe["packet_evidence"][str(index)].update(
+                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
+                    head_timestamps=[{"pts": "0", "dts": "0"}])
+        audio["tags"] = {"LANGUAGE": "jpn"}
+        MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        audio["tags"] = {"LANGUAGE": "deu"}
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
-            MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+            MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
 
     def test_excluded_role_and_hearing_disposition_are_rejected(self) -> None:
         self.expected["audio"][0]["role"] = "hearing_impaired"
@@ -660,14 +727,107 @@ class MediaValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
             MEDIA.validate_media(self.probe, self.expected, {})
 
-    def test_description_is_a_distinct_allowed_audio_role(self) -> None:
-        self.expected["audio"][0]["role"] = "description"
-        self.probe["streams"][1]["disposition"]["visual_impaired"] = 1
-        MEDIA.validate_media(self.probe, self.expected, {})
-        arguments = MEDIA.remux_arguments(self.expected, {})
-        audio_dispositions = [arguments[index + 1] for index, option in enumerate(arguments)
-                              if option == "-disposition:a:0"]
-        self.assertEqual(audio_dispositions, ["default+visual_impaired"])
+    def test_adjacent_track_policy_change(self) -> None:
+        video = {"format_id": "video", "vcodec": "avc1", "acodec": "none", "protocol": "https",
+                 "ext": "mp4", "url": "https://example.invalid/video.mp4"}
+        audio = {"format_id": "audio", "vcodec": "none", "acodec": "aac", "protocol": "https",
+                 "ext": "m4a", "url": "https://example.invalid/audio.m4a", "language": "fr"}
+        raw = {"extractor_key": "ArteTV", "id": "fixture", "duration": 20, "formats": [video, audio],
+               "requested_downloads": [{"requested_formats": [video, audio]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("private-aria2-plan.py", "private-art-media.py"):
+                shutil.copyfile(PROJECT / name, root / name)
+            tracks = root / "private-art-tracks.py"
+            source = (PROJECT / tracks.name).read_text(encoding="utf-8")
+            original = f'POLICY = "{TRACKS.POLICY}"'
+            changed = TRACKS.POLICY + "-fixture"
+            self.assertEqual(source.count(original), 1)
+            tracks.write_text(source.replace(original, f'POLICY = "{changed}"'), encoding="utf-8")
+            copied_spec = importlib.util.spec_from_file_location("changed_art_tracks", tracks)
+            producer = importlib.util.module_from_spec(copied_spec)
+            copied_spec.loader.exec_module(producer)
+            self.assertEqual(producer.POLICY, changed)
+            plan_path, expected_path = root / "plan.json", root / "expected.json"
+            classify = [sys.executable, "-I", "-B", root / "private-aria2-plan.py", "classify", "--plan", plan_path]
+            remux = [sys.executable, "-I", "-B", root / "private-art-media.py", "remux-arguments",
+                     "--plan", plan_path, "--expected", expected_path]
+            for module in (TRACKS, producer):
+                catalogue = module.build_catalogue(raw, fetch=self.fail)
+                selection = module.choose(catalogue, audio_mode="auto", subtitle_mode="none")
+                plan, expected, _ = module.apply_selection(raw, catalogue, selection, fetch=self.fail)
+                self.assertEqual(plan["arte_selection"]["policy"], module.POLICY)
+                self.assertEqual(expected["policy"], module.POLICY)
+                write_json(plan_path, plan)
+                write_json(expected_path, expected)
+                route = subprocess.run(classify, capture_output=True, timeout=10)
+                options = subprocess.run(remux, capture_output=True, timeout=10)
+                if module is TRACKS:
+                    for result, reason in ((route, b"track filtering is required"), (options, b"Selection policy changed")):
+                        self.assertEqual((result.returncode, result.stdout), (65, b""), result.stderr)
+                        self.assertIn(reason, result.stderr)
+                else:
+                    for result in (route, options):
+                        self.assertEqual((result.returncode, result.stderr), (0, b""))
+                    self.assertEqual(route.stdout, b"transport=native\ntransfer_count=2\n")
+                    self.assertIn(b"language=fra", options.stdout.split(b"\0"))
+            tracks.unlink()
+            for command, reason in ((classify, b"track filtering policy is unavailable"),
+                                    (remux, b"Provenance validator is unavailable")):
+                result = subprocess.run(command, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout), (65, b""), result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn(os.fsencode(directory), result.stderr)
+            write_json(plan_path, {"requested_downloads": [video]})
+            route = subprocess.run(classify, capture_output=True, timeout=10)
+            self.assertEqual((route.returncode, route.stderr), (0, b""))
+            self.assertEqual(route.stdout, b"transport=native\ntransfer_count=1\n")
+
+    def test_excluded_tracks_cannot_be_authorized_by_remux_metadata(self) -> None:
+        for role in ("description", "audio_description", "audio_comfort"):
+            expected = copy.deepcopy(self.expected)
+            expected["audio"][0]["role"] = role
+            with self.subTest(role=role), self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
+                MEDIA.remux_arguments(expected, {})
+        for index, field, value in ((1, "disposition", {"visual_impaired": 1}),
+                                    (1, "disposition", {"descriptions": 1}),
+                                    (2, "disposition", {"hearing_impaired": 1}),
+                                    (1, "tags", {"title": "Hörfilm"}),
+                                    (1, "tags", {"title": "Klare Sprache"}),
+                                    (2, "tags", {"title": "Dla osób niesłyszących"})):
+            probe = copy.deepcopy(self.probe)
+            probe["streams"][index][field].update(value)
+            with self.subTest(value=value), self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
+                MEDIA.validate_media(probe, self.expected, {})
+
+    def test_audio_only_dispositions_and_titles_are_checked_before_publication(self) -> None:
+        ordinary = {"codec_type": "audio", "disposition": {"visual_impaired": 0}, "tags": {"language": "fr-CA"}}
+        MEDIA.check_audio_only({"streams": [ordinary]})
+        for extra in ({"disposition": {"visual_impaired": 1}}, {"tags": {"title": "Audiodescripción"}},
+                      {"tags": {"handler_name": "Klare Sprache"}}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(MEDIA.MediaError, "excluded accessibility"):
+                MEDIA.check_audio_only({"streams": [{**ordinary, **extra}]})
+        for streams in ([], [ordinary, ordinary], [{"codec_type": "audio"}]):
+            with self.assertRaisesRegex(MEDIA.MediaError, "one independently identified audio"):
+                MEDIA.check_audio_only({"streams": streams})
+
+    def test_nested_accessibility_error_remains_a_private_media_refusal(self) -> None:
+        nested: dict = {"title": "private-sentinel"}
+        for _ in range(15):
+            nested = {"metadata": nested}
+        self.expected["audio"][0]["metadata"] = nested
+        with self.assertRaisesRegex(MEDIA.MediaError, "^Track accessibility metadata is invalid$") as caught:
+            MEDIA.checked_expected(self.expected)
+        self.assertIsInstance(caught.exception.__cause__, MEDIA.track_validator().ArteError)
+        self.assertEqual(str(caught.exception.__cause__), "Track metadata nesting exceeds its limit")
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.json"
+            write_json(probe, {"streams": [{"codec_type": "audio", "disposition": {}, "tags": nested}]})
+            result = subprocess.run([sys.executable, "-IB", str(PROJECT / "private-art-media.py"),
+                                     "check-audio", "--probe", str(probe)], capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 65)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"Error [MEDIA_VALIDATION]: Track accessibility metadata is invalid.\n")
 
     def test_empty_subtitle_and_extraction_metadata_are_rejected(self) -> None:
         self.probe["packet_evidence"]["2"]["count"] = 0
@@ -1127,6 +1287,18 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.read_private_json(data)
             data.chmod(0o600)
             self.assertEqual(MEDIA.read_private_json(data), {})
+            arguments = ["-show_streams", "fixture.mkv"]
+            for key, duplicated in (
+                ("language", b'{"streams":[{"tags":{"language":"deu","language":"jpn"}}]}'),
+                ("tags", b'{"streams":[{"tags":{"language":"deu"},"tags":{"language":"jpn"}}]}'),
+            ):
+                data.write_bytes(duplicated)
+                with self.subTest(origin="record", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
+                    MEDIA.read_private_json(data)
+                with mock.patch.object(MEDIA, "run_media_tool", return_value=duplicated) as tool:
+                    with self.subTest(origin="probe", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
+                        MEDIA.run_probe(arguments)
+                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"])
             alias = root / "alias.json"
             alias.symlink_to(data)
             with self.assertRaises(OSError) as caught:
@@ -1218,19 +1390,31 @@ FINAL_OUTPUT_DIR=$1/output
 FINAL_OUTPUT_IDENTITY=identity
 RESOURCE_STATE_FILE=ownership
 MODE=video
-ARTE_EXPECTATION=expected
+ARTE_EXPECTATION=$1/expected
 ARTE_TRACKS_HELPER=tracks
 PRIVATE_ARIA2_HELPER=resource
 MACHINE_PROGRESS=true
 qualification_calls=$1/helper-calls
+tracks_path=$2
 python3() {
     printf '%s\0' "$#" "$@" >> "${qualification_calls}"
-    case "$1 $2" in
-        'tracks check-replay' | 'resource check-native-final' | 'tracks subtitle-languages') return 0 ;;
+    [[ $1 == -I && $2 == -B ]] || return 99
+    case "$3 $4" in
+        'tracks check-replay' | 'resource check-native-final') return 0 ;;
+        'tracks subtitle-languages')
+            if [[ -n ${reply_status} ]]; then
+                cat -- "${reply_file}" || return 99
+                return "${reply_status}"
+            fi
+            command python3 "$1" "$2" "$tracks_path" "${@:4}"
+            ;;
         *) return 99 ;;
     esac
 }
-mkdir() { exit 98; }
+ARTE_SUBTITLE_REFERENCE=stale
+reply_status=${3-}
+reply_file=$1/reply
+mkdir() { printf '%s\n' "${subtitle_languages}"; exit 98; }
 run_supervised_ytdlp() { exit 97; }
 run_supervised_command() { exit 96; }
 prepare_arte_subtitles
@@ -1239,22 +1423,46 @@ prepare_arte_subtitles
         with tempfile.TemporaryDirectory() as directory:
             calls = Path(directory) / "helper-calls"
             calls.touch(mode=0o600)
-            result = subprocess.run(["bash", "-s", "--", directory], input=source + program,
+            expectation = Path(directory) / "expected"
+            expectation.touch(mode=0o600)
+            expectation.write_text(json.dumps({"version": 1, "policy": TRACKS.POLICY,
+                                                "subtitles": []}), encoding="utf-8")
+            result = subprocess.run(["bash", "-s", "--", directory, PROJECT / "private-art-tracks.py"],
+                                    input=source + program, env=dict(os.environ, PYTHONIOENCODING="cp037"),
                                     text=True, capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
             self.assertEqual(result.stderr, "")
             expected_calls = [
-                ["tracks", "check-replay", "--plan", "plan", "--replay", f"{directory}/metadata/transfer-plan.json",
-                 "--expectation", "expected"],
-                ["resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
+                ["-I", "-B", "tracks", "check-replay", "--plan", "plan",
+                 "--replay", f"{directory}/metadata/transfer-plan.json", "--expectation", str(expectation)],
+                ["-I", "-B", "resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
                  "--final-output-dir", f"{directory}/output", "--final-output-identity", "identity",
                  "--mode", "video", "--ownership", "ownership"],
-                ["tracks", "subtitle-languages", "--expected", "expected"],
+                ["-I", "-B", "tracks", "subtitle-languages", "--expected", str(expectation)],
             ]
             expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
                                 for argument in [str(len(call)), *call])
             self.assertEqual(calls.read_bytes(), expected)
+
+            maximum = b",".join(b"x" * 94 + f"{index:02}".encode("ascii") for index in range(32))
+            for record, status, code in (
+                (b"", 0, 65), (b"\n\n", 0, 65), (b"fr", 0, 65), (b"f\0r\n", 0, 65),
+                (b"fr\nen\n", 0, 65), (b"fr,\n", 0, 65), (b"fr,,es\n", 0, 65),
+                (b"FR\n", 0, 65), (b"x" * 97 + b"\n", 0, 65), (b"x," * 32 + b"x\n", 0, 65),
+                (b"", 73, 73), (b"fr\n", 73, 73), (b"fr,es-2\n", 0, 98), (maximum + b"\n", 0, 98),
+            ):
+                with self.subTest(length=len(record), prefix=record[:10], status=status):
+                    calls.write_bytes(b"")
+                    (Path(directory) / "reply").write_bytes(record)
+                    reply = subprocess.run(
+                        ["bash", "-O", "nocasematch", "-s", "--", directory, "-", str(status)],
+                        input=(source + program).encode("utf-8"), capture_output=True, timeout=5)
+                    self.assertEqual(calls.read_bytes(), expected)
+                    self.assertEqual(reply.returncode, code)
+                    self.assertEqual(reply.stdout, b"YTDLP_PREPARE|subtitles\n" + record if code == 98 else b"")
+                    self.assertEqual(reply.stderr, b"Error: invalid subtitle language selection.\n" if code == 65 else b"")
+                    self.assertFalse((Path(directory) / "metadata").exists())
 
     def test_track_cli_modes_are_independent_and_reject_conflicting_intent(self) -> None:
         source = (PROJECT / "download-video.sh").read_text().rsplit('\nmain "$@"', 1)[0]
@@ -1263,6 +1471,7 @@ parse_arguments "$@"
 URL_HOST=arte.tv
 validate_mode_selection
 printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
+if [[ ${MODE} == audio ]]; then [[ ${ARTE_AUDIO_ONLY} == true ]]; fi
 '''
         cases = [
             (["--tracks-auto"], 0, "auto|false|true"),
@@ -1276,7 +1485,7 @@ printf '%s|%s|%s\n' "${ARTE_PRESET}" "${ARTE_NO_SUBTITLES}" "${ARTE_ENABLED}"
             (["--no-subtitles", "--track-selection", "selection.json"], 64, ""),
             (["--mode", "audio", "--no-subtitles"], 64, ""),
             (["--mode", "audio"], 0, "|false|false"),
-            ([], 0, "|false|false"),
+            ([], 0, "auto|true|true"),
         ]
         for arguments, status, output in cases:
             with self.subTest(arguments=arguments):
@@ -1325,8 +1534,9 @@ def create_hls_fixture(web: Path, base: str, *, duration: int = 4, gop: int = 10
     renditions = []
     for number, (lang, name, role) in enumerate((
             ("ja", "japonais (VO)", "main"), ("fr", "français", "main"),
-            ("de", "allemand", "main"), ("de", "Deutsch confort audio", "hearing_impaired"))):
-        stem = "comfort" if role != "main" else lang
+            ("de", "allemand", "main"), ("de", "Deutsch confort audio", "comfort"),
+            ("fr", "Französisch (Audiodeskription)", "description"))):
+        stem = role if role != "main" else lang
         audio = web / stem
         audio.mkdir()
         command(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
@@ -1335,8 +1545,8 @@ def create_hls_fixture(web: Path, base: str, *, duration: int = 4, gop: int = 10
                  f"{5 + 0.02 * (number + 1) + 1024 / 48000:.9f}", "-muxdelay", "0",
                  "-f", "hls", "-hls_time", "1",
                  "-hls_playlist_type", "vod", str(audio / "index.m3u8")])
-        attributes = (',CHARACTERISTICS="public.accessibility.describes-music-and-sound"'
-                      if role != "main" else "")
+        characteristics = {"comfort": "enhances-speech-intelligibility", "description": "describes-video"}
+        attributes = f',CHARACTERISTICS="public.accessibility.{characteristics[role]}"' if role != "main" else ""
         renditions.append(f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{name}",LANGUAGE="{lang}",'
                           f'AUTOSELECT=YES,DEFAULT={"YES" if lang == "ja" else "NO"},URI="{stem}/index.m3u8"{attributes}')
         formats.append({
@@ -1775,7 +1985,9 @@ if REAL_TOOLS:
             start_requests = len(RequestHandler.requests)
             selection_arguments = ["--all-tracks" if preset == "all" else "--tracks-auto"]
             on_tick = None
-            if preset == "all-none":
+            if preset == "implicit":
+                selection_arguments = []
+            elif preset == "all-none":
                 selection_arguments = ["--all-tracks", "--no-subtitles"]
             elif preset == "auto-none":
                 selection_arguments = ["--no-subtitles"]
@@ -1904,8 +2116,12 @@ if REAL_TOOLS:
                                   b"[SUBTITLE_VALIDATION]", b"selected-subtitles/", b"SubtitleConvertor"):
                     self.assertNotIn(forbidden, output)
             prefix = getattr(self, "source_prefix", "")
-            self.assertFalse(any(path.startswith(prefix + "/comfort/") for path in requests), requests)
-            self.assertFalse(any("VA-MAL" in path for path in requests if path.endswith(".vtt")), requests)
+            self.assertFalse(any(path.startswith((prefix + "/comfort/", prefix + "/description/"))
+                                 for path in requests), requests)
+            for stream in audios + subtitles:
+                for flag in ("hearing_impaired", "visual_impaired", "descriptions", "captions"):
+                    self.assertEqual(stream["disposition"].get(flag, 0), 0)
+            self.assertFalse(any("VA-MAL" in path for path in requests), requests)
             self.assertTrue(any(path.startswith(prefix + "/video/") and path.endswith(".ts") for path in requests))
             self.assertTrue(any(path.startswith(prefix + "/ja/") and path.endswith(".ts") for path in requests))
             return final
@@ -2136,6 +2352,32 @@ if REAL_TOOLS:
 
         def test_automatic_audio_without_subtitle_requests(self) -> None:
             self.run_scenario("auto-none", ("jpn",), [])
+            self.run_scenario("implicit", ("jpn",), [])
+            # Rank a described mix first in the unfiltered ba/b plan. The
+            # second invocation must see only one ordinary frozen format.
+            plan = json.loads(self.seed.read_bytes())
+            for item in plan["formats"]:
+                if "/description/" in item["url"]:
+                    item["preference"] = 100
+            seed = self.root / "audio-only.json"
+            write_json(seed, plan)
+            directory = self.root / "audio-only"
+            directory.mkdir(mode=0o700)
+            result = self.root / "audio-only.result"
+            first = len(RequestHandler.requests)
+            completed = capture_engine([
+                "bash", str(PROJECT / "download-video.sh"), "--mode", "audio", "--output-dir", str(directory),
+                "--result-file", str(result), "--machine-progress", "https://www.arte.tv/fr/videos/133131-synthetic/"],
+                dict(self.environment, ARTE_FIXTURE_SEED=str(seed)), self.root)
+            self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr).decode(errors="replace")[-4000:])
+            final = Path(result.read_text().strip())
+            self.assertEqual(list(directory.iterdir()), [final])
+            streams = json.loads(command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(final)]).stdout)["streams"]
+            self.assertEqual([item["codec_type"] for item in streams], ["audio"])
+            requests = RequestHandler.requests[first:]
+            self.assertTrue(any(path.startswith("/ja/") and path.endswith(".ts") for path in requests), requests)
+            self.assertFalse(any(path.startswith(("/comfort/", "/description/", "/video/")) or "MAL" in path
+                                 or path.endswith(".vtt") for path in requests), requests)
 
         def test_selected_audio_unavailable_never_falls_back_to_excluded(self) -> None:
             directory = self.root / "unavailable"
@@ -2200,7 +2442,7 @@ if REAL_TOOLS:
                 self.assertFalse(result.exists())
                 requests = RequestHandler.requests[start_requests:]
                 self.assertIn("/ja/index.m3u8", requests)
-                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/")) for path in requests))
+                self.assertFalse(any(path.startswith(("/fr/", "/de/", "/comfort/", "/description/")) for path in requests))
             except BaseException as error:
                 primary = error
                 raise

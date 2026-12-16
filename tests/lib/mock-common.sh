@@ -531,14 +531,17 @@ read_mock_process_start_time() {
     (($# == 2)) || return 2
     local output_variable=$1
     local pid=$2
-    local process_stat=''
+    local -a process_stat=()
     local process_start_time=''
     local process_state=''
     local -a process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 2
-    IFS= read -r process_stat 2>/dev/null <"/proc/${pid}/stat" || return 1
-    read -r -a process_fields <<<"${process_stat##*) }"
+    if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${process_stat[0]-} != *$'\n' ]]; then
+        return 1
+    fi
+    IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     process_state=${process_fields[0]}
     process_start_time=${process_fields[19]}

@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 import hashlib
 import html
 import importlib.util
+from itertools import pairwise
 import json
 import os
 import re
@@ -37,6 +38,9 @@ MAX_CUES = 100000
 MAX_FRAGMENTS = 4096
 MAX_TOTAL = 64 * 1024 * 1024
 MPEGTS_WRAP = 1 << 33
+# Consume complete blank lines together. A leftover newline would invent an
+# empty cue ID, changing the identity used to compare neighbouring fragments.
+BLOCK_SEPARATOR = re.compile(r"\n[ \t\n]*\n")
 TIMESTAMP = re.compile(r"(?:(\d{2,4}):)?([0-5]\d):([0-5]\d)([.,])(\d{3})\Z")
 CUE_TIMING = re.compile(r"([^ \t]+)[ \t]+-->[ \t]+([^ \t]+)(?:[ \t]+(.*))?\Z")
 TAG = re.compile(r"<([^<>]*)>")
@@ -152,7 +156,7 @@ def parse_settings(value: str) -> dict:
 
 def parse_webvtt(payload: bytes | str) -> dict:
     value = normalized_input(payload)
-    blocks = re.split(r"\n[ \t]*\n", value.rstrip("\n"))
+    blocks = BLOCK_SEPARATOR.split(value.rstrip("\n"))
     if not TRACKS.WEBVTT_HEADER.match(value):
         raise SubtitleError("Source is not a WebVTT file")
     mapping = None
@@ -237,7 +241,7 @@ def parse_srt(payload: bytes | str) -> list[dict]:
     if not value.strip():
         return []
     result = []
-    for block in re.split(r"\n[ \t]*\n", value.rstrip("\n")):
+    for block in BLOCK_SEPARATOR.split(value.rstrip("\n")):
         if not block.strip():
             continue
         lines = block.split("\n")
@@ -312,17 +316,17 @@ def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[li
             first_offset = offset
         current_keys = Counter()
         for original in fragment["cues"]:
-            cue = dict(original)
             start_ticks, end_ticks = original["start_ms"] * 90 + offset, original["end_ms"] * 90 + offset
             if start_ticks < 0 or end_ticks <= start_ticks:
                 raise SubtitleError("Subtitle maps outside the supported common media clock")
-            cue["start_ms"], cue["end_ms"] = (start_ticks + 45) // 90, (end_ticks + 45) // 90
-            key = (cue["id"], cue["start_ms"], cue["end_ms"], cue["text"], cue["markup"], json.dumps(cue["settings"], sort_keys=True))
-            # Only the same full interval/content in immediately neighbouring
-            # HLS segments proves repetition. Equal words at another time, or
-            # repeated cues within one fragment, remain independent cues.
+            # Compare neighbouring fragments on the source clock. Rounding
+            # to SRT milliseconds can collapse two distinct intervals.
+            key = (original["id"], start_ticks, end_ticks, original["text"], original["markup"],
+                   json.dumps(original["settings"], sort_keys=True))
             current_keys[key] += 1
             if current_keys[key] > previous_keys[key]:
+                cue = dict(original)
+                cue["start_ms"], cue["end_ms"] = (start_ticks + 45) // 90, (end_ticks + 45) // 90
                 result.append(cue)
         previous_keys = current_keys
         if len(result) > MAX_CUES:
@@ -378,17 +382,20 @@ def write_private_bytes(path: Path, payload: bytes) -> None:
                 remaining = remaining[count:]
 
 
-def ffmpeg_convert(binary: str, source: Path, destination: Path) -> bool:
-    """Run a bounded local conversion in the engine's existing process group."""
+def ffmpeg_convert(binary: str, source: Path, destination: Path, *, copy_srt: bool = False) -> bool:
+    """Convert WebVTT or check the remuxer's SRT input path under the same limits."""
     with owned_descriptor(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)) as source_fd:
         metadata = os.fstat(source_fd)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_size > MAX_BYTES:
             raise SubtitleError("Conversion source is no longer a private regular file")
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         with owned_descriptor(os.open(destination, flags, 0o600)) as output_fd:
+            input_options = ["-copyts", "-f", "srt"] if copy_srt else ["-f", "webvtt"]
+            codec = "copy" if copy_srt else "srt"
             try:
                 result = subprocess.run([binary, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
-                                         "-f", "webvtt", "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", "srt", "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
+                                         *input_options, "-i", f"/proc/self/fd/{source_fd}", "-map", "0:s:0", "-c:s", codec,
+                                         "-f", "srt", "-y", f"/proc/self/fd/{output_fd}"],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         pass_fds=(source_fd, output_fd), timeout=30, check=False)
             except subprocess.TimeoutExpired:
@@ -491,6 +498,13 @@ def build_reference(plan: dict, expected: dict, directory: Path, *, ffmpeg: str 
                 raise SubtitleError("Controlled SRT conversion changed a source cue")
             write_private_bytes(prepared, controlled)
         payload = read_private_bytes(prepared)
+        # The SRT demuxer can silently collapse identical packets even during
+        # stream copy. Equal normalized cues are adjacent in the sorted reference.
+        if any(left == right for left, right in pairwise(expected_cues)):
+            copied = directory / f"copy.{key}.srt"
+            if (not ffmpeg_convert(ffmpeg, prepared, copied, copy_srt=True)
+                    or parse_srt(read_private_bytes(copied)) != expected_cues):
+                raise SubtitleError("FFmpeg cannot preserve repeated subtitle cues; select another track or disable subtitles")
         reference["tracks"].append({"id": key, "path": str(prepared), "sha256": hashlib.sha256(payload).hexdigest(),
                                     "source_sha256": hashlib.sha256(native_bytes).hexdigest(), "raw_fragment_sha256": raw_hashes,
                                     "source_identity": target["source_identity"], "cues": expected_cues,

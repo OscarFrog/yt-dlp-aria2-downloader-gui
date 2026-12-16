@@ -158,6 +158,36 @@ require_cleanup_test_environment() {
     [[ -x ${HELPER} ]] || fail "cleanup helper is not executable: ${HELPER}"
 }
 
+# Close the only reader before exec so a broken pipe is deterministic.
+check_cleanup_broken_pipe() {
+    python3 -IB - "${HELPER}" "$@" <<'PY_CLEANUP_PIPE'
+import os
+import subprocess
+import sys
+
+helper, channel, mode, home, expected = sys.argv[1:]
+if channel not in ("stdout", "stderr"):
+    raise SystemExit("unknown cleanup channel")
+reader, writer = os.pipe()
+try:
+    os.close(reader)
+    child = subprocess.run(
+        ["bash", helper, mode, home], stdin=subprocess.DEVNULL,
+        stdout=writer if channel == "stdout" else subprocess.PIPE,
+        stderr=writer if channel == "stderr" else subprocess.PIPE,
+        timeout=15, check=False,
+    )
+finally:
+    os.close(writer)
+if child.returncode != int(expected):
+    raise SystemExit(f"{mode} on broken {channel}: got {child.returncode}, expected {expected}")
+if (channel == "stderr" and (b"Warning:" in child.stdout or b"\x1b" in child.stdout)) or (
+    channel == "stdout" and b"\x1b" in child.stderr
+):
+    raise SystemExit("invalid cleanup diagnostic on the surviving channel")
+PY_CLEANUP_PIPE
+}
+
 test_legacy_portable_launcher_migration() {
     local home="${root}/home-launcher-migration"
     local data_home="${home}/.local/share"
@@ -173,8 +203,15 @@ test_legacy_portable_launcher_migration() {
     write_portable_desktop \
         "${desktop_path}" "${data_home}" video-x-generic
 
-    bash "${HELPER}" --user-home-migrate-launcher "${home}"
-
+    assert_status_split 0 'legacy launcher migration completes' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}"
+    assert_equals "Removed obsolete launcher override: ${desktop_path}" \
+        "${ASSERT_STDOUT}" 'migration announcement on stdout'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning on an exact legacy match'
+    assert_absent "${desktop_path}"
+    write_portable_desktop \
+        "${desktop_path}" "${data_home}" video-x-generic
+    check_cleanup_broken_pipe stdout --user-home-migrate-launcher "${home}" 0
     assert_absent "${desktop_path}"
     assert_present "${launcher_dir}/launch"
     assert_present "${launcher_target}"
@@ -269,6 +306,8 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
     local outside_data="${outside_home}/.local/share"
     local outside_desktop="${outside_data}/applications/${APP_ID}.desktop"
     local outside_target="${root}/outside-source/download-video-gui.sh"
+    local fault='' failed_home='' failed_data='' failed_desktop='' receipt=''
+    local source_copy="${root}/migration-source.sh"
 
     write_portable_desktop \
         "${current_desktop}" "${current_data}" "${APP_ID}"
@@ -319,6 +358,64 @@ test_launcher_migration_preserves_nonlegacy_candidates() {
         "${outside_desktop}" "${outside_target}" video-x-generic french
     bash "${HELPER}" --user-home-migrate-launcher "${outside_home}"
     assert_present "${outside_desktop}"
+
+    sed '$d' "${HELPER}" >"${source_copy}"
+    for fault in writer assignment fallback compare; do
+        failed_home="${root}/home-${fault}"
+        failed_data="${failed_home}/.local/share"
+        failed_desktop="${failed_data}/applications/${APP_ID}.desktop"
+        receipt="${root}/${fault}.receipt"
+        if [[ ${fault} == fallback || ${fault} == compare ]]; then
+            write_historical_portable_desktop \
+                "${failed_desktop}" "${failed_home}/source/download-video-gui.sh" \
+                video-x-generic english
+        else
+            write_portable_desktop "${failed_desktop}" "${failed_data}" video-x-generic
+        fi
+        if [[ ${fault} == assignment ]]; then
+            sed -i 's/^Exec=.*/Exec=/' "${failed_desktop}"
+            grep -Fxq 'Exec=' "${failed_desktop}" || test_error 'Missing empty Exec fixture.'
+        fi
+        ln -PT -- "${failed_desktop}" "${receipt}.pin"
+        cp -T -- "${failed_desktop}" "${receipt}.bytes"
+        printf '%s\n' "${fault}" >"${receipt}.expected"
+
+        # shellcheck disable=SC2016 # Inject only in the isolated helper shell.
+        assert_status_split 0 "migration skips an unverified reference (${fault})" \
+            bash -c '
+                source "$1" || exit 78
+                fault=$2
+                receipt=$3
+                printf() {
+                    if [[ $fault == assignment && ${1-} == -v && ${2-} == stable_desktop_exec ]]; then
+                        builtin printf "%s\n" assignment >>"$receipt" || return 75
+                        return 74
+                    fi
+                    if [[ ( $fault == writer || $fault == fallback ) && ! -e $receipt && ${*: -1} == StartupNotify=true ]]; then
+                        builtin printf "$@" || return 75
+                        builtin printf "%s\n" "$fault" >>"$receipt" || return 75
+                        return 74
+                    fi
+                    builtin printf "$@"
+                }
+                cmp() {
+                    if [[ $fault == compare && ! -e $receipt ]]; then
+                        local result=0
+                        command cmp "$@" || result=$?
+                        [[ $result == 1 ]] || return 78
+                        builtin printf "%s\n" compare >>"$receipt" || return 75
+                        return 2
+                    fi
+                    command cmp "$@"
+                }
+                migrate_legacy_portable_launcher "$4"
+            ' bash "${source_copy}" "${fault}" "${receipt}" "${failed_home}"
+        cmp -s -- "${receipt}.expected" "${receipt}" || fail "Missing or repeated ${fault} injection."
+        [[ ! -L ${failed_desktop} && ${failed_desktop} -ef ${receipt}.pin ]] \
+            || fail "Migration lost the desktop entry after ${fault} failure."
+        cmp -s -- "${failed_desktop}" "${receipt}.bytes" \
+            || fail "Migration altered the desktop contents after ${fault} failure."
+    done
 }
 
 initialize_cleanup_test_workspace() {
@@ -413,6 +510,7 @@ test_multiline_marker_rejection() {
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local custom_data="${root}/custom-multiline"
+    local sentinel="${custom_data}/${APP_ID}/${SENTINEL}"
 
     mkdir -p \
         "${default_data}/${APP_ID}" \
@@ -424,6 +522,34 @@ test_multiline_marker_rejection() {
     chmod 600 -- "${marker}"
 
     bash "${HELPER}" --user-home "${home}"
+    assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
+    assert_absent "${marker}"
+
+    # A NUL can hide a suffix from the Bash variable while the preceding
+    # bytes still name a genuine registered runtime.
+    mkdir -p -- "${default_data}/${APP_ID}"
+    printf '%s\0foreign\n' "${custom_data}" >"${marker}"
+    chmod 600 -- "${marker}"
+    assert_status_split 0 'binary marker does not authorize removal' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        "ignoring invalid or multi-line runtime location marker: ${marker}" \
+        'binary marker rejected before resolving custom data'
+    assert_absent "${marker}"
+    assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
+
+    mkdir -p -- "${default_data}/${APP_ID}"
+    printf '%s\n' "${custom_data}" >"${marker}"
+    chmod 600 -- "${marker}"
+    printf 'app=%s\nuid=%s\0foreign\nhome=%s\ndata=%s\n' \
+        "${APP_ID}" "${EUID}" "${home}" "${custom_data}" >"${sentinel}"
+    assert_status_split 0 'binary sentinel does not authorize removal' \
+        bash "${HELPER}" --user-home "${home}"
+    assert_text_contains "${ASSERT_STDERR}" \
+        "custom runtime marker lacks a matching ownership sentinel; preserving: ${custom_data}" \
+        'valid marker requires a complete ownership record'
+    assert_absent "${marker}"
+    assert_present "${sentinel}"
     assert_present "${custom_data}/${APP_ID}/runtime/valuable/keep"
 }
 
@@ -467,6 +593,10 @@ test_terminal_runtime_symlink() {
 
 test_control_character_marker() {
     local home="${root}/home-control-marker"
+    local channel=''
+    local mode=''
+    local probe_locale=''
+    local control_root="${root}/control"$'\xc2\x85'"root"
     local default_data="${home}/.local/share"
     local marker="${default_data}/${APP_ID}/${MARKER}"
     local control_candidate="${root}/control"$'\033'"candidate"
@@ -546,10 +676,104 @@ PY_MARKER_CHANNELS
         missing) fail 'cleanup did not diagnose a control-character marker as invalid' ;;
         *) test_error 'Invalid marker output observation.' ;;
     esac
+
+    assert_absent "${marker}"
+    for channel in stderr stdout; do
+        mkdir -p -- "${default_data}/${APP_ID}"
+        printf '%s\n' "${control_candidate}" >"${marker}"
+        chmod 600 -- "${marker}"
+        check_cleanup_broken_pipe "${channel}" --user-home "${home}" 0
+        assert_absent "${marker}"
+        assert_absent "${default_data}/${APP_ID}"
+    done
+    for mode in --user-home --user-home-migrate-launcher; do
+        assert_status_split 64 'relative HOME refused' bash "${HELPER}" "${mode}" relative
+        assert_equals 'Warning: refusing invalid HOME: relative' \
+            "${ASSERT_STDERR}" 'invalid HOME diagnostic on stderr'
+        assert_equals '' "${ASSERT_STDOUT}" 'no announcement for invalid HOME'
+        check_cleanup_broken_pipe stderr "${mode}" relative 64
+    done
+
+    # Even matching ownership records cannot authorize a root containing U+0085.
+    mkdir -p -- "${control_root}/${APP_ID}/runtime"
+    touch -- "${control_root}/${APP_ID}/runtime/keep"
+    write_valid_sentinel "${control_root}" "${home}"
+    for probe_locale in C C.UTF-8; do
+        mkdir -p -- "${default_data}/${APP_ID}"
+        printf '%s\n' "${control_root}" >"${marker}"
+        chmod 600 -- "${marker}"
+        assert_status_split 0 'invalid root must not abort ordinary cleanup' \
+            env LC_ALL="${probe_locale}" bash "${HELPER}" --user-home "${home}"
+        assert_equals "Warning: ignoring invalid or multi-line runtime location marker: ${marker}" \
+            "${ASSERT_STDERR}" 'reject the control character before using the custom root'
+        assert_absent "${marker}"
+        assert_present "${control_root}/${APP_ID}/runtime/keep"
+        assert_present "${control_root}/${APP_ID}/${SENTINEL}"
+    done
 }
 
 test_unavailable_home() {
-    bash "${HELPER}" --user-home "${root}/does-not-exist"
+    local library="${root}/cleanup-dispatch.sh"
+    local home="${root}/owned home"
+    local missing="${root}/does-not-exist"
+    local mode='' expected=''
+
+    assert_status_split 0 'explicit missing HOME' bash "${HELPER}" --user-home "${missing}"
+    assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
+        "${ASSERT_STDERR}" 'explicit requests still report missing homes'
+
+    sed '$d' "${HELPER}" >"${library}"
+    mkdir -- "${home}"
+    ln -s -- loop "${root}/loop"
+    for mode in --user-home --user-home-migrate-launcher; do
+        # A missing HOME must finish at admission. A second availability
+        # check inside a worker must never grant an unchecked late arrival.
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 0 "${mode} skips before worker dispatch" bash -c '
+            source "$1"
+            cleanup_one_home() { exit 91; }
+            migrate_launcher_one_home() { exit 92; }
+            main "$2" "$3"
+        ' bash "${library}" "${mode}" "${missing}"
+        assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
+            "${ASSERT_STDERR}" 'missing directory finishes with one warning'
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 77 "${mode} refuses an uncertain owner" bash -c '
+            source "$1"
+            stat() { return 1; }
+            cleanup_one_home() { exit 93; }
+            migrate_launcher_one_home() { exit 94; }
+            main "$2" "$3"
+        ' bash "${library}" "${mode}" "${home}"
+        assert_equals "Warning: refusing ${mode} because the HOME owner could not be determined: ${home}" \
+            "${ASSERT_STDERR}" 'lookup failure is distinct from a foreign owner'
+
+        # The real dispatcher sees only private fixtures. Intercept the final
+        # timeout so no account switch or actual home cleanup can occur.
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 0 "enumerated HOME dispatch ${mode}" bash -c '
+            source "$1"
+            setpriv() { exit 82; }
+            timeout() {
+                [[ $1 == 30s ]] || exit 81
+                printf "%s\n" "${@: -2}"
+                return 124
+            }
+            run_as_user "${EUID}" 0 "$3" "$4" enumerated
+            run_as_user "$((EUID == 0 ? 1 : 0))" 0 "$2" "$4" enumerated
+            run_as_user "${EUID}" 0 "$2" "$4" enumerated
+            run_as_user "${EUID}" 0 "$5" "$4" enumerated
+            stat() { return 1; }
+            run_as_user "${EUID}" 0 "$2" "$4" enumerated
+        ' bash "${library}" "${home}" "${missing}" "${mode}" "${root}/loop/home"
+        assert_equals "${mode}"$'\n'"${home}" "${ASSERT_STDOUT}" \
+            'only the owned directory reached the worker, exactly once'
+        expected="Warning: per-user operation failed or timed out for uid=${EUID} home=${home}; continuing"
+        expected+=$'\n'"Warning: user home unavailable, skipping uid=${EUID}: ${root}/loop/home"
+        expected+=$'\n'"Warning: cannot determine home owner, skipping uid=${EUID}: ${home}"
+        assert_equals "${expected}" "${ASSERT_STDERR}" \
+            'worker, traversal and owner lookup failures each warn'
+    done
 }
 
 test_oversized_marker() {
@@ -620,12 +844,28 @@ test_numeric_identity_bounds() {
 
 test_launcher_migration_account_selection() {
     local cleanup_source_copy="${root}/package-user-enumeration-source-only.sh"
+    local empty_copy="${root}/empty-account-sources.sh"
     local fixture_root="${root}/account-selection"
     local helper_mode=''
     local expected=''
 
     sed '$d' "${HELPER}" >"${cleanup_source_copy}"
     chmod 0600 -- "${cleanup_source_copy}"
+
+    # A readable but empty local source plus an empty NSS result must not
+    # suppress the diagnostic. Never dispatch a real account in this fixture.
+    sed -e 's| -r /etc/passwd | -r /dev/null |' -e 's|</etc/passwd|</dev/null|' \
+        "${cleanup_source_copy}" >"${empty_copy}"
+    # shellcheck disable=SC2016 # Positional arguments belong to the child.
+    assert_status_split 0 'no account records' bash -c '
+        source "$1"
+        getent() { return 0; }
+        timeout() { shift; "$@"; }
+        run_as_user() { exit 95; }
+        enumerate_users
+    ' bash "${empty_copy}"
+    assert_equals 'Warning: unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup' \
+        "${ASSERT_STDERR}" 'lack of account records is reported'
 
     for helper_mode in --user-home-migrate-launcher --user-home; do
         # Mock every account operation, including records from the host passwd
@@ -636,6 +876,25 @@ test_launcher_migration_account_selection() {
                 set -euo pipefail
                 source "$1"
                 fixture_root=$2
+
+                # Exercise the predicate only, never dispatch real excluded homes.
+                [[ $# == 7 ]] || exit 86
+                for excluded in /nonexistent /nonexistent/ /var/empty /var/empty/; do
+                    if safe_home "${excluded}"; then
+                        exit 87
+                    else
+                        [[ $? == 1 ]] || exit 88
+                    fi
+                done
+                safe_home "${fixture_root}/valid/"
+                safe_home "$4"
+                for path in "${@:5}"; do
+                    if safe_absolute_path "${path}"; then
+                        exit 89
+                    else
+                        [[ $? == 1 ]] || exit 90
+                    fi
+                done
 
                 getent() {
                     [[ $# == 1 && $1 == passwd ]] || return 2
@@ -663,11 +922,13 @@ test_launcher_migration_account_selection() {
 
                 run_as_user() {
                     [[ $3 == "${fixture_root}/"* ]] || return 0
+                    [[ $# == 5 && $5 == enumerated ]] || exit 91
                     printf "%s:%s:%s:%s\n" "$1" "$2" "$3" "$4"
                 }
 
                 enumerate_users "$3"
-            ' bash "${cleanup_source_copy}" "${fixture_root}" "${helper_mode}"
+            ' bash "${cleanup_source_copy}" "${fixture_root}" "${helper_mode}" \
+            $'/name/\xff-café' $'/name/\xff\xc2\x85' $'/name/\xe2\x80\xa8' $'/name/\xe2\x80\xa9'
 
         expected=$(printf '%s\n' \
             "0:0:${fixture_root}/root:${helper_mode}" \

@@ -97,6 +97,26 @@ class LauncherInterruptedError(BaseException):
         super().__init__(f"launcher transaction interrupted by signal {signal_number}")
 
 
+def report_diagnostic(message: str) -> None:
+    """Keep stderr failure secondary to the transaction and pending signals."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    with suppress(OSError, ValueError):
+        if stream is not sys.__stderr__:
+            print(message, file=stream)
+            return
+        # A buffered retry at interpreter shutdown can replace the selected
+        # exit status with 120. Keep partial writes on the same descriptor.
+        descriptor = stream.fileno()
+        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                break
+            remaining = remaining[written:]
+
+
 def raise_pending_shutdown() -> None:
     """Raise a recorded shutdown only at an explicitly safe checkpoint."""
 
@@ -340,15 +360,11 @@ def close_fd_best_effort(descriptor: int) -> None:
     try:
         os.close(descriptor)
     except OSError as exc:
-        with suppress(OSError, ValueError):
-            print(
-                f"Warning: unable to close launcher descriptor {descriptor}: {exc}.",
-                file=sys.stderr,
-            )
+        report_diagnostic(f"Warning: unable to close launcher descriptor {descriptor}: {exc}.")
 
 
 @contextmanager
-def owned_directory_descriptor(descriptor: int) -> Iterator[None]:
+def owned_descriptor(descriptor: int) -> Iterator[None]:
     """Close exactly once, retaining an inspection failure if close also fails."""
     try:
         yield
@@ -463,17 +479,10 @@ def validate_data_home_path_identity(data_home: str, anchored_fd: int) -> None:
     if current_fd is None:
         raise LauncherError("XDG data home changed during the launcher transaction")
 
-    try:
+    with owned_descriptor(current_fd):
         validate_user_directory(current_fd, data_home)
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError("XDG data home changed during the launcher transaction")
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError("XDG data home changed during the launcher transaction")
 
 
 def validate_directory_branch_identity(
@@ -495,36 +504,28 @@ def validate_directory_branch_identity(
             + "/".join(components)
         ) from exc
 
-    if anchored_fd is None:
-        if current_fd is not None:
-            os.close(current_fd)
-            raise LauncherError(
-                "managed launcher directory appeared during the transaction: "
-                + "/".join(components)
-            )
-        return
     if current_fd is None:
+        if anchored_fd is None:
+            return
         raise LauncherError(
             "managed launcher directory disappeared during the transaction: "
             + "/".join(components)
         )
 
-    try:
+    with owned_descriptor(current_fd):
+        if anchored_fd is None:
+            raise LauncherError(
+                "managed launcher directory appeared during the transaction: "
+                + "/".join(components)
+            )
         validate_user_directory(
             current_fd, child_display_path(data_home, "/".join(components))
         )
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError(
-            "managed launcher directory changed during the transaction: "
-            + "/".join(components)
-        )
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError(
+                "managed launcher directory changed during the transaction: "
+                + "/".join(components)
+            )
 
 
 def validate_managed_path_identities(
@@ -564,7 +565,7 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
     except OSError as exc:
         raise LauncherError(f"unable to open {label}") from exc
 
-    try:
+    with owned_descriptor(descriptor):
         source_stat = os.fstat(descriptor)
         if not stat.S_ISREG(source_stat.st_mode):
             raise LauncherError(f"{label} is not a regular non-symlink file")
@@ -582,8 +583,6 @@ def read_bounded_regular_file(path: str, label: str) -> bytes:
             if total > MAX_ASSET_BYTES:
                 raise LauncherError(f"{label} exceeds the one-MiB safety limit")
         return b"".join(chunks)
-    finally:
-        os.close(descriptor)
 
 
 def read_icon_content(path: str) -> bytes:
@@ -628,8 +627,8 @@ def open_launcher_target(path: str) -> int:
             raise LauncherError(
                 f"launcher target is not a regular executable file: {path}"
             )
-    except Exception:
-        os.close(descriptor)
+    except BaseException:
+        close_fd_best_effort(descriptor)
         raise
     return descriptor
 
@@ -641,16 +640,9 @@ def validate_launcher_target_identity(path: str, anchored_fd: int) -> None:
         raise LauncherError(
             f"launcher target changed during the transaction: {path}"
         ) from exc
-    try:
-        anchored_stat = os.fstat(anchored_fd)
-        current_stat = os.fstat(current_fd)
-    finally:
-        os.close(current_fd)
-    if (
-        anchored_stat.st_dev != current_stat.st_dev
-        or anchored_stat.st_ino != current_stat.st_ino
-    ):
-        raise LauncherError(f"launcher target changed during the transaction: {path}")
+    with owned_descriptor(current_fd):
+        if not os.path.samestat(os.fstat(anchored_fd), os.fstat(current_fd)):
+            raise LauncherError(f"launcher target changed during the transaction: {path}")
 
 
 def quote_desktop_exec_path(value: str) -> str:
@@ -669,18 +661,25 @@ def build_desktop_content(data_home: str) -> bytes:
             f"{launcher_path}"
         )
     desktop_exec = quote_desktop_exec_path(launcher_path)
+    # TryExec is one desktop string. Exec also needs command-line quoting.
+    try_exec = launcher_path.replace("\\", "\\\\").replace("\t", "\\t")
     desktop_text = (
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Version=1.0\n"
         "Name=yt-dlp aria2 downloader\n"
+        "GenericName=Video and audio downloader\n"
+        "GenericName[fr]=Téléchargeur vidéo et audio\n"
         "Comment=Download a video or extract an audio track\n"
         "Comment[fr]=Télécharger une vidéo ou extraire une piste audio\n"
+        "Keywords=video;audio;download;yt-dlp;aria2;\n"
+        "Keywords[fr]=vidéo;audio;téléchargement;yt-dlp;aria2;\n"
         f"Exec={desktop_exec}\n"
+        f"TryExec={try_exec}\n"
         f"Icon={APP_ID}\n"
         "Terminal=false\n"
-        "Categories=AudioVideo;\n"
-        "StartupNotify=true\n"
+        "Categories=AudioVideo;Network;\n"
+        "StartupNotify=false\n"
     )
     try:
         return desktop_text.encode("utf-8")
@@ -723,10 +722,7 @@ def create_temporary_file(
                 if operation_error is None:
                     operation_error = exc
                 else:
-                    print(
-                        f"Warning: temporary-file close also failed: {exc}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: temporary-file close also failed: {exc}.")
 
             if operation_error is not None:
                 raise operation_error
@@ -737,10 +733,9 @@ def create_temporary_file(
                 except FileNotFoundError:
                     pass
                 except OSError as cleanup_error:
-                    print(
+                    report_diagnostic(
                         "Warning: unable to remove a partial launcher temporary "
-                        f"file {name}: {cleanup_error}.",
-                        file=sys.stderr,
+                        f"file {name}: {cleanup_error}."
                     )
             raise
         return name
@@ -794,10 +789,9 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
     raise_pending_shutdown()
     validator = shutil.which("desktop-file-validate")
     if validator is None:
-        print(
+        report_diagnostic(
             "Note: desktop-file-validate is unavailable; launcher validation "
-            "was skipped.",
-            file=sys.stderr,
+            "was skipped."
         )
         raise_pending_shutdown()
         return
@@ -910,31 +904,38 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                     except ProcessLookupError:
                         pass
                     except (LauncherError, OSError) as exc:
-                        wait_error = exc
+                        # A capture exception may still be unwinding through
+                        # this finally block. The timeout is reported below.
+                        if operation_interrupted or timed_out:
+                            report_diagnostic(
+                                "Warning: desktop-file-validate group cleanup also failed."
+                            )
+                        else:
+                            wait_error = exc
                 try:
                     process.wait(timeout=2)
-                except subprocess.TimeoutExpired as exc:
-                    if operation_interrupted:
-                        print(
-                            "Warning: interrupted desktop-file-validate could not "
-                            "be reaped after SIGKILL.",
-                            file=sys.stderr,
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    if operation_interrupted or timed_out or wait_error is not None:
+                        report_diagnostic(
+                            "Warning: desktop-file-validate wait also failed."
                         )
-                    else:
+                    elif isinstance(exc, subprocess.TimeoutExpired):
                         wait_error = TemporaryLauncherError(
                             "desktop-file-validate could not be reaped after "
                             "termination"
                         )
                         wait_error.__cause__ = exc
-                if process.stdout is not None:
-                    try:
-                        process.stdout.close()
-                    except OSError as exc:
-                        print(
-                            "Warning: unable to close desktop-file-validate output: "
-                            f"{exc}.",
-                            file=sys.stderr,
-                        )
+                    else:
+                        wait_error = exc
+                finally:
+                    if process.stdout is not None:
+                        try:
+                            process.stdout.close()
+                        except OSError as exc:
+                            report_diagnostic(
+                                "Warning: unable to close desktop-file-validate output: "
+                                f"{exc}."
+                            )
                 if wait_error is not None:
                     raise wait_error
 
@@ -948,19 +949,15 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
         return
 
     validator_output = b"".join(output_chunks).decode("utf-8", "replace")
-    print(
+    report_diagnostic(
         "Error: the generated desktop launcher failed validation "
-        f"(status {process.returncode}).",
-        file=sys.stderr,
+        f"(status {process.returncode})."
     )
     if validator_output:
-        print(validator_output.rstrip("\n"), file=sys.stderr)
+        report_diagnostic(validator_output.rstrip("\n"))
     if output_truncated:
-        print("[validator output truncated at 64 KiB]", file=sys.stderr)
-    print(
-        "The previously installed launcher, if any, was left unchanged.",
-        file=sys.stderr,
-    )
+        report_diagnostic("[validator output truncated at 64 KiB]")
+    report_diagnostic("The previously installed launcher, if any, was left unchanged.")
     raise ReportedLauncherError
 
 
@@ -1080,7 +1077,7 @@ def remove_launcher_staging_directory(parent_fd: int, name: str) -> None:
                 return
             raise
 
-        with owned_directory_descriptor(child_fd):
+        with owned_descriptor(child_fd):
             child_stat = os.fstat(child_fd)
             parent_stat = os.fstat(parent_fd)
             parent_mount_id = descriptor_mount_id(parent_fd)
@@ -1372,8 +1369,10 @@ def install_launcher(
                     icon_content,
                 )
             with defer_shutdown_interruptions():
-                launcher_temporary = f".install.{secrets.token_hex(12)}"
-                os.mkdir(launcher_temporary, mode=0o700, dir_fd=launcher_fd)
+                candidate = f".install.{secrets.token_hex(12)}"
+                os.mkdir(candidate, mode=0o700, dir_fd=launcher_fd)
+                # Only a successful mkdir transfers cleanup responsibility.
+                launcher_temporary = candidate
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
@@ -1530,15 +1529,9 @@ def install_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    print(
-                        f"Warning: unable to roll back the {label}: {rollback_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
-                    print(
-                        f"Warning: unable to clean the {label}: {cleanup_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Publication is already committed after final validation. Cleanup
                 # failures are reported but must not turn that committed state into
                 # an error that can no longer be rolled back.
@@ -1724,25 +1717,18 @@ def uninstall_launcher(
                         cleanup_failures.append((f"{label} backup", cleanup_error))
 
                 for label, rollback_error in rollback_failures:
-                    print(
-                        f"Warning: unable to roll back the {label}: {rollback_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to roll back the {label}: {rollback_error}.")
                 for label, cleanup_error in cleanup_failures:
-                    print(
-                        f"Warning: unable to clean the {label}: {cleanup_error}.",
-                        file=sys.stderr,
-                    )
+                    report_diagnostic(f"Warning: unable to clean the {label}: {cleanup_error}.")
                 # Removal is already committed after final validation. Cleanup
                 # failures are reported but must not create a non-restorable error.
 
         try:
             remove_anchored_directory_if_empty(data_fd, APP_ID, launcher_fd)
         except OSError as cleanup_error:
-            print(
+            report_diagnostic(
                 "Warning: unable to remove the empty launcher directory: "
-                f"{cleanup_error}.",
-                file=sys.stderr,
+                f"{cleanup_error}."
             )
         raise_pending_shutdown()
 
@@ -1789,16 +1775,13 @@ def main() -> int:
         except ReportedLauncherError:
             result_status = EXIT_VALIDATION
         except TemporaryLauncherError as exc:
-            print(f"Error: {exc}.", file=sys.stderr)
+            report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_TEMPORARY
         except LauncherError as exc:
-            print(f"Error: {exc}.", file=sys.stderr)
+            report_diagnostic(f"Error: {exc}.")
             result_status = EXIT_VALIDATION
         except OSError as exc:
-            print(
-                f"Error: launcher filesystem operation failed: {exc}.",
-                file=sys.stderr,
-            )
+            report_diagnostic(f"Error: launcher filesystem operation failed: {exc}.")
             result_status = EXIT_IO
 
         raise_pending_shutdown()

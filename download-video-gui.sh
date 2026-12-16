@@ -49,7 +49,10 @@ ZENITY_STATUS=0
 ZENITY_ERROR=''
 ZENITY_PID=''
 ZENITY_CAPTURE_DIR=''
+ZENITY_CAPTURE_IDENTITY=''
 ZENITY_DIAGNOSTIC_DIR=''
+ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
+ZENITY_DIAGNOSTIC_FILE_IDENTITY=''
 PROGRESS_MONITOR_PID=''
 PROGRESS_PIPE=''
 PROGRESS_MONITOR_ERROR_FILE=''
@@ -117,6 +120,16 @@ private_directory_chain_is_safe() {
     return 0
 }
 
+# Match ASCII controls and the UTF-8 encoding of C1 controls independently
+# of the dialog locale. Raw continuation bytes can also belong to valid names.
+gui_private_root_name_is_safe() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local c1=$'\xc2[\x80-\x9f]'
+
+    [[ $1 == /* && ! $1 =~ [[:cntrl:]] && ! $1 =~ ${c1} ]]
+}
+
 # Canonicalize an intended private root and authenticate the complete existing
 # prefix. A later creator must revalidate the full chain after mkdir wins any
 # race for the missing suffix.
@@ -126,11 +139,14 @@ resolve_private_directory_target() {
     local existing_ancestor=''
     local resolved_candidate=''
 
-    [[ ${candidate} == /* && ! ${candidate} =~ [[:cntrl:]] ]] || return 1
-    resolved_candidate=$(realpath -m -- "${candidate}" 2>/dev/null) \
-        || return 1
-    [[ ${resolved_candidate} == /* &&
-        ! ${resolved_candidate} =~ [[:cntrl:]] ]] || return 1
+    # shellcheck disable=SC2310 # Reject the input before canonicalization.
+    gui_private_root_name_is_safe "${candidate}" || return 1
+    # Keep a final LF in the target name distinct from realpath's newline.
+    resolved_candidate=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    [[ ${resolved_candidate} == *$'\n.' ]] || return 1
+    resolved_candidate=${resolved_candidate%$'\n.'}
+    # shellcheck disable=SC2310 # A symlink may introduce a control character.
+    gui_private_root_name_is_safe "${resolved_candidate}" || return 1
     printf -v "${output_variable}" '%s' "${resolved_candidate}" || return 1
 
     existing_ancestor=${resolved_candidate}
@@ -201,22 +217,44 @@ initialize_gui_paths() {
     readonly CONFIG_DIR STATE_DIR CONFIG_FILE
 }
 
+# These lines are supplemental. Keep the status selected by startup or by
+# the dialog's caller even when the diagnostic pipe has lost its reader.
+gui_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
+# Accept exactly one nonempty LF-terminated record before substitution can
+# discard a NUL or trailing empty lines. The producer's locale is independent
+# of this byte count. All callers require pipefail.
+read_gui_record() {
+    local record=''
+
+    if IFS= LC_ALL=C read -r -d '' -n 65536 record; then
+        return 1
+    elif (($? != 1)); then
+        return 1
+    fi
+    [[ ${record} == *$'\n' ]] || return 1
+    record=${record%$'\n'}
+    [[ -n ${record} && ${record} != *$'\n'* ]] || return 1
+    printf '%s' "${record}"
+}
+
 resolve_runtime_tmpdir() {
     local output_variable=$1
     local helper_path="${SCRIPT_DIR}/private-aria2-plan.py"
     local resolved_candidate=''
 
     if [[ -L ${helper_path} || ! -f ${helper_path} || ! -r ${helper_path} ]]; then
-        printf '%s\n' 'Error: the private storage helper is missing or unsafe.' >&2
+        gui_stderr 'Error: the private storage helper is missing or unsafe.'
         return 1
     fi
     # GUI URL input and live diagnostics need the same local-filesystem and
     # private-permission guarantees as the engine's authentication metadata.
-    if ! resolved_candidate=$(python3 "${helper_path}" private-root) \
-        || [[ ${resolved_candidate} != /* ||
-            ${resolved_candidate} =~ [[:cntrl:]] ]]; then
-        return 1
-    fi
+    # shellcheck disable=SC2310 # Check the whole allocator pipeline explicitly.
+    resolved_candidate=$(python3 -I -B "${helper_path}" private-root | read_gui_record) || return 1
+    # shellcheck disable=SC2310 # Reject the entire path before exporting it.
+    gui_private_root_name_is_safe "${resolved_candidate}" || return 1
 
     printf -v "${output_variable}" '%s' "${resolved_candidate}" || return 1
     return 0
@@ -258,10 +296,87 @@ show_error() {
         --ok-label='Close' \
         --width=520
     if ((ZENITY_STATUS != 0)); then
-        printf 'Error: %s\n' "${message}" >&2
+        gui_stderr "Error: ${message}"
     fi
 
     return 0
+}
+
+# The private directory and its one payload have independent lifetimes.
+# Compare birth time too where available, since a deleted inode can be reused.
+read_zenity_diagnostic_identity() {
+    (($# == 3)) || return 2
+    local output_variable=$1
+    local directory=$2
+    local kind=$3
+    local LC_ALL=C
+    local path=''
+    local metadata=''
+    local expected=''
+
+    [[ ${RUNTIME_TMPDIR} == /* &&
+        ${directory} == "${RUNTIME_TMPDIR%/}"/zenity-diagnostic.???????? &&
+        ${directory##*.} =~ ^[[:alnum:]]{8}$ &&
+        -d ${directory} && ! -L ${directory} ]] || return 1
+    case ${kind} in
+        directory)
+            path=${directory}
+            expected="${EUID}:700:"
+            ;;
+        file)
+            path="${directory}/diagnostic.txt"
+            [[ -f ${path} && ! -L ${path} ]] || return 1
+            expected="${EUID}:600:1:"
+            ;;
+        *) return 2 ;;
+    esac
+    metadata=$(LC_ALL=C TZ=UTC0 stat -c '%u:%a:%h:%d:%i:%w' -- "${path}" 2>/dev/null) || return 1
+    [[ ${metadata} == "${expected}"* &&
+        ${metadata} =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:.+$ ]] || return 1
+    printf -v "${output_variable}" '%s' "${metadata}"
+}
+
+zenity_diagnostic_matches_registration() {
+    local identity=''
+    local directory=${ZENITY_DIAGNOSTIC_DIR}
+
+    # shellcheck disable=SC2310 # The directory must be confirmed before checking its payload.
+    read_zenity_diagnostic_identity identity "${directory}" directory || return 1
+    [[ ${identity} == "${ZENITY_DIAGNOSTIC_DIR_IDENTITY}" ]] || return 1
+    if [[ -z ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]]; then
+        [[ ! -e ${directory}/diagnostic.txt && ! -L ${directory}/diagnostic.txt ]]
+        return
+    fi
+    # shellcheck disable=SC2310 # Treat a failed inspection as lost ownership.
+    read_zenity_diagnostic_identity identity "${directory}" file || return 1
+    [[ ${identity} == "${ZENITY_DIAGNOSTIC_FILE_IDENTITY}" ]]
+}
+
+# Keep the creation descriptor until the filter finishes. Never reopen a
+# name that could now refer to a different file. Scope noclobber locally.
+write_zenity_diagnostic() {
+    (($# == 2)) || return 2
+    local -
+    local directory=$1
+    local diagnostic_text=$2
+    local file="${directory}/diagnostic.txt"
+    local identity=''
+    local forbidden_source_name=''
+
+    [[ ! -e ${file} && ! -L ${file} ]] || return 1
+    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162') || return 1
+    set -C
+    {
+        # shellcheck disable=SC2310 # Confirm the path and its open file before assigning ownership.
+        read_zenity_diagnostic_identity identity "${directory}" file || return 1
+        [[ ! -L ${file} && ${file} -ef /proc/${BASHPID}/fd/1 ]] || return 1
+        ZENITY_DIAGNOSTIC_FILE_IDENTITY=${identity}
+        printf '%s\n' "${diagnostic_text}" \
+            | LC_ALL=C sed -E \
+                -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
+                -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
+            | tail -c "${ZENITY_CAPTURE_MAX_BYTES}"
+    } >"${file}"
 }
 
 show_zenity_error() {
@@ -269,38 +384,40 @@ show_zenity_error() {
     local diagnostic_dir=''
     local diagnostic_file=''
     local diagnostic_text=${ZENITY_ERROR}
-    local forbidden_source_name=''
 
     if [[ -z ${diagnostic_text} ]]; then
         show_error "${message}"
         return 0
     fi
 
+    # shellcheck disable=SC2310 # Do not overwrite an unresolved registration.
+    if ! remove_temporary_zenity_diagnostic; then
+        show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
+        return 0
+    fi
     begin_signal_registration
-    if ! ZENITY_DIAGNOSTIC_DIR=$(mktemp -d \
-        --tmpdir="${RUNTIME_TMPDIR}" zenity-diagnostic.XXXXXXXX); then
-        ZENITY_DIAGNOSTIC_DIR=''
+    # shellcheck disable=SC2310 # Reject failed allocation and malformed output before registration.
+    if ! diagnostic_dir=$(mktemp -d \
+        --tmpdir="${RUNTIME_TMPDIR}" zenity-diagnostic.XXXXXXXX && printf '.') \
+        || [[ ${diagnostic_dir} != *$'\n.' ]] \
+        || ! read_zenity_diagnostic_identity ZENITY_DIAGNOSTIC_DIR_IDENTITY \
+            "${diagnostic_dir%$'\n.'}" directory; then
         finish_signal_registration
         show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
         return 0
     fi
-    finish_signal_registration
-    diagnostic_dir=${ZENITY_DIAGNOSTIC_DIR}
+    diagnostic_dir=${diagnostic_dir%$'\n.'}
+    ZENITY_DIAGNOSTIC_DIR=${diagnostic_dir}
     diagnostic_file="${diagnostic_dir}/diagnostic.txt"
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
-    if ! chmod 700 -- "${diagnostic_dir}" \
-        || ! printf '%s\n' "${diagnostic_text}" \
-        | LC_ALL=C sed -E \
-            -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
-            -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
-            | tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
-                >"${diagnostic_file}" \
-        || ! chmod 600 -- "${diagnostic_file}"; then
-        # shellcheck disable=SC2310 # Removal failure is reported internally; preserve the safe fallback dialog.
+    # shellcheck disable=SC2310 # A failed write must never offer a partial diagnostic.
+    if ! write_zenity_diagnostic "${diagnostic_dir}" "${diagnostic_text}"; then
+        finish_signal_registration
+        # shellcheck disable=SC2310 # Never unlink an unregistered file.
         remove_temporary_zenity_diagnostic || true
         show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
         return 0
     fi
+    finish_signal_registration
 
     show_diagnostic_dialog \
         "${APP_DIALOG_TITLE}" \
@@ -316,11 +433,26 @@ show_zenity_error() {
 # GLib decodes dialog arguments using LC_CTYPE, including Unicode media paths.
 # Keep an existing UTF-8 environment intact; otherwise adapt only Zenity's
 # character encoding without changing the GUI shell, worker or message locale.
+# A locale diagnostic must veto the probe even when the exit status is
+# zero. Forward only stdout to the record reader and reject any stderr byte.
+gui_locale_charmap() {
+    {
+        locale charmap 2>&1 >&3 3>&- | {
+            if IFS= LC_ALL=C read -r -d '' -n1 _; then
+                return 1
+            else
+                [[ $? == 1 ]]
+            fi
+        }
+    } 3>&1 | read_gui_record
+}
+
 zenity_locale_is_utf8() {
     local candidate=$1
     local charmap=''
 
-    charmap=$(LC_ALL="${candidate}" locale charmap 2>&1) || return 1
+    # shellcheck disable=SC2310 # A failed probe rejects only this candidate.
+    charmap=$(LC_ALL="${candidate}" gui_locale_charmap) || return 1
     [[ ${charmap} == UTF-8 || ${charmap} == UTF8 ]]
 }
 
@@ -334,9 +466,9 @@ initialize_zenity_command() {
     ZENITY_COMMAND=(zenity)
     # locale may return zero while reporting invalid categories on stderr.
     # Its successful charmap protocol is exactly one nonempty line.
-    if ! charmap=$(locale charmap 2>&1) \
-        || [[ -z ${charmap} || ${charmap} == *$'\n'* ]]; then
-        printf '%s\n' 'Error: unable to inspect the character encoding for Zenity.' >&2
+    # shellcheck disable=SC2310 # The probe explicitly propagates its pipeline status.
+    if ! charmap=$(gui_locale_charmap); then
+        gui_stderr 'Error: unable to inspect the character encoding for Zenity.'
         return 69
     fi
     if [[ ${charmap} == UTF-8 || ${charmap} == UTF8 ]]; then
@@ -353,7 +485,7 @@ initialize_zenity_command() {
     done
     if [[ -z ${selected} ]]; then
         if ! available=$(LC_ALL=C locale -a 2>/dev/null); then
-            printf '%s\n' 'Error: unable to enumerate installed locales for Zenity.' >&2
+            gui_stderr 'Error: unable to enumerate installed locales for Zenity.'
             return 69
         fi
         while IFS= read -r candidate; do
@@ -366,7 +498,7 @@ initialize_zenity_command() {
         done <<<"${available}"
     fi
     if [[ -z ${selected} ]]; then
-        printf '%s\n' 'Error: Zenity requires an installed UTF-8 locale to preserve Unicode text and paths.' >&2
+        gui_stderr 'Error: Zenity requires an installed UTF-8 locale to preserve Unicode text and paths.'
         return 69
     fi
     ZENITY_COMMAND=(env -u LC_ALL "LC_CTYPE=${selected}")
@@ -381,6 +513,78 @@ initialize_zenity_command() {
     ZENITY_COMMAND+=(zenity)
 }
 
+read_zenity_capture_identity() {
+    local output_variable=$1
+    local directory=${ZENITY_CAPTURE_DIR}
+    local metadata=''
+
+    [[ ${RUNTIME_TMPDIR} == /* &&
+        ${directory} == "${RUNTIME_TMPDIR%/}"/zenity-capture.???????? &&
+        -d ${directory} && ! -L ${directory} ]] || return 1
+    metadata=$(LC_ALL=C stat -c '%d:%i' -- "${directory}" 2>/dev/null) || return 1
+    [[ ${metadata} =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    printf -v "${output_variable}" '%s' "${metadata}"
+}
+
+# Keep ownership across an unsuccessful removal. A later dialog or EXIT
+# may retry only the same directory, never a replacement at that name.
+remove_zenity_capture() {
+    local identity=''
+    local removed=false
+
+    [[ -n ${ZENITY_CAPTURE_DIR} ]] || return 0
+    if [[ ${CLEANUP_DONE} != true ]]; then
+        begin_signal_registration
+    fi
+    # shellcheck disable=SC2310 # An unconfirmed directory must be preserved.
+    if ! read_zenity_capture_identity identity \
+        || [[ ${identity} != "${ZENITY_CAPTURE_IDENTITY}" ]]; then
+        gui_cleanup_warning 'unable to confirm the private Zenity capture identity.'
+    elif rm -rf -- "${ZENITY_CAPTURE_DIR}" 2>/dev/null; then
+        ZENITY_CAPTURE_DIR=''
+        ZENITY_CAPTURE_IDENTITY=''
+        removed=true
+    else
+        gui_cleanup_warning 'unable to remove the private Zenity capture.'
+    fi
+    if [[ ${CLEANUP_DONE} != true ]]; then
+        finish_signal_registration
+    fi
+    [[ ${removed} == true ]]
+}
+
+# Count bytes, not characters, and never admit a partial or NUL-delimited reply.
+read_zenity_output() {
+    (($# == 4)) || return 2
+    local LC_ALL=C
+    local record=''
+    local read_status=0
+
+    [[ -f $2 && ! -L $2 ]] || return 1
+    {
+        IFS= read -r -d '' -n "$((ZENITY_CAPTURE_MAX_BYTES + 1))" record \
+            || read_status=$?
+    } 2>/dev/null <"$2" || return 1
+    [[ ${read_status} == 1 && ${#record} == "$3" ]] || return 1
+    case $4 in
+        folder)
+            # Remove only Zenity's LF. Preserve any other LF for the path validator.
+            [[ ${record} == *$'\n' ]] || return 1
+            record=${record%$'\n'}
+            ;;
+        entry)
+            # Keep any extra line break for validation before trimming the URL.
+            record=${record%$'\n'}
+            ;;
+        text)
+            # Match command substitution's trailing LF removal on validated data.
+            record=$(printf '%s' "${record}") || return 1
+            ;;
+        *) return 2 ;;
+    esac
+    printf -v "$1" '%s' "${record}"
+}
+
 run_zenity_capture() {
     local output_variable=$1
     shift
@@ -389,24 +593,48 @@ run_zenity_capture() {
     local error_snapshot=''
     local output_file=''
     local output=''
+    local text_kind=text
     local restore_errexit=false
     local status=0
 
+    if [[ ${1-} == --entry ]]; then
+        text_kind=entry
+    fi
     ZENITY_ERROR=''
 
+    # shellcheck disable=SC2310 # Do not lose a pending capture to a new dialog.
+    if ! remove_zenity_capture; then
+        ZENITY_STATUS=70
+        ZENITY_ERROR='A previous Zenity capture could not be removed.'
+        printf -v "${output_variable}" '%s' ''
+        return 0
+    fi
+    begin_signal_registration
     ZENITY_CAPTURE_DIR=$(mktemp -d \
         --tmpdir="${RUNTIME_TMPDIR}" zenity-capture.XXXXXXXX) || {
+        ZENITY_CAPTURE_DIR=''
+        finish_signal_registration
         ZENITY_STATUS=70
         ZENITY_ERROR='Unable to create the temporary Zenity capture directory.'
         printf -v "${output_variable}" '%s' ''
         return 0
     }
+    # shellcheck disable=SC2310 # Withhold writes and deletion on failed admission.
+    if ! read_zenity_capture_identity ZENITY_CAPTURE_IDENTITY; then
+        ZENITY_CAPTURE_IDENTITY=''
+        finish_signal_registration
+        ZENITY_STATUS=70
+        ZENITY_ERROR='Unable to identify the temporary Zenity capture directory.'
+        printf -v "${output_variable}" '%s' ''
+        return 0
+    fi
+    finish_signal_registration
     output_file="${ZENITY_CAPTURE_DIR}/stdout"
     error_file="${ZENITY_CAPTURE_DIR}/stderr"
     error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"
     if ! : >"${output_file}" || ! : >"${error_file}"; then
-        rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-        ZENITY_CAPTURE_DIR=''
+        # shellcheck disable=SC2310 # Keep the original creation error.
+        remove_zenity_capture || true
         ZENITY_STATUS=70
         ZENITY_ERROR='Unable to create the temporary Zenity capture files.'
         printf -v "${output_variable}" '%s' ''
@@ -447,18 +675,25 @@ run_zenity_capture() {
             ZENITY_ERROR='Unable to read Zenity diagnostics safely.'
         fi
     fi
+    # shellcheck disable=SC2310 # Both reader paths explicitly check status and byte count.
     if ! capture_size=$(stat -c '%s' -- "${output_file}" 2>/dev/null) \
-        || [[ ! ${capture_size} =~ ^[0-9]+$ ]]; then
+        || [[ ! ${capture_size} =~ ^[0-9]{1,16}$ ]]; then
         status=70
         ZENITY_ERROR='Unable to inspect Zenity output.'
-    elif ((capture_size > ZENITY_CAPTURE_MAX_BYTES)); then
+    elif ((10#${capture_size} > ZENITY_CAPTURE_MAX_BYTES)); then
         status=70
         ZENITY_ERROR='Zenity output exceeded the 64 KiB capture limit.'
-    else
-        output=$(<"${output_file}")
+    elif [[ ${1-} == --file-selection && ${status} == 0 ]]; then
+        if ! read_zenity_output output "${output_file}" "${capture_size}" folder; then
+            status=70
+            ZENITY_ERROR='Unable to read the selected folder safely.'
+        fi
+    elif ! read_zenity_output output "${output_file}" "${capture_size}" "${text_kind}"; then
+        status=70
+        ZENITY_ERROR='Unable to read Zenity output safely.'
     fi
-    rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-    ZENITY_CAPTURE_DIR=''
+    # shellcheck disable=SC2310 # Preserve the collected dialog status.
+    remove_zenity_capture || true
 
     case ${status} in
         0 | 1 | 5)
@@ -509,33 +744,39 @@ resolve_script_dir() {
 recover_worker_pgid() {
     local worker_pid=$1
     local children_file="/proc/${worker_pid}/task/${worker_pid}/children"
-    local children=''
     local candidate
     local candidate_start_time=''
     local -a child_pids=()
 
     # With monitor mode disabled, the direct worker becomes the new session
     # leader without an intermediate setsid supervisor.
+    # shellcheck disable=SC2310 # Bind both discovery routes to the captured direct child.
+    worker_pid_is_current false || return 1
+    [[ ${worker_pid} == "${WORKER_PID}" ]] || return 1
     # shellcheck disable=SC2310 # This predicate authenticates the recovered group.
     if process_is_session_group_leader \
-        "${worker_pid}" "${BASHPID}" candidate_start_time false; then
+        "${worker_pid}" "${BASHPID}" candidate_start_time false \
+        && [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]]; then
         WORKER_PGID=${worker_pid}
         WORKER_PGID_START_TIME=${candidate_start_time}
         return 0
     fi
 
     [[ -r ${children_file} ]] || return 1
-    if ! { IFS= read -r children <"${children_file}" || [[ -n ${children} ]]; } 2>/dev/null; then
+    # Keep the trailing space on every procfs PID so a truncated prefix cannot match.
+    if ! { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null; then
         return 1
     fi
-    read -r -a child_pids <<<"${children}"
 
     for candidate in "${child_pids[@]}"; do
+        [[ ${candidate} == *' ' ]] || continue
+        candidate=${candidate% }
         [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
         candidate_start_time=''
         # shellcheck disable=SC2310 # This predicate authenticates the recovered group.
         if process_is_session_group_leader \
-            "${candidate}" "${worker_pid}" candidate_start_time false; then
+            "${candidate}" "${worker_pid}" candidate_start_time false \
+            && worker_pid_is_current false; then
             WORKER_PGID=${candidate}
             WORKER_PGID_START_TIME=${candidate_start_time}
             return 0
@@ -551,7 +792,7 @@ process_is_session_group_leader() {
     local expected_parent=$2
     local output_variable=$3
     local allow_zombie=$4
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
     local process_parent=''
     local process_group=''
@@ -561,10 +802,14 @@ process_is_session_group_leader() {
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    # A token-only group recheck must still refuse an ambiguous renamed leader.
+    [[ -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -619,7 +864,7 @@ process_is_direct_child_of() {
     local output_variable=$3
     local allow_zombie=$4
     local process_parent=''
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
     local process_start_time=''
     local -a process_fields=()
@@ -627,10 +872,11 @@ process_is_direct_child_of() {
     [[ ${pid} =~ ^[1-9][0-9]*$ && ${expected_parent} =~ ^[1-9][0-9]*$ ]] \
         || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -682,22 +928,29 @@ process_has_worker_identity_token() {
 }
 
 process_has_worker_group_identity() {
-    (($# == 2)) || return 2
+    (($# == 2 || $# == 3)) || return 2
     local pid=$1
     local expected_start_time=$2
+    # Only a token check can return a newly authenticated start time.
+    [[ $# == 2 || (-z ${expected_start_time} && $3 == member_start) ]] || return 2
     local observed_start_time=''
     local process_session=''
-    local process_stat=''
+    local -a process_stat=()
     local process_state=''
     local -a process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ &&
         ${WORKER_PGID} =~ ^[1-9][0-9]*$ ]] || return 1
     [[ -r /proc/${pid}/stat ]] || return 1
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 process_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${process_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${process_stat##*) }"
+    # A member's comm can span lines. Keep the stricter token-only
+    # leader check from process_is_session_group_leader.
+    [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
+    # stop_worker runs as a predicate. A failed split can still assign fields.
+    IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_session=${process_fields[3]}
@@ -720,7 +973,11 @@ process_has_worker_group_identity() {
     process_has_worker_identity_token "${pid}" || return 1
     # Recheck the same PID and its group fields after reading /proc/PID/environ
     # so an exiting token-bearing process cannot authenticate a replacement.
-    process_has_worker_group_identity "${pid}" "${observed_start_time}"
+    # shellcheck disable=SC2310 # A failed identity predicate must leave the output untouched.
+    process_has_worker_group_identity "${pid}" "${observed_start_time}" || return 1
+    if (($# == 3)); then
+        printf -v "$3" '%s' "${observed_start_time}" || return 1
+    fi
 }
 
 worker_group_has_identity_token() {
@@ -742,17 +999,18 @@ worker_group_has_identity_token() {
 
 # A zombie leader can retain live sibling threads and their shared FDs.
 process_threads_are_quiescent() {
-    local pid=$1 expected_start=$2 task_path task_stat task_observation
+    local pid=$1 expected_start=$2 task_path task_observation
     local tasks="" previous_tasks=""
-    local -a fields=()
+    local -a fields=() task_stat=()
 
     for task_observation in 1 2; do
         tasks=""
         for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
-            if ! { IFS= read -r task_stat <"${task_path}"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
+                || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
             fi
-            read -r -a fields <<<"${task_stat##*) }"
+            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
@@ -761,16 +1019,17 @@ process_threads_are_quiescent() {
         [[ ${task_observation} != 2 || ${tasks} == "${previous_tasks}" ]] || return 1
         previous_tasks=${tasks}
     done
-    if ! { IFS= read -r task_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 task_stat <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${task_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a fields <<<"${task_stat##*) }"
+    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
 
 worker_group_has_live_member() {
     local process_dir=''
-    local process_stat=''
+    local -a process_stat=()
     local observation members='' previous_members='' inventory_self_seen=false
     local -a process_fields=()
 
@@ -786,12 +1045,12 @@ worker_group_has_live_member() {
                 inventory_self_seen=true
                 continue
             fi
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_dir} ]] || return 0
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat##*) }"
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
@@ -828,16 +1087,23 @@ def process_paths():
     return paths
 
 
+def process_stat(path):
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
+
+
 def process_quiescent(pid, start):
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
-        fields = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
         if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            row = (task / 'stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            row = process_stat(task / 'stat')
             if row[0] not in ('Z', 'X'):
                 return False
             tasks.add((task.name, row[19]))
@@ -860,7 +1126,7 @@ zombies = []
 try:
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -875,7 +1141,7 @@ try:
     repeated = []
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -886,7 +1152,7 @@ try:
         sys.exit(1)
     for path, start in zombies:
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if fields[19] != start or not process_quiescent(path.parent.name, start):
@@ -914,7 +1180,7 @@ worker_group_may_be_alive() {
 
 process_is_running() {
     local pid=$1
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
@@ -923,10 +1189,11 @@ process_is_running() {
     # kill -0 also succeeds for a zombie. A zombie has already terminated and
     # must not keep the progress producer alive while Bash is waiting to reap it.
     if [[ -r /proc/${pid}/stat ]]; then
-        if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${process_stat##*) }
+        process_state=${stat_record[0]##*) }
         process_state=${process_state%% *}
         if [[ ${process_state} != Z && ${process_state} != X ]]; then
             return 0
@@ -939,22 +1206,22 @@ process_is_running() {
 
 gui_child_is_running() {
     local pid=$1
-    local process_fields_text=''
-    local process_parent=''
-    local process_stat=''
-    local process_state=''
+    local -a stat_record=()
+    local -a process_fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     if [[ ! -r /proc/${pid}/stat ]]; then
         return 1
     fi
-    if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+    if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+        || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    process_fields_text=${process_stat##*) }
-    read -r process_state process_parent _ <<<"${process_fields_text}"
-    [[ ${process_parent} == "${BASHPID}" &&
-        ${process_state} != Z && ${process_state} != X ]]
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    ((${#process_fields[@]} >= 20)) || return 1
+    [[ ${process_fields[1]} == "${BASHPID}" &&
+        ${process_fields[0]} != Z && ${process_fields[0]} != X &&
+        ${process_fields[19]} =~ ^[1-9][0-9]*$ ]]
 }
 
 signal_gui_children() {
@@ -973,13 +1240,14 @@ signal_gui_children() {
 }
 
 gui_children_are_running() {
+    # Unreadable identity forbids signalling but cannot justify a blocking wait.
     # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
-    if [[ -n ${ZENITY_PID} ]] && gui_child_is_running "${ZENITY_PID}"; then
+    if [[ -n ${ZENITY_PID} ]] && process_is_running "${ZENITY_PID}"; then
         return 0
     fi
     # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
     if [[ -n ${PROGRESS_MONITOR_PID} ]] \
-        && gui_child_is_running "${PROGRESS_MONITOR_PID}"; then
+        && process_is_running "${PROGRESS_MONITOR_PID}"; then
         return 0
     fi
     return 1
@@ -1044,7 +1312,6 @@ worker_tree_alive() {
 signal_worker_tree() {
     local signal_name=$1
     local children_file
-    local children=''
     local candidate
     local signaled_target=false
     local group_signal_succeeded=false
@@ -1081,15 +1348,11 @@ signal_worker_tree() {
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         children_file="/proc/${WORKER_PID}/task/${WORKER_PID}/children"
         if [[ -r ${children_file} ]]; then
-            children=''
-            if { IFS= read -r children <"${children_file}" || [[ -n ${children} ]]; } 2>/dev/null; then
-                read -r -a child_pids <<<"${children}"
-            fi
+            { mapfile -d ' ' child_pids <"${children_file}"; } 2>/dev/null || child_pids=()
         fi
     fi
 
-    # Do not treat a successful existence probe as successful delivery.
-    # kill itself is the authoritative, race-free result.
+    # A successful existence probe cannot establish delivery.
     if [[ -n ${WORKER_PGID} ]]; then
         # shellcheck disable=SC2310 # Identity and liveness gate negative-PGID delivery.
         if worker_group_is_current \
@@ -1103,21 +1366,22 @@ signal_worker_tree() {
     # timeout and timed probes can own another group in this session. A
     # successful main-group signal does not cover them. Each extra target
     # must independently prove the inherited token and unchanged identity.
-    local process_dir process_pid process_stat
-    local -a process_fields=()
+    local process_dir process_pid member_start=''
+    local -a process_fields=() process_stat=()
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         # shellcheck disable=SC2310 # Token plus revalidated session identity grants authority.
-        if process_has_worker_group_identity "${process_pid}" ''; then
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+        if process_has_worker_group_identity "${process_pid}" '' member_start; then
+            if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+                || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat##*) }"
-            [[ ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
+            # A second stat may be short or describe a replacement without the token.
+            [[ ${process_fields[19]:-} == "${member_start}" && ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
             # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
-            if process_has_worker_group_identity "${process_pid}" "${process_fields[19]}"; then
-                signal_owned_process "${process_pid}" "${process_fields[19]}" "${WORKER_PGID}" "${signal_name}" || true
+            if process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+                signal_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" "${signal_name}" || true
             fi
         fi
     done
@@ -1126,17 +1390,21 @@ signal_worker_tree() {
     # immediately before using it as either a group or direct-process target.
     if [[ ${group_signal_succeeded} != true ]]; then
         for candidate in "${child_pids[@]}"; do
+            [[ ${candidate} == *' ' ]] || continue
+            candidate=${candidate% }
             [[ ${candidate} =~ ^[1-9][0-9]*$ ]] || continue
 
             candidate_start_time=''
             # shellcheck disable=SC2310 # Each branch authenticates the current child before signaling.
             if process_is_session_group_leader \
                 "${candidate}" "${WORKER_PID}" candidate_start_time false; then
-                if kill "-${signal_name}" -- "-${candidate}" 2>/dev/null; then
+                # shellcheck disable=SC2310 # The launcher may have changed since the snapshot.
+                if worker_pid_is_current false && kill "-${signal_name}" -- "-${candidate}" 2>/dev/null; then
                     signaled_target=true
                 fi
             elif process_is_direct_child_of \
                 "${candidate}" "${WORKER_PID}" candidate_start_time false \
+                && worker_pid_is_current false \
                 && kill "-${signal_name}" -- "${candidate}" 2>/dev/null; then
                 signaled_target=true
             fi
@@ -1154,53 +1422,54 @@ signal_worker_tree() {
 }
 
 signal_worker_consumers_kill() {
-    local process_dir process_pid process_stat leader_start=''
+    local process_dir process_pid leader_start='' member_start=''
     local consumers_alive=false
-    local -a fields=()
+    local -a fields=() process_stat=()
 
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
         # shellcheck disable=SC2310 # Token and start identity authenticate each target.
-        if process_has_worker_group_identity "${process_pid}" ''; then
-            process_stat=''
-            if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
-                continue
-            fi
-            read -r -a fields <<<"${process_stat##*) }"
-            # shellcheck disable=SC2310 # Revalidate after the independent identity read.
-            if process_has_worker_group_identity "${process_pid}" "${fields[19]}"; then
-                escalate_owned_process "${process_pid}" "${fields[19]}" "${WORKER_PGID}" || true
-            fi
+        if process_has_worker_group_identity "${process_pid}" '' member_start \
+            && process_has_worker_group_identity "${process_pid}" "${member_start}"; then
+            escalate_owned_process "${process_pid}" "${member_start}" "${WORKER_PGID}" || true
         fi
     done
     # Presence is a separate veto, including members without a readable token.
     for process_dir in /proc/[0-9]*; do
         process_pid=${process_dir##*/}
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
-        process_stat=''
-        if ! { IFS= read -r process_stat <"${process_dir}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
+            || [[ ${process_stat[0]-} != *$'\n' ]]; then
             [[ ! -d ${process_dir} ]] || consumers_alive=true
             continue
         fi
-        read -r -a fields <<<"${process_stat##*) }"
-        if ((${#fields[@]} <= 3)); then
+        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || ((${#fields[@]} < 20)); then
             consumers_alive=true
-        elif [[ ${fields[3]} == "${WORKER_PGID}" && ${fields[0]} != Z && ${fields[0]} != X ]]; then
-            consumers_alive=true
+        elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
+            # A terminal thread-group leader can still share open files
+            # with a live sibling. Missing proof keeps the retirement veto.
+            # shellcheck disable=SC2310 # Quiescence requires two complete task inventories.
+            if [[ ${fields[0]} != Z && ${fields[0]} != X ]] \
+                || [[ ! ${fields[19]} =~ ^[1-9][0-9]*$ ]] \
+                || ! process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
+                consumers_alive=true
+            fi
         fi
     done
     [[ ${consumers_alive} == false ]] || return 0
     # shellcheck disable=SC2310 # The launch identity still gates leader delivery.
-    if process_has_worker_group_identity "${WORKER_PGID}" '' \
-        && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false; then
+    if process_has_worker_group_identity "${WORKER_PGID}" '' member_start \
+        && process_is_session_group_leader "${WORKER_PGID}" '' leader_start false \
+        && [[ ${leader_start} == "${member_start}" ]]; then
         escalate_owned_process "${WORKER_PGID}" "${leader_start}" "${WORKER_PGID}" || true
     fi
     # shellcheck disable=SC2310 # Covers the older forked setsid wrapper too.
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
-        if { IFS= read -r process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null; then
-            read -r -a fields <<<"${process_stat##*) }"
-            ((${#fields[@]} > 3)) || return 0
+        if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
+            && [[ ${process_stat[0]-} == *$'\n' ]]; then
+            IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+            [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
             escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
         fi
     fi
@@ -1211,12 +1480,10 @@ wait_for_worker_exit() {
     local attempt
     local status=0
     local worker_alive=false
-    local worker_identity_current=false
     local group_alive=false
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         worker_alive=false
-        worker_identity_current=false
         group_alive=false
 
         # Group presence remains a cleanup veto after signaling authority is
@@ -1230,34 +1497,26 @@ wait_for_worker_exit() {
         fi
 
         if [[ -n ${WORKER_PID} ]]; then
-            # shellcheck disable=SC2310 # This probe distinguishes a live child from its cached exit status.
-            if worker_pid_is_current false; then
+            # A missing start time or unreadable stat revokes signal authority,
+            # but a live child can still block wait. Only probe liveness here.
+            # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
+            if process_is_running "${WORKER_PID}"; then
                 worker_alive=true
-            else
-                # A zombie remains an authenticated direct child until Bash
-                # harvests it. Bash may also harvest it asynchronously and keep
-                # only the wait status; either case is safe to wait once the
-                # authenticated group has no live member.
-                # shellcheck disable=SC2310 # A zombie identity is expected here.
-                if worker_pid_is_current true; then
-                    worker_identity_current=true
+            elif [[ -z ${WORKER_PGID} ]] \
+                && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
+                # The no-fork leader can exit before publishing its PGID.
+                # Its possible session vetoes cleanup only for this probe.
+                group_alive=true
+            elif [[ ${group_alive} == false ]]; then
+                set +e
+                wait "${WORKER_PID}" 2>/dev/null
+                status=$?
+                set -e
+                if [[ -z ${WAITED_WORKER_STATUS} ]]; then
+                    WAITED_WORKER_STATUS=${status}
                 fi
-                if [[ ${group_alive} == false ]]; then
-                    set +e
-                    wait "${WORKER_PID}" 2>/dev/null
-                    status=$?
-                    set -e
-                    if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                        WAITED_WORKER_STATUS=${status}
-                    fi
-                    WORKER_PID=''
-                    WORKER_PID_START_TIME=''
-                elif [[ ${worker_identity_current} == false ]]; then
-                    # Bash already harvested the direct child. Keep its cached
-                    # PID solely as a wait handle while group presence or
-                    # uncertain absence still vetoes cleanup.
-                    worker_alive=false
-                fi
+                WORKER_PID=''
+                WORKER_PID_START_TIME=''
             fi
         fi
 
@@ -1274,7 +1533,7 @@ wait_for_worker_exit() {
 
 stop_worker() {
     local attempt
-    # worker_tree_alive is a predicate: status 1 means nothing remains.
+    # Missing identity can also give status 1. Probe liveness before waiting.
     # shellcheck disable=SC2310
     if ! worker_tree_alive; then
         # shellcheck disable=SC2310
@@ -1440,35 +1699,23 @@ validate_temporary_diagnostic_candidate() {
     local output_variable=$1
     local diagnostic_dir=$2
     local candidate_file=$3
-    local candidate_mode=''
-    local candidate_owner=''
     local candidate_size=''
-    local directory_metadata=''
-    local directory_mode=''
-    local directory_owner=''
     local resolved_candidate=''
     local resolved_directory=''
 
-    [[ -d ${diagnostic_dir} && ! -L ${diagnostic_dir} ]] || return 1
-    directory_metadata=$(stat -c '%u:%a' \
-        -- "${diagnostic_dir}" 2>/dev/null) || return 1
-    IFS=: read -r directory_owner directory_mode \
-        <<<"${directory_metadata}"
-    [[ ${directory_owner} == "${EUID}" && ${directory_mode} == 700 ]] \
-        || return 1
+    [[ ${diagnostic_dir} == "${ZENITY_DIAGNOSTIC_DIR}" &&
+        ${candidate_file} == "${diagnostic_dir}/diagnostic.txt" &&
+        -n ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]] || return 1
+    # shellcheck disable=SC2310 # A failed check withholds the viewer.
+    zenity_diagnostic_matches_registration || return 1
     resolved_directory=$(realpath -e -- "${diagnostic_dir}" 2>/dev/null) \
         || return 1
 
     [[ -s ${candidate_file} && -f ${candidate_file} &&
         ! -L ${candidate_file} && -r ${candidate_file} ]] || return 1
-    candidate_owner=$(stat -c '%u' -- "${candidate_file}" 2>/dev/null) \
+    candidate_size=$(LC_ALL=C stat -c '%s' -- "${candidate_file}" 2>/dev/null) \
         || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate_file}" 2>/dev/null) \
-        || return 1
-    candidate_size=$(stat -c '%s' -- "${candidate_file}" 2>/dev/null) \
-        || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 600 &&
-        ${candidate_size} =~ ^[0-9]{1,8}$ ]] || return 1
+    [[ ${candidate_size} =~ ^[0-9]{1,8}$ ]] || return 1
     ((10#${candidate_size} <= ZENITY_CAPTURE_MAX_BYTES)) || return 1
     resolved_candidate=$(realpath -e -- "${candidate_file}" 2>/dev/null) \
         || return 1
@@ -1566,6 +1813,10 @@ ${notice}" \
         --width=560
     case ${ZENITY_STATUS} in
         0)
+            # Recheck the registered spelling before resolving it for Zenity.
+            if [[ ${diagnostic_kind} == temporary ]]; then
+                viewable_file=${candidate_file}
+            fi
             view_diagnostic_file \
                 "${diagnostic_kind}" "${diagnostic_dir}" \
                 "${viewable_file}" \
@@ -1573,9 +1824,8 @@ ${notice}" \
             ;;
         1) ;;
         *)
-            printf 'Error: %s\n' "${message}" >&2
-            printf '%s\n' \
-                'Warning: the diagnostic dialog could not be displayed.' >&2
+            gui_stderr "Error: ${message}" \
+                'Warning: the diagnostic dialog could not be displayed.'
             ;;
     esac
     return 0
@@ -1587,28 +1837,41 @@ gui_cleanup_warning() {
     (printf 'Warning: %s\n' "$@" >&2) || :
 }
 
+# A pathname alone is never authority to move, advertise or remove a log.
+# The caller holds the original regular file open throughout this decision.
+# Cleanup checks ownership even when the expected byte count was not met.
+retained_log_matches_pin() {
+    (($# == 3 || $# == 4)) || return 2
+    local candidate_file=$1
+    local pinned_log=$2
+    local state_identity=$3
+    local expected_bytes=${4-}
+    local parent=${candidate_file%/*}
+    local metadata=''
+
+    [[ -d ${parent} && ! -L ${parent} ]] || return 1
+    metadata=$(stat -c '%d:%i:%u:%a' -- "${parent}" 2>/dev/null) || return 1
+    [[ ${metadata} == "${state_identity}:${EUID}:700" ]] || return 1
+    metadata=$(stat -Lc '%u:%a:%h:%s' -- "${pinned_log}" 2>/dev/null) || return 1
+    [[ ${metadata%:*} == "${EUID}:600:1" &&
+        ($# == 3 || ${metadata##*:} == "${expected_bytes}") &&
+        -f ${candidate_file} && ! -L ${candidate_file} &&
+        ${candidate_file} -ef ${pinned_log} ]]
+}
+
 retain_sanitized_log_impl() {
-    local final_log_name=''
-    local final_log_path=''
-    local final_log_identity=''
     local forbidden_source_name=''
-    local identity_size=''
     local identity_snapshot=''
     local log_snapshot=''
-    local mv_status=0
-    local payload_limit=0
-    local published_log=''
-    local retained_fd=''
+    local pinned_fd=''
+    local pinned_log=''
+    local pinned_metadata=''
     local retained_file=''
     local retained_file_identity=''
-    local retained_file_mode=''
-    local retained_file_owner=''
-    local retained_file_size=''
     local final_payload_snapshot=''
     local sanitized_snapshot=''
     local sanitization_input=''
     local snapshot_size=''
-    local source_identity_after=''
     local state_identity=''
     local state_identity_after=''
     local truncated_snapshot=''
@@ -1710,157 +1973,166 @@ retain_sanitized_log_impl() {
         gui_cleanup_warning 'unable to create a sanitized diagnostic staging file.'
         return 0
     }
-    retained_file_identity=$(stat -c '%d:%i' \
-        -- "${retained_file}" 2>/dev/null) || {
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+    if [[ ! -f ${retained_file} || -L ${retained_file} ]] \
+        || ! retained_file_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
+        || [[ -z ${retained_file_identity} ]] \
+        || ! exec {pinned_fd}<"${retained_file}"; then
+        rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to identify the diagnostic staging file.'
         return 0
-    }
-    retained_file_owner=$(stat -c '%u' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_owner=''
-    retained_file_mode=$(stat -c '%a' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_mode=''
-    if [[ ! -f ${retained_file} || -L ${retained_file} ||
-        ${retained_file_owner} != "${EUID}" ||
-        ${retained_file_mode} != 600 ]]; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        gui_cleanup_warning 'the diagnostic staging file is not private.'
-        return 0
     fi
+    pinned_log="/proc/${BASHPID}/fd/${pinned_fd}"
+    # shellcheck disable=SC2310 # No cleanup authority over an unverified file.
+    if [[ ! -f ${pinned_log} ]] \
+        || ! pinned_metadata=$(stat -Lc '%d:%i' -- "${pinned_log}" 2>/dev/null) \
+        || [[ ${pinned_metadata} != "${retained_file_identity}" ]] \
+        || ! retained_log_matches_pin \
+            "${retained_file}" "${pinned_log}" "${state_identity}" 0; then
+        gui_cleanup_warning 'the diagnostic staging file is not private.'
+    else
+        final_payload_snapshot=$(mktemp \
+            --tmpdir="${TEMP_DIR}" log-final-payload.XXXXXX) || final_payload_snapshot=''
+        if [[ -z ${final_payload_snapshot} ]]; then
+            gui_cleanup_warning 'unable to create the final diagnostic payload.'
+        else
+            retention_files+=("${final_payload_snapshot}")
+            # shellcheck disable=SC2310 # Publication reports its own failure.
+            publish_retained_log "${retained_file}" "${pinned_log}" "${state_identity}" \
+                "${sanitized_snapshot}" "${identity_snapshot}" "${final_payload_snapshot}" || true
+        fi
+        # shellcheck disable=SC2310 # Never unlink a replacement.
+        if [[ ${LOG_RETAINED} == false ]] \
+            && retained_log_matches_pin \
+                "${retained_file}" "${pinned_log}" "${state_identity}"; then
+            rm -f -- "${retained_file}" || true
+        fi
+    fi
+    exec {pinned_fd}<&- || gui_cleanup_warning 'unable to close the diagnostic staging descriptor.'
+    rm -f -- "${retention_files[@]}" || true
+    return 0
+}
+
+# The caller owns the pin, private snapshots and any unpublished staging name.
+publish_retained_log() {
+    (($# == 6)) || return 2
+    local retained_file=$1
+    local pinned_log=$2
+    local state_identity=$3
+    local sanitized_snapshot=$4
+    local identity_snapshot=$5
+    local final_payload_snapshot=$6
+    local resolved_state=${retained_file%/*}
+    local validated_state=''
+    local final_log_name=''
+    local final_log_path=''
+    local identity_size=''
+    local mv_status=0
+    local payload_limit=0
+    local payload_size=''
+    local published_log=''
+    local retained_fd=''
+    local retained_file_size=''
+
     final_log_name=${retained_file##*/}
     final_log_name=${final_log_name#.}
     final_log_name=${final_log_name%.part}
     final_log_path="${resolved_state}/${final_log_name}"
     if [[ ${final_log_name} != download-*.log ||
         -e ${final_log_path} || -L ${final_log_path} ]]; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to reserve a unique final diagnostic name.'
-        return 0
+        return 1
     fi
 
     # shellcheck disable=SC2310 # Failure selects the fail-closed cleanup path.
     if ! write_retained_log_identity \
         "${identity_snapshot}" "${final_log_path}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to write final diagnostic log identity.'
-        return 0
+        return 1
     fi
     if ! identity_size=$(stat -c '%s' -- "${identity_snapshot}" 2>/dev/null) \
-        || [[ ! ${identity_size} =~ ^[0-9]+$ ]] \
-        || ((identity_size <= 0 || identity_size >= LOG_MAX_BYTES)); then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+        || [[ ! ${identity_size} =~ ^[1-9][0-9]{0,9}$ ]] \
+        || ((identity_size >= LOG_MAX_BYTES)); then
         gui_cleanup_warning 'invalid final diagnostic log identity size.'
-        return 0
+        return 1
     fi
     payload_limit=$((LOG_MAX_BYTES - identity_size))
-    final_payload_snapshot=$(mktemp \
-        --tmpdir="${TEMP_DIR}" log-final-payload.XXXXXX) || {
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
-        gui_cleanup_warning 'unable to create the final diagnostic payload.'
-        return 0
-    }
-    retention_files+=("${final_payload_snapshot}")
     if ! tail -c "${payload_limit}" -- "${sanitized_snapshot}" \
         >"${final_payload_snapshot}" \
-        || [[ ! -s ${final_payload_snapshot} ]] \
+        || ! payload_size=$(stat -c '%s' -- "${final_payload_snapshot}" 2>/dev/null) \
+        || [[ ! ${payload_size} =~ ^[0-9]{1,10}$ ]] \
+        || ((10#${payload_size} == 0 || 10#${payload_size} > payload_limit)) \
         || ! LC_ALL=C grep -q '[^[:space:]]' \
             -- "${final_payload_snapshot}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'the bounded diagnostic payload has no useful content.'
-        return 0
+        return 1
     fi
-    if ! exec {retained_fd}>"${retained_file}"; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+    # Reopen the pinned inode. A replacement must never be truncated.
+    # shellcheck disable=SC2310 # Refuse to write after a name change.
+    if ! retained_log_matches_pin \
+        "${retained_file}" "${pinned_log}" "${state_identity}" 0 \
+        || ! exec {retained_fd}>"${pinned_log}"; then
         gui_cleanup_warning 'unable to open the diagnostic staging file.'
-        return 0
+        return 1
     fi
     if ! tail -c "${payload_limit}" -- "${final_payload_snapshot}" \
         >&"${retained_fd}" \
         || ! tail -c "${identity_size}" -- "${identity_snapshot}" \
             >&"${retained_fd}"; then
-        exec {retained_fd}>&-
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
+        exec {retained_fd}>&- || true
         gui_cleanup_warning 'unable to assemble the sanitized diagnostic log.'
-        return 0
+        return 1
     fi
     if ! exec {retained_fd}>&-; then
-        rm -f -- "${retained_file}" "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to close the diagnostic staging file.'
-        return 0
+        return 1
     fi
-    rm -f -- "${retention_files[@]}" || true
 
-    final_log_identity=$(stat -c '%d:%i' -- "${retained_file}" 2>/dev/null) \
-        || final_log_identity=''
-    retained_file_owner=$(stat -c '%u' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_owner=''
-    retained_file_mode=$(stat -c '%a' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_mode=''
-    retained_file_size=$(stat -c '%s' -- "${retained_file}" 2>/dev/null) \
-        || retained_file_size=''
+    retained_file_size=$((10#${payload_size} + identity_size))
     # shellcheck disable=SC2310 # Failure rejects the staging candidate.
-    if [[ ! -s ${retained_file} || ! -f ${retained_file} ||
-        -L ${retained_file} ||
-        ${final_log_identity} != "${retained_file_identity}" ||
-        ${retained_file_owner} != "${EUID}" ||
-        ${retained_file_mode} != 600 ||
-        ! ${retained_file_size} =~ ^[0-9]{1,10}$ ]] \
-        || ((10#${retained_file_size:-0} > LOG_MAX_BYTES)) \
+    if ! retained_log_matches_pin \
+        "${retained_file}" "${pinned_log}" "${state_identity}" "${retained_file_size}" \
         || ! retained_log_identity_matches \
             "${retained_file}" "${final_log_path}"; then
-        rm -f -- "${retained_file}" || true
         gui_cleanup_warning 'the assembled diagnostic log failed validation.'
-        return 0
+        return 1
     fi
 
-    # Revalidate the directory after assembly, then publish the completed inode
-    # atomically. The source and destination identities are authoritative even
-    # if mv reports interruption after completing the rename.
-    # shellcheck disable=SC2310 # Failure preserves ambiguous external state.
-    if ! validate_private_state_directory resolved_state \
-        || ! state_identity_after=$(stat -c '%d:%i' \
-            -- "${resolved_state}" 2>/dev/null) \
-        || [[ ${state_identity_after} != "${state_identity}" ]]; then
-        source_identity_after=$(stat -c '%d:%i' \
-            -- "${retained_file}" 2>/dev/null) || source_identity_after=''
-        if [[ ${source_identity_after} == "${retained_file_identity}" ]]; then
-            rm -f -- "${retained_file}" || true
-        fi
-        gui_cleanup_warning 'the state directory changed before log publication.'
-        return 0
+    # Footer comparison can outlive a binding. Recheck both the directory
+    # and the staged inode before the no-clobber rename.
+    # shellcheck disable=SC2310 # Preserve ambiguous external state.
+    if ! validate_private_state_directory validated_state \
+        || [[ ${validated_state} != "${resolved_state}" ]] \
+        || ! retained_log_matches_pin \
+            "${retained_file}" "${pinned_log}" "${state_identity}" "${retained_file_size}"; then
+        gui_cleanup_warning 'the state directory or log changed before publication.'
+        return 1
     fi
 
     mv -Tn -- "${retained_file}" "${final_log_path}" || mv_status=$?
-    source_identity_after=$(stat -c '%d:%i' \
-        -- "${retained_file}" 2>/dev/null) || source_identity_after=''
-    final_log_identity=$(stat -c '%d:%i' \
-        -- "${final_log_path}" 2>/dev/null) || final_log_identity=''
-    if [[ -z ${source_identity_after} &&
-        ${final_log_identity} == "${retained_file_identity}" ]]; then
-        : # Publication completed; mv status is advisory after the mutation.
-    else
-        if [[ ${source_identity_after} == "${retained_file_identity}" ]]; then
-            rm -f -- "${retained_file}" || true
-        fi
-        if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
-            rm -f -- "${final_log_path}" || true
-        fi
+    # A rename may have completed even when mv reported interruption.
+    # shellcheck disable=SC2310 # Require positive evidence at the destination.
+    if [[ -e ${retained_file} || -L ${retained_file} ]] \
+        || ! retained_log_matches_pin \
+            "${final_log_path}" "${pinned_log}" "${state_identity}"; then
         gui_cleanup_warning 'unable to publish the sanitized diagnostic log atomically.'
         if ((mv_status != 0)); then
             gui_cleanup_warning "log publication command exited with status ${mv_status}."
         fi
-        return 0
+        return 1
     fi
 
-    # shellcheck disable=SC2310 # Failure removes only our identified inode.
-    if [[ ${final_log_identity} != "${retained_file_identity}" ]] \
-        || ! validate_retained_log_candidate \
-            published_log "${final_log_path}"; then
-        if [[ ${final_log_identity} == "${retained_file_identity}" ]]; then
+    # shellcheck disable=SC2310 # Reacquire deletion authority after validation.
+    if ! validate_retained_log_candidate published_log "${final_log_path}" \
+        || [[ ${published_log} != "${final_log_path}" ]] \
+        || ! retained_log_matches_pin \
+            "${published_log}" "${pinned_log}" "${state_identity}" "${retained_file_size}"; then
+        # shellcheck disable=SC2310 # A replacement belongs to someone else.
+        if retained_log_matches_pin \
+            "${final_log_path}" "${pinned_log}" "${state_identity}"; then
             rm -f -- "${final_log_path}" || true
         fi
         gui_cleanup_warning 'the published diagnostic log failed final validation.'
-        return 0
+        return 1
     fi
 
     # This is a point-in-time snapshot, not ownership transfer of the live log.
@@ -1937,13 +2209,13 @@ append_session_diagnostic() {
         if ! tail -c "$((ZENITY_CAPTURE_MAX_BYTES + 1))" \
             -- "${source_file}" \
             | sed '1d' >"${diagnostic_snapshot}"; then
-            rm -f -- "${diagnostic_snapshot}"
+            rm -f -- "${diagnostic_snapshot}" || true
             gui_cleanup_warning 'unable to bound a private session diagnostic.'
             return 0
         fi
     elif ! tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
         -- "${source_file}" >"${diagnostic_snapshot}"; then
-        rm -f -- "${diagnostic_snapshot}"
+        rm -f -- "${diagnostic_snapshot}" || true
         gui_cleanup_warning 'unable to copy a private session diagnostic.'
         return 0
     fi
@@ -1956,7 +2228,7 @@ append_session_diagnostic() {
     elif ! printf '\n' >>"${LOG_FILE}"; then
         append_failed=true
     fi
-    rm -f -- "${diagnostic_snapshot}"
+    rm -f -- "${diagnostic_snapshot}" || true
     if [[ ${append_failed} == true ]]; then
         gui_cleanup_warning 'unable to append a private session diagnostic.'
     fi
@@ -1969,21 +2241,26 @@ remove_temporary_zenity_diagnostic() {
     local removed=false
 
     [[ -n ${diagnostic_dir} ]] || return 0
-    [[ ${diagnostic_dir} == /* && ${diagnostic_dir} != / &&
-        ${diagnostic_dir##*/} == zenity-diagnostic.* ]] || {
-        gui_cleanup_warning 'refusing to remove an invalid Zenity diagnostic path.'
-        return 1
-    }
-
     if [[ ${CLEANUP_DONE} != true ]]; then
         begin_signal_registration
         registered=true
     fi
-    if rm -rf -- "${diagnostic_dir}"; then
-        ZENITY_DIAGNOSTIC_DIR=''
-        removed=true
+    # shellcheck disable=SC2310 # Only the registered file and then an empty directory may be removed.
+    if ! zenity_diagnostic_matches_registration; then
+        gui_cleanup_warning 'unable to confirm the private Zenity diagnostic identity.'
+    elif [[ -n ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]] \
+        && ! rm -f -- "${diagnostic_dir}/diagnostic.txt" 2>/dev/null; then
+        gui_cleanup_warning 'unable to remove the private Zenity diagnostic file.'
     else
-        gui_cleanup_warning 'unable to remove the private Zenity diagnostic.'
+        ZENITY_DIAGNOSTIC_FILE_IDENTITY=''
+        # shellcheck disable=SC2310 # Recheck the directory on each retry after unlink.
+        if zenity_diagnostic_matches_registration && rmdir -- "${diagnostic_dir}" 2>/dev/null; then
+            ZENITY_DIAGNOSTIC_DIR=''
+            ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
+            removed=true
+        else
+            gui_cleanup_warning 'unable to remove the private Zenity diagnostic directory.'
+        fi
     fi
     if [[ ${registered} == true ]]; then
         finish_signal_registration
@@ -2040,10 +2317,8 @@ cleanup() {
     # shellcheck disable=SC2310 # EXIT cleanup remains best-effort after an internally reported removal failure.
     remove_temporary_zenity_diagnostic || true
 
-    if [[ -n ${ZENITY_CAPTURE_DIR} && -d ${ZENITY_CAPTURE_DIR} ]]; then
-        rm -rf -- "${ZENITY_CAPTURE_DIR}" || true
-    fi
-    ZENITY_CAPTURE_DIR=''
+    # shellcheck disable=SC2310 # The incoming exit status takes precedence.
+    remove_zenity_capture || true
 
     if [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} ]]; then
         rm -rf -- "${TEMP_DIR}" || true
@@ -2053,12 +2328,14 @@ cleanup() {
 }
 
 load_settings() {
-    local candidate_output_dir=''
-    local candidate_profile='video'
+    local LC_ALL=C
     local config_size=''
+    local contents=''
     local key=''
-    local line_count=0
+    local line=''
+    local read_status=0
     local value=''
+    local -a lines=()
 
     LAST_OUTPUT_DIR=''
     LAST_PROFILE='video'
@@ -2067,44 +2344,44 @@ load_settings() {
         ! -f ${CONFIG_FILE} || ! -r ${CONFIG_FILE} ]]; then
         return 0
     fi
-    if ! config_size=$(stat -c '%s' -- "${CONFIG_FILE}" 2>/dev/null) \
-        || [[ ! ${config_size} =~ ^[0-9]+$ ]] \
-        || ((config_size > CONFIG_MAX_BYTES)); then
+    if ! config_size=$(LC_ALL=C stat -c '%s' -- "${CONFIG_FILE}" 2>/dev/null) \
+        || [[ ! ${config_size} =~ ^[0-9]{1,5}$ ]] \
+        || ((10#${config_size} > CONFIG_MAX_BYTES)); then
         return 0
     fi
 
-    while IFS='=' read -r key value || [[ -n ${key}${value} ]]; do
-        ((line_count += 1))
-        if ((line_count > CONFIG_MAX_LINES)); then
-            return 0
+    # Require EOF at the measured byte count. A NUL or a growing file must
+    # not turn a partial preference into a valid folder or profile.
+    {
+        IFS= read -r -d '' -n "$((CONFIG_MAX_BYTES + 1))" contents \
+            || read_status=$?
+    } 2>/dev/null <"${CONFIG_FILE}" || return 0
+    [[ ${read_status} == 1 && ${#contents} == "${config_size}" ]] || return 0
+    # The here-string supplies one final LF. Preserve any other empty lines.
+    mapfile -t -n "$((CONFIG_MAX_LINES + 1))" lines <<<"${contents%$'\n'}" || return 0
+    ((${#lines[@]} <= CONFIG_MAX_LINES)) || return 0
+
+    for line in "${lines[@]}"; do
+        [[ ${line} == *=* ]] || continue
+        line=${line%$'\r'}
+        key=${line%%=*}
+        value=${line#*=}
+        # Literal test comparisons are independent of inherited nocasematch.
+        if test "${key}" = output_dir; then
+            LAST_OUTPUT_DIR=${value}
+        elif test "${key}" = profile; then
+            if test "${value}" = audio || test "${value}" = audio-mp3 \
+                || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
+                # Migrate the audio profiles written by versions 2.0.x.
+                LAST_PROFILE='audio'
+            elif test "${value}" = youtube-hls; then
+                LAST_PROFILE='youtube-hls'
+            else
+                LAST_PROFILE='video'
+            fi
         fi
-        key=${key%$'\r'}
-        value=${value%$'\r'}
-
-        case ${key} in
-            output_dir)
-                candidate_output_dir=${value}
-                ;;
-            profile)
-                case ${value} in
-                    video | youtube-hls | audio)
-                        candidate_profile=${value}
-                        ;;
-                    audio-mp3 | audio-m4a | audio-opus)
-                        # Migrate settings written by versions 2.0.x.
-                        candidate_profile='audio'
-                        ;;
-                    *)
-                        candidate_profile='video'
-                        ;;
-                esac
-                ;;
-            *) ;; # Ignore settings added by future versions.
-        esac
-    done <"${CONFIG_FILE}"
-
-    LAST_OUTPUT_DIR=${candidate_output_dir}
-    LAST_PROFILE=${candidate_profile}
+    done
+    return 0
 }
 
 save_settings() {
@@ -2134,8 +2411,8 @@ save_settings() {
 
     temporary_file=$(mktemp --tmpdir="${CONFIG_DIR}" gui.conf.XXXXXX) || return 1
     if ! {
-        printf 'output_dir=%s\n' "${output_dir}"
-        printf 'profile=%s\n' "${profile}"
+        printf 'output_dir=%s\n' "${output_dir}" \
+            && printf 'profile=%s\n' "${profile}"
     } >"${temporary_file}"; then
         rm -f -- "${temporary_file}" || true
         return 1
@@ -2151,6 +2428,31 @@ save_settings() {
 }
 
 prune_old_logs() {
+    # Keep the purge in the shell that handles cancellation. Limit changes
+    # to the matching rules to this call, including an inherited ignore list.
+    local -
+    local option=''
+    local -a restore=()
+
+    for option in failglob nocaseglob nocasematch dotglob; do
+        if shopt -q "${option}"; then
+            restore+=("${option}")
+        fi
+    done
+    set +f
+    shopt -u failglob nocaseglob nocasematch
+    prune_old_logs_impl
+    # Restoring a nonempty GLOBIGNORE implicitly enables dotglob.
+    shopt -u dotglob
+    if ((${#restore[@]})); then
+        shopt -s "${restore[@]}"
+    fi
+}
+
+prune_old_logs_impl() {
+    local GLOBIGNORE=''
+    # Match mktemp suffixes and parse clock and stat fields in the C locale.
+    local -x LC_ALL=C
     local current_time=''
     local cutoff=0
     local file_device=''
@@ -2169,24 +2471,24 @@ prune_old_logs() {
 
     # shellcheck disable=SC2310 # Failure preserves all existing state.
     if ! validate_private_state_directory resolved_state; then
-        printf 'Warning: refusing to prune an untrusted state directory.\n' >&2
+        gui_cleanup_warning 'refusing to prune an untrusted state directory.'
         return 0
     fi
     state_identity=$(stat -c '%d:%i' -- "${resolved_state}" 2>/dev/null) || {
-        printf 'Warning: unable to identify the state directory for log cleanup.\n' >&2
+        gui_cleanup_warning 'unable to identify the state directory for log cleanup.'
         return 0
     }
 
     if ! current_time=$(date +%s); then
-        printf 'Warning: unable to determine the current time for log cleanup.\n' >&2
+        gui_cleanup_warning 'unable to determine the current time for log cleanup.'
         return 0
     fi
-    if [[ ! ${current_time} =~ ^[0-9]+$ ]]; then
-        printf 'Warning: invalid current time returned during log cleanup.\n' >&2
+    if [[ ! ${current_time} =~ ^[0-9]{1,16}$ ]]; then
+        gui_cleanup_warning 'invalid current time returned during log cleanup.'
         return 0
     fi
 
-    cutoff=$((current_time - LOG_RETENTION_DAYS * 24 * 60 * 60))
+    cutoff=$((10#${current_time} - LOG_RETENTION_DAYS * 24 * 60 * 60))
 
     for log_file in \
         "${resolved_state}"/download-*.log \
@@ -2212,13 +2514,12 @@ prune_old_logs() {
             <<<"${file_metadata}"
         if [[ ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
             ${file_owner} != "${EUID}" || ${file_mode} != 600 || -n ${unexpected} ]]; then
-            printf 'Warning: preserving an ambiguous retained log: %s\n' \
-                "${log_file}" >&2
+            # Legacy basenames can contain private text and line breaks.
+            gui_cleanup_warning 'preserving an ambiguous retained log.'
             continue
         fi
         if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
-            printf 'Warning: invalid timestamp for retained log: %s\n' \
-                "${log_file}" >&2
+            gui_cleanup_warning 'invalid timestamp for retained log.'
             continue
         fi
 
@@ -2230,19 +2531,17 @@ prune_old_logs() {
                 || ! state_identity_after=$(stat -c '%d:%i' \
                     -- "${resolved_state}" 2>/dev/null) \
                 || [[ ${state_identity_after} != "${state_identity}" ]]; then
-                printf 'Warning: state changed during log cleanup; stopping.\n' >&2
+                gui_cleanup_warning 'state changed during log cleanup; stopping.'
                 return 0
             fi
             file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
                 -- "${log_file}" 2>/dev/null) || file_metadata_after=''
             if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
-                printf 'Warning: preserving a replaced retained log: %s\n' \
-                    "${log_file}" >&2
+                gui_cleanup_warning 'preserving a replaced retained log.'
                 continue
             fi
-            if ! rm -f -- "${log_file}"; then
-                printf 'Warning: unable to remove expired log: %s\n' \
-                    "${log_file}" >&2
+            if ! rm -f -- "${log_file}" 2>/dev/null; then
+                gui_cleanup_warning 'unable to remove expired log.'
             fi
         fi
     done
@@ -2252,27 +2551,27 @@ prune_old_logs() {
 
 default_output_dir() {
     local candidate=''
+    local kind=''
 
     if command -v xdg-user-dir >/dev/null 2>&1; then
-        candidate=$(xdg-user-dir DOWNLOAD 2>/dev/null || true)
-        if [[ -z ${candidate} || ! -d ${candidate} ]]; then
-            candidate=$(xdg-user-dir VIDEOS 2>/dev/null || true)
-        fi
+        for kind in DOWNLOAD VIDEOS; do
+            # shellcheck disable=SC2310 # Reject the entire reply and try the next directory.
+            candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) || continue
+            if [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+                printf '%s\n' "${candidate}"
+                return
+            fi
+        done
     fi
 
-    if [[ -z ${candidate} || ! -d ${candidate} ]]; then
-        if [[ -d ${HOME}/Downloads ]]; then
-            candidate=${HOME}/Downloads
-        elif [[ -d ${HOME}/Videos ]]; then
-            candidate=${HOME}/Videos
-        elif [[ -d ${HOME} ]]; then
-            candidate=${HOME}
-        else
-            candidate=/
+    for candidate in "${HOME}/Downloads" "${HOME}/Videos" "${HOME}"; do
+        if [[ ${candidate} == /* && ${candidate} != *$'\n'* &&
+            ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+            printf '%s\n' "${candidate}"
+            return
         fi
-    fi
-
-    printf '%s\n' "${candidate}"
+    done
+    printf '/\n'
 }
 
 select_url() {
@@ -2293,17 +2592,18 @@ select_url() {
         return "${capture_status}"
     fi
 
-    entered_url=$(trim_field "${entered_url}")
-
     if [[ ${entered_url} == *$'\n'* || ${entered_url} == *$'\r'* ]]; then
         show_error "The URL must not contain line breaks."
         return 2
     fi
 
-    if [[ ! ${entered_url} =~ ^https?://[^[:space:]]+$ ]]; then
-        show_error "The URL must start with http:// or https://."
+    # shellcheck disable=SC2310 # Distinguish invalid input from an assignment error.
+    normalize_url_entry entered_url "${entered_url}" || {
+        capture_status=$?
+        ((capture_status == 2)) || return 70
+        show_error "The URL must start with http:// or https://. Encode spaces and control characters."
         return 2
-    fi
+    }
     entered_authority=${entered_url#*://}
     entered_authority=${entered_authority%%/*}
     entered_authority=${entered_authority%%\?*}
@@ -2319,6 +2619,8 @@ select_url() {
 
 url_is_youtube() {
     (($# == 1)) || return 2
+    # Match the engine's ASCII host folding without changing the dialog locale.
+    local LC_ALL=C
     local requested_url=$1
     local url_authority=''
     local url_host=''
@@ -2358,36 +2660,25 @@ url_is_arte() {
 select_profile() {
     local output_variable=$1
     local is_youtube=$2
-    local default_video=FALSE
-    local default_youtube_hls=FALSE
+    local video_label=${PROFILE_LABEL_VIDEO}
+    local video_profile=video
+    local default_video=TRUE
     local default_audio=FALSE
     local selected
     local capture_status
     local selected_profile
-    local -a profile_rows=()
 
-    [[ ${is_youtube} == true || ${is_youtube} == false ]] || return 2
+    if test "${is_youtube}" = true; then
+        video_label=${PROFILE_LABEL_YOUTUBE_HLS}
+        video_profile=youtube-hls
+    elif ! test "${is_youtube}" = false; then
+        return 2
+    fi
 
-    if [[ ${LAST_PROFILE:-} == audio ]]; then
+    if test "${LAST_PROFILE:-}" = audio; then
+        default_video=FALSE
         default_audio=TRUE
-    elif [[ ${is_youtube} == true ]]; then
-        default_youtube_hls=TRUE
-    else
-        default_video=TRUE
     fi
-
-    if [[ ${is_youtube} == true ]]; then
-        profile_rows=(
-            "${default_youtube_hls}" "${PROFILE_LABEL_YOUTUBE_HLS}"
-        )
-    else
-        profile_rows=(
-            "${default_video}" "${PROFILE_LABEL_VIDEO}"
-        )
-    fi
-    profile_rows+=(
-        "${default_audio}" "${PROFILE_LABEL_AUDIO}"
-    )
 
     run_zenity_capture selected --list \
         --radiolist \
@@ -2401,25 +2692,22 @@ select_profile() {
         --cancel-label='Cancel' \
         --width=620 \
         --height=305 \
-        "${profile_rows[@]}"
+        "${default_video}" "${video_label}" \
+        "${default_audio}" "${PROFILE_LABEL_AUDIO}"
     capture_status=${ZENITY_STATUS}
 
     if ((capture_status != 0)); then
         return "${capture_status}"
     fi
 
-    case ${selected} in
-        "${PROFILE_LABEL_VIDEO}")
-            [[ ${is_youtube} == false ]] || return 2
-            selected_profile='video'
-            ;;
-        "${PROFILE_LABEL_YOUTUBE_HLS}")
-            [[ ${is_youtube} == true ]] || return 2
-            selected_profile='youtube-hls'
-            ;;
-        "${PROFILE_LABEL_AUDIO}") selected_profile='audio' ;;
-        *) return 2 ;;
-    esac
+    # Accept only the two displayed labels, even with inherited nocasematch.
+    if test "${selected}" = "${video_label}"; then
+        selected_profile=${video_profile}
+    elif test "${selected}" = "${PROFILE_LABEL_AUDIO}"; then
+        selected_profile=audio
+    else
+        return 2
+    fi
 
     printf -v "${output_variable}" '%s' "${selected_profile}" || return 70
     return 0
@@ -2468,19 +2756,35 @@ select_output_dir() {
         return 2
     fi
 
-    if ! resolved_dir=$(realpath -e -- "${selected_dir}"); then
+    if ! resolved_dir=$(realpath -e -- "${selected_dir}" && printf '.') \
+        || [[ ${resolved_dir} != /*$'\n.' ]]; then
         show_error 'The selected folder could not be resolved. It may have been removed or may contain an invalid symbolic link.'
+        return 2
+    fi
+    resolved_dir=${resolved_dir%$'\n.'}
+    if [[ ${resolved_dir} == *$'\n'* || ${resolved_dir} == *$'\r'* ]]; then
+        show_error 'The path must not contain line breaks.'
         return 2
     fi
     printf -v "${output_variable}" '%s' "${resolved_dir}" || return 70
     return 0
 }
 
-trim_field() {
-    local value=$1
+# Match the engine's URL syntax without changing the locale of either dialog.
+normalize_url_entry() {
+    local LC_ALL=C.UTF-8
+    local value=$2
+    local control_pattern=$'[\001-\037\177]'
+
+    [[ ! ${value} =~ ${control_pattern} ]] || return 2
     value=${value#"${value%%[![:space:]]*}"}
     value=${value%"${value##*[![:space:]]}"}
-    printf '%s' "${value}"
+    # The engine disables nocasematch. Keep the same literal schemes here.
+    if ! test "${value%%:*}" = http && ! test "${value%%:*}" = https; then
+        return 2
+    fi
+    [[ ${value#*:} =~ ^//[^[:space:]]+$ ]] || return 2
+    printf -v "$1" '%s' "${value}" || return 70
 }
 
 wait_for_worker_pgid() {
@@ -2491,8 +2795,10 @@ wait_for_worker_pgid() {
     local candidate_start_time=''
     local expected_parent=''
 
+    [[ ${worker_pid} == "${WORKER_PID}" ]] || return 3
     for ((attempt = 0; attempt < PGID_WAIT_ATTEMPTS; attempt++)); do
-        if [[ -f ${pgid_file} ]]; then
+        # shellcheck disable=SC2310 # Never adopt a marker from a recycled launch.
+        if [[ -f ${pgid_file} ]] && worker_pid_is_current false; then
             candidate=''
             if { IFS= read -r candidate <"${pgid_file}"; } 2>/dev/null \
                 && [[ ${candidate} =~ ^[1-9][0-9]*$ ]]; then
@@ -2506,6 +2812,12 @@ wait_for_worker_pgid() {
                 if process_is_session_group_leader \
                     "${candidate}" "${expected_parent}" \
                     candidate_start_time false; then
+                    if [[ ${candidate} == "${worker_pid}" ]]; then
+                        [[ ${candidate_start_time} == "${WORKER_PID_START_TIME}" ]] || return 3
+                    else
+                        # shellcheck disable=SC2310 # The published child must belong to this launch.
+                        worker_pid_is_current false || return 3
+                    fi
                     WORKER_PGID=${candidate}
                     WORKER_PGID_START_TIME=${candidate_start_time}
                     return 0
@@ -2533,6 +2845,7 @@ wait_for_worker_pgid() {
 
     # Status 1 means the worker exited before its process group was published;
     # status 2 is the bounded publication timeout while the worker stayed live.
+    # Status 3 rejects an identity change during marker authentication.
     return 2
 }
 
@@ -2548,10 +2861,8 @@ initialize_gui_environment() {
     # an artificial diagnostic log.
     for command_name in mktemp python3 realpath rm stat tail zenity env locale; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
-            printf 'Error: required command "%s" was not found.\n' \
-                "${command_name}" >&2
-            printf '%s\n' \
-                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.' >&2
+            gui_stderr "Error: required command \"${command_name}\" was not found." \
+                '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.'
             exit 127
         fi
     done
@@ -2565,12 +2876,12 @@ initialize_gui_environment() {
     # Resolve the shared storage helper before any dialog captures user input.
     # shellcheck disable=SC2310 # The resolver explicitly checks each command.
     if ! resolve_script_dir SCRIPT_DIR SCRIPT_PATH; then
-        printf '%s\n' 'Error: unable to determine the script directory.' >&2
+        gui_stderr 'Error: unable to determine the script directory.'
         exit 1
     fi
     readonly SCRIPT_DIR SCRIPT_PATH
     if [[ ! -f ${SCRIPT_DIR}/private-process-signals.sh || -L ${SCRIPT_DIR}/private-process-signals.sh || ! -r ${SCRIPT_DIR}/private-process-signals.sh ]]; then
-        printf '%s\n' 'Error: process signal library is missing or unsafe.' >&2
+        gui_stderr 'Error: process signal library is missing or unsafe.'
         exit 66
     fi
     # shellcheck source=private-process-signals.sh
@@ -2578,13 +2889,13 @@ initialize_gui_environment() {
     if [[ ! -f ${SCRIPT_DIR}/private-process-supervisor.py ||
         -L ${SCRIPT_DIR}/private-process-supervisor.py ]] \
         || ! python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" --check-capabilities; then
-        printf '%s\n' 'Error: Linux process supervision is unavailable; refusing to open a download session.' >&2
+        gui_stderr 'Error: Linux process supervision is unavailable; refusing to open a download session.'
         exit 69
     fi
 
     # shellcheck disable=SC2310 # Both preferred and fallback roots are checked.
     if ! resolve_runtime_tmpdir RUNTIME_TMPDIR; then
-        printf '%s\n' 'Error: no safe local private temporary directory is available.' >&2
+        gui_stderr 'Error: no safe local private temporary directory is available.'
         exit 1
     fi
     readonly RUNTIME_TMPDIR
@@ -2594,7 +2905,7 @@ initialize_gui_environment() {
 
     initialize_gui_paths
 
-    for command_name in bash chmod date grep mkdir mkfifo mv python3 realpath sed setsid sleep; do
+    for command_name in bash chmod date grep mkdir mkfifo mv python3 realpath rmdir sed setsid sleep; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             show_error "Required command '${command_name}' was not found."
             exit 127
@@ -2729,7 +3040,48 @@ collect_download_request() {
     set -e
     finish_signal_registration
     if ((settings_status != 0)); then
-        printf 'Warning: GUI settings could not be saved.\n' >&2
+        gui_stderr 'Warning: GUI settings could not be saved.'
+    fi
+}
+
+# Only a successful, complete mktemp record may authorize recursive cleanup
+# or log retention. Keep the final LF distinct from bytes in the pathname.
+register_gui_session_path() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local candidate=''
+    local metadata=''
+    local parent=''
+    local prefix=''
+    local -a options=()
+
+    case $1 in
+        directory)
+            parent=${RUNTIME_TMPDIR}
+            prefix=yt-dlp-gui.
+            options=(-d)
+            ;;
+        log)
+            parent=${TEMP_DIR}
+            prefix=live-download-log.
+            ;;
+        *) return 2 ;;
+    esac
+    [[ ${parent} == /* && -d ${parent} && ! -L ${parent} ]] || return 1
+    candidate=$(mktemp "${options[@]}" --tmpdir="${parent}" "${prefix}XXXXXXXX" && printf '.') || return 1
+    [[ ${candidate} == "${parent%/}/${prefix}"????????$'\n.' ]] || return 1
+    candidate=${candidate%$'\n.'}
+    [[ ${candidate##*.} =~ ^[[:alnum:]]{8}$ && ! -L ${candidate} ]] || return 1
+    if [[ $1 == directory ]]; then
+        [[ -d ${candidate} ]] || return 1
+        metadata=$(LC_ALL=C stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+        [[ ${metadata} == "${EUID}:700" ]] || return 1
+        TEMP_DIR=${candidate}
+    else
+        [[ -f ${candidate} ]] || return 1
+        metadata=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${candidate}" 2>/dev/null) || return 1
+        [[ ${metadata} == "${EUID}:600:1:0" ]] || return 1
+        LOG_FILE=${candidate}
     fi
 }
 
@@ -2764,21 +3116,27 @@ Path: ${STATE_DIR}"
         exit 1
     fi
     prune_old_logs
-    if ! TEMP_DIR=$(mktemp -d --tmpdir="${RUNTIME_TMPDIR}" yt-dlp-gui.XXXXXXXX); then
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Replay signals before starting a failure dialog.
+    if ! register_gui_session_path directory; then
+        finish_signal_registration
         show_error 'Unable to create the temporary working directory.'
         exit 1
     fi
+    finish_signal_registration
     WORKER_IDENTITY_TOKEN="${TEMP_DIR}/worker-identity"
     if ! LOG_TIMESTAMP=$(date '+%Y%m%d-%H%M%S'); then
         show_error 'Unable to determine the timestamp for the diagnostic log.'
         exit 1
     fi
-    if ! LOG_FILE=$(mktemp \
-        --tmpdir="${TEMP_DIR}" \
-        'live-download-log.XXXXXXXX'); then
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Failure leaves the log unregistered.
+    if ! register_gui_session_path log; then
+        finish_signal_registration
         show_error 'Unable to create the private live diagnostic log.'
         exit 1
     fi
+    finish_signal_registration
     readonly RESULT_FILE="${TEMP_DIR}/result.txt"
     readonly PGID_FILE="${TEMP_DIR}/pgid"
     PROGRESS_PIPE="${TEMP_DIR}/progress.pipe"
@@ -2852,6 +3210,19 @@ Path: ${STATE_DIR}"
     fi
 }
 
+# A replacement dialog would overwrite the child still owned by EXIT.
+fail_arte_analysis_dialog() {
+    local message=$1
+
+    # shellcheck disable=SC2310 # Only confirmed shutdown releases the PID slot.
+    if stop_gui_children; then
+        show_error "${message}"
+    else
+        gui_stderr "Error: ${message}"
+    fi
+    exit 1
+}
+
 # The same supervised engine pauses before reserving or downloading media.
 # Only an atomic confirmed selection releases that pause.
 wait_for_arte_catalogue() {
@@ -2869,8 +3240,7 @@ wait_for_arte_catalogue() {
     # Zenity was spawned first, so it cannot inherit this writer and prevent EOF.
     if ! exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; then
         finish_signal_registration
-        show_error 'Unable to open the track analysis progress channel.'
-        exit 1
+        fail_arte_analysis_dialog 'Unable to open the track analysis progress channel.'
     fi
     finish_signal_registration
     printf '0\n' >&"${ARTE_PROGRESS_FD}"
@@ -2893,16 +3263,13 @@ wait_for_arte_catalogue() {
     exec {ARTE_PROGRESS_FD}>&-
     ARTE_PROGRESS_FD=''
     for ((attempt = 0; attempt < 20; attempt++)); do
-        # shellcheck disable=SC2310 # Wait only on the registered direct child.
-        gui_child_is_running "${ZENITY_PID}" || break
+        # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
+        process_is_running "${ZENITY_PID}" || break
         sleep 0.1
     done
     # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
-    if gui_child_is_running "${ZENITY_PID}"; then
-        # shellcheck disable=SC2310 # Cleanup retains any unconfirmed child.
-        stop_gui_children || true
-        show_error 'The track analysis dialog did not close.'
-        exit 1
+    if process_is_running "${ZENITY_PID}"; then
+        fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''
@@ -2920,15 +3287,13 @@ wait_for_arte_catalogue() {
 
 # Export only bounded labels and verified choices, never extraction data.
 arte_gui_catalogue() {
-    python3 -I -B - "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
-import json
+    python3 -I -B - "${SCRIPT_DIR}/private-art-tracks.py" "${ARTE_CATALOG_FILE}" "$@" <<'PY_ARTE_GUI'
+import importlib.util
 import os
-import re
 import stat
 import sys
 
 NONE_ID = '__no_subtitles__'
-KEY = re.compile(r'[a-z][a-z0-9-]{0,95}')
 messages = {
     'original_audio_unknown': 'The original audio could not be identified reliably. French or the available default audio is selected.',
     'original_audio_ambiguous': 'The original audio is uncertain. Check the selected audio before continuing.',
@@ -2942,7 +3307,7 @@ def read_private(path):
     primary = None
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                 or info.st_mode & 0o077 or info.st_size > 65536):
             raise ValueError('unsafe private track state')
         payload = bytearray()
@@ -2964,50 +3329,28 @@ def read_private(path):
             primary.add_note(f'Private track close also failed (errno {later.errno}).')
 
 try:
-    catalogue = json.loads(read_private(sys.argv[1]))
-    if (not isinstance(catalogue, dict) or catalogue.get('version') != 1
-            or catalogue.get('policy') != 'arte-no-hearing-impaired-v1'
-            or not re.fullmatch(r'[0-9a-f]{64}', catalogue.get('id', ''))):
-        raise ValueError('invalid catalogue')
-    groups = {}
-    for kind, allowed in [('audio', {'main', 'description'}), ('subtitles', {'full', 'forced'})]:
-        rows = catalogue.get(kind)
-        if not isinstance(rows, list) or len(rows) > 32 or (kind == 'audio' and not rows):
-            raise ValueError('invalid tracks')
-        seen = set()
-        for row in rows:
-            if not isinstance(row, dict) or row.get('role') not in allowed:
-                raise ValueError('excluded or invalid role')
-            for field in ('id', 'label', 'language'):
-                value = row.get(field)
-                if not isinstance(value, str) or not 1 <= len(value) <= 256 or any(ord(c) < 32 or ord(c) == 127 for c in value):
-                    raise ValueError('invalid track text')
-            if row['id'] in seen or KEY.fullmatch(row['id']) is None:
-                raise ValueError('invalid track ID')
-            seen.add(row['id'])
-        groups[kind] = rows
-    selected = json.loads(read_private(sys.argv[3]))
-    if (not isinstance(selected, dict) or selected.get('version') != 2
-            or selected.get('catalogue_id') != catalogue['id']
-            or selected.get('audio_mode') not in ('auto', 'all', 'custom')
-            or selected.get('subtitle_mode') not in ('auto', 'none', 'all', 'custom')):
-        raise ValueError('stale selection')
-    for kind in groups:
-        wanted = selected.get(kind)
-        lookup = {x['id'] for x in groups[kind]}
-        if (not isinstance(wanted, list) or len(wanted) > 32
-                or any(not isinstance(x, str) or x not in lookup for x in wanted)
-                or len(set(wanted)) != len(wanted) or (kind == 'audio' and not wanted)):
-            raise ValueError('invalid selection')
-        default = selected.get('default_audio' if kind == 'audio' else 'default_subtitle')
-        if default not in wanted and (kind == 'audio' or default is not None):
-            raise ValueError('invalid default')
-    notices = selected.get('messages')
-    if not isinstance(notices, list) or len(notices) > 8 or any(not isinstance(x, str) for x in notices):
-        raise ValueError('invalid selection information')
+    spec = importlib.util.spec_from_file_location('public_tracks', sys.argv.pop(1))
+    if spec is None or spec.loader is None:
+        raise ValueError('missing track validator')
+    tracks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tracks)
+    # Validate the exact snapshots used below, including on a second checklist.
+    try:
+        catalogue = tracks.decode_json_object(read_private(sys.argv[1]))
+        selected = tracks.decode_json_object(read_private(sys.argv[3]))
+        tracks.validate_selection(catalogue, selected)
+    except tracks.ArteError as failure:
+        raise ValueError('invalid track state') from failure
+    groups = {kind: catalogue[kind] for kind in ('audio', 'subtitles')}
+    for rows in groups.values():
+        if len(rows) > 32 or any(not row['label'] for row in rows):
+            raise ValueError('invalid checklist rows')
+    notices = selected['messages']
+    if len(notices) > 8:
+        raise ValueError('too many selection messages')
     if sys.argv[2] == 'rows':
         result = ['|'.join(selected['audio']), '|'.join(selected['subtitles']), selected['default_audio'],
-                  selected['default_subtitle'] or '', '\n'.join(messages[item] for item in notices if item in messages)]
+                  selected['default_subtitle'] or '', '\n'.join(messages[item] for item in notices)]
         for kind, rows in groups.items():
             for row in rows:
                 result.extend([kind, row['id'], row['label'], 'TRUE' if row['id'] in selected[kind] else 'FALSE'])
@@ -3340,9 +3683,8 @@ run_progress_dialog() {
         fi
         # shellcheck disable=SC2310
         if stop_worker; then
-            worker_status=${WAITED_WORKER_STATUS:-143}
+            worker_status=${WAITED_WORKER_STATUS}
         else
-            worker_status=143
             shutdown_confirmed=false
             gui_cleanup_warning 'the canceled worker did not terminate after SIGKILL.'
         fi
@@ -3351,17 +3693,15 @@ run_progress_dialog() {
             timeout_text='The progress dialog timed out and process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
         fi
 
-        # The result file is the engine's atomic success boundary. If it was
-        # published before TERM won the exit-status race, report the confirmed
-        # media rather than contradicting on-disk success with "canceled".
+        # A late Cancel may race with TERM after publication. Only a collected
+        # status 143 can be reconciled with a confirmed path. A readable
+        # record cannot override a worker error or stand in for a missing wait.
         # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
-        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true ]] \
-            && resolve_confirmed_final_path confirmed_result; then
-            worker_status=0
-        fi
-
-        if ((zenity_status == 1 && worker_status == 0)) \
-            && [[ ${shutdown_confirmed} == true ]]; then
+        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
+            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
+            if ((worker_status == 143)); then
+                worker_status=0
+            fi
             zenity_status=0
             monitor_status=0
         elif ((zenity_status == 1)); then
@@ -3429,24 +3769,37 @@ run_progress_dialog() {
 # Resolve the final result and prove that it belongs to the selected directory.
 resolve_confirmed_final_path() {
     (($# == 1)) || return 2
+    local LC_ALL=C
     local output_name=$1
     local candidate=''
     local result_path=''
     local resolved=''
+    local record_size=''
+    local bytes=0
 
-    if [[ -s ${RESULT_FILE} ]]; then
-        while IFS= read -r result_path || [[ -n ${result_path} ]]; do
-            if [[ -n ${result_path} ]]; then
-                candidate=${result_path}
-            fi
-        done <"${RESULT_FILE}"
+    # Bash read discards NUL. Count the bytes and actual LF delimiters so
+    # a shortened record cannot silently name a different existing file.
+    [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
+    record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
+    while IFS= read -r result_path; do
+        bytes=$((bytes + ${#result_path} + 1))
+        if [[ -n ${result_path} ]]; then
+            candidate=${result_path}
+        fi
+    done <"${RESULT_FILE}" || return 1
+    if [[ -n ${result_path} ]]; then
+        bytes=$((bytes + ${#result_path}))
+        candidate=${result_path}
     fi
+    test "${bytes}" = "${record_size}" || return 1
 
-    if [[ -n ${candidate} ]]; then
-        resolved=$(realpath -e -- "${candidate}" 2>/dev/null || true)
-    fi
-    [[ -n ${resolved} && -f ${resolved} ]] || return 1
-    [[ ${OUTPUT_DIR} == / || ${resolved} == "${OUTPUT_DIR}"/* ]] || return 1
+    [[ -n ${candidate} && ! -L ${candidate} ]] || return 1
+    resolved=$(realpath -e -- "${candidate}" 2>/dev/null && printf '.') || return 1
+    [[ ${resolved} == /*$'\n.' ]] || return 1
+    resolved=${resolved%$'\n.'}
+    [[ ${resolved} != *$'\n'* && ${resolved} != *$'\r'* &&
+        -f ${resolved} && ! -L ${resolved} ]] || return 1
+    [[ ${OUTPUT_DIR} == / ]] || test "${resolved:0:${#OUTPUT_DIR}+1}" = "${OUTPUT_DIR}/" || return 1
 
     printf -v "${output_name}" '%s' "${resolved}"
 }
@@ -3495,13 +3848,15 @@ show_success_dialog() {
     while true; do
         run_zenity_capture success_action "${success_dialog_arguments[@]}"
         success_status=${ZENITY_STATUS}
+        # A failed dialog can leave a button label on stdout.
+        ((success_status == 0 || success_status == 1)) || break
 
-        if [[ ${success_action} == 'View log' ]]; then
+        if test "${success_action}" = 'View log'; then
             view_retained_log
             success_action=''
             continue
         fi
-        if [[ ${success_action} == 'New download' ]]; then
+        if test "${success_action}" = 'New download'; then
             # exec does not run EXIT cleanup; remove the completed private
             # session before starting a fresh GUI lifecycle.
             # shellcheck disable=SC2310 # Failure retains a safe diagnostic before cleanup.
@@ -3516,10 +3871,8 @@ show_success_dialog() {
                     'A temporary interface diagnostic could not be removed before starting a new download.'
                 return 1
             fi
-            if [[ -n ${ZENITY_CAPTURE_DIR} && -d ${ZENITY_CAPTURE_DIR} ]]; then
-                rm -rf -- "${ZENITY_CAPTURE_DIR}"
-            fi
-            ZENITY_CAPTURE_DIR=''
+            # shellcheck disable=SC2310 # Re-exec would discard ownership.
+            remove_zenity_capture || return 1
             if [[ -n ${TEMP_DIR} && -d ${TEMP_DIR} ]]; then
                 rm -rf -- "${TEMP_DIR}"
             fi
@@ -3540,7 +3893,7 @@ show_success_dialog() {
 
     case ${success_status} in
         0)
-            if command -v xdg-open >/dev/null 2>&1; then
+            if [[ -z ${success_action} ]] && command -v xdg-open >/dev/null 2>&1; then
                 xdg-open "${OUTPUT_DIR}" >/dev/null 2>&1 &
             fi
             ;;
@@ -3595,7 +3948,7 @@ main() {
 
     # shellcheck disable=SC2310 # Refuse before opening any dialog or storing preferences.
     if ! is_supported_gui_platform; then
-        printf '%s\n' 'Error: the GUI requires Fedora 45 x86_64.' >&2
+        gui_stderr 'Error: the GUI requires Fedora 45 x86_64.'
         return 69
     fi
     initialize_gui_environment

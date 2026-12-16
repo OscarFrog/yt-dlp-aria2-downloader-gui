@@ -103,6 +103,8 @@ class ShfmtBootstrapTests(unittest.TestCase):
             if Path(sys.argv[0]).name == "flock":
                 if "BOOTSTRAP_TEST_LOCK_READY_FD" in os.environ:
                     os.write(int(os.environ["BOOTSTRAP_TEST_LOCK_READY_FD"]), b"R")
+                if "BOOTSTRAP_TEST_LOCK_PID_FD" in os.environ:
+                    os.write(int(os.environ["BOOTSTRAP_TEST_LOCK_PID_FD"]), str(os.getpid()).encode("ascii"))
                 os.execv(os.environ["BOOTSTRAP_TEST_FLOCK"], ["flock", *args])
             if Path(sys.argv[0]).name == "mkdir":
                 if "BOOTSTRAP_TEST_READY_FD" in os.environ:
@@ -371,12 +373,27 @@ class ShfmtBootstrapTests(unittest.TestCase):
 
     def test_waiting_for_external_lock_is_interruptible_before_unlock(self):
         self.version_dir.mkdir(parents=True)
+        # Exec the real flock with a misleading stat separator and an embedded LF.
+        waiter = self.bin / "flock) X 0\nbusy"
+        waiter.symlink_to(self.env["BOOTSTRAP_TEST_FLOCK"])
         ready_read, ready_write = self.pipe()
         with (self.version_dir / ".shfmt.lock").open("ab") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            child = self.start({"BOOTSTRAP_TEST_LOCK_READY_FD": str(ready_write)}, (ready_write,))
+            child = self.start({"BOOTSTRAP_TEST_LOCK_PID_FD": str(ready_write),
+                                "BOOTSTRAP_TEST_FLOCK": str(waiter)}, (ready_write,))
             self.assertTrue(select.select([ready_read], [], [], 10)[0], "lock waiter never started")
-            self.assertEqual(os.read(ready_read, 1), b"R")
+            pid = int(os.read(ready_read, 32))
+            prefix = f"{pid} ({waiter.name}) ".encode("ascii")
+            deadline = time.monotonic() + 10
+            while True:
+                record = Path(f"/proc/{pid}/stat").read_bytes()
+                if record.startswith(prefix):
+                    state, parent = record[len(prefix):].split()[:2]
+                    self.assertEqual(parent, str(child.pid).encode("ascii"))
+                    if state == b"S":
+                        break
+                self.assertLess(time.monotonic(), deadline, "flock never waited with the multiline comm")
+                time.sleep(0.01)
             child.send_signal(signal.SIGTERM)
             self.finish(child, 143)
             self.assertEqual(self.download_count(), 0)

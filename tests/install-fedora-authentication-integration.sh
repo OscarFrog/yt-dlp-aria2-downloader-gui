@@ -41,6 +41,10 @@ prepare_fixture() {
     cat >"${mock_bin}/curl" <<'EOF_CURL'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ ${1:-} == --disable ]] || {
+    printf 'RPM Fusion download did not disable curl configuration first.\n' >&2
+    exit 64
+}
 if [[ ${MOCK_CURL_FAIL:-0} == 1 ]]; then
     trap 'printf "%s\0" curl "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
     exit 22
@@ -75,7 +79,7 @@ if [[ ${MOCK_GPG_FAIL:-0} == 1 ]]; then
     trap 'printf "%s\0" gpg "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
     exit 2
 fi
-if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
+if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */signing-key.asc ]]; then
     key_path=${*: -1}
     key_content=$(<"${key_path}")
     if [[ ${key_content} == verified-key ]]; then
@@ -133,10 +137,10 @@ if [[ ${1:-} == -q ]]; then
         printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
         [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
     fi
-    [[ ${3:-} == '%{NEVRA}\n' ]] || exit 64
+    [[ ${3:-} == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' ]] || exit 64
     if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
         printf '%s\n' \
-            "${MOCK_INSTALLED_RPM_FUSION_NEVRA:-rpmfusion-free-release-45-2.noarch}"
+            "${MOCK_INSTALLED_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
         exit 0
     fi
     exit 1
@@ -171,12 +175,12 @@ if [[ ${1:-} == -qp ]]; then
             "${MOCK_APPLICATION_VERSION:?}" "${MOCK_PACKAGE_ARCH:-x86_64}"
         exit 0
     fi
-    [[ ${query_format} == '%{NEVRA}\n' ]] || exit 64
+    [[ ${query_format} == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' ]] || exit 64
     if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
         printf '%s\0' identity "$@" >>"${MOCK_FUSION_EVENTS}"
     fi
     printf '%s\n' \
-        "${MOCK_RPM_FUSION_NEVRA:-rpmfusion-free-release-45-2.noarch}"
+        "${MOCK_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
     exit 0
 fi
 exit 64
@@ -198,6 +202,9 @@ if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     for argument in "$@"; do
         [[ ${argument} != "${MOCK_ORIGINAL_KEY:?}" ]] || exit 74
     done
+    if [[ ${operand} == */rpmfusion-release.rpm || ${operand} == */rpmfusion-key.asc ]]; then
+        exit 0
+    fi
     if [[ " $* " == *' --checksig '* ]]; then
         [[ $(<"${operand}") == verified-rpm ]] || exit 1
         printf 'isolated-check-path=%s\nisolated-check-content=%s\n' \
@@ -205,6 +212,10 @@ if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     elif [[ " $* " == *' --import '* && " $* " != *' --define '* ]]; then
         printf 'system-import-path=%s\nsystem-import-content=%s\n' \
             "${operand}" "$(<"${operand}")" >>"${MOCK_STAGE_LOG}"
+        if [[ ${MOCK_FAIL_TRANSACTION:-} == import ]]; then
+            printf 'injected=import\n' >>"${MOCK_STAGE_LOG}"
+            exit 74
+        fi
     fi
 fi
 if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
@@ -230,6 +241,19 @@ if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
 fi
 printf '%q ' "$@" >>"${MOCK_DNF_LOG}"
 printf '\n' >>"${MOCK_DNF_LOG}"
+if [[ -n ${MOCK_FAIL_TRANSACTION:-} ]]; then
+    case ${*: -1} in
+        */rpmfusion-release.rpm) phase=fusion ;;
+        */application.rpm) phase=application ;;
+        unzip) phase=dependencies ;;
+        *) exit 91 ;;
+    esac
+    printf 'transaction=%s\n' "${phase}" >>"${MOCK_STAGE_LOG}"
+    if [[ ${phase} == "${MOCK_FAIL_TRANSACTION}" ]]; then
+        printf 'injected=%s\n' "${phase}" >>"${MOCK_STAGE_LOG}"
+        exit 73
+    fi
+fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */application.rpm ]]; then
     application_rpm=${*: -1}
     printf 'dnf-application-path=%s\ndnf-application-content=%s\n' \
@@ -343,7 +367,7 @@ assert_rpm_fusion_trace() {
     (($# == 1)) || test_error 'assert_rpm_fusion_trace requires one transaction phase.'
     local phase=$1 events="${TEST_ROOT}/fusion.events" comparison=0
     local package='' stage='' keyring='' signature=signed
-    local -a isolated=() expected_trace=(query -q --qf '%{NEVRA}\n' rpmfusion-free-release)
+    local -a isolated=() expected_trace=(query -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release)
     case ${phase} in
         curl) expected_trace+=(curl 22) ;;
         gpg) expected_trace+=(gpg 2) ;;
@@ -374,7 +398,7 @@ assert_rpm_fusion_trace() {
     if [[ ${phase} == invalid ]]; then
         expected_trace+=(injected 1)
     elif [[ ${phase} == identity || ${phase} == install ]]; then
-        expected_trace+=(identity -qp --qf '%{NEVRA}\n' -- "${package}")
+        expected_trace+=(identity -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' -- "${package}")
     fi
     if [[ ${phase} == install ]]; then
         expected_trace+=(
@@ -390,18 +414,18 @@ assert_rpm_fusion_trace() {
 
 # Verify the installed-package query and preserve the child's diagnostic channel.
 assert_installed_rpm_fusion_release() {
-    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and NEVRA.'
-    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 nevra=$5
+    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and identity.'
+    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 identity=$5
     local capture='' actual=0 comparison=0
     capture=$(mktemp -d -- "${TEST_ROOT}/installed-rpm-query.XXXXXXXX") \
         || test_error 'Cannot prepare the installed RPM Fusion query records.'
-    printf '%s\0' -q --qf '%{NEVRA}\n' rpmfusion-free-release >"${capture}/expected" \
+    printf '%s\0' -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release >"${capture}/expected" \
         || test_error 'Cannot prepare the installed RPM Fusion query reference.'
     : >"${capture}/query" || test_error 'Cannot prepare the installed RPM Fusion argument record.'
     {
         # shellcheck disable=SC2310 # The wrapper executes one env command whose status is captured here.
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_NEVRA="${nevra}" \
+            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_ID="${identity}" \
             MOCK_INSTALLED_QUERY_LOG="${capture}/query" MOCK_CURL_FAIL=1 || actual=$?
     } >"${capture}/stdout" 2>"${capture}/stderr" || test_error 'Cannot capture the installed RPM Fusion command output.'
     assert_equals "${expected}" "${actual}" "${label}"
@@ -416,7 +440,7 @@ assert_installed_rpm_fusion_release() {
         {
             # shellcheck disable=SC2310 # The helper returns its one grep command's status.
             _file_has_exact_line "${capture}/stderr" \
-                "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
+                "Error: installed RPM Fusion release package is outside the qualified contract: ${identity}" \
                 || comparison=$?
         } 2>/dev/null || test_error "${label}: cannot start the installed-release stderr reader."
         case ${comparison} in
@@ -509,6 +533,7 @@ run_application_stage_mutation() {
     env \
         PATH="${mock_bin}:/usr/bin:/bin" \
         MOCK_APPLICATION_STAGE=1 \
+        MOCK_FEDORA_VERSION=45 MOCK_FAIL_TRANSACTION="${5:-}" \
         MOCK_APPLICATION_VERSION="${application_version}" \
         MOCK_DNF_LOG="${TEST_ROOT}/dnf.log" \
         MOCK_ORIGINAL_RPM="${source_rpm}" \
@@ -518,6 +543,10 @@ run_application_stage_mutation() {
         MOCK_STAGE_LOG="${TEST_ROOT}/stage.log" \
         bash -s -- "${library_copy}" "${source_rpm}" "${source_key}" <<'EOF_APPLICATION_STAGE'
 source "$1"
+if [[ -n ${MOCK_FAIL_TRANSACTION} ]]; then
+    install_fedora "$2"
+    exit 92
+fi
 trap cleanup EXIT
 prepare_application_rpm "$2" "$3" signed false
 install_application_rpm "${STAGED_APPLICATION_RPM}" signed
@@ -566,6 +595,19 @@ run_root() {
 }
 mktemp() {
     local created='' identity=''
+    if [[ ${slot} == bootstrap && $* == -d ]]; then
+        case ${phase} in
+            mktemp-error)
+                printf 'injected bootstrap allocator failure\n' >&2
+                printf '%s\n' "${case_root}/foreign"
+                return 1
+                ;;
+            empty)
+                printf 'injected empty bootstrap allocation\n' >&2
+                return 0
+                ;;
+        esac
+    fi
     created=$(command /usr/bin/mktemp "$@") || return $?
     if ! identity=$(LC_ALL=C stat -c '%d:%i' -- "${created}") ||
         ! printf '%s\0%s\0' "${created}" "${identity}" >>"${case_root}/paths"; then
@@ -582,14 +624,14 @@ mktemp() {
 }
 record_stage_owner() {
     if [[ ${BASH_COMMAND} == 'resolved_stage_path=$(run_root mktemp '* ||
-        ${BASH_COMMAND} == 'bootstrap_root=$(mktemp '* ]]; then
+        ${BASH_COMMAND} == 'pending_bootstrap=$(mktemp '* ]]; then
         stage_test_owner=${BASHPID}
     fi
 }
 set -T
 trap record_stage_owner DEBUG
 if [[ ${slot} == application ]]; then
-    # Exercise the actual public entrypoint traps without package operations.
+    # Exercise the actual transaction traps without package operations.
     parse_fedora_arguments() { :; }
     require_fedora_installer_commands() { :; }
     initialize_fedora_paths() { :; }
@@ -600,7 +642,7 @@ if [[ ${slot} == application ]]; then
         create_root_stage application ROOT_APPLICATION_STAGE
         exit 99
     }
-    main fixture.rpm
+    install_fedora fixture.rpm
 else
     ensure_rpm_fusion_bootstrap_tools() { :; }
     enable_rpm_fusion 45
@@ -638,7 +680,7 @@ def remaining_stages(case, slot, phase):
         if not stat.S_ISDIR(info.st_mode) or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity:
             raise RuntimeError('replaced staging directory')
         pending.append((path, info))
-    expected = ['bootstrap'] if slot != 'application' else []
+    expected = ['bootstrap'] if slot == 'rpmfusion' or (slot == 'bootstrap' and phase == 'acquisition') else []
     if slot != 'bootstrap' and phase not in ('mktemp-error', 'unsafe-path'):
         expected.append(slot)
     if roles != expected:
@@ -647,9 +689,12 @@ def remaining_stages(case, slot, phase):
 
 
 for slot in ('application', 'rpmfusion', 'bootstrap'):
-    phases = ('acquisition',) if slot == 'bootstrap' else ('acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
+    phases = ('acquisition', 'mktemp-error', 'empty') if slot == 'bootstrap' else (
+        'acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
     for phase in phases:
         names = ('HUP', 'INT', 'TERM') if phase in ('acquisition', 'registered') else ('TERM',)
+        if slot == 'bootstrap' and phase != 'acquisition':
+            names = ('none',)
         for name in names:
             case = root / f'stage-{slot}-{phase}-{name}'
             case.mkdir()
@@ -662,9 +707,15 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
             try:
                 result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
                                         env=environment, capture_output=True, timeout=10, check=False)
-                expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path') else 128 + getattr(signal, 'SIG'+name)
+                expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path', 'empty') else 128 + getattr(signal, 'SIG'+name)
                 if result.returncode != expected:
                     raise RuntimeError((slot, phase, name, result.returncode, expected, result.stderr))
+                if slot == 'bootstrap' and phase != 'acquisition':
+                    marker = (b'injected bootstrap allocator failure\n' if phase == 'mktemp-error'
+                              else b'injected empty bootstrap allocation\n')
+                    if (result.stderr.count(marker) != 1
+                            or b'unable to create the RPM Fusion verification directory.' not in result.stderr):
+                        raise RuntimeError(('bootstrap failure not observed', result.stderr))
                 if (foreign/'keep').read_text() != 'unowned input\n':
                     raise RuntimeError((slot, phase, 'foreign path was changed'))
                 if remaining_stages(case, slot, phase):
@@ -683,6 +734,123 @@ print('Fedora staging acquisition, registration, repeated signals and chmod fail
 PY_STAGING_SIGNALS
 }
 
+test_runtime_version_report() {
+    local library_copy=$1
+    local root="${TEST_ROOT}/version probes"
+    local mode='' expected=0 diagnostic=''
+
+    mkdir -- "${root}"
+    # Redirect only the two installed paths in this copy. The runtime
+    # manager returns the names of shell functions in the child below.
+    # shellcheck disable=SC2016 # The child supplies the private directory.
+    sed -e 's|^readonly PRIVATE_DIR=.*|readonly PRIVATE_DIR="$2"|' \
+        -e 's|/usr/bin/yt-dlp-aria2-downloader --version|fixture_application --version|' \
+        "${library_copy}" >"${root}/report.sh"
+    cat >"${root}/runtime-manager.sh" <<'EOF_VERSION_MANAGER'
+#!/usr/bin/env bash
+[[ $# == 1 && $1 == update ]] && exit 0
+[[ $# == 2 && $1 == path ]] || exit 92
+case $2 in
+    yt-dlp) printf '%s\n' fixture_ytdlp ;;
+    deno) printf '%s\n' fixture_deno ;;
+    *) exit 92 ;;
+esac
+EOF_VERSION_MANAGER
+    chmod 0700 -- "${root}/runtime-manager.sh"
+    for mode in success failed-ytdlp failed-deno empty-ytdlp empty-deno; do
+        diagnostic=''
+        case ${mode} in
+            success) expected=0 ;;
+            failed-ytdlp | failed-deno) expected=23 ;;
+            empty-ytdlp)
+                expected=65
+                diagnostic='Error: unable to read the managed yt-dlp version.'
+                ;;
+            empty-deno)
+                expected=65
+                diagnostic='Error: unable to read the managed Deno version.'
+                ;;
+            *) test_error "Unknown version probe case: ${mode}" ;;
+        esac
+        printf 'not started\n' >"${root}/calls"
+        assert_status_split "${expected}" "runtime version report ${mode}" \
+            bash -s -- "${root}/report.sh" "${root}" "${mode}" <<'EOF_VERSION_REPORT'
+source "$1"
+[[ ${PRIVATE_DIR} == "$2" ]] || exit 91
+mode=$3
+exec 3>"$2/calls"
+fixture_application() { printf 'fixture application\n'; }
+ffmpeg() { printf 'fixture ffmpeg\n'; }
+aria2c() { printf 'fixture aria2\n'; }
+fixture_ytdlp() {
+    printf 'yt-dlp\n' >&3
+    [[ ${LC_ALL:-} == C && ${YTDLP_NO_PLUGINS:-} == 1 && $# == 4 && $1 == --ignore-config &&
+        $2 == --no-plugin-dirs && $3 == --no-update && $4 == --version ]] || return 93
+    [[ ${mode} == empty-ytdlp ]] && return 0
+    printf '2026.01.01\n'
+    [[ ${mode} != failed-ytdlp ]] || return 23
+}
+fixture_deno() {
+    printf 'deno\n' >&3
+    [[ ${LC_ALL:-} == C && $# == 1 && $1 == --version ]] || return 94
+    if [[ ${mode} == empty-deno ]]; then
+        printf '\nengine details\n'
+        return 0
+    fi
+    printf 'deno 2.0.0\nengine details\n'
+    [[ ${mode} != failed-deno ]] || return 23
+}
+update_managed_runtimes ytdlp_version deno_version
+report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
+EOF_VERSION_REPORT
+        if [[ ${mode} == *-ytdlp ]]; then
+            assert_equals yt-dlp "$(<"${root}/calls")" 'stop after the first runtime failure'
+        else
+            assert_equals $'yt-dlp\ndeno' "$(<"${root}/calls")" 'one invocation per runtime'
+        fi
+        if [[ ${mode} == success ]]; then
+            assert_text_contains "${ASSERT_STDOUT}" $'\n2026.01.01\ndeno 2.0.0\n' 'initial runtime versions'
+            assert_text_contains "${ASSERT_STDOUT}" $'yt-dlp      : 2026.01.01\nDeno        : deno 2.0.0' 'reported versions'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
+        else
+            assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no premature success'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'no failed or unprobed Deno version'
+            if [[ ${mode} == *-ytdlp ]]; then
+                assert_text_not_contains "${ASSERT_STDOUT}" '2026.01.01' 'no failed yt-dlp version'
+            fi
+        fi
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "runtime probe diagnostic ${mode}"
+    done
+}
+
+test_installer_account() {
+    local mock_bin=$1
+    local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
+    local variant=''
+    local -a arguments=()
+
+    if ((UID == 0 || EUID == 0)); then
+        expected=77
+        diagnostic='Error: Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.'
+    fi
+    for variant in release development; do
+        arguments=()
+        if [[ ${variant} == development ]]; then
+            arguments+=(--allow-unsigned-dev)
+        fi
+        arguments+=("${TEST_ROOT}/absent.rpm")
+        : >"${TEST_ROOT}/entry-sudo.log"
+        assert_status_split "${expected}" "${variant} installer checks identity before platform" \
+            env PATH="${mock_bin}:/usr/bin:/bin" MOCK_KERNEL_ARCH=other MOCK_FEDORA_VERSION=45 \
+            MOCK_ROOT_COMMAND_LOG="${TEST_ROOT}/entry-sudo.log" HOME="${TEST_ROOT}" \
+            bash "${PROJECT_DIR}/install-fedora.sh" "${arguments[@]}"
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "${variant} installer refusal"
+        assert_equals '' "${ASSERT_STDOUT}" "${variant} must not start installation"
+        [[ -f ${TEST_ROOT}/entry-sudo.log && ! -s ${TEST_ROOT}/entry-sudo.log ]] \
+            || fail "${variant} attempted a privileged operation during admission."
+    done
+}
+
 main() {
     local library_copy=''
     local mock_bin=''
@@ -694,6 +862,7 @@ main() {
     local staged_rpmfusion_path=''
     local quoted_rpm='' quoted_key='' imported_key=''
     local rpmfusion_originals='' source_role='' comparison=0
+    local path_case=''
 
     for command_name in bash chmod cmp ln mktemp python3 rm rmdir sed stat; do
         require_test_command "${command_name}"
@@ -709,6 +878,24 @@ main() {
     mock_bin="${TEST_ROOT}/bin"
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
+    test_runtime_version_report "${library_copy}"
+    # A terminal LF in a symlink target must not select its RPM sibling.
+    path_case=${TEST_ROOT}/$'path\n'
+    mkdir -- "${path_case}"
+    printf 'ordinary\n' >"${path_case}/candidate.rpm"
+    printf 'other\n' >"${path_case}/candidate.rpm"$'\n'
+    ln -s -- $'candidate.rpm\n' "${path_case}/alias.rpm"
+    # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
+    assert_status 64 'a non-RPM symlink target keeps its terminal newline' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; if [[ ${resolved} -ef $3 ]]; then exit 91; fi; exit 92' \
+        bash "${library_copy}" "${path_case}/alias.rpm" "${path_case}/candidate.rpm"
+    [[ ${ASSERT_OUTPUT} == 'Error: not an RPM file: '* ]] \
+        || fail 'The resolved RPM name must fail the suffix check.'
+    # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
+    assert_status 0 'a valid RPM below a directory ending in LF stays usable' \
+        bash -c 'source "$1"; initialize_fedora_paths "$2" resolved; [[ ${resolved} -ef $2 ]] && printf resolved' \
+        bash "${library_copy}" "${path_case}/candidate.rpm"
+    assert_equals resolved "${ASSERT_OUTPUT}" 'valid resolved RPM identity'
     test_staging_signal_registration "${library_copy}" "${mock_bin}"
 
     assert_status 0 'authenticated RPM Fusion bootstrap' \
@@ -760,9 +947,18 @@ main() {
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
     assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
-        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-2.noarch
-    assert_installed_rpm_fusion_release 65 'unqualified installed RPM Fusion release is rejected' \
-        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-99.noarch
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release:0:45:noarch
+    local wrong_id=''
+    for wrong_id in rpmfusion-nonfree-release:0:45:noarch rpmfusion-free-release:1:45:noarch \
+        rpmfusion-free-release:0:46:noarch rpmfusion-free-release:0:45:x86_64; do
+        assert_installed_rpm_fusion_release 65 "wrong installed identity (${wrong_id})" \
+            "${library_copy}" "${mock_bin}" "${wrong_id}"
+        assert_status_split 65 "wrong downloaded identity (${wrong_id})" \
+            run_enable_rpm_fusion "${library_copy}" "${mock_bin}" MOCK_RPM_FUSION_ID="${wrong_id}"
+        assert_equals "Error: unexpected RPM Fusion bootstrap package: ${wrong_id}" \
+            "${ASSERT_STDERR}" 'RPM Fusion identity refusal reason'
+        assert_rpm_fusion_trace identity
+    done
 
     assert_status_split 65 'wrong RPM Fusion fingerprint is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
@@ -778,13 +974,6 @@ main() {
         'Error: unexpected RPM Fusion bootstrap certificate: count=1 fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E validity=r' \
         "${ASSERT_STDERR}" 'RPM Fusion revocation refusal reason'
     assert_rpm_fusion_trace none
-    assert_status_split 65 'wrong RPM Fusion NEVRA is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
-    assert_equals \
-        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-45-99.noarch' \
-        "${ASSERT_STDERR}" 'RPM Fusion identity refusal reason'
-    assert_rpm_fusion_trace identity
     assert_status_split 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_FUSION_SIGNATURE=unsigned
@@ -813,13 +1002,6 @@ main() {
         'Error: unable to inspect the RPM signing public certificate.' \
         "${ASSERT_STDERR}" 'RPM Fusion certificate inspection refusal reason'
     assert_rpm_fusion_trace gpg
-    assert_status_split 65 'a different RPM Fusion epoch is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-1:45-2.noarch
-    assert_equals \
-        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-1:45-2.noarch' \
-        "${ASSERT_STDERR}" 'RPM Fusion epoch refusal reason'
-    assert_rpm_fusion_trace identity
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     assert_status 0 'the Fedora 45 bootstrap is admitted' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 \
@@ -833,10 +1015,13 @@ main() {
     assert_status 69 'Fedora 45 with a non-x86_64 RPM architecture is refused' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 MOCK_RPM_ARCH=other \
         bash -c 'source "$1"; detect_supported_fedora version' bash "${library_copy}"
+    # Exercise platform admission independently of the public UID check, even
+    # in the root container. A missing RPM makes doing any package work fatal.
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
-    assert_status 69 'a non-x86_64 kernel is refused before opening the requested package' \
+    assert_status 69 'transaction refuses a non-x86_64 kernel before opening the package' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 MOCK_KERNEL_ARCH=other \
-        bash "${PROJECT_DIR}/install-fedora.sh" "${TEST_ROOT}/absent.rpm"
+        bash -c 'source "$1"; install_fedora "$2"' bash "${library_copy}" "${TEST_ROOT}/absent.rpm"
+    test_installer_account "${mock_bin}"
     assert_status 69 'media provisioning rejects a different kernel architecture before download' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_KERNEL_ARCH=other \
         bash "${PROJECT_DIR}/scripts/ci-fedora-media.sh"
@@ -908,7 +1093,45 @@ main() {
         "${library_copy}" "${project_key_listing}"
 
     source_rpm="${TEST_ROOT}/application.rpm"
-    source_key="${TEST_ROOT}/project-signing-key.asc"
+    source_key="${TEST_ROOT}/RPM-GPG-KEY-OscarFrog"
+    local phase='' events='' expected='' status=0
+    for phase in fusion dependencies import application; do
+        printf '%s\n' verified-rpm >"${source_rpm}"
+        printf '%s\n' verified-key >"${source_key}"
+        : >"${TEST_ROOT}/stage.log"
+        status=73
+        [[ ${phase} != import ]] || status=74
+        assert_status_split "${status}" "transaction failure during ${phase}" \
+            run_application_stage_mutation \
+            "${library_copy}" "${mock_bin}" "${source_rpm}" "${source_key}" "${phase}"
+        events=$(sed -n '/^isolated-check-content=/p; /^transaction=/p; /^system-import-content=/p; /^injected=/p' \
+            "${TEST_ROOT}/stage.log") || test_error 'Cannot read the staged transaction log.'
+        expected=$'isolated-check-content=verified-rpm\ntransaction=fusion'
+        if [[ ${phase} != fusion ]]; then
+            expected+=$'\ntransaction=dependencies'
+        fi
+        if [[ ${phase} == application || ${phase} == import ]]; then
+            expected+=$'\nsystem-import-content=verified-key'
+        fi
+        if [[ ${phase} == application ]]; then
+            expected+=$'\ntransaction=application'
+        fi
+        assert_equals "${expected}"$'\n'"injected=${phase}" "${events}" \
+            "system import follows successful dependency installation (${phase})"
+        assert_text_contains "${ASSERT_STDERR}" 'RPM Fusion setup was attempted. Any imported key and repository changes are not rolled back.' \
+            "repository warning (${phase})"
+        if [[ ${phase} != fusion ]]; then
+            assert_text_contains "${ASSERT_STDERR}" 'system package changes are not rolled back' "package warning (${phase})"
+        fi
+        if [[ ${phase} == application || ${phase} == import ]]; then
+            assert_text_contains "${ASSERT_STDERR}" 'OscarFrog signing key may remain' 'application signing key warning'
+        else
+            assert_text_not_contains "${ASSERT_STDERR}" 'OscarFrog' 'no application key change before import'
+        fi
+        staged_rpm_path=$(sed -n 's/^isolated-check-path=//p' "${TEST_ROOT}/stage.log")
+        [[ ${staged_rpm_path} == /tmp/yt-dlp-aria2-downloader-application.*/application.rpm &&
+            ! -e ${staged_rpm_path%/*} ]] || fail "staging cleanup after ${phase}"
+    done
     printf '%s\n' verified-rpm >"${source_rpm}"
     printf '%s\n' verified-key >"${source_key}"
     : >"${TEST_ROOT}/root-commands.log"
@@ -931,7 +1154,7 @@ main() {
         'dnf-application-content=verified-rpm' \
         'DNF consumes the staged verified package'
     # These two logs serialize each argument with Bash %q. The rpmkeys mock
-    # also checks argv directly when root execution does not pass through sudo.
+    # independently checks the arguments forwarded by the sudo fixture.
     printf -v quoted_rpm '%q' "${source_rpm}"
     printf -v quoted_key '%q' "${source_key}"
     assert_file_not_contains "${TEST_ROOT}/dnf.log" "${quoted_rpm}" \

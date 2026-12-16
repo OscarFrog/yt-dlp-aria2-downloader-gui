@@ -37,6 +37,13 @@ assert_result_input_observed() {
     test_error 'Cannot verify initial result record receipt.'
 }
 
+# Apply a restrictive caller mask only to the engine under test. The public
+# media mode must not depend on the launching terminal's default permissions.
+run_mock_engine_with_private_umask() (
+    umask 077 || exit 2
+    exec "$@"
+)
+
 # The engine publishes exactly its normalized filesystem path and one LF.
 # The audio scenario also supplies the private receipt from its structural probe.
 assert_mock_result_path() {
@@ -206,7 +213,7 @@ test_mock_engine_audio_downloads() {
     injection_marker="${TEST_ROOT}/must-not-exist"
     malicious_url="https://example.com/watch?v=abc123&x=\$(touch\$IFS${injection_marker})"
     assert_status 0 'audio engine succeeds under a hostile inherited locale' \
-        env LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 \
+        run_mock_engine_with_private_umask env LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 \
         MOCK_FFPROBE_ARG_LOG="${ffprobe_argument_log}" \
         MOCK_FFPROBE_SUMMARY_IDENTITY_LOG="${ffprobe_media_identity_log}" \
         MOCK_URL_SEEN_LOG="${url_seen_log}" \
@@ -218,6 +225,8 @@ test_mock_engine_audio_downloads() {
         -- "${malicious_url}"
     assert_mock_result_path "${result_file}" \
         "${OUTPUT_DIR}/Mock media [abc123].webm" 'engine result path' "${ffprobe_media_identity_log}"
+    assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].webm" 644 'validated audio permissions'
+    assert_path_mode "${result_file}" 600 'private audio result record'
     # shellcheck disable=SC2034 # Read indirectly through nameref assertion helpers.
     ffprobe_arguments=()
     read_arguments "${ffprobe_argument_log}" ffprobe_arguments
@@ -343,13 +352,14 @@ test_mock_engine_audio_downloads() {
     content_video_result="${TEST_ROOT}/audio-content-video-result.txt"
     rm -f -- "${content_video_result}"
     assert_status 65 'audio mode rejects a retained content-video stream' \
-        env MOCK_FFPROBE_CONTENT_VIDEO=1 \
+        run_mock_engine_with_private_umask env MOCK_FFPROBE_CONTENT_VIDEO=1 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${content_video_result}" \
         -- 'https://example.com/watch?v=audio-content-video'
     assert_mock_result_absent "${content_video_result}" \
         'Audio mode published a result-file while content video remained.'
+    assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].webm" 600 'rejected audio stays private'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'the final media file failed FFprobe validation:' \
         'audio content-video rejection diagnostic'
@@ -549,9 +559,10 @@ test_mock_engine_video_downloads() {
 
     prepare_argument_log 'video-engine'
     assert_status 0 'video engine invocation' \
-        "${PROJECT_DIR}/download-video.sh" \
+        run_mock_engine_with_private_umask "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video'
+    assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].webm" 644 'validated video permissions'
     arguments=()
     read_arguments "${MOCK_ARG_LOG}" arguments
     assert_ytdlp_option_value arguments '--format' 'bv*+ba/b' 'video format selector'
@@ -784,14 +795,39 @@ PY_RETAINED_REMUX
     esac
 }
 
+# Distinguish an empty response delivered successfully from a failed probe.
+# An optional decimal argument requires that value and its terminating LF.
+assert_hls_duration_reply() {
+    (($# == 2 || $# == 3)) || test_error 'Expected duration capture directory, phase and optional value.'
+    local directory=$1 phase=$2 objects status=0
+    local -a replies=()
+    objects=$(LC_ALL=C find "${directory}" -mindepth 1 -maxdepth 1 \
+        \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
+        || test_error "Cannot inspect the mock ${phase}-duration capture."
+    [[ ${objects} == '+' ]] \
+        || fail "The mock ${phase}-duration probe did not deliver exactly one complete reply."
+    replies=("${directory}"/reply.????????.ok)
+    if (($# == 3)); then
+        {
+            cmp -s -- "${replies[0]}" - || status=$?
+        } <<<"$3" || test_error 'Cannot supply the expected mock source duration.'
+    else
+        cmp -s -- "${replies[0]}" /dev/null || status=$?
+    fi
+    case ${status} in
+        0) ;;
+        1) fail "The mock ${phase}-duration probe did not deliver the expected duration." ;;
+        *) test_error "Cannot read the mock ${phase}-duration reply." ;;
+    esac
+}
+
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_fd hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
     local oversized_hls_duration youtube_hls_failed_result activity_logs
-    local duration_capture duration_objects duration_comparison hls_output_fd
-    local -a duration_replies=()
+    local duration_capture hls_output_fd
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
     local -a youtube_hls_arguments youtube_hls_ffmpeg_arguments
@@ -827,7 +863,7 @@ test_mock_engine_youtube_hls() {
     youtube_hls_result="${TEST_ROOT}/youtube-hls-result.txt"
     youtube_hls_ffmpeg_args="${TEST_ROOT}/youtube-hls-ffmpeg-args.bin"
     assert_status 0 'authenticated YouTube HLS engine invocation' \
-        env MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
+        run_mock_engine_with_private_umask env MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode video \
         --youtube-hls-firefox --machine-progress \
@@ -860,6 +896,8 @@ test_mock_engine_youtube_hls() {
         'YouTube HLS remux emits a finished machine record'
     [[ -f "${OUTPUT_DIR}/Mock media [abc123].mkv" ]] \
         || fail 'The custom YouTube HLS remux did not create the MKV file.'
+    assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].mkv" 644 'validated HLS remux permissions'
+    assert_path_mode "${youtube_hls_result}" 600 'private HLS result record'
     assert_mock_result_absent "${OUTPUT_DIR}/Mock media [abc123].mp4" \
         'The repaired YouTube HLS MP4 intermediate was not removed.' "${hls_output_fd}"
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
@@ -1074,11 +1112,13 @@ test_mock_engine_youtube_hls() {
 
     # 2^64+1 seconds must be rejected before Bash arithmetic. Converting first
     # wraps this value to 1 on a typical 64-bit shell and can turn an absurd
-    # source duration into a plausible one-second value.
+    # source duration into a plausible one-second value. The upper bound
+    # also applies to fractional digits beyond microsecond precision.
     retained_reference="${TEST_ROOT}/oversized-hls-source.reference"
     for oversized_hls_duration in \
         '18446744073709551617.000000' \
-        '0000000000000000000018446744073709551617.000000'; do
+        '0000000000000000000018446744073709551617.000000' \
+        '9000000000000.0000001'; do
         prepare_argument_log "youtube-hls-duration-overflow-${oversized_hls_duration//[^[:alnum:]]/_}"
         oversized_duration_result="${TEST_ROOT}/youtube-hls-duration-overflow.result"
         rm -f -- "${oversized_duration_result}" \
@@ -1099,21 +1139,7 @@ test_mock_engine_youtube_hls() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'unable to determine the repaired HLS source duration' \
             'oversized HLS duration diagnostic'
-        duration_objects=$(LC_ALL=C find "${duration_capture}" -mindepth 1 -maxdepth 1 \
-            \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
-            || test_error 'Cannot inspect the mock source-duration capture.'
-        [[ ${duration_objects} == '+' ]] \
-            || fail 'The mock source-duration probe did not deliver exactly one complete reply.'
-        duration_replies=("${duration_capture}"/reply.????????.ok)
-        duration_comparison=0
-        {
-            cmp -s -- "${duration_replies[0]}" - || duration_comparison=$?
-        } <<<"${oversized_hls_duration}" || test_error 'Cannot supply the expected mock source duration.'
-        case ${duration_comparison} in
-            0) ;;
-            1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
-            *) test_error 'Cannot read the mock source-duration reply.' ;;
-        esac
+        assert_hls_duration_reply "${duration_capture}" source "${oversized_hls_duration}"
         assert_mock_result_absent "${oversized_duration_result}" \
             'Oversized HLS duration published a result file.'
         assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
@@ -1126,7 +1152,15 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'youtube-hls-source-duration-missing'
     youtube_hls_source_duration_result="${TEST_ROOT}/youtube-hls-source-duration-result.txt"
     rm -f -- "${youtube_hls_source_duration_result}"
-    assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' env MOCK_FFPROBE_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
+    duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the mock source-duration capture.'
+    assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' \
+        env MOCK_FFPROBE_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+        MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
+        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
+    assert_hls_duration_reply "${duration_capture}" source
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the repaired HLS source duration' 'unknown HLS source duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown HLS source duration machine error'
     assert_mock_result_absent "${youtube_hls_source_duration_result}" \
@@ -1139,7 +1173,17 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'youtube-hls-final-duration-missing'
     youtube_hls_final_duration_result="${TEST_ROOT}/youtube-hls-final-duration-result.txt"
     rm -f -- "${youtube_hls_final_duration_result}"
-    assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
+    duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the mock final-duration capture.'
+    youtube_hls_ffmpeg_args=$(mktemp --tmpdir="${TEST_ROOT}" 'hls-duration-ffmpeg.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the remux output log.'
+    assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' \
+        env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+        MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
+        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
+    assert_hls_duration_reply "${duration_capture}" final
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the remuxed MKV duration' 'unknown remuxed MKV duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown remuxed MKV duration machine error'
     assert_mock_result_absent "${youtube_hls_final_duration_result}" \
@@ -1224,6 +1268,13 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         '--youtube-hls-firefox requires a YouTube URL.' \
         'YouTube HLS URL diagnostic'
+
+    assert_status 2 'YouTube HLS rejects an incompatible provider before track defaults' \
+        "${PROJECT_DIR}/download-video.sh" \
+        --mode video --youtube-hls-firefox \
+        -- 'https://www.arte.tv/fr/videos/000000-000-A/fixture/'
+    assert_equals 'Error: --youtube-hls-firefox requires a YouTube URL.' "${ASSERT_OUTPUT}" \
+        'The implicit track preset must not mask the explicit profile error.'
 }
 
 # Pin the replacement before starting the engine. The mock root owns both
@@ -1329,7 +1380,7 @@ test_mock_engine_failure_paths() {
     chmod 0700 -- "${unsafe_output_dir}"
     prepare_argument_log 'shared-output-local-staging'
     assert_status 0 'shared non-sticky output ancestor uses local media staging' \
-        "${PROJECT_DIR}/download-video.sh" \
+        run_mock_engine_with_private_umask "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${unsafe_output_dir}" \
         -- 'https://example.com/watch?v=unsafe-output-parent'
     assert_text_contains "${ASSERT_OUTPUT}" \
@@ -1338,6 +1389,7 @@ test_mock_engine_failure_paths() {
     shared_media="${unsafe_output_dir}/Mock media [abc123].webm"
     [[ ! -L ${shared_media} && -f ${shared_media} && -s ${shared_media} ]] \
         || fail 'Shared output ancestor did not receive the completed media.'
+    assert_path_mode "${shared_media}" 644 'validated shared media permissions'
     rm -rf -- "${unsafe_output_parent}"
 
     unsafe_runtime_parent="${TEST_ROOT}/unsafe-runtime-parent"
@@ -2317,7 +2369,7 @@ test_mock_engine_network_destination() {
         esac
         prepare_argument_log "network-${scenario}"
         assert_status 0 "permissive media destination ${scenario}" \
-            env MOCK_NETWORK_PERMISSIONS=1 \
+            run_mock_engine_with_private_umask env MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_FS_MAGIC="${filesystem_magic}" \
             MOCK_MEDIA_BASENAME='Mock media [abc123]' MOCK_YOUTUBE_HLS_SOURCE_EXT=mp4 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
@@ -2334,6 +2386,8 @@ test_mock_engine_network_destination() {
         assert_mock_result_path "${result_file}" "${final_path}" "Network ${scenario} result"
         [[ ! -L ${final_path} && -f ${final_path} && -s ${final_path} ]] \
             || fail "Final media was not published to the selected destination for ${scenario}."
+        assert_path_mode "${final_path}" 644 "validated shared media permissions for ${scenario}"
+        assert_path_mode "${result_file}" 600 "private ${scenario} result record"
         assert_file_has_line "${phase_log}" "filesystem:${filesystem_magic}" \
             'non-local classification uses the selected destination descriptor'
         current_legacy_identity=$(stat -c '%d:%i:%u:%a:%Y:%Z' -- \
@@ -2469,7 +2523,7 @@ test_mock_engine_network_failures() {
         mkdir -m 0700 -- "${cache}"
         prepare_argument_log "network-failure-${scenario}"
         assert_status "${expected}" "network ${scenario} preserves failure status" \
-            env XDG_CACHE_HOME="${cache}" MOCK_NETWORK_PERMISSIONS=1 \
+            run_mock_engine_with_private_umask env XDG_CACHE_HOME="${cache}" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2490,6 +2544,7 @@ test_mock_engine_network_failures() {
                 repaired_media="${workspace}/Mock media [abc123].mp4"
                 [[ -n ${workspace} && ! -L ${repaired_media} && -f ${repaired_media} && -s ${repaired_media} ]] \
                     || fail 'A network remux failure lost the valid repaired HLS source.'
+                assert_path_mode "${repaired_media}" 600 "${scenario} HLS recovery source stays private"
                 if [[ ${scenario} == remux-swap ]]; then
                     shopt -s nullglob
                     remux_temps=("${workspace}"/.yt-dlp-remux.*.mkv)
@@ -2553,6 +2608,8 @@ PRIVATE_ARIA2_PLAN=${PRIVATE_ARIA2_METADATA}/plan.json
 ARTE_EXPECTATION=${PRIVATE_ARIA2_METADATA}/expected.json
 ARTE_SUBTITLE_REFERENCE=${PRIVATE_ARIA2_METADATA}/reference.json
 YTDLP_BATCH_FILE_TMP=${PRIVATE_ARIA2_METADATA}/request
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 PATH_RECORD_FD_PATH=${fixture_root}/path-record
 OUTPUT_LOCK_ROOT=${PRIVATE_ARIA2_METADATA}
 get_path_identity MEDIA_WORKSPACE_IDENTITY "${MEDIA_WORKSPACE}" directory
@@ -2560,16 +2617,30 @@ get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY "${PRIVATE_ARIA2_METADATA}" di
 get_path_identity PRIVATE_ARIA2_PLAN_IDENTITY "${PRIVATE_ARIA2_PLAN}" regular-file
 get_path_identity FINAL_OUTPUT_IDENTITY "${FINAL_OUTPUT_DIR}" directory
 python3() {
-    if [[ $1 == fixture-tracks ]]; then
+    if [[ $1 == -I && ${2-} == -S ]]; then
+        command python3 "$@"
+        return
+    fi
+    [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
+    if [[ $3 == fixture-tracks ]]; then
         return 0
-    elif [[ $1 == fixture-media ]]; then
-        if [[ $2 == cleanup-components && ${fixture_case} == cleanup-refused ]]; then
+    elif [[ $3 == fixture-media ]]; then
+        if [[ $4 == cleanup-components && ${fixture_case} == cleanup-refused ]]; then
             return 65
-        elif [[ $2 == remux-arguments ]]; then
-            printf '%s\0' -c copy
+        elif [[ $4 == remux-arguments ]]; then
+            [[ $# == 10 && $5 == --expected && $6 == "$ARTE_EXPECTATION" &&
+                $7 == --plan && $8 == "$PRIVATE_ARIA2_PLAN" &&
+                $9 == --reference && ${10} == "$ARTE_SUBTITLE_REFERENCE" ]] || exit 92
+            case ${fixture_case} in
+                remux-partial) printf '%s\0%s\0%s' argc=2 -c copy ;;
+                remux-prefix) printf '%s\0' argc=2 -c ;;
+                remux-empty) printf '%s\0' argc=3 -c '' copy ;;
+                *) printf '%s\0' argc=2 -c copy ;;
+            esac
+            printf 'remux reply %s\n' "${fixture_case}" >&2
         fi
         return 0
-    elif [[ $1 == "${PRIVATE_ARIA2_HELPER}" && $2 == check-native-final ]]; then
+    elif [[ $3 == "${PRIVATE_ARIA2_HELPER}" && $4 == check-native-final ]]; then
         printf '%s\n' "${MEDIA_WORKSPACE}/Ring.mkv"
     else
         command python3 "$@"
@@ -2658,7 +2729,7 @@ def snapshot(directory):
     return result
 
 cases = {'components': 65, 'source': 65, 'components-cancel': 130, 'source-cancel': 143,
-         'collision': 13, 'symlink': 13,
+         'collision': 13, 'symlink': 13, 'remux-partial': 65, 'remux-empty': 65, 'remux-prefix': 65,
          'reaped-signal': 143, 'stale-planning-status': 143,
          'partial-cancel': 130, 'success': 0, 'cleanup-refused': 0}
 for name, status in cases.items():
@@ -2674,7 +2745,7 @@ for name, status in cases.items():
     (case / 'path-record').write_text(str(media / 'Ring.mkv') + '\n')
     external = case / 'external'
     external.write_bytes(b'foreign target remains unchanged')
-    if name == 'collision':
+    if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         (media / 'Ring.tracks.mkv').write_bytes(b'foreign collision remains unchanged')
     elif name == 'symlink':
         (media / 'Ring.mkv').unlink()
@@ -2704,6 +2775,9 @@ for name, status in cases.items():
     else:
         result = subprocess.run(command, input=source + program, text=True, capture_output=True, timeout=10)
     assert result.returncode == status, (name, result.returncode, result.stderr)
+    if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
+        assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
+        assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name
     assert not metadata.exists(), (name, 'private extraction metadata survived cleanup', result.stderr)
     assert external.read_bytes() == b'foreign target remains unchanged', name
     assert 'PRIVATE_RECOVERY_SENTINEL' not in result.stdout + result.stderr, name
@@ -2730,19 +2804,20 @@ PY_ARTE_RECOVERY
 test_mock_engine_network_publication_failures() {
     local scenario output result phases expected workspace existing_identity current_identity
 
-    for scenario in write-enospc rename-uncertain rename-term; do
+    for scenario in write-enospc rename-uncertain rename-term receipt-nul receipt-extra receipt-other; do
         output="${TEST_ROOT}/publication é % ${scenario}"
         result="${TEST_ROOT}/publication-${scenario}.result"
         phases="${TEST_ROOT}/publication-${scenario}.phases"
         mkdir -m 0700 -- "${output}"
-        printf '%s\n' 'preexisting media' >"${output}/existing-media"
-        existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
+        printf '%s\n' 'preexisting media' >"${output}/Existing media file.webm"
+        existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/Existing media file.webm")
         expected=70
         [[ ${scenario} != rename-term ]] || expected=143
+        [[ ${scenario} != receipt-* ]] || expected=73
         mkdir -m 0700 -- "${phases}.cache"
         prepare_argument_log "publication-${scenario}"
         assert_status "${expected}" "publication ${scenario} cannot report success" \
-            env XDG_CACHE_HOME="${phases}.cache" MOCK_NETWORK_PERMISSIONS=1 \
+            run_mock_engine_with_private_umask env XDG_CACHE_HOME="${phases}.cache" MOCK_NETWORK_PERMISSIONS=1 \
             MOCK_NETWORK_CHECK="${MOCK_BIN}/network-check.py" \
             MOCK_NETWORK_PHASE_LOG="${phases}" \
             MOCK_NETWORK_DESTINATION="${output}" MOCK_OUTPUT_DIR="${output}" \
@@ -2753,10 +2828,14 @@ test_mock_engine_network_publication_failures() {
         assert_mock_result_absent "${result}" \
             'Unconfirmed publication created a success record.'
         assert_file_has_line "${phases}.fault" "${scenario}" \
-            'publication reached the injected syscall boundary'
+            'publication reached the injected failure boundary'
+        if [[ ${scenario} == receipt-* ]]; then
+            assert_text_contains "${ASSERT_OUTPUT}" 'unable to record the published media destination.' \
+                'publication rejected the malformed receipt'
+        fi
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
             'publication errors never expose exception payloads'
-        current_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
+        current_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/Existing media file.webm")
         assert_equals "${existing_identity}" "${current_identity}" \
             'publication failure preserves preexisting inode and timestamps'
         # This independent snapshot checks actual recovery data, not a diagnostic
@@ -2774,13 +2853,15 @@ source = Path(record["path"])
 if source.parent != Path(sys.argv[4]) or source.is_symlink() or not source.is_file():
     raise SystemExit("publication source outside the retained fixture")
 metadata = source.stat()
+if metadata.st_mode & 0o7777 != 0o600:
+    raise SystemExit("local recovery source lost private permissions")
 assert (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) == (
     record["device"], record["inode"], record["size"], record["mtime"]
 ), "validated local source identity changed"
 assert hashlib.sha256(source.read_bytes()).hexdigest() == record["digest"], "local source changed"
 output = Path(sys.argv[2])
-assert (output / "existing-media").read_bytes() == b"preexisting media\n", "existing media changed"
-expected = {"existing-media"}
+assert (output / "Existing media file.webm").read_bytes() == b"preexisting media\n", "existing media changed"
+expected = {"Existing media file.webm"}
 if sys.argv[3] != "write-enospc":
     expected.add(source.name)
     assert hashlib.sha256((output / source.name).read_bytes()).hexdigest() == record["digest"], "server result changed"

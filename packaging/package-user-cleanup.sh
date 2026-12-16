@@ -32,8 +32,9 @@ readonly MAX_LINUX_ID=4294967294
 
 SELF=''
 
+# A lost diagnostic reader must not interrupt cleanup or select a new status.
 warn() {
-    printf 'Warning: %s\n' "$*" >&2
+    (printf 'Warning: %s\n' "$*" >&2) || :
 }
 
 initialize_cleanup_helper_path() {
@@ -45,13 +46,19 @@ initialize_cleanup_helper_path() {
 }
 
 safe_absolute_path() {
+    local LC_ALL=C
     local path=$1
     local rest=''
     local component=''
 
+    # Match C0, DEL, UTF-8 C1 and line/paragraph separators bytewise.
+    # An unrelated non-UTF-8 filename byte must not hide a control.
     [[ ${path} == /* &&
         ${path} != / &&
-        ${path} != *[[:cntrl:]]* ]] || return 1
+        ${path} != *[[:cntrl:]]* &&
+        ${path} != *$'\xc2'[$'\x80'-$'\x9f']* &&
+        ${path} != *$'\xe2\x80\xa8'* &&
+        ${path} != *$'\xe2\x80\xa9'* ]] || return 1
 
     rest=${path#/}
     while [[ -n ${rest} ]]; do
@@ -74,8 +81,8 @@ safe_absolute_path() {
 safe_home() {
     local home=$1
     safe_absolute_path "${home}" \
-        && [[ ${home} != /nonexistent &&
-            ${home} != /var/empty ]]
+        && [[ ${home%/} != /nonexistent &&
+            ${home%/} != /var/empty ]]
 }
 
 safe_xdg_base() {
@@ -110,18 +117,61 @@ metadata_file_is_bounded() {
     local size=''
 
     [[ -f ${path} && ! -L ${path} ]] || return 1
-    size=$(stat -c '%s' -- "${path}" 2>/dev/null) || return 1
-    [[ ${size} =~ ^[0-9]{1,4}$ ]] || return 1
-    ((10#${size} <= MAX_METADATA_BYTES))
+    size=$(LC_ALL=C stat -c '%s' -- "${path}" 2>/dev/null) || return 1
+    [[ ${size} =~ ^[0123456789]{1,4}$ ]] || return 1
+    ((10#${size} <= MAX_METADATA_BYTES)) || return 1
+    if (($# == 2)); then
+        printf -v "$2" '%s' "${size}" || return 1
+    fi
 }
 
-home_owned_by_effective_user() {
+# Keep delimiters until all bytes have been accounted for. Bash strings
+# cannot represent NUL, so a matching line count alone cannot authorize erase.
+read_metadata_records() {
+    local LC_ALL=C
+    local path=$1
+    local size=$2
+    local expected=$3
+    local -n records=$4
+    local index
+    local bytes=0
+
+    mapfile -n "$((expected + 1))" records <"${path}" || return 1
+    ((${#records[@]} == expected)) || return 1
+    for index in "${!records[@]}"; do
+        bytes=$((bytes + ${#records[index]}))
+        records[index]=${records[index]%$'\n'}
+    done
+    ((bytes == 10#${size}))
+}
+
+# Bash file predicates also fail on permission errors and broken path
+# components. Only an absent directory entry allows a silent skip.
+home_is_absent() {
+    python3 -I -B -S - "$1" 2>/dev/null <<'PY_HOME_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY_HOME_ABSENCE
+}
+
+# A mismatch is normal during enumeration. A failed lookup is not evidence
+# that the home belongs to another account.
+home_owned_by_uid() {
     local home=$1
+    local uid=$2
     local owner=''
 
-    [[ -d ${home} ]] || return 1
-    owner=$(stat -Lc '%u' -- "${home}" 2>/dev/null) || return 1
-    [[ ${owner} == "${EUID}" ]]
+    owner=$(LC_ALL=C stat -Lc '%u' -- "${home}" 2>/dev/null) || return 2
+    [[ ${owner} =~ ^[0-9]+$ ]] || return 2
+    [[ ${owner} == "${uid}" ]]
 }
 
 path_has_symlink_parent_below_base() {
@@ -174,7 +224,7 @@ remove_exact() {
             warn "unable to remove: ${path}"
             return 73
         fi
-        printf 'Removed: %s\n' "${path}"
+        (printf 'Removed: %s\n' "${path}") || :
     fi
 
     return 0
@@ -203,7 +253,7 @@ remove_exact_nondirectory() {
             warn "unable to remove: ${path}"
             return 73
         fi
-        printf 'Removed obsolete launcher override: %s\n' "${path}"
+        (printf 'Removed obsolete launcher override: %s\n' "${path}") || :
     fi
 
     return 0
@@ -262,41 +312,42 @@ legacy_desktop_matches_template() {
     local desktop_path=$1
     local desktop_exec=$2
     local comment_schema=$3
+    local -a comments=()
+    local -a comparison=()
 
     case ${comment_schema} in
-        french | english | bilingual) ;;
+        french) comments=('Comment=Télécharger une vidéo ou extraire une piste audio') ;;
+        english) comments=('Comment=Download a video or extract an audio track') ;;
+        bilingual)
+            comments=(
+                'Comment=Download a video or extract an audio track'
+                'Comment[fr]=Télécharger une vidéo ou extraire une piste audio'
+            )
+            ;;
         *) return 2 ;;
     esac
 
-    LC_ALL=C cmp -s -- "${desktop_path}" <(
-        printf '%s\n' \
-            '[Desktop Entry]' \
-            'Type=Application' \
-            'Version=1.0' \
-            'Name=yt-dlp aria2 downloader'
-        case ${comment_schema} in
-            french)
-                printf '%s\n' \
-                    'Comment=Télécharger une vidéo ou extraire une piste audio'
-                ;;
-            english)
-                printf '%s\n' \
-                    'Comment=Download a video or extract an audio track'
-                ;;
-            bilingual)
-                printf '%s\n' \
-                    'Comment=Download a video or extract an audio track' \
-                    'Comment[fr]=Télécharger une vidéo ou extraire une piste audio'
-                ;;
-            *) ;;
-        esac
-        printf '%s\n' \
-            "Exec=${desktop_exec}" \
-            "Icon=${LEGACY_PORTABLE_ICON}" \
-            'Terminal=false' \
-            'Categories=AudioVideo;' \
-            'StartupNotify=true'
-    )
+    # Only a complete reference and a clean mismatch allow another schema.
+    # Even pipefail can mask a failed writer behind cmp status 1.
+    printf '%s\n' \
+        '[Desktop Entry]' \
+        'Type=Application' \
+        'Version=1.0' \
+        'Name=yt-dlp aria2 downloader' \
+        "${comments[@]}" \
+        "Exec=${desktop_exec}" \
+        "Icon=${LEGACY_PORTABLE_ICON}" \
+        'Terminal=false' \
+        'Categories=AudioVideo;' \
+        'StartupNotify=true' \
+        | LC_ALL=C cmp -s -- "${desktop_path}" -
+    comparison=("${PIPESTATUS[@]}")
+    [[ ${comparison[0]} == 0 ]] || return 2
+    case ${comparison[1]} in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 safe_direct_desktop_exec() {
@@ -334,14 +385,14 @@ legacy_portable_desktop_is_exact() {
     local final_identity=''
     local stable_desktop_exec=''
     local direct_desktop_exec=''
-    local matched=false
+    local comparison_status=1
     local -a desktop_lines=()
 
     [[ -f ${desktop_path} && ! -L ${desktop_path} ]] || return 1
     path_has_symlink_parent_below_base "${home}" "${desktop_path}" && return 1
     metadata_file_is_bounded "${desktop_path}" || return 1
 
-    initial_identity=$(stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
+    initial_identity=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
         || return 1
     [[ ${initial_identity} == *":${EUID}:644" ]] || return 1
 
@@ -349,40 +400,39 @@ legacy_portable_desktop_is_exact() {
     # Earlier releases used one of three fixed comment schemas with a direct
     # GUI path. Every other field and the final newline remain exact.
     if [[ ${launcher_path} != *'%'* && ${launcher_path} != *'='* ]]; then
-        serialize_stable_desktop_exec stable_desktop_exec "${launcher_path}"
-        if legacy_desktop_matches_template \
-            "${desktop_path}" "${stable_desktop_exec}" bilingual; then
-            matched=true
-        fi
+        serialize_stable_desktop_exec stable_desktop_exec "${launcher_path}" || return 1
+        comparison_status=0
+        legacy_desktop_matches_template \
+            "${desktop_path}" "${stable_desktop_exec}" bilingual || comparison_status=$?
+        ((comparison_status <= 1)) || return 1
     fi
 
-    if [[ ${matched} == false ]]; then
+    if ((comparison_status == 1)); then
         mapfile -t -n 13 desktop_lines <"${desktop_path}" || return 1
         case ${#desktop_lines[@]} in
             10)
-                if safe_direct_desktop_exec \
-                    direct_desktop_exec "${home}" "${desktop_lines[5]}" \
-                    && { legacy_desktop_matches_template \
-                        "${desktop_path}" "${direct_desktop_exec}" french \
-                        || legacy_desktop_matches_template \
-                            "${desktop_path}" "${direct_desktop_exec}" english; }; then
-                    matched=true
+                safe_direct_desktop_exec \
+                    direct_desktop_exec "${home}" "${desktop_lines[5]}" || return 1
+                comparison_status=0
+                legacy_desktop_matches_template \
+                    "${desktop_path}" "${direct_desktop_exec}" french || comparison_status=$?
+                ((comparison_status <= 1)) || return 1
+                if ((comparison_status == 1)); then
+                    legacy_desktop_matches_template \
+                        "${desktop_path}" "${direct_desktop_exec}" english || return 1
                 fi
                 ;;
             11)
-                if safe_direct_desktop_exec \
-                    direct_desktop_exec "${home}" "${desktop_lines[6]}" \
-                    && legacy_desktop_matches_template \
-                        "${desktop_path}" "${direct_desktop_exec}" bilingual; then
-                    matched=true
-                fi
+                safe_direct_desktop_exec \
+                    direct_desktop_exec "${home}" "${desktop_lines[6]}" || return 1
+                legacy_desktop_matches_template \
+                    "${desktop_path}" "${direct_desktop_exec}" bilingual || return 1
                 ;;
-            *) ;;
+            *) return 1 ;;
         esac
     fi
 
-    [[ ${matched} == true ]] || return 1
-    final_identity=$(stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
+    final_identity=$(LC_ALL=C stat -c '%d:%i:%u:%a' -- "${desktop_path}" 2>/dev/null) \
         || return 1
     [[ ${final_identity} == "${initial_identity}" ]]
 }
@@ -406,20 +456,20 @@ custom_runtime_root_is_owned() {
     local sentinel="${base}/${APP_ID}/${RUNTIME_OWNER_SENTINEL}"
     local owner=''
     local mode=''
+    local sentinel_bytes=''
     local -a lines=()
 
     safe_xdg_base "${base}" || return 1
     if path_has_symlink_parent_below_base "${base}" "${sentinel}"; then
         return 1
     fi
-    metadata_file_is_bounded "${sentinel}" || return 1
+    metadata_file_is_bounded "${sentinel}" sentinel_bytes || return 1
 
-    owner=$(stat -c '%u' -- "${sentinel}" 2>/dev/null) || return 1
-    mode=$(stat -c '%a' -- "${sentinel}" 2>/dev/null) || return 1
+    owner=$(LC_ALL=C stat -c '%u' -- "${sentinel}" 2>/dev/null) || return 1
+    mode=$(LC_ALL=C stat -c '%a' -- "${sentinel}" 2>/dev/null) || return 1
     [[ ${owner} == "${EUID}" && ${mode} == 600 ]] || return 1
 
-    mapfile -t -n 5 lines <"${sentinel}" || return 1
-    ((${#lines[@]} == 4)) || return 1
+    read_metadata_records "${sentinel}" "${sentinel_bytes}" 4 lines || return 1
     [[ ${lines[0]} == "app=${APP_ID}" ]] || return 1
     [[ ${lines[1]} == "uid=${EUID}" ]] || return 1
     [[ ${lines[2]} == "home=${home}" ]] || return 1
@@ -435,6 +485,7 @@ discover_cleanup_data_homes() {
     local marker="${default_data}/${APP_ID}/${MARKER_NAME}"
     local candidate=''
     local marker_parent_safe=true
+    local marker_bytes=''
     local -a marker_lines=()
 
     discovered_data_homes=("${default_data}")
@@ -446,9 +497,8 @@ discover_cleanup_data_homes() {
 
     if [[ ${marker_parent_safe} == true &&
         -f ${marker} && ! -L ${marker} ]]; then
-        if metadata_file_is_bounded "${marker}" \
-            && mapfile -t -n 2 marker_lines <"${marker}" \
-            && ((${#marker_lines[@]} == 1)); then
+        if metadata_file_is_bounded "${marker}" marker_bytes \
+            && read_metadata_records "${marker}" "${marker_bytes}" 1 marker_lines; then
             candidate=${marker_lines[0]}
         else
             candidate=''
@@ -560,6 +610,7 @@ run_as_user() {
     local gid=$2
     local home=$3
     local helper_mode=${4:---user-home}
+    local origin=${5:-explicit}
     local normalized_uid=''
     local normalized_gid=''
 
@@ -582,8 +633,23 @@ run_as_user() {
     }
 
     if [[ ! -d ${home} ]]; then
+        # shellcheck disable=SC2310 # Failure retains the unavailable-home warning.
+        if [[ ${origin} == enumerated ]] && home_is_absent "${home}"; then
+            return 0
+        fi
         warn "user home unavailable, skipping uid=${uid}: ${home}"
         return 0
+    fi
+
+    # Service accounts often share directories they do not own. This check
+    # only skips work. The worker must still recheck ownership as its own UID.
+    if [[ ${origin} == enumerated ]]; then
+        home_owned_by_uid "${home}" "${uid}" || {
+            if (($? != 1)); then
+                warn "cannot determine home owner, skipping uid=${uid}: ${home}"
+            fi
+            return 0
+        }
     fi
 
     if ((uid == 0)); then
@@ -631,8 +697,6 @@ enumerate_users() {
     local getent_output=''
     local _name _passwd uid gid _gecos home login_shell key
     local normalized_uid normalized_gid
-    local passwd_source_usable=false
-    local getent_source_usable=false
     local -a records=()
     local -A seen=()
 
@@ -642,25 +706,22 @@ enumerate_users() {
     esac
 
     if [[ -r /etc/passwd ]]; then
-        passwd_source_usable=true
         while IFS= read -r line || [[ -n ${line} ]]; do
-            records+=("${line}")
+            [[ -z ${line} ]] || records+=("${line}")
         done </etc/passwd
     fi
 
     if command -v getent >/dev/null 2>&1; then
         if getent_output=$(timeout 8s getent passwd 2>/dev/null); then
-            getent_source_usable=true
             if [[ -n ${getent_output} ]]; then
                 while IFS= read -r line || [[ -n ${line} ]]; do
-                    records+=("${line}")
+                    [[ -z ${line} ]] || records+=("${line}")
                 done <<<"${getent_output}"
             fi
         fi
     fi
 
-    if [[ ${passwd_source_usable} == false &&
-        ${getent_source_usable} == false ]]; then
+    if ((${#records[@]} == 0)); then
         warn 'unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup'
         return 0
     fi
@@ -694,7 +755,7 @@ enumerate_users() {
         [[ -z ${seen["${key}"]+x} ]] || continue
         seen["${key}"]=1
 
-        run_as_user "${uid}" "${gid}" "${home}" "${helper_mode}"
+        run_as_user "${uid}" "${gid}" "${home}" "${helper_mode}" enumerated
     done
 
     return 0
@@ -735,23 +796,11 @@ run_all_users_migrate_launcher_mode() {
     enumerate_users --user-home-migrate-launcher
 }
 
-run_user_home_mode() {
-    (($# == 2)) || {
-        usage
-        exit 2
-    }
-    safe_home "$2" || {
-        warn "refusing invalid HOME: $2"
-        exit 64
-    }
-    if [[ -d $2 ]] && ! home_owned_by_effective_user "$2"; then
-        warn "refusing --user-home for a HOME not owned by effective uid ${EUID}: $2"
-        exit 77
-    fi
-    cleanup_one_home "$2"
-}
+# Both single-home entry points finish here if the directory is absent.
+# A later appearance must never change a skipped owner check into permission.
+dispatch_user_home() {
+    local owner_status=0
 
-run_user_home_migrate_launcher_mode() {
     (($# == 2)) || {
         usage
         exit 2
@@ -760,11 +809,24 @@ run_user_home_migrate_launcher_mode() {
         warn "refusing invalid HOME: $2"
         exit 64
     }
-    if [[ -d $2 ]] && ! home_owned_by_effective_user "$2"; then
-        warn "refusing --user-home-migrate-launcher for a HOME not owned by effective uid ${EUID}: $2"
+    if [[ ! -d $2 ]]; then
+        warn "HOME is unavailable or not mounted; skipping: $2"
+        return 0
+    fi
+    home_owned_by_uid "$2" "${EUID}" || owner_status=$?
+    if ((owner_status != 0)); then
+        if ((owner_status == 1)); then
+            warn "refusing $1 for a HOME not owned by effective uid ${EUID}: $2"
+        else
+            warn "refusing $1 because the HOME owner could not be determined: $2"
+        fi
         exit 77
     fi
-    migrate_launcher_one_home "$2"
+    case $1 in
+        --user-home) cleanup_one_home "$2" ;;
+        --user-home-migrate-launcher) migrate_launcher_one_home "$2" ;;
+        *) return 2 ;;
+    esac
 }
 
 run_numeric_home_mode() {
@@ -797,8 +859,7 @@ main() {
     case ${1:-} in
         --all-users) run_all_users_mode "$@" ;;
         --all-users-migrate-launcher) run_all_users_migrate_launcher_mode "$@" ;;
-        --user-home) run_user_home_mode "$@" ;;
-        --user-home-migrate-launcher) run_user_home_migrate_launcher_mode "$@" ;;
+        --user-home | --user-home-migrate-launcher) dispatch_user_home "$@" ;;
         --numeric-home) run_numeric_home_mode "$@" ;;
         *)
             usage

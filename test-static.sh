@@ -769,7 +769,7 @@ assert_codex_rules_are_conservative() {
         'git commit -m update' \
         'Codex direct-git prompt examples contain git commit'
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
-        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit' \
+        'status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit|attest-production-audit' \
         'Codex inspection helper exposes only fixed actions'
     # shellcheck disable=SC2016 # The helper variable is matched as literal source.
     assert_file_contains "${SCRIPT_DIR}/scripts/git-inspect.sh" \
@@ -816,10 +816,10 @@ assert_codex_rules_are_conservative() {
         "${SCRIPT_DIR}/scripts/git-inspect.sh" summary --output=/tmp/unused
     assert_status 2 'Codex history rejects caller-provided Git arguments' \
         "${SCRIPT_DIR}/scripts/git-inspect.sh" log HEAD
-    for attestation_action in attest-push attest-test-oracles attest-test-audit; do
+    for attestation_action in attest-push attest-test-oracles attest-test-audit attest-production-audit; do
         assert_status 2 "${attestation_action} rejects a caller-provided remote" \
             "${SCRIPT_DIR}/scripts/git-inspect.sh" "${attestation_action}" unexpected
-        assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit' \
+        assert_equals 'Usage: scripts/git-inspect.sh status|summary|log|diff|diff-staged|diff-check|inventory|attest-push|attest-test-oracles|attest-test-audit|attest-production-audit' \
             "${ASSERT_OUTPUT}" "${attestation_action} rejects extra arguments at the usage check"
     done
 
@@ -3888,7 +3888,7 @@ test_static_release_contracts() {
     assert_file_fragments_ordered "${SCRIPT_DIR}/download-video.sh" \
         'shared legacy destination locks across all historical roots' \
         'resolve_coordination_roots() {' \
-        '"${PRIVATE_ARIA2_HELPER}" coordination-roots' \
+        'capture_aria2_reply candidates coordination-roots' \
         'mapfile -t RESOURCE_LOCK_ROOTS' \
         'acquire_output_lock() {' \
         'if ! resolve_coordination_roots; then' \
@@ -3903,11 +3903,19 @@ test_static_release_contracts() {
         'coordination requires both authenticated historical roots' \
         'def private_root_candidates(' \
         'candidates.extend(((Path("/tmp"), False), (Path("/var/tmp"), False)))' \
+        'def write_machine_output(' \
+        'remaining = memoryview(payload)' \
+        'os.write(descriptor, remaining)' \
+        'if written <= 0:' \
+        'remaining = remaining[written:]' \
+        'def write_path_records(' \
+        'write_machine_output(b"".join(os.fsencode(path) + b"\n" for path in paths))' \
         'def coordination_roots(' \
         'for parent, runtime in private_root_candidates(disk=False, no_runtime=True):' \
         'root = prepare_private_root(parent, runtime=runtime, disk=False)' \
-        'for root in roots:' \
-        'print(root)'
+        'roots.append(root)' \
+        'if not roots:' \
+        $'\n    write_path_records(roots)\n'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'worker_group_has_identity_token() {' \
         'worker group remains authenticated after session-leader exit'
@@ -3957,8 +3965,20 @@ test_static_release_contracts() {
             $'    container:\n      image: registry.fedoraproject.org/fedora:45@sha256:89fe812033e4b10bb8b05bd573fce914e7a11c2337772ede441c9382f874717b\n      volumes:\n        - /tmp\n        - /var/tmp' \
             "${package_storage_workflow} RPM lifecycle has private local volumes"
         assert_text_contains "${package_storage_block}" \
-            $'    env:\n      TMPDIR: /var/tmp\n      PACKAGE_TEST_HOME: /root' \
+            $'    env:\n      TMPDIR: /var/tmp\n      PACKAGE_TEST_HOME: /root\n      INSTALLER_HOME: /home/qualification' \
             "${package_storage_workflow} RPM fixtures select the local disk volume"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'useradd --create-home --user-group --home-dir "${INSTALLER_HOME}" qualification' \
+            "${package_storage_workflow} prepares a discoverable installer account"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp'$' \\\n''            bash ./install-fedora.sh' \
+            "${package_storage_workflow} exercises the public installer as an ordinary user"
+        # shellcheck disable=SC2016 # Literal variables from the workflow.
+        assert_text_contains "${package_storage_block}" \
+            'runtime_root="${INSTALLER_HOME}/.local/share/yt-dlp-aria2-downloader/runtime"' \
+            "${package_storage_workflow} tracks the installer account runtime"
     done
 
     # shellcheck disable=SC2016
@@ -3972,18 +3992,23 @@ test_static_release_contracts() {
         'readonly rpmfusion_fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E' \
         'Fedora qualification pins the RPM Fusion bootstrap signer'
     assert_file_contains "${SCRIPT_DIR}/scripts/ci-fedora-media.sh" \
-        'rpmfusion-free-release-45-2.noarch' \
-        'Fedora qualification pins the reviewed RPM Fusion bootstrap NEVRA'
+        'readonly rpmfusion_id=rpmfusion-free-release:0:45:noarch' \
+        'Fedora qualification binds the RPM Fusion name, epoch, version and architecture'
     # shellcheck disable=SC2016 # Literal workflow authentication contract.
     assert_file_fragments_ordered "${SCRIPT_DIR}/scripts/ci-fedora-media.sh" \
         'RPM Fusion bootstrap requires its authorized signature before installation' \
+        'curl --disable --fail --location' \
+        '--output "${bootstrap_dir}/RPM-GPG-KEY-rpmfusion-free-fedora-2020"' \
+        'curl --disable --fail --location' \
+        '--output "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"' \
         'if [[ ${primary_count} != 1 ||' \
         "'%|OPENPGP?{signed}:{unsigned}|\\n'" \
         'if [[ ${signature_state} != signed ]]; then' \
         'exit 65' \
         '--define "_keyring fs"' \
         '--checksig "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"' \
-        'if [[ ${resolved_nevra} != "${rpmfusion_nevra}" ]]; then' \
+        "LC_ALL=C rpm -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\\n'" \
+        'if ! builtin test "${resolved_id}" = "${rpmfusion_id}"; then' \
         'rpmkeys --import "${bootstrap_dir}/RPM-GPG-KEY-rpmfusion-free-fedora-2020"' \
         'dnf install --assumeyes --setopt=localpkg_gpgcheck=True'
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
@@ -4214,8 +4239,9 @@ test_static_cleanup_and_qualification_contracts() {
         enumerate_users \
         run_all_users_mode \
         run_all_users_migrate_launcher_mode \
-        run_user_home_mode \
-        run_user_home_migrate_launcher_mode \
+        home_is_absent \
+        home_owned_by_uid \
+        dispatch_user_home \
         run_numeric_home_mode; do
         assert_file_contains "${SCRIPT_DIR}/packaging/package-user-cleanup.sh" \
             "${cleanup_phase}() {" \
@@ -4386,8 +4412,18 @@ test_static_packaging_signing_contracts() {
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         "readonly RPM_SIGNING_FINGERPRINT='7B54065FE061E78ED2C96252E3BE996196ABEA7F'" \
         'Fedora bootstrap pins the RPM signing fingerprint'
-    assert_status 2 'Fedora bootstrap requires one RPM argument' \
-        "${SCRIPT_DIR}/install-fedora.sh"
+    if ((UID == 0 || EUID == 0)); then
+        assert_status_split 77 'Fedora bootstrap rejects root before argument parsing' \
+            "${SCRIPT_DIR}/install-fedora.sh"
+        assert_equals 'Error: Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.' \
+            "${ASSERT_STDERR}" 'Fedora bootstrap account refusal'
+    else
+        assert_status_split 2 'Fedora bootstrap requires one RPM argument' \
+            "${SCRIPT_DIR}/install-fedora.sh"
+        assert_text_contains "${ASSERT_STDERR}" 'install-fedora.sh PACKAGE.rpm' \
+            'Fedora bootstrap missing argument usage'
+    fi
+    assert_equals '' "${ASSERT_STDOUT}" 'Fedora bootstrap refusal leaves stdout empty'
     for fedora_phase in \
         root_stage_path_is_safe \
         create_root_stage \
@@ -4406,7 +4442,7 @@ test_static_packaging_signing_contracts() {
         validate_rpm_signing_certificate \
         verify_rpm_with_pinned_keyring \
         verify_signed_rpm \
-        authenticate_signed_rpm \
+        import_application_signing_key \
         prepare_application_rpm \
         release_application_stage \
         ensure_rpm_fusion_bootstrap_tools \
@@ -4437,8 +4473,8 @@ test_static_packaging_signing_contracts() {
         "readonly RPM_FUSION_SIGNING_FINGERPRINT='E9A491A3DE247814E7E067EAE06F8ECDD651FF2E'" \
         'Fedora bootstrap pins the RPM Fusion signing fingerprint'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
-        "readonly RPM_FUSION_RELEASE_NEVRA='rpmfusion-free-release-45-2.noarch'" \
-        'Fedora bootstrap pins the reviewed RPM Fusion NEVRA'
+        "readonly RPM_FUSION_RELEASE_ID='rpmfusion-free-release:0:45:noarch'" \
+        'Fedora bootstrap binds the RPM Fusion name, epoch, version and architecture'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         '--proto '\''=https'\''' \
         'Fedora bootstrap constrains RPM Fusion transport to HTTPS'
@@ -5402,22 +5438,6 @@ test_static_upgrade_and_supply_chain_contracts() {
     assert_file_not_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
         'v2.1.24' \
         'package CI does not hard-code a historical upgrade source version'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
-        'PACKAGE_TEST_HOME: /root' \
-        'package CI uses an NSS-discoverable Fedora package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
-        "HOME=\"\${PACKAGE_TEST_HOME}\" bash ./install-fedora.sh" \
-        'package CI Fedora bootstrap uses the package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        'PACKAGE_TEST_HOME: /root' \
-        'release CI uses an NSS-discoverable Fedora package-test HOME'
-
-    assert_file_contains "${SCRIPT_DIR}/.github/workflows/release.yml" \
-        "HOME=\"\${PACKAGE_TEST_HOME}\" bash ./install-fedora.sh" \
-        'release Fedora bootstrap uses the package-test HOME'
 
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/packages.yml" \
         'supported Fedora bootstrap runtime survived final RPM removal' \

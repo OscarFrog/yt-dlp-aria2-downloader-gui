@@ -23,6 +23,9 @@ declare -g \
 test_mock_managed_runtime_attestation() {
     local deno_control_log="${TEST_ROOT}/managed-deno-control.log"
     local ytdlp_control_log="${TEST_ROOT}/managed-ytdlp-control.log"
+    local variant reference
+    local root="${MANAGED_ENGINE_UNDER_TEST%/*}/runtime=été test"
+    local reply="${MOCK_RUNTIME_MANAGER_LOG}.reply" sent="${MOCK_RUNTIME_MANAGER_LOG}.sent"
     local -a runtime_manager_arguments=()
 
     # A managed launch consumes one runtime-manager attestation and must not
@@ -65,17 +68,48 @@ test_mock_managed_runtime_attestation() {
         'yt-dlp 2026.06.09 or later is required' \
         'managed runtime minimum-version diagnostic'
 
-    prepare_argument_log 'managed-runtime-malformed-attestation'
-    assert_status 69 'malformed managed runtime attestation is rejected' \
-        env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE \
-        YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
-        MOCK_RUNTIME_ATTESTATION_MALFORMED=1 \
-        "${MANAGED_ENGINE_UNDER_TEST}" \
-        --output-dir "${OUTPUT_DIR}" \
-        -- 'https://example.com/watch?v=managed-malformed-attestation'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'managed runtime attestation is malformed or unsupported' \
-        'malformed managed runtime attestation diagnostic'
+    for variant in unsupported nul missing-lf extra-lf key-case mismatch; do
+        prepare_argument_log "managed-runtime-malformed-attestation-${variant}"
+        : >"${MOCK_RUNTIME_MANAGER_LOG}"
+        : >"${sent}"
+        # Keep the first four fields and both executables valid except in
+        # the truncated case. Preserve injected NUL and final LF in files.
+        {
+            if [[ ${variant} != unsupported ]]; then
+                printf '%s\n' 'runtime-contract=1' "yt-dlp-path=${root}/yt-dlp/2026.06.09/yt-dlp_linux" \
+                    'yt-dlp-version=2026.06.09' "deno-path=${root}/deno/2.3.0/deno"
+            fi
+            case ${variant} in
+                unsupported) printf 'runtime-contract=unsupported\n' ;;
+                nul) printf 'deno-ver\0sion=2.3.0\n' ;;
+                missing-lf) printf 'deno-version=2.3.0' ;;
+                extra-lf) printf 'deno-version=2.3.0\n\n' ;;
+                key-case) printf 'Deno-version=2.3.0\n' ;;
+                mismatch) printf 'deno-version=2.3.1\n' ;;
+                *) test_error 'Unknown runtime attestation fixture.' ;;
+            esac
+        } >"${reply}"
+        reference=$(capture_empty_mock_logs "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}")
+        assert_status 69 "malformed managed runtime attestation: ${variant}" \
+            env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE \
+            YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
+            MOCK_RUNTIME_ATTESTATION_MALFORMED=1 \
+            bash -O nocasematch "${MANAGED_ENGINE_UNDER_TEST}" \
+            --output-dir "${OUTPUT_DIR}" \
+            -- 'https://example.com/watch?v=managed-malformed-attestation'
+        assert_text_contains "${ASSERT_OUTPUT}" \
+            'managed runtime attestation is malformed or unsupported' \
+            "attestation parser diagnostic: ${variant}"
+        read_arguments "${MOCK_RUNTIME_MANAGER_LOG}" runtime_manager_arguments
+        assert_equals '2' "${#runtime_manager_arguments[@]}" 'offline preparation argument count'
+        assert_equals 'prepare' "${runtime_manager_arguments[0]}" 'offline preparation command'
+        assert_equals 'require' "${runtime_manager_arguments[1]}" 'offline preparation action'
+        if [[ ! -s ${sent} ]] || ! cmp -s -- "${reply}" "${sent}"; then
+            test_error "Cannot confirm the emitted attestation: ${variant}"
+        fi
+        assert_mock_logs_stayed_empty "${reference}" "invalid attestation reached yt-dlp: ${variant}" \
+            "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
+    done
 }
 
 test_mock_runtime_version_formats() {
@@ -286,7 +320,7 @@ for label, prepare, previous, worker, dispatch, signal_status, operation, expect
     assert str(output) not in result.stderr, (label, 'capture pathname was printed')
     if prepare:
         assert called.read_bytes().split(b'\0') == [
-            b'python3', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
+            b'python3', b'-I', b'-B', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
             b'--', b'ffprobe', b'-v', b'error', b'local media', b'',
         ], label
         assert output.read_bytes() == b'fixture output\n', label
@@ -298,7 +332,7 @@ PROBE_OUTPUT_FILE=$1/packets.json
 capture_media_probe() { return 0; }
 validate_stream_tail_reaches_target unused V:0 0 5
 '''
-for payload, status in (({"packets": []}, 1), ({"packets": [None]}, 2),
+for payload, status in (({"packets": []}, 1), ({}, 2), ({"packets": [None]}, 2),
                         ({"packets": {}}, 2), ([], 2),
                         ({"packets": [{"pts_time": "5"}, None]}, 2),
                         ({"packets": [{"pts_time": "1e1000000"}]}, 2),
@@ -331,6 +365,82 @@ for payload, status, expected in (
     assert (result.returncode, result.stdout, result.stderr) == (status, expected, ""), (
         'summary parser', type(payload).__name__, result.returncode, result.stdout,
         'AttributeError' in result.stderr, 'Traceback' in result.stderr)
+
+duration_probe = r'''
+PROBE_OUTPUT_FILE=$1/duration.txt
+capture_media_probe() {
+    printf '%s\0' "$@" >"$PROBE_OUTPUT_FILE.called"
+}
+value=previous
+probe_duration_microseconds value unused
+printf '<%s>\n' "$value"
+'''
+for record, expected in (
+    (b'0008.0000099\n', '8000009'),
+    (b'8999999999999.9999999\n', '8999999999999999999'),
+    (b'9000000000000.0000000\n', '9000000000000000000'),
+    (b'9000000000000.000001\n', ''), (b'9000000000000.0000001\n', ''),
+    (b'1\x002\n', ''), (b'12\x00\n', ''), (b'2.3\n1.5\n', ''),
+    (b'1.5', ''), (b'0,1\n', ''), (b'N/A\n', ''),
+):
+    (root / 'duration.txt').write_bytes(record)
+    called = root / 'duration.txt.called'
+    called.unlink(missing_ok=True)
+    result = run(duration_probe)
+    assert called.read_bytes().split(b'\0') == [
+        b'-v', b'error', b'-show_entries', b'format=duration', b'-of',
+        b'default=noprint_wrappers=1:nokey=1', b'unused', b'',
+    ], record
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, f'<{expected}>\n', ''), (record, result)
+
+lost_probe = r'''
+case_dir=$1/$2
+operation=$2
+PROBE_OUTPUT_FILE=$case_dir/missing
+capture_media_probe() {
+    printf '%s\n' "${6:-none}" >>"$case_dir/calls"
+    case ${6:-} in
+        V:0) PROBE_OUTPUT_FILE=$case_dir/video ;;
+        a:0) PROBE_OUTPUT_FILE=$case_dir/audio ;;
+    esac
+    return 0
+}
+value=previous
+status=0
+case $operation in
+    summary) probe_media_summary value unused || status=$? ;;
+    duration) probe_duration_microseconds value unused ;;
+    *)
+        set +e
+        validate_media_tail_consistency unused video 0 6000000
+        status=$?
+        set -e
+        value=$MEDIA_TAIL_VALIDATION_REASON
+        ;;
+esac
+printf '<%s>\n' "$value"
+exit "$status"
+'''
+for operation, expected_status, expected_value, selectors in (
+    ('summary', 1, 'previous', ['json']),
+    ('duration', 0, '', ['default=noprint_wrappers=1:nokey=1']),
+    ('lost-video', 1, 'probe-tail-error', ['V:0']),
+    ('incomplete-video', 1, 'probe-tail-error', ['V:0']),
+    ('short-video', 0, '', ['V:0', 'a:0']),
+):
+    directory = root / operation
+    directory.mkdir(mode=0o700)
+    if operation.endswith('-video'):
+        (directory / 'audio').write_text('{"packets":[{"pts_time":"5"}]}', encoding='ascii')
+    if operation == 'short-video':
+        (directory / 'video').write_text('{"packets":[{"pts_time":"4"}]}', encoding='ascii')
+    elif operation == 'incomplete-video':
+        (directory / 'video').write_text('{}', encoding='ascii')
+    result = run(lost_probe, operation)
+    assert (directory / 'calls').read_text(encoding='ascii').splitlines() == selectors, operation
+    assert (result.returncode, result.stdout, result.stderr) == (
+        expected_status, f'<{expected_value}>\n', ''), (operation, result)
 
 terminal = r'''
 fixture_status=$2
@@ -654,6 +764,8 @@ test_mock_runtime_media_validation() {
 
 test_mock_runtime_dependencies() {
     local managed_deno_args managed_deno_output transfer_logs
+    local updated_probe="${TEST_ROOT}/updated-ffprobe.bin"
+    local -a updated_arguments
     local deno_receipt="${TEST_ROOT}/dependency-deno.status"
     local deno_error='Deno 2.3.0 or later is required for YouTube extraction.'
     local -a activity_logs=()
@@ -693,6 +805,11 @@ for version, backend, detector, status, expected in (
     ('1.37.0', 'OpenSSL/fixture', 'ordinary', 0, 'true'),
     ('1.38.0', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.38.0-rc.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-RC.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-rc+build', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-PreView2', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-prefix', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0-1.fc45', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
     ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
 ):
@@ -738,6 +855,23 @@ PY_ARIA2_VERSION_TEXT
         -- 'https://example.com/watch?v=gnutls-direct-fixed'
     [[ -s ${MOCK_ARIA2_ARG_LOG} ]] \
         || fail 'Fixed-generation aria2 GnuTLS build did not use direct HTTPS.'
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+
+    # Synthetic forward versions exercise the complete path, not just parsing.
+    prepare_argument_log 'fedora-tool-update'
+    assert_status 0 'compatible tool updates still reach final media validation' \
+        env MOCK_ARIA2_VERSION=2.0.1-3.fc45 MOCK_ARIA2_TLS_LIBRARY=GnuTLS/3.9.0 \
+        MOCK_DENO_VERSION=3.1.0 MOCK_YTDLP_VERSION=2027.01.01-1.fc45 \
+        MOCK_FFPROBE_ARG_LOG="${updated_probe}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio \
+        -- 'https://example.com/watch?v=fedora-update'
+    [[ -s ${MOCK_ARIA2_ARG_LOG} && -s ${OUTPUT_DIR}/'Mock media [abc123].webm' ]] \
+        || fail 'Updated tools missed direct transfer or media publication.'
+    # shellcheck disable=SC2034 # Read through nameref assertion helpers.
+    updated_arguments=()
+    read_arguments "${updated_probe}" updated_arguments
+    assert_option_value updated_arguments '-of' json 'updated tools require structured FFprobe output'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'missing-required-ytdlp-capability'

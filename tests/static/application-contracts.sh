@@ -29,8 +29,9 @@ test_static_application_contracts() {
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         'the URL file must not be accessible by group or other users.' \
         'private URL-file permissions are enforced'
+    # shellcheck disable=SC2016 # Match the diagnostic operand in the engine source.
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
-        'Media validation reason: %s' \
+        'engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"' \
         'final media failure exposes a bounded diagnostic reason'
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         'run_supervised_ytdlp() {' \
@@ -120,10 +121,12 @@ test_static_application_contracts() {
         'successful-download log viewing returns to the completion dialog' \
         'show_success_dialog() {' \
         '    while true; do' \
-        "if [[ \${success_action} == 'View log' ]]" \
+        "if test \"\${success_action}\" = 'View log'; then" \
         '            view_retained_log' \
         '            continue' \
-        '        break'
+        "if test \"\${success_action}\" = 'New download'; then" \
+        '        break' \
+        "if [[ -z \${success_action} ]] && command -v xdg-open"
     assert_file_contains "${SCRIPT_DIR}/tests/lib/test-runner.sh" \
         'TEST_RUNNER_STARTING_CHILD=true' \
         'test runner marks the launch/registration critical section'
@@ -169,9 +172,12 @@ test_static_application_contracts() {
         'signal_download_worker "${signal_name}"' \
         'CLI signals relayed to worker group'
     # shellcheck disable=SC2016
-    assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
-        'python3 "${PRIVATE_ARIA2_HELPER}" private-root' \
-        'engine uses the shared validated local private storage allocator'
+    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video.sh" \
+        'engine uses the isolated helper for bounded private storage replies' \
+        'capture_aria2_reply candidate private-root "${root_options[@]}"' \
+        'capture_aria2_reply() {' \
+        'python3 -I -B "${PRIVATE_ARIA2_HELPER}" "$@" || exit $?' \
+        'capture_aria2_reply media_root private-root --disk'
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         '%(title).160B [%(id).64B].%(ext)s' \
         'byte-bounded output filename'

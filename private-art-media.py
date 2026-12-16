@@ -14,7 +14,8 @@ from bisect import bisect_left
 from collections import deque
 from contextlib import contextmanager, redirect_stderr, suppress
 from decimal import Decimal, InvalidOperation
-from functools import partial
+import errno
+from functools import cache, partial
 import hashlib
 from heapq import merge
 import importlib.util
@@ -37,7 +38,6 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_STREAMS = 48
-POLICY = "arte-no-hearing-impaired-v1"
 LANGUAGES = {
     "ja": "jpn", "jpn": "jpn", "fr": "fra", "fra": "fra", "fre": "fra",
     "de": "deu", "deu": "deu", "ger": "deu", "en": "eng", "eng": "eng",
@@ -88,6 +88,14 @@ def private_media_stream(path: Path | str, flags: int, mode: str):
             yield handle
 
 
+def media_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject duplicate keys before decoding can hide a tag or its entire parent."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise MediaError("Media metadata contains duplicate JSON keys")
+    return fields
+
+
 def read_private_json(path: Path) -> dict:
     with private_media_stream(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
         metadata = os.fstat(handle.fileno())
@@ -98,7 +106,7 @@ def read_private_json(path: Path) -> dict:
         raw = handle.read(MAX_JSON_BYTES + 1)
     if len(raw) > MAX_JSON_BYTES:
         raise MediaError("Validation input exceeds the size limit")
-    value = json.loads(raw)
+    value = json.loads(raw, object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Validation input must be a JSON object")
     return value
@@ -146,11 +154,10 @@ def language(value: object) -> str:
     if not isinstance(value, str) or not 2 <= len(value) <= 32:
         raise MediaError("Track language is missing or invalid")
     # Match the complete discovery tag before reducing it to a Matroska language.
-    match = re.fullmatch(r"([A-Za-z]{2,3})(?:[-_][A-Za-z0-9]{2,8})?", value)
-    if match is None:
+    if not track_validator().LANGUAGE_TAG.fullmatch(value):
         raise MediaError("Track language is invalid")
     # Keep an unrecognized language literal. Never silently label it undetermined.
-    base = match[1].lower()
+    base = value.lower().replace("_", "-").partition("-")[0]
     return LANGUAGES.get(base, base)
 
 
@@ -160,7 +167,7 @@ def version_one(document: dict) -> bool:
 
 
 def checked_expected(expected: dict) -> None:
-    if not version_one(expected) or expected.get("policy") != POLICY:
+    if not version_one(expected) or expected.get("policy") != track_validator().POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
     video = expected.get("video")
     audio = expected.get("audio")
@@ -180,8 +187,8 @@ def checked_expected(expected: dict) -> None:
                 raise MediaError("Track title is invalid")
             if type(track.get("default")) is not bool:
                 raise MediaError("Default disposition is invalid")
-            allowed_roles = {"main", "description"} if kind == "audio" else {"full", "forced"}
-            if track.get("role") not in allowed_roles:
+            allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
+            if track.get("role") not in allowed_roles or excluded_track(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (track["role"] == "forced")):
@@ -192,15 +199,36 @@ def checked_expected(expected: dict) -> None:
         raise MediaError("Selection contains several default subtitles")
 
 
-def validate_provenance(plan: dict, expected: dict) -> None:
-    checked_expected(expected)
+@cache
+def track_validator():
     source = Path(__file__).with_name("private-art-tracks.py")
     spec = importlib.util.spec_from_file_location("art_tracks_validation", source)
-    if spec is None or spec.loader is None:
+    if source.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Provenance validator is unavailable")
     sys.dont_write_bytecode = True
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Provenance validator is unavailable") from exc
+    if (not isinstance(getattr(module, "POLICY", None), str) or not module.POLICY
+            or not isinstance(getattr(module, "LANGUAGE_TAG", None), re.Pattern)):
+        raise MediaError("Provenance validator is unavailable")
+    return module
+
+
+def excluded_track(track: dict, kind: str) -> bool:
+    """Keep the classifier's private exception inside the media error boundary."""
+    module = track_validator()
+    try:
+        return module.accessibility_role(track, kind) is not None
+    except module.ArteError as exc:
+        raise MediaError("Track accessibility metadata is invalid") from exc
+
+
+def validate_provenance(plan: dict, expected: dict) -> None:
+    checked_expected(expected)
+    module = track_validator()
     try:
         module.validate_plan_provenance(plan, expected)
     except module.ArteError as exc:
@@ -278,8 +306,6 @@ def remux_arguments(expected: dict, plan: dict, reference: Path | None = None) -
                 disposition.append("default")
             if track["role"] == "forced":
                 disposition.append("forced")
-            if track["role"] == "description":
-                disposition.append("visual_impaired")
             result.extend([
                 f"-metadata:s:{kind}:{index}", f"language={language(track['language'])}",
                 f"-metadata:s:{kind}:{index}", f"title={track['title']}",
@@ -300,7 +326,9 @@ def finish_media_probe(process, selector, primary: BaseException | None) -> None
             if failure is None:
                 failure = error
             else:
-                number = error.errno if isinstance(error, OSError) and type(error.errno) is int else 'unknown'
+                number = getattr(error, 'errno', None) if isinstance(error, OSError) else None
+                if type(number) is not int:
+                    number = 'unknown'
                 failure.add_note(f'Media probe cleanup also failed during {phase} (errno {number}).')
             return False
 
@@ -381,7 +409,7 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
 
 def run_probe(arguments: list[str]) -> dict:
-    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"]))
+    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"]), object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Media probe returned an invalid object")
     return value
@@ -409,6 +437,25 @@ def tolerance(duration: Decimal) -> Decimal:
     return min(Decimal(5), max(Decimal(1), duration / 50))
 
 
+def check_stream_role(stream: dict, kind: str) -> None:
+    """Check incoming metadata before remux strips it and again after remux."""
+    disposition = stream.get("disposition", {})
+    if not isinstance(disposition, dict) or any(
+            type(disposition.get(key, 0)) is not int or disposition.get(key, 0) != 0
+            for key in ("hearing_impaired", "visual_impaired", "descriptions", "captions")):
+        raise MediaError("Output contains an excluded accessibility disposition")
+    if excluded_track(stream, kind):
+        raise MediaError("Output contains excluded accessibility metadata")
+
+
+def check_audio_only(probe: dict) -> None:
+    streams = probe.get("streams")
+    if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+            or streams[0].get("codec_type") != "audio" or not isinstance(streams[0].get("disposition"), dict)):
+        raise MediaError("Expected one independently identified audio stream")
+    check_stream_role(streams[0], "audio")
+
+
 def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
     streams = probe.get("streams")
     if not isinstance(streams, list) or not 2 <= len(streams) <= MAX_STREAMS:
@@ -428,21 +475,48 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
             raise MediaError("Output contains an invalid disposition")
         if kind not in categories or disposition.get("attached_pic", 0):
             raise MediaError("Output contains an unexpected stream or attachment")
+        if kind in ("audio", "subtitle"):
+            check_stream_role(stream, kind)
         categories[kind].append(stream)
     return categories["video"], categories["audio"], categories["subtitle"]
+
+
+def checked_track_tags(stream: dict, selected: str, *, source: bool) -> dict:
+    """Use the same language key rules for source evidence and the final mux."""
+    tags = stream.get("tags", {})
+    if not isinstance(tags, dict):
+        raise MediaError("Output contains invalid track metadata")
+    reported = [value for key, value in tags.items() if key.lower() == "language"]
+    if len(reported) > 1:
+        raise MediaError("Media metadata contains duplicate language tags")
+    actual = reported[0] if reported else None
+    if source and (not reported or actual == "und"):
+        return tags
+    if not source and stream["codec_type"] == "audio" and selected == "und":
+        # Matroska can omit this tag for authenticated undetermined audio.
+        if reported and (not isinstance(actual, str) or actual.lower() != "und"):
+            raise MediaError("Output audio language differs from the selected undetermined language")
+    elif language(actual) != language(selected):
+        raise MediaError("Output language differs from the selected source")
+    return tags
 
 
 def check_counts(probe: dict, expected: dict, *, source: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
     video, audio, subtitles = content_streams(probe)
     if len(video) != 1 or len(audio) != len(expected["audio"]) or len(subtitles) != (0 if source else len(expected["subtitles"])):
         raise MediaError("Output track count differs from the selected tracks")
+    if source:
+        # Retained components and the pre-remux baseline also pass here.
+        for stream, track in zip(audio, expected["audio"], strict=True):
+            checked_track_tags(stream, track["language"], source=True)
     return video, audio, subtitles
 
 
 def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal) -> dict:
     duration = duration_from_stream(stream) or video_duration
     requested = decimal_value(selected.get("duration"), positive=True)
-    target_duration = max(duration, requested or duration)
+    # Match validate_media when the selected audio has no declared length.
+    target_duration = max(duration, requested or video_duration)
     start = decimal_value(stream.get("start_time")) or Decimal(0)
     threshold = start + target_duration - tolerance(target_duration)
     seek = max(Decimal(0), start + target_duration - 10)
@@ -558,6 +632,8 @@ def probe_components(plan: dict, expected: dict) -> dict:
         if not isinstance(streams, list) or len(streams) != 1 or streams[0].get("codec_type") != kind:
             raise MediaError("Source component contains unexpected streams")
         stream = streams[0]
+        if kind == "audio":
+            check_stream_role(stream, kind)
         duration = duration_from_stream(stream) or decimal_value(selected.get("duration"), positive=True)
         if duration is None:
             raise MediaError("Source component duration is unavailable")
@@ -716,41 +792,21 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             raise MediaError("Packet evidence does not match the requested stream duration")
         if type(packet.get("count")) is not int or packet["count"] <= 0 or end is None or target is None or end < target:
             raise MediaError("Video or audio packets end before the required duration")
-    for kind, streams, selected in (("audio", audio, expected["audio"]),
-                                    ("subtitle", subtitles, expected["subtitles"])):
-        for stream, track in zip(streams, selected):
-            disposition = stream.get("disposition") or {}
-            if not isinstance(disposition, dict) or disposition.get("hearing_impaired", 0):
-                raise MediaError("Output contains an excluded hearing-impaired track")
-            tags = stream.get("tags") or {}
-            if not isinstance(tags, dict):
-                raise MediaError("Output contains invalid track metadata")
-            actual_language = tags.get("language")
-            if not source and kind == "audio" and track["language"] == "und":
-                # Matroska omits the stream language tag for und. Only the
-                # authenticated audio selection can supply that missing value.
-                reported = [value for key, value in tags.items() if key.lower() == "language"]
-                if reported and (len(reported) != 1 or not isinstance(reported[0], str)
-                                 or reported[0].lower() != "und"):
-                    raise MediaError("Output audio language differs from the selected undetermined language")
-            elif source and actual_language in (None, "und"):
-                pass
-            elif language(actual_language) != language(track["language"]):
-                raise MediaError("Output language differs from the selected source")
-            if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
-                raise MediaError("Selected subtitle contains no packets")
-            if source:
-                continue
-            if tags.get("title") != track["title"]:
-                raise MediaError("Output track title differs from the selection")
-            if disposition.get("default", 0) != int(track["default"]):
-                raise MediaError("Output default track disposition differs from the selection")
-            forced = track.get("forced", False)
-            if disposition.get("forced", 0) != int(forced):
-                raise MediaError("Output forced subtitle disposition differs from the selection")
-            if disposition.get("visual_impaired", 0) != int(track["role"] == "description"):
-                raise MediaError("Audio-description disposition differs from the selection")
     if not source:
+        for kind, streams, selected in (("audio", audio, expected["audio"]),
+                                        ("subtitle", subtitles, expected["subtitles"])):
+            for stream, track in zip(streams, selected):
+                disposition = stream.get("disposition") or {}
+                tags = checked_track_tags(stream, track["language"], source=False)
+                if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
+                    raise MediaError("Selected subtitle contains no packets")
+                if tags.get("title") != track["title"]:
+                    raise MediaError("Output track title differs from the selection")
+                if disposition.get("default", 0) != int(track["default"]):
+                    raise MediaError("Output default track disposition differs from the selection")
+                forced = track.get("forced", False)
+                if disposition.get("forced", 0) != int(forced):
+                    raise MediaError("Output forced subtitle disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues") or {}
         if set(cues) != {track["id"] for track in prepared["tracks"]}:
@@ -1044,6 +1100,8 @@ def run_cli() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Validate private media assembly")
     commands = parser.add_subparsers(dest="command", required=True)
+    audio = commands.add_parser("check-audio")
+    audio.add_argument("--probe", type=Path, required=True)
     options = commands.add_parser("remux-arguments")
     options.add_argument("--expected", type=Path, required=True)
     options.add_argument("--plan", type=Path, required=True)
@@ -1072,6 +1130,9 @@ def run_cli() -> int:
     cleanup.add_argument("--records", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "check-audio":
+            check_audio_only(read_private_json(args.probe))
+            return 0
         expected = read_private_json(args.expected)
         if args.command == "probe-components":
             write_private_json(args.output, probe_components(read_private_json(args.plan), expected))
@@ -1081,7 +1142,12 @@ def run_cli() -> int:
             write_private_json(args.output, probe_media(args.input, expected, source=args.source, reference=args.reference))
         elif args.command == "remux-arguments":
             arguments = remux_arguments(expected, read_private_json(args.plan), args.reference)
-            sys.stdout.buffer.write(b"\0".join(argument.encode() for argument in arguments) + b"\0")
+            # Only a complete record can authorize the caller's FFmpeg invocation.
+            # A complete prefix also ends in NUL. Bind the count to the same write.
+            header = f"argc={len(arguments)}\0".encode("ascii")
+            payload = header + b"".join(argument.encode("utf-8") + b"\0" for argument in arguments)
+            if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
+                raise OSError(errno.EIO, "Incomplete remux arguments")
         else:
             validate_media(read_private_json(args.probe), expected, read_private_json(args.plan), source=args.source,
                            baseline=read_private_json(args.baseline) if args.baseline else None, reference=args.reference,

@@ -20,6 +20,7 @@ import stat
 import sys
 import tokenize
 from typing import NamedTuple
+import unicodedata
 
 
 class ContractReader(NamedTuple):
@@ -31,10 +32,12 @@ class ContractReader(NamedTuple):
     check_paths: Callable[[list[str]], None]
     digest_bytes: Callable[[bytes], str]
     distinct_keys: Callable[[list[tuple]], dict]
+    emit_report: Callable[[dict | bytes], None]
     finite_number: Callable[[str], float]
     impact_summary: Callable[[dict, set, set], dict]
     import_candidates: Callable[[str, list], set]
     read_regular: Callable[[Path, int], bytes]
+    report_error: Callable[[Exception], int]
     source_language: Callable[[str], str | None]
 
 
@@ -108,6 +111,35 @@ def index_labels(language, lines, site):
     return qualified_labels(language, b"\n".join(pieces).decode("utf-8"))
 
 
+def rust_generic_name(spelling):
+    """Find the name before the final Rust type arguments, even on a generic receiver."""
+    path = spelling.rstrip()
+    # A comment can even separate :: from < and hide a second list.
+    if not path.endswith(">") or "/" in path:
+        return None
+    # A single explicit argument list needs no parsing of its contents.
+    # With several, literals or const expressions may contain unpaired
+    # angles. Do not mistake a nested type for the callable in that case.
+    parts = re.split(r"::\s*<", path, maxsplit=2)
+    if len(parts) == 2:
+        name = parts[0].rsplit("::", 1)[-1].strip()
+        return name if name.isidentifier() else None
+    if len(parts) != 3 or any(char in path for char in "{}'\""):
+        return None
+    depth = 0
+    for pos in reversed(range(len(path))):
+        char = path[pos]
+        if char == ">" and not (pos and path[pos - 1] == "-"):
+            depth += 1
+        elif char == "<":
+            depth -= 1
+            if depth == 0:
+                prefix, separator, gap = path[:pos].rpartition("::")
+                name = prefix.rsplit("::", 1)[-1].strip()
+                return name if separator and not gap.strip() and name.isidentifier() else None
+    return None
+
+
 def qualified_labels(language, spelling):
     """Keep the original expression and any candidate method name together."""
     separator = "." if language == "python" else "::"
@@ -115,12 +147,18 @@ def qualified_labels(language, spelling):
     labels = {spelling}
     if parts[-1].isidentifier():
         labels.add(parts[-1])
+        # Python normalizes each identifier, including attributes. Keep
+        # source spellings and never normalize a computed receiver as code.
+        if language == "python" and not spelling.isascii():
+            labels.add(unicodedata.normalize("NFKC", parts[-1]))
+            if all(part.isidentifier() for part in parts):
+                labels.add(".".join(unicodedata.normalize("NFKC", part) for part in parts))
     elif language == "rust":
         # A terminal turbofish belongs to the function, whereas in
         # Vec::<T>::new the callable is the final path segment.
-        generic = re.fullmatch(r"((?:\w+::)*\w+)\s*::\s*<.*>", spelling.strip(), re.DOTALL)
-        if generic:
-            labels.add(generic[1].rsplit("::", 1)[-1])
+        name = rust_generic_name(spelling)
+        if name:
+            labels.add(name)
     if not all(part.isidentifier() for part in parts):
         labels.add("@indirect")
     return labels
@@ -749,13 +787,12 @@ def main(argv=None):
     try:
         if args.action == "tools":
             inventory = tool_inventory(args.expect)
-            print(json.dumps(inventory, separators=(",", ":")))
+            contracts.emit_report(inventory)
             return 65 if inventory["unavailable"] or inventory["matches"] is False else 0
         if args.action == "index":
-            if sys.stdout.isatty():
+            if sys.stdout is None or sys.stdout.isatty():
                 raise contracts.RegisterError("redirect the private index to a new file")
-            sys.stdout.buffer.write(build_index(args))
-            sys.stdout.buffer.flush()
+            contracts.emit_report(build_index(args))
             return 0
         if args.action == "selection":
             result = selection_receipt(args.inventory, args.inventory_sha256, args.expect)
@@ -765,13 +802,10 @@ def main(argv=None):
             result = lookup_index(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
-        print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
+        contracts.emit_report(result)
     except (OSError, sqlite3.Error, ValueError, SyntaxError,
             RecursionError, OverflowError) as error:
-        message = (str(error) if isinstance(error, contracts.RegisterError)
-                   else "cannot read or export contract inventory")
-        print(f"Error: {message}.", file=sys.stderr)
-        return 65
+        return contracts.report_error(error)
     return 0
 
 

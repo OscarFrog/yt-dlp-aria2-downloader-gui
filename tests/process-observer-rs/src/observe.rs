@@ -194,8 +194,16 @@ enum Field<'a> {
     Arguments(&'a Cell<bool>, Option<EngineQuery<'a>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaderProbe {
+    Marker,
+    Arguments,
+    CgroupArguments,
+}
+
 #[derive(Debug)]
 struct Seen {
+    nonempty: bool,
     found: bool,
     external: bool,
     result_match: Option<bool>,
@@ -212,6 +220,7 @@ impl Field<'_> {
                         .split(|b| *b == 0)
                         .any(|item| item == b"YTDLP_QUALIFICATION_EXTERNAL=1");
                 Ok(Seen {
+                    nonempty: !bytes.is_empty(),
                     found,
                     external,
                     result_match: None,
@@ -248,6 +257,7 @@ fn observe_arguments(
         None => None,
     };
     Ok(Seen {
+        nonempty: !bytes.is_empty(),
         found,
         external: false,
         result_match,
@@ -432,6 +442,21 @@ impl Group {
         })();
         checked(result, tasks.close())
     }
+    fn task_exited(&self, thread: Option<&PidFd>) -> Result<bool> {
+        if self.fd.ready()? {
+            return Ok(true);
+        }
+        if let Some(fd) = thread {
+            return fd.ready();
+        }
+        // A zombie leader can no longer supply argv while its group lives.
+        match self.row() {
+            Ok(row) => Ok(row.zombie()),
+            Err(e) if e.vanished() && !e.secondary_close => self.fd.ready(),
+            Err(e) => Err(e),
+        }
+    }
+
     // Called only with a directory and references already bound to the sampled
     // generation. A missing command line is never a negative URL observation.
     fn after_open_error(
@@ -448,20 +473,6 @@ impl Group {
         {
             return Err(first);
         }
-        let exited = || -> Result<bool> {
-            if self.fd.ready()? {
-                return Ok(true);
-            }
-            if let Some(fd) = thread {
-                return fd.ready();
-            }
-            // A zombie leader can no longer supply argv while its group lives.
-            match self.row() {
-                Ok(row) => Ok(row.zombie()),
-                Err(e) if e.vanished() && !e.secondary_close => self.fd.ready(),
-                Err(e) => Err(e),
-            }
-        };
         let reevaluate = || {
             let current = task.row()?;
             if (current.pid, current.start) != (sampled.pid, sampled.start) {
@@ -476,7 +487,7 @@ impl Group {
             first,
             &["cmdline_open", "stat", "status"],
             retried,
-            exited,
+            || self.task_exited(thread),
             reevaluate,
         )
     }
@@ -486,23 +497,70 @@ impl Group {
         result_engine: Option<EngineQuery<'_>>,
         field: impl FnMut(&Dir) -> Result<Seen>,
     ) -> Result<(State, Option<Seen>, bool)> {
-        self.inspect_with_leader_row(result_engine, || self.row(), true, field)
+        self.inspect_with_leader_row(result_engine, || self.row(), LeaderProbe::Arguments, field)
     }
 
     fn inspect_marker(&self, marker: &[u8]) -> Result<(State, Option<Seen>, bool)> {
         self.inspect_with_leader_row(
             None,
             || self.row(),
-            false,
+            LeaderProbe::Marker,
             |dir| Field::Marker(marker).read(dir),
         )
+    }
+
+    fn sample_arguments(
+        &self,
+        engine: Option<EngineQuery<'_>>,
+        leaf: Option<&str>,
+        leader_row: impl FnMut() -> Result<Row>,
+    ) -> Result<(State, Option<Seen>, bool)> {
+        let read = |dir: &Dir| Field::Arguments(&self.url_observed, engine).read(dir);
+        if leaf.is_some() {
+            self.inspect_with_leader_row(engine, leader_row, LeaderProbe::CgroupArguments, read)
+        } else {
+            self.inspect(engine, read)
+        }
+    }
+
+    // The pinned directory and group pidfd already identify this generation.
+    // Read privacy evidence before stat can race exit. No bytes or engine
+    // projection from this read survive a sample.
+    fn early_arguments(
+        &self,
+        retried: &Cell<bool>,
+        missed: &mut Option<Fault>,
+        read: impl Fn() -> Result<Seen>,
+    ) -> Result<Option<Seen>> {
+        let seen = match read() {
+            Ok(seen) => Some(seen),
+            Err(first) => {
+                let mut first = first.at(self.key.0, self.key.0, self.key.1);
+                if let Some(read) = &mut first.cmdline {
+                    read.pidfd = self.fd.event().ok();
+                }
+                let recovered = recheck(
+                    first.clone(),
+                    &["cmdline_open"],
+                    retried,
+                    || self.task_exited(None),
+                    read,
+                )?;
+                if recovered.is_none() {
+                    *missed = Some(first);
+                }
+                recovered
+            }
+        };
+        // A zombie leader may have an empty cmdline and live siblings.
+        Ok(seen.filter(|s| s.nonempty))
     }
 
     fn inspect_with_leader_row(
         &self,
         result_engine: Option<EngineQuery<'_>>,
         mut leader_row: impl FnMut() -> Result<Row>,
-        check_leader_before_open: bool,
+        probe: LeaderProbe,
         mut field: impl FnMut(&Dir) -> Result<Seen>,
     ) -> Result<(State, Option<Seen>, bool)> {
         if let Some(state) = self.exit_state()? {
@@ -510,10 +568,18 @@ impl Group {
         }
         let mut missed = None;
         let retried = Cell::new(false);
+        let mut early = if probe == LeaderProbe::CgroupArguments {
+            self.early_arguments(&retried, &mut missed, || {
+                Field::Arguments(&self.url_observed, None).read(&self.dir)
+            })?
+        } else {
+            None
+        };
         let mut observe = |missed: &mut Option<Fault>| {
             self.inspect_live(
                 leader_row()?,
-                check_leader_before_open,
+                probe != LeaderProbe::Marker,
+                early.take(),
                 |dir: &Dir, row: Row, fd: Option<&PidFd>| -> Result<Option<Seen>> {
                     match field(dir) {
                         Ok(seen) => Ok(Some(seen)),
@@ -544,7 +610,7 @@ impl Group {
         };
         let observed = match observe(&mut missed) {
             Err(first) if missed.is_none() => {
-                // Before a field was available, leader stat or task inventory
+                // After any early read, leader stat or task inventory
                 // may have raced group exit. Recheck only this pinned group.
                 match recheck(
                     first.clone(),
@@ -555,7 +621,9 @@ impl Group {
                 )? {
                     Some(report) => Ok(report),
                     None => {
-                        return Ok((self.exit_state().ok().flatten().ok_or(first)?, None, true));
+                        let state = self.exit_state().ok().flatten().ok_or(first)?;
+                        let gap = early.is_none();
+                        return Ok((state, early, gap));
                     }
                 }
             }
@@ -595,14 +663,19 @@ impl Group {
         &self,
         mut row: Row,
         check_leader_before_open: bool,
+        early: Option<Seen>,
         mut read: impl FnMut(&Dir, Row, Option<&PidFd>) -> Result<Option<Seen>>,
     ) -> Result<(State, Option<Seen>)> {
+        // Only a terminal group can use the current pre-stat observation.
+        // Live groups still require the post-stat read, including a sibling
+        // of a zombie leader. A second read failure is never excused.
+        if check_leader_before_open
+            && (!row.zombie() || early.is_some())
+            && let Some(state) = self.exit_state()?
+        {
+            return Ok((state, early));
+        }
         if !row.zombie() {
-            // The authenticated leader row can outlive the thread group. The
-            // same bound pidfd decides before starting an argv read.
-            if check_leader_before_open && let Some(state) = self.exit_state()? {
-                return Ok((state, None));
-            }
             if let Some(seen) = read(&self.dir, row, None)? {
                 return Ok((
                     if row.exiting() {
@@ -674,6 +747,21 @@ impl Group {
             Err(Fault::new("inventory", EIO))
         }
     }
+}
+
+// Give each newly attributed cgroup generation a first privacy observation
+// before revisiting known groups. Keep PID order within both partitions and
+// leave the ancestry-only observer's order unchanged.
+fn sampling_order<'a>(
+    groups: &'a BTreeMap<u32, Group>,
+    known: &'a BTreeSet<Identity>,
+    leaf: bool,
+) -> impl Iterator<Item = &'a Group> {
+    let fresh = move |group: &&Group| leaf && !known.contains(&group.key);
+    groups
+        .values()
+        .filter(fresh)
+        .chain(groups.values().filter(move |g| !fresh(g)))
 }
 
 #[derive(Default)]
@@ -855,24 +943,34 @@ impl Session {
         if let Some(e) = &self.failure {
             return Err(e.clone());
         }
-        let result = self.collect(root, engine);
+        let result = self.collect(root, engine, members);
         if let Err(e) = &result {
             self.failure = Some(e.clone());
         }
         result
     }
-    fn collect(&mut self, root: &Dir, engine: Option<EngineQuery<'_>>) -> Result<String> {
+    fn collect(
+        &mut self,
+        root: &Dir,
+        engine: Option<EngineQuery<'_>>,
+        mut census: impl FnMut(&str) -> Result<BTreeSet<u32>>,
+    ) -> Result<String> {
         let context = |mut e: Fault, pid, start, source, phase| {
             if e.pid == 0 {
                 e = e.at(pid, pid, start);
             }
             e.in_scope(phase, source)
         };
+        let mut reports = BTreeMap::new();
+        let observe = |g: &Group| {
+            g.sample_arguments(engine, self.leaf.as_deref(), || g.row())
+                .map_err(|e| context(e, g.key.0, g.key.1, g.source, "sample"))
+        };
+        let mut admission_error = None;
         // A pinned group stays in scope after reparenting. Only the kernel or
         // a private fixture barrier supplies additional candidate identities.
-        let mut pending: Vec<u32> = self.groups.keys().copied().collect();
         if let Some(label) = &self.leaf {
-            for pid in members(label).map_err(|mut read| {
+            for pid in census(label).map_err(|mut read| {
                 read.membership = Some(MembershipRead::from_fault("enumerate", &read, None));
                 read
             })? {
@@ -881,18 +979,26 @@ impl Session {
                 }
                 let candidate = Group::leaf_member(root, pid, Dir::registered_row);
                 let start = candidate.as_ref().map_or(0, |g| g.key.1);
-                if let Some(group) = confirm_leaf_member(
+                match confirm_leaf_member(
                     candidate,
-                    || Ok(members(label)?.contains(&pid)),
+                    || Ok(census(label)?.contains(&pid)),
                     Group::close,
-                )
-                .map_err(|e| context(e, pid, start, "registered", "attribution"))?
-                {
-                    self.groups.insert(pid, group);
-                    pending.push(pid);
+                ) {
+                    Ok(Some(group)) => {
+                        // The next admission may outlive this child. Observe
+                        // only after confirmation, once in this pass.
+                        reports.insert(pid, observe(&group));
+                        self.groups.insert(pid, group);
+                    }
+                    Ok(None) => (),
+                    Err(e) => {
+                        admission_error = Some(context(e, pid, start, "registered", "attribution"));
+                        break;
+                    }
                 }
             }
         } else {
+            let mut pending: Vec<u32> = self.groups.keys().copied().collect();
             let mut index = 0;
             while index < pending.len() {
                 let pid = pending[index];
@@ -934,40 +1040,44 @@ impl Session {
                 }
             }
         }
-        let mut reports = BTreeMap::new();
-        for (&pid, g) in &mut self.groups {
-            if g.external {
-                continue;
+        if admission_error.is_none() {
+            for g in sampling_order(&self.groups, &self.known, self.leaf.is_some()) {
+                if !g.external {
+                    reports.entry(g.key.0).or_insert_with(|| observe(g));
+                }
             }
-            let report = g
-                .inspect(engine, |dir| {
-                    Field::Arguments(&g.url_observed, engine).read(dir)
-                })
-                .map_err(|e| context(e, pid, g.key.1, g.source, "sample"));
-            if g.url_observed.get() {
-                self.leaks.insert(g.key);
-            }
-            if let Ok((_, _, gap)) = &report {
-                self.argv_exit_gaps += u64::from(*gap);
-            }
-            reports.insert(pid, report);
         }
         for (&pid, g) in &self.groups {
+            if let Some(report) = reports.get(&pid) {
+                if g.url_observed.get() {
+                    self.leaks.insert(g.key);
+                }
+                if let Ok((_, _, gap)) = report {
+                    self.argv_exit_gaps += u64::from(*gap);
+                }
+            }
             if g.external {
                 self.externals.insert(g.key);
             } else if !self.allow_external || reports.get(&pid).is_some_and(Result::is_ok) {
                 self.known.insert(g.key);
             }
         }
-        // Discovery failures can predate a later group's lower-numbered PID.
-        // Select by operation order after exclusion, never by report iteration.
+        // A failed admission stops discovery. Any earlier observation
+        // failure remains primary, irrespective of numeric PID order.
         let first = reports
             .iter()
             .filter(|(pid, _)| !self.groups[pid].external)
             .filter_map(|(_, r)| r.as_ref().err())
             .min_by_key(|e| e.sequence);
         if let Some(first) = first {
-            return Err(first.clone());
+            let mut first = first.clone();
+            if let Some(later) = admission_error {
+                first.secondary_close |= later.secondary_close || later.op == "close";
+            }
+            return Err(first);
+        }
+        if let Some(error) = admission_error {
+            return Err(error);
         }
         let mut live = Census::new();
         let mut zombies = Vec::new();
@@ -985,6 +1095,19 @@ impl Session {
                 continue;
             };
             let (state, seen, _) = report?;
+            // An admitted group may have exited during a later binding.
+            // Keep any exposure, but never project a confirmed exit as a
+            // live consumer or a candidate engine.
+            let state = match state {
+                State::Live(_) | State::Exiting(_) | State::LeaderZombie(_)
+                    if self.leaf.is_some() =>
+                {
+                    g.exit_state()
+                        .map_err(|e| context(e, pid, g.key.1, g.source, "sample"))?
+                        .unwrap_or(state)
+                }
+                _ => state,
+            };
             if let State::Live(row) | State::Exiting(row) = state
                 && row.session == pid
                 && row.group == pid
@@ -1745,22 +1868,35 @@ mod tests {
     }
 
     fn fixture() -> (Dir, Group, FixtureChild) {
+        held_fixture(
+            Command::new("/usr/bin/sh").args([
+                "-c",
+                "printf R || exit 1; read -r gate; exit 37",
+                "https://fixture.invalid/",
+            ]),
+            b"",
+        )
+    }
+
+    fn held_fixture(command: &mut Command, bootstrap: &[u8]) -> (Dir, Group, FixtureChild) {
         let (mut ready, announce) = UnixStream::pair().unwrap();
         ready
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let process = Command::new("/usr/bin/sh")
+        let process = command
             .env_clear()
-            .args([
-                "-c",
-                "printf R || exit 1; read -r gate; exit 37",
-                "https://fixture.invalid/",
-            ])
             .stdin(Stdio::piped())
             .stdout(OwnedFd::from(announce))
             .spawn()
             .unwrap();
-        let child = FixtureChild { process };
+        let mut child = FixtureChild { process };
+        child
+            .process
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(bootstrap)
+            .unwrap();
         // Sample argv only after the shell has entered its script. Stdin keeps
         // that generation alive until the test explicitly releases it.
         let mut ack = [0];
@@ -1786,6 +1922,243 @@ mod tests {
         let pinned = pinned.unwrap();
         assert_eq!(pinned.event().unwrap(), PidEvent::HungUp);
         pinned.close().unwrap();
+    }
+
+    #[test]
+    fn cgroup_argv_is_read_before_the_leader_can_disappear_during_stat() {
+        let engine = EngineQuery {
+            script: b"/dev/stdin",
+            admitted: Some(b"result.txt"),
+        };
+        for stat_received in [true, false] {
+            let (root, group, mut child) = held_fixture(
+                Command::new("/usr/bin/bash").args([
+                    "/dev/stdin",
+                    "--output-dir",
+                    "https://fixture.invalid/",
+                    "--machine-progress",
+                    "--result-file",
+                    "result.txt",
+                    "--url-file",
+                    "url.txt",
+                ]),
+                b"trap 'exit 37' EXIT\nprintf R || exit 1\n",
+            );
+            // An independent read must match. Do not prime the group's URL latch.
+            let positive = Cell::new(false);
+            let actual = Field::Arguments(&positive, Some(engine))
+                .read(&group.dir)
+                .unwrap();
+            assert!(positive.get() && !group.url_observed.get());
+            assert_eq!(actual.result_match, Some(true));
+
+            let mut session = Some(Session::default());
+            assert_eq!(
+                crate::command(&["LEAF", "test"], &root, &mut session).unwrap(),
+                "true"
+            );
+            let mut released = false;
+            let (state, seen, gap) = group
+                .sample_arguments(
+                    Some(engine),
+                    session.as_ref().unwrap().leaf.as_deref(),
+                    || {
+                        let row = group.row()?;
+                        assert!(!released && !row.zombie());
+                        drop(child.process.stdin.take());
+                        assert_eq!(child.process.wait().unwrap().code(), Some(37));
+                        released = true;
+                        if stat_received { Ok(row) } else { group.row() }
+                    },
+                )
+                .unwrap();
+            assert!(released && matches!(state, State::Gone));
+            assert!(group.url_observed.get(), "missed live fixture URL");
+            assert!(!gap && seen.is_some_and(|s| s.found && s.result_match.is_none()));
+            group.close().unwrap();
+            root.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn early_argv_does_not_replace_a_live_read_or_hide_its_error() {
+        let (root, group, mut child) = fixture();
+        let first = Fault::new("cmdline_read", ESRCH);
+        let mut attempted = false;
+        let error = group
+            .inspect_with_leader_row(
+                None,
+                || group.row(),
+                LeaderProbe::CgroupArguments,
+                |_| {
+                    assert!(group.url_observed.get() && !attempted);
+                    attempted = true;
+                    Err(first.clone())
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(attempted && group.url_observed.get());
+        assert_eq!(
+            (error.op, error.errno, error.sequence),
+            ("cmdline_read", ESRCH, first.sequence)
+        );
+        drop(child.process.stdin.take());
+        assert_eq!(child.process.wait().unwrap().code(), Some(37));
+        group.close().unwrap();
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn early_argv_requires_nonempty_eof_and_preserves_partial_exposure() {
+        let (root, group, mut child) = fixture();
+        let retried = Cell::new(false);
+        let mut missed = None;
+        let empty = group
+            .early_arguments(&retried, &mut missed, || {
+                observe_arguments(b"", Ok(()), &group.url_observed, None)
+            })
+            .unwrap();
+        assert!(empty.is_none() && !group.url_observed.get());
+        let first = Fault::new("cmdline_read", ESRCH);
+        let error = group
+            .early_arguments(&retried, &mut missed, || {
+                observe_arguments(b"https://", Err(first.clone()), &group.url_observed, None)
+            })
+            .unwrap_err();
+        assert_eq!(
+            (error.sequence, error.pid, error.start),
+            (first.sequence, group.key.0, group.key.1)
+        );
+        assert!(group.url_observed.get() && missed.is_none() && !retried.get());
+        drop(child.process.stdin.take());
+        assert_eq!(child.process.wait().unwrap().code(), Some(37));
+        group.close().unwrap();
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn short_lived_new_member_is_not_queued_behind_a_known_group() {
+        let (root_a, group_a, child_a) = fixture();
+        let (root_b, group_b, child_b) = fixture();
+        // Always put the older observation first in numeric order, even at PID wrap.
+        let ((known, mut survivor), (fresh, mut short)) = if group_a.key < group_b.key {
+            ((group_a, child_a), (group_b, child_b))
+        } else {
+            ((group_b, child_b), (group_a, child_a))
+        };
+        let old_key = known.key;
+        let new_key = fresh.key;
+        let mut session = Session::default();
+        session.known.insert(old_key);
+        session.known.insert((new_key.0, new_key.1 ^ 1));
+        session.groups.insert(old_key.0, known);
+        session.groups.insert(new_key.0, fresh);
+        let ordinary = sampling_order(&session.groups, &session.known, false).map(|g| g.key);
+        assert!(ordinary.eq([old_key, new_key]));
+        let mut visited = Vec::new();
+        for group in sampling_order(&session.groups, &session.known, true) {
+            if group.key == old_key {
+                drop(short.process.stdin.take());
+                assert_eq!(short.process.wait().unwrap().code(), Some(37));
+            }
+            group
+                .sample_arguments(None, Some("test"), || group.row())
+                .unwrap();
+            visited.push(group.key);
+        }
+        assert!(
+            session.groups[&new_key.0].url_observed.get(),
+            "missed new member URL"
+        );
+        assert_eq!(visited, [new_key, old_key]);
+        assert!(session.groups[&old_key.0].url_observed.get());
+        session.known.insert(new_key);
+        let repeated = sampling_order(&session.groups, &session.known, true).map(|g| g.key);
+        assert!(repeated.eq([old_key, new_key]));
+        drop(survivor.process.stdin.take());
+        assert_eq!(survivor.process.wait().unwrap().code(), Some(37));
+        session.close().unwrap();
+        root_a.close().unwrap();
+        root_b.close().unwrap();
+    }
+
+    #[test]
+    fn member_read_precedes_the_next_admission_or_its_refusal() {
+        for (refuse, malformed) in [(false, false), (true, false), (true, true)] {
+            let start = || {
+                if !malformed {
+                    return fixture();
+                }
+                held_fixture(
+                    Command::new("/usr/bin/bash").args([
+                        "/dev/stdin",
+                        "--output-dir",
+                        "https://fixture.invalid/",
+                        "--machine-progress",
+                        "--result-file",
+                    ]),
+                    b"trap 'exit 37' EXIT\nprintf R || exit 1\n",
+                )
+            };
+            let (root_a, group_a, child_a) = start();
+            let (root_b, group_b, child_b) = start();
+            let ((first, mut short), (second, mut long)) = if group_a.key < group_b.key {
+                ((group_a, child_a), (group_b, child_b))
+            } else {
+                ((group_b, child_b), (group_a, child_a))
+            };
+            let (one, two) = (first.key, second.key);
+            first.close().unwrap();
+            second.close().unwrap();
+            let mut session = Session {
+                leaf: Some("test".into()),
+                ..Session::default()
+            };
+            let mut reads = 0;
+            let engine = malformed.then_some(EngineQuery {
+                script: b"/dev/stdin",
+                admitted: None,
+            });
+            let result = session.collect(&root_a, engine, |label| {
+                assert_eq!(label, "test");
+                reads += 1;
+                if reads == 3 {
+                    // This is the second member's confirmation. The first
+                    // child was alive through its entire admission.
+                    drop(short.process.stdin.take());
+                    assert_eq!(short.process.wait().unwrap().code(), Some(37));
+                    if refuse {
+                        return Err(Fault::new("members_zero", EIO));
+                    }
+                    return Ok(BTreeSet::from([two.0]));
+                }
+                Ok(BTreeSet::from([one.0, two.0]))
+            });
+            assert_eq!(reads, 3);
+            assert!(session.leaks.contains(&one), "lost admitted member URL");
+            assert_eq!(session.leaks.contains(&two), !refuse);
+            assert_eq!(session.groups.contains_key(&two.0), !refuse);
+            if malformed {
+                let fault = result.unwrap_err();
+                assert_eq!((fault.op, fault.errno), ("result_argv", EIO));
+                assert_eq!(fault.pid, one.0);
+            } else if refuse {
+                let fault = result.unwrap_err();
+                assert_eq!((fault.op, fault.errno), ("members_zero", EIO));
+                assert_eq!(fault.membership.unwrap().stage, "confirm-bound");
+            } else {
+                let reply = result.unwrap();
+                assert!(reply.contains(&format!("\"{}\":", two.0)));
+                assert!(!reply.contains(&format!("\"{}\":", one.0)));
+                assert!(!session.groups.contains_key(&one.0));
+            }
+            drop(long.process.stdin.take());
+            assert_eq!(long.process.wait().unwrap().code(), Some(37));
+            session.close().unwrap();
+            root_a.close().unwrap();
+            root_b.close().unwrap();
+        }
     }
 
     #[test]
@@ -1828,7 +2201,7 @@ mod tests {
                         }
                         Ok(row)
                     },
-                    true,
+                    LeaderProbe::Arguments,
                     |dir| {
                         opens += 1;
                         Field::Arguments(&group.url_observed, None).read(dir)

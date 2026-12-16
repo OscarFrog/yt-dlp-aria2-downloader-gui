@@ -182,7 +182,8 @@ def complete_evidence():
 
 
 NATIVE_ADMISSION_CASES = {
-    'receive': ('valid', 'directory', 'non-socket', 'interrupted', 'received-signal'),
+    'receive': ('valid', 'directory', 'non-socket', 'interrupted', 'received-signal',
+                'synchronized', 'duplicate-channel', 'missing-channel'),
     'close': ('one', 'all', 'two-errors'),
 }
 
@@ -221,6 +222,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                 inherited = os.get_inheritable(0)
                 fixture.callback(os.close, saved)
                 fixture.callback(os.dup2, saved, 0, inheritable=inherited)
+                channels = {} if case in ('synchronized', 'duplicate-channel', 'missing-channel') else None
                 if case == 'non-socket':
                     empty = fixture.enter_context(open(os.devnull, 'rb', buffering=0))
                     os.dup2(empty.fileno(), 0)
@@ -230,6 +232,17 @@ class IsolatedCampaignTests(unittest.TestCase):
                     fixture.enter_context(rx)
                     os.dup2(rx.fileno(), 0)
                     packet = ' '.join(labels).encode('ascii')
+                    if channels is not None:
+                        packet = b'S1 ' + packet
+                        for _ in labels:
+                            left, right = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                            fixture.enter_context(left)
+                            fixture.enter_context(right)
+                            originals.append(right.fileno())
+                        if case == 'duplicate-channel':
+                            originals[-1] = originals[-2]
+                        if case == 'missing-channel':
+                            originals.pop()
                     self.assertEqual(socket.send_fds(tx, [packet], originals), len(packet))
                 received, duplicates = [], []
                 recv, dup = socket.recv_fds, os.dup
@@ -266,9 +279,14 @@ class IsolatedCampaignTests(unittest.TestCase):
                       mock.patch.object(CHECK.socket, 'recv_fds', side_effect=observe_recv),
                       mock.patch.object(CHECK.os, 'dup', side_effect=observe_dup),
                       mock.patch.object(ExitStack, 'enter_context', new=register), resources):
-                    if case == 'valid':
-                        admissions = CHECK.trial_admissions(labels, resources)
-                        for label, fd, original in zip(labels, received, originals, strict=True):
+                    if case in ('valid', 'synchronized'):
+                        admissions = CHECK.trial_admissions(labels, resources, channels=channels)
+                        if channels is not None:
+                            for label, fd in zip(labels, received[3:], strict=True):
+                                with channels[label] as channel:
+                                    self.assertEqual(channel.fileno(), fd)
+                                    self.assertFalse(os.get_inheritable(fd))
+                        for label, fd, original in zip(labels, received[:3], originals[:3], strict=True):
                             with admissions[label] as stream:
                                 self.assertEqual(stream.fileno(), fd)
                                 self.assertTrue(os.path.samestat(os.fstat(fd), os.fstat(original)))
@@ -276,6 +294,10 @@ class IsolatedCampaignTests(unittest.TestCase):
                             with self.assertRaises(OSError) as closed:
                                 os.fstat(fd)
                             self.assertEqual(closed.exception.errno, errno.EBADF)
+                    elif channels is not None:
+                        reason = 'reused sampling channel' if case == 'duplicate-channel' else 'Incomplete native'
+                        with self.assertRaisesRegex(ValueError, reason):
+                            CHECK.trial_admissions(labels, resources, channels=channels)
                     else:
                         with self.assertRaises(OSError) as refused:
                             CHECK.trial_admissions(labels, resources)
@@ -288,7 +310,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                         if case == 'interrupted':
                             self.assertEqual(len(registrations), 2)
                 library.prctl.assert_called_once_with(4, 0, 0, 0, 0)
-                self.assertEqual(len(received), 0 if case == 'non-socket' else 3)
+                self.assertEqual(len(received), 0 if case == 'non-socket' else len(originals))
                 for fd in received + duplicates:
                     with self.assertRaises(OSError) as closed:
                         os.fstat(fd)
@@ -484,6 +506,24 @@ class IsolatedCampaignTests(unittest.TestCase):
 
     def test_isolated_worker_releases_preserve_its_status_and_ordered_failures(self):
         opts = SimpleNamespace(watch_diagnostics=False, observer_diagnostics=False, observer_identity_diagnostics=False)
+        builder = load_module('trial_build', PROJECT / 'tests/observer_build.py')
+        binary = builder.observer_binary()
+        original = hashlib.sha256(binary.read_bytes()).digest()
+
+        def truncate(source, target):
+            target.write(source.read(1))
+
+        with (tempfile.TemporaryDirectory() as temporary, ExitStack() as trial,
+              (Path(temporary) / 'members').open('wb') as member,
+              mock.patch.object(CHECK.shutil, 'copyfileobj', side_effect=truncate) as transfer,
+              mock.patch.object(CHECK.subprocess, 'run') as launch):
+            with self.assertRaisesRegex(ValueError, '^Incomplete private observer copy$'):
+                CHECK.isolated_trial('success', member, Path(temporary) / 'output', [], 'a' * 32,
+                                     lambda resource, phase: trial.enter_context(resource))
+            transfer.assert_called_once()
+            launch.assert_not_called()
+            self.assertFalse(member.closed)
+
         cases = ((37, ('receiver',)), (0, ('staging',)), ('refused', ('staging',)),
                  ('refused', ('receiver', 'sender', 'staging', 'admission')),
                  (37, ('receiver', 'sender', 'staging', 'admission')))
@@ -491,6 +531,7 @@ class IsolatedCampaignTests(unittest.TestCase):
             with self.subTest(result=result, faults=faults), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 events = []
+                copies = []
                 real_temp, real_pair = tempfile.TemporaryDirectory, socket.socketpair
 
                 class Resource:
@@ -520,6 +561,15 @@ class IsolatedCampaignTests(unittest.TestCase):
 
                 def worker(command, *, stdin, timeout):
                     self.assertEqual((command[0], timeout), ('/usr/bin/bwrap', 300))
+                    mount = command.index('/tmp')
+                    self.assertEqual(command[mount - 2], '--bind')
+                    fixtures = Path(command[mount - 1])
+                    staged = fixtures / binary.relative_to('/tmp')
+                    if staged.is_file():
+                        contents = set(fixtures.rglob('*'))
+                        expected_paths = {staged, *staged.parents[:3]}
+                        copies.append((staged.is_symlink(), staged.samefile(binary), staged.stat().st_mode & 0o7777,
+                                       hashlib.sha256(staged.read_bytes()).digest(), contents == expected_paths))
                     data, received, flags, _ = socket.recv_fds(stdin, 1024, 1)
                     with ExitStack() as release:
                         for fd in received:
@@ -544,6 +594,7 @@ class IsolatedCampaignTests(unittest.TestCase):
                     self.assertEqual(CHECK.isolated_campaign(opts, ExitStack(), root), 1)
                 summary = json.loads((root / 'summary.json').read_bytes())
                 trial = summary['trials'][0]
+                self.assertEqual(copies, [(False, False, 0o700, original, True)], 'private observer copy')
                 self.assertEqual(events, ['worker', 'receiver', 'sender', 'staging', 'admission'])
                 self.assertFalse(any(root.glob('zenity-worker-*')))
                 evidence.assert_not_called()
@@ -936,6 +987,123 @@ class IsolatedCampaignTests(unittest.TestCase):
                 else:
                     with self.assertRaises((ValueError, FileNotFoundError)):
                         CHECK.read_worker(*args)
+
+
+class SynchronizedSampleTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        root = Path(private.name)
+        self.folder = root / 'success'
+        self.folder.mkdir()
+        (self.folder / 'members').touch()
+        self.events = self.folder / 'events'
+        self.events.write_bytes(b'populated 1\nfrozen 0\n')
+        self.enterContext(mock.patch.object(CHECK, 'Path', return_value=root))
+
+    def test_only_a_bound_snapshot_survives_and_release_cannot_mask_a_read_fault(self):
+        identity = CHECK.leaf_identity('success')
+        prefix = f" success {identity['device']} {identity['members']} {identity['events']} ".encode()
+        for case in ('valid', 'wrong-ack', 'not-frozen', 'stale', 'gap', 'gap-release', 'read-and-release', 'no-thaw'):
+            with self.subTest(case=case), ExitStack() as stack:
+                self.events.write_bytes(b'frozen 0\n')
+                tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                stack.enter_context(tx)
+                stack.enter_context(rx)
+                tx.settimeout(3)
+                frames = []
+
+                def serve():
+                    for verb in (b'F', b'T'):
+                        data = tx.recv(256)
+                        frames.append(data)
+                        frozen = case != 'not-frozen' if verb == b'F' else case == 'no-thaw'
+                        self.events.write_bytes(b'frozen 1\n' if frozen else b'frozen 0\n')
+                        wrong = case == 'wrong-ack' if verb == b'F' else case in ('gap-release', 'read-and-release')
+                        tx.send(data + b'!' if wrong else data)
+
+                called = []
+
+                def observe():
+                    called.append(self.events.read_bytes())
+                    if case == 'read-and-release':
+                        raise ProcessLookupError(errno.ESRCH, 'injected')
+                    return dict(monotonic_ns=0 if case == 'stale' else time.monotonic_ns(),
+                                argv_exit_gaps=int(case in ('gap', 'gap-release')))
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                try:
+                    if case == 'valid':
+                        state = CHECK.synchronized_sample(rx, 'success', observe)
+                        start, stop = state['sample_interval_ns']
+                        self.assertLessEqual(start, state['monotonic_ns'])
+                        self.assertLessEqual(state['monotonic_ns'], stop)
+                    elif case == 'read-and-release':
+                        with self.assertRaisesRegex(ProcessLookupError, 'injected') as failed:
+                            CHECK.synchronized_sample(rx, 'success', observe)
+                        self.assertEqual(failed.exception.errno, errno.ESRCH)
+                        self.assertIsInstance(failed.exception.__cause__, ValueError)
+                    else:
+                        expected = {'wrong-ack': 'transaction', 'not-frozen': 'freeze state',
+                                    'no-thaw': 'freeze state'}.get(case, 'Incomplete synchronized')
+                        with self.assertRaisesRegex(ValueError, expected):
+                            CHECK.synchronized_sample(rx, 'success', observe)
+                finally:
+                    thread.join(4)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(len(frames), 2)
+                self.assertTrue(frames[0].startswith(b'F' + prefix))
+                self.assertEqual(frames[1], b'T' + frames[0][1:])
+                self.assertEqual(called, [] if case in ('wrong-ack', 'not-frozen') else [b'frozen 1\n'])
+
+    def test_ledger_requires_every_interval_and_the_terminal_row(self):
+        label = 'success'
+        final = dict(live={}, zombies=[], url_in_argv=[], argv_exit_gaps=0, monotonic_ns=12,
+                     sample_interval_ns=[11, 13], sample_number=2)
+        first = dict(final, monotonic_ns=5, sample_interval_ns=[4, 6], sample_number=1)
+        (self.folder / (label + '.final-before-rescue.json')).write_text(json.dumps(final))
+        for rows, reason in (([first, final], None), ([], 'terminal'), ([first], 'terminal'),
+                             ([final], 'Invalid synchronized'), ([first, first, final], 'Invalid synchronized'),
+                             ([dict(first, argv_exit_gaps=1), final], 'Invalid synchronized'),
+                             ([dict(first, sample_interval_ns=[4, 12]), final], 'Invalid synchronized'),
+                             ([dict(first, sample_interval_ns=None), final], 'Invalid synchronized')):
+            with self.subTest(reason=reason):
+                (self.folder / (label + '.topology.jsonl')).write_text(''.join(json.dumps(r)+'\n' for r in rows))
+                with self.assertRaisesRegex(ValueError, reason) if reason else nullcontext():
+                    CHECK.check_sample_intervals(self.folder, label)
+
+    def test_retirement_revokes_writes_and_requires_a_thawed_leaf(self):
+        for frozen in (False, True):
+            with self.subTest(frozen=frozen), ExitStack() as stack:
+                server, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                stack.enter_context(server)
+                stack.enter_context(client)
+                server.settimeout(2)
+                server.shutdown(socket.SHUT_WR)
+                if frozen:
+                    self.events.write_bytes(b'frozen 1\n')
+                with self.assertRaisesRegex(ValueError, 'freeze state') if frozen else nullcontext():
+                    CHECK.retire_sampler(client, 'success')
+                self.assertEqual(server.recv(1), b'')
+                with self.assertRaises(BrokenPipeError):
+                    client.send(b'F')
+
+    def test_external_action_uses_the_admitted_window_without_waiting_under_the_lock(self):
+        watch = SimpleNamespace(label='success', channel=object(), lock=threading.Lock(), check=mock.Mock())
+        display = mock.Mock()
+        display.mapped_windows.return_value = [dict(title='progress', window=102)]
+        with CHECK.driver_action(watch):
+            self.assertTrue(watch.lock.locked())
+            with self.assertRaisesRegex(AssertionError, 'progress window changed'):
+                ADAPTER.Display.action(display, 'progress', 'cancel', self.folder / 'unexpected', expected_window=101)
+        self.assertFalse(watch.lock.locked())
+        display.wait_window.assert_not_called()
+        self.assertFalse((self.folder / 'unexpected').exists())
+        self.events.write_bytes(b'frozen 1\n')
+        with self.assertRaisesRegex(ValueError, 'freeze state'), CHECK.driver_action(watch):
+            self.fail('Gesture allowed during a freeze')
+        self.assertFalse(watch.lock.locked())
 
 
 class PlatformAdmissionTests(unittest.TestCase):
@@ -2081,7 +2249,9 @@ class AdapterFailureTests(unittest.TestCase):
                             journal.assert_called_once_with(str(self.record), event='dialog-signal',
                                                             signal=signal.SIGTERM, **fields)
                         else:
-                            journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue', **fields)
+                            journal.assert_called_once_with(str(self.record), event='adapter-failed-before-rescue',
+                                                            adapter_phase='display-open', adapter_category='OSError',
+                                                            **fields)
                     if route == 'dialog-signal' and not journal_fails:
                         self.assertEqual(result, 143)
                     else:
@@ -2090,6 +2260,127 @@ class AdapterFailureTests(unittest.TestCase):
                         notes = (['Could not record the private graphical adapter failure']
                                  if route != 'dialog-signal' and journal_fails else [])
                         self.assertEqual(getattr(observed_error, '__notes__', []), notes)
+
+    def test_initial_paint_must_belong_to_one_mapped_window(self):
+        title = 'qualification:new-download:error'
+        for outcome in ('painted', 'uniform', 'replaced', 'ambiguous', 'x-error'):
+            with self.subTest(outcome=outcome):
+                self.record.unlink(missing_ok=True)
+                child = SimpleNamespace(returncode=1, poll=mock.Mock(return_value=1),
+                                        communicate=mock.Mock(return_value=(b'', None)),
+                                        stdin=None, stdout=io.BytesIO())
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.display = 11
+                display.wait_window = mock.Mock(return_value=17)
+                display.action, display.close = mock.Mock(), mock.Mock()
+                first = [dict(title=title, window=17)]
+                other = [dict(title=title, window=18)]
+                later = {'replaced': other, 'ambiguous': first + other}.get(outcome, first)
+                display.mapped_windows = mock.Mock(side_effect=[first, later])
+                display.x = mock.Mock(spec_set=['XGetWindowAttributes', 'XGetImage', 'XGetPixel', 'XDestroyImage'])
+                image = ctypes.pointer(ADAPTER.Image(red_mask=0xff0000, green_mask=0xff00, blue_mask=0xff))
+                display.x.XGetImage.return_value = image
+                display.x.XGetPixel.side_effect = [0, 0, 0, 0xff0000]
+                fault = RuntimeError('private display diagnostic')
+                display.synchronize = mock.Mock(side_effect=fault if outcome == 'x-error' else None)
+
+                def dimensions(handle, window, pointer):
+                    self.assertEqual((handle, window), (11, 17))
+                    pointer._obj.width, pointer._obj.height = 2, 1
+                    return 1
+
+                display.x.XGetWindowAttributes.side_effect = dimensions
+                clock = [21.0]
+
+                def advance(delay):
+                    clock[0] += 15 if outcome == 'uniform' else delay
+
+                with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child) as launch,
+                      mock.patch.object(ADAPTER.time, 'monotonic', side_effect=lambda: clock[0]),
+                      mock.patch.object(ADAPTER.time, 'sleep', side_effect=advance) as pause,
+                      mock.patch.object(ADAPTER.sys, 'stdout', SimpleNamespace(buffer=io.BytesIO()))):
+                    if outcome == 'painted':
+                        self.assertEqual(ADAPTER.autonomous_dialog(['--error']), 1)
+                    else:
+                        with self.assertRaises(RuntimeError) as caught:
+                            ADAPTER.autonomous_dialog(['--error'])
+                launch.assert_called_once()
+                display.close.assert_called_once_with()
+                self.assertTrue(child.stdout.closed)
+                self.assertEqual(display.x.XDestroyImage.call_args_list,
+                                 [mock.call(image)] * (2 if outcome == 'painted' else 1))
+                if outcome == 'painted':
+                    mapped, terminal = self.events()
+                    self.assertEqual((mapped['event'], mapped['window'], mapped['initial_uniform_frames']),
+                                     ('window-mapped', 17, 1))
+                    pixels = b'P6\n2 1\n255\n' + bytes((0, 0, 0, 255, 0, 0))
+                    self.assertEqual((self.root / mapped['screenshot']).read_bytes(), pixels)
+                    self.assertEqual(mapped['screenshot_sha256'], hashlib.sha256(pixels).hexdigest())
+                    self.assertEqual(terminal['status'], 1)
+                    display.action.assert_called_once_with(title, 'window-close', str(self.record),
+                                                           extra_buttons=0, expected_window=17)
+                    child.communicate.assert_called_once_with(timeout=10)
+                else:
+                    failure, = self.events()
+                    self.assertEqual((failure['event'], failure['adapter_phase']),
+                                     ('adapter-failed-before-rescue', 'first-paint'))
+                    self.assertEqual(failure['adapter_category'],
+                                     'UnpaintedWindow' if outcome == 'uniform' else 'RuntimeError')
+                    self.assertNotIn('private display diagnostic', self.record.read_text())
+                    if outcome == 'x-error':
+                        self.assertIs(caught.exception, fault)
+                        pause.assert_not_called()
+                    elif outcome == 'uniform':
+                        self.assertIsInstance(caught.exception, ADAPTER.UnpaintedWindow)
+                    else:
+                        self.assertIn('window identity', str(caught.exception))
+                    display.action.assert_not_called()
+                    child.communicate.assert_not_called()
+
+    def test_first_frame_deadline_and_identity_hold_through_input(self):
+        title = 'qualification:new-download:error'
+        for fault in ('map', 'frame', 'before-action'):
+            with self.subTest(fault=fault):
+                self.record.unlink(missing_ok=True)
+                now = [30.0]
+                child = SimpleNamespace(returncode=1, poll=mock.Mock(return_value=1),
+                                        communicate=mock.Mock(return_value=(b'', None)),
+                                        stdin=None, stdout=io.BytesIO())
+                display = ADAPTER.Display.__new__(ADAPTER.Display)
+                display.close, display.x = mock.Mock(), mock.Mock()
+                display.display, display.synchronize = 11, mock.Mock()
+                display.x.XInternAtom.return_value = 1
+                display.mapped_windows = mock.Mock(return_value=[dict(title=title, window=18)])
+
+                def map_dialog(_title):
+                    now[0] += 15 if fault == 'map' else 14.99
+                    return 17
+
+                def paint(_title, _record, *, expected_window):
+                    self.assertEqual(expected_window, 17)
+                    if fault == 'frame':
+                        now[0] += .11
+                    return dict(window=17, real_window=True)
+
+                display.wait_window = mock.Mock(side_effect=map_dialog)
+                display.capture = mock.Mock(side_effect=paint)
+                with (mock.patch.object(ADAPTER, 'Display', return_value=display),
+                      mock.patch.object(ADAPTER.subprocess, 'Popen', return_value=child),
+                      mock.patch.object(ADAPTER.time, 'monotonic', side_effect=lambda: now[0])):
+                    if fault == 'before-action':
+                        with self.assertRaisesRegex(AssertionError, 'changed before input'):
+                            ADAPTER.autonomous_dialog(['--error'])
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'first paint'):
+                            ADAPTER.autonomous_dialog(['--error'])
+                display.wait_window.assert_called_once_with(title)
+                self.assertEqual(display.capture.call_count, int(fault != 'map'))
+                self.assertEqual(display.mapped_windows.call_count, int(fault == 'before-action'))
+                self.assertEqual(self.events()[-1]['event'], 'adapter-failed-before-rescue')
+                self.assertFalse(any(row['event'] == 'input-action' for row in self.events()))
+                display.x.XSendEvent.assert_not_called()
+                child.communicate.assert_not_called()
 
     def test_capture_disposes_only_the_image_allocated_before_xsync_failed(self):
         for allocated in (True, False):
@@ -2408,7 +2699,9 @@ class Display:
                 raise RuntimeError('child readiness timeout')
             time.sleep(.01)
         return 123
-    def capture(self, _title, _record):
+    def capture(self, _title, _record, *, expected_window=None):
+        if expected_window != 123:
+            raise RuntimeError('unbound first capture')
         return {'window':123, 'real_window':True}
     def close(self):
         pass
@@ -3156,6 +3449,18 @@ class LocaleProtocolTests(unittest.TestCase):
             ('unavailable', 'C', {'C': 'ANSI_X3.4-1968'}, ['C'], 69, None),
             ('list-error', 'C', {'C': 'ANSI_X3.4-1968'}, None, 69, None),
             ('probe-error', 'C', {}, [], 69, None),
+            ('nul', 'C', {'C': ['UTF-\x008\n', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('extra-lf', 'C', {'C': ['UTF-8\n\n', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('missing-lf', 'C', {'C': ['UTF-8', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('producer-error', 'C', {'C': ['UTF-8\n', '', 23], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('stderr-only', 'C', {'C': ['', 'UTF-8\n', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('mixed-streams', 'C', {'C': ['UTF-8\n', '\x00', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('candidate-missing-lf', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-8', '', 0],
+                                           'C.utf8': 'UTF-8'}, [], 0, 'C.utf8'),
+            ('candidate-nul', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-\x008\n', '', 0],
+                                    'C.utf8': 'UTF8'}, [], 0, 'C.utf8'),
+            ('candidate-lf', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-8\n\n', '', 0],
+                                   'C.utf8': 'UTF-8'}, [], 0, 'C.utf8'),
             ('invalid-category', 'project_missing_LOCALE.utf8', {'project_missing_LOCALE.utf8': 'ANSI_X3.4-1968'}, [], 69, None),
         )
         with tempfile.TemporaryDirectory(prefix='zenity-locale-boundary-') as temporary:
@@ -3173,6 +3478,15 @@ class LocaleProtocolTests(unittest.TestCase):
                               'elif sys.argv[1:] == ["charmap"]:\n'
                               '    value = policy["charmaps"].get(os.environ.get("LC_ALL", ""))\n'
                               '    if value is None: sys.exit(1)\n'
+                              '    if isinstance(value, list):\n'
+                              '        raw, warning, code = value\n'
+                              '        sys.stdout.buffer.write(raw.encode("ascii"))\n'
+                              '        sys.stdout.flush()\n'
+                              '        sys.stderr.buffer.write(warning.encode("ascii"))\n'
+                              '        sys.stderr.flush()\n'
+                              '        with open(os.environ["LOCALE_TEST_RECORD"], "ab") as trace:\n'
+                              '            trace.write(json.dumps(value).encode("ascii"))\n'
+                              '        sys.exit(code)\n'
                               '    if os.environ.get("LC_ALL") == "project_missing_LOCALE.utf8": print("invalid locale", file=sys.stderr)\n'
                               '    print(value)\n'
                               'else: sys.exit(2)\n', encoding='utf-8')
@@ -3184,8 +3498,9 @@ class LocaleProtocolTests(unittest.TestCase):
             for label, inherited_all, charmaps, available, expected, selected in cases:
                 with self.subTest(case=label):
                     policy.write_text(json.dumps(dict(charmaps=charmaps, available=available)), encoding='utf-8')
+                    record = root / (label + '.record')
                     environment = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'],
-                                       LOCALE_TEST_POLICY=str(policy), LC_ALL=inherited_all, LC_CTYPE='C',
+                                       LOCALE_TEST_RECORD=str(record), LOCALE_TEST_POLICY=str(policy), LC_ALL=inherited_all, LC_CTYPE='C',
                                        LANG='fr_FR.utf8', LANGUAGE='fr_FR:fr')
                     for category in categories[4:]:
                         environment[category] = 'fr_FR.utf8'
@@ -3194,13 +3509,19 @@ class LocaleProtocolTests(unittest.TestCase):
                                   + 'status=$?\n' + probe + 'exit "$status"\n')
                     completed = subprocess.run(['bash', '-s'], input=(source + statements).encode('utf-8'),
                                                env=environment, capture_output=True, timeout=10)
+                    for value in charmaps.values():
+                        if isinstance(value, list):
+                            self.assertEqual(json.loads(record.read_bytes()), value)
                     self.assertEqual(completed.returncode, 42 if expected == 0 else expected, completed.stderr)
                     fields = completed.stdout.split(b'\0')
                     parent = [environment[name].encode('utf-8') for name in categories]
                     self.assertEqual(fields[:len(categories)], parent)
                     if expected:
                         self.assertEqual(len(fields), len(categories) + 1)
-                        self.assertIn(b'Error:', completed.stderr)
+                        if isinstance(charmaps.get(inherited_all), list):
+                            self.assertEqual(completed.stderr, b'Error: unable to inspect the character encoding for Zenity.\n')
+                        else:
+                            self.assertIn(b'Error:', completed.stderr)
                         continue
                     self.assertEqual(fields[len(categories):2 * len(categories)], parent)
                     child = dict(zip(categories, fields[2 * len(categories):3 * len(categories)]))
@@ -3263,7 +3584,10 @@ class LocaleProtocolTests(unittest.TestCase):
 cleanup() { :; }
 begin_signal_registration() { :; }
 finish_signal_registration() {
-    printf '%s\n' "${ZENITY_PID}" >"${LOCALE_TEST_ROOT}/registered.pid"
+    # Directory registration and removal have no child. Record every
+    # actual registration so a missing or duplicate launch fails.
+    [[ -n ${ZENITY_PID} ]] || return 0
+    printf '%s\n' "${ZENITY_PID}" >>"${LOCALE_TEST_ROOT}/registered.pid"
     if [[ ${LOCALE_TEST_TARGET} != capture ]]; then
         set +e
         wait "${ZENITY_PID}"
@@ -3306,7 +3630,9 @@ resolve_script_dir() {
                                        env=environment, capture_output=True, timeout=10)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual((root / 'status').read_bytes(), b'0\n' if target == 'capture' else b'1\n')
-            self.assertEqual((root / 'registered.pid').read_bytes(), (root / 'child.pid').read_bytes())
+            registered = (root / 'registered.pid').read_bytes()
+            self.assertRegex(registered, rb'\A[1-9][0-9]*\n\Z')
+            self.assertEqual(registered, (root / 'child.pid').read_bytes())
             parent = [environment[name].encode('utf-8') for name in categories]
             self.assertEqual((root / 'parent-before.env').read_bytes().split(b'\0')[:-1], parent)
             self.assertEqual((root / 'parent-after.env').read_bytes().split(b'\0')[:-1], parent)
@@ -5009,13 +5335,21 @@ class TerminalVerdictTests(unittest.TestCase):
         self.assertEqual(result['events'], [dict(label='truncated-owner', status=None, expected=True)])
         self.assert_terminal_verdict(result, False)
 
+    def test_replaced_window_blocks_the_transfer_action(self):
+        result = self.run_terminal('zenity', 'transfer-replaced')
+        self.assert_terminal_verdict(result, False)
+        self.assertEqual([e for e in result['events'] if e['kind'] in ('replaced', 'unexpected-action')],
+                         [dict(kind='replaced', label='cancel-transfer')])
+        before = result['artifacts']['private/cancel-transfer.fault-before-rescue.json']
+        self.assertEqual(before['child'], dict(state='running', status=None))
+
     def test_terminal_fixture_refuses_an_unsupported_progress_action(self):
         source = DRIVER.read_text(encoding='utf-8')
-        call = "session.progress_action(label, 'cancel')"
-        self.assertIn(call, source)
+        call = "session.progress_action(label, 'cancel', expected_window=window)"
+        self.assertEqual(source.count(call), 3)
         with tempfile.TemporaryDirectory(prefix='terminal-action-') as temporary:
             target = Path(temporary) / DRIVER.name
-            target.write_text(source.replace(call, "session.progress_action(label, 'unknown-fixture-action')"), encoding='utf-8')
+            target.write_text(source.replace(call, call.replace("'cancel'", "'unknown-fixture-action'")), encoding='utf-8')
             result = self.run_terminal('zenity', 'clean', target)
         self.assert_terminal_verdict(result, False)
         refusals = [event for event in result['events'] if event['kind'] == 'unsupported-progress-action']

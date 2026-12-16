@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """yt-dlp-aria2-downloader-gui: tests/lib/run-all-hup-observer.py.
 
-Observe the Python-HUP runner fixture through bounded private source copies.
+Observe the Bash and Python HUP fixtures through bounded private source copies.
 No production or shared-runner hooks are installed by this test helper.
 """
 
@@ -20,6 +20,7 @@ import time
 TRACE_HELPER = r'''
 _RUN_ALL_HUP_TRACE_NORMAL=0
 _RUN_ALL_HUP_TRACE_CRITICAL=0
+_RUN_ALL_HUP_WATCHED=0
 
 # This fixture-only observer uses builtins: it must not replace $! or spawn a
 # foreground child inside the runner's registration/signal critical sections.
@@ -33,6 +34,34 @@ _run_all_hup_trace() {
     local starting=${TEST_RUNNER_STARTING_CHILD:-false}
     local deferred=${TEST_RUNNER_DEFERRED_SIGNAL:-none}
 
+    # The Bash fixture starts after the static phase. Reserve trace space for
+    # its actual slot even if many unrelated validations have already ended.
+    case ${event} in
+        child)
+            [[ ${suite_id:-} == "${RUN_ALL_HUP_TASK}" ||
+                ${validation_id:-} == "${RUN_ALL_HUP_TASK}" ]] || return 0
+            _RUN_ALL_HUP_WATCHED=${target}
+            ;;
+        startup | startup_closed)
+            [[ ${child_pid:-} == "${_RUN_ALL_HUP_WATCHED}" ]] || return 0
+            target=${child_pid}
+            ;;
+        trap)
+            # HUP can exit the runner between clearing the startup flag and
+            # tracing that change. Bind the flag sampled here to this slot.
+            if [[ ${TEST_RUNNER_STARTING_CHILD:-} == false &&
+                ${child_pid:-} == "${_RUN_ALL_HUP_WATCHED}" ]]; then
+                target=${child_pid}
+            fi
+            ;;
+        wait | waited) [[ ${target} == "${_RUN_ALL_HUP_WATCHED}" ]] || return 0 ;;
+        poll)
+            ((_RUN_ALL_HUP_WATCHED > 0)) || return 0
+            [[ ${starting} == false && ${deferred} == none ]] || exit 70
+            target=${_RUN_ALL_HUP_WATCHED}
+            ;;
+        *) ;;
+    esac
     case ${event} in
         child | startup | startup_closed | wait | waited | poll)
             ((_RUN_ALL_HUP_TRACE_NORMAL <= 64)) || return 0
@@ -65,6 +94,14 @@ _run_all_hup_trace() {
     { printf '%s %s %s %s %s %s %s %s\n' "${event}" "${uptime}" "${BASHPID}" \
         "${starting}" "${deferred}" "${signal_name}" "${target}" "${observed_status}" \
         >>"${RUN_ALL_HUP_TRACE_FILE}"; } 2>/dev/null || true
+    if [[ ${event} == poll ]]; then
+        # A marked child can run before its parent finishes registration.
+        # Hold the real runner at collection entry, without forking another
+        # child. Only its installed signal handler may complete this case.
+        printf '%s\n' "${target}" >"${RUN_ALL_HUP_TRACE_FILE}.ready" || exit 70
+        IFS= read -r -t 8 unused <>"${RUN_ALL_HUP_TRACE_FILE}.gate" || :
+        exit 70
+    fi
     return 0
 }
 '''
@@ -148,19 +185,25 @@ def process_state(pid: int) -> dict:
 
 
 class HupObserver:
-    """Own one bounded observation for the existing Python-HUP scenario only."""
+    """Bind the runner's transitions to the marked suite's supervisor."""
 
-    def __init__(self, project: Path, test_root: Path):
+    def __init__(self, project: Path, test_root: Path, scenario: str = "python-hup"):
+        if scenario not in ("hup", "python-hup"):
+            raise ValueError("unknown HUP fixture")
+        self.scenario = scenario
+        self.supervisor = 0
         self.origin = time.monotonic_ns()
         self.records = []
         self.errors = []
         self.pid = 0
         self.watched = ()
         self.identities = {}
-        self.root = test_root / "python-hup-observation"
+        self.root = test_root / f"{scenario}-observation"
         self.root.mkdir(mode=0o700)
         self.trace_path = self.root / "events"
         self.trace_path.touch(mode=0o600, exist_ok=False)
+        self.ready_path = self.root / "events.ready"
+        os.mkfifo(self.root / "events.gate", 0o600)
         self.runner_path = self.root / "run-all.sh"
         self.library_path = self.root / "test-runner.sh"
         uptime = read_bounded(Path("/proc/uptime"), 128).decode("ascii").split()[0]
@@ -181,6 +224,7 @@ class HupObserver:
         self.runner_path.chmod(0o600)
         self.library_path.chmod(0o600)
         self.environment = {"RUN_ALL_HUP_PROJECT_DIR": str(project),
+                            "RUN_ALL_HUP_TASK": "runtime-manager" if scenario == "hup" else "release-docs",
                             "RUN_ALL_HUP_LIBRARY": str(self.library_path),
                             "RUN_ALL_HUP_TRACE_FILE": str(self.trace_path)}
 
@@ -209,6 +253,16 @@ class HupObserver:
                         state = {"pid": pid, "state": "identity_changed"}
                 states.append(state)
             record["processes"] = states
+            if event == "ready":
+                by_pid = {row["pid"]: row for row in states}
+                leader = by_pid.get(parent, {})
+                worker = by_pid.get(pids[0], {}) if pids else {}
+                if (parent > 0 and leader.get("ppid") == runner.pid
+                        and worker.get("ppid") == parent
+                        and all(row.get("pgid") == row.get("sid") == parent for row in (leader, worker))):
+                    self.supervisor = parent
+                else:
+                    self.errors.append("unconfirmed_supervisor")
             if runner.stderr is not None:
                 try:
                     if runner.stderr.closed:
@@ -247,33 +301,46 @@ class HupObserver:
                                "starting": fields[3] == "true", "deferred": fields[4],
                                "signal": fields[5], "target": int(fields[6]), "status": int(fields[7])})
         except (OSError, ValueError, UnicodeError):
-            self.errors = ["trace_unavailable"]
-            return []
-        if not events:
-            self.errors = ["trace_unavailable"]
+            events = []
+        if not events and "trace_unavailable" not in self.errors:
+            self.errors.append("trace_unavailable")
         return events
+
+    def collecting(self, marked: int) -> bool:
+        """Only the live marked supervisor's complete startup permits dispatch."""
+        events = self.trace()
+        return (not self.errors and marked > 0 and marked == self.supervisor
+                and [(item["event"], item["starting"]) for item in events]
+                == [("child", True), ("startup", True), ("startup_closed", False), ("poll", False)]
+                and all(item["target"] == marked and item["signal"] == item["deferred"] == "none"
+                        and item["status"] == 0 for item in events))
 
     def complete(self) -> bool:
         events = self.trace()
         names = {item["event"] for item in events}
-        if (self.errors or names.intersection({"clock_unavailable", "critical_limit"})
-                or not {"startup", "startup_closed"}.issubset(names)):
+        if self.errors or self.supervisor <= 0 or names.intersection({"clock_unavailable", "critical_limit"}):
             return False
-        registered, signaled = set(), set()
-        trapped = guarded = waited = False
+        registered = started = closed = False
+        trapped = guarded = signaled = waited = False
         for item in events:
             event, target = item["event"], item["target"]
-            if event == "child" and target > 0:
-                registered.add(target)
+            if event == "child" and target == self.supervisor:
+                registered = True
+            elif event == "startup" and registered and target == self.supervisor and item["starting"]:
+                started = True
+            elif event == "startup_closed" and started and target == self.supervisor and not item["starting"]:
+                closed = True
             elif event == "trap" and item["signal"] == "HUP":
-                trapped = True
+                if started and target == self.supervisor and not item["starting"]:
+                    closed = True
+                trapped = closed and not item["starting"]
             elif event == "guard" and trapped and item["signal"] == "HUP":
                 guarded = True
-            elif event == "transmit" and guarded and item["signal"] == "HUP" and abs(target) in registered:
-                # The runner records its child PID as the slot PGID. A direct
-                # signal uses +PID and a group signal uses -PGID.
-                signaled.add(abs(target))
-            elif event == "waited" and target in signaled:
+            elif event == "transmit" and guarded and item["signal"] == "HUP" and target == -self.supervisor:
+                # The marked command is already in a dedicated session. A
+                # signal to its supervisor alone cannot establish group delivery.
+                signaled = True
+            elif event == "waited" and signaled and target == self.supervisor:
                 waited = True
             elif event == "cleanup" and waited:
                 return True
@@ -281,13 +348,13 @@ class HupObserver:
 
     def report(self) -> None:
         events = self.trace()
-        payload = {"schema": 1, "scenario": "python-hup", "records": self.records,
+        payload = {"schema": 1, "scenario": self.scenario, "records": self.records,
                    "bash_events": events, "diagnostic_errors": self.errors,
                    "clocks": "relative monotonic controller milliseconds; relative proc-uptime Bash milliseconds"}
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
         if len(encoded) > 32768:
-            encoded = '{"schema":1,"scenario":"python-hup","diagnostic_errors":["report_limit"]}'
-        print("Python-HUP diagnostic: " + encoded, file=sys.stderr, flush=True)
+            encoded = json.dumps({"schema": 1, "scenario": self.scenario, "diagnostic_errors": ["report_limit"]})
+        print("Runner HUP diagnostic: " + encoded, file=sys.stderr, flush=True)
 
 
 def check_contract(project: Path, test_root: Path) -> None:
@@ -300,22 +367,54 @@ def check_contract(project: Path, test_root: Path) -> None:
     control_root.mkdir(mode=0o700)
     observer = HupObserver(project, control_root)
     observer.pid = os.getpid()
+    observer.supervisor = 51
     uptime = (observer.uptime_origin_ms + 10) / 1000
-    phases = (("child", "none", 51, 0), ("startup", "none", 0, 0), ("startup_closed", "none", 0, 0),
+    phases = (("child", "none", 51, 0), ("startup", "none", 51, 0), ("startup_closed", "none", 51, 0),
               ("trap", "HUP", 0, 0), ("guard", "HUP", 0, 0), ("transmit", "HUP", -51, 0),
               ("waited", "none", 51, 129), ("cleanup", "none", 0, 0))
-    lines = [f"{event} {uptime:.2f} {observer.pid} false none {number} {target} {status}\n"
+    lines = [f"{event} {uptime:.2f} {observer.pid} {'true' if event in ('child', 'startup') else 'false'} "
+             f"none {number} {target} {status}\n"
              for event, number, target, status in phases]
     valid = "".join(lines)
+    collecting = "".join(lines[:3]) + lines[2].replace("startup_closed", "poll")
+    observer.trace_path.write_text(collecting, encoding="ascii")
+    if not observer.collecting(51) or observer.collecting(52):
+        raise AssertionError("HUP collection marker did not bind the intended supervisor")
+    for invalid in ("".join(lines[:3]), collecting.replace("poll", "trap"),
+                    collecting.removesuffix(" 51 0\n") + " 52 0\n",
+                    collecting.replace("false none", "true none"), collecting.replace("false none", "false HUP"),
+                    collecting + lines[3]):
+        observer.trace_path.write_text(invalid, encoding="ascii")
+        if observer.collecting(51):
+            raise AssertionError("HUP collection credited an unverified transition")
     observer.trace_path.write_text(valid, encoding="ascii")
     if not observer.complete() or any(path.stat().st_mode & 0o777 != 0o600 for path in (
             observer.trace_path, observer.runner_path, observer.library_path)):
         raise AssertionError("Python-HUP diagnostic positive control failed")
 
-    observer.trace_path.write_text(valid.replace(" HUP -51 ", " HUP 51 "), encoding="ascii")
+    # Another active slot can go through every transition while the marked
+    # supervisor is missed. A complete trace for that other child is insufficient.
+    observer.supervisor = 52
+    if observer.complete():
+        raise AssertionError("HUP diagnostic credited a different supervisor")
+    observer.supervisor = 51
+    direct = valid.replace(" HUP -51 ", " HUP 51 ")
+    observer.trace_path.write_text(direct, encoding="ascii")
+    if observer.complete():
+        raise AssertionError("HUP diagnostic credited a supervisor-only signal after group readiness")
+    observer.errors = ["unconfirmed_supervisor"]
+    observer.trace_path.write_bytes(b"")
+    if observer.complete() or observer.errors != ["unconfirmed_supervisor", "trace_unavailable"]:
+        raise AssertionError("HUP diagnostic lost the first observation fault")
+    observer.errors = []
+    interrupted = "".join([*lines[:2], lines[3].replace(" HUP 0 ", " HUP 51 "), *lines[4:]])
+    observer.trace_path.write_text(interrupted, encoding="ascii")
     if not observer.complete():
-        raise AssertionError("Python-HUP diagnostic lost an authenticated direct signal")
-    for incomplete in (valid.replace(" HUP ", " none "), valid.replace(" HUP -51 ", " HUP 0 "),
+        raise AssertionError("HUP lost the marked child's closed startup state at trap entry")
+    for incomplete in (interrupted.replace(" HUP 51 ", " HUP 52 "), interrupted.replace(" HUP 51 ", " HUP 0 "),
+                       interrupted.replace("false none HUP 51", "true none HUP 51"),
+                       interrupted.replace(lines[1], ""), valid.replace(lines[2], ""),
+                       valid.replace(" HUP ", " none "), valid.replace(" HUP -51 ", " HUP 0 "),
                        valid.replace(" HUP -51 ", " HUP -52 "), valid.replace(" none 51 129", " none 52 129"),
                        "".join([*lines[:3], lines[4], lines[3], *lines[5:]])):
         observer.trace_path.write_text(incomplete, encoding="ascii")

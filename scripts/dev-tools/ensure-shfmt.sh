@@ -15,7 +15,7 @@ SHFMT_LOCK_PID=''
 SHFMT_PENDING_SIGNAL=0
 
 stop_shfmt_lock_waiter() {
-    local child_metadata=''
+    local -a child_metadata=()
     local child_state=''
     local child_parent=''
     local -a child_fields=()
@@ -23,8 +23,11 @@ stop_shfmt_lock_waiter() {
     [[ -n ${SHFMT_LOCK_PID} ]] || return 0
     # No other child is started while this PID is retained. Check the direct
     # parent before signaling; a reaped/reused numeric PID is not authority.
-    if IFS= read -r child_metadata 2>/dev/null <"/proc/${SHFMT_LOCK_PID}/stat"; then
-        IFS=' ' read -r -a child_fields <<<"${child_metadata##*) }"
+    # Linux comm can contain both LF and ') '. Only the final separator
+    # in the complete stat record precedes the state and parent fields.
+    if mapfile -d '' -n 1 child_metadata 2>/dev/null <"/proc/${SHFMT_LOCK_PID}/stat" \
+        && [[ ${child_metadata[0]-} == *') '*$'\n' ]] \
+        && IFS=' ' read -r -a child_fields <<<"${child_metadata[0]##*) }"; then
         child_state=${child_fields[0]:-}
         child_parent=${child_fields[1]:-}
         if [[ ${child_parent} == "$$" && ${child_state} != Z &&

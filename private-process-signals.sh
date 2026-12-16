@@ -17,7 +17,10 @@ pid, start, session, name = sys.argv[1:]
 descriptor = None
 try:
     descriptor = os.pidfd_open(int(pid))
-    fields = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+    record = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{pid} (') or not record.endswith('\n'):
+        sys.exit(1)
+    fields = record.rsplit(') ', 1)[1].split()
     if fields[19] != start or fields[3] != session:
         sys.exit(1)
     signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + name))
@@ -25,7 +28,13 @@ except (AttributeError, OSError, ValueError, IndexError):
     sys.exit(1)
 finally:
     if descriptor is not None:
-        os.close(descriptor)
+        primary = sys.exception()
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            if primary is None:
+                sys.exit(1)
+            primary.add_note(f'pidfd close failed (errno {error.errno})')
 PY_SIGNAL_OWNED
 }
 
@@ -48,16 +57,23 @@ def process_paths():
     return paths
 
 
+def process_stat(path):
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
+
+
 def process_quiescent(pid, start):
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
-        fields = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
         if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            row = (task / 'stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            row = process_stat(task / 'stat')
             if row[0] not in ('Z', 'X'):
                 return False
             tasks.add((task.name, row[19]))
@@ -68,7 +84,7 @@ def process_quiescent(pid, start):
 
 
 def process_fields(pid):
-    return Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+    return process_stat(Path(f'/proc/{pid}/stat'))
 
 
 def frozen_children(pid):
@@ -77,13 +93,17 @@ def frozen_children(pid):
     for observation in range(2):
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            fields = (task / 'stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(task / 'stat')
             if fields[0] not in ('T', 't', 'Z', 'X'):
                 raise ValueError('thread is not stopped')
             tasks.add((task.name, fields[19]))
             # Children belong to the thread that created them. A frozen parent
             # cannot create another thread or child between inspection and KILL.
-            children.update(map(int, (task / 'children').read_text().split()))
+            # procfs terminates each PID with a space. Never signal a prefix.
+            entries = (task / 'children').read_text(encoding='ascii').split(' ')
+            if entries.pop() or any(not item.isdecimal() or item.startswith('0') for item in entries):
+                raise OSError('incomplete child identity')
+            children.update(map(int, entries))
         if not tasks or (observation and tasks != previous_tasks):
             raise ValueError('thread inventory changed')
         previous_tasks = tasks
@@ -98,7 +118,7 @@ def other_session_members_quiescent(pid, session):
             if path.parent.name == str(pid):
                 continue
             try:
-                fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+                fields = process_stat(path)
             except FileNotFoundError:
                 continue
             if int(fields[3]) == session:
@@ -111,7 +131,7 @@ def other_session_members_quiescent(pid, session):
     return True
 
 
-def retire(pid, expected_start, expected_session):
+def retire(pid, expected_start, expected_session, parent=None):
     descriptor = os.pidfd_open(pid)
     stopped = False
 
@@ -119,6 +139,8 @@ def retire(pid, expected_start, expected_session):
         fields = process_fields(pid)
         if int(fields[19]) != expected_start or int(fields[3]) != expected_session:
             raise ValueError('identity changed')
+        if parent is not None and int(fields[1]) != parent:
+            raise ValueError('parent changed')
         return fields[0]
 
     try:
@@ -146,6 +168,8 @@ def retire(pid, expected_start, expected_session):
                 fields = process_fields(child)
             except FileNotFoundError:
                 continue
+            if int(fields[1]) != pid:
+                raise ValueError('unexpected child parent')
             if int(fields[3]) != expected_session:
                 # A timed helper pins a different SID even after its direct
                 # child becomes a zombie. Only that helper can finish its wait.
@@ -153,14 +177,14 @@ def retire(pid, expected_start, expected_session):
             if not process_quiescent(child, fields[19]):
                 # Keep this parent frozen: otherwise a startup wrapper can
                 # recreate a sleep between two outer escalation attempts.
-                retire(child, int(fields[19]), expected_session)
+                retire(child, int(fields[19]), expected_session, parent=pid)
         if children:
             for child in frozen_children(pid):
                 try:
                     fields = process_fields(child)
                 except FileNotFoundError:
                     continue
-                if int(fields[3]) != expected_session or not process_quiescent(child, fields[19]):
+                if int(fields[1]) != pid or int(fields[3]) != expected_session or not process_quiescent(child, fields[19]):
                     return False
         if pid == expected_session and not other_session_members_quiescent(pid, expected_session):
             return False
@@ -168,18 +192,26 @@ def retire(pid, expected_start, expected_session):
         stopped = False
         return True
     finally:
-        if stopped:
-            # A timed helper interprets CONT as force only after its first
-            # graceful request; ordinary parents are simply allowed to resume.
-            try:
+        try:
+            if stopped:
+                # A timed helper interprets CONT as force only after its first
+                # graceful request; ordinary parents are simply allowed to resume.
                 signal.pidfd_send_signal(descriptor, signal.SIGCONT)
-            except OSError:
-                pass
-        os.close(descriptor)
+        except OSError:
+            pass
+        finally:
+            primary = sys.exception()
+            try:
+                os.close(descriptor)
+            except OSError as error:
+                if primary is None:
+                    raise
+                primary.add_note(f'pidfd close failed (errno {error.errno})')
 
 
 try:
-    retire(*map(int, sys.argv[1:]))
+    pid, start, session = map(int, sys.argv[1:])
+    retire(pid, start, session)
 except (AttributeError, OSError, ValueError, IndexError, RecursionError):
     sys.exit(1)
 PY_ESCALATE_OWNED

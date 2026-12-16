@@ -37,11 +37,12 @@ Both checklists remain editable.
 .PP
 The lists contain only distinct admissible tracks after filtering and
 deduplication. Check every desired track to include several languages or all
-available tracks. Hearing-impaired subtitles and explicitly identified comfort
-audio are excluded, including from initial selections. The CLI's all-track
-option applies the same exclusions. Audio description remains a separate
-available category. Full and forced subtitles remain distinct and
+available tracks. Identified hearing-impaired subtitles, comfort audio and
+audio description are excluded before the lists appear. These exclusions also
+apply to automatic choices, all tracks and audio-only downloads. Without
+admissible audio the download stops. Full and forced subtitles remain distinct and
 selectable in the player; forced passages never replace a full translation.
+Subtitle choices preserve script variants even without a region.
 The validated MKV contains one video and exactly the selected audio and
 subtitles without video or audio re-encoding. UTF-8 SRT preserves text, line
 breaks and timing, but not source positioning. Unsupported formatting or timing
@@ -67,6 +68,15 @@ phases, including the final destination copy. Local workspace details remain
 in the diagnostic log. Errors with a safely retained diagnostic offer direct
 View log and Close actions.
 .SH SHARED DESTINATIONS
+Validated downloads request read access for all users, normally mode 0644.
+No extra write or execute permissions are granted. Use a private directory
+for personal media. Directory permissions, ACLs and Samba settings can still
+limit access. If the file mode cannot be confirmed, the engine warns and
+keeps the download. Temporary files and recovery copies remain private.
+If removal of the temporary link fails after hard-link publication, the
+engine retains the local source and reports failure. Inspect both locations
+before retrying, even if the final name is visible.
+.PP
 Independent GUI and CLI instances may transfer and process media concurrently
 in the same folder. Final files appear directly there. Overlapping filename
 families are refused with status 75; existing final files or unowned native

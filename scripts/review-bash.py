@@ -153,6 +153,7 @@ class BashSource:
         if not isinstance(parts, list) or not parts:
             raise BashScanError("invalid Bash word parts")
         values = []
+        cursor = location[:2]
         for part in parts:
             if not isinstance(part, dict):
                 raise BashScanError("invalid Bash word part")
@@ -161,8 +162,14 @@ class BashSource:
                             "ProcSubst", "ExtGlob", "BraceExp"):
                 raise BashScanError("unsupported Bash word part")
             part_span = self.span(part)
-            if part_span[:2] < location[:2] or part_span[2:] > location[2:]:
-                raise BashScanError("Bash word part lies outside its word")
+            start, end = part_span[:2], part_span[2:]
+            if start < cursor or start == end or end > location[2:]:
+                raise BashScanError("invalid Bash word part order or span")
+            # shfmt may omit physical line continuations between lexical parts.
+            # Never let a missing expansion turn a computed target into a literal.
+            if start != cursor and self.spelling(cursor + start).replace("\\\n", ""):
+                raise BashScanError("incomplete Bash word parts")
+            cursor = end
             # A dynamic part makes the entire word unresolved. Later parts
             # still require valid parser provenance and physical coordinates.
             if values is None:
@@ -177,6 +184,8 @@ class BashSource:
                 values.append(token[1:-1])
             else:
                 values = None
+        if cursor != location[2:] and self.spelling(cursor + location[2:]).replace("\\\n", ""):
+            raise BashScanError("incomplete Bash word parts")
         return {"span": location, "source": spelling, "kind": "literal" if values is not None else "unresolved",
                 "literal": "".join(values) if values is not None else None}
 

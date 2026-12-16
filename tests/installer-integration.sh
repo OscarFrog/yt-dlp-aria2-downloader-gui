@@ -145,8 +145,22 @@ test_installer_initial_installation() {
         'desktop terminal setting'
     assert_file_has_no_line "${DESKTOP_FILE}" 'Terminal=true' \
         'desktop terminal is never enabled'
-    assert_file_has_line "${DESKTOP_FILE}" 'Categories=AudioVideo;' \
-        'desktop category'
+    assert_file_has_line "${DESKTOP_FILE}" 'Categories=AudioVideo;Network;' \
+        'desktop categories'
+    assert_file_has_line "${DESKTOP_FILE}" 'StartupNotify=false' \
+        'the portable launcher does not implement startup notification'
+    python3 -I -B - "${DESKTOP_FILE}" "${PROJECT_DIR}/packaging/yt-dlp-aria2-downloader.desktop" \
+        "${LAUNCHER_LINK}" <<'PY_PORTABLE_DESKTOP'
+from pathlib import Path
+import sys
+
+portable, packaged = (Path(path).read_text(encoding="utf-8").splitlines() for path in sys.argv[1:3])
+assert [line for line in portable if not line.startswith(("Exec=", "TryExec="))] == [
+    line for line in packaged if not line.startswith(("Exec=", "TryExec="))]
+assert sum(line.startswith("Exec=") for line in portable) == 1
+check, = (line.removeprefix("TryExec=") for line in portable if line.startswith("TryExec="))
+assert check == sys.argv[3].replace("\\", "\\\\").replace("\t", "\\t")
+PY_PORTABLE_DESKTOP
     assert_file_has_line "${DESKTOP_FILE}" \
         'Comment=Download a video or extract an audio track' \
         'English desktop comment'
@@ -282,6 +296,59 @@ test_installer_failure_modes() {
     local shared_data_home shared_victim
 
     # Scenario group: explicit installation failures.
+    assert_status 0 'installer diagnostics preserve the initial refusal' \
+        python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PYTHON_INSTALLER_STDERR'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+installer, root = map(Path, sys.argv[1:])
+bin_dir = root / "installer-bin"
+bin_dir.mkdir()
+env = {"PATH": str(bin_dir), "XDG_DATA_HOME": str(root / "refused-home")}
+
+
+def check(args, status, marker):
+    command = ["/usr/bin/bash", str(installer), *args]
+    target = root / env["XDG_DATA_HOME"]
+    # Prove which rejection is reached before making the diagnostic unreadable.
+    for sink in ("capture", "closed", "broken"):
+        writer = subprocess.PIPE
+        argv = command
+        if sink == "closed":
+            argv = ["/usr/bin/bash", "-c", 'exec 2>&-; exec "$@"', "close-stderr", *command]
+        elif sink == "broken":
+            reader, writer = os.pipe()
+            os.close(reader)
+        try:
+            result = subprocess.run(
+                argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=writer,
+                timeout=10, check=False,
+            )
+        finally:
+            if sink == "broken":
+                os.close(writer)
+        if os.path.lexists(target):
+            raise RuntimeError(f"{marker!r} with {sink} stderr created the refused data path")
+        if result.returncode != status or result.stdout:
+            raise RuntimeError(f"{marker!r} with {sink} stderr returned {result.returncode}")
+        if sink == "capture" and marker not in result.stderr:
+            raise RuntimeError(f"did not reach the expected diagnostic {marker!r}")
+
+
+(bin_dir / "cat").symlink_to("/usr/bin/cat")
+check(["install"], 127, b'required command "python3"')
+for tool in ("python3", "realpath", "grep", "rpm"):
+    (bin_dir / tool).symlink_to(Path("/usr/bin", tool))
+(bin_dir / "uname").symlink_to("/usr/bin/false")
+check([], 2, b"Usage:")
+check(["unknown"], 2, b"Usage:")
+check(["install"], 69, b"requires Fedora 45")
+env["XDG_DATA_HOME"] = "relative"
+check(["uninstall"], 1, b"must resolve to an absolute path")
+PYTHON_INSTALLER_STDERR
+
     readonly MISSING_PROJECT="${TEST_ROOT}/missing-gui-project"
     mkdir -p -- "${MISSING_PROJECT}"
     cp -- "${PROJECT_DIR}/install-gui.sh" "${MISSING_PROJECT}/"
@@ -1140,9 +1207,11 @@ test_installer_transaction_rollbacks() {
         python3 -I -B - \
         "${COPIED_PROJECT}/private-launcher-manager.py" \
         "${TEST_ROOT}/installer-rollback" <<'PYTHON_TRANSACTION_ROLLBACKS'
+import contextlib
 import errno
 import importlib.util
 import inspect
+import io
 import os
 import pathlib
 import runpy
@@ -1233,6 +1302,18 @@ if b"valid UTF-8" not in invalid_path_result.stderr:
     raise RuntimeError("non-UTF-8 XDG path did not report a stable diagnostic")
 if b"Traceback (most recent call last)" in invalid_path_result.stderr:
     raise RuntimeError("non-UTF-8 XDG path emitted a Python traceback")
+# A buffered stderr failure can replace the selected exit code at shutdown.
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    broken = module.subprocess.run(
+        invalid_path_result.args, stdout=module.subprocess.PIPE, stderr=writer,
+        timeout=10, check=False,
+    )
+finally:
+    os.close(writer)
+if broken.returncode != 65 or broken.stdout:
+    raise RuntimeError("a broken diagnostic pipe changed the validation result")
 if os.path.lexists(invalid_data_home):
     raise RuntimeError("non-UTF-8 XDG rejection mutated the data path")
 
@@ -1693,38 +1774,43 @@ def fail_main_uninstall(_data_home: str) -> None:
     raise module.LauncherError("injected diagnostic failure")
 
 
-real_print = print
-diagnostic_signal_injected = False
+class SignalDuringDiagnostic(io.StringIO):
+    injected = False
 
+    def __init__(self, fail_write: bool) -> None:
+        super().__init__()
+        self.fail_write = fail_write
 
-def signal_during_diagnostic(*args: object, **kwargs: object) -> None:
-    global diagnostic_signal_injected
-    real_print(*args, **kwargs)
-    if (
-        args
-        and str(args[0]).startswith("Error: injected diagnostic failure")
-        and not diagnostic_signal_injected
-    ):
-        diagnostic_signal_injected = True
-        os.kill(os.getpid(), signal.SIGHUP)
-        os.kill(os.getpid(), signal.SIGTERM)
+    def write(self, text: str) -> int:
+        if not self.injected and text.startswith("Error: injected diagnostic failure"):
+            self.injected = True
+            os.kill(os.getpid(), signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGTERM)
+            if self.fail_write:
+                raise BrokenPipeError()
+        return super().write(text)
 
 
 original_parser_builder = module.build_argument_parser
 original_uninstall = module.uninstall_launcher
 module.build_argument_parser = lambda: FailingParser()
 module.uninstall_launcher = fail_main_uninstall
-module.print = signal_during_diagnostic
 try:
-    diagnostic_status = module.main()
+    with io.StringIO() as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(None):
+        if module.main() != 65 or output.getvalue():
+            raise RuntimeError("missing stderr redirected the validation diagnostic")
+    for fail_write in (False, True):
+        with SignalDuringDiagnostic(fail_write) as sink, contextlib.redirect_stderr(sink):
+            diagnostic_status = module.main()
+            if not sink.injected:
+                raise RuntimeError("diagnostic signal was not injected")
+            if diagnostic_status != 128 + signal.SIGHUP:
+                raise RuntimeError("diagnostic return masked or replaced the first signal")
+            if not fail_write and sink.getvalue() != "Error: injected diagnostic failure.\n":
+                raise RuntimeError("incomplete launcher diagnostic")
 finally:
     module.build_argument_parser = original_parser_builder
     module.uninstall_launcher = original_uninstall
-    del module.print
-if not diagnostic_signal_injected:
-    raise RuntimeError("diagnostic signal was not injected")
-if diagnostic_status != 128 + signal.SIGHUP:
-    raise RuntimeError("diagnostic return masked or replaced the first signal")
 
 # After all work is complete, main switches to immediate delivery. A shim that
 # sends the first signal immediately after that switch exercises the final
@@ -1990,6 +2076,75 @@ try:
             finally:
                 for fd in set(owned) - set(attempts):
                     real_close(fd)
+
+    # Fail only the close of the inspected inode, never a borrowed anchor or
+    # an intermediate directory released while walking the path.
+    asset = root / "oversized-icon"
+    with asset.open("xb") as stream:
+        stream.truncate(module.MAX_ASSET_BYTES + 1)
+    asset.chmod(0o600)
+    target = root / "executable-target"
+    target.write_bytes(b"fixture")
+    target.chmod(0o700)
+    mismatches = []
+
+    def check_inspection(path, operation, expected):
+        inspected = path.stat()
+        closed = []
+        late = OSError(errno.EIO, "injected inspection close failure")
+
+        def close_inspected(fd):
+            if fd == anchor:
+                raise AssertionError("borrowed anchor was closed")
+            # A second fstat would raise EBADF, which best-effort cleanup can absorb.
+            if fd in closed:
+                raise AssertionError("retried close of the inspected descriptor")
+            selected = os.path.samestat(real_fstat(fd), inspected)
+            real_close(fd)
+            if selected:
+                closed.append(fd)
+                raise late
+
+        with (mock.patch.object(os, "close", side_effect=close_inspected),
+              mock.patch.object(sys, "stderr", closed_stderr)):
+            try:
+                operation()
+            except module.LauncherError as error:
+                if type(error) is not module.LauncherError or str(error) != expected:
+                    raise
+            except KeyboardInterrupt as error:
+                if error is not expected:
+                    raise
+            except OSError as error:
+                if error is not late:
+                    raise
+                if expected is not None:
+                    mismatches.append(expected)
+            else:
+                raise AssertionError("inspection accepted a failed close")
+        if len(closed) != 1 or not os.path.samestat(real_fstat(anchor), root.stat()):
+            raise AssertionError("inspection close not injected exactly once or anchor lost")
+
+    check_inspection(asset, lambda: module.read_icon_content(str(asset)),
+                     "icon source exceeds the one-MiB safety limit")
+    check_inspection(asset, lambda: module.open_launcher_target(str(asset)),
+                     f"launcher target is not a regular executable file: {asset}")
+    interruption = KeyboardInterrupt("injected target inspection interruption")
+    with mock.patch.object(os, "fstat", side_effect=interruption):
+        check_inspection(target, lambda: module.open_launcher_target(str(target)), interruption)
+    check_inspection(target, lambda: module.validate_launcher_target_identity(str(target), anchor),
+                     f"launcher target changed during the transaction: {target}")
+    check_inspection(child, lambda: module.validate_data_home_path_identity(str(child), anchor),
+                     "XDG data home changed during the launcher transaction")
+    for previous, change in ((None, "appeared"), (anchor, "changed")):
+        check_inspection(child, lambda: module.validate_directory_branch_identity(
+            anchor, str(root), (child.name,), previous
+        ), f"managed launcher directory {change} during the transaction: {child.name}")
+    # Without a primary failure the close error itself must escape.
+    check_inspection(root, lambda: module.validate_data_home_path_identity(str(root), anchor), None)
+    check_inspection(target, lambda: module.read_icon_content(str(target)), None)
+    if mismatches:
+        raise AssertionError(f"late close displaced validation failures: {mismatches}")
 finally:
     real_close(anchor)
 PY_DIRECTORY_OWNERSHIP
@@ -2131,8 +2286,8 @@ assert_installer_signal_log() {
 test_installer_signal_supervision() {
     local data_home decoy_pid decoy_survived=false index installer_source_copy
     local launcher_pid launcher_status registration_status=0 signal_log signal_name
-    local stale_status=0
-    local python_shim_bin real_python validator_bin validator_pid validator_started
+    local stale_status=0 waiting_status=0 identity_status=0
+    local python_shim_bin real_python shim_pid validator_bin validator_pid validator_started
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
 
@@ -2147,10 +2302,78 @@ test_installer_signal_supervision() {
     bash -c '
         set -euo pipefail
         source "$1"
+        INSTALLER_HELPER_PHASE=starting
+        request_installer_shutdown TERM 143
+        [[ ${INSTALLER_REQUESTED_SIGNAL} == TERM ]] || exit 98
         INSTALLER_HELPER_PID=$2
-        INSTALLER_REQUESTED_SIGNAL=TERM
+        INSTALLER_HELPER_PHASE=waiting
         terminate_installer_helper_if_child || true
     ' bash "${installer_source_copy}" "${decoy_pid}" || registration_status=$?
+    # Force one read failure, then require a fresh check of the actual
+    # non-child. A signal in the waiting phase must return to the wait.
+    # shellcheck disable=SC2016 # Variables belong to the nested source probe.
+    bash -c '
+        set -euo pipefail
+        source "$1"
+        probes=0
+        mapfile() {
+            ((++probes))
+            ((probes > 1)) || return 1
+            builtin mapfile "$@"
+        }
+        INSTALLER_HELPER_PID=$2
+        INSTALLER_HELPER_PHASE=waiting
+        request_installer_shutdown TERM 143
+        request_installer_shutdown INT 130
+        [[ ${probes} == 2 && ${INSTALLER_REQUESTED_EXIT_STATUS} == 143 ]]
+    ' bash "${installer_source_copy}" "${decoy_pid}" || waiting_status=$?
+    # Make the first observation look admissible, then require a fresh
+    # rejection for the wrong parent and for a different child generation.
+    # shellcheck disable=SC2016 # Variables belong to the nested source probe.
+    bash -c '
+        set -euo pipefail
+        source "$1"
+        mapfile() {
+            local tail prefix
+            local -a fields=()
+            builtin mapfile "$@" || return 1
+            ((++probes))
+            tail=${stat_record[0]##*) }
+            prefix=${stat_record[0]%"$tail"}
+            read -r -a fields <<<"$tail" || return 1
+            if [[ $mode == parent ]]; then
+                [[ ${fields[1]} != "$BASHPID" ]] || exit 91
+                fields[1]=$BASHPID
+            else
+                [[ ${fields[1]} == "$BASHPID" ]] || exit 92
+                fields[19]=$((fields[19] + 1))
+            fi
+            printf -v "stat_record[0]" "%s%s\n" "$prefix" "${fields[*]}"
+        }
+        INSTALLER_HELPER_PID=$2
+        for mode in parent start; do
+            if [[ $mode == start ]]; then
+                coproc WITNESS {
+                    trap "exit 93" TERM
+                    printf "ready\n"
+                    IFS= read -r -t 10 request && [[ $request == release ]]
+                }
+                INSTALLER_HELPER_PID=$WITNESS_PID
+                exec {release_fd}>&"${WITNESS[1]}"
+                IFS= read -r -t 10 -u "${WITNESS[0]}" reply && [[ $reply == ready ]] || exit 94
+            fi
+            probes=0
+            result=0
+            terminate_installer_helper_if_child || result=$?
+            if [[ $mode == start ]]; then
+                released=false
+                (printf "release\n" >&"$release_fd") 2>/dev/null && released=true
+                exec {release_fd}>&-
+                wait "$INSTALLER_HELPER_PID" 2>/dev/null && [[ $released == true ]] || exit 95
+            fi
+            [[ $probes == 1 && $result == 3 ]] || exit 96
+        done
+    ' bash "${installer_source_copy}" "${decoy_pid}" || identity_status=$?
     # shellcheck disable=SC2016 # Variables belong to the nested source probe.
     bash -c '
         set -euo pipefail
@@ -2166,6 +2389,10 @@ test_installer_signal_supervision() {
     wait "${decoy_pid}" 2>/dev/null || true
     assert_equals 0 "${registration_status}" \
         'installer ignores a deferred signal for a retained non-child PID'
+    assert_equals 0 "${waiting_status}" \
+        'installer rechecks a failed observation without abandoning the first signal or wait'
+    assert_equals 0 "${identity_status}" \
+        'installer rejects changed parent and start after the first observation'
     assert_equals 143 "${stale_status}" \
         'installer rejects a retained non-child helper PID'
     [[ ${decoy_survived} == true ]] \
@@ -2232,26 +2459,38 @@ EOF_SIGNAL_VALIDATOR
     python_shim_bin="${TEST_ROOT}/signal-python-shim-bin"
     real_python=$(command -v python3)
     mkdir -p -- "${python_shim_bin}"
+    # Exercise an actual kernel comm with an internal delimiter and LF.
+    ln -s -- /usr/bin/bash "${python_shim_bin}/"$'delay) \nshim'
     cat >"${python_shim_bin}/python3" <<'EOF_SIGNAL_PYTHON'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${1-} == -I && ${2-} == -B && ${3-} == - ]]; then
+    exec "${REAL_PYTHON:?}" "$@"
+fi
+exec "${0%/*}/"$'delay) \nshim' "${0%/*}/delay.sh" "$@"
+EOF_SIGNAL_PYTHON
+    cat >"${python_shim_bin}/delay.sh" <<'EOF_SIGNAL_DELAY'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(<"/proc/$$/comm") == $'delay) \nshim' ]] || exit 70
 delay_pid=''
 terminate_delay() {
     if [[ -n ${delay_pid} ]]; then
         kill -TERM -- "${delay_pid}" 2>/dev/null || true
         wait "${delay_pid}" 2>/dev/null || true
     fi
+    printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}.term"
     exit 143
 }
 trap terminate_delay TERM
-printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}"
 sleep 0.8 &
 delay_pid=$!
+printf '%s\n' "$$" >"${MOCK_PYTHON_STARTED_MARKER:?}"
 wait "${delay_pid}"
 delay_pid=''
 trap - TERM
 exec "${REAL_PYTHON:?}" "$@"
-EOF_SIGNAL_PYTHON
+EOF_SIGNAL_DELAY
     chmod +x -- "${python_shim_bin}/python3"
     data_home="${TEST_ROOT}/installer-pre-python-INT"
     validator_started="${TEST_ROOT}/installer-python-shim-INT.pid"
@@ -2272,11 +2511,20 @@ EOF_SIGNAL_PYTHON
     done
     [[ -s ${validator_started} ]] \
         || fail 'Installer delayed python3 shim did not start.'
+    IFS= read -r shim_pid <"${validator_started}" \
+        || test_error 'Cannot read the delayed helper PID.'
+    [[ ${shim_pid} =~ ^[1-9][0-9]*$ && -r /proc/${shim_pid}/stat ]] \
+        || test_error 'Expected a live delayed helper before INT.'
     kill -INT -- "${launcher_pid}"
     launcher_status=0
     wait "${launcher_pid}" || launcher_status=$?
     assert_equals 130 "${launcher_status}" \
         'installer pre-Python INT status'
+    assert_file_text_lf "${validator_started}.term" "${shim_pid}" \
+        'The delayed helper did not acknowledge TERM with its own PID.' \
+        'Cannot read the delayed helper TERM acknowledgement.'
+    [[ ! -e /proc/${shim_pid}/stat ]] \
+        || fail 'The delayed helper was still present after the wrapper exited.'
     assert_no_launcher_leaves_at "${data_home}" \
         'installer pre-Python INT cancellation'
     assert_no_install_temporary_files_at "${data_home}" \
@@ -2584,6 +2832,7 @@ import errno
 import importlib.util
 import pathlib
 import sys
+from unittest import mock
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -2677,6 +2926,50 @@ finally:
     module.open_child_directory = original_open_child
 assert_no_staging(data_home)
 
+
+def check_stage_collision(with_link: bool) -> None:
+    data_home = test_root / ("occupied-link" if with_link else "occupied-empty")
+    token = "a" * 24
+    occupied = data_home / module.APP_ID / f".install.{token}"
+    link = occupied / "launch"
+    target = data_home / "other-launcher"
+    prior = {}
+
+    def occupy_stage() -> None:
+        # Arrive after stale cleanup, before the installer's real mkdir.
+        occupied.mkdir(mode=0o700)
+        prior[occupied] = occupied.lstat()
+        if with_link:
+            target.write_bytes(b"retain")
+            link.symlink_to(target)
+            prior[link] = link.lstat()
+            prior[target] = target.lstat()
+
+    with mock.patch.object(module.secrets, "token_hex", return_value=token):
+        try:
+            module.install_launcher(
+                str(data_home), launcher_target, str(test_root / "missing-icon.svg"),
+                after_anchor=occupy_stage,
+            )
+        except FileExistsError as error:
+            if error.errno != errno.EEXIST or error.filename != occupied.name or occupied not in prior:
+                raise
+        else:
+            raise AssertionError("launcher staging collision was not reported")
+    for path, original in prior.items():
+        if not path.exists(follow_symlinks=False) or not module.os.path.samestat(path.lstat(), original):
+            raise AssertionError(f"failed allocation changed the unowned entry: {path.name}")
+    if with_link:
+        if link.readlink() != target or target.read_bytes() != b"retain":
+            raise AssertionError("failed allocation changed the unowned launcher target")
+        link.unlink()
+    occupied.rmdir()
+    assert_no_staging(data_home)
+
+
+check_stage_collision(False)
+check_stage_collision(True)
+
 data_home = test_root / "first-write"
 original_write = module.os.write
 first_write_error = OSError(errno.ENOSPC, "injected write failure")
@@ -2715,6 +3008,7 @@ import os
 import pathlib
 import sys
 import time
+from unittest import mock
 
 helper_path, test_root_raw = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -2881,6 +3175,81 @@ else:
 diagnostic = validator_diagnostic.getvalue()
 if "validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000:
     raise SystemExit(1)
+
+# Use the actual validator child and wait for it before simulating a late
+# wait error. Inspect its pipe before closing anything on the fixture's behalf.
+real_wait = original_popen.wait
+real_members = module.validator_group_has_live_member
+for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
+    capture_fault = OSError(errno.EMFILE, "injected capture failure")
+    group_fault = module.LauncherError("injected group observation failure")
+    wait_fault = OSError(errno.EIO, "injected late wait failure")
+    events = []
+    children = []
+
+    def launch(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    def fail_capture(*args):
+        events.append("capture")
+        raise capture_fault
+
+    def inspect_group(pid):
+        if pid != children[0].pid:
+            raise AssertionError("wrong validator group")
+        if real_members(pid):
+            return True
+        events.append("group")
+        if failure in ("capture", "group", "timeout-group"):
+            raise group_fault
+        return False
+
+    def wait_then_fail(child, *, timeout):
+        if child is not children[0]:
+            raise AssertionError("wrong validator child")
+        status = real_wait(child, timeout=timeout)
+        events.append("wait")
+        if failure == "timeout-group":
+            return status
+        raise wait_fault
+
+    deadline = failure.startswith("timeout-")
+    expected = {"capture": capture_fault, "group": group_fault, "wait": wait_fault}.get(failure)
+    try:
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            if failure == "capture":
+                patches.enter_context(mock.patch.object(module.select, "select", fail_capture))
+            if deadline:
+                patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
+            patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
+            patches.enter_context(mock.patch.object(module, "validator_group_has_live_member", inspect_group))
+            patches.enter_context(mock.patch.object(original_popen, "wait", wait_then_fail))
+            try:
+                module.validate_desktop_file(applications_fd, temporary_name)
+            except (OSError, module.LauncherError) as error:
+                if deadline:
+                    if type(error) is not module.TemporaryLauncherError or "safety limit" not in str(error):
+                        raise AssertionError(f"validator lost its deadline: {failure}") from error
+                elif error is not expected:
+                    raise AssertionError(f"validator lost its first failure: {failure}") from error
+            else:
+                raise AssertionError("validator accepted a failed wait")
+        if events != (["capture"] if failure == "capture" else []) + ["group", "wait"]:
+            raise AssertionError(f"validator injections not reached in order: {events}")
+        child, = children
+        if child.returncode is None or not child.stdout.closed:
+            raise AssertionError("validator did not reap its child and close its pipe")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                real_wait(child, timeout=2)
+            if not child.stdout.closed:
+                child.stdout.close()
+
 module.VALIDATOR_TIMEOUT_SECONDS = original_validator_timeout
 module.shutil.which = original_which
 os.close(applications_fd)

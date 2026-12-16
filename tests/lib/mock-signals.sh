@@ -16,6 +16,7 @@ write_mock_signal_functions() {
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT PROJECT_DIR OUTPUT_DIR \
+    MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     ASSERT_OUTPUT REAL_SETSID CLI_SIGNAL_REGISTRATION_UNDER_TEST \
     MOCK_RUNTIME_MANAGER_LOG MANAGED_ENGINE_UNDER_TEST RUNTIME_DIR \
     GUI_UNDER_TEST GUI_SIGNAL_UNDER_TEST GUI_SIGNAL_REGISTRATION_UNDER_TEST \
@@ -137,6 +138,8 @@ done
 printf '%s\n' "${PRIVATE_ARIA2_STAGING_MARKER_VALUE}" \
     >"${PRIVATE_ARIA2_STAGING}/${PRIVATE_ARIA2_STAGING_MARKER}"
 open_private_path_record "${PATH_RECORD_TMP}"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 get_path_identity HLS_REMUX_TMP_IDENTITY "${HLS_REMUX_TMP}" regular-file
 exec {HLS_REMUX_FD}<>"${HLS_REMUX_TMP}"
 HLS_REMUX_FD_PATH="/proc/${BASHPID}/fd/${HLS_REMUX_FD}"
@@ -247,8 +250,13 @@ trap cleanup EXIT
 # and the production Python helper. The destination lock has no role here.
 acquire_output_lock() { :; }
 python3() {
-    if [[ $1 == "${PRIVATE_ARIA2_HELPER}" ]]; then
-        case ${2:-} in
+    if [[ $1 == -I && ${2-} == -S ]]; then
+        command python3 "$@"
+        return
+    fi
+    [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
+    if [[ $3 == "${PRIVATE_ARIA2_HELPER}" ]]; then
+        case ${4:-} in
             media-local-safe) return 1 ;;
             private-root)
                 printf '%s\n' "${REGISTRATION_CASE_ROOT}/media-root"
@@ -854,6 +862,8 @@ REUSE_CURRENT_SESSION=false
 OUTPUT_LOCK_ROOT=${fixture_root}
 YTDLP_BATCH_FILE_TMP="${fixture_root}/active.url"
 printf 'active private state\n' >"${YTDLP_BATCH_FILE_TMP}"
+get_path_identity YTDLP_BATCH_PARENT_IDENTITY "${YTDLP_BATCH_FILE_TMP%/*}" directory
+get_path_identity YTDLP_BATCH_FILE_IDENTITY "${YTDLP_BATCH_FILE_TMP}" regular-file
 exec {OUTPUT_LOCK_FD}>"${fixture_root}/destination.lock"
 flock --exclusive "${OUTPUT_LOCK_FD}"
 trap cleanup EXIT
@@ -2252,6 +2262,10 @@ def expired_cleanup(group):
     raise SystemExit(124)
 
 
+def markers_ready(names):
+    return bool(names) and all(Path(name).is_file() for name in names)
+
+
 def observe(group):
     global current, group_done
     if observation == "capture":
@@ -2332,7 +2346,8 @@ def observe(group):
         if observation in ("reap", "harvest"):
             raise EvidenceError("reap", "group-still-live")
         if (observation == "marker" and current["state"] not in ("Z", "X")
-                and Path(marker_names[0]).is_file() and clock_ns() < deadline_ns):
+                and markers_ready(marker_names)
+                and clock_ns() < deadline_ns):
             if not group.anchor_exists():
                 raise EvidenceError("marker_identity", "launch-handle-retired")
             return
@@ -3106,6 +3121,14 @@ def run_case(control, wanted, status=7, stat_steps=()):
                 except Exception as exc:
                     unexpected = (type(exc).__name__, [(f.name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)])
             assert set(os.listdir('/proc/self/fd')) == fds_before, (control, 'observer descriptor leak')
+            if control == 'marker-gap':
+                # The real launch watchdog can expire before Python first runs.
+                # Exercise the predicate independently of wall-clock progress.
+                ready_set = namespace['markers_ready']
+                absent = root / 'never-created'
+                assert not ready_set([]) and not ready_set([log, absent])
+                assert not ready_set([absent, log]) and not ready_set([log, absent, log])
+                assert ready_set([log, log.with_suffix('.trace')])
             if control == 'cleanup-root-pin-EIO':
                 fd = real_pidfd_open(worker.pid)
                 try:
@@ -3676,7 +3699,7 @@ PY_PRE_ENV_CONTROL
             read_mock_pre_env_result elapsed "${observer_options[@]}" \
                 "${child_pid}" "${child_start}" "${parent_pid}" \
                 "${started}" 0.05 "${control}" "${worker_log}" \
-                "${TEST_ROOT}/never-published" 2>"${observer_log}" || observed_status=$?
+                "${ready}" "${TEST_ROOT}/never-published" 2>"${observer_log}" || observed_status=$?
             assert_equals 124 "${observed_status}" 'pre-env observer preserves expiration'
             assert_file_contains "${observer_log}" deadline-expired \
                 'pre-env observer captures failure before cleanup'
@@ -4775,8 +4798,9 @@ test_mock_signal_gui_blocked_progress() {
     local pre_env_proc_fd pre_env_identity pre_env_keeper pre_env_writer pre_env_reader
     local pre_env_address pre_env_elapsed_ns pre_env_launch_budget
     local +x pre_env_ticket
+    local observed_ms sent_at
     local controller_pid controller_start elapsed_milliseconds expected_status gui_pid gui_status
-    local index marker observer_status preparation_started signal_log signal_name signal_pid_file
+    local index observer_status preparation_started signal_log signal_name signal_pid_file
     local shutdown_budget_milliseconds=6000
     local signal_started_at signal_tmpdir unused worker_started_marker
     local parent_pid=${BASHPID}
@@ -4806,7 +4830,10 @@ test_mock_signal_gui_blocked_progress() {
 
         read -r preparation_started unused </proc/uptime
         prepare_mock_pre_env_launch "${preparation_started}" 8 || fail 'Blocked-progress custodian unavailable.'
+        # A capture handshake waits for Zenity to read progress. This fixture
+        # deliberately blocks Zenity before that read until the worker starts.
         run_mock_pre_env_program env TMPDIR="${signal_tmpdir}" \
+            MOCK_PROGRESS_CAPTURE='' \
             MOCK_GUI_SIGNAL_PID_FILE="${signal_pid_file}" \
             MOCK_PLAN_PROTOCOL='m3u8_native' \
             MOCK_LONG_DOWNLOAD=1 \
@@ -4823,21 +4850,20 @@ test_mock_signal_gui_blocked_progress() {
         # shellcheck disable=SC2310 # Missing identity is an explicit fixture failure.
         capture_mock_pre_env_child controller_start "${controller_pid}" \
             || fail "Blocked-progress ${signal_name}: GUI identity unavailable."
-        for marker in "${signal_pid_file}" "${worker_started_marker}" "${zenity_started_marker}"; do
-            observer_status=0
-            # Preparation shares one deadline; readiness must not consume the
-            # separate shutdown watchdog or its stricter duration assertion.
-            # shellcheck disable=SC2310 # Preserve the observer's explicit failure status.
-            wait_for_mock_pre_env_exit --marker \
-                "${controller_pid}" "${controller_start}" "${parent_pid}" \
-                "${preparation_started}" 8 "blocked-progress-${signal_name}-preparation" \
-                "${signal_log}" "${marker}" >/dev/null || observer_status=$?
-            if ((observer_status != 0)); then
-                reap_mock_pre_env_child "${controller_pid}" "${controller_start}" gui_status \
-                    "blocked-progress-${signal_name}-preparation" observer_status
-                fail "Blocked-progress ${signal_name} preparation observer failed with status ${observer_status}; child=${gui_status}."
-            fi
-        done
+        observer_status=0
+        # Require all three publications together under the same deadline.
+        # The two pre-created call counters locate the phase on failure.
+        # shellcheck disable=SC2310 # Preserve the observer's explicit failure status.
+        wait_for_mock_pre_env_exit --marker \
+            "${controller_pid}" "${controller_start}" "${parent_pid}" \
+            "${preparation_started}" 8 "blocked-progress-${signal_name}-preparation" \
+            "${signal_log}" "${signal_pid_file}" "${worker_started_marker}" "${zenity_started_marker}" \
+            "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}" >/dev/null || observer_status=$?
+        if ((observer_status != 0)); then
+            reap_mock_pre_env_child "${controller_pid}" "${controller_start}" gui_status \
+                "blocked-progress-${signal_name}-preparation" observer_status
+            fail "Blocked-progress ${signal_name} preparation observer failed with status ${observer_status}; child=${gui_status}."
+        fi
         IFS= read -r gui_pid <"${signal_pid_file}"
         [[ ${gui_pid} =~ ^[1-9][0-9]*$ ]] \
             || fail "Invalid blocked-progress GUI PID: ${gui_pid}"
@@ -4847,15 +4873,24 @@ test_mock_signal_gui_blocked_progress() {
         read -r signal_started_at unused </proc/uptime
         send_mock_pre_env_signal "${signal_name}" "${gui_pid}" "${controller_start}" \
             "${signal_started_at}" 8 "blocked-progress-${signal_name}" "${signal_log}"
+        observed_ms=''
+        read -r sent_at unused </proc/uptime || sent_at=unavailable
         observer_status=0
         # shellcheck disable=SC2310 # Expiration remains failure after diagnostic rescue.
-        read_mock_pre_env_result elapsed_milliseconds \
+        read_mock_pre_env_result observed_ms \
             "${controller_pid}" "${controller_start}" "${parent_pid}" \
             "${signal_started_at}" 8 "blocked-progress-${signal_name}-shutdown" \
             "${signal_log}" "${worker_termination_marker}" "${zenity_termination_marker}" \
             || observer_status=$?
         reap_mock_pre_env_child "${controller_pid}" "${controller_start}" gui_status \
             "blocked-progress-${signal_name}-shutdown" observer_status "${signal_started_at}" 8 elapsed_milliseconds
+        # The total includes reaping and closing custody. Keep the earlier
+        # observation separate so late collection is distinguishable from a late exit.
+        if ! (printf 'Blocked-progress %s start_s=%s sent_s=%s observed_ms=%s total_ms=%s\n' \
+            "${signal_name}" "${signal_started_at}" "${sent_at}" \
+            "${observed_ms:-unavailable}" "${elapsed_milliseconds:-unavailable}"); then
+            ((observer_status != 0)) || observer_status=65
+        fi
         if ((observer_status != 0)); then
             fail "Blocked-progress ${signal_name} shutdown observer failed with status ${observer_status}; child=${gui_status}."
         fi

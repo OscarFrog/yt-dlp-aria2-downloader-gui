@@ -780,7 +780,8 @@ test_mock_gui_file_selection() {
 test_mock_gui_prune_metadata() {
     local scenario
     for scenario in old recent wide-mode symlink foreign-owner stat-failed invalid-time \
-        inode-replaced mode-changed refreshed state-replaced ancestor-writable rm-failed; do
+        inode-replaced mode-changed refreshed state-replaced ancestor-writable rm-failed \
+        staging-c staging-utf8 padded-clock oversized-clock; do
         assert_status 0 "GUI pruning preserves its metadata contract: ${scenario}" \
             bash -s -- "${PROJECT_DIR}/download-video-gui.sh" \
             "${TEST_ROOT}/gui-prune-${scenario}" "${scenario}" <<'EOF_PRUNE_METADATA'
@@ -800,6 +801,34 @@ case ${prune_case} in
     symlink)
         mv -- "${prune_leaf}" "${prune_root}/original"
         ln -s -- "${prune_root}/original" "${prune_leaf}"
+        ;;
+    staging-c | staging-utf8)
+        export LC_ALL=C
+        if [[ ${prune_case} == staging-utf8 ]]; then
+            export LC_ALL=C.UTF-8
+            [[ $(locale charmap) == UTF-8 ]] || exit 81
+        fi
+        prune_locale=${LC_ALL}
+        staged="${STATE_DIR}/.download-20241220-114500-AbCd7812.log.part"
+        mv -- "${prune_leaf}" "${staged}"
+        prune_leaf=${staged}
+        unrelated="${STATE_DIR}/.download-20241220-114500-éBCD7812.log.part"
+        printf 'unrelated\n' >"${unrelated}"
+        touch -r "${prune_leaf}" -- "${unrelated}"
+        original_id=$(stat -c '%d:%i' -- "${unrelated}")
+        ;;
+    padded-clock | oversized-clock)
+        touch -d '@1800000000' -- "${prune_leaf}"
+        date() {
+            [[ $# == 1 && $1 == +%s ]] || exit 82
+            : >"${prune_root}/clock-read"
+            if [[ ${prune_case} == padded-clock ]]; then
+                printf '%s\n' 01900000000
+            else
+                # Wrapping this value to 64 bits would yield a valid-looking cutoff.
+                printf '%s\n' 18446744075609551616
+            fi
+        }
         ;;
 esac
 stat() {
@@ -846,6 +875,15 @@ rm() {
 }
 prune_old_logs
 case ${prune_case} in
+    staging-c | staging-utf8)
+        [[ ${LC_ALL} == "${prune_locale}" && -f ${unrelated} && ! -L ${unrelated} ]]
+        [[ $(stat -c '%d:%i' -- "${unrelated}") == "${original_id}" ]]
+        cmp -s -- "${unrelated}" - <<<'unrelated'
+        ;;
+    padded-clock) [[ -f ${prune_root}/clock-read ]] ;;
+    oversized-clock)
+        [[ -f ${prune_root}/clock-read && ! -e ${prune_root}/observed && ! -L ${prune_root}/observed ]]
+        ;;
     foreign-owner | stat-failed | invalid-time | inode-replaced | mode-changed | refreshed | state-replaced | ancestor-writable)
         [[ -f ${prune_root}/observed ]] || {
             printf 'Prune metadata injection was not reached: %s\n' "${prune_case}" >&2
@@ -860,13 +898,20 @@ case ${prune_case} in
         ;;
 esac
 case ${prune_case} in
-    old) [[ ! -e ${prune_leaf} ]] ;;
+    old | staging-c | staging-utf8 | padded-clock) [[ ! -e ${prune_leaf} && ! -L ${prune_leaf} ]] ;;
     symlink) [[ -L ${prune_leaf} && $(<"${prune_root}/original") == 'original log' ]] ;;
     inode-replaced | state-replaced) [[ $(<"${prune_leaf}") == 'replacement log' ]] ;;
     *) [[ -f ${prune_leaf} && $(<"${prune_leaf}") == 'original log' ]] ;;
 esac
 chmod 700 -- "${prune_root}"
+printf '%s\n' 'pruning checked'
 EOF_PRUNE_METADATA
+        assert_equals 'pruning checked' "${ASSERT_OUTPUT##*$'\n'}" \
+            "GUI pruning reached its final checks: ${scenario}"
+        if [[ ${scenario} == oversized-clock ]]; then
+            assert_equals $'Warning: invalid current time returned during log cleanup.\npruning checked' \
+                "${ASSERT_OUTPUT}" 'GUI rejects an oversized clock before examining logs'
+        fi
     done
 }
 
@@ -1929,7 +1974,7 @@ class FixtureCatalogue(TypedDict):
 
 
 catalogue: FixtureCatalogue = {
-    'version': 1, 'id': 'a' * 64, 'policy': 'arte-no-hearing-impaired-v1',
+    'version': 1, 'id': 'a' * 64, 'policy': 'ordinary-tracks-v2',
     'audio': [
         {'id': 'ja', 'label': 'Japanese — original', 'language': 'ja', 'role': 'main', 'original': True},
         {'id': 'fr', 'label': 'French', 'language': 'fr', 'role': 'main', 'original': False},
@@ -2090,10 +2135,13 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         elif exit_code == 65:
             if case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
-            elif case_id.startswith('invalid-public-'):
-                reason = ('Hearing-impaired tracks are excluded; analyse and select again'
-                          if case_id.startswith('invalid-public-role-')
-                          else 'Catalogue has invalid track identifiers')
+            elif case_id.startswith(('invalid-public-', 'excluded-audio-')) or case_id == 'obsolete-policy':
+                if case_id == 'obsolete-policy':
+                    reason = 'Catalogue is obsolete or invalid; analyse the URL again'
+                elif case_id.startswith(('invalid-public-role-', 'excluded-audio-')):
+                    reason = 'An accessibility track is forbidden by engine policy; analyse and select again'
+                else:
+                    reason = 'Catalogue has invalid track identifiers'
                 diagnostic = f'[TRACK_SELECTION] {reason}\n'.encode('utf-8')
                 if (directory / 'live.log').read_bytes() != diagnostic:
                     raise AssertionError(case_id + ': wrong private catalogue refusal')
@@ -2287,6 +2335,14 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         injected['subtitles'][0][field] = value
         run('invalid-public-' + field + '-' + str(value), {}, 65, injected, count=0)
 
+    for field, value in (('role', 'description'), ('role', 'audio_comfort'), ('label', 'Deutsch (Hörfilm)')):
+        injected = copy.deepcopy(catalogue)
+        injected['audio'][0][field] = value
+        run('excluded-audio-' + field + '-' + str(value), {}, 65, injected, count=0)
+    obsolete = copy.deepcopy(catalogue)
+    obsolete['policy'] = 'arte-no-hearing-impaired-v1'
+    run('obsolete-policy', {}, 65, obsolete, count=0)
+
     hosts = r'''
 source "$1"
 url_is_arte 'https://www.arte.tv/fr/videos/example/'
@@ -2331,6 +2387,44 @@ elif sys.argv[2] == 'missing':
 while True:
     time.sleep(0.2)
 ''')
+    # Model uncertain shutdown with a real, waitable child. A new message
+    # would take over the slot needed by EXIT to retain the first dialog.
+    refusal = r'''
+source "$1"
+ZENITY_COMMAND=(true)
+PROGRESS_PIPE="$2"
+PROGRESS_DIALOG_ERROR_FILE=/dev/null
+ARTE_CATALOG_FILE="$1"
+# A positive liveness probe does not always grant signal authority.
+identity="$3"
+gui_child_is_running() { [[ $1 == "$!" && $identity == known ]]; }
+process_is_running() { [[ $1 == "$!" ]]; }
+wait() { exit 92; }
+pauses=0
+sleep() { [[ $# == 1 && $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
+stop_gui_children() {
+    [[ ${ZENITY_PID} == "$!" ]] || exit 81
+    printf 'refused %s\n' "$pauses"
+    return 1
+}
+show_error() { printf 'replacement\n'; }
+trap 'status=0; builtin wait "$!" || status=$?; [[ ${ZENITY_PID} == "$!" ]] && printf "retained %s\n" "$status"' EXIT
+wait_for_arte_catalogue
+'''
+    for channel, identity, child_status, reason in (
+        ('/dev/null', 'known', 0, 'The track analysis dialog did not close.'),
+        ('/dev/null', 'unknown', 0, 'The track analysis dialog did not close.'),
+        (str(root / 'absent' / 'fifo'), 'known', 1, 'Unable to open the track analysis progress channel.'),
+    ):
+        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False)
+        # A failed FIFO open can also write a shell diagnostic from the
+        # child, on either side of the parent's fixed message.
+        pauses = 20 if channel == '/dev/null' else 0
+        expected = f'refused {pauses}\nretained {child_status}\n'.encode('ascii')
+        if (result.returncode != 1 or result.stdout != expected
+                or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
+            raise AssertionError(f'analysis shutdown lost ownership: {identity} {reason} {result.returncode} {result.stdout!r}')
     analysis_fixture = r'''
 source "$1"
 TEMP_DIR="$2/session"

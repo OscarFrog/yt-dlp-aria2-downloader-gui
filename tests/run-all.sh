@@ -1414,9 +1414,22 @@ run_static_validations() {
     local next_index=0
     local active_count=0
     local slot=0
+    local index
+    local -a launch_indices=() deferred=()
 
     ((static_jobs <= ${#STATIC_VALIDATION_IDS[@]})) \
         || static_jobs=${#STATIC_VALIDATION_IDS[@]}
+    # Give long checks an early slot in the four-worker profile. Keep the
+    # manifest indices for logging, status precedence and the static barrier.
+    for index in "${!STATIC_VALIDATION_IDS[@]}"; do
+        case ${static_jobs}:${STATIC_VALIDATION_IDS[index]} in
+            4:shfmt | 4:static | 4:shellcheck-tests | 4:ci-validation | 4:zenity-autonomous)
+                launch_indices+=("${index}")
+                ;;
+            *) deferred+=("${index}") ;;
+        esac
+    done
+    launch_indices+=("${deferred[@]}")
     initialize_static_validation_schedule
     printf '\nStarting static validations (jobs: %d)\n' "${static_jobs}"
 
@@ -1425,7 +1438,7 @@ run_static_validations() {
             ((next_index < ${#STATIC_VALIDATION_IDS[@]})) || break
             [[ -z ${STATIC_VALIDATION_SLOT_INDEX[${slot}]+x} ]] || continue
 
-            start_static_validation "${next_index}" "${slot}"
+            start_static_validation "${launch_indices[next_index]}" "${slot}"
             next_index=$((next_index + 1))
             active_count=$((active_count + 1))
         done

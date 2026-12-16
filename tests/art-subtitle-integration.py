@@ -151,6 +151,11 @@ class ParserTests(unittest.TestCase):
 
     def test_bom_crlf_ids_unicode_entities_markup_lines_and_settings(self):
         parsed = SUBS.parse_webvtt(VTT)
+        for separator in (b"\r\n" * 3, b"\r\n" * 5, b"\r\n\r\n \t\r\n"):
+            with self.subTest(separator=separator):
+                variant = VTT.replace(b"\r\n\r\n", separator)
+                self.assertNotEqual(variant, VTT)
+                self.assertEqual(SUBS.parse_webvtt(variant), parsed)
         self.assertEqual(len(parsed["cues"]), 2)
         first = parsed["cues"][0]
         self.assertEqual(first["id"], "id-é-一")
@@ -164,6 +169,11 @@ class ParserTests(unittest.TestCase):
     def test_legal_overlapping_cues_are_preserved(self):
         cues = SUBS.parse_webvtt(VTT)["cues"]
         self.assertLess(cues[1]["start_ms"], cues[0]["end_ms"])
+        extra = "1\n00:00:46,080 --> 00:00:47,125\n  A\n B\n\n\n2\n00:00:47,000 --> 00:00:48,001\n  C"
+        self.assertEqual(SUBS.parse_srt(extra), [
+            {"start_ms": 46080, "end_ms": 47125, "text": "  A\n B"},
+            {"start_ms": 47000, "end_ms": 48001, "text": "  C"},
+        ])
         self.assertEqual(SUBS.parse_srt(SUBS.serialize_srt(cues)), [
             {"start_ms": 46080, "end_ms": 47125, "text": "Bonjour & 日本語\nune deuxième ligne"},
             {"start_ms": 47000, "end_ms": 48001, "text": "Chevauchement"},
@@ -299,6 +309,31 @@ class ParserTests(unittest.TestCase):
         cues, _timeline = SUBS.normalize_fragments([first, second])
         self.assertEqual(len(cues), 1)
 
+        # A longer separator is not an empty cue identifier.
+        spaced = SUBS.parse_webvtt("WEBVTT\n\n\n00:00:09.000 --> 00:00:11.000\nboundary\n")
+        repeated, _timeline = SUBS.normalize_fragments([first, spaced])
+        self.assertEqual([cue["text"] for cue in repeated], ["boundary"])
+        self.assertIsNone(spaced["cues"][0]["id"])
+        named = SUBS.parse_webvtt("WEBVTT\n\n \t\n  A\n00:00:09.000 --> 00:00:11.000\nboundary\n")
+        distinct, _timeline = SUBS.normalize_fragments([first, named])
+        self.assertEqual([cue["id"] for cue in distinct], [None, "  A"])
+
+        # A new local origin at 10 s still maps the same interval at 900000 ticks.
+        # Distinct source intervals can share both displayed millisecond values.
+        interval = (9000, 11000)
+        for ticks, expected in ((900000, [interval]), (900001, [interval, interval]),
+                                (900044, [interval, interval]), (900045, [interval, (9001, 11001)])):
+            with self.subTest(ticks=ticks):
+                second = SUBS.parse_webvtt(mapped_vtt("00:00:10.000", ticks, "00:00:09.000", "00:00:11.000", "boundary"))
+                cues, _timeline = SUBS.normalize_fragments([first, second])
+                self.assertEqual([(cue["start_ms"], cue["end_ms"]) for cue in cues], expected)
+        for start, end, changed in (("00:00:09.001", "00:00:11.000", (9001, 11000)),
+                                    ("00:00:09.000", "00:00:11.001", (9000, 11001))):
+            with self.subTest(changed=changed):
+                second = SUBS.parse_webvtt(mapped_vtt("00:00:10.000", 900000, start, end, "boundary"))
+                cues, _timeline = SUBS.normalize_fragments([first, second])
+                self.assertEqual([(cue["start_ms"], cue["end_ms"]) for cue in cues], [interval, changed])
+
     def test_equal_text_at_different_times_is_not_deduplicated_or_hinged(self):
         first = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 0, "00:00:01.000", "00:00:02.000", "repeat"))
         second = SUBS.parse_webvtt(mapped_vtt("00:00:00.000", 0, "00:00:02.000", "00:00:03.000", "repeat"))
@@ -396,13 +431,14 @@ else:
             source.write_bytes(b"WEBVTT")
             source.chmod(0o600)
             real_open, real_close = os.open, os.close
-            for operation in ("read", "conversion-close", "open-error", "conversion-error", "timeout"):
+            for operation in ("read", "conversion-close", "open-error", "conversion-error", "timeout", "copy-timeout"):
                 with self.subTest(operation=operation):
                     destination = source.with_name(operation)
                     if operation == "open-error":
                         destination.touch()
                     owned, attempts = [], []
                     first = OSError(errno.EIO, "post-close failure")
+                    timeout_run = mock.Mock(side_effect=subprocess.TimeoutExpired("ffmpeg", 30))
 
                     def opening(path, *args, **kwargs):
                         fd = real_open(path, *args, **kwargs)
@@ -425,19 +461,20 @@ else:
                                 with mock.patch.object(TRACKS, "private_parent",
                                                        side_effect=lambda _: opening(temporary, os.O_DIRECTORY)):
                                     SUBS.read_private_bytes(source)
-                            elif operation == "timeout":
-                                with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 30)) as run:
-                                    SUBS.ffmpeg_convert("/usr/bin/true", source, destination)
+                            elif operation in ("timeout", "copy-timeout"):
+                                with mock.patch.object(subprocess, "run", timeout_run):
+                                    SUBS.ffmpeg_convert("/usr/bin/true", source, destination, copy_srt=operation == "copy-timeout")
                             else:
                                 binary = str(source.with_name("absent")) if operation == "conversion-error" else "/usr/bin/true"
                                 SUBS.ffmpeg_convert(binary, source, destination)
-                        if operation == "timeout":
+                        if operation in ("timeout", "copy-timeout"):
                             self.assertIsInstance(caught.exception, SUBS.SubtitleError)
                             self.assertEqual(str(caught.exception), "Subtitle conversion exceeded its deadline")
-                            run.assert_called_once()
-                            self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                            timeout_run.assert_called_once()
+                            self.assertEqual("-copyts" in timeout_run.call_args.args[0], operation == "copy-timeout")
+                            self.assertEqual(timeout_run.call_args.kwargs["timeout"], 30)
                             self.assertEqual(len(owned), 2)
-                            self.assertEqual(run.call_args.kwargs["pass_fds"], tuple(owned))
+                            self.assertEqual(timeout_run.call_args.kwargs["pass_fds"], tuple(owned))
                         elif operation in ("open-error", "conversion-error"):
                             self.assertEqual(caught.exception.errno, errno.EEXIST if operation == "open-error" else errno.ENOENT)
                         else:
@@ -573,6 +610,41 @@ else:
         reference = SUBS.build_reference(self.plan, self.expected, self.directory, ffmpeg=self.fake_ffmpeg("partial"))
         self.assertFalse(reference["ffmpeg_webvtt_capable"])
         self.assertEqual(len(reference["tracks"][0]["cues"]), 2)
+
+    def test_equal_display_intervals_require_lossless_srt_input(self):
+        cue = b"00:01.500 --> 00:02.500\nRepeat\n\n"
+        expected = {"start_ms": 1500, "end_ms": 2500, "text": "Repeat"}
+        ordinary = cue + b"00:01.500 --> 00:02.500\nSecond\n\n00:03.000 --> 00:04.000\nRepeat\n\n"
+        for mode in ("ordinary", "preserved", "collapsed"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.directory) as tmp:
+                root = Path(tmp)
+                payload = ordinary if mode == "ordinary" else cue * 2
+                SUBS.write_private_bytes(root / "source.fr.vtt", b"WEBVTT\n\n" + payload)
+
+                def copy_srt(argv, *, preserve=mode == "preserved", **kwargs):
+                    source, destination = kwargs["pass_fds"]
+                    self.assertIn("-copyts", argv)
+                    self.assertEqual(argv[argv.index("-i") - 2:argv.index("-i") + 2],
+                                     ["-f", "srt", "-i", f"/proc/self/fd/{source}"])
+                    self.assertEqual(argv[argv.index("-c:s") + 1], "copy")
+                    self.assertEqual(argv[-1], f"/proc/self/fd/{destination}")
+                    data = Path(argv[argv.index("-i") + 1]).read_bytes()
+                    self.assertEqual(SUBS.parse_srt(data), [expected, expected])
+                    result = data if preserve else data.split(b"\n\n", 1)[0] + b"\n\n"
+                    Path(argv[-1]).write_bytes(result)
+                    return subprocess.CompletedProcess(argv, 0)
+
+                with mock.patch.object(SUBS, "ffmpeg_capability", return_value=False), \
+                        mock.patch.object(SUBS.subprocess, "run", side_effect=copy_srt) as run:
+                    if mode == "collapsed":
+                        with self.assertRaisesRegex(SUBS.SubtitleError, "^FFmpeg cannot preserve repeated subtitle cues"):
+                            SUBS.build_reference(self.plan, self.expected, root)
+                    else:
+                        reference = SUBS.build_reference(self.plan, self.expected, root)
+                        wanted = ([expected, dict(expected, text="Second"), dict(expected, start_ms=3000, end_ms=4000)]
+                                  if mode == "ordinary" else [expected, expected])
+                        self.assertEqual(reference["tracks"][0]["cues"], wanted)
+                    self.assertEqual(run.call_count, int(mode != "ordinary"))
 
     def test_real_source_comparison_is_required_even_after_capability_pass(self):
         with self.assertRaisesRegex(SUBS.SubtitleError, "empty, partial or changed"):

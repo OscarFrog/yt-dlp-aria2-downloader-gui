@@ -18,7 +18,10 @@ def process_stat(path: Path) -> list[str]:
     """Decode identity fields independently of locale and arbitrary comm bytes."""
     # Linux truncates comm at a byte boundary, including inside UTF-8. Its
     # uninterpreted bytes do not make the following ASCII identity unreadable.
-    return path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
 
 
 def process_paths() -> list[Path]:
@@ -75,13 +78,15 @@ def session_alive(session: int) -> bool:
     return False
 
 
-def signal_session(session: int, number: int) -> None:
+def signal_session(session: int, number: int, *, skip_leader: bool = False) -> None:
     """The unreaped direct child pins this private SID, including subgroups."""
     try:
         paths = process_paths()
     except OSError:
         return
     for path in paths:
+        if skip_leader and path.parent.name == str(session):
+            continue
         descriptor = None
         try:
             fields = process_stat(path)
@@ -206,8 +211,20 @@ def report_capability_error(error: Exception) -> None:
     number = getattr(error, 'errno', None)
     if type(number) is not int or not 1 <= number <= 4095:
         number = 'none'
-    print('Error: required Linux process supervision capabilities are unavailable. '
-          f'cause={kind} errno={number}', file=sys.stderr)
+    stream = sys.stderr
+    if stream is None:
+        return
+    message = ('Error: required Linux process supervision capabilities are unavailable. '
+               f'cause={kind} errno={number}\n')
+    try:
+        if stream is sys.__stderr__:
+            # A buffered write to a broken pipe can turn status 69 into 120
+            # when Python retries the flush during interpreter shutdown.
+            os.write(stream.fileno(), message.encode('ascii'))
+        else:
+            stream.write(message)
+    except (OSError, ValueError):
+        return
 
 
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
@@ -238,32 +255,47 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     # ordinary waiting parent. Duplicate graceful delivery from GUI and engine
     # must not shorten the command's TERM grace period.
     signal.signal(signal.SIGCONT, force)
-    # Block only the fork/registration window. The command's new session keeps
-    # terminal/outer-group signals from racing its restoration of dispositions.
+    # The child keeps these signals blocked until its dispositions and SID
+    # are ready. The parent must remain cancellable during registration.
+    owner = os.getpid()
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-    ready_read, ready_write = os.pipe()
-    pid = os.fork()
+    try:
+        pid = os.fork()
+    except OSError as primary:
+        # A request queued during fork runs its handler on mask restoration.
+        # No child exists to reap, but cancellation keeps its usual priority.
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        except OSError:
+            primary.add_note('signal mask restoration failed after fork refusal')
+        if requested:
+            return 128 + requested
+        raise
     if pid == 0:
         try:
-            os.close(ready_read)
-            os.setsid()
             for number in (*signals, signal.SIGPIPE, signal.SIGCONT):
                 signal.signal(number, signal.SIG_DFL)
-            os.write(ready_write, b'1')
-            os.close(ready_write)
+            os.setsid()
+            if os.getppid() != owner:
+                os._exit(127)
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
             os.execvp(command[0], command)
         except OSError:
             os._exit(127)
-    os.close(ready_write)
-    os.read(ready_read, 1)
-    os.close(ready_read)
     session = pid
-    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-    deadline = time.monotonic() + seconds
+    mask_failure = None
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    except OSError as error:
+        # The command already owns resources. Start ordinary TERM/grace/KILL
+        # retirement now and report the failure only after collecting it.
+        mask_failure = error
+    deadline = time.monotonic() + (0 if mask_failure is not None else seconds)
+    starting = True
     escalation = None
     timed_out = False
     sent_count = 0
+    queued = None
     killed = False
     while True:
         # WNOWAIT pins the direct child's PID even after early leader exit.
@@ -275,7 +307,20 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             # A capability can fail after admission. Do not abandon the private
             # SID or its resources. Retry observation while retaining our child.
             leader = None
-        alive = session_alive(session)
+        handoff = False
+        if starting:
+            # The direct child is pinned across this observation. A missing
+            # SID before setsid must never be treated as an empty session.
+            if leader is not None:
+                starting = False
+            else:
+                try:
+                    fields = process_stat(Path(f'/proc/{pid}/stat'))
+                    starting = fields[3] != str(pid) and fields[0] not in ('Z', 'X')
+                except (OSError, ValueError, IndexError):
+                    pass
+            handoff = not starting and escalation is not None
+        alive = starting or session_alive(session)
         if leader is None and not alive:
             try:
                 fields = process_stat(Path(f'/proc/{pid}/stat'))
@@ -288,12 +333,16 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             _, status = os.waitpid(pid, 0)
             if requested:
                 return 128 + requested
+            if mask_failure is not None:
+                report_capability_error(mask_failure)
+                return 69
             if timed_out:
                 return 137 if killed else 124
             result = os.waitstatus_to_exitcode(status)
             return result if result >= 0 else 128 - result
         now = time.monotonic()
         delivery = None
+        skip_leader = False
         if requested and sent_count != count:
             delivery = requested
             sent_count = count
@@ -303,14 +352,31 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             timed_out = True
             delivery = signal.SIGTERM
             escalation = now + grace
+        elif handoff:
+            # Descendants may have appeared after our pre-setsid sample.
+            # Include the leader only if the direct request did not reach it.
+            delivery = requested or signal.SIGTERM
+            skip_leader = queued == delivery
         if escalation is not None and (now >= escalation or force_requested):
             delivery = signal.SIGKILL
+            skip_leader = False
         if delivery is not None:
             try:
-                signal_session(session, delivery)
-            except ProcessLookupError:
+                if starting:
+                    # Queue the request on our unreaped child only. It can
+                    # complete setsid concurrently. Keep the original grace
+                    # and check its entire SID even after an early exit.
+                    descriptor = os.pidfd_open(pid)
+                    try:
+                        signal.pidfd_send_signal(descriptor, delivery)
+                        queued = delivery
+                    finally:
+                        os.close(descriptor)
+                else:
+                    signal_session(session, delivery, skip_leader=skip_leader)
+            except OSError:
                 pass
-            if delivery == signal.SIGKILL:
+            if delivery == signal.SIGKILL and (not starting or queued == delivery):
                 killed = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.

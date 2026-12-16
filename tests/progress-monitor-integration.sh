@@ -132,16 +132,17 @@ WAITED_PROCESS_STATUS=''
 
 process_is_running() {
     local pid=$1
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     kill -0 -- "${pid}" 2>/dev/null || return 1
     if [[ -r /proc/${pid}/stat ]]; then
-        if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${process_stat##*) }
+        process_state=${stat_record[0]##*) }
         process_state=${process_state%% *}
         [[ ${process_state} != Z && ${process_state} != X ]] || return 1
         return 0
@@ -1406,6 +1407,8 @@ test_monitor_composite_and_postprocess_progress() {
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
     local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
+    local variant caption actual weighted_cases=0
+    local -a mismatches=()
     mkdir -- "${dir}"
     true &
     worker=$!
@@ -1455,6 +1458,53 @@ ESTIMATES
     printf '%s\n' 'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
+
+    # Keep one component at zero. The other can contribute at most its
+    # own size, including after size revisions and counterless completion.
+    for variant in revised finished percent native-overrun aria-overrun; do
+        caption='# Downloading item 1/2 - 100%'
+        case ${variant} in
+            revised | finished | percent)
+                expected=70
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                    'YTDLP_PROGRESS_V2|m|a|downloading|0|30|0|0|0|||' >"${dir}/log"
+                if [[ ${variant} == revised ]]; then
+                    printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|80|0|100|0|0|||' \
+                        'YTDLP_PROGRESS_V2|m|v|finished|70|70|0|0|0|||' >>"${dir}/log"
+                else
+                    printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|10|70|0|0|0|||' >>"${dir}/log"
+                    if [[ ${variant} == finished ]]; then
+                        printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|finished|0|0|0|0|0|||' >>"${dir}/log"
+                    else
+                        expected=10
+                        printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|10|0|0|0|0|100%||' >>"${dir}/log"
+                    fi
+                fi
+                ;;
+            native-overrun)
+                expected=10
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                    'YTDLP_PROGRESS_V2|m|a|downloading|0|90|0|0|0|||' \
+                    'YTDLP_PROGRESS_V2|m|v|downloading|100|10|0|0|0|||' >"${dir}/log"
+                ;;
+            aria-overrun)
+                expected=10
+                caption='# Downloading item 2/2 - 100% (aria2c)'
+                printf '%s\n' 'ARIA2_PLAN|2' '[#a 0B/90B(0%)]' '[#b 100B/10B(100%)]' >"${dir}/log"
+                ;;
+            *) test_error 'Unknown byte-weighting variant.' ;;
+        esac
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+        assert_file_has_line "${dir}/out" "${caption}" "last component update: ${variant}"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        actual=$(max_percentage "${dir}/out")
+        if [[ ${actual} != "${expected_bar}" ]]; then
+            mismatches+=("${variant}=${actual}/${expected_bar}")
+        fi
+        ((weighted_cases += 1))
+    done
+    assert_equals 5 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 
 test_monitor_display_fields() {
@@ -1640,7 +1690,51 @@ test_monitor_late_plans() {
 
 test_monitor_multistream_unicode_plan() {
     local completed_video_expected maximum_percent complete_expected
+    local dir="${TEST_ROOT}/literal-ids" worker option variant item comparison checks=0
+    local -a mismatches=()
     completed_video_expected=$(map_download_to_zenity 25)
+
+    # A stopped worker gives one final tick. A single half-complete slot out
+    # of two is 25% of the download phase, never half of an unplanned stream.
+    mkdir -- "${dir}"
+    true &
+    worker=$!
+    wait "${worker}"
+    for option in +O -O; do
+        for variant in unknown distinct units; do
+            item=1
+            case ${variant} in
+                unknown)
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|v|VO' \
+                        'YTDLP_PROGRESS_V2|m|vo|finished|0|0|0|0|0|100%||' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%||' >"${dir}/log"
+                    ;;
+                distinct)
+                    item=2
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|V|v' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%||' >"${dir}/log"
+                    ;;
+                units)
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%|2mib/s|' >"${dir}/log"
+                    ;;
+                *) test_error 'Unknown literal progress variant.' ;;
+            esac
+            timeout 4s bash "${option}" nocasematch "${MONITOR}" \
+                "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out" 2>"${dir}/err"
+            printf '%s\n# Downloading item %s/2 - 50%%\n%s\n# Download ended before the final file was confirmed.\n' \
+                "${completed_video_expected}" "${item}" "${completed_video_expected}" >"${dir}/expected"
+            comparison=0
+            cmp -- "${dir}/expected" "${dir}/out" || comparison=$?
+            ((comparison <= 1)) || test_error 'Cannot compare literal progress records.'
+            if ((comparison == 1)) || [[ -s ${dir}/err ]]; then
+                mismatches+=("${variant}:${option}")
+            fi
+            ((checks += 1))
+        done
+    done
+    assert_equals 6 "${checks}" 'all literal progress variants run with both option states'
+    ((${#mismatches[@]} == 0)) || fail "case-sensitive progress records: ${mismatches[*]}"
 
     start_scenario arte-four-streams-unicode video
     printf '%s\n' 'YTDLP_PREPARE|subtitles' >>"${LOG_FILE}"

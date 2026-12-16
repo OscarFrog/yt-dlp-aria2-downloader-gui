@@ -73,10 +73,10 @@ register_runtime_temporary() {
     esac
     exec {temporary_fd}<"${path}" || return 73
     fd_path="/proc/${BASHPID}/fd/${temporary_fd}"
-    opened_identity=$(stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
-    current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
-    owner=$(stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
-    if [[ ! ${opened_identity} =~ ^[0-9]+:[0-9]+$ ||
+    opened_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || opened_identity=''
+    current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+    owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || owner=''
+    if [[ ! ${opened_identity} =~ ^[0123456789]+:[0123456789]+$ ||
         ${opened_identity} != "${current_identity}" || ${owner} != "${EUID}" ||
         -L ${path} ]]; then
         exec {temporary_fd}>&- || true
@@ -99,7 +99,7 @@ remove_runtime_temporary() {
 
     [[ -n ${path} ]] || return 0
     if [[ -e ${path} || -L ${path} ]]; then
-        current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+        current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
         if [[ -L ${path} ||
             ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
             warning "preserving an identity-changed runtime temporary path: ${path}"
@@ -112,7 +112,7 @@ remove_runtime_temporary() {
         else
             # Agent shutdown is an external command: revalidate the pathname
             # before removal while the held descriptor prevents inode reuse.
-            current_identity=$(stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
+            current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
             if [[ -L ${path} ||
                 ${current_identity} != "${RUNTIME_TEMP_IDENTITIES[${slot}]}" ]]; then
                 warning "preserving an identity-changed runtime temporary path: ${path}"
@@ -155,10 +155,16 @@ install_runtime_staged_file() {
     local install_status=0
 
     [[ -z ${RUNTIME_TEMP_PATHS[staged]:-} ]] || return 70
+    # A reused PID can name residue from an earlier manager. Even a failed
+    # install must not register an existing entry as this transaction's file.
+    if [[ -e ${staged} || -L ${staged} ]]; then
+        error 'runtime staging path is already occupied; preserving the existing entry.'
+        return 73
+    fi
     # GNU install replaces its destination inode. Record only the completed or
     # interrupted install result, before replaying any deferred signal.
     RUNTIME_TEMP_REGISTRATION_ACTIVE=true
-    install -m 0755 -- "${candidate}" "${staged}" || install_status=$?
+    install -m 0755 -T -- "${candidate}" "${staged}" || install_status=$?
     if [[ -e ${staged} || -L ${staged} ]]; then
         register_runtime_temporary staged "${staged}" regular-file \
             || install_status=73
@@ -172,12 +178,17 @@ install_runtime_staged_file() {
     return "${install_status}"
 }
 
+# Isolate SIGPIPE so a diagnostic cannot interrupt cleanup or select a status.
+runtime_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 error() {
-    printf 'Error: %s\n' "$*" >&2
+    runtime_stderr "Error: $*"
 }
 
 warning() {
-    printf 'Warning: %s\n' "$*" >&2
+    runtime_stderr "Warning: $*"
 }
 
 validate_bounded_uint() {
@@ -228,7 +239,8 @@ validate_runtime_path_chain() {
     local mode_value=0
     local -a components=()
 
-    root_owner=$(stat -c '%u' -- / 2>/dev/null) || return 73
+    root_owner=$(LC_ALL=C stat -c '%u' -- / 2>/dev/null) || return 73
+    [[ ${root_owner} =~ ^[0123456789]{1,10}$ ]] || return 73
     logical_path=$(realpath -ms -- "${path}" 2>/dev/null) || return 1
     physical_path=$(realpath -m -- "${path}" 2>/dev/null) || return 1
     if [[ ${logical_path} != "${path}" || ${physical_path} != "${path}" ]]; then
@@ -236,7 +248,7 @@ validate_runtime_path_chain() {
         return 73
     fi
 
-    IFS=/ read -r -a components <<<"${path#/}"
+    IFS=/ read -r -a components <<<"${path#/}" || return 73
     for component in "${components[@]}"; do
         [[ -n ${component} ]] || continue
         current_path+="/${component}"
@@ -245,13 +257,13 @@ validate_runtime_path_chain() {
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
-        owner=$(stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
-        mode=$(stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
+        owner=$(LC_ALL=C stat -c '%u' -- "${current_path}" 2>/dev/null) || return 73
+        mode=$(LC_ALL=C stat -c '%a' -- "${current_path}" 2>/dev/null) || return 73
         if [[ ${owner} != "${root_owner}" && ${owner} != "${EUID}" ]]; then
             error "managed-runtime path component has an unexpected owner: ${current_path}"
             return 73
         fi
-        if [[ ! ${mode} =~ ^[0-7]{3,4}$ ]]; then
+        if [[ ! ${mode} =~ ^[01234567]{3,4}$ ]]; then
             error "unable to validate managed-runtime path permissions: ${current_path}"
             return 73
         fi
@@ -271,10 +283,13 @@ canonicalize_runtime_data_home() {
     local output_variable=$2
     local physical_path=''
 
-    physical_path=$(realpath -m -- "${candidate}" 2>/dev/null) || {
+    # Keep any trailing LF introduced by a symlink until the safety check.
+    if ! physical_path=$(realpath -m -- "${candidate}" 2>/dev/null && printf '.') \
+        || [[ ${physical_path} != *$'\n.' ]]; then
         error 'unable to resolve XDG_DATA_HOME.'
         return 73
-    }
+    fi
+    physical_path=${physical_path%$'\n.'}
     if [[ ${physical_path} != /* || ${physical_path} == / ||
         ${physical_path} == *$'\n'* || ${physical_path} == *$'\r'* ]]; then
         error 'XDG_DATA_HOME did not resolve to a safe absolute non-root path.'
@@ -304,7 +319,7 @@ ensure_private_directory() {
         error "managed-runtime path became unsafe: ${path}"
         return 73
     fi
-    owner=$(stat -c '%u' -- "${path}" 2>/dev/null) || {
+    owner=$(LC_ALL=C stat -c '%u' -- "${path}" 2>/dev/null) || {
         error "unable to inspect managed-runtime directory ownership: ${path}"
         return 73
     }
@@ -432,14 +447,15 @@ runtime_lock_identity_is_safe() {
     local path_identity=''
 
     [[ -n ${LOCK_FD} && -f ${fd_path} ]] || return 1
-    fd_owner=$(stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_mode=$(stat -Lc '%a' -- "${fd_path}" 2>/dev/null) || return 1
-    fd_identity=$(stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_owner=$(LC_ALL=C stat -Lc '%u' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_mode=$(LC_ALL=C stat -Lc '%a' -- "${fd_path}" 2>/dev/null) || return 1
+    fd_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${fd_path}" 2>/dev/null) || return 1
+    [[ ${fd_identity} =~ ^[0123456789]+:[0123456789]+$ ]] || return 1
     [[ ${fd_owner} == "${EUID}" ]] || return 1
     [[ ${require_mode} != true || ${fd_mode} == 600 ]] || return 1
 
     [[ ! -L ${LOCK_FILE} && -f ${LOCK_FILE} ]] || return 1
-    path_identity=$(stat -Lc '%d:%i' -- "${LOCK_FILE}" 2>/dev/null) || return 1
+    path_identity=$(LC_ALL=C stat -Lc '%d:%i' -- "${LOCK_FILE}" 2>/dev/null) || return 1
     [[ ${path_identity} == "${fd_identity}" ]]
 }
 
@@ -507,7 +523,7 @@ run_timed_in_dir() (
         exec {LOCK_FD}>&- || return 1
     fi
     cd -- "${directory}" || return 1
-    exec python3 "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
 )
 
@@ -529,7 +545,7 @@ run_timed() (
     if [[ -n ${LOCK_FD:-} ]]; then
         exec {LOCK_FD}>&- || return 1
     fi
-    exec python3 "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
 )
 
@@ -593,10 +609,9 @@ print_probe_diagnostic() {
 
     [[ -n ${diagnostic} ]] || return 0
     if ((${#diagnostic} > RUNTIME_DIAGNOSTIC_MAX_CHARS)); then
-        printf '%s\n[diagnostic truncated]\n' \
-            "${diagnostic:0:RUNTIME_DIAGNOSTIC_MAX_CHARS}" >&2
+        runtime_stderr "${diagnostic:0:RUNTIME_DIAGNOSTIC_MAX_CHARS}" '[diagnostic truncated]'
     else
-        printf '%s\n' "${diagnostic}" >&2
+        runtime_stderr "${diagnostic}"
     fi
 }
 
@@ -604,6 +619,7 @@ run_ytdlp_probe() {
     local candidate=$1
     local probe_output=''
     local probe_status=0
+    local write_status=0
     shift
 
     if LC_ALL=C YTDLP_NO_PLUGINS=1 \
@@ -618,8 +634,9 @@ run_ytdlp_probe() {
     else
         probe_status=$?
     fi
-    printf '%s' "${probe_output}"
-    return "${probe_status}"
+    printf '%s' "${probe_output}" || write_status=$?
+    ((probe_status == 0)) || return "${probe_status}"
+    return "${write_status}"
 }
 
 component_path() {
@@ -720,6 +737,12 @@ publish_activation_previous() {
             return $?
         fi
     done
+    # Recovery can run long after the previous link was inspected. Never
+    # remove a regular file that now occupies the reserved link name.
+    if [[ ! -L ${root}/previous ]]; then
+        [[ ! -e ${root}/previous ]] || return 1
+        return 0
+    fi
     rm -f -- "${root}/previous"
 }
 
@@ -730,15 +753,18 @@ write_activation_journal() {
     local new_target=$4
     local journal="${root}/.activation-journal"
     local temporary="${root}/.activation-journal.$$.new"
+    local old_key=old previous_key=previous
 
     [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
     [[ -z ${previous_target} ]] || runtime_target_is_safe "${previous_target}" || return 1
     runtime_target_is_safe "${new_target}" || return 1
 
-    [[ -n ${old_target} ]] || old_target='-'
-    [[ -n ${previous_target} ]] || previous_target='-'
-    if ! printf 'old=%s\nprevious=%s\nnew=%s\n' \
-        "${old_target}" "${previous_target}" "${new_target}" >"${temporary}"; then
+    # Keep the existing missing-link marker. A damaged link can itself
+    # point to a literal dash, so distinguish it before recording absence.
+    [[ ${old_target} != '-' ]] || old_key=old-literal
+    [[ ${previous_target} != '-' ]] || previous_key=previous-literal
+    if ! printf '%s=%s\n%s=%s\nnew=%s\n' \
+        "${old_key}" "${old_target:--}" "${previous_key}" "${previous_target:--}" "${new_target}" >"${temporary}"; then
         rm -f -- "${temporary}" || true
         return 1
     fi
@@ -756,8 +782,7 @@ recover_activation_transaction() {
     local old_target=''
     local previous_before=''
     local new_target=''
-    local key=''
-    local value=''
+    local record=''
     local seen_old=false
     local seen_previous=false
     local seen_new=false
@@ -772,21 +797,24 @@ recover_activation_transaction() {
         return 1
     fi
 
-    while IFS='=' read -r key value || [[ -n ${key}${value} ]]; do
-        case ${key} in
-            old)
+    # Split once. IFS field splitting can drop a trailing '=' from a name.
+    while IFS= read -r record || [[ -n ${record} ]]; do
+        case ${record} in
+            old=* | old-literal=-)
                 [[ ${seen_old} == false ]] || return 1
-                old_target=${value}
+                old_target=${record#*=}
+                [[ ${record} != old=- ]] || old_target=''
                 seen_old=true
                 ;;
-            previous)
+            previous=* | previous-literal=-)
                 [[ ${seen_previous} == false ]] || return 1
-                previous_before=${value}
+                previous_before=${record#*=}
+                [[ ${record} != previous=- ]] || previous_before=''
                 seen_previous=true
                 ;;
-            new)
+            new=*)
                 [[ ${seen_new} == false ]] || return 1
-                new_target=${value}
+                new_target=${record#*=}
                 seen_new=true
                 ;;
             *) return 1 ;;
@@ -797,8 +825,6 @@ recover_activation_transaction() {
         error "incomplete runtime activation journal: ${journal}"
         return 1
     }
-    [[ ${old_target} != '-' ]] || old_target=''
-    [[ ${previous_before} != '-' ]] || previous_before=''
     [[ -z ${old_target} ]] || runtime_target_is_safe "${old_target}" || return 1
     [[ -z ${previous_before} ]] || runtime_target_is_safe "${previous_before}" || return 1
     runtime_target_is_safe "${new_target}" || return 1
@@ -820,6 +846,12 @@ recover_activation_transaction() {
 }
 
 recover_all_activation_transactions() {
+    # A replay can change rollback ownership. Defer retirement even when
+    # recovery succeeds and the current link itself has not changed.
+    if [[ -n ${1:-} && (-e ${YTDLP_ROOT}/.activation-journal || -L ${YTDLP_ROOT}/.activation-journal ||
+        -e ${DENO_ROOT}/.activation-journal || -L ${DENO_ROOT}/.activation-journal) ]]; then
+        printf -v "$1" '%s' false || return 1
+    fi
     recover_activation_transaction "${YTDLP_ROOT}" || return 1
     recover_activation_transaction "${DENO_ROOT}" || return 1
     return 0
@@ -856,6 +888,12 @@ is_valid_ytdlp_version() {
     [[ ${1:-} =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}([.][0-9]{6})?$ ]]
 }
 
+is_valid_deno_version() {
+    local LC_ALL=C
+    [[ ${1:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Status 0 means older, 1 means equal or newer, and 2 means indeterminate.
 version_is_older() {
     local candidate=$1
     local current=$2
@@ -866,8 +904,8 @@ version_is_older() {
     local -a candidate_components=()
     local -a current_components=()
 
-    IFS=. read -r -a candidate_components <<<"${candidate}"
-    IFS=. read -r -a current_components <<<"${current}"
+    IFS=. read -r -a candidate_components <<<"${candidate}" || return 2
+    IFS=. read -r -a current_components <<<"${current}" || return 2
     ((${#candidate_components[@]} == ${#current_components[@]})) || return 2
 
     for ((index = 0; index < ${#candidate_components[@]}; index++)); do
@@ -895,10 +933,13 @@ version_is_older() {
 }
 
 validate_ytdlp() {
+    local LC_ALL=C
     local candidate=$1
     local help=''
     local impersonation=''
-    local option
+    local option line
+    local column=-1
+    local -A available=()
     local version_output=''
 
     VALIDATED_YTDLP_VERSION=''
@@ -927,9 +968,22 @@ validate_ytdlp() {
         return 1
     fi
 
-    # This is the complete option contract used by download-video.sh. Managed
-    # runtimes are attested only after this profile succeeds, so the engine does
-    # not need to start the same executable a second time merely to inspect it.
+    # Only the leftmost option column declares switches. Wrapped examples
+    # can begin with an exact option name much farther to the right.
+    while IFS= read -r line; do
+        if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
+                column=${#BASH_REMATCH[1]}
+                available=()
+            fi
+            if ((${#BASH_REMATCH[1]} == column)); then
+                available[${BASH_REMATCH[3]}]=1
+            fi
+        fi
+    done <<<"${help}" || return 1
+
+    # A managed pair is shared by every profile. Include the fragment
+    # refusal and private subtitle stages without a second executable probe.
     for option in \
         --batch-file \
         --break-match-filters \
@@ -972,10 +1026,21 @@ validate_ytdlp() {
         --retries \
         --retry-sleep \
         --skip-download \
-        --socket-timeout; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${option}([=[:space:]]|$)" \
-            <<<"${help}"; then
+        --socket-timeout \
+        --abort-on-unavailable-fragments \
+        --audio-multistreams \
+        --write-subs \
+        --no-write-subs \
+        --no-write-auto-subs \
+        --keep-fragments \
+        --sub-format \
+        --sub-langs \
+        --convert-subs \
+        --postprocessor-args \
+        --no-embed-metadata \
+        --no-embed-subs \
+        --keep-video; do
+        if [[ -z ${available[${option}]+present} ]]; then
             error "yt-dlp runtime validation failed: required option is absent: ${option}"
             return 1
         fi
@@ -1296,8 +1361,7 @@ latest_deno_version() {
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    local LC_ALL=C
-    if [[ ! ${resolved_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! is_valid_deno_version "${resolved_version}"; then
         error 'Deno latest-release lookup returned an invalid stable tag URL.'
         return 1
     fi
@@ -1305,9 +1369,25 @@ latest_deno_version() {
     return 0
 }
 
+# The two fixed asset names use only ASCII letters, digits, dots, - and _.
+# Match dots literally. A second entry makes even identical sums ambiguous.
+select_runtime_checksum() {
+    local manifest=$1 asset=$2 output_variable=$3
+    local entry=''
+
+    entry=$(LC_ALL=C grep -I -m 2 -Ex -- \
+        "[[:xdigit:]]{64}[[:blank:]]+\\*?${asset//./[.]}" "${manifest}") || return 1
+    [[ -n ${entry} && ${entry} != *$'\n'* ]] || return 1
+    printf -v "${output_variable}" '%s' "${entry}"
+}
+
 cleanup_ytdlp_bootstrap_work() {
-    remove_runtime_temporary gpg || true
-    remove_runtime_temporary work || true
+    local cleanup_status=0
+
+    # Both slots return 0 or 1. Always release the second after a failure.
+    remove_runtime_temporary gpg || cleanup_status=1
+    remove_runtime_temporary work || cleanup_status=1
+    return "${cleanup_status}"
 }
 
 bootstrap_ytdlp_version() {
@@ -1362,7 +1442,7 @@ bootstrap_ytdlp_version() {
     if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
-        printf '%s\n' "${gpg_output}" >&2
+        runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1370,16 +1450,13 @@ bootstrap_ytdlp_version() {
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
-        printf '%s\n' "${gpg_output}" >&2
+        runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
 
-    sums_line=$(grep -E \
-        "^[[:xdigit:]]{64}[[:space:]]+\\*?${YTDLP_ASSET}$" \
-        "${work}/SHA2-256SUMS" || true)
-    if [[ -z ${sums_line} ]]; then
-        error "yt-dlp bootstrap failed: SHA-256 manifest has no entry for ${YTDLP_ASSET}."
+    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line; then
+        error 'yt-dlp bootstrap failed: cannot select a unique checksum entry.'
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1388,7 +1465,7 @@ bootstrap_ytdlp_version() {
         return 1
     fi
     if ! run_timed_in_dir "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" "${work}" \
-        sha256sum --check CHECKSUM >&2; then
+        sha256sum --check CHECKSUM >/dev/null; then
         error "yt-dlp bootstrap failed: SHA-256 verification failed for ${YTDLP_ASSET}."
         cleanup_ytdlp_bootstrap_work
         return 1
@@ -1403,7 +1480,10 @@ bootstrap_ytdlp_version() {
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    cleanup_ytdlp_bootstrap_work
+    if ! cleanup_ytdlp_bootstrap_work; then
+        error 'yt-dlp installation completed but temporary cleanup failed.'
+        return 1
+    fi
     return 0
 }
 
@@ -1420,7 +1500,7 @@ bootstrap_deno_version() {
     local checksum_line=''
     local base_url=''
 
-    [[ ${version} =~ ^[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || return 1
+    is_valid_deno_version "${version}" || return 1
     if reuse_installed_deno_version "${version}"; then
         return 0
     fi
@@ -1442,11 +1522,8 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    checksum_line=$(grep -E \
-        "^[[:xdigit:]]{64}[[:space:]]+\\*?${DENO_ASSET}$" \
-        "${work}/${checksum_file}" || true)
-    if [[ -z ${checksum_line} ]]; then
-        error 'Deno bootstrap failed: release checksum entry is missing or malformed.'
+    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line; then
+        error 'Deno bootstrap failed: cannot select a unique checksum entry.'
         remove_runtime_temporary work || true
         return 1
     fi
@@ -1476,7 +1553,10 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    remove_runtime_temporary work || return 1
+    if ! remove_runtime_temporary work; then
+        error 'Deno installation completed but temporary cleanup failed.'
+        return 1
+    fi
     return 0
 }
 
@@ -1498,10 +1578,13 @@ update_ytdlp() {
     is_valid_ytdlp_version "${current_version}" || return 1
     latest_ytdlp_version latest_version || return 1
     [[ ${current_version} != "${latest_version}" ]] || return 0
-    if [[ ${current_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]] \
-        && version_is_older "${latest_version}" "${current_version}"; then
-        warning "refusing to downgrade the active ${YTDLP_CHANNEL} yt-dlp runtime from ${current_version} to ${latest_version}."
-        return 0
+    if [[ ${current_version} =~ ${YTDLP_CHANNEL_VERSION_PATTERN} ]]; then
+        if version_is_older "${latest_version}" "${current_version}"; then
+            warning "refusing to downgrade the active ${YTDLP_CHANNEL} yt-dlp runtime from ${current_version} to ${latest_version}."
+            return 0
+        elif (($? != 1)); then
+            return 1
+        fi
     fi
     bootstrap_ytdlp_version "${latest_version}"
 }
@@ -1518,6 +1601,8 @@ update_deno() {
     if version_is_older "${latest_version}" "${current_version}"; then
         warning "refusing to downgrade the active Deno runtime from ${current_version} to ${latest_version}."
         return 0
+    elif (($? != 1)); then
+        return 1
     fi
     bootstrap_deno_version "${latest_version}"
 }
@@ -1533,11 +1618,13 @@ validate_installed_runtime() {
     case ${component} in
         yt-dlp)
             [[ ${candidate} == "${YTDLP_ROOT}/${expected_version}/${YTDLP_ASSET}" ]] || return 1
+            is_valid_ytdlp_version "${expected_version}" || return 1
             validate_ytdlp "${candidate}" || return 1
             [[ ${VALIDATED_YTDLP_VERSION} == "${expected_version}" ]] || return 1
             ;;
         deno)
             [[ ${candidate} == "${DENO_ROOT}/${expected_version}/deno" ]] || return 1
+            is_valid_deno_version "${expected_version}" || return 1
             validate_deno "${candidate}" || return 1
             [[ ${VALIDATED_DENO_VERSION} == "${expected_version}" ]] || return 1
             ;;
@@ -1546,7 +1633,7 @@ validate_installed_runtime() {
 }
 
 ensure_runtime() {
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes "$@"
 }
 
 validate_active_runtimes() {
@@ -1603,12 +1690,14 @@ rollback_component() {
         error "unable to activate a verified previous ${component} runtime."
         return 1
     }
-    printf 'Rolled back %s to %s.\n' "${component}" "${previous_target}" >&2
+    # Recovery can leave current and previous pointing to the same version.
+    runtime_stderr "${component} rollback target is active: ${previous_target}."
     return 0
 }
 
 recover_invalid_active_runtime() {
     local component=$1
+    local update_permission=${2:-}
     local active=''
 
     if active=$(component_path "${component}"); then
@@ -1619,6 +1708,11 @@ recover_invalid_active_runtime() {
         esac
     fi
 
+    # A probe can fail after initial admission. Revoke the caller's update
+    # or retention permission even when recovery reuses the same path.
+    if [[ -n ${update_permission} ]]; then
+        printf -v "${update_permission}" '%s' false || return 1
+    fi
     warning "the active ${component} runtime is invalid; attempting rollback."
     if rollback_component "${component}"; then
         return 0
@@ -1640,12 +1734,14 @@ recover_invalid_active_runtime() {
 }
 
 recover_invalid_active_runtimes() {
-    recover_invalid_active_runtime yt-dlp || {
-        error 'the active yt-dlp runtime is invalid and rollback failed.'
+    # Update supplies independent flags. Ensure can revoke a shared flag.
+    # Recovery can fail during cleanup after activating a verified runtime.
+    recover_invalid_active_runtime yt-dlp "${1:-}" || {
+        error 'could not complete yt-dlp runtime recovery.'
         return 1
     }
-    recover_invalid_active_runtime deno || {
-        error 'the active Deno runtime is invalid and rollback failed.'
+    recover_invalid_active_runtime deno "${2:-}" || {
+        error 'could not complete Deno runtime recovery.'
         return 1
     }
 }
@@ -1675,15 +1771,224 @@ acquire_runtime_lock_or_use_active() {
     return "${lock_status}"
 }
 
+# Only an already validated pair under the manager's update lock can earn
+# receipts. A previous boot with the same current links excludes readers
+# still holding other attested paths on this local host. Never probe orphans.
+maintain_runtime_versions() {
+    local action=$1
+
+    [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" &&
+        ${VALIDATED_YTDLP_PATH} == "${YTDLP_ROOT}/${VALIDATED_YTDLP_VERSION}/${YTDLP_ASSET}" &&
+        ${VALIDATED_DENO_PATH} == "${DENO_ROOT}/${VALIDATED_DENO_VERSION}/deno" ]] || return 0
+    # shellcheck disable=SC2310 # Lock inspection is an explicit predicate.
+    runtime_lock_identity_is_safe true || return 0
+    if ! run_child python3 -I -B - "${action}" "${RUNTIME_ROOT}" "${BASHPID}" "${LOCK_FD}" \
+        "${VALIDATED_YTDLP_VERSION}" "${VALIDATED_DENO_VERSION}" >/dev/null 2>&1 <<'PY_RUNTIME_RETENTION'
+import errno
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from contextlib import ExitStack
+
+ATTR = "user.yt-dlp-aria2-downloader.runtime-v1"
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+action, path, owner, lock_fd, yt_version, deno_version = sys.argv[1:]
+try:
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+except (OSError, UnicodeError):
+    sys.exit(0)
+if (not re.fullmatch(UUID, boot) or not re.fullmatch("[0-9a-f]{32}", machine)
+        or machine == "0" * 32 or boot.replace("-", "") == "0" * 32):
+    sys.exit(0)
+components = {
+    "yt-dlp": (yt_version, "yt-dlp_linux", r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]{6})?"),
+    "deno": (deno_version, "deno", r"[0-9]+\.[0-9]+\.[0-9]+"),
+}
+
+
+def digest(*fields):
+    return hashlib.sha256(ascii(fields).encode("ascii")).hexdigest()
+
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        return next(line.split()[1] for line in info if line.startswith(b"mnt_id:"))
+
+
+def directory(stack, name, parent=None):
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError
+    if parent is not None and mount_id(fd) != mount:
+        raise ValueError
+    return fd
+
+
+def identity(info):
+    # Device numbers can change across boots. Check the live mount and
+    # device separately, including samestat immediately before removal.
+    return (info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+            info.st_nlink, info.st_size, info.st_ctime_ns)
+
+
+def link(fd, name, pattern):
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    target = os.readlink(name, dir_fd=fd)
+    if info.st_uid != os.geteuid() or info.st_nlink != 1 or not re.fullmatch(pattern, target):
+        raise ValueError
+    return target, digest(target, identity(info))
+
+
+def protected():
+    # The helper closes its copy of the lock. Check the original manager's
+    # still-open descriptor against the named inode before each mutation.
+    lock = os.stat("update.lock", dir_fd=root, follow_symlinks=False)
+    if (str(os.getppid()) != owner or lock.st_mode != (stat.S_IFREG | 0o600)
+            or lock.st_uid != os.geteuid() or lock.st_nlink != 1
+            or not os.path.samestat(lock, os.stat(f"/proc/{owner}/fd/{lock_fd}"))
+            or not os.path.samestat(os.fstat(root), os.stat(path, follow_symlinks=False))):
+        raise ValueError
+    result = {}
+    for component, fd in roots.items():
+        version, _, pattern = components[component]
+        if not os.path.samestat(os.fstat(fd), os.stat(component, dir_fd=root, follow_symlinks=False)):
+            raise ValueError
+        try:
+            os.stat(".activation-journal", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError
+        current = link(fd, "current", pattern)
+        if current[0] != version:
+            raise ValueError
+        try:
+            previous = link(fd, "previous", pattern)
+        except FileNotFoundError:
+            previous = ("", "")
+        result[component] = current, previous
+    return result
+
+
+def inspect_version(fd, binary):
+    with os.scandir(fd) as entries:
+        if getattr(next(entries, None), "name", None) != binary or next(entries, None) is not None:
+            raise ValueError
+    item = os.open(binary, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        info = os.fstat(item)
+        if (mount_id(item) != mount or info.st_mode != (stat.S_IFREG | 0o755)
+                or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_size == 0):
+            raise ValueError
+    finally:
+        os.close(item)
+    # Writing a directory xattr changes its ctime, but not its mtime.
+    folder = os.fstat(fd)
+    return folder.st_ino, folder.st_mtime_ns, identity(info)
+
+
+def receipt(fd, component, name, evidence, current_hash=None):
+    def encode(epoch, link_hash):
+        seal = digest(ATTR, machine, path, component, name, epoch, link_hash, evidence)
+        return f"{epoch}:{link_hash}:{seal}".encode("ascii")
+
+    prior = None
+    try:
+        prior = os.getxattr(fd, ATTR)
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
+            sys.exit(0)
+        if error.errno != errno.ENODATA:
+            raise
+    old_boot = None
+    if prior is not None:
+        text = prior.decode("ascii")
+        if not re.fullmatch(fr"{UUID}:[0-9a-f]{{64}}:[0-9a-f]{{64}}", text):
+            raise ValueError
+        epoch, old_hash, _ = text.split(":")
+        # A repaired active binary has a new inode. Only its fresh validation
+        # authorizes a new receipt. An obsolete seal never permits collection.
+        if prior == encode(epoch, old_hash) and (current_hash is None or old_hash == current_hash):
+            old_boot = epoch
+    if current_hash is not None:
+        fresh = encode(boot, current_hash)
+        if fresh != prior:
+            if protected() != links:
+                raise ValueError
+            try:
+                os.setxattr(fd, ATTR, fresh, os.XATTR_CREATE if prior is None else os.XATTR_REPLACE)
+            except OSError as error:
+                if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES, errno.EROFS):
+                    sys.exit(0)
+                raise
+    return old_boot
+
+
+with ExitStack() as stack:
+    root = directory(stack, path)
+    mount = mount_id(root)
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        source = next(row for row in mounts if row.startswith(mount + b" "))
+    if source.split(b" - ", 1)[1].split()[0] not in {b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"tmpfs"}:
+        sys.exit(0)
+    roots = {key: directory(stack, key, root) for key in components}
+    links = protected()
+    epochs = set()
+    for key, base in roots.items():
+        active, asset, _ = components[key]
+        active_fd = directory(stack, active, base)
+        proof = inspect_version(active_fd, asset)
+        epochs.add(receipt(active_fd, key, active, proof, links[key][0][1]))
+    # Refresh the pair first. A partial write or interrupted collection must
+    # not let another invocation repeat or widen this boot's deletion window.
+    if action != "collect" or len(epochs) != 1 or None in epochs or boot in epochs:
+        sys.exit(0)
+    for key, base in roots.items():
+        active, asset, syntax = components[key]
+        with os.scandir(base) as versions:
+            for entry in versions:
+                name = entry.name
+                if name in (active, links[key][1][0]) or not re.fullmatch(syntax, name):
+                    continue
+                with ExitStack() as candidate:
+                    try:
+                        fd = directory(candidate, name, base)
+                        proof = inspect_version(fd, asset)
+                        if receipt(fd, key, name, proof) in (None, boot):
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                    if protected() != links:
+                        raise ValueError
+                    if (not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False))
+                            or inspect_version(fd, asset) != proof):
+                        continue
+                    os.unlink(asset, dir_fd=fd)
+                    if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False)):
+                        os.rmdir(name, dir_fd=base)
+PY_RUNTIME_RETENTION
+    then
+        warning 'runtime retention could not be completed safely.'
+    fi
+    return 0
+}
+
 update_runtime() {
     local lock_acquired=false
     local active='' update_ytdlp_allowed=false update_deno_allowed=false
+    local collect_allowed=true recorded_pair=''
 
     acquire_runtime_lock_or_use_active lock_acquired \
         'unable to acquire the runtime update lock safely.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions || {
+    recover_all_activation_transactions collect_allowed || {
         error 'unable to recover an interrupted runtime activation.'
         return 1
     }
@@ -1695,7 +2000,11 @@ update_runtime() {
     if active=$(component_path deno) && validate_installed_runtime deno "${active}"; then
         update_deno_allowed=true
     fi
-    ensure_runtime || return 1
+    recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1
+    if [[ ${collect_allowed} == true && ${update_ytdlp_allowed} == true && ${update_deno_allowed} == true ]]; then
+        maintain_runtime_versions collect
+        recorded_pair="${VALIDATED_YTDLP_VERSION}:${VALIDATED_DENO_VERSION}"
+    fi
 
     if [[ ${update_ytdlp_allowed} == true ]] && ! update_ytdlp; then
         warning 'yt-dlp update check failed; keeping the last verified runtime.'
@@ -1704,20 +2013,29 @@ update_runtime() {
         warning 'Deno update check failed; keeping the last verified runtime.'
     fi
 
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes || return 1
+    if [[ ${recorded_pair} != "${VALIDATED_YTDLP_VERSION}:${VALIDATED_DENO_VERSION}" ]]; then
+        maintain_runtime_versions record
+    fi
 }
 
 ensure_runtime_locked() {
     local lock_acquired=false
+    local collect_allowed=true
 
     acquire_runtime_lock_or_use_active lock_acquired \
         'unable to acquire the runtime update lock.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions || return 1
-    ensure_runtime || return 1
+    recover_all_activation_transactions collect_allowed || return 1
+    ensure_runtime collect_allowed collect_allowed || return 1
 
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes collect_allowed collect_allowed || return 1
+    if [[ ${collect_allowed} == true ]]; then
+        maintain_runtime_versions collect
+    else
+        maintain_runtime_versions record
+    fi
 }
 
 rollback_runtime_locked() {
@@ -1869,7 +2187,7 @@ prepare_runtime_storage() {
 
 print_runtime_versions() {
     require_runtime || return $?
-    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}"
+    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}" || return $?
     printf 'Deno %s\n' "${VALIDATED_DENO_VERSION}"
 }
 
@@ -1899,10 +2217,10 @@ print_engine_runtime_attestation() {
         return 69
     fi
 
-    printf 'runtime-contract=%s\n' "${ENGINE_RUNTIME_CONTRACT_VERSION}"
-    printf 'yt-dlp-path=%s\n' "${VALIDATED_YTDLP_PATH}"
-    printf 'yt-dlp-version=%s\n' "${VALIDATED_YTDLP_VERSION}"
-    printf 'deno-path=%s\n' "${VALIDATED_DENO_PATH}"
+    printf 'runtime-contract=%s\n' "${ENGINE_RUNTIME_CONTRACT_VERSION}" || return $?
+    printf 'yt-dlp-path=%s\n' "${VALIDATED_YTDLP_PATH}" || return $?
+    printf 'yt-dlp-version=%s\n' "${VALIDATED_YTDLP_VERSION}" || return $?
+    printf 'deno-path=%s\n' "${VALIDATED_DENO_PATH}" || return $?
     printf 'deno-version=%s\n' "${VALIDATED_DENO_VERSION}"
 }
 
@@ -1960,8 +2278,7 @@ dispatch_runtime_command() {
             print_runtime_versions
             ;;
         *)
-            printf 'Usage: %s {require|ensure|update|prepare update|prepare require|path yt-dlp|path deno|rollback yt-dlp|rollback deno|versions}\n' \
-                "${0##*/}" >&2
+            runtime_stderr "Usage: ${0##*/} {require|ensure|update|prepare update|prepare require|path yt-dlp|path deno|rollback yt-dlp|rollback deno|versions}"
             exit 2
             ;;
     esac

@@ -67,6 +67,10 @@ case \${operation} in
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--help' >>"\${MOCK_RUNTIME_PROBE_LOG}"
     printf '%s\\n' \\
+        '--abort-on-unavailable-fragments' '--audio-multistreams' '--write-subs' \\
+        '--no-write-subs' '--no-write-auto-subs' '--keep-fragments' \\
+        '--sub-format' '--sub-langs' '--convert-subs' '--postprocessor-args' \\
+        '--no-embed-metadata' '--no-embed-subs' '--keep-video' \\
         '--audio-format FORMAT' \\
         '--audio-quality QUALITY' \\
         '--batch-file FILE' \\
@@ -461,16 +465,83 @@ exit 7
                         if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
     partial_case = root/'partial-install'
     partial_case.mkdir(mode=0o700)
+    occupied = partial_case/'.occupied.new'
+    occupied.write_bytes(b'old staged file\n')
+    directory = partial_case/'.directory.new'
+    directory.mkdir()
+    dangling = partial_case/'.dangling.new'
+    dangling.symlink_to('absent')
+    identities = [path.lstat() for path in (occupied, directory, dangling)]
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT
+# Compare real values first. A successful stat with missing or malformed
+# output must never make two unverified identities look equal.
+export LC_ALL=C.UTF-8
+probe_fault=none
+stat() {
+    [[ ${LC_ALL} == C ]] || return 90
+    case "${probe_fault}:${2}" in
+        owner:%u|empty:%d:%i|malformed:%d:%i)
+            printf '%s\n' "${probe_fault}" >>"${RUNTIME_ROOT}/hits" || exit 91
+            if [[ ${probe_fault} == malformed ]]; then
+                printf '12,3:45\n'
+            fi
+            return 0
+            ;;
+    esac
+    command stat "$@"
+}
+LOCK_FILE="${RUNTIME_ROOT}/update.lock"
+RUNTIME_LOCK_WAIT_SECONDS=1
+ensure_private_directory "${RUNTIME_ROOT}/probes" || exit 92
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 99
+# A failed split must not authorize an unchecked directory chain.
+split_calls=0
+read() {
+    [[ $# == 3 && $1 == -r && $2 == -a && $3 == components &&
+        ${IFS} == / ]] || exit 100
+    ((split_calls += 1))
+    return 1
+}
+status=0
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || status=$?
+[[ ${split_calls} == 1 && ${status} == 73 ]] || exit 101
+unset -f read
+validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || exit 102
+acquire_runtime_lock || exit 93
+for probe_fault in owner empty malformed; do
+    : >"${RUNTIME_ROOT}/hits" || exit 94
+    status=0
+    if [[ ${probe_fault} == owner ]]; then
+        validate_runtime_path_chain "${RUNTIME_ROOT}/probes" || status=$?
+        [[ ${status} == 73 ]] || exit 95
+    else
+        runtime_lock_identity_is_safe true || status=$?
+        [[ ${status} == 1 ]] || exit 96
+    fi
+    [[ -s ${RUNTIME_ROOT}/hits && ${LC_ALL} == C.UTF-8 ]] || exit 97
+done
+probe_fault=none
+runtime_lock_identity_is_safe true || exit 98
+release_runtime_lock
 install_calls=0
 install() {
     ((install_calls += 1))
-    command install "$@" || return $?
+    # Only a completed copy may trigger the simulated partial-install error.
+    command install "$@" || exit 86
+    [[ -f ${!#} && ! -L ${!#} ]] || exit 87
+    cmp -s -- "${RUNTIME_ROOT}/candidate" "${!#}" || exit 88
     ((install_calls != 1))
 }
-printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate"
+printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate" || exit 80
+for entry in .occupied.new .directory.new .dangling.new; do
+    status=0
+    install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
+        "${RUNTIME_ROOT}/${entry}" || status=$?
+    [[ ${status} == 73 && ${install_calls} == 0 &&
+        -z ${RUNTIME_TEMP_PATHS[staged]:-} ]] || exit 85
+done
 status=0
 install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.first.new" || status=$?
@@ -479,11 +550,20 @@ install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
 install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
     "${RUNTIME_ROOT}/.second.new" || exit 82
 remove_runtime_temporary staged || exit 83
-[[ ! -e ${RUNTIME_ROOT}/.second.new ]] || exit 84
+[[ ! -e ${RUNTIME_ROOT}/.second.new && ${install_calls} == 2 ]] || exit 84
+printf 'staging cleanup complete\n' || exit 100
 '''
-    completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case)],
+    completed = subprocess.run(['bash','-c',partial_install,'bash',str(source),str(partial_case.resolve(strict=True))],
                                capture_output=True,text=True,timeout=5)
-    assert completed.returncode == 0, ('partial install cleanup',completed.returncode,completed.stderr)
+    if completed.returncode:
+        raise AssertionError(('staging admission and cleanup',completed.returncode,completed.stderr))
+    if completed.stdout != 'staging cleanup complete\n':
+        raise AssertionError('missing or invalid final staging cleanup marker')
+    for path, before in zip((occupied, directory, dangling), identities, strict=True):
+        if not os.path.samestat(before, path.lstat()):
+            raise AssertionError('staging entry was replaced')
+    if occupied.read_bytes() != b'old staged file\n' or list(directory.iterdir()) or os.readlink(dangling) != 'absent':
+        raise AssertionError('staging collision changed an existing entry')
     print(f'{len(cases)} runtime temporary-lifecycle cases and partial-install cleanup passed')
 finally:
     shutil.rmtree(root)

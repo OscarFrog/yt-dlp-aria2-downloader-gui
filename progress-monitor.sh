@@ -12,21 +12,28 @@ cleanup() {
     exec 3<&- 2>/dev/null || true
 }
 
+# A failed startup diagnostic must not trigger the progress reader's PIPE
+# handler in the parent or replace the selected error under errexit.
+monitor_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 usage() {
-    printf 'Usage: %s LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR\n' "${0##*/}" >&2
+    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR"
 }
 
 process_is_running() {
     local pid=$1
-    local process_stat=''
+    local -a stat_record=()
     local process_state=''
 
     kill -0 -- "${pid}" 2>/dev/null || return 1
     if [[ -r /proc/${pid}/stat ]]; then
-        if ! { IFS= read -r process_stat <"/proc/${pid}/stat"; } 2>/dev/null; then
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        process_state=${process_stat##*) }
+        process_state=${stat_record[0]##*) }
         process_state=${process_state%% *}
         [[ ${process_state} != Z && ${process_state} != X ]] || return 1
         return 0
@@ -447,7 +454,7 @@ calculate_download_percent() {
     local block=1000000000000000000
     local -a keys=()
     local all_totals_known=true
-    local value
+    local value received
 
     if ((item_count <= 0)); then
         item_count=${seen_items}
@@ -470,7 +477,13 @@ calculate_download_percent() {
             continue
         fi
         sum_total=$((sum_total + value))
-        received_x100=$((received_x100 + 100 * ${ITEM_DOWNLOADED[${key}]:-0}))
+        # A revised size or a counter overrun must not contribute bytes
+        # belonging to another component. Keep the raw high-water mark.
+        received=${ITEM_DOWNLOADED[${key}]:-0}
+        if ((received > value)); then
+            received=${value}
+        fi
+        received_x100=$((received_x100 + 100 * received))
         if ((sum_total >= block)); then
             sum_total=$((sum_total - block))
             ((total_blocks += 1))
@@ -648,6 +661,11 @@ handle_v2_progress() {
     fi
     if [[ ${status} == finished ]]; then
         percent=100
+        # A final hook may omit both byte totals. A displayed percentage
+        # alone does not establish completion of a component.
+        if ((total == 0)); then
+            total=${ITEM_TOTAL[${key}]:-0}
+        fi
         if ((total > 0)); then
             downloaded=${total}
         fi
@@ -913,22 +931,46 @@ process_line() {
     esac
 }
 
+# Preserve the record delimiter so a newline cannot select a sibling path.
+resolve_progress_path() {
+    (($# == 2)) || return 2
+    local canonical=''
+    canonical=$(realpath -e -- "$2" 2>/dev/null && printf '.') || return 1
+    [[ ${canonical} == /*$'\n.' ]] || return 1
+    canonical=${canonical%$'\n.'}
+    [[ ${canonical} != *$'\n'* && ${canonical} != *$'\r'* ]] || return 1
+    printf -v "$1" '%s' "${canonical}"
+}
+
 result_file_confirms_output() {
+    local LC_ALL=C
     local candidate=''
     local final_path=''
     local resolved_path=''
+    local record_size=''
+    local bytes=0
 
+    # Bash read discards NUL. Count the bytes and actual LF delimiters so
+    # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
-    while IFS= read -r candidate || [[ -n ${candidate} ]]; do
+    record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
+    while IFS= read -r candidate; do
+        bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${RESULT_FILE}"
+    done <"${RESULT_FILE}" || return 1
+    if [[ -n ${candidate} ]]; then
+        bytes=$((bytes + ${#candidate}))
+        final_path=${candidate}
+    fi
+    test "${bytes}" = "${record_size}" || return 1
 
-    [[ -n ${final_path} ]] || return 1
-    resolved_path=$(realpath -e -- "${final_path}" 2>/dev/null) || return 1
-    [[ -f ${resolved_path} ]] || return 1
-    [[ ${OUTPUT_DIR} == / || ${resolved_path} == "${OUTPUT_DIR}"/* ]]
+    [[ -n ${final_path} && ! -L ${final_path} ]] || return 1
+    # shellcheck disable=SC2310 # A malformed record cannot justify completion.
+    resolve_progress_path resolved_path "${final_path}" || return 1
+    [[ -f ${resolved_path} && ! -L ${resolved_path} ]] || return 1
+    [[ ${OUTPUT_DIR} == / ]] || test "${resolved_path:0:${#OUTPUT_DIR}+1}" = "${OUTPUT_DIR}/"
 }
 
 render_tick() {
@@ -1051,25 +1093,26 @@ initialize_progress_inputs() {
     profile=$4
     output_dir=$5
 
-    if ! output_dir=$(realpath -e -- "${output_dir}" 2>/dev/null) \
+    # shellcheck disable=SC2310 # Each resolution failure rejects the supplied directory.
+    if ! resolve_progress_path output_dir "${output_dir}" \
         || [[ ! -d ${output_dir} ]]; then
-        printf 'Error: invalid output directory: %s\n' "$5" >&2
+        monitor_stderr "Error: invalid output directory: $5"
         exit 2
     fi
 
     if [[ ! ${worker_pid} =~ ^[1-9][0-9]*$ ]]; then
-        printf 'Error: invalid worker PID: %s\n' "${worker_pid}" >&2
+        monitor_stderr "Error: invalid worker PID: ${worker_pid}"
         exit 2
     fi
     case ${profile} in
         video | audio) ;;
         *)
-            printf 'Error: invalid profile: %s\n' "${profile}" >&2
+            monitor_stderr "Error: invalid profile: ${profile}"
             exit 2
             ;;
     esac
     if [[ ! -f ${log_file} || ! -r ${log_file} ]]; then
-        printf 'Error: progress log is missing or unreadable: %s\n' "${log_file}" >&2
+        monitor_stderr "Error: progress log is missing or unreadable: ${log_file}"
         exit 66
     fi
 
@@ -1115,8 +1158,10 @@ open_progress_log() {
     # read -N returns all bytes currently available at EOF, including a partial
     # record, so no asynchronous tail/tr pipeline or timed-read fragment can be
     # lost. Carriage-return console updates are normalized in memory.
-    if ! exec 3<"${LOG_FILE}"; then
-        printf 'Error: unable to open progress log: %s\n' "${LOG_FILE}" >&2
+    # Keep FD 3 in this shell. Suppress only Bash's redirection diagnostic,
+    # which would otherwise reach the same failed stderr before ours.
+    if ! { exec 3<"${LOG_FILE}"; } 2>/dev/null; then
+        monitor_stderr "Error: unable to open progress log: ${LOG_FILE}"
         return 66
     fi
 }
@@ -1197,6 +1242,9 @@ report_progress_completion() {
 main() {
     # Read bounded byte records and parse their ASCII fields in the same locale.
     local -x LC_ALL=C
+    # Format IDs, protocol tokens and display units are case-sensitive even
+    # when the launching shell exports nocasematch through BASHOPTS.
+    shopt -u nocasematch
     trap cleanup EXIT
     trap 'exit 0' PIPE
 

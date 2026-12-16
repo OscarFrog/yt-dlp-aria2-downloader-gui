@@ -106,6 +106,11 @@ evidence. For a small edit the diff and its focused check usually suffice.
   [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
   contract and path. Split exceptions. Use `site_partition` to reconcile
   reviewed groups and pending IDs against the independent selection.
+  For every progress update, use the [same call counts](TESTING.md#report-call-progress)
+  from `site_progress`. Keep priority, review, continuity, closure and execution
+  distinct. Reconcile scope changes before comparing snapshots. For per-function
+  exports include embedded owners and top-level calls. Check every row against
+  its site IDs and reconcile the columns with both source totals.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,
@@ -121,9 +126,11 @@ evidence. For a small edit the diff and its focused check usually suffice.
   only for the same immutable bytes within a verification pass. Reopen and
   rehash independently at the next boundary. Keep missing mappings open. Require
   the builder's site lookup checks and review possible importers even at
-  equal counts. Resolve pointers against the original records before crediting a
-  contract. Check homonyms, dynamic calls, exits, unowned records and
-  embedded code separately.
+  equal counts. [Reconcile indexed IDs](TESTING.md#reconcile-indexed-ids)
+  in one batch against the original scan and any supplied ledgers before
+  reusing results. Require exact call and note IDs per label and role,
+  including multiplicity. Check homonyms, dynamic calls, exits, unowned
+  records and embedded code separately.
   Keep the index outside Git. If it is stale or unavailable, use the complete
   records, document the gap and rebuild before relying on indexed results.
   A missing hit never proves that an entry point or caller is absent.

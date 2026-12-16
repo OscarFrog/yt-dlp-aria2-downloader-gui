@@ -64,10 +64,24 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+Run the installer from your own account, without prefixing it with `sudo`.
+It calls `sudo` for system operations. It refuses to start as root (exit 77),
+including for development RPMs. This keeps runtime installation and version
+checks under the account that will use the application.
+
 Use the bootstrap rather than installing the RPM directly on a fresh Fedora
 system. It verifies the signatures, enables RPM Fusion Free when needed,
 replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepares
 the verified per-user yt-dlp and Deno runtimes.
+
+The installer verifies the application RPM in isolation before enabling RPM
+Fusion. It imports the application signing key into the system database only
+after the media dependencies are ready. If installation stops, review the
+warnings and DNF history. Shared keys, repositories and package changes are
+not automatically undone.
+The RPM Fusion Free release package may change revision within Fedora 45.
+The installer checks its name, epoch, Fedora version and architecture. A
+downloaded package must also verify against the pinned signing certificate.
 
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
@@ -169,7 +183,10 @@ From a ZIP or Git directory instead:
    For YouTube URLs, the video choice is **YouTube video - Firefox cookies (HLS/MKV)**.
 3. Choose a destination folder, then audio/subtitle tracks when offered.
 4. The progress dialog shows speed and time remaining when the downloader
-   reports a recognized value for each. **Cancel** stops the session. After success, use
+   reports a recognized value for each. **Cancel** requests a stop. If the file
+   has already been saved and the result is confirmed, the GUI can still show
+   completion. In that case, any reported publication error takes precedence.
+   After success, use
    **Open folder**, **New download** or **Close**.
 
 ### Authenticated YouTube HLS video
@@ -204,9 +221,10 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
 - Subtitles follow the selected default audio: none for French audio; otherwise
   full French subtitles when uniquely available for a reliably identified language.
   You can change this choice.
-  A subtitle identified by its extractor key alone keeps its region, for example
-  `pt-BR` or `fr-CA-forced`. If a saved selection is refused after a new analysis,
-  select the corresponding regional track again.
+  Subtitle choices keep their script and region when supplied, even if only
+  the extractor key identifies them (for example `zh-Hans`, `pt-BR` or
+  `fr-CA-forced`). If an older selection is refused, analyse the programme
+  again and reselect the desired tracks.
 - **No subtitles**, or leaving all subtitle rows unchecked, produces no subtitle
   tracks. Choose that option or specific tracks. Checking both is a conflict:
   correct the selection before downloading.
@@ -214,16 +232,26 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
   replace a full translation. Tracks remain switchable in your media player.
 
 Lists contain distinct admissible tracks after filtering and deduplication.
-Subtitles for deaf or hard-of-hearing viewers and explicitly identified comfort audio are excluded. Audio description remains available. Availability depends
-on the programme, territory and rights.
+If two addresses for the same track differ only by a URL fragment, the
+track appears once. Selections saved before this change need a new analysis.
+The downloader excludes identified subtitles for deaf or hard-of-hearing
+viewers and comfort audio. Audio description is also excluded. The same
+rules apply to automatic choices, manual selection, all tracks and audio-only
+downloads. Other tracks in the same language remain eligible. If no eligible
+audio remains, the download stops. Tracks without identifying information cannot always be
+distinguished. Availability depends on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
 When assembling the selected tracks, the downloader compares packet timestamps with the source.
 Conflicting decode times that prevent a reliable match stop publication of the MKV.
+Duplicate language tags or a reported language that conflicts with the selection also stop publication.
 For audio selected as **Undetermined language**, the MKV may omit the language tag. The track title and default disposition are still verified.
 If a selected subtitle needs private HTTP headers, choose another subtitle or **No subtitles**. The native downloader cannot guarantee that a redirect stays within the permitted origin. Resume a selection saved under the previous catalogue policy by analysing the programme again and confirming your tracks.
 
 Subtitles use UTF-8 SRT with text, line breaks and timing preserved.
+Extra blank lines between subtitle blocks do not change which cues are kept.
+If FFmpeg drops repeated cues with identical timing during the subtitle check, the downloader stops
+before transferring audio or video. Choose another subtitle track or **No subtitles**.
 Source positioning is not retained; appearance depends on your player.
 Unsupported formatting/timing or missing tracks causes an explicit error.
 
@@ -232,6 +260,10 @@ Unsupported formatting/timing or missing tracks causes an explicit error.
 The examples below run from a ZIP/Git directory. For an RPM installation,
 replace `./download-video.sh` with `yt-dlp-aria2-downloader`.
 Replace the example address with your URL and keep it quoted.
+Choose a destination without line breaks. The GUI and command line check
+both the path you supply and the target of any symbolic link.
+When using `--result-file`, the same rule applies to the file name and
+its resolved parent directory.
 
 Complete video:
 
@@ -280,9 +312,22 @@ yt-dlp-aria2-downloader --help
 
 A positional URL can appear in process arguments. Use the GUI or `--url-file FILE`
 with a private, user-owned file when that matters. URLs containing
-`user:password@host` are rejected. Personal yt-dlp configuration and plugins are disabled.
+`user:password@host` are rejected. Use lowercase `http://` or `https://`
+and encode spaces as `%20`. The GUI trims surrounding spaces. Raw control
+characters are rejected even at the edges. Personal yt-dlp configuration
+and plugins are disabled.
 
 ## Files, cancellation and privacy
+
+- **Completed media are intended for everyone to read.** After validation,
+  the engine requests read access for all users, even under a restrictive
+  umask (typically 0600 to 0644). It grants no additional write or execute
+  access and leaves existing files, partial transfers, logs and local recovery
+  copies alone. Use a private destination directory for personal media.
+  Readers need to be able to traverse the parent directories. On Samba,
+  the server, mount options and access control lists can still restrict
+  access. If the file mode cannot be confirmed, the engine warns and keeps
+  the download.
 
 - Independent downloads may share a destination. Overlapping requests are
   refused while reserved; existing results are not silently renamed or adopted.
@@ -296,6 +341,8 @@ with a private, user-owned file when that matters. URLs containing
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
   If copying fails or its outcome is uncertain, inspect the reported retained source
   and destination before retrying. Do not remove uncertain temporary files or locks.
+  If a share creates the final hard link but fails to remove the temporary link,
+  the download reports failure and keeps the local source even if the final name is visible.
 - Verified per-user runtimes update by default. A failed update check keeps the last
   verified runtime. [Runtime controls and recovery](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#managed-runtimes-and-persistent-state).
 
@@ -352,6 +399,12 @@ From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 ./runtime-manager.sh ensure
 ```
 
+After a system restart, `ensure` or `update` can reclaim older yt-dlp and
+Deno versions on supported local storage. Both active links must be unchanged
+since a previous boot. The manager keeps the current and previous versions,
+unmarked installations and files whose identity or contents no longer match.
+There is no fixed disk usage limit.
+
 If a verified previous version is available, roll back the affected component:
 
 ```bash
@@ -370,6 +423,9 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
+user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+home directories and homes owned by another account. Cleanup failures still
+produce warnings.
 Portable launcher links are preserved by package cleanup.
 
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:

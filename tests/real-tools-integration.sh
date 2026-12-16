@@ -196,6 +196,7 @@ run_engine() {
     local engine=${4:-"${PROJECT_DIR}/download-video.sh"}
     local scenario_dir="${MEDIA_ROOT}/${scenario}"
     local canonical_scenario_dir=''
+    local media_mode=''
     local result_file="${TEST_ROOT}/${scenario}.result"
     local output_file="${TEST_ROOT}/${scenario}.stdout"
     local engine_status=0
@@ -245,6 +246,11 @@ run_engine() {
             "${scenario}" >&2) || :
         return 65
     }
+    media_mode=$(LC_ALL=C stat -c '%a' -- "${RUN_FINAL_FILE}") || return 65
+    if [[ ! ${media_mode} =~ ^[0-7]{3,4}$ ]] || (((8#${media_mode} & 0444) != 0444)); then
+        (printf 'FAIL: %s final media does not report read access for all users.\n' "${scenario}" >&2) || :
+        return 65
+    fi
     for temporary_path in \
         "${scenario_dir}"/.yt-dlp-aria2.* \
         "${scenario_dir}"/.media-work.* \
@@ -824,6 +830,7 @@ for scenario, formats, native in scenarios:
     final = Path(first_result.read_text().strip())
     assert final.parent == output.resolve() and final.suffix == ".mkv"
     assert not final.is_symlink()
+    assert final.stat().st_mode & 0o444 == 0o444, (scenario, "final MKV read permissions")
     assert "$F1_TEMPLATE_SENTINEL" in final.name, "literal title dollar expanded"
     assert environment["F1_TEMPLATE_SENTINEL"] not in final.name, "title expanded environment data"
     original = final_snapshot(final)

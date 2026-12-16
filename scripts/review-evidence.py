@@ -51,6 +51,85 @@ def site_partition(expected: Sequence[str], groups: Mapping[str, Sequence[str]],
     return links
 
 
+def _owner_sites(sources: Iterable[tuple[str, str, Mapping]], direct: Sequence[str],
+                 embedded: Sequence[str]) -> dict:
+    """Partition verified syntax by source and lexical owner, including top-level calls."""
+    remaining = {"direct": set(direct), "embedded": set(embedded)}
+    grouped = {}
+    seen = set()
+    for scope, source, records in sources:
+        if (scope not in remaining or not isinstance(source, str) or not source.strip()
+                or source in seen):
+            raise ValueError("invalid or duplicate progress source")
+        seen.add(source)
+        grouped[scope, source, None] = []
+        for declaration in records["declarations"]:
+            owner = declaration["id"]
+            if not isinstance(owner, str) or not owner.strip() or (scope, source, owner) in grouped:
+                raise ValueError("invalid or duplicate progress owner")
+            grouped[scope, source, owner] = []
+        for call in records["sites"]:
+            key = scope, source, call["owner"]
+            if key not in grouped:
+                raise ValueError("unknown progress owner")
+            site = source + "@" + ":".join(map(str, call["span"]))
+            if site not in remaining[scope]:
+                raise ValueError("unexpected or repeated owner site")
+            remaining[scope].remove(site)
+            grouped[key].append(site)
+    if any(remaining.values()):
+        raise ValueError("incomplete owner selection")
+    return grouped
+
+
+def site_progress(*, commit: str, tree: str, direct: Sequence[str], embedded: Sequence[str],
+                  rows: Iterable[Mapping], sources: Iterable[tuple[str, str, Mapping]] | None = None) -> dict:
+    """Report scoped review of distinct calls, never infer contract closure or execution."""
+    if not all(isinstance(s, str) and re.fullmatch(r"[a-f0-9]{40}", s) for s in (commit, tree)):
+        raise ValueError("invalid candidate")
+    statuses = {"local review": "reviewed", "output scope limited": "limited",
+                "historical continuity pending": "continuity", "open": "open",
+                "not reconciled": "unreconciled"}
+    groups = defaultdict(list)
+    priorities = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or (row.get("commit"), row.get("tree")) != (commit, tree):
+            raise ValueError("candidate mismatch")
+        site, decision = row.get("id"), row.get("decision")
+        if not isinstance(site, str) or not site.strip() or not isinstance(decision, str):
+            raise ValueError("invalid site decision")
+        if decision == "priority":
+            priorities.add(site)
+            decision = "open"
+        if decision not in statuses:
+            raise ValueError("unknown site decision")
+        if statuses[decision] in ("reviewed", "limited", "continuity") and not all(
+                isinstance(row.get(k), str) and row[k].strip() for k in ("reference", "reference_id")):
+            raise ValueError("missing evidence link")
+        groups[statuses[decision]].append(site)
+
+    if not all(isinstance(ids, (list, tuple)) for ids in (direct, embedded)):
+        raise ValueError("invalid selection")
+    selected = [*direct, *embedded]
+    links = site_partition(selected, groups, [])
+
+    def counts(ids: Sequence[str]) -> dict:
+        tally = Counter(links[site] for site in ids)
+        return {**{name: tally[name] for name in statuses.values()},
+                "total": len(ids), "priority": sum(site in priorities for site in ids),
+                "remaining_local": None if tally["unreconciled"] else len(ids) - tally["reviewed"]}
+
+    result: dict = {"schema": 1, "commit": commit, "tree": tree, "direct": counts(direct),
+                    "embedded": counts(embedded), "all": counts(selected)}
+    if sources is not None:
+        grouped = _owner_sites(sources, direct, embedded)
+        result["owners"] = [
+            {"scope": scope, "source": source, "owner": owner, **counts(ids)}
+            for (scope, source, owner), ids in grouped.items()
+        ]
+    return result
+
+
 def plan_checks(durations_ms: Mapping[str, int], workers: int) -> tuple[list[str], int, int]:
     """Advise on independent local checks. Return order, original and proposed estimates in ms."""
     if type(workers) is not int or not 1 <= workers <= 4 or not durations_ms:
@@ -109,6 +188,9 @@ def _outcomes(lines: Iterable[str], tasks: Mapping[str, str],
     pending: list[str] = []
     for line in lines:
         if line.startswith("Runner event:"):
+            # The runner collects every worker before replaying any mock log.
+            if pending or observed:
+                raise ValueError("runner event after mock replay")
             _event(line, started, tasks)
         elif line.startswith("Mock scenario:"):
             label = line.removeprefix("Mock scenario: ")

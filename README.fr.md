@@ -64,10 +64,25 @@ packages=(./*-1.fc45.x86_64.rpm)
 (( ${#packages[@]} == 1 )) && [[ -f ${packages[0]} ]] && bash ./install-fedora.sh "${packages[0]}"
 ```
 
+Lancez l’installateur depuis votre compte, sans le préfixer par `sudo`.
+Il appelle `sudo` pour les opérations système. Il refuse de démarrer sous
+root (code 77), y compris pour un RPM de développement. Les runtimes sont
+ainsi installés et vérifiés sous le compte qui utilisera l’application.
+
 Utilisez le bootstrap plutôt qu'une installation directe du RPM sur une Fedora
 fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,
 remplace `ffmpeg-free` par le `ffmpeg` complet, installe les dépendances et
 prépare les runtimes yt-dlp et Deno vérifiés propres à l'utilisateur.
+
+L’installateur vérifie le RPM de l’application dans un trousseau isolé avant
+d’activer RPM Fusion. Il importe la clé de l’application dans la base système
+une fois les dépendances multimédias installées. En cas d’interruption,
+consultez les avertissements et l’historique DNF. Les changements apportés
+aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+La révision du paquet de configuration RPM Fusion Free peut évoluer sous
+Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
+et l’architecture. La signature du paquet téléchargé doit aussi être validée
+avec le certificat attendu.
 
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
@@ -172,7 +187,10 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    Pour YouTube, le choix vidéo est **YouTube video - Firefox cookies (HLS/MKV)**.
 3. Choisissez un dossier de destination, puis les pistes audio/sous-titres lorsqu'elles sont proposées.
 4. La fenêtre de progression affiche le débit et le temps restant lorsque
-   l’outil fournit une valeur reconnue pour chacun. **Cancel** arrête la session. Après un succès, utilisez
+   l’outil fournit une valeur reconnue pour chacun. **Cancel** demande l’arrêt.
+   Si le fichier est déjà enregistré et le résultat confirmé, l’interface peut
+   encore indiquer la fin du téléchargement. Dans ce cas, toute erreur de
+   publication signalée reste prioritaire. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
 
 ### Vidéo YouTube HLS authentifiée
@@ -210,9 +228,10 @@ continuer depuis les sous-titres lance le téléchargement.
 - Les sous-titres dépendent de l'audio par défaut choisi : aucun pour le
   français ; sinon, des sous-titres français complets lorsqu'ils sont disponibles
   sans ambiguïté pour une langue identifiée de façon fiable. Ce choix reste modifiable.
-  Un sous-titre identifié uniquement par sa clé d’extracteur conserve sa région,
-  par exemple `pt-BR` ou `fr-CA-forced`. Si une sélection enregistrée est refusée
-  après une nouvelle analyse, choisissez à nouveau la piste régionale correspondante.
+  Les sous-titres conservent leur écriture et leur région lorsqu’elles sont
+  indiquées, même uniquement dans la clé d’extracteur (par exemple `zh-Hans`,
+  `pt-BR` ou `fr-CA-forced`). Si une ancienne sélection est refusée, relancez
+  l’analyse du programme et choisissez à nouveau les pistes souhaitées.
 - **No subtitles**, ou toutes les lignes de sous-titres décochées, produit un
   fichier sans aucune piste de sous-titres. Choisissez cette option ou des pistes
   précises. Cocher les deux crée un conflit : il faut corriger la sélection avant de télécharger.
@@ -221,18 +240,31 @@ continuer depuis les sous-titres lance le téléchargement.
   activables ou désactivables dans votre lecteur.
 
 Les listes contiennent les pistes distinctes admissibles après filtrage et déduplication.
-Les sous-titres pour personnes sourdes ou malentendantes et les pistes explicitement
-identifiées comme confort audio sont exclus. L'audiodescription reste disponible.
+Une même piste dont les adresses ne diffèrent que par le fragment de l’URL apparaît une seule fois.
+Les sélections enregistrées avant ce changement nécessitent une nouvelle analyse.
+Le téléchargeur écarte les sous-titres identifiés comme destinés aux personnes
+sourdes ou malentendantes et les pistes de confort audio. L'audiodescription
+est également exclue. Cette règle vaut pour la sélection automatique ou manuelle,
+le choix de toutes les pistes et l’audio seul. Les autres pistes de la même
+langue restent admissibles. Sans piste audio admissible, le téléchargement
+s’arrête.
+Sans indication distinctive, certaines pistes restent impossibles à reconnaître.
 La disponibilité dépend du programme, du territoire et des droits.
 
 Le MKV contient exactement les pistes choisies, sans réencodage vidéo ou audio.
 Lors de l’assemblage des pistes sélectionnées, le téléchargeur compare les horodatages des paquets à ceux de la source.
 Si des temps de décodage contradictoires empêchent une correspondance fiable, il interrompt la publication du MKV.
+Une balise de langue en double ou une langue signalée en désaccord avec la sélection interrompt aussi la publication.
 Pour une piste audio sélectionnée comme **Undetermined language** (langue indéterminée), le MKV peut omettre la balise de langue. Le titre de la piste et son statut de piste par défaut sont toujours vérifiés.
 Si un sous-titre sélectionné exige des en-têtes HTTP privés, choisissez un autre sous-titre ou **No subtitles**. Le téléchargeur natif ne peut pas garantir qu’une redirection respecte l’origine autorisée. Pour reprendre une sélection enregistrée avec l’ancienne politique du catalogue, relancez l’analyse du programme et confirmez les pistes souhaitées.
 
 Les sous-titres utilisent le SRT UTF-8 en conservant le texte, les retours à la ligne
-et les horaires. Les positions de la source ne sont pas conservées ; la présentation
+et les horaires. Les lignes vides supplémentaires entre les blocs ne changent
+pas les répliques conservées.
+Si FFmpeg supprime des répliques identiques aux mêmes horaires pendant la vérification,
+le programme s’arrête avant le transfert audio ou vidéo. Choisissez une autre
+piste de sous-titres ou **No subtitles**.
+Les positions de la source ne sont pas conservées ; la présentation
 dépend du lecteur. Une mise en forme/horloge non prise en charge ou une piste
 manquante produit une erreur explicite.
 
@@ -241,6 +273,10 @@ manquante produit une erreur explicite.
 Les exemples suivants s'exécutent depuis un dossier ZIP/Git. Pour un RPM,
 remplacez `./download-video.sh` par `yt-dlp-aria2-downloader`.
 Remplacez l'adresse d'exemple par votre URL et conservez les guillemets.
+Choisissez une destination sans saut de ligne. L’interface graphique et la
+ligne de commande vérifient le chemin fourni et la cible des liens symboliques.
+Avec `--result-file`, la même règle vaut pour le nom du fichier et le
+chemin résolu de son dossier parent.
 
 Vidéo complète :
 
@@ -290,10 +326,24 @@ yt-dlp-aria2-downloader --help
 
 Une URL positionnelle peut apparaître dans les arguments des processus. Utilisez
 la GUI ou `--url-file FILE` avec un fichier privé vous appartenant si nécessaire.
-Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. La configuration
-personnelle et les plugins yt-dlp sont désactivés.
+Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. Utilisez
+`http://` ou `https://` en minuscules et encodez les espaces avec `%20`.
+L’interface graphique retire les espaces en début et en fin de saisie.
+Les caractères de contrôle bruts sont refusés, même aux extrémités.
+La configuration personnelle et les plugins yt-dlp sont désactivés.
 
 ## Fichiers, annulation et confidentialité
+
+- **Les médias terminés sont destinés à être lus par tous.** Après validation,
+  le moteur demande la lecture pour tous les utilisateurs, même avec un masque
+  restrictif (en général, passage de 0600 à 0644). Il n’ajoute aucun droit
+  d’écriture ou d’exécution. Il laisse intacts les anciens fichiers, les
+  transferts partiels, les journaux et les copies locales de récupération.
+  Pour les médias personnels, choisissez un dossier privé. Les lecteurs
+  doivent pouvoir traverser les dossiers parents. Sur Samba, le serveur,
+  les options de montage et les listes de contrôle d’accès peuvent encore
+  restreindre la lecture. Si le mode ne peut pas être confirmé, le moteur
+  émet un avertissement et conserve le téléchargement.
 
 - Des téléchargements indépendants peuvent partager une destination. Les demandes
   qui se recouvrent sont refusées tant que les fichiers sont réservés ; les résultats
@@ -310,6 +360,9 @@ personnelle et les plugins yt-dlp sont désactivés.
   destination. Un stockage non pris en charge est refusé. Si la copie échoue ou
   reste incertaine, inspectez la source conservée signalée et la destination avant
   de réessayer. Ne supprimez pas les temporaires ou verrous incertains.
+  Si le partage crée le lien physique final mais ne parvient pas à supprimer le lien
+  temporaire, le téléchargement signale un échec et conserve la source locale,
+  même si le nom final est visible.
 - Les runtimes vérifiés propres à l'utilisateur sont mis à jour par défaut. Un
   échec du contrôle de mise à jour conserve le dernier runtime vérifié.
   [Réglages et récupération des runtimes](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#managed-runtimes-and-persistent-state).
@@ -373,6 +426,13 @@ Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes
 ./runtime-manager.sh ensure
 ```
 
+Après un redémarrage du système, `ensure` ou `update` peut supprimer d’anciennes
+versions de yt-dlp et Deno sur les stockages locaux pris en charge. Les deux
+liens actifs doivent être inchangés depuis un démarrage antérieur. Le gestionnaire
+conserve les versions courante et précédente, les installations sans marqueur
+et les fichiers dont l’identité ou le contenu a changé. Il n’y a pas de plafond
+fixe d’espace disque.
+
 Si une version précédente vérifiée est disponible, réactivez celle du composant concerné :
 
 ```bash
@@ -391,7 +451,9 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 La désinstallation finale du RPM tente de nettoyer les runtimes gérés vérifiés
-et les anciens artefacts utilisateur reconnus ; les mises à niveau les préservent.
+et les anciens fichiers utilisateur reconnus. Les mises à niveau les préservent.
+Le nettoyage automatique ignore sans avertissement les répertoires personnels
+absents ou appartenant à un autre compte. Les échecs de nettoyage restent signalés.
 Le nettoyage des paquets conserve les liens des lanceurs portables.
 
 Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, exécutez depuis son dossier source :
