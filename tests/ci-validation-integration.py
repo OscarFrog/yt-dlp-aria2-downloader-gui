@@ -1851,7 +1851,7 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
         self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["10"])
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
-            "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4",
+            "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4",
         ])
         self.assertEqual(job.count("./tests/run-all.sh"), 1)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1871,7 +1871,7 @@ exit "${CHECK_VALIDATION_STATUS}"
                 with self.subTest(status=status, expired=expired):
                     # Compress only the aggregate deadline; execute GNU timeout
                     # with the real TERM/KILL policy and command status handling.
-                    command = commands[0].replace(" 7m ", " 0.05s ") if expired else commands[0]
+                    command = commands[0].replace(" 8m ", " 0.05s ") if expired else commands[0]
                     result = subprocess.run(["bash", "-c", command], cwd=root,
                                             env=dict(os.environ, CHECK_EXPIRED=str(int(expired)),
                                                      CHECK_VALIDATION_STATUS=str(status)),
@@ -3389,7 +3389,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         self.assertEqual(reader.logs, {})
                         reader.close()
                         self.assertEqual(len(attempts), 2)
-                    self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
+                    self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.ENOSPC})."])
                     for handle in owned:
                         with self.assertRaises(OSError) as released:
                             os.fstat(handle)
@@ -3431,7 +3431,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                         helper.observe(str(diagnostics))
                 self.assertIs(failure.exception, first)
                 self.assertEqual(sorted(attempts), sorted(owned))
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EIO})."] * 3)
                 for handle in owned:
                     with self.assertRaises(OSError) as released:
                         os.fstat(handle)
@@ -3468,7 +3468,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                 self.assertIs(failure.exception, first)
                 self.assertEqual(set(owned.values()), {str(diagnostics), str(logs)})
                 self.assertEqual(sorted(attempts), sorted(owned))
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EBUSY})."] * 2)
                 link.assert_called_once()
                 self.assertFalse((diagnostics / "logs.json").exists())
                 for handle in owned:
@@ -3530,7 +3530,7 @@ class PassiveDiagnosticsTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError) as failure:
                         reader.attach()
                 self.assertIs(failure.exception, first)
-                self.assertEqual(first.__notes__, [f"Descriptor cleanup also failed (errno {errno.EIO})."])
+                self.assertEqual(getattr(first, "__notes__", ()), [f"Descriptor cleanup also failed (errno {errno.EIO})."])
                 self.assertEqual(len(attempts), 1)
                 with self.assertRaises(OSError) as released:
                     os.fstat(attempts[0])

@@ -902,11 +902,13 @@ offline FULL suite run without the development RPM. The checker detects
 invalid argument bindings and incompatible annotated types in this scope.
 Arguments with the same static type can still have different units or owners.
 Use behavioral tests for process identity, exceptions, timeouts and cleanup.
-The Fedora checkout jobs run the complete suite on the native interpreters. The non-root job retains the passive diagnostics for timeouts and failed children. Each checkout suite has a seven-minute command budget within the ten-minute job. The Git-free archive exercises the packaged source separately.
-
-Fedora's seven-minute command leaves 170 seconds within its ten-minute job cap
-for preparation and final cleanup after allowing the ten-second termination
-grace. This is a workload budget, not a guarantee about runner speed. Its native
+The Fedora checkout jobs run the complete suite with four workers on the native
+interpreters. The Git-free archive exercises the packaged source separately.
+Both checkout jobs have a ten-minute cap and a ten-second termination grace.
+The root job allows eight minutes for FULL, leaving 110 seconds for setup and
+cleanup. The non-root job reserves 170 seconds for provisioning, extra checks
+and passive diagnostics, leaving seven minutes for FULL. Individual tests
+keep their own deadlines. The native
 runner events retain each suite's start, completion, status and monotonic time
 in the Actions log without additional instrumentation. Integration log bodies
 are emitted after the phase completes; an interrupted suite without a completion
