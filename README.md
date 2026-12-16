@@ -309,7 +309,10 @@ yt-dlp-aria2-downloader --help
 
 A positional URL can appear in process arguments. Use the GUI or `--url-file FILE`
 with a private, user-owned file when that matters. URLs containing
-`user:password@host` are rejected. Personal yt-dlp configuration and plugins are disabled.
+`user:password@host` are rejected. Use lowercase `http://` or `https://`
+and encode spaces as `%20`. The GUI trims surrounding spaces. Raw control
+characters are rejected even at the edges. Personal yt-dlp configuration
+and plugins are disabled.
 
 ## Files, cancellation and privacy
 

@@ -572,6 +572,10 @@ read_zenity_output() {
             [[ ${record} == *$'\n' ]] || return 1
             record=${record%$'\n'}
             ;;
+        entry)
+            # Keep any extra line break for validation before trimming the URL.
+            record=${record%$'\n'}
+            ;;
         text)
             # Match command substitution's trailing LF removal on validated data.
             record=$(printf '%s' "${record}") || return 1
@@ -589,9 +593,13 @@ run_zenity_capture() {
     local error_snapshot=''
     local output_file=''
     local output=''
+    local text_kind=text
     local restore_errexit=false
     local status=0
 
+    if [[ ${1-} == --entry ]]; then
+        text_kind=entry
+    fi
     ZENITY_ERROR=''
 
     # shellcheck disable=SC2310 # Do not lose a pending capture to a new dialog.
@@ -680,7 +688,7 @@ run_zenity_capture() {
             status=70
             ZENITY_ERROR='Unable to read the selected folder safely.'
         fi
-    elif ! read_zenity_output output "${output_file}" "${capture_size}" text; then
+    elif ! read_zenity_output output "${output_file}" "${capture_size}" "${text_kind}"; then
         status=70
         ZENITY_ERROR='Unable to read Zenity output safely.'
     fi
@@ -2584,17 +2592,18 @@ select_url() {
         return "${capture_status}"
     fi
 
-    entered_url=$(trim_field "${entered_url}")
-
     if [[ ${entered_url} == *$'\n'* || ${entered_url} == *$'\r'* ]]; then
         show_error "The URL must not contain line breaks."
         return 2
     fi
 
-    if [[ ! ${entered_url} =~ ^https?://[^[:space:]]+$ ]]; then
-        show_error "The URL must start with http:// or https://."
+    # shellcheck disable=SC2310 # Distinguish invalid input from an assignment error.
+    normalize_url_entry entered_url "${entered_url}" || {
+        capture_status=$?
+        ((capture_status == 2)) || return 70
+        show_error "The URL must start with http:// or https://. Encode spaces and control characters."
         return 2
-    fi
+    }
     entered_authority=${entered_url#*://}
     entered_authority=${entered_authority%%/*}
     entered_authority=${entered_authority%%\?*}
@@ -2761,11 +2770,21 @@ select_output_dir() {
     return 0
 }
 
-trim_field() {
-    local value=$1
+# Match the engine's URL syntax without changing the locale of either dialog.
+normalize_url_entry() {
+    local LC_ALL=C.UTF-8
+    local value=$2
+    local control_pattern=$'[\001-\037\177]'
+
+    [[ ! ${value} =~ ${control_pattern} ]] || return 2
     value=${value#"${value%%[![:space:]]*}"}
     value=${value%"${value##*[![:space:]]}"}
-    printf '%s' "${value}"
+    # The engine disables nocasematch. Keep the same literal schemes here.
+    if ! test "${value%%:*}" = http && ! test "${value%%:*}" = https; then
+        return 2
+    fi
+    [[ ${value#*:} =~ ^//[^[:space:]]+$ ]] || return 2
+    printf -v "$1" '%s' "${value}" || return 70
 }
 
 wait_for_worker_pgid() {

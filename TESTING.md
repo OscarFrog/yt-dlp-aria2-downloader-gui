@@ -2399,7 +2399,13 @@ The automated suite checks, among other things:
   yt-dlp filter input, two complete withheld diagnostics, the planning context
   and status 1. The test-only filter emits a constant receipt immediately
   after reading that line. Never print captured data on a failed assertion;
-- trimming of leading and trailing whitespace entered in the GUI;
+- GUI trimming of surrounding spaces only after rejecting raw controls.
+  Compare URL entry under inherited nocasematch with the engine's positional
+  input in C and C.UTF-8. Require the exact Unicode and percent-encoded value
+  on success, the original dialog locale, and an unchanged output variable
+  on refusal. Check both schemes, mixed spacing, EM SPACE inside the URL,
+  line breaks, BEL, TAB and uppercase scheme rejection. Preserve extra LF
+  bytes from the entry capture for validation and check cleanup on each path;
 - exact GUI YouTube-host classification and false-domain rejection, with exactly
   HLS/Firefox video plus audio for YouTube and complete video plus audio for
   other hosts; one compatible default selection and persistence for each saved

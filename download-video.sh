@@ -3272,6 +3272,8 @@ resolve_requested_url() {
         URL=${POSITIONAL_ARGUMENTS[0]}
     fi
 
+    # Match the GUI's space class regardless of the invoking shell's locale.
+    local LC_ALL=C.UTF-8
     if [[ ${URL} == *$'\n'* || ${URL} == *$'\r'* ]]; then
         error 'the URL must not contain line breaks.'
         exit 2

@@ -321,8 +321,11 @@ yt-dlp-aria2-downloader --help
 
 Une URL positionnelle peut apparaître dans les arguments des processus. Utilisez
 la GUI ou `--url-file FILE` avec un fichier privé vous appartenant si nécessaire.
-Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. La configuration
-personnelle et les plugins yt-dlp sont désactivés.
+Les URL contenant `utilisateur:motdepasse@hôte` sont refusées. Utilisez
+`http://` ou `https://` en minuscules et encodez les espaces avec `%20`.
+L’interface graphique retire les espaces en début et en fin de saisie.
+Les caractères de contrôle bruts sont refusés, même aux extrémités.
+La configuration personnelle et les plugins yt-dlp sont désactivés.
 
 ## Fichiers, annulation et confidentialité
 

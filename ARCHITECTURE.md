@@ -185,7 +185,11 @@ claiming post-return immutability.
    64 KiB and 128-line limits. Require EOF at the measured byte count and
    reject embedded NULs before applying either preference. Split each line at
    its first equals sign and compare keys and profiles case-sensitively.
-   Collect the URL, classify its normalized host
+   Before trimming the URL, reject raw ASCII controls, including line
+   breaks. Use the same C.UTF-8 space class as the engine for trimming and
+   syntax, with literal lowercase schemes even under inherited nocasematch.
+   Scope the locale to parsing so the dialogs keep the session locale.
+   Only a valid entry updates the request. Classify its normalized host
    with the engine's exact YouTube host set, and offer exactly two profiles:
    authenticated Firefox HLS video and native audio for YouTube, complete MKV
    video and native audio for every other host. Accept only an exact match
@@ -223,7 +227,8 @@ claiming post-return immutability.
    before writing. Read stdout under a byte limit even after measuring it.
    Reject NUL, a changed byte count or a failed read without returning a
    partial answer. Strip one terminal LF for a successful folder choice
-   and all terminal LFs for text. A capture error sets dialog status 70
+   and at most one for URL entry so validation can see extra line breaks.
+   Other text loses all terminal LFs. A capture error sets dialog status 70
    so callers can report their own failure and preserve its exit status.
    If removal fails, keep that registration for the next
    dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
@@ -319,6 +324,8 @@ to the current single native-audio profile.
    a URL input interface. Reject
    raw control characters, line breaks, non-HTTP(S) schemes, and URL user
    information while preserving Unicode and percent-encoded URL data.
+   Match the URL syntax in C.UTF-8 regardless of the inherited locale.
+   Neither engine input route trims surrounding spaces.
 2. Ask `runtime-manager.sh prepare update` for an attested yt-dlp/Deno pair, or
    `prepare require` when automatic managed-runtime updates are disabled. This
    command is supervised as a signal-aware child and writes its output through

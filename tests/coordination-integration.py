@@ -13,6 +13,7 @@ import io
 import json
 import os
 import selectors
+import shlex
 import signal
 import stat
 import subprocess
@@ -246,6 +247,83 @@ main "$@"
                 else:
                     self.assertEqual(result.stderr, marker)
 
+    def test_url_whitespace_and_controls_are_locale_independent(self):
+        """Keep the supplied URL private and verify what reaches the next step."""
+        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        for script in (gui, engine):
+            self.assertTrue(script.endswith('main "$@"\n'))
+        dialog = gui.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR=$PWD
+original=$LC_ALL
+shopt -s nocasematch
+exec 3>&1
+zenity() {
+    test "$1" = --entry && test "$LC_ALL" = "$original" || exit 81
+    printf '%s\n' "$payload" || exit 88
+    printf 'entered\n' >&3
+}
+show_error() {
+    test "$LC_ALL" = "$original" || exit 82
+    case $1 in
+        'The URL must not contain line breaks.') echo break ;;
+        'The URL must start with http:// or https://.'*) echo syntax ;;
+        *) exit 83 ;;
+    esac
+}
+URL=untouched
+set +e
+select_url URL
+status=$?
+test "$LC_ALL" = "$original" || exit 84
+if ((status == 0)); then
+    test "$URL" = "$expected" || exit 85
+    echo accepted
+else
+    test "$URL" = untouched || exit 86
+fi
+exit "$status"
+'''
+        cli = engine.removesuffix('main "$@"\n') + r'''
+original=$LC_ALL
+URL_FILE=''
+POSITIONAL_ARGUMENTS=("$payload")
+echo positional
+resolve_requested_url
+[[ $LC_ALL == "$original" && $URL == "$expected" && $URL_HOST == media.invalid ]] || exit 87
+echo accepted
+'''
+        syntax = 'provide a URL beginning with http:// or https://.'
+        control = 'the URL must not contain control characters.'
+        line_break = 'the URL must not contain line breaks.'
+        expected = 'https://media.invalid/été%20x'
+        for name, value, gui_status, message, cli_message in (
+            ('ordinary', expected, 0, 'accepted', ''),
+            ('http', expected.replace('https:', 'http:'), 0, 'accepted', ''),
+            ('scheme', expected.replace('https:', 'HTTPS:'), 2, 'syntax', syntax),
+            ('padding', ' \u2003' + expected + ' ', 0, 'accepted', syntax),
+            ('interior', expected + '\u2003end', 2, 'syntax', syntax),
+            ('LF', expected + '\n', 2, 'break', line_break),
+            ('CR', expected + '\r', 2, 'break', line_break),
+            ('BEL', expected + '\a', 2, 'syntax', control),
+            ('TAB', '\t' + expected, 2, 'syntax', control),
+        ):
+            for language in ('C', 'C.UTF-8'):
+                for actor, status, stdout, stderr in (
+                    (dialog, gui_status, 'entered\n' + message + '\n', ''),
+                    (cli, 2 if cli_message else 0, 'positional\n' + ('' if cli_message else 'accepted\n'),
+                     'Error: ' + cli_message + '\n' if cli_message else ''),
+                ):
+                    with self.subTest(case=name, language=language, gui=actor is dialog), \
+                            tempfile.TemporaryDirectory() as work:
+                        accepted = value if name == 'http' else expected
+                        script = f'expected={shlex.quote(accepted)}\npayload={shlex.quote(value)}\n' + actor
+                        result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=work, capture_output=True,
+                                                env=dict(os.environ, LC_ALL=language), timeout=5)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (status, stdout.encode(), stderr.encode()))
+                        self.assertEqual(list(Path(work).iterdir()), [])
+
     def test_youtube_menu_uses_ascii_host_matching(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
@@ -374,7 +452,7 @@ printf 'result %s\n%s' "$ZENITY_STATUS" "$answer"
 exit 65
 '''
         for option, fault, status, output in (
-            ('--file-selection', 'normal', 0, b'abc\n'), ('--entry', 'normal', 0, b'abc'),
+            ('--file-selection', 'normal', 0, b'abc\n'), ('--entry', 'normal', 0, b'abc\n'),
             ('--entry', 'empty', 0, b''), ('--entry', 'limit', 0, b' ' * 65534 + b'x'),
             ('--entry', 'short', 70, b''), ('--entry', 'grown', 70, b''),
             ('--entry', 'nul', 70, b''), ('--entry', 'missing', 70, b''),
