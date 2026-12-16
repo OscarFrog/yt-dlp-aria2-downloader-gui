@@ -4408,8 +4408,18 @@ test_static_packaging_signing_contracts() {
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         "readonly RPM_SIGNING_FINGERPRINT='7B54065FE061E78ED2C96252E3BE996196ABEA7F'" \
         'Fedora bootstrap pins the RPM signing fingerprint'
-    assert_status 2 'Fedora bootstrap requires one RPM argument' \
-        "${SCRIPT_DIR}/install-fedora.sh"
+    if ((UID == 0 || EUID == 0)); then
+        assert_status_split 77 'Fedora bootstrap rejects root before argument parsing' \
+            "${SCRIPT_DIR}/install-fedora.sh"
+        assert_equals 'Error: Run install-fedora.sh as a regular user without sudo. The installer invokes sudo for system operations.' \
+            "${ASSERT_STDERR}" 'Fedora bootstrap account refusal'
+    else
+        assert_status_split 2 'Fedora bootstrap requires one RPM argument' \
+            "${SCRIPT_DIR}/install-fedora.sh"
+        assert_text_contains "${ASSERT_STDERR}" 'install-fedora.sh PACKAGE.rpm' \
+            'Fedora bootstrap missing argument usage'
+    fi
+    assert_equals '' "${ASSERT_STDOUT}" 'Fedora bootstrap refusal leaves stdout empty'
     for fedora_phase in \
         root_stage_path_is_safe \
         create_root_stage \
