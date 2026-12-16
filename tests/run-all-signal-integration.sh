@@ -177,8 +177,7 @@ mock_bin = pathlib.Path(os.environ["MOCK_BIN"])
 real_bash = os.environ["REAL_BASH"]
 real_sleep = os.environ["REAL_SLEEP"]
 
-# Only the Python-HUP scenario needs an observation of the runner's internal
-# transition. Private copies keep diagnostic hooks out of the shared library.
+# Each HUP scenario observes its own supervisor in a private runner copy.
 observer_spec = importlib.util.spec_from_file_location(
     "run_all_hup_observer", project_dir / "tests/lib/run-all-hup-observer.py"
 )
@@ -522,11 +521,11 @@ for name, sig, expected, python_suite in (
 
     observer = None
     runner_path = project_dir / "tests/run-all.sh"
-    if name == "python-hup":
+    if sig == signal.SIGHUP:
         try:
-            observer = observer_module.HupObserver(project_dir, test_root)
+            observer = observer_module.HupObserver(project_dir, test_root, name)
         except (OSError, ValueError, UnicodeError):
-            raise AssertionError("Python-HUP diagnostic setup failed") from None
+            raise AssertionError(f"{name} diagnostic setup failed") from None
         runner_path = observer.runner_path
         env.update(observer.environment)
 
@@ -576,7 +575,7 @@ for name, sig, expected, python_suite in (
                 f"run-all {name} left descendant process {descendant_pid}"
             )
         if observer is not None and not observer.complete():
-            raise AssertionError("Python-HUP diagnostic is incomplete")
+            raise AssertionError(f"{name} diagnostic is incomplete")
     finally:
         if observer is not None and sys.exc_info()[0] is not None:
             # Diagnostic I/O must not prevent the original authenticated rescue
@@ -586,7 +585,7 @@ for name, sig, expected, python_suite in (
                 observer.report()
             except (OSError, ValueError):
                 try:
-                    print("Python-HUP diagnostic: unavailable", file=sys.stderr, flush=True)
+                    print(f"{name} diagnostic unavailable", file=sys.stderr, flush=True)
                 except OSError:
                     pass
         finish_case(runner, identity_token, immediate_pid, descendant_pid, dispatched=dispatched)

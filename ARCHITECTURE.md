@@ -2086,9 +2086,10 @@ than an HTTP request history. Its test-only subreaper retains attributed
 PID/start identities and pidfds, including adopted detached children, until
 post-cancellation quiescence is established. Fixture recovery remains distinct
 from the verdict and from application wait-status collection. A separate
-Python-HUP diagnostic helper instruments only private copies of the test
-runner, with bounded constant events and relative monotonic process snapshots;
-it changes neither the runner's deadlines nor its supervision decisions.
+HUP diagnostic helper instruments a private test runner for each of the Bash
+and Python cases. It checks group delivery and a wait for the session leader
+that parents the marked command. Events and relative process snapshots are
+bounded. The runner retains its original deadlines and supervision decisions.
 Tests are part of the architecture: changing a trust, cleanup, progress,
 process, packaging, or compatibility boundary requires updating or adding the
 matching regression proof.

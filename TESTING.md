@@ -1802,10 +1802,15 @@ before the second signal and verify both processes are gone before rescue.
 Prepare the observer binary before creating the fixtures. On a refusal before
 dispatch, ask the runner to retire its own groups and drain stderr for at most
 five seconds before forced rescue. This cannot turn the refusal into a pass.
-The Python-HUP scenario also builds private diagnostic copies of the runner and
-its supervision library. Only those copies receive bounded, constant transition
-events; the tracked runner/library and the other signal scenarios retain their
-ordinary execution. Relative monotonic observations distinguish startup,
+The Bash and Python HUP scenarios each build a private diagnostic copy of the
+runner and its supervision library. The tracked runner and remaining scenarios
+retain their ordinary execution. The trace selects the expected task before
+recording its child so earlier tasks cannot exhaust the event budget. Require
+HUP transmission to the already established group and a wait for its leader,
+the direct supervisor of the marked command. A signal to that PID alone or a
+complete sequence for another active slot must fail. Direct signalling during
+early startup remains a separate contract. Preserve an earlier identity fault
+when the trace is also unavailable. Relative monotonic observations distinguish startup,
 deferred-signal replay, signal-guard entry, authenticated transmission and wait
 completion without exporting arguments or environment values. Missing or
 inaccessible observations remain explicit. These diagnostics do not replace
