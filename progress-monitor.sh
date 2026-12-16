@@ -1223,6 +1223,9 @@ report_progress_completion() {
 main() {
     # Read bounded byte records and parse their ASCII fields in the same locale.
     local -x LC_ALL=C
+    # Format IDs, protocol tokens and display units are case-sensitive even
+    # when the launching shell exports nocasematch through BASHOPTS.
+    shopt -u nocasematch
     trap cleanup EXIT
     trap 'exit 0' PIPE
 

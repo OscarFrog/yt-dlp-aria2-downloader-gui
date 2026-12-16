@@ -1641,7 +1641,51 @@ test_monitor_late_plans() {
 
 test_monitor_multistream_unicode_plan() {
     local completed_video_expected maximum_percent complete_expected
+    local dir="${TEST_ROOT}/literal-ids" worker option variant item comparison checks=0
+    local -a mismatches=()
     completed_video_expected=$(map_download_to_zenity 25)
+
+    # A stopped worker gives one final tick. A single half-complete slot out
+    # of two is 25% of the download phase, never half of an unplanned stream.
+    mkdir -- "${dir}"
+    true &
+    worker=$!
+    wait "${worker}"
+    for option in +O -O; do
+        for variant in unknown distinct units; do
+            item=1
+            case ${variant} in
+                unknown)
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|v|VO' \
+                        'YTDLP_PROGRESS_V2|m|vo|finished|0|0|0|0|0|100%||' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%||' >"${dir}/log"
+                    ;;
+                distinct)
+                    item=2
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|V|v' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%||' >"${dir}/log"
+                    ;;
+                units)
+                    printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                        'YTDLP_PROGRESS_V2|m|v|downloading|0|0|0|0|0|50%|2mib/s|' >"${dir}/log"
+                    ;;
+                *) test_error 'Unknown literal progress variant.' ;;
+            esac
+            timeout 4s bash "${option}" nocasematch "${MONITOR}" \
+                "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out" 2>"${dir}/err"
+            printf '%s\n# Downloading item %s/2 - 50%%\n%s\n# Download ended before the final file was confirmed.\n' \
+                "${completed_video_expected}" "${item}" "${completed_video_expected}" >"${dir}/expected"
+            comparison=0
+            cmp -- "${dir}/expected" "${dir}/out" || comparison=$?
+            ((comparison <= 1)) || test_error 'Cannot compare literal progress records.'
+            if ((comparison == 1)) || [[ -s ${dir}/err ]]; then
+                mismatches+=("${variant}:${option}")
+            fi
+            ((checks += 1))
+        done
+    done
+    assert_equals 6 "${checks}" 'all literal progress variants run with both option states'
+    ((${#mismatches[@]} == 0)) || fail "case-sensitive progress records: ${mismatches[*]}"
 
     start_scenario arte-four-streams-unicode video
     printf '%s\n' 'YTDLP_PREPARE|subtitles' >>"${LOG_FILE}"

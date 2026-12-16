@@ -2395,7 +2395,9 @@ The automated suite checks, among other things:
   extraction, late progress, and error paths;
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions; mixed GIDs, byte totals, repeated and conflicting plans
-  exercise stable numbering and weighting;
+  exercise stable numbering and weighting. With Bash `nocasematch` both on
+  and off, compare the complete output for an unselected case variant,
+  distinct IDs differing only in case, and an incorrectly cased speed unit;
 - verification that a local transfer reaching 100% does not complete the global
   operation and that global 100% appears only after final-result publication.
   Live gauge snapshots compare decimal readings in 0..100. Leading zeros

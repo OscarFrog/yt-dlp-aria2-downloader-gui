@@ -1345,8 +1345,11 @@ and up to six fractional digits; the integer part is displayed, capped at 100,
 invalid input becomes unknown (`-1`). Format identifiers use at most 128
 characters, including Unicode letters/numbers and the safe punctuation
 `_.:+-`; separators, whitespace and controls remain invalid. Native
-progress uses exact membership for V2. Legacy plans may fall back to an
-incomplete slot. Without a plan, distinct native identifiers acquire their own
+progress uses exact membership for V2. The monitor disables inherited
+`nocasematch` in its own process. Format IDs, record names and display
+units are case-sensitive regardless of the launching shell's options.
+Legacy plans may fall back to an incomplete slot. Without a plan,
+distinct native identifiers acquire their own
 positions. A late plan first binds previously observed literal IDs, then assigns
 anonymous transfers to the remaining slots in arrival order. Matching counters
 and GIDs stay with their slots. Unselected observations cannot add positions.
