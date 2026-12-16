@@ -55,7 +55,11 @@ _run_all_hup_trace() {
             fi
             ;;
         wait | waited) [[ ${target} == "${_RUN_ALL_HUP_WATCHED}" ]] || return 0 ;;
-        poll) ((_RUN_ALL_HUP_WATCHED > 0)) || return 0 ;;
+        poll)
+            ((_RUN_ALL_HUP_WATCHED > 0)) || return 0
+            [[ ${starting} == false && ${deferred} == none ]] || exit 70
+            target=${_RUN_ALL_HUP_WATCHED}
+            ;;
         *) ;;
     esac
     case ${event} in
@@ -90,6 +94,14 @@ _run_all_hup_trace() {
     { printf '%s %s %s %s %s %s %s %s\n' "${event}" "${uptime}" "${BASHPID}" \
         "${starting}" "${deferred}" "${signal_name}" "${target}" "${observed_status}" \
         >>"${RUN_ALL_HUP_TRACE_FILE}"; } 2>/dev/null || true
+    if [[ ${event} == poll ]]; then
+        # A marked child can run before its parent finishes registration.
+        # Hold the real runner at collection entry, without forking another
+        # child. Only its installed signal handler may complete this case.
+        printf '%s\n' "${target}" >"${RUN_ALL_HUP_TRACE_FILE}.ready" || exit 70
+        IFS= read -r -t 8 unused <>"${RUN_ALL_HUP_TRACE_FILE}.gate" || :
+        exit 70
+    fi
     return 0
 }
 '''
@@ -190,6 +202,8 @@ class HupObserver:
         self.root.mkdir(mode=0o700)
         self.trace_path = self.root / "events"
         self.trace_path.touch(mode=0o600, exist_ok=False)
+        self.ready_path = self.root / "events.ready"
+        os.mkfifo(self.root / "events.gate", 0o600)
         self.runner_path = self.root / "run-all.sh"
         self.library_path = self.root / "test-runner.sh"
         uptime = read_bounded(Path("/proc/uptime"), 128).decode("ascii").split()[0]
@@ -292,6 +306,15 @@ class HupObserver:
             self.errors.append("trace_unavailable")
         return events
 
+    def collecting(self, marked: int) -> bool:
+        """Only the live marked supervisor's complete startup permits dispatch."""
+        events = self.trace()
+        return (not self.errors and marked > 0 and marked == self.supervisor
+                and [(item["event"], item["starting"]) for item in events]
+                == [("child", True), ("startup", True), ("startup_closed", False), ("poll", False)]
+                and all(item["target"] == marked and item["signal"] == item["deferred"] == "none"
+                        and item["status"] == 0 for item in events))
+
     def complete(self) -> bool:
         events = self.trace()
         names = {item["event"] for item in events}
@@ -353,6 +376,17 @@ def check_contract(project: Path, test_root: Path) -> None:
              f"none {number} {target} {status}\n"
              for event, number, target, status in phases]
     valid = "".join(lines)
+    collecting = "".join(lines[:3]) + lines[2].replace("startup_closed", "poll")
+    observer.trace_path.write_text(collecting, encoding="ascii")
+    if not observer.collecting(51) or observer.collecting(52):
+        raise AssertionError("HUP collection marker did not bind the intended supervisor")
+    for invalid in ("".join(lines[:3]), collecting.replace("poll", "trap"),
+                    collecting.removesuffix(" 51 0\n") + " 52 0\n",
+                    collecting.replace("false none", "true none"), collecting.replace("false none", "false HUP"),
+                    collecting + lines[3]):
+        observer.trace_path.write_text(invalid, encoding="ascii")
+        if observer.collecting(51):
+            raise AssertionError("HUP collection credited an unverified transition")
     observer.trace_path.write_text(valid, encoding="ascii")
     if not observer.complete() or any(path.stat().st_mode & 0o777 != 0o600 for path in (
             observer.trace_path, observer.runner_path, observer.library_path)):

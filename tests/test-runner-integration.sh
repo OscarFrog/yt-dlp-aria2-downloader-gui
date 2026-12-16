@@ -1776,8 +1776,11 @@ if [[ $4 == long ]]; then
     done
     [[ -s $3/gate ]] || exit 70
     own_start=''
-    test_runner_read_start_time own_start "$BASHPID"
-    test_runner_pid_has_group_identity "$BASHPID" "$BASHPID" '' "$own_start"
+    IFS= test_runner_read_start_time own_start "$BASHPID"
+    IFS=: test_runner_pid_has_group_identity "$BASHPID" "$BASHPID" '' "$own_start"
+    active_start=''
+    IFS= test_runner_read_active_child_start_time active_start "${TEST_RUNNER_CHILD_PIDS[0]}" "$BASHPID"
+    [[ ${active_start} == "${TEST_RUNNER_CHILD_START_TIMES[0]}" ]] || exit 70
     if test_runner_pid_has_group_identity \
         "${TEST_RUNNER_CHILD_PIDS[0]}" "${TEST_RUNNER_CHILD_PGIDS[0]}" \
         "${TEST_RUNNER_CHILD_TOKENS[0]}" "${TEST_RUNNER_CHILD_START_TIMES[0]}"; then

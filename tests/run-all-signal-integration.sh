@@ -544,9 +544,13 @@ for name, sig, expected, python_suite in (
     try:
         immediate_pid = wait_marker(immediate_marker, runner)
         descendant_pid = wait_marker(descendant_marker, runner)
+        if observer is not None:
+            collecting = wait_marker(observer.ready_path, runner)
         require_signal_pair(immediate_pid, descendant_pid, identity_token, stubborn=False)
         if observer is not None:
             observer.mark("ready", runner, immediate_pid, descendant_pid)
+            if not observer.collecting(collecting):
+                raise AssertionError(f"{name} collection did not identify the marked supervisor")
         os.kill(runner.pid, sig)
         dispatched = True
         if observer is not None:

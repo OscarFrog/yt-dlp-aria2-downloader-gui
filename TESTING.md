@@ -1810,8 +1810,17 @@ retain their ordinary execution. The trace selects the expected task before
 recording its child so earlier tasks cannot exhaust the event budget. Require
 HUP transmission to the already established group and a wait for its leader,
 the direct supervisor of the marked command. A signal to that PID alone or a
-complete sequence for another active slot must fail. Direct signalling during
-early startup remains a separate contract. If HUP interrupts the runner after
+complete sequence for another active slot must fail. The markers prove that
+the child and descendant started, independently of the runner's registration.
+For these two HUP cases, rendezvous at the first collection entry after the
+marked launch. A private FIFO holds the runner in an interruptible builtin
+for at most eight seconds. A timeout or unexpected read fails the case.
+Recheck the live pair and the full startup trace through the collecting
+supervisor before sending one HUP to the runner. Dispatch can precede
+or interrupt the empty-IFS read. Check the kernel field readers separately
+with empty and nonstandard IFS so splitting on spaces is deterministic.
+The test-runner suite separately exercises startup and foreground poll
+signals. For diagnostic replay, if HUP interrupts the runner after
 the startup flag is cleared but before the next trace write, require the
 same supervisor's observed startup and the cleared flag at trap entry.
 Reject a missing or different supervisor, an active flag or a missing startup.
