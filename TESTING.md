@@ -2465,6 +2465,10 @@ The automated suite checks, among other things:
   survival of the unrelated uppercase files and unchanged caller options.
   Send TERM to the GUI during the first metadata probe. Require the
   injection marker, status 143 and preservation of both expired files.
+  Exercise ambiguous metadata, a negative timestamp, replacement before
+  removal and an injected removal failure with multiline legacy names.
+  Require the surviving contents and one fixed warning per refusal without
+  the private path or the tool's diagnostic.
 - atomic process-group publication, bounded cancellation tests, explicit
   progress-pipe closure, termination, and verification that no worker process
   remains after GUI scenarios;

@@ -646,6 +646,64 @@ printf 'pruned\n'
                 self.assertEqual({p.name: p.read_bytes() for p in state.iterdir()},
                                  {name: name.encode('ascii') for name in foreign})
 
+    def test_pruning_reports_each_refusal_without_replaying_private_names(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD/state
+# Fix filename ordering so each refusal must report its own reason.
+unset GLOBSORT
+stat() {
+    if [[ $# == 4 && $2 == '%d:%i:%u:%a:%Y' ]]; then
+        if [[ $4 == "$STATE_DIR/download-replaced-"* && -e seen_once ]]; then
+            command mv -- replacement "$4" || exit 82
+        elif [[ $4 == "$STATE_DIR/download-replaced-"* ]]; then
+            : >seen_once || exit 83
+        fi
+    fi
+    command stat "$@"
+}
+rm() {
+    [[ $# == 3 && $1 == -f && $2 == -- && $3 == "$STATE_DIR/download-expired-"* ]] || exit 84
+    printf 'rm reached\n' || exit 85
+    printf 'removal refused for %s\n' "$3" >&2
+    return 1
+}
+prune_old_logs
+printf 'continued\n'
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            state = root / 'state'
+            state.mkdir(mode=0o700)
+            names = {case: f'download-{case}-private\nname.log' for case in ('ambiguous', 'timestamp', 'replaced', 'expired')}
+            for case, name in names.items():
+                path = state / name
+                path.write_bytes(b'old')
+                path.chmod(0o640 if case == 'ambiguous' else 0o600)
+                epoch = -1 if case == 'timestamp' else 1_600_000_000
+                os.utime(path, (epoch, epoch))
+            replacement = root / 'replacement'
+            replacement.write_bytes(b'new')
+            replacement.chmod(0o600)
+            os.utime(replacement, (1_600_000_000, 1_600_000_000))
+            previous = (state / names['replaced']).stat()
+            current = replacement.stat()
+            self.assertNotEqual(previous.st_ino, current.st_ino)
+            self.assertEqual((previous.st_mode, previous.st_mtime_ns), (current.st_mode, current.st_mtime_ns))
+            result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root,
+                                    capture_output=True, timeout=5, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b'rm reached\ncontinued\n')
+            self.assertEqual({p.name: p.read_bytes() for p in state.iterdir()},
+                             {name: b'new' if case == 'replaced' else b'old' for case, name in names.items()})
+            self.assertEqual(result.stderr, (
+                b'Warning: preserving an ambiguous retained log.\n'
+                b'Warning: unable to remove expired log.\n'
+                b'Warning: preserving a replaced retained log.\n'
+                b'Warning: invalid timestamp for retained log.\n'
+            ))
+
     def test_gui_private_roots_do_not_select_a_sibling(self):
         source = (PROJECT / 'download-video-gui.sh').read_bytes()
         self.assertTrue(source.endswith(b'main "$@"\n'))

@@ -2506,13 +2506,12 @@ prune_old_logs_impl() {
             <<<"${file_metadata}"
         if [[ ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
             ${file_owner} != "${EUID}" || ${file_mode} != 600 || -n ${unexpected} ]]; then
-            gui_cleanup_warning \
-                "preserving an ambiguous retained log: ${log_file}"
+            # Legacy basenames can contain private text and line breaks.
+            gui_cleanup_warning 'preserving an ambiguous retained log.'
             continue
         fi
         if [[ ! ${modified_time} =~ ^[0-9]{1,16}$ ]]; then
-            gui_cleanup_warning \
-                "invalid timestamp for retained log: ${log_file}"
+            gui_cleanup_warning 'invalid timestamp for retained log.'
             continue
         fi
 
@@ -2530,13 +2529,11 @@ prune_old_logs_impl() {
             file_metadata_after=$(stat -c '%d:%i:%u:%a:%Y' \
                 -- "${log_file}" 2>/dev/null) || file_metadata_after=''
             if [[ ${file_metadata_after} != "${file_metadata}" ]]; then
-                gui_cleanup_warning \
-                    "preserving a replaced retained log: ${log_file}"
+                gui_cleanup_warning 'preserving a replaced retained log.'
                 continue
             fi
-            if ! rm -f -- "${log_file}"; then
-                gui_cleanup_warning \
-                    "unable to remove expired log: ${log_file}"
+            if ! rm -f -- "${log_file}" 2>/dev/null; then
+                gui_cleanup_warning 'unable to remove expired log.'
             fi
         fi
     done
