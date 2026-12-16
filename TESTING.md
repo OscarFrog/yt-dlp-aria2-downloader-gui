@@ -4856,6 +4856,13 @@ qualification workflows before merge. It preserves its existing required name.
 
 ## Network destination regression and opt-in CIFS qualification
 
+Under umask 077, require 0644 for completed media on local POSIX fixtures,
+including simulated shares. Require 0600 for private receipts and retained
+recovery sources. Exercise both no-replace operations, a replaced final
+name, an ineffective mode change and a denied change. The latter two must
+keep the completed file and warn once with MEDIA_READ_ACCESS. A simulated
+share cannot demonstrate access by another account on a real SMB server.
+
 Run the selected checkout's scripts explicitly. Record its absolute path,
 `download-video.sh --version` output and source identity; the installed command
 may refer to a different release or tree even when its version string matches.
@@ -4978,7 +4985,7 @@ required merely because the implementation is Python.
 
 ### Actual SMB/CIFS test: opt-in, not part of ordinary tests
 
-Status for this change: **NOT EXECUTED on a real CIFS mount**. Use a disposable
+Record the mount result separately for each tested tree. Use a disposable
 share explicitly authorized by its owner, never a production destination.
 `--network-destination` accepts one nonempty directory. A missing, empty
 or repeated destination or a final symlink even with a trailing slash is

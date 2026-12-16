@@ -93,6 +93,12 @@ Availability depends on the programme, territory and rights. A missing selected
 track is never silently replaced, and a changed selection cannot resume
 incompatible partial files.
 .SH SHARED DESTINATIONS
+Validated downloads request read access for all users, normally mode 0644.
+No extra write or execute permissions are granted. Use a private directory
+for personal media. Directory permissions, ACLs and Samba settings can still
+limit access. If the file mode cannot be confirmed, the engine warns and
+keeps the download. Temporary files and recovery copies remain private.
+.PP
 Independent GUI and CLI instances may transfer and process media concurrently
 in the same folder. Final files appear directly there. Overlapping filename
 families are refused with status 75; existing final files or unowned native

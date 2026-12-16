@@ -2927,6 +2927,8 @@ while (($#)); do
 done
 final="${output}/"'overwritten $F1_TEMPLATE_SENTINEL.mkv'
 printf '%s\\n' "${result}" >"${final}"
+# Only repeated publication is faulty. The first media must pass the read check.
+chmod 0644 -- "${final}"
 printf '%s\\n' "${final}" >"${result}"
 printf '%s\\0' repeated-transfer >>"${ARIA2_INVOCATION_LOG:?}"
 printf '%s\\n' /audio.m4a /video-only.mp4 >>"${OPTIMIZATION_TEST_ROOT}/http-requests.log"

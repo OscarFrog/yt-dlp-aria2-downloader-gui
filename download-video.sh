@@ -4943,6 +4943,11 @@ validate_and_publish_result() {
             error 'the final local media identity is unavailable.'
             exit 73
         fi
+    else
+        # shellcheck disable=SC2310 # Preserve validation's reason when the file is absent.
+        if ! get_path_identity current_source_identity "${final_media_path}" regular-file; then
+            current_source_identity=''
+        fi
     fi
     emit_machine_postprocess started MediaValidation
 
@@ -5024,6 +5029,12 @@ validate_and_publish_result() {
         MEDIA_RETAINED_PATHS=()
         MEDIA_RETAINED_IDENTITIES=()
         emit_machine_postprocess finished MediaPublication
+    elif [[ -z ${current_source_identity} ]] \
+        || ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" share-media \
+            --source "${final_media_path}" --source-identity "${current_source_identity}" \
+            --state "${RESOURCE_STATE_FILE}"; then
+        error 'unable to confirm the final local media for read access.'
+        exit 73
     fi
 
     RESOURCE_COMPLETED_PATH=${final_media_path}

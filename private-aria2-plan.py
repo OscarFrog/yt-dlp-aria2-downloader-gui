@@ -113,6 +113,7 @@ DIAGNOSTIC_ACTIONS = {
     "CLEANUP_PRESERVED": "Inspect the preserved entries after consumers have stopped; do not remove ambiguous data automatically.",
     "PUB_REFUSED": "Check the source and destination identities; keep any recovery files for inspection.",
     "PUB_IO": "Check the storage involved in the reported publication step.",
+    "MEDIA_READ_ACCESS": "Check directory traversal, access controls and the share's server-side permissions.",
     "PUB_UNCERTAIN": "Inspect the destination and local recovery files before starting another download; do not delete uncertain files.",
     "PUB_INTERRUPTED": "Inspect any remaining media before deciding whether to start another download.",
     "PUB_UNSUPPORTED": "Choose a destination that supports atomic no-overwrite publication.",
@@ -1774,6 +1775,66 @@ def parse_identity(value: str) -> tuple[int, int]:
         raise PlanError("invalid recorded filesystem identity") from exc
 
 
+def grant_media_read_access(
+    parent: int, path: Path, expected: tuple[int, int], *, local: bool,
+) -> None:
+    """Grant read access only to the validated final inode, never a partial alias."""
+    directory = os.fstat(parent)
+    descriptor = os.open(
+        path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
+        dir_fd=parent,
+    )
+    with release_private_resource("Completed media descriptor close", partial(os.close, descriptor)):
+        info = os.fstat(descriptor)
+        if (not same_inode(info, expected) or info.st_size <= 0
+                or (local and info.st_uid != os.geteuid())
+                or not anchored_file_matches(parent, path.name, expected)):
+            raise PlanError("completed media changed before granting read access")
+        mode = stat.S_IMODE(info.st_mode)
+        readable = mode & 0o444 == 0o444
+        if not readable and info.st_nlink == 1 and not mode & 0o7000:
+            try:
+                os.fchmod(descriptor, mode | 0o444)
+                readable = os.fstat(descriptor).st_mode & 0o444 == 0o444
+            except OSError:
+                # A share can reject chmod or acknowledge it without applying it.
+                # Never retry by pathname or copy the completed download again.
+                pass
+    if (not anchored_file_matches(parent, path.name, expected)
+            or directory_identity(path.parent) != (directory.st_dev, directory.st_ino)):
+        raise PlanError("completed media changed while granting read access")
+    if not readable:
+        try:
+            render_diagnostic("MEDIA_READ_ACCESS", "could not confirm read access for all users to the completed media",
+                              severity="Warning")
+        except OSError:
+            pass
+
+
+def share_media(args: argparse.Namespace) -> int:
+    """Local downloads keep their private creation mask through FFprobe validation."""
+    source = Path(args.source)
+    expected = parse_identity(args.source_identity)
+    state = checked_resource_location(read_json(Path(args.state), "resource plan"))
+    final = Path(state["final_name"])
+    if (str(source.parent) != state["final"] or state["final"] != state["output"]
+            or (source.name != final.name and not (
+                source.stem == final.stem and normalized_resource_name(source.stem) == state["family"]
+                and source.suffix.lower() in {
+                    ".mp4", ".webm", ".mov", ".flv", ".m4a", ".aac", ".opus", ".ogg", ".mp3", ".flac", ".wav", ".mka",
+                }))):
+        raise PlanError("completed media is outside the reserved destination")
+    with directory_descriptor(source.parent) as parent:
+        info = os.fstat(parent)
+        if [info.st_dev, info.st_ino] != state["identity"] or not anchored_file_matches(parent, source.name, expected):
+            raise PlanError("local media changed during validation")
+        previous = state["owned"].get(source.name)
+        if previous is not None and tuple(previous[:2]) == expected:
+            raise PlanError("refusing to share an existing resource")
+        grant_media_read_access(parent, source, expected, local=True)
+    return 0
+
+
 def publish_media(args: argparse.Namespace) -> int:
     """Copy local validated media to one exclusively staged destination inode."""
     source = Path(args.source)
@@ -1969,6 +2030,14 @@ def publish_media(args: argparse.Namespace) -> int:
                     raise
                 finally:
                     close_media_descriptor(source_fd, "close-source", source_error)
+                # Only a confirmed publication with both copy descriptors
+                # closed can request access. Never expose a temporary alias.
+                checkpoint()
+                stage = "confirmation"
+                if (not anchored_file_matches(output_fd, source.name, temporary_identity)
+                        or directory_identity(output) != expected_output):
+                    raise PlanError("media publication outcome is uncertain")
+                grant_media_read_access(output_fd, output / source.name, temporary_identity, local=False)
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
@@ -2417,6 +2486,12 @@ def create_parser() -> argparse.ArgumentParser:
     publish.add_argument("--output-dir", required=True)
     publish.add_argument("--output-identity", required=True)
     publish.set_defaults(handler=publish_media)
+
+    share = subparsers.add_parser("share-media", help="grant read access to a validated local media file")
+    share.add_argument("--source", required=True)
+    share.add_argument("--source-identity", required=True)
+    share.add_argument("--state", required=True)
+    share.set_defaults(handler=share_media)
 
     space = subparsers.add_parser("check-space", help="check known media size against available local disk space")
     space.add_argument("--plan", required=True)

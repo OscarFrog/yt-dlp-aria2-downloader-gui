@@ -1285,6 +1285,8 @@ test_network_media_permissions() {
         --output-dir "${CASE_ROOT}/network destination é" \
         --output-identity "${output_identity}"
     assert_plan_component "${CASE_ROOT}/network destination é/final.mp4" 'downloaded media'
+    assert_path_mode "${CASE_ROOT}/network destination é/final.mp4" 644 'only the published media gains read access'
+    assert_path_mode "${OUTPUT_DIR}/final.mp4" 600 'local publication source stays private'
     file_count=$(find "${CASE_ROOT}/network destination é" -mindepth 1 -maxdepth 1 -printf . | wc -c) \
         || test_error 'Cannot enumerate the media destination.'
     [[ ${file_count} == 1 ]] \
@@ -1459,6 +1461,7 @@ def prepare(name):
     output = mkdir(case / "shared output é", 0o777)
     source = local / "media file é &.mp4"
     source.write_bytes(b"verified media bytes\n" * 65537)
+    source.chmod(0o600)
     args = argparse.Namespace(source=str(source), source_identity=identity(source),
                               output_dir=str(output), output_identity=identity(output))
     return source, output, args
@@ -1476,6 +1479,10 @@ def failure(args, expected):
     except expected as error:
         return error
     raise AssertionError("publication unexpectedly succeeded")
+
+
+def no_read_grant():
+    return patch.object(module.os, "fchmod", side_effect=AssertionError("premature read grant"))
 
 
 # Test candidate decisions and real exclusive creation. Only the filesystem
@@ -1971,6 +1978,7 @@ def inspect_copy(descriptor, data):
     global seen_copy
     if descriptor == receipt.fileno():
         assert seen_copy and result_path.read_bytes() == source.read_bytes()
+        assert result_path.stat().st_mode & 0o444 == 0o444
         assert data == record[sum(record_writes):]
         count = real_write(descriptor, data if record_writes else data[:1])
         record_writes.append(count)
@@ -1979,6 +1987,7 @@ def inspect_copy(descriptor, data):
     assert source.exists() and not (output / source.name).exists()
     assert len(list(output.iterdir())) == 1
     assert list(output.iterdir())[0].name.endswith(".partial")
+    assert stat.S_IMODE(os.fstat(descriptor).st_mode) == 0o600
     return real_write(descriptor, data)
 
 
@@ -2011,7 +2020,7 @@ for change_size in (False, True):
                 os.fsync(writer.fileno())
         return count
 
-    with patch.object(module.os, "write", mutate_during_copy):
+    with patch.object(module.os, "write", mutate_during_copy), no_read_grant():
         try:
             module.publish_media(args)
         except module.PlanError:
@@ -2019,6 +2028,7 @@ for change_size in (False, True):
         else:
             raise AssertionError(f'in-place source mutation accepted: changed-size={change_size}')
     assert changed and identity(source) == original_inode
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.read_bytes().startswith(b"changed generation")
     assert not list(output.iterdir()), "unstable source published or temporary leaked"
 
@@ -2067,16 +2077,81 @@ finally:
 assert (output / source_one.name).read_bytes() in (source_one.read_bytes(), source_two.read_bytes())
 assert len(list(output.iterdir())) == 1 and source_one.exists() and source_two.exists()
 
-source, output, args = prepare("without-hard-links")
-with patch.object(module.os, "link", fail_with(errno.EOPNOTSUPP)):
-    assert module.publish_media(args) == 0
-assert source.read_bytes() == (output / source.name).read_bytes()
+real_fchmod = os.fchmod
 
-source, output, args = prepare("without-rename-noreplace")
-with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)):
-    assert module.publish_media(args) == 0
-assert source.read_bytes() == (output / source.name).read_bytes()
-assert len(list(output.iterdir())) == 1
+
+def local_media_case(case):
+    source, output, args = prepare("local-read-" + case)
+    args.state = str(source.parent.parent / "state.json")
+    state = dict(final=str(source.parent), output=str(source.parent),
+                 identity=list(map(int, identity(source.parent).split(":"))),
+                 final_name=source.name, family=source.stem.casefold(), owned={})
+    if case == "changed":
+        source.rename(output / "original")
+        source.write_bytes(b"other media")
+        source.chmod(0o600)
+    elif case == "owned":
+        info = source.stat()
+        state["owned"][source.name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    elif case == "alias":
+        os.link(source, source.parent / "other.name")
+    elif case in {"partial", "component"}:
+        target = source.with_suffix(".mp4.part" if case == "partial" else ".f123.mp4")
+        source.rename(target)
+        source = target
+        args.source = str(source)
+    Path(args.state).write_text(json.dumps(state), encoding="utf-8")
+    with no_read_grant(), redirect_stderr(io.StringIO()) as stderr:
+        try:
+            status = module.share_media(args)
+        except module.PlanError as exc:
+            assert str(exc) == {
+                "changed": "local media changed during validation",
+                "owned": "refusing to share an existing resource",
+                "partial": "completed media is outside the reserved destination",
+                "component": "completed media is outside the reserved destination",
+            }[case], (case, exc)
+        else:
+            assert case == "alias" and status == 0 and "[MEDIA_READ_ACCESS]" in stderr.getvalue()
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
+
+
+for reason in ("changed", "owned", "alias", "partial", "component"):
+    local_media_case(reason)
+
+
+def inspect_read_grant(descriptor, mode):
+    # No partial alias may become readable, even during the hard-link fallback.
+    final = output / source.name
+    assert not any(path.name.endswith(".partial") for path in output.iterdir())
+    assert os.path.samestat(os.fstat(descriptor), final.lstat())
+    assert final.read_bytes() == source.read_bytes()
+    assert stat.S_IMODE(final.stat().st_mode) == 0o600 and mode == 0o644
+
+
+def grant_read_access(descriptor, mode):
+    inspect_read_grant(descriptor, mode)
+    real_fchmod(descriptor, mode)
+
+
+for case in ("without-hard-links", "without-rename-noreplace"):
+    source, output, args = prepare(case)
+    with ExitStack() as stack:
+        if case == "without-hard-links":
+            stack.enter_context(patch.object(module.os, "link", fail_with(errno.EOPNOTSUPP)))
+            atomic = stack.enter_context(patch.object(
+                module, "rename_without_overwrite", wraps=module.rename_without_overwrite))
+        else:
+            stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
+            atomic = stack.enter_context(patch.object(module.os, "link", wraps=os.link))
+        grant = stack.enter_context(patch.object(os, "fchmod", side_effect=grant_read_access))
+        assert module.publish_media(args) == 0
+    atomic.assert_called_once()
+    grant.assert_called_once()
+    assert source.read_bytes() == (output / source.name).read_bytes()
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
+    assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o644
+    assert len(list(output.iterdir())) == 1
 
 source, output, args = prepare("no-atomic-primitive")
 with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)), \
@@ -2087,10 +2162,11 @@ assert source.exists() and not list(output.iterdir())
 for operation, number in (("read", errno.EIO), ("write", errno.ENOSPC), ("fsync", errno.EIO)):
     source, output, args = prepare(f"copy-failure-{operation}")
     injected_error = OSError(number, "injected copy failure")
-    with patch.object(module.os, operation, side_effect=injected_error) as injected:
+    with patch.object(module.os, operation, side_effect=injected_error) as injected, no_read_grant():
         error = failure(args, OSError)
     injected.assert_called_once()
     assert error.errno == number and error.__cause__ is injected_error, "copy fault identity or errno changed"
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
     assert source.exists() and not list(output.iterdir())
 
 source, output, args = prepare("copy-create-permission-denied")
@@ -2122,9 +2198,10 @@ def collide(*positional, **keywords):
     original_rename(*positional, **keywords)
 
 
-with patch.object(module, "rename_without_overwrite", collide):
+with patch.object(module, "rename_without_overwrite", collide), no_read_grant():
     failure(args, module.DestinationExistsError)
 assert (output / source.name).read_bytes() == b"foreign existing media"
+assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o600
 assert len(list(output.iterdir())) == 1 and source.exists()
 
 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -2140,7 +2217,7 @@ for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         return result
 
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
-    with patch.object(module.os, "write", interrupt_copy):
+    with patch.object(module.os, "write", interrupt_copy), no_read_grant():
         interruption = failure(args, module.PublicationInterrupted)
     assert signaled, "copy write did not send its signal"
     assert interruption.signal_number == number, "publication reported a different signal"
@@ -2307,6 +2384,7 @@ def check_publication_cleanup(fault, temporary_close, source_close):
             assert final.read_bytes() == source.read_bytes()
         temporary = list(output.glob(".yt-dlp-publish.*.partial"))
         assert len(temporary) == int(fault == "ambiguous" or fault == "write" and bool(temporary_close))
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in temporary)
         if temporary_close == "still-open":
             assert os.path.samestat(os.fstat(opened["temporary"]), temporary[0].stat())
     finally:
@@ -2333,6 +2411,7 @@ def unchanged(snapshots):
     for path, contents, before in snapshots:
         after = path.stat()
         assert path.read_bytes() == contents
+        assert after.st_mode == before.st_mode
         assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
             before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
 
@@ -2373,6 +2452,30 @@ for stage in ("sync", "rename", "link", "confirmation"):
             assert (output / source.name).read_bytes() == snapshots[0][1]
 
 secret = "https://publication.invalid/media?token=PRIVATE_IO_TOKEN"
+for behavior in ("refused", "ignored"):
+    source, output, args, snapshots = guarded_case("read-access-" + behavior)
+    final = output / source.name
+
+    def unsupported_mode(descriptor, mode):
+        inspect_read_grant(descriptor, mode)
+        if behavior == "refused":
+            raise PermissionError(errno.EACCES, secret, "PRIVATE_FILENAME_TOKEN")
+
+    stderr = io.StringIO()
+    with tempfile.TemporaryFile() as receipt, redirect_stdout(receipt), redirect_stderr(stderr), \
+            patch.object(os, "fchmod", side_effect=unsupported_mode) as grant:
+        assert module.publish_media(args) == 0
+        grant.assert_called_once()
+        receipt.seek(0)
+        assert receipt.read() == os.fsencode(final) + b"\n"
+    warning = stderr.getvalue()
+    assert warning.count("Warning: [MEDIA_READ_ACCESS]") == 1 and "Error:" not in warning, warning
+    for private in (secret, "PRIVATE_FILENAME_TOKEN", source.name, str(output), str(root)):
+        assert private not in warning
+    unchanged(snapshots)
+    assert set(output.iterdir()) == {snapshots[1][0], final}
+    assert final.read_bytes() == snapshots[0][1] and stat.S_IMODE(final.stat().st_mode) == 0o600
+
 for stage in ("copy-read", "copy-write", "sync", "rename", "link", "confirmation"):
     for number in (errno.EIO, errno.ESTALE, errno.ENOTCONN, errno.EACCES, errno.ENOSPC, errno.EOPNOTSUPP):
         source, output, args, snapshots = guarded_case(f"errno-{stage}-{number}")
@@ -2388,6 +2491,7 @@ for stage in ("copy-read", "copy-write", "sync", "rename", "link", "confirmation
             raise OSError(number, secret, "PRIVATE_FILENAME_TOKEN")
 
         with ExitStack() as stack:
+            stack.enter_context(no_read_grant())
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
             if stage == "rename" and number == errno.EOPNOTSUPP:
@@ -2466,7 +2570,7 @@ def link_collision(*positional, **keywords):
 
 
 with patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)), \
-        patch.object(module.os, "link", link_collision):
+        patch.object(module.os, "link", link_collision), no_read_grant():
     status, stdout, stderr = publish_result(args)
 assert status == 1 and not stdout, (status, stderr)
 assert "[DESTINATION_EXISTS]" in stderr
@@ -2485,6 +2589,7 @@ for stage in ("rename", "link"):
             raise OSError(number, secret)
 
         with ExitStack() as stack:
+            stack.enter_context(no_read_grant())
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
             owner, operation = (module, "rename_without_overwrite") if stage == "rename" else (module.os, "link")
@@ -2497,6 +2602,46 @@ for stage in ("rename", "link"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
         assert len(list(output.iterdir())) == (2 if stage == "rename" else 3)
+
+# Even a successful rename does not prove that the name still identifies
+# the copied bytes when read permissions are about to be granted.
+source, output, args, snapshots = guarded_case("published-name-replaced")
+final = output / source.name
+displaced = output / "unconfirmed"
+
+
+def substitute_final(*positional, **keywords):
+    original_rename(*positional, **keywords)
+    final.rename(displaced)
+    final.write_bytes(b"replacement user media")
+    snapshots.append((final, final.read_bytes(), final.stat()))
+
+
+with patch.object(module, "rename_without_overwrite", side_effect=substitute_final) as renamed, no_read_grant():
+    status, stdout, stderr = publish_result(args)
+renamed.assert_called_once()
+assert status == 65 and not stdout and "[PUB_UNCERTAIN]" in stderr and "stage=confirmation" in stderr
+assert displaced.read_bytes() == snapshots[0][1] and stat.S_IMODE(displaced.stat().st_mode) == 0o600
+assert final.read_bytes() == b"replacement user media"
+unchanged(snapshots)
+
+source, output, args, snapshots = guarded_case("replaced-during-grant")
+final = output / source.name
+
+
+def replace_during_grant(descriptor, mode):
+    final.rename(output / "original")
+    final.write_bytes(b"other media")
+    final.chmod(0o600)
+    real_fchmod(descriptor, mode)
+
+
+with patch.object(os, "fchmod", side_effect=replace_during_grant) as replaced:
+    status, stdout, stderr = publish_result(args)
+replaced.assert_called_once()
+assert status == 65 and not stdout and "[PUB_UNCERTAIN]" in stderr and "stage=confirmation" in stderr
+assert final.read_bytes() == b"other media" and stat.S_IMODE(final.stat().st_mode) == 0o600
+unchanged(snapshots)
 
 # A reconnect may expose a different directory at the same path. The pinned
 # original descriptor never authorizes writing into that replacement.
@@ -2513,10 +2658,11 @@ for stage in ("sync", "rename"):
         return result
 
     owner, operation = (module.os, "fsync") if stage == "sync" else (module, "rename_without_overwrite")
-    with patch.object(owner, operation, replace_directory):
+    with patch.object(owner, operation, replace_directory), no_read_grant():
         status, stdout, stderr = publish_result(args)
     assert status == 65 and not stdout, (stage, status, stderr)
     assert (output / source.name).read_bytes() == b"replacement directory user media"
+    assert stat.S_IMODE((output / source.name).stat().st_mode) == 0o600
     assert list(output.iterdir()) == [output / source.name]
     unchanged([snapshots[0], (previous_output / snapshots[1][0].name, *snapshots[1][1:])])
     assert (previous_output / source.name).exists() == (stage == "rename")

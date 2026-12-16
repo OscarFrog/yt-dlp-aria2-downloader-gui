@@ -304,6 +304,16 @@ with a private, user-owned file when that matters. URLs containing
 
 ## Files, cancellation and privacy
 
+- **Completed media are intended for everyone to read.** After validation,
+  the engine requests read access for all users, even under a restrictive
+  umask (typically 0600 to 0644). It grants no additional write or execute
+  access and leaves existing files, partial transfers, logs and local recovery
+  copies alone. Use a private destination directory for personal media.
+  Readers need to be able to traverse the parent directories. On Samba,
+  the server, mount options and access control lists can still restrict
+  access. If the file mode cannot be confirmed, the engine warns and keeps
+  the download.
+
 - Independent downloads may share a destination. Overlapping requests are
   refused while reserved; existing results are not silently renamed or adopted.
   Local processing has a late-collision window with unrelated external writers;

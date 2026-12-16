@@ -394,6 +394,17 @@ and UTF-8 C1 controls without changing the dialog locale.
 
 ### Shared destination reservations
 
+The CLI and GUI keep umask 077. Only a validated final media file gets a
+read request for owner, group and others. For local output, bind the name
+to the reserved directory and planned basename, and check the file identity
+recorded before FFprobe. For publication by copy, wait for confirmation,
+descriptor closure and removal of the temporary name. Reopen relative to
+the anchored destination without following links and compare the inode.
+Use fchmod on a single-link regular file, adding only read bits. A denied
+or ineffective mode change produces a MEDIA_READ_ACCESS warning without
+retrying the transfer. Mode bits cannot prove access from another SMB client.
+Never apply this step to a workspace source, receipt, log or earlier download.
+
 The engine implements the same protocol for GUI and standalone CLI. Before
 planning, only per-instance private metadata may be written. PLAN gives the
 already sanitized, byte-truncated basename and selected components. Admission

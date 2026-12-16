@@ -317,6 +317,17 @@ personnelle et les plugins yt-dlp sont désactivés.
 
 ## Fichiers, annulation et confidentialité
 
+- **Les médias terminés sont destinés à être lus par tous.** Après validation,
+  le moteur demande la lecture pour tous les utilisateurs, même avec un masque
+  restrictif (en général, passage de 0600 à 0644). Il n’ajoute aucun droit
+  d’écriture ou d’exécution. Il laisse intacts les anciens fichiers, les
+  transferts partiels, les journaux et les copies locales de récupération.
+  Pour les médias personnels, choisissez un dossier privé. Les lecteurs
+  doivent pouvoir traverser les dossiers parents. Sur Samba, le serveur,
+  les options de montage et les listes de contrôle d’accès peuvent encore
+  restreindre la lecture. Si le mode ne peut pas être confirmé, le moteur
+  émet un avertissement et conserve le téléchargement.
+
 - Des téléchargements indépendants peuvent partager une destination. Les demandes
   qui se recouvrent sont refusées tant que les fichiers sont réservés ; les résultats
   existants ne sont ni renommés ni adoptés silencieusement. Le traitement local
