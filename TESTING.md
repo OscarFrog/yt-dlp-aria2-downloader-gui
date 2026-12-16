@@ -3195,8 +3195,13 @@ Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,
 missing complete French subtitles, and multiple audio defaults. Independent
 selection modes retain explicit choices and reject obsolete selection states.
-Discovery must fetch only master metadata. Exact resource identity can resolve
-aliases before display; unknown or contradictory subtitle languages are retained
+Discovery must fetch only master metadata. Exercise ordinary audio and
+subtitle aliases with and without URL fragments before display. Check the
+selected format and original URL, distinct queries and header scopes, and
+separate DASH representations on a master with a fragment.
+Reject the preceding private catalogue policy at apply and during video and
+audio-only replay, including otherwise consistent saved metadata.
+Unknown or contradictory subtitle languages are retained
 in private quarantine, never selected or fetched. Consistent distinct resources
 remain available, with selected alias content compared after confirmation.
 For content-based aliases, exercise direct WebVTT resources and HLS segments

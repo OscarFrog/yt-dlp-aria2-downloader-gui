@@ -1175,8 +1175,13 @@ charges bytes delivered to its reader, including partial data reported on error.
 It caches a complete body only after its stream closes successfully. The opener
 handles intermediate redirect bodies separately. A refusal by the track header
 or URL policy closes its intermediate response without consuming its body.
-Equal URLs with equal request headers can establish resource identity before
-display. Cross-host subtitle aliases require content identity, not equal paths
+For discovery, compare HTTP requests without client-side URL fragments.
+Keep query strings and header scopes distinct. A shared DASH manifest,
+including one named with a fragment, still requires a representation match.
+Keep each chosen source URL intact for the private plan and replay checks.
+Reject previous catalogue policies at apply and replay, including audio-only
+replay, so a saved duplicate cannot re-enter through an old selection.
+Cross-host subtitle aliases require content identity, not equal paths
 alone. Entries whose language remains unknown or contradictory are retained
 in private quarantine with a bounded diagnostic, outside every selectable
 inventory. They are never automatic fallbacks or payload requests. Distinct

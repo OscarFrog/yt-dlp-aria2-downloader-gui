@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v4"
+CATALOGUE_POLICY = "track-local-accessibility-v5"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -912,7 +912,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                     raise ArteError("Unable to bind the track to a DASH representation")
                 evidence["dash"] = [evidence.get("dash", {}), *dash[master][representation]]
                 # Different representations can share the manifest URL.
-                if url != master and not source.get("fragments"):
+                if url != request_url(master) and not source.get("fragments"):
                     representation = None
             identity = (url, canonical_digest(source["http_headers"]), representation)
             if kind == "subtitle":
@@ -960,16 +960,19 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         fmt_id = source.get("format_id")
         if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
             raise ArteError("Audio format identifier is not representable")
+        # Compare the request used for role admission. Keep the original URL
+        # on the selected source for execution and exact replay checks.
+        audio_url = request_url(source["url"])
         if rendition:
             attributes_id = canonical_digest({k: v for k, v in rendition.items() if k != "GROUP-ID"})
-            if metadata.setdefault(source["url"], attributes_id) != attributes_id:
+            if metadata.setdefault(audio_url, attributes_id) != attributes_id:
                 raise ArteError("Audio has conflicting rendition metadata")
         lang = language(source.get("language") or (rendition or {}).get("LANGUAGE"))
         # Explicit track IDs can identify alternate encodings. Identical
         # labels and languages alone cannot identify two different mixes.
         own = source.get("audio_track") or {}
         name = (rendition or {}).get("NAME") or own.get("name") or source.get("name")
-        semantic = own.get("id") or (source["url"], canonical_digest(source["http_headers"]),
+        semantic = own.get("id") or (audio_url, canonical_digest(source["http_headers"]),
                                      fmt_id if source.get("manifest_url") in dash else None)
         group = (lang, role, original, semantic, name)
         explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
@@ -1033,7 +1036,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
             continue
         exact_sources = {}
         for item in candidates:
-            identity = canonical_digest({"url": item["source"]["url"], "headers": item["source"]["http_headers"]})
+            identity = canonical_digest({"url": request_url(item["source"]["url"]), "headers": item["source"]["http_headers"]})
             exact_sources.setdefault(identity, []).append(item)
         for identical in exact_sources.values():
             if len(identical) < 2:

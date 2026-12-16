@@ -232,12 +232,13 @@ Each window has only **Cancel** and **Continue**; continuing from subtitles star
   replace a full translation. Tracks remain switchable in your media player.
 
 Lists contain distinct admissible tracks after filtering and deduplication.
+If two addresses for the same track differ only by a URL fragment, the
+track appears once. Selections saved before this change need a new analysis.
 The downloader excludes identified subtitles for deaf or hard-of-hearing
 viewers and comfort audio. Audio description is also excluded. The same
 rules apply to automatic choices, manual selection, all tracks and audio-only
 downloads. Other tracks in the same language remain eligible. If no eligible
-audio remains, the download stops. Analyse the programme again before resuming
-an older selection. Tracks without identifying information cannot always be
+audio remains, the download stops. Tracks without identifying information cannot always be
 distinguished. Availability depends on the programme, territory and rights.
 
 The MKV contains exactly the chosen tracks, without re-encoding video or audio.
