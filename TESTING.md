@@ -4446,6 +4446,10 @@ second `.aria2` entry. Require the exact injected exception before any
 publication attempt. Verify the control and both components, then check
 the independent duplicate-name refusal.
 
+The GUI allocator witness requires one invocation with the isolated helper
+arguments in both `C` and `C.UTF-8`. Verify an intact non-UTF-8 path and
+reject NUL, missing or surplus LF, another path, empty or oversized output
+and a failed producer without assigning the destination variable.
 Check the exact bytes emitted by `private-root` and `coordination-roots`
 under UTF-8, lossy ASCII and UTF-16 stdout settings. A failure admitting
 the second registry must emit no paths. An output failure on `/dev/full`

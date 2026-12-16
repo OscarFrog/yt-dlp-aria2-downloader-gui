@@ -708,6 +708,48 @@ fi
                         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
                         self.assertTrue(leaf.is_dir())
 
+    def test_gui_runtime_requires_one_complete_allocator_record(self):
+        source = (PROJECT / 'download-video-gui.sh').read_bytes()
+        self.assertTrue(source.endswith(b'main "$@"\n'))
+        actor = source.removesuffix(b'main "$@"\n') + rb'''SCRIPT_DIR=$1
+code=$2
+original=$LC_ALL
+python3() {
+    [[ $# == 4 && $1 == -I && $2 == -B && $3 == "$SCRIPT_DIR/private-aria2-plan.py" && $4 == private-root ]] || return 92
+    printf 'allocator\n' >&2
+    cat -- response || return 93
+    return "$code"
+}
+RUNTIME_TMPDIR=unchanged
+status=0
+resolve_runtime_tmpdir RUNTIME_TMPDIR || status=$?
+[[ $LC_ALL == "$original" ]] || exit 81
+printf '%s' "$RUNTIME_TMPDIR"
+exit "$status"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            ordinary = b'/private path/%/\xff'
+            prefix = b'/' + 'é'.encode('utf-8') * 32766
+            self.assertEqual(len(prefix), 65533)
+            for label, payload, code, valid in (
+                ('one', ordinary + b'\n', 0, True), ('missing-lf', ordinary, 0, False),
+                ('extra-lf', ordinary + b'\n\n', 0, False), ('nul', b'/pri\0vate path/%/\xff\n', 0, False),
+                ('second', ordinary + b'\n/other\n', 0, False), ('failed', ordinary + b'\n', 73, False),
+                ('empty', b'', 0, False), ('limit', b'/' + b'a' * 65534 + b'\n', 0, False),
+                ('last-byte', prefix + b'a\n', 0, True), ('multibyte-limit', prefix + b'aa\n', 0, False),
+            ):
+                (root / 'response').write_bytes(payload)
+                for locale in ('C', 'C.UTF-8'):
+                    with self.subTest(case=label, locale=locale):
+                        result = subprocess.run(['bash', '-s', '--', str(PROJECT), str(code)], input=actor,
+                                                env=dict(os.environ, LC_ALL=locale), cwd=root,
+                                                capture_output=True, timeout=5, check=False)
+                        self.assertEqual(result.stderr.count(b'allocator\n'), 1)
+                        self.assertEqual(result.returncode, 0 if valid else 1)
+                        self.assertEqual(result.stdout, payload[:-1] if valid else b'unchanged')
+                        self.assertEqual(result.stderr, b'allocator\n')
+
     def test_completion_never_substitutes_another_media_path(self):
         actions = {
             'download-video.sh': r'''

@@ -173,7 +173,10 @@ claiming post-return immutability.
    only system/current-user-owned chains whose shared writable components use
    sticky-bit protection; and validate required host commands, adjacent engine
    files, and `setsid` capabilities. Unsafe optional roots fall back to the
-   independently validated standard locations.
+   independently validated standard locations. Before exporting the GUI
+   temporary root, require the allocator to succeed and emit exactly one
+   LF-terminated absolute path in fewer than 65,536 bytes including the LF.
+   Reject NUL or extra lines before shell substitution can discard them.
 2. Load `gui.conf` only when it is a regular non-symbolic-link file within the
    64 KiB and 128-line limits. Require EOF at the measured byte count and
    reject embedded NULs before applying either preference. Split each line at

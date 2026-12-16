@@ -234,11 +234,22 @@ resolve_runtime_tmpdir() {
     fi
     # GUI URL input and live diagnostics need the same local-filesystem and
     # private-permission guarantees as the engine's authentication metadata.
-    # shellcheck disable=SC2310 # A rejected private path cannot host a dialog.
-    if ! resolved_candidate=$(python3 -I -B "${helper_path}" private-root) \
-        || ! gui_private_root_name_is_safe "${resolved_candidate}"; then
-        return 1
-    fi
+    # Inspect the byte record before command substitution can hide a NUL or
+    # surplus LF. Pipefail also rejects a valid prefix from a failed helper.
+    resolved_candidate=$(
+        python3 -I -B "${helper_path}" private-root | (
+            if IFS= LC_ALL=C read -r -d '' -n 65536 resolved_candidate; then
+                exit 1
+            elif (($? != 1)); then
+                exit 1
+            fi
+            [[ ${resolved_candidate} == *$'\n' ]] || exit 1
+            resolved_candidate=${resolved_candidate%$'\n'}
+            # shellcheck disable=SC2310 # Reject the entire path before exporting it.
+            gui_private_root_name_is_safe "${resolved_candidate}" || exit 1
+            printf '%s' "${resolved_candidate}"
+        )
+    ) || return 1
 
     printf -v "${output_variable}" '%s' "${resolved_candidate}" || return 1
     return 0
