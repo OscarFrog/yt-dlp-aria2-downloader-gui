@@ -2943,7 +2943,12 @@ The automated suite checks, among other things:
   name, continued offline lookup when only the optional registry is unsafe,
   exact single-line registry markers without symlinks, offline preparation
   with unchanged empty curl logs and a five-record stdout attestation even
-  when an unsafe optional registry triggers a warning on stderr,
+  when an unsafe optional registry triggers a warning on stderr.
+  The `runtime-compat` mock group exercises versioned paths containing spaces,
+  Unicode and `=`. It requires status 69 and the parser diagnostic before
+  planning or downloading on unsupported records, NUL, missing or extra LF,
+  a changed key under `nocasematch` or path/version disagreement. It separately
+  checks the minimum-version refusal of a well-formed older runtime,
   a first offline bootstrap that reaches the stable yt-dlp lookup once
   (curl exits 7, update returns 1 and neither current name is created),
   descriptor/path lock identity, repair of invalid active runtimes

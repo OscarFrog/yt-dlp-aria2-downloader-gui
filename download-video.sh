@@ -795,33 +795,55 @@ check_runtime_compatibility() {
     check_aria2_capabilities
 }
 
-# Parse the line-safe, versioned contract emitted by the adjacent runtime
-# manager. Reject extra or reordered fields so diagnostics can never be
-# mistaken for executable paths.
+# Consume the private capture only after successful supervised preparation.
+# Count complete records in bytes: read skips NUL and fails on a missing LF.
 parse_managed_runtime_attestation() {
-    local attestation=$1
+    local LC_ALL=C
+    local capture=$1 size='' line='' bytes=0
+    local yt_path yt_version deno_version root
     local -a fields=()
 
-    mapfile -t fields <<<"${attestation}"
-    if ((${#fields[@]} != 5)) \
-        || [[ ${fields[0]} != 'runtime-contract=1' ]] \
-        || [[ ${fields[1]} != yt-dlp-path=* ]] \
-        || [[ ${fields[2]} != yt-dlp-version=* ]] \
-        || [[ ${fields[3]} != deno-path=* ]] \
-        || [[ ${fields[4]} != deno-version=* ]]; then
+    if [[ -f ${capture} && ! -L ${capture} ]]; then
+        {
+            # Measure the same open capture that supplies the records.
+            if size=$(stat -Lc '%s' -- /proc/self/fd/0) \
+                && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
+                while IFS= read -r line; do
+                    fields+=("${line}")
+                    bytes=$((bytes + ${#line} + 1))
+                    if ((${#fields[@]} > 5)); then
+                        break
+                    fi
+                done
+            fi
+        } 2>/dev/null <"${capture}" || return 1
+    fi
+    if ((${#fields[@]} != 5)) || ! test "${bytes}" = "${size}"; then
         error 'the managed runtime attestation is malformed or unsupported.'
         return 1
     fi
 
-    YTDLP_BIN=${fields[1]#yt-dlp-path=}
-    MANAGED_YTDLP_VERSION=${fields[2]#yt-dlp-version=}
-    DENO_BIN=${fields[3]#deno-path=}
-    MANAGED_DENO_VERSION=${fields[4]#deno-version=}
-    if [[ -z ${YTDLP_BIN} || -z ${MANAGED_YTDLP_VERSION} ||
-        -z ${DENO_BIN} || -z ${MANAGED_DENO_VERSION} ]]; then
-        error 'the managed runtime attestation contains an empty value.'
+    # Rebuild the five fields literally, even under inherited nocasematch.
+    # Only the first '=' separates the key from a path.
+    yt_path=${fields[1]#*=}
+    yt_version=${fields[2]#*=}
+    deno_version=${fields[4]#*=}
+    root=${yt_path%"/yt-dlp/${yt_version}/yt-dlp_linux"}
+    if [[ ${root} != /* || ${root} == *$'\r'* ]] \
+        || [[ ! ${yt_version} =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}([.][0-9]{6})?$ ]] \
+        || [[ ! ${deno_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || ! test "${fields[0]}" = 'runtime-contract=1' \
+        || ! test "${fields[1]}" = "yt-dlp-path=${root}/yt-dlp/${yt_version}/yt-dlp_linux" \
+        || ! test "${fields[2]}" = "yt-dlp-version=${yt_version}" \
+        || ! test "${fields[3]}" = "deno-path=${root}/deno/${deno_version}/deno" \
+        || ! test "${fields[4]}" = "deno-version=${deno_version}"; then
+        error 'the managed runtime attestation is malformed or unsupported.'
         return 1
     fi
+    YTDLP_BIN=${yt_path}
+    MANAGED_YTDLP_VERSION=${yt_version}
+    DENO_BIN=${fields[3]#*=}
+    MANAGED_DENO_VERSION=${deno_version}
     MANAGED_RUNTIME_ATTESTED=true
 }
 
@@ -3292,7 +3314,6 @@ initialize_runtime_dependencies() {
     local script_dir
     local runtime_manager
     local runtime_action
-    local runtime_attestation=''
     local runtime_status=0
 
     # shellcheck disable=SC2310 # Both managed and external runtimes require this platform.
@@ -3397,14 +3418,13 @@ initialize_runtime_dependencies() {
             error 'unable to initialize the managed yt-dlp and Deno runtimes.'
             exit 69
         fi
-        runtime_attestation=$(<"${RUNTIME_ATTESTATION_TMP}")
-        rm -f -- "${RUNTIME_ATTESTATION_TMP}"
-        RUNTIME_ATTESTATION_TMP=''
         # shellcheck disable=SC2310 # The parser checks every assignment and reports bounded diagnostics.
-        if ! parse_managed_runtime_attestation "${runtime_attestation}"; then
+        if ! parse_managed_runtime_attestation "${RUNTIME_ATTESTATION_TMP}"; then
             error 'unable to resolve the attested managed runtimes.'
             exit 69
         fi
+        rm -f -- "${RUNTIME_ATTESTATION_TMP}"
+        RUNTIME_ATTESTATION_TMP=''
     fi
     readonly YTDLP_BIN DENO_BIN MANAGED_RUNTIME_ATTESTED
     readonly MANAGED_YTDLP_VERSION MANAGED_DENO_VERSION

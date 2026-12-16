@@ -125,18 +125,29 @@ if [[ ${MOCK_RUNTIME_MANAGER_BLOCK:-0} == 1 ]]; then
         sleep 1
     done
 fi
-if [[ ${MOCK_RUNTIME_ATTESTATION_MALFORMED:-0} == 1 ]]; then
-    printf '%s\n' 'runtime-contract=unsupported'
-    exit 0
-fi
 if (($# != 2)) || [[ $1 != prepare || ($2 != update && $2 != require) ]]; then
     exit 64
 fi
+if [[ ${MOCK_RUNTIME_ATTESTATION_MALFORMED:-0} == 1 ]]; then
+    tee -- "${MOCK_RUNTIME_MANAGER_LOG}.sent" <"${MOCK_RUNTIME_MANAGER_LOG}.reply"
+    exit 0
+fi
+root="${0%/*}/runtime=été test"
+yt_version=${MOCK_MANAGED_YTDLP_VERSION:-2026.06.09}
+case ${yt_version} in
+    2026.06.09 | 2026.06.08) ;;
+    *) exit 64 ;;
+esac
+deno_version=2.3.0
+yt_path="${root}/yt-dlp/${yt_version}/yt-dlp_linux"
+deno_path="${root}/deno/${deno_version}/deno"
+install -Dm 0755 -- "${MOCK_MANAGED_YTDLP_PATH:?}" "${yt_path}"
+install -Dm 0755 -- "${MOCK_MANAGED_DENO_PATH:?}" "${deno_path}"
 printf 'runtime-contract=1\n'
-printf 'yt-dlp-path=%s\n' "${MOCK_MANAGED_YTDLP_PATH:?}"
-printf 'yt-dlp-version=%s\n' "${MOCK_MANAGED_YTDLP_VERSION:-2026.06.09}"
-printf 'deno-path=%s\n' "${MOCK_MANAGED_DENO_PATH:?}"
-printf 'deno-version=%s\n' "${MOCK_MANAGED_DENO_VERSION:-2.3.0}"
+printf 'yt-dlp-path=%s\n' "${yt_path}"
+printf 'yt-dlp-version=%s\n' "${yt_version}"
+printf 'deno-path=%s\n' "${deno_path}"
+printf 'deno-version=%s\n' "${deno_version}"
 EOF_RUNTIME_MANAGER
     chmod 0755 -- "${MANAGED_ENGINE_DIR}/runtime-manager.sh"
 

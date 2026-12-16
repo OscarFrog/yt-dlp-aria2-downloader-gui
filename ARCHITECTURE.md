@@ -1492,9 +1492,12 @@ deno-version=<validated version>
 The separator is the first `=`; values are nonempty, line-safe strings without
 escaping. Paths identify versioned assets, never `current` or `previous`.
 The engine captures stdout privately and first requires successful supervised
-completion. Shell command substitution removes trailing newlines; the parser
-then requires exactly five ordered fields and rejects extra, missing, reordered
-or unsupported-contract records. There is no unknown value or optional field.
+completion. The parser reads the regular capture directly, below 64 KiB. It
+accounts for every byte of the five LF-terminated records, rejecting NUL,
+CR, a missing final LF and extra lines. It matches literal keys in order and
+binds both paths to the same absolute runtime root, the declared stable or
+nightly yt-dlp version and the declared Deno triplet before publishing any
+field. There is no unknown value or optional field.
 Version compatibility is checked again without repeating the manager's
 capability probes. Future incompatible changes require a new contract and coordinated reader support;
 unknown fields are not silently ignored.

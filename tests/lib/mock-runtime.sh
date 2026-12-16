@@ -23,6 +23,9 @@ declare -g \
 test_mock_managed_runtime_attestation() {
     local deno_control_log="${TEST_ROOT}/managed-deno-control.log"
     local ytdlp_control_log="${TEST_ROOT}/managed-ytdlp-control.log"
+    local variant reference
+    local root="${MANAGED_ENGINE_UNDER_TEST%/*}/runtime=été test"
+    local reply="${MOCK_RUNTIME_MANAGER_LOG}.reply" sent="${MOCK_RUNTIME_MANAGER_LOG}.sent"
     local -a runtime_manager_arguments=()
 
     # A managed launch consumes one runtime-manager attestation and must not
@@ -65,17 +68,48 @@ test_mock_managed_runtime_attestation() {
         'yt-dlp 2026.06.09 or later is required' \
         'managed runtime minimum-version diagnostic'
 
-    prepare_argument_log 'managed-runtime-malformed-attestation'
-    assert_status 69 'malformed managed runtime attestation is rejected' \
-        env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE \
-        YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
-        MOCK_RUNTIME_ATTESTATION_MALFORMED=1 \
-        "${MANAGED_ENGINE_UNDER_TEST}" \
-        --output-dir "${OUTPUT_DIR}" \
-        -- 'https://example.com/watch?v=managed-malformed-attestation'
-    assert_text_contains "${ASSERT_OUTPUT}" \
-        'managed runtime attestation is malformed or unsupported' \
-        'malformed managed runtime attestation diagnostic'
+    for variant in unsupported nul missing-lf extra-lf key-case mismatch; do
+        prepare_argument_log "managed-runtime-malformed-attestation-${variant}"
+        : >"${MOCK_RUNTIME_MANAGER_LOG}"
+        : >"${sent}"
+        # Keep the first four fields and both executables valid except in
+        # the truncated case. Preserve injected NUL and final LF in files.
+        {
+            if [[ ${variant} != unsupported ]]; then
+                printf '%s\n' 'runtime-contract=1' "yt-dlp-path=${root}/yt-dlp/2026.06.09/yt-dlp_linux" \
+                    'yt-dlp-version=2026.06.09' "deno-path=${root}/deno/2.3.0/deno"
+            fi
+            case ${variant} in
+                unsupported) printf 'runtime-contract=unsupported\n' ;;
+                nul) printf 'deno-ver\0sion=2.3.0\n' ;;
+                missing-lf) printf 'deno-version=2.3.0' ;;
+                extra-lf) printf 'deno-version=2.3.0\n\n' ;;
+                key-case) printf 'Deno-version=2.3.0\n' ;;
+                mismatch) printf 'deno-version=2.3.1\n' ;;
+                *) test_error 'Unknown runtime attestation fixture.' ;;
+            esac
+        } >"${reply}"
+        reference=$(capture_empty_mock_logs "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}")
+        assert_status 69 "malformed managed runtime attestation: ${variant}" \
+            env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE \
+            YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
+            MOCK_RUNTIME_ATTESTATION_MALFORMED=1 \
+            bash -O nocasematch "${MANAGED_ENGINE_UNDER_TEST}" \
+            --output-dir "${OUTPUT_DIR}" \
+            -- 'https://example.com/watch?v=managed-malformed-attestation'
+        assert_text_contains "${ASSERT_OUTPUT}" \
+            'managed runtime attestation is malformed or unsupported' \
+            "attestation parser diagnostic: ${variant}"
+        read_arguments "${MOCK_RUNTIME_MANAGER_LOG}" runtime_manager_arguments
+        assert_equals '2' "${#runtime_manager_arguments[@]}" 'offline preparation argument count'
+        assert_equals 'prepare' "${runtime_manager_arguments[0]}" 'offline preparation command'
+        assert_equals 'require' "${runtime_manager_arguments[1]}" 'offline preparation action'
+        if [[ ! -s ${sent} ]] || ! cmp -s -- "${reply}" "${sent}"; then
+            test_error "Cannot confirm the emitted attestation: ${variant}"
+        fi
+        assert_mock_logs_stayed_empty "${reference}" "invalid attestation reached yt-dlp: ${variant}" \
+            "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
+    done
 }
 
 test_mock_runtime_version_formats() {
