@@ -1626,6 +1626,35 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(len({item["label"] for item in french}), 2, "French mixes need distinct visible labels")
         self.assertTrue(all("variant" in item["label"] for item in french))
 
+        # Without a master, the extractor alone supplies the grouping keys.
+        # Distinct requests must not collapse because True == 1 == 1.0.
+        first, second = [dict(item) for item in self.plan["formats"] if item.get("language") == "fr"]
+        for item in (first, second):
+            del item["manifest_url"]
+        plan = {"extractor_key": "ArteTV", "formats": [first, second]}
+        fetch = FakeFetch({})
+        for left, right, expected in ((1, 1, ["VF-audio-cinema"]), (1, "1", [original, "VF-audio-cinema"]),
+                                      (None, None, [original, "VF-audio-cinema"]), ("", "", [original, "VF-audio-cinema"]),
+                                      (0, 0, [original, "VF-audio-cinema"])):
+            with self.subTest(left=left, right=right):
+                first["audio_track"] = {"id": left}
+                second["audio_track"] = {"id": right}
+                rows = ARTE.build_catalogue(plan, fetch, audio_only=True)["audio"]
+                self.assertEqual([row["source"]["format_id"] for row in rows], expected)
+        first["audio_track"] = {"id": 1}
+        for field in ("id", "track-name", "source-name"):
+            for value in (True, False, 1.0, [], {}, ["mix"], {"text": "mix"}):
+                with self.subTest(field=field, value=value):
+                    second["audio_track"] = {"id": 1}
+                    second.pop("name", None)
+                    if field == "source-name":
+                        second["name"] = value
+                    else:
+                        second["audio_track"]["name" if field == "track-name" else "id"] = value
+                    with self.assertRaisesRegex(ARTE.ArteError, r"^Audio track grouping metadata is invalid\Z"):
+                        ARTE.build_catalogue(plan, fetch, audio_only=True)
+        self.assertEqual(fetch.calls, [])
+
     def test_explicit_hearing_role_metadata(self):
         item = next(item for item in self.plan["formats"] if item.get("language") == "de")
         item["roles"] = ["hearing_impaired"]
@@ -1707,6 +1736,63 @@ class CatalogueTests(unittest.TestCase):
             self.assertNotIn(b"Traceback", result.stderr)
             self.assertRaises(FileNotFoundError, output.lstat)
 
+    def test_gui_requires_complete_choice_records(self):
+        source = (ROOT / "download-video-gui.sh").read_text(encoding="utf-8")
+        entrypoint = 'main "$@"\n'
+        self.assertTrue(source.endswith(entrypoint))
+        self.assertEqual(source.count("arte_gui_catalogue() {"), 1)
+        # Keep the actual validator, selection updates and final handoff.
+        # Cut only a successful receipt after the first valid two-byte ID.
+        script = source[:-len(entrypoint)].replace("arte_gui_catalogue() {", "emit_catalogue() {") + r'''
+SCRIPT_DIR=$1
+TEMP_DIR=$2
+FAULT=$3
+ARTE_CATALOG_FILE="$TEMP_DIR/catalogue.json"
+ARTE_SELECTION_FILE="$TEMP_DIR/selection.json"
+LOG_FILE="$TEMP_DIR/live.log"
+wait_for_arte_catalogue() { :; }
+show_error() { printf '%s\n' "$1" >&2; }
+show_error_with_log() { exit 71; }
+run_zenity_capture() {
+    case $1 in
+        selected_audio) printf -v "$1" '%s' 'ja|fr' ;;
+        selected_subtitles) printf -v "$1" '%s' 'fr|de-forced' ;;
+        *) exit 72 ;;
+    esac
+    ZENITY_STATUS=0
+}
+arte_gui_catalogue() {
+    if [[ $1 == choice && $3 == "$FAULT" ]]; then
+        emit_catalogue "$@" >"$TEMP_DIR/complete" || exit 73
+        head -c 9 -- "$TEMP_DIR/complete" | tee -- "$TEMP_DIR/sent" || exit 74
+    else
+        emit_catalogue "$@"
+    fi
+}
+select_arte_tracks
+'''
+        catalogue = ARTE.public_catalogue(self.catalogue())
+        for fault, answer, label in (("none", b"", b""), ("audio", b"ja|fr", b"audio"),
+                                     ("subtitles", b"fr|de-forced", b"subtitle")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                ARTE.write_json(work / "catalogue.json", catalogue)
+                result = subprocess.run(["bash", "-s", "--", ROOT, work, fault], input=script.encode("utf-8"),
+                                        capture_output=True, timeout=10)
+                handoff = work / "selection.json"
+                if fault == "none":
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                    self.assertRaises(FileNotFoundError, (work / "sent").lstat)
+                    selected = json.loads(handoff.read_bytes())
+                    self.assertEqual((selected["audio"], selected["subtitles"]), (["ja", "fr"], ["fr", "de-forced"]))
+                    self.assertEqual((selected["audio_mode"], selected["subtitle_mode"]), ("custom", "custom"))
+                else:
+                    self.assertEqual((work / "complete").read_bytes(), b"custom\0" + answer + b"\0\xff")
+                    self.assertEqual((work / "sent").read_bytes(), b"custom\0" + answer.split(b"|")[0])
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (65, b"", b"Choose available " + label + b" tracks without duplicate entries.\n"))
+                    self.assertRaises(FileNotFoundError, handoff.lstat)
+
     def test_gui_rejects_inconsistent_track_state_before_rows_and_choice(self):
         source = (ROOT / "download-video-gui.sh").read_text(encoding="utf-8")
         start = "<<'PY_ARTE_GUI'\n"
@@ -1749,8 +1835,9 @@ class CatalogueTests(unittest.TestCase):
                             self.assertEqual((result.returncode, result.stderr), (0, b""))
                             if mode == "rows":
                                 self.assertEqual(result.stdout.split(b"\0")[:5], [b"ja", b"fr", b"ja", b"fr", b""])
+                                self.assertTrue(result.stdout.endswith(b"\0\xff"))
                             else:
-                                self.assertEqual(result.stdout, b"custom\0ja\0")
+                                self.assertEqual(result.stdout, b"custom\0ja\0\xff")
                         else:
                             self.assertEqual(result.returncode, 65)
                             self.assertEqual(result.stdout, b"")

@@ -3514,6 +3514,16 @@ tail() {
 }
 trap cleanup EXIT
 case $fault in
+    pattern)
+        # A fixed redaction pattern must not depend on a successful printf
+        # substitution during EXIT. Exercise the failure before cleanup.
+        printf() {
+            if [[ $# == 1 && $1 == '\170\150\141\155\163\164\145\162' ]]; then return 23; fi
+            builtin printf "$@"
+        }
+        rc=0
+        printf '\170\150\141\155\163\164\145\162' || rc=$?
+        [[ $rc == 23 ]] || exit 92 ;;
     append | copy | bound)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
@@ -3537,13 +3547,16 @@ exit 7
             'final-failure': b'the published diagnostic log failed final validation.',
         }
         sizes = {'prefix': 'open', 'extra': 'assembled', 'grown': 'final'}
-        for fault in ('normal', 'append', 'copy', 'bound', *sizes, *warnings):
+        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', *sizes, *warnings):
             with self.subTest(fault=fault):
                 state = self.root / fault
                 session = state / 'session'
                 state.mkdir(mode=0o700)
                 session.mkdir(mode=0o700)
                 (session / 'live.log').write_bytes(b'diagnostic\n')
+                if fault == 'pattern':
+                    (session / 'url.txt').write_bytes(b'private fixture\n')
+                    (session / 'live.log').write_bytes(b'diagnostic \170\150\141\155\163\164\145\162\n')
                 (state / 'input').write_bytes(b'x' * (65537 if fault == 'bound' else 10))
                 foreign = state / 'foreign'
                 foreign.write_bytes(b'preserve this content\n')
@@ -3553,10 +3566,14 @@ exit 7
                     cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                     capture_output=True, timeout=10, check=False,
                 )
-                if fault == 'normal':
+                if fault in ('normal', 'pattern'):
+                    self.assertEqual(result.returncode, 7, result.stderr)
                     self.assertEqual((result.stdout, result.stderr), (b'', b''))
                     retained, = state.glob('download-*.log')
-                    self.assertTrue(retained.read_bytes().startswith(b'diagnostic\n'))
+                    prefix = b'diagnostic [REDACTED_SOURCE]\n' if fault == 'pattern' else b'diagnostic\n'
+                    payload = retained.read_bytes()
+                    self.assertTrue(payload.startswith(prefix))
+                    self.assertNotIn(b'\170\150\141\155\163\164\145\162', payload.lower())
                     self.assertFalse(list(state.glob('.download-*.log.part')))
                 elif fault in ('append', 'copy', 'bound'):
                     prefix = b'' if fault == 'append' else b'read\n'

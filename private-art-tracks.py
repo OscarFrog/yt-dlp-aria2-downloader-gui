@@ -971,9 +971,16 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         # Explicit track IDs can identify alternate encodings. Identical
         # labels and languages alone cannot identify two different mixes.
         own = source.get("audio_track") or {}
-        name = (rendition or {}).get("NAME") or own.get("name") or source.get("name")
-        semantic = own.get("id") or (audio_url, canonical_digest(source["http_headers"]),
-                                     fmt_id if source.get("manifest_url") in dash else None)
+        name = (rendition or {}).get("NAME") or own.get("name")
+        if name is None or name == "":
+            name = source.get("name")
+        track_id = own.get("id")
+        # A Boolean or float can compare equal to a different mix's integer ID.
+        if ((name is not None and not isinstance(name, str))
+                or (track_id is not None and type(track_id) not in (str, int))):
+            raise ArteError("Audio track grouping metadata is invalid")
+        semantic = track_id or (audio_url, canonical_digest(source["http_headers"]),
+                                fmt_id if source.get("manifest_url") in dash else None)
         group = (lang, role, original, semantic, name)
         explicit_default = ((rendition or {}).get("DEFAULT") == "YES" or own.get("default") is True
                             or source.get("default") is True)

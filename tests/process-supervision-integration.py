@@ -5466,6 +5466,22 @@ os._exit(0)
         with self.assertRaisesRegex(self.failureException, 'unreadable foreign stat was accepted as an absent session'):
             require_conservative_refusal(mutant, 2)
 
+    def test_procfs_inventory_survives_inherited_noglob(self):
+        # Both the entry point and the separate sentinel shell must see self.
+        inventory = '''for task in /proc/[0-9]*/stat; do
+    if [[ $task == /proc/$$/stat ]]; then exit 0; fi
+done
+exit 92'''
+        for name in ('download-video.sh', 'download-video-gui.sh'):
+            with self.subTest(entry=name):
+                entry = self.root / name
+                entry.write_text('[[ $- == *f* ]] || exit 91\n' + self.source_without_main(name)
+                                 + '\n(\n' + inventory + '\n) || exit 93\nexec bash -c "$1"\n',
+                                 encoding='utf-8')
+                result = subprocess.run(['bash', str(entry), inventory], timeout=5,
+                                        env=dict(os.environ, SHELLOPTS='noglob'), capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_bash_quiescence_rejects_fork_after_enumeration(self):
         producer = '''import os, sys
 from pathlib import Path
@@ -8074,14 +8090,19 @@ os.write(1, b"complete")
         mutant = self.root / 'fault.sh'
         original = self.wrapper.read_text()
         needle = 'line = sys.stdin.buffer.readline(line_limit + 1)'
-        self.assertIn(needle, original)
-        mutant.write_text(original.replace(needle, 'raise RuntimeError("PRIVATE_EXCEPTION")'))
+        self.assertEqual(original.count(needle), 1)
+        # Fail only after receiving the complete line. Otherwise the producer
+        # could lose its stderr reader before reaching the requested exit.
+        injection = needle + '\n        if line == b"PRIVATE_INPUT\\n": raise RuntimeError("PRIVATE_EXCEPTION")'
+        mutant.write_text(original.replace(needle, injection))
         for producer_status in (0, 23):
-            result = self.run_pipeline(b'PRIVATE_INPUT\n', producer_status, mutant)
-            self.assertEqual(result.returncode, 70, 'filter failure lost priority')
-            self.assertIn(b'[YTDLP_DIAGNOSTIC_FILTER_FAILED]', result.stderr)
-            self.assertNotIn(b'PRIVATE_', result.stderr, 'filter traceback disclosed private data')
-            self.assertNotIn(b'Traceback', result.stderr)
+            for flags in ('', 'errexit'):
+                with self.subTest(producer=producer_status, flags=flags), mock.patch.dict(os.environ, SHELLOPTS=flags):
+                    result = self.run_pipeline(b'PRIVATE_INPUT\n', producer_status, mutant)
+                    self.assertEqual(result.returncode, 70, 'filter failure lost priority')
+                    self.assert_private_result(result, 70)
+                    self.assertIn(b'[YTDLP_DIAGNOSTIC_FILTER_FAILED]', result.stderr)
+                    self.assertNotIn(b'Traceback', result.stderr)
 
     def test_descendant_holding_stderr_delays_completion_until_eof(self):
         # Removing the hold also releases a late descendant during fixture cleanup.

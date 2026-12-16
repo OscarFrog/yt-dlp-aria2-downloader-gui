@@ -689,6 +689,37 @@ class MediaValidationTests(unittest.TestCase):
                 candidate["streams"][2]["disposition"][field] ^= 1
                 with self.assertRaisesRegex(MEDIA.MediaError, reason):
                     MEDIA.validate_media(candidate, self.expected, {})
+        for index, field, bit, reason in (
+                (0, "default", 1, "Output video default disposition is invalid"),
+                (1, "default", 1, "Output default track disposition differs from the selection"),
+                (2, "forced", 0, "Output forced subtitle disposition differs from the selection")):
+            for value in (bool(bit), float(bit)):
+                with self.subTest(index=index, field=field, value=value):
+                    candidate = copy.deepcopy(self.probe)
+                    candidate["streams"][index]["disposition"][field] = value
+                    with self.assertRaisesRegex(MEDIA.MediaError, f"^{reason}$"):
+                        MEDIA.validate_media(candidate, self.expected, {})
+
+        # Only subtitle roles can authorize a forced track in the remux.
+        self.expected["audio"][0]["forced"] = False
+        self.expected["subtitles"][0].update(role="forced", forced=True)
+        self.probe["streams"][2]["disposition"]["forced"] = 1
+        MEDIA.validate_media(self.probe, self.expected, {})
+        self.probe["streams"][1]["disposition"]["forced"] = 1
+        for value in (True, "1"):
+            self.expected["audio"][0]["forced"] = value
+            with self.subTest(audio_forced=value), self.assertRaisesRegex(MEDIA.MediaError, "^Forced audio disposition is invalid$"):
+                MEDIA.validate_media(self.probe, self.expected, {})
+
+    def test_source_disposition_can_be_absent_but_must_be_an_object_if_present(self) -> None:
+        self.probe["streams"].pop()
+        video = self.probe["streams"][0]
+        del video["disposition"]
+        MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+        for value in (None, False, [], ""):
+            video["disposition"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(MEDIA.MediaError, r"^Output contains an invalid disposition\Z"):
+                MEDIA.validate_media(self.probe, self.expected, {}, source=True)
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
         self.probe["streams"].pop()
@@ -833,6 +864,11 @@ class MediaValidationTests(unittest.TestCase):
         self.probe["packet_evidence"]["2"]["count"] = 0
         with self.assertRaisesRegex(MEDIA.MediaError, "no packets"):
             MEDIA.validate_media(self.probe, self.expected, {})
+        # The subtitle probe records presence from a single packet, unlike audio/video counts.
+        for value in (True, 1.0, 1.5, 2):
+            self.probe["packet_evidence"]["2"]["count"] = value
+            with self.subTest(count=value), self.assertRaisesRegex(MEDIA.MediaError, "^Selected subtitle packet evidence is invalid$"):
+                MEDIA.validate_media(self.probe, self.expected, {})
         self.probe["packet_evidence"]["2"]["count"] = 1
         self.probe["format"]["tags"]["comment"] = "private metadata must disappear"
         with self.assertRaisesRegex(MEDIA.MediaError, "extraction metadata"):
@@ -877,6 +913,45 @@ class MediaValidationTests(unittest.TestCase):
     def test_nonzero_matroska_duration_tag_is_an_endpoint(self) -> None:
         stream = {"start_time": "5.020", "tags": {"DURATION": "00:00:09.052000000"}}
         self.assertEqual(MEDIA.duration_from_stream(stream), MEDIA.Decimal("4.032"))
+
+    def test_stream_start_time_is_not_silently_reset(self) -> None:
+        # A 20 s stream allows a 1 s tail margin. Retain the signed clock when
+        # decoding Matroska endpoints, positioning FFprobe and checking its proof.
+        path = Path("fixture")
+        for fields, start, end, seek, target in (
+                ({}, "0", "20", r"10(?:\.0+)?%", "19"),
+                ({"start_time": "N/A"}, "0", "20", r"10(?:\.0+)?%", "19"),
+                ({"start_time": 0}, "0", "20", r"10(?:\.0+)?%", "19"),
+                ({"start_time": "-0.000"}, "0", "20", r"10(?:\.0+)?%", "19"),
+                ({"start_time": "-0.125"}, "-0.125", "19.875", r"9\.875%", "18.875"),
+                ({"start_time": "5"}, "5", "25", r"15(?:\.0+)?%", "24")):
+            with self.subTest(fields=fields):
+                tagged = {**fields, "tags": {"DURATION": "00:00:" + end}}
+                self.assertEqual(MEDIA.duration_from_stream(tagged), Decimal(20))
+                probe = probe_fixture()
+                audio = probe["streams"][1]
+                audio.update(fields, duration="20")
+                with fixture_probe(path, (1, seek, {"packets": [{"pts_time": end, "size": "40"}]}),
+                                   (1, r"%\+5", {"packets": [{"pts_time": start, "size": "40"}]})):
+                    packet = MEDIA.stream_evidence(path, audio, self.expected["audio"][0], Decimal(20))
+                self.assertEqual(Decimal(packet["target"]), Decimal(target))
+                probe["packet_evidence"]["1"] = packet
+                MEDIA.validate_media(probe, self.expected, {})
+
+        reason = "^Stream start time is invalid$"
+        for value in (None, True, "", [], "invalid", "NaN", "Infinity", "9000000001", "-9000000001"):
+            with self.subTest(stage="tag", value=value), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                MEDIA.duration_from_stream({"start_time": value, "tags": {"DURATION": "00:00:20"}})
+            audio = self.probe["streams"][1]
+            audio.update(start_time=value, duration="20")
+            with self.subTest(stage="probe", value=value):
+                reply = {"packets": [{"pts_time": "20", "size": "40"}]}
+                with mock.patch.object(MEDIA, "run_probe", return_value=reply) as read:
+                    with self.assertRaisesRegex(MEDIA.MediaError, reason):
+                        MEDIA.stream_evidence(path, audio, self.expected["audio"][0], Decimal(20))
+                    read.assert_not_called()
+            with self.subTest(stage="validate", value=value), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_original_packet_clock_cannot_be_rebased_or_stretched(self) -> None:
         stream = {"index": 0, "codec_name": "aac", "time_base": "1/1000"}

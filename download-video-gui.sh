@@ -7,9 +7,9 @@
 # ==============================================================================
 
 set -euo pipefail
-# Keep asynchronous children in this shell's process group until an explicit
-# setsid call. This guarantees that the isolated worker launch does not fork.
-set +m
+# Keep children in our group until setsid and expand /proc inventories even
+# when the caller exports monitor or noglob through SHELLOPTS.
+set +mf
 umask 077
 
 readonly APP_NAME='yt-dlp aria2 downloader'
@@ -19,6 +19,8 @@ readonly PROFILE_LABEL_AUDIO='Audio track (native format)'
 readonly PROGRESS_DIALOG_WIDTH=700
 readonly LOG_RETENTION_DAYS=15
 readonly LOG_MAX_BYTES=8388608
+# Both redactors need a fixed pattern even when output fails during EXIT.
+readonly DIAGNOSTIC_SOURCE_PATTERN=$'\170\150\141\155\163\164\145\162'
 readonly LOG_IDENTITY_SEPARATOR='============================================================'
 readonly LOG_IDENTITY_TITLE='Diagnostic log information'
 readonly ZENITY_CAPTURE_MAX_BYTES=65536
@@ -361,10 +363,8 @@ write_zenity_diagnostic() {
     local diagnostic_text=$2
     local file="${directory}/diagnostic.txt"
     local identity=''
-    local forbidden_source_name=''
 
     [[ ! -e ${file} && ! -L ${file} ]] || return 1
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162') || return 1
     set -C
     {
         # shellcheck disable=SC2310 # Confirm the path and its open file before assigning ownership.
@@ -374,7 +374,7 @@ write_zenity_diagnostic() {
         printf '%s\n' "${diagnostic_text}" \
             | LC_ALL=C sed -E \
                 -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
-                -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
+                -e "s/${DIAGNOSTIC_SOURCE_PATTERN}/[REDACTED_SOURCE]/gI" \
             | tail -c "${ZENITY_CAPTURE_MAX_BYTES}"
     } >"${file}"
 }
@@ -1860,7 +1860,6 @@ retained_log_matches_pin() {
 }
 
 retain_sanitized_log_impl() {
-    local forbidden_source_name=''
     local identity_snapshot=''
     local log_snapshot=''
     local pinned_fd=''
@@ -1938,10 +1937,9 @@ retain_sanitized_log_impl() {
         sanitization_input=${truncated_snapshot}
     fi
 
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
     if ! LC_ALL=C sed -E \
         -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
-        -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
+        -e "s/${DIAGNOSTIC_SOURCE_PATTERN}/[REDACTED_SOURCE]/gI" \
         -- "${sanitization_input}" >"${sanitized_snapshot}"; then
         rm -f -- "${retention_files[@]}" || true
         gui_cleanup_warning 'unable to sanitize the diagnostic log.'
@@ -3382,11 +3380,35 @@ try:
             result = ['custom', '|'.join(choices)]
     else:
         raise ValueError('invalid GUI operation')
-    sys.stdout.buffer.write(('\0'.join(result) + '\0').encode('utf-8'))
+    # 0xff cannot occur in UTF-8. A valid ID prefix is not a complete choice.
+    payload = ('\0'.join(result) + '\0').encode('utf-8') + b'\xff'
+    if sys.stdout.buffer.write(payload) != len(payload):
+        raise ValueError('incomplete track result')
+    sys.stdout.buffer.flush()
 except (OSError, ValueError, TypeError, KeyError, IndexError):
     print('Error: invalid track catalogue or selection; analyze the programme again.', file=sys.stderr)
     sys.exit(65)
 PY_ARTE_GUI
+}
+
+# mapfile can succeed with a short last field. Check the end marker and
+# the layout before replacing either array used by the selection dialog.
+read_arte_gui_result() {
+    local LC_ALL=C
+    local -n output=$1
+    local -a records=()
+    local count
+
+    mapfile -d '' -t -n 263 records <"$2" || return 1
+    count=$((${#records[@]} - 1))
+    ((count >= 2 && count <= 261)) || return 1
+    [[ ${records[count]} == $'\xff' ]] || return 1
+    case $1 in
+        rows) ((count >= 5 && (count - 5) % 4 == 0)) || return 1 ;;
+        choice) ((count == 2)) || return 1 ;;
+        *) return 2 ;;
+    esac
+    output=("${records[@]:0:count}")
 }
 
 require_arte_dialog_success() {
@@ -3454,11 +3476,11 @@ select_arte_tracks() {
     # is explicit and is never replaced by another automatic recommendation.
     update_arte_choice "${state}" "${draft}" auto auto '' ''
     # shellcheck disable=SC2310 # One Python command validates the private state.
-    if ! arte_gui_catalogue rows "${state}" >"${rows_file}"; then
+    if ! arte_gui_catalogue rows "${state}" >"${rows_file}" \
+        || ! read_arte_gui_result rows "${rows_file}"; then
         show_error 'The track catalogue is invalid. Analyze the programme again.'
         exit 65
     fi
-    mapfile -d '' -t rows <"${rows_file}"
     default_audio=${rows[2]}
     information='Audio tracks: select one or more.'
     if [[ -n ${rows[4]} ]]; then
@@ -3485,19 +3507,19 @@ select_arte_tracks() {
     fi
     printf '%s' "${selected_audio}" >"${choice_file}"
     # shellcheck disable=SC2310 # Reject malformed/duplicate IDs before shell splitting.
-    if ! arte_gui_catalogue choice "${state}" audio "${choice_file}" >"${rows_file}"; then
+    if ! arte_gui_catalogue choice "${state}" audio "${choice_file}" >"${rows_file}" \
+        || ! read_arte_gui_result choice "${rows_file}"; then
         show_error 'Choose available audio tracks without duplicate entries.'
         exit 65
     fi
-    mapfile -d '' -t choice <"${rows_file}"
     selected_audio=${choice[1]}
     update_arte_choice "${state}" "${draft}" custom auto "${selected_audio}" '' "${default_audio}"
     # shellcheck disable=SC2310 # The helper alone computes language/default policy.
-    if ! arte_gui_catalogue rows "${state}" >"${rows_file}"; then
+    if ! arte_gui_catalogue rows "${state}" >"${rows_file}" \
+        || ! read_arte_gui_result rows "${rows_file}"; then
         show_error 'The track selection is invalid. Analyze the programme again.'
         exit 65
     fi
-    mapfile -d '' -t rows <"${rows_file}"
     selected_audio=${rows[0]}
     selected_subtitles=${rows[1]}
     default_audio=${rows[2]}
@@ -3539,11 +3561,11 @@ select_arte_tracks() {
         require_arte_dialog_success
         printf '%s' "${selected_subtitles}" >"${choice_file}"
         # shellcheck disable=SC2310 # Validate every ID before interpreting No subtitles.
-        if ! arte_gui_catalogue choice "${state}" subtitles "${choice_file}" >"${rows_file}"; then
+        if ! arte_gui_catalogue choice "${state}" subtitles "${choice_file}" >"${rows_file}" \
+            || ! read_arte_gui_result choice "${rows_file}"; then
             show_error 'Choose available subtitle tracks without duplicate entries.'
             exit 65
         fi
-        mapfile -d '' -t choice <"${rows_file}"
         subtitle_mode=${choice[0]}
         selected_subtitles=${choice[1]}
         if [[ ${subtitle_mode} != conflict ]]; then

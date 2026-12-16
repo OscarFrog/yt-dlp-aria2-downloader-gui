@@ -54,7 +54,7 @@ class SubtitleError(Exception):
 
 def timestamp_ms(value: str, *, srt: bool = False) -> int:
     match = TIMESTAMP.fullmatch(value)
-    if match is None or (not srt and (not value.isascii() or match[4] != ".")):
+    if match is None or not value.isascii() or (not srt and match[4] != "."):
         raise SubtitleError("Subtitle timestamp is invalid")
     return ((int(match[1] or 0) * 60 + int(match[2])) * 60 + int(match[3])) * 1000 + int(match[5])
 
@@ -171,7 +171,7 @@ def parse_webvtt(payload: bytes | str) -> dict:
                 if not separator or key in entries:
                     raise SubtitleError("Subtitle timestamp map is invalid")
                 entries[key] = data
-            if set(entries) != {"LOCAL", "MPEGTS"} or not re.fullmatch(r"\d{1,10}", entries["MPEGTS"]):
+            if set(entries) != {"LOCAL", "MPEGTS"} or not re.fullmatch(r"[0-9]{1,10}", entries["MPEGTS"]):
                 raise SubtitleError("Subtitle timestamp map is invalid")
             ticks = int(entries["MPEGTS"])
             if ticks >= MPEGTS_WRAP:

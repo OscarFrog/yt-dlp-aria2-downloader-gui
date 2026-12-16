@@ -398,7 +398,10 @@ to the current single native-audio profile.
    the valid local source. An unsupported rename has no effect, so check for
    cancellation again before attempting a hard link. Check after the atomic
    operation and after confirmation/descriptor cleanup and handler restoration,
-   before emitting a success path. A server-created final name is preserved
+   before emitting a success path. Both publication routes attempt every
+   handler restoration. An existing failure or cancellation observed at the
+   first restoration failure takes precedence. A restoration failure alone
+   prevents a success receipt. A server-created final name is preserved
    when acknowledgement fails or cancellation arrives during publication.
    I/O failures expose the publication stage and numeric errno, never raw
    exception text or filenames. This is one-file atomic naming, not a multi-filesystem
@@ -939,7 +942,10 @@ lines are discarded through their newline. The filter continues consuming throug
 after its emission limit. Producer stdout bypasses the filter byte-for-byte,
 preserving JSON, results and progress. The pipeline captures `PIPESTATUS`
 immediately, prioritizes filter failure and otherwise preserves the producer's
-status. Local phase/status diagnostics and GUI log viewing remain available.
+status. Both diagnostic pipeline shells disable inherited `errexit` so they can
+inspect every status. The GUI and engine enable pathname expansion for procfs
+inventories, including the sentinel launched with exported `SHELLOPTS`.
+Local phase/status diagnostics and GUI log viewing remain available.
 This boundary covers stderr from supervised yt-dlp calls; it does not sanitize
 structured stdout, personal titles or local paths elsewhere in the application.
 Diagnostic filters ignore cooperative termination signals
@@ -1204,6 +1210,10 @@ limited to 65,536 bytes of UTF-8. Both paths use the engine's JSON decoder
 and selection validator on the same snapshots they consume. Duplicate keys,
 nonfinite numbers and inconsistent selection state stop the exchange with
 status 65 before any rows or choices are returned.
+Each internal reply carries NUL-terminated UTF-8 fields followed by one
+`0xff` byte, which is impossible inside UTF-8. Bash checks the marker and
+field count before using any ID. A short read ending on a valid ID cannot
+silently replace a multiple selection with a single choice.
 The GUI offers exactly two checklists, each with Cancel and Continue: audio,
 then subtitles with No subtitles as the first row. There is no mode selector
 or confirmation summary between these choices and the existing transfer.
@@ -1355,7 +1365,12 @@ cover a signal after successful worker reap but before that flag is armed;
 an older planning status cannot authorize media retention.
 
 Before publication, validation checks the frozen plan's provenance and the
-remuxed file's exact tracks, metadata and dispositions. Every video/audio
+remuxed file's exact tracks, metadata and dispositions. Default flags and
+audio/subtitle forced flags must match the expected integer bits. The
+single-packet subtitle probe records presence as an integer bit. Boolean
+and floating-point JSON values cannot stand in for these integers.
+An absent or `N/A` stream start means zero. A supplied start must be a
+valid finite offset, including legitimate negative values. Every video/audio
 stream must have a coherent own duration and actual packets reaching its
 expected tail and agrees with its source component's clock; a long
 subtitle/container duration cannot compensate for a truncated audio or video.
@@ -1737,7 +1752,9 @@ that tree:
   entries that used the generic icon and would mask the system entry. The
   recognized schemas cover the three direct-Exec comment layouts and the later
   stable-link layout; a direct target must be a canonical quoted absolute path
-  beneath HOME ending in `download-video-gui.sh`. The final erase scriptlet
+  beneath HOME ending in `download-video-gui.sh`. Path and ownership record
+  comparisons are case-sensitive even for a direct single-home invocation
+  with inherited shell options. The final erase scriptlet
   removes proven package-managed per-user data; migration preserves the
   portable launcher link and any current, modified, symbolic-link, or
   non-regular desktop candidate observed during validation. Each match requires

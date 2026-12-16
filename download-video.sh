@@ -7,9 +7,9 @@
 # ==============================================================================
 
 set -euo pipefail
-# Keep asynchronous children in this shell's process group until an explicit
-# setsid call. This makes the no-fork worker-registration contract deterministic.
-set +m
+# Keep children in our group until setsid and expand /proc inventories even
+# when the caller exports monitor or noglob through SHELLOPTS.
+set +mf
 umask 077
 
 readonly VERSION="2.4.8"
@@ -2245,7 +2245,7 @@ PY_YTDLP_DIAGNOSTICS
     # The quoted program is intentionally evaluated by the supervised shell.
     # shellcheck disable=SC2016
     run_supervised_command bash -c '
-        set -o pipefail
+        set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
         trap ":" HUP INT TERM
         diagnostic_filter=$1
         shift
@@ -4384,7 +4384,7 @@ execute_selected_transport() {
         # Redact every HTTP(S) token from aria2 diagnostics.
         # shellcheck disable=SC2016 # Expanded by the intentionally nested shell.
         run_supervised_command bash -c '
-            set -o pipefail
+            set +e -o pipefail # Always collect PIPESTATUS, even with inherited errexit.
             trap ":" HUP INT TERM
             # Keep both filters alive during cooperative cancellation so the
             # producer can finish its signal handler without a broken pipe.

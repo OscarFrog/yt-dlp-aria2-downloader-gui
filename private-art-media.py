@@ -190,6 +190,8 @@ def checked_expected(expected: dict) -> None:
             allowed_roles = {"main"} if kind == "audio" else {"full", "forced"}
             if track.get("role") not in allowed_roles or excluded_track(track, kind):
                 raise MediaError("Selection contains an excluded or unknown track role; select the tracks again")
+            if kind == "audio" and track.get("forced", False) is not False:
+                raise MediaError("Forced audio disposition is invalid")
             if kind == "subtitle" and (type(track.get("forced")) is not bool
                                        or track["forced"] != (track["role"] == "forced")):
                 raise MediaError("Forced subtitle disposition is invalid")
@@ -415,6 +417,17 @@ def run_probe(arguments: list[str]) -> dict:
     return value
 
 
+def stream_start(stream: dict) -> Decimal:
+    """Keep signed seconds. Only an omitted or unavailable FFprobe start defaults to zero."""
+    value = stream.get("start_time", "N/A")
+    if value == "N/A":
+        return Decimal(0)
+    start = decimal_value(value)
+    if start is None:
+        raise MediaError("Stream start time is invalid")
+    return start
+
+
 def duration_from_stream(stream: dict) -> Decimal | None:
     direct = decimal_value(stream.get("duration"), positive=True)
     if direct is not None:
@@ -427,7 +440,7 @@ def duration_from_stream(stream: dict) -> Decimal | None:
             seconds = decimal_value(fields[2])
             if seconds is not None and 0 <= seconds < 60 and int(fields[1]) < 60:
                 end = Decimal(fields[0]) * 3600 + Decimal(fields[1]) * 60 + seconds
-                start = decimal_value(stream.get("start_time")) or Decimal(0)
+                start = stream_start(stream)
                 return decimal_value(end - start, positive=True)
     return None
 
@@ -470,7 +483,7 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
             raise MediaError("Output contains duplicate or invalid stream indices")
         indices.add(index)
         kind = stream.get("codec_type")
-        disposition = stream.get("disposition") or {}
+        disposition = stream.get("disposition", {})
         if not isinstance(disposition, dict):
             raise MediaError("Output contains an invalid disposition")
         if kind not in categories or disposition.get("attached_pic", 0):
@@ -517,7 +530,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
     requested = decimal_value(selected.get("duration"), positive=True)
     # Match validate_media when the selected audio has no declared length.
     target_duration = max(duration, requested or video_duration)
-    start = decimal_value(stream.get("start_time")) or Decimal(0)
+    start = stream_start(stream)
     threshold = start + target_duration - tolerance(target_duration)
     seek = max(Decimal(0), start + target_duration - 10)
     # FFprobe's seek can land on an earlier keyframe. A relative read duration
@@ -785,7 +798,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             raise MediaError("Audio and video durations are inconsistent")
         end = decimal_value(packet.get("end"))
         target = decimal_value(packet.get("target"))
-        start = decimal_value(stream.get("start_time")) or Decimal(0)
+        start = stream_start(stream)
         target_duration = max(actual, requested)
         required_target = start + target_duration - tolerance(target_duration)
         if target != required_target:
@@ -796,16 +809,22 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         for kind, streams, selected in (("audio", audio, expected["audio"]),
                                         ("subtitle", subtitles, expected["subtitles"])):
             for stream, track in zip(streams, selected):
-                disposition = stream.get("disposition") or {}
+                disposition = stream.get("disposition", {})
                 tags = checked_track_tags(stream, track["language"], source=False)
-                if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
-                    raise MediaError("Selected subtitle contains no packets")
+                if kind == "subtitle":
+                    # The single-packet probe stores int(present), not an arbitrary count.
+                    count = evidence.get(str(stream["index"]), {}).get("count", 0)
+                    if type(count) is not int or count not in (0, 1):
+                        raise MediaError("Selected subtitle packet evidence is invalid")
+                    if count == 0:
+                        raise MediaError("Selected subtitle contains no packets")
                 if tags.get("title") != track["title"]:
                     raise MediaError("Output track title differs from the selection")
-                if disposition.get("default", 0) != int(track["default"]):
+                default = disposition.get("default", 0)
+                if type(default) is not int or default != int(track["default"]):
                     raise MediaError("Output default track disposition differs from the selection")
-                forced = track.get("forced", False)
-                if disposition.get("forced", 0) != int(forced):
+                forced = disposition.get("forced", 0)
+                if type(forced) is not int or forced != int(track["role"] == "forced"):
                     raise MediaError("Output forced subtitle disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues") or {}
@@ -818,7 +837,8 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
             source_evidence = baseline.get("packet_evidence") or {}
             compare_clocks([*video, *audio], evidence, [*source_video, *source_audio], source_evidence)
-        if (video[0].get("disposition") or {}).get("default", 0) != 1:
+        video_default = video[0].get("disposition", {}).get("default", 0)
+        if type(video_default) is not int or video_default != 1:
             raise MediaError("Output video default disposition is invalid")
         format_tags = (probe.get("format") or {}).get("tags") or {}
         if not isinstance(format_tags, dict) or set(key.lower() for key in format_tags) - {"encoder"}:
