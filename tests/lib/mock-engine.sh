@@ -795,14 +795,39 @@ PY_RETAINED_REMUX
     esac
 }
 
+# Distinguish an empty response delivered successfully from a failed probe.
+# An optional decimal argument requires that value and its terminating LF.
+assert_hls_duration_reply() {
+    (($# == 2 || $# == 3)) || test_error 'Expected duration capture directory, phase and optional value.'
+    local directory=$1 phase=$2 objects status=0
+    local -a replies=()
+    objects=$(LC_ALL=C find "${directory}" -mindepth 1 -maxdepth 1 \
+        \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
+        || test_error "Cannot inspect the mock ${phase}-duration capture."
+    [[ ${objects} == '+' ]] \
+        || fail "The mock ${phase}-duration probe did not deliver exactly one complete reply."
+    replies=("${directory}"/reply.????????.ok)
+    if (($# == 3)); then
+        {
+            cmp -s -- "${replies[0]}" - || status=$?
+        } <<<"$3" || test_error 'Cannot supply the expected mock source duration.'
+    else
+        cmp -s -- "${replies[0]}" /dev/null || status=$?
+    fi
+    case ${status} in
+        0) ;;
+        1) fail "The mock ${phase}-duration probe did not deliver the expected duration." ;;
+        *) test_error "Cannot read the mock ${phase}-duration reply." ;;
+    esac
+}
+
 test_mock_engine_youtube_hls() {
     local hls_collision_result hls_existing_fd hls_existing_target hls_mkv_source_ffmpeg_args
     local hls_hardlink_fallback_result hardlink_failure_receipt
     local hls_mkv_source_result hls_publish_collision_result retained_reference
     local hls_publish_replacement_result hls_temp_replacement_result
     local oversized_hls_duration youtube_hls_failed_result activity_logs
-    local duration_capture duration_objects duration_comparison hls_output_fd
-    local -a duration_replies=()
+    local duration_capture hls_output_fd
     local youtube_hls_ffmpeg_args youtube_hls_final_duration_result
     local youtube_hls_result youtube_hls_source_duration_result
     local -a youtube_hls_arguments youtube_hls_ffmpeg_arguments
@@ -1114,21 +1139,7 @@ test_mock_engine_youtube_hls() {
         assert_text_contains "${ASSERT_OUTPUT}" \
             'unable to determine the repaired HLS source duration' \
             'oversized HLS duration diagnostic'
-        duration_objects=$(LC_ALL=C find "${duration_capture}" -mindepth 1 -maxdepth 1 \
-            \( -type f -name 'reply.????????.ok' -printf '+' -o -printf '?' \) 2>/dev/null) \
-            || test_error 'Cannot inspect the mock source-duration capture.'
-        [[ ${duration_objects} == '+' ]] \
-            || fail 'The mock source-duration probe did not deliver exactly one complete reply.'
-        duration_replies=("${duration_capture}"/reply.????????.ok)
-        duration_comparison=0
-        {
-            cmp -s -- "${duration_replies[0]}" - || duration_comparison=$?
-        } <<<"${oversized_hls_duration}" || test_error 'Cannot supply the expected mock source duration.'
-        case ${duration_comparison} in
-            0) ;;
-            1) fail 'The mock source-duration probe did not deliver the expected duration.' ;;
-            *) test_error 'Cannot read the mock source-duration reply.' ;;
-        esac
+        assert_hls_duration_reply "${duration_capture}" source "${oversized_hls_duration}"
         assert_mock_result_absent "${oversized_duration_result}" \
             'Oversized HLS duration published a result file.'
         assert_retained_mock_hls_remux "${OUTPUT_DIR}/Mock media [abc123].mp4" "${retained_reference}" \
@@ -1141,7 +1152,15 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'youtube-hls-source-duration-missing'
     youtube_hls_source_duration_result="${TEST_ROOT}/youtube-hls-source-duration-result.txt"
     rm -f -- "${youtube_hls_source_duration_result}"
-    assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' env MOCK_FFPROBE_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
+    duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the mock source-duration capture.'
+    assert_status 65 'YouTube HLS refuses a remux with an unknown source duration' \
+        env MOCK_FFPROBE_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+        MOCK_FFPROBE_DURATION_SOURCE="${OUTPUT_DIR}/Mock media [abc123].mp4" \
+        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
+    assert_hls_duration_reply "${duration_capture}" source
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the repaired HLS source duration' 'unknown HLS source duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown HLS source duration machine error'
     assert_mock_result_absent "${youtube_hls_source_duration_result}" \
@@ -1154,7 +1173,17 @@ test_mock_engine_youtube_hls() {
     prepare_argument_log 'youtube-hls-final-duration-missing'
     youtube_hls_final_duration_result="${TEST_ROOT}/youtube-hls-final-duration-result.txt"
     rm -f -- "${youtube_hls_final_duration_result}"
-    assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
+    duration_capture=$(mktemp -d --tmpdir="${TEST_ROOT}" 'hls-duration.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the mock final-duration capture.'
+    youtube_hls_ffmpeg_args=$(mktemp --tmpdir="${TEST_ROOT}" 'hls-duration-ffmpeg.XXXXXXXX' 2>/dev/null) \
+        || test_error 'Cannot prepare the remux output log.'
+    assert_status 65 'YouTube HLS refuses an MKV with an unknown remuxed duration' \
+        env MOCK_FFPROBE_MKV_DURATION_EMPTY=1 MOCK_FFPROBE_DURATION_CAPTURE="${duration_capture}" \
+        MOCK_FFMPEG_ARG_LOG="${youtube_hls_ffmpeg_args}" \
+        "${PROJECT_DIR}/download-video.sh" --output-dir "${OUTPUT_DIR}" --mode video \
+        --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_final_duration_result}" \
+        -- 'https://www.youtube.com/watch?v=youtube-hls-final-duration' {hls_output_fd}<&-
+    assert_hls_duration_reply "${duration_capture}" final
     assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the remuxed MKV duration' 'unknown remuxed MKV duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown remuxed MKV duration machine error'
     assert_mock_result_absent "${youtube_hls_final_duration_result}" \

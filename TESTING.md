@@ -3295,6 +3295,10 @@ Check the full value against 9 000 000 000 000 seconds before truncating
 to microseconds. Exercise the exact bound and a sub-microsecond excess.
 For an excessive source duration, verify exit 65, the retained source and
 the absence of both MKV and result file.
+For unknown source and remux durations, require exactly one successful
+empty probe reply for the expected input. Bind the temporary MKV to the
+recorded FFmpeg output. A failed probe with no stdout must fail the test
+even if the engine rejects the download with the expected status.
 
 The permanent real-tool regression injects a metadata-parseable physical
 truncation immediately before final validation and requires exit 65 with no

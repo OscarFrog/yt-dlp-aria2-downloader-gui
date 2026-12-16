@@ -1450,9 +1450,18 @@ fi
 
 # Record the duration bytes actually delivered by the ordinary double. A receipt
 # becomes complete only after both the probe and the write to its consumer succeed.
-if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} ]]; then
+if [[ ${duration_probe} == true && -n ${MOCK_FFPROBE_DURATION_CAPTURE:-} &&
+    ( ${MOCK_FFPROBE_MKV_DURATION_EMPTY:-0} != 1 || ${media_path} == *.mkv ) ]]; then
     reply=$(mktemp --tmpdir="${MOCK_FFPROBE_DURATION_CAPTURE}" 'reply.XXXXXXXX') || exit 70
-    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${MOCK_FFPROBE_DURATION_SOURCE:?} ]] || exit 70
+    if [[ ${MOCK_FFPROBE_MKV_DURATION_EMPTY:-0} == 1 ]]; then
+        # The temporary MKV name is chosen at run time by the engine.
+        mapfile -d '' -t remux_args <"${MOCK_FFMPEG_ARG_LOG:?}" || exit 70
+        ((${#remux_args[@]} > 0)) || exit 70
+        expected_media=${remux_args[-1]}
+    else
+        expected_media=${MOCK_FFPROBE_DURATION_SOURCE:?}
+    fi
+    [[ -f ${media_path} && ! -L ${media_path} && ${media_path} -ef ${expected_media} ]] || exit 70
     probe_status=0
     delivery_status=0
     MOCK_FFPROBE_DURATION_CAPTURE='' "$0" "$@" >"${reply}" || probe_status=$?
