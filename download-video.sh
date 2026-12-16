@@ -2665,25 +2665,33 @@ probe_duration_microseconds() {
     local probe_duration_output_variable=$1
     local media_path=$2
     local probe_duration=''
+    local probe_size=''
     local probe_seconds=''
     local probe_fraction=''
     local probe_duration_microseconds=''
     local seconds_bound_comparison=1
 
+    # Compare bytes on the same descriptor. Bash read skips NUL, and a
+    # partial first line or a second record must not supply a duration.
     # shellcheck disable=SC2310 # Missing duration remains an explicit unknown.
     if capture_media_probe -v error -show_entries format=duration \
         -of default=noprint_wrappers=1:nokey=1 "${media_path}" \
-        && { probe_duration=$(<"${PROBE_OUTPUT_FILE}"); } 2>/dev/null; then
-        probe_duration=${probe_duration%%$'\n'*}
+        && {
+            probe_size=$(stat -Lc '%s' -- /proc/self/fd/0) \
+                && IFS= read -r probe_duration \
+                && [[ ${probe_size} == "$((${#probe_duration} + 1))" ]]
+        } 2>/dev/null <"${PROBE_OUTPUT_FILE}"; then
         if [[ ${probe_duration} =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
             probe_seconds=${BASH_REMATCH[1]}
             probe_fraction=${BASH_REMATCH[3]:-0}
-            probe_fraction="${probe_fraction}000000"
-            probe_fraction=${probe_fraction:0:6}
             normalize_decimal_component probe_seconds "${probe_seconds}"
             compare_decimal_components \
                 seconds_bound_comparison "${probe_seconds}" '9000000000000'
-            if ((seconds_bound_comparison <= 0)); then
+            # Bound the entire decimal before dropping sub-microsecond digits.
+            if ((seconds_bound_comparison < 0)) \
+                || { ((seconds_bound_comparison == 0)) && [[ ${probe_fraction} != *[1-9]* ]]; }; then
+                probe_fraction="${probe_fraction}000000"
+                probe_fraction=${probe_fraction:0:6}
                 probe_duration_microseconds=$((\
                     10#${probe_seconds} * 1000000 + 10#${probe_fraction}))
             fi

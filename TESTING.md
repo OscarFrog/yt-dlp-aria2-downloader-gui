@@ -3289,6 +3289,13 @@ would reach the threshold. A missing packets array also fails. An explicit
 empty array or a parsed short video permits the audio fallback.
 No case may print the private capture path.
 
+For each HLS duration probe, require one complete LF-terminated ASCII
+decimal record. Reject embedded NUL, surplus records and partial lines.
+Check the full value against 9 000 000 000 000 seconds before truncating
+to microseconds. Exercise the exact bound and a sub-microsecond excess.
+For an excessive source duration, verify exit 65, the retained source and
+the absence of both MKV and result file.
+
 The permanent real-tool regression injects a metadata-parseable physical
 truncation immediately before final validation and requires exit 65 with no
 published result-file. The mock suite separately qualifies the tail threshold.

@@ -366,6 +366,34 @@ for payload, status, expected in (
         'summary parser', type(payload).__name__, result.returncode, result.stdout,
         'AttributeError' in result.stderr, 'Traceback' in result.stderr)
 
+duration_probe = r'''
+PROBE_OUTPUT_FILE=$1/duration.txt
+capture_media_probe() {
+    printf '%s\0' "$@" >"$PROBE_OUTPUT_FILE.called"
+}
+value=previous
+probe_duration_microseconds value unused
+printf '<%s>\n' "$value"
+'''
+for record, expected in (
+    (b'0008.0000099\n', '8000009'),
+    (b'8999999999999.9999999\n', '8999999999999999999'),
+    (b'9000000000000.0000000\n', '9000000000000000000'),
+    (b'9000000000000.000001\n', ''), (b'9000000000000.0000001\n', ''),
+    (b'1\x002\n', ''), (b'12\x00\n', ''), (b'2.3\n1.5\n', ''),
+    (b'1.5', ''), (b'0,1\n', ''), (b'N/A\n', ''),
+):
+    (root / 'duration.txt').write_bytes(record)
+    called = root / 'duration.txt.called'
+    called.unlink(missing_ok=True)
+    result = run(duration_probe)
+    assert called.read_bytes().split(b'\0') == [
+        b'-v', b'error', b'-show_entries', b'format=duration', b'-of',
+        b'default=noprint_wrappers=1:nokey=1', b'unused', b'',
+    ], record
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0, f'<{expected}>\n', ''), (record, result)
+
 lost_probe = r'''
 case_dir=$1/$2
 operation=$2

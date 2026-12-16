@@ -1087,11 +1087,13 @@ test_mock_engine_youtube_hls() {
 
     # 2^64+1 seconds must be rejected before Bash arithmetic. Converting first
     # wraps this value to 1 on a typical 64-bit shell and can turn an absurd
-    # source duration into a plausible one-second value.
+    # source duration into a plausible one-second value. The upper bound
+    # also applies to fractional digits beyond microsecond precision.
     retained_reference="${TEST_ROOT}/oversized-hls-source.reference"
     for oversized_hls_duration in \
         '18446744073709551617.000000' \
-        '0000000000000000000018446744073709551617.000000'; do
+        '0000000000000000000018446744073709551617.000000' \
+        '9000000000000.0000001'; do
         prepare_argument_log "youtube-hls-duration-overflow-${oversized_hls_duration//[^[:alnum:]]/_}"
         oversized_duration_result="${TEST_ROOT}/youtube-hls-duration-overflow.result"
         rm -f -- "${oversized_duration_result}" \
