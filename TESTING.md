@@ -2943,6 +2943,11 @@ The automated suite checks, among other things:
   65 with only the header refusal and its recovery advice on stderr, empty
   stdout and no input or manifest entry, including dangling links. A failed
   inspection invalidates the test;
+- In the completed-media recovery fixture, inject a missing final NUL,
+  an empty field or a complete prefix missing one argument. Require the exact helper invocation, evidence of the
+  reply, the remux diagnostic and status 65 before the existing MKV can
+  cause status 13. The complete reply must still reach the collision.
+  Verify preserved media, private metadata removal and no publication.
 - a private media handoff requiring the ordered selector, a separate summary
   and exactly six NUL-terminated arguments. Reject the old subtitle embedding
   vector, a changed selector or a substituted flag without emitting a prefix;

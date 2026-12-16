@@ -1127,7 +1127,9 @@ def run_cli() -> int:
         elif args.command == "remux-arguments":
             arguments = remux_arguments(expected, read_private_json(args.plan), args.reference)
             # Only a complete record can authorize the caller's FFmpeg invocation.
-            payload = b"".join(argument.encode("utf-8") + b"\0" for argument in arguments)
+            # A complete prefix also ends in NUL. Bind the count to the same write.
+            header = f"argc={len(arguments)}\0".encode("ascii")
+            payload = header + b"".join(argument.encode("utf-8") + b"\0" for argument in arguments)
             if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
                 raise OSError(errno.EIO, "Incomplete remux arguments")
         else:

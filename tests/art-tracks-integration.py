@@ -506,7 +506,7 @@ class CatalogueTests(unittest.TestCase):
                 ("private-art-tracks.py", ["options", "--options", root / "options"], options["argv"],
                  b"[TRACK_SELECTION] Unable to read or create private track state; analyse and select again.\n"),
                 ("private-art-media.py", ["remux-arguments", "--expected", root / "expected", "--plan", root / "plan"],
-                 remux, b"Error [MEDIA_VALIDATION]: Media validation could not read valid private data.\n"),
+                 ["argc=21", *remux], b"Error [MEDIA_VALIDATION]: Media validation could not read valid private data.\n"),
             )
             for helper, arguments, records, diagnostic in cases:
                 cmd = [sys.executable, "-B", ROOT / helper, *arguments]

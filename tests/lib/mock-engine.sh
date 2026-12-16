@@ -2628,7 +2628,16 @@ python3() {
         if [[ $4 == cleanup-components && ${fixture_case} == cleanup-refused ]]; then
             return 65
         elif [[ $4 == remux-arguments ]]; then
-            printf '%s\0' -c copy
+            [[ $# == 10 && $5 == --expected && $6 == "$ARTE_EXPECTATION" &&
+                $7 == --plan && $8 == "$PRIVATE_ARIA2_PLAN" &&
+                $9 == --reference && ${10} == "$ARTE_SUBTITLE_REFERENCE" ]] || exit 92
+            case ${fixture_case} in
+                remux-partial) printf '%s\0%s\0%s' argc=2 -c copy ;;
+                remux-prefix) printf '%s\0' argc=2 -c ;;
+                remux-empty) printf '%s\0' argc=3 -c '' copy ;;
+                *) printf '%s\0' argc=2 -c copy ;;
+            esac
+            printf 'remux reply %s\n' "${fixture_case}" >&2
         fi
         return 0
     elif [[ $3 == "${PRIVATE_ARIA2_HELPER}" && $4 == check-native-final ]]; then
@@ -2720,7 +2729,7 @@ def snapshot(directory):
     return result
 
 cases = {'components': 65, 'source': 65, 'components-cancel': 130, 'source-cancel': 143,
-         'collision': 13, 'symlink': 13,
+         'collision': 13, 'symlink': 13, 'remux-partial': 65, 'remux-empty': 65, 'remux-prefix': 65,
          'reaped-signal': 143, 'stale-planning-status': 143,
          'partial-cancel': 130, 'success': 0, 'cleanup-refused': 0}
 for name, status in cases.items():
@@ -2736,7 +2745,7 @@ for name, status in cases.items():
     (case / 'path-record').write_text(str(media / 'Ring.mkv') + '\n')
     external = case / 'external'
     external.write_bytes(b'foreign target remains unchanged')
-    if name == 'collision':
+    if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         (media / 'Ring.tracks.mkv').write_bytes(b'foreign collision remains unchanged')
     elif name == 'symlink':
         (media / 'Ring.mkv').unlink()
@@ -2766,6 +2775,9 @@ for name, status in cases.items():
     else:
         result = subprocess.run(command, input=source + program, text=True, capture_output=True, timeout=10)
     assert result.returncode == status, (name, result.returncode, result.stderr)
+    if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
+        assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
+        assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name
     assert not metadata.exists(), (name, 'private extraction metadata survived cleanup', result.stderr)
     assert external.read_bytes() == b'foreign target remains unchanged', name
     assert 'PRIVATE_RECOVERY_SENTINEL' not in result.stdout + result.stderr, name

@@ -4796,6 +4796,34 @@ remove_repaired_hls_source() {
     HLS_SOURCE_TO_CLEAN_IDENTITY=''
 }
 
+# mapfile accepts an unterminated final argument. Count its framing bytes
+# against the same open file before exposing any options to FFmpeg.
+read_arte_remux_options() {
+    local LC_ALL=C
+    local source=$1
+    local -n destination=$2
+    local size='' count='' bytes=0 field=''
+    local -a fields=()
+
+    [[ -f ${source} && ! -L ${source} ]] || return 1
+    {
+        size=$(stat -Lc '%s' -- /proc/self/fd/0) || return 1
+        [[ ${size} =~ ^[1-9][0-9]{0,6}$ ]] && ((size <= 1048576)) || return 1
+        IFS= read -r -d '' count || return 1
+        mapfile -d '' -n 513 -t fields || return 1
+    } 2>/dev/null <"${source}" || return 1
+    ((${#fields[@]} >= 1 && ${#fields[@]} <= 512)) || return 1
+    test "${count}" = "argc=${#fields[@]}" || return 1
+    bytes=$((${#count} + 1))
+    for field in "${fields[@]}"; do
+        [[ -n ${field} ]] || return 1
+        bytes=$((bytes + ${#field} + 1))
+    done
+    test "${bytes}" = "${size}" || return 1
+    # shellcheck disable=SC2034 # The nameref returns only the complete argument vector.
+    destination=("${fields[@]}")
+}
+
 # Remux an authenticated HLS intermediate. ARTE additionally validates every
 # selected track before publishing the distinct multitrack result name.
 remux_hls_result() {
@@ -4857,8 +4885,8 @@ remux_hls_result() {
         python3 -I -B "${ARTE_MEDIA_HELPER}" remux-arguments \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             "${reference_options[@]}" >"${remux_arguments}"
-        mapfile -d '' -t remux_options <"${remux_arguments}"
-        if ((${#remux_options[@]} == 0 || ${#remux_options[@]} > 512)); then
+        # shellcheck disable=SC2310 # Reject the complete vector on any reader failure.
+        if ! read_arte_remux_options "${remux_arguments}" remux_options; then
             error 'invalid remux arguments.'
             exit 65
         fi

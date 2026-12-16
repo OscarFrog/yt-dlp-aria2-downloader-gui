@@ -1257,6 +1257,16 @@ rejects any subtitle stream; an old nonempty resume plan cannot be reused.
 Native and remux argument arrays use UTF-8 bytes and a NUL after every
 element. The helpers check the complete write. A missing, short or failed
 output returns 65 before the engine reads the file into a Bash array.
+The private remux stream starts with a NUL-terminated ASCII `argc=N`
+header counting only FFmpeg arguments. Reject a missing or mismatched
+count, including a complete prefix ending at an argument boundary. Install
+the engine and helper together. Before FFmpeg the engine measures and
+reads the remux file through the same open descriptor. It admits up to 512 nonempty arguments within 1 MiB and
+requires the header and all argument bytes, including delimiters, to account
+for the entire file. This handles incomplete reads and a missing final
+NUL. The successful helper remains responsible for the content and order
+of the vector. The maximum selection of 15 audio and 32 subtitle tracks
+uses 425 arguments, including 32 local subtitle paths.
 The media pass obtains its six arguments from the same process that verifies
 the selection summary. It checks the selector against the ordered components,
 writes the summary to stderr and reserves stdout for the arguments. Earlier
