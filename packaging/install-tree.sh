@@ -11,6 +11,12 @@ umask 022
 
 readonly PACKAGE_NAME='yt-dlp-aria2-downloader-gui'
 
+# A failed diagnostic must not turn a staging refusal into a write error.
+install_tree_error() {
+    (printf '%s\n' "$2" >&2) || :
+    exit "$1"
+}
+
 valid_staging_dir() {
     local path=$1
     local rest=''
@@ -71,8 +77,7 @@ valid_private_dir() {
 
 parse_install_tree_arguments() {
     if (($# != 3)); then
-        printf 'Usage: %s DESTDIR VERSION PRIVATE_DIR\n' "${0##*/}" >&2
-        exit 2
+        install_tree_error 2 "Usage: ${0##*/} DESTDIR VERSION PRIVATE_DIR"
     fi
 
     readonly DESTDIR=$1
@@ -83,19 +88,11 @@ parse_install_tree_arguments() {
 validate_install_tree_arguments() {
     # These predicates are intentionally handled as validation branches.
     # shellcheck disable=SC2310
-    valid_staging_dir "${DESTDIR}" || {
-        printf 'Error: DESTDIR must be an absolute canonical staging path.\n' >&2
-        exit 2
-    }
+    valid_staging_dir "${DESTDIR}" \
+        || install_tree_error 2 'Error: DESTDIR must be an absolute canonical staging path.'
     # shellcheck disable=SC2310
-    valid_private_dir "${PRIVATE_DIR}" || {
-        printf 'Error: invalid PRIVATE_DIR.\n' >&2
-        exit 2
-    }
-    [[ ${VERSION} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-        printf 'Error: invalid version.\n' >&2
-        exit 2
-    }
+    valid_private_dir "${PRIVATE_DIR}" || install_tree_error 2 'Error: invalid PRIVATE_DIR.'
+    [[ ${VERSION} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || install_tree_error 2 'Error: invalid version.'
 }
 
 require_install_tree_commands() {
@@ -106,26 +103,23 @@ require_install_tree_commands() {
         || ! grep -Eqx 'VERSION_ID=(45|"45")' /etc/os-release \
         || ! kernel_arch=$(uname -m) || ! rpm_arch=$(rpm -E '%{_arch}') \
         || [[ ${kernel_arch} != x86_64 || ${rpm_arch} != x86_64 ]]; then
-        printf '%s\n' 'Error: staging requires Fedora 45 x86_64.' >&2
-        exit 69
+        install_tree_error 69 'Error: staging requires Fedora 45 x86_64.'
     fi
 
-    for command_name in dirname install ln pwd; do
-        command -v "${command_name}" >/dev/null 2>&1 || {
-            printf 'Error: required command is absent: %s\n' \
-                "${command_name}" >&2
-            exit 127
-        }
+    for command_name in install ln pwd; do
+        command -v "${command_name}" >/dev/null 2>&1 \
+            || install_tree_error 127 "Error: required command is absent: ${command_name}"
     done
 }
 
 initialize_install_tree_paths() {
-    local script_parent=''
+    local script=${BASH_SOURCE[0]}
 
-    script_parent=$(dirname -- "${BASH_SOURCE[0]}")
-    SCRIPT_DIR=$(cd -- "${script_parent}" && pwd -P)
-    readonly SCRIPT_DIR
-    PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd -P)
+    # Absolute cd ignores CDPATH. Protect the physical source name from
+    # command substitution stripping trailing newlines along with pwd's LF.
+    [[ ${script} == /* ]] || script="${PWD}/${script}"
+    PROJECT_DIR=$(cd -P -- "${script%/*}/.." && pwd -P && printf '.')
+    PROJECT_DIR=${PROJECT_DIR%$'\n.'}
     readonly PROJECT_DIR
 
     PRIVATE_TARGET="${DESTDIR}${PRIVATE_DIR}"
@@ -165,11 +159,8 @@ validate_packaging_inputs() {
         packaging/keys/yt-dlp-public.key \
         packaging/man/yt-dlp-aria2-downloader.1 \
         packaging/man/yt-dlp-aria2-downloader-gui.1; do
-        [[ -f ${PROJECT_DIR}/${required_file} ]] || {
-            printf 'Error: required packaging input is absent: %s\n' \
-                "${required_file}" >&2
-            exit 66
-        }
+        [[ -f ${PROJECT_DIR}/${required_file} ]] \
+            || install_tree_error 66 "Error: required packaging input is absent: ${required_file}"
     done
 }
 

@@ -2642,7 +2642,11 @@ The automated suite checks, among other things:
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the
-  portable-only launcher helper;
+  portable-only launcher helper. The staging test distinguishes sibling
+  source directories by the first missing input with an empty search path,
+  the current directory and a competing package directory in `CDPATH`.
+  The coordination suite verifies the install-tree refusal statuses 2, 66,
+  69 and 127 with ordinary, closed, full and broken diagnostic streams;
 - Fedora RPM install/upgrade migration of every verified historical per-user
   desktop schema that used `video-x-generic` and masks the system launcher:
   the three strict direct-Exec comment variants (including an exact 302-byte

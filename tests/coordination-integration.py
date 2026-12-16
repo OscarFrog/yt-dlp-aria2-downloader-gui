@@ -1464,8 +1464,33 @@ initialize_progress_state() {
     printf 'log moved\n'
 }
 main admitted 1 result video ."""
+        staging_platform = r"""grep() {
+    [[ $# == 3 && $1 == -Eqx && $2 == 'ID=(fedora|"fedora")' && $3 == /etc/os-release ]] || exit 81
+    printf 'platform probe\n'
+    return 1
+}
+require_install_tree_commands"""
+        staging_tool = r"""exec 3>&1
+command() {
+    if [[ $# == 2 && $1 == -v && $2 == install ]]; then
+        printf 'install probe\n' >&3
+        return 1
+    fi
+    builtin command "$@"
+}
+require_install_tree_commands"""
         cases = (
             ('progress-monitor.sh', 'main', 2, b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR\n'),
+            ('packaging/install-tree.sh', 'main', 2, b'Usage: actor DESTDIR VERSION PRIVATE_DIR\n'),
+            ('packaging/install-tree.sh', 'main / 1.0.0 /usr/lib/app', 2,
+             b'Error: DESTDIR must be an absolute canonical staging path.\n'),
+            ('packaging/install-tree.sh', 'main "$PWD/stage" 1.0.0 /opt/app', 2, b'Error: invalid PRIVATE_DIR.\n'),
+            ('packaging/install-tree.sh', 'main "$PWD/stage" invalid /usr/lib/app', 2, b'Error: invalid version.\n'),
+            ('packaging/install-tree.sh', staging_platform, 69,
+             b'Error: staging requires Fedora 45 x86_64.\n'),
+            ('packaging/install-tree.sh', staging_tool, 127, b'Error: required command is absent: install\n'),
+            ('packaging/install-tree.sh', 'PROJECT_DIR=$PWD\nvalidate_packaging_inputs', 66,
+             b'Error: required packaging input is absent: download-video.sh\n'),
             ('progress-monitor.sh', 'main foreign 1 result video missing', 2,
              b'Error: invalid output directory: missing\n'),
             ('progress-monitor.sh', 'main foreign 0 result video .', 2, b'Error: invalid worker PID: 0\n'),
@@ -1544,9 +1569,13 @@ main admitted 1 result video ."""
                             markers += b'stage checked\n'
                         elif code == probe:
                             markers += b'probe reached\n'
+                        elif code == staging_platform:
+                            markers += b'platform probe\n'
+                        elif code == staging_tool:
+                            markers += b'install probe\n'
                         self.assertEqual(result.stdout, markers)
                         if sink == 'normal':
-                            if filename == 'progress-monitor.sh':
+                            if filename in ('progress-monitor.sh', 'packaging/install-tree.sh'):
                                 self.assertEqual(result.stderr, message)
                             elif message.startswith(b'Usage:'):
                                 self.assertTrue(result.stderr.startswith(message), result.stderr)
@@ -1563,7 +1592,7 @@ main admitted 1 result video ."""
                                 self.assertIn(b'Error: fixture\n', result.stderr.splitlines(keepends=True))
                             if code.endswith('resolve_requested_url') or code == 'parse_arguments --unknown':
                                 self.assertIn(b'Usage:\n', result.stderr.splitlines(keepends=True))
-                            if expected == 127:
+                            if expected == 127 and code != staging_tool:
                                 self.assertIn(b'[DEPENDENCY_MISSING]', result.stderr)
                         self.assertEqual(result.returncode, expected)
                         self.assertTrue(os.path.samestat(original, foreign.lstat()))

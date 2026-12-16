@@ -9,9 +9,12 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+script=${BASH_SOURCE[0]}
+[[ ${script} == /* ]] || script="${PWD}/${script}"
+SCRIPT_DIR=$(cd -P -- "${script%/*}" && pwd -P)
 readonly SCRIPT_DIR
-PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd -P)
+# Remove the fixed tests component without trimming the parent name.
+PROJECT_DIR=${SCRIPT_DIR%/*}
 readonly PROJECT_DIR
 # Resolve the assertion library relative to this test script.
 # shellcheck source-path=SCRIPTDIR
@@ -147,6 +150,26 @@ test_rejected_private_directories() {
         assert_text_contains "${ASSERT_STDERR}" 'Error: invalid PRIVATE_DIR.' 'install-tree reports the invalid private directory'
         [[ ! -e ${invalid_root} && ! -L ${invalid_root} ]] \
             || fail "Rejected PRIVATE_DIR left a staging path: ${invalid_private_dir}"
+    done
+}
+
+test_install_tree_source_identity() {
+    local source_dir="${root}/source"$'\n'
+    local stage="${root}/unexpected-stage"
+    local search=''
+
+    # Only the intended source contains the first input. A wrong parent
+    # fails on that file, not on the deliberately absent second one.
+    mkdir -p -- "${source_dir}/packaging" "${root}/source/packaging"
+    cp -- "${PROJECT_DIR}/packaging/install-tree.sh" "${source_dir}/packaging/"
+    : >"${source_dir}/download-video.sh"
+    for search in '' . "${root}/source"; do
+        assert_status_split 66 'install-tree resolves its own source root' \
+            env -C "${source_dir}" "CDPATH=${search}" bash packaging/install-tree.sh \
+            "${stage}" "${version}" /usr/libexec/yt-dlp-aria2-downloader
+        assert_equals 'Error: required packaging input is absent: download-video-gui.sh' \
+            "${ASSERT_STDERR}" 'only the second input is missing'
+        [[ ! -e ${stage} && ! -L ${stage} ]] || fail 'Incomplete source created a staging directory.'
     done
 }
 
@@ -314,6 +337,7 @@ run_staging_checks() {
     test_rpm_build_target_refusal
     test_rpm_transaction_routing
     test_rejected_private_directories
+    test_install_tree_source_identity
     test_alternate_private_directory
     test_packaged_install_tree
     mkdir -- "${root}/.staging-checks-complete"

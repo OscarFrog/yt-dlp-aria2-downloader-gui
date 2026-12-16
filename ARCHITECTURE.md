@@ -1671,8 +1671,12 @@ does not apply to the application's exact package identity.
 
 Fedora 45 x86_64 is the only officially supported platform. The graphical reference is Fedora 45 Workstation on Wayland. The managed runtime assets are `yt-dlp_linux` and `deno-x86_64-unknown-linux-gnu.zip`. The release contains a x86_64 RPM and portable Fedora source ZIP. Application jobs use the pinned Fedora amd64 image manifest, verify Fedora 45 in `/etc/os-release`, check `uname -m` and the RPM architecture, and record the host kernel. CodeQL and GitHub API verification use hosted infrastructure.
 
-`packaging/install-tree.sh` is the common payload assembler. The format-specific
-builders wrap that tree:
+`packaging/install-tree.sh` assembles the shared payload from the physical
+parent of its packaging directory. A relative invocation must ignore
+`CDPATH` and preserve trailing newlines in the source directory name.
+The staging destination still rejects CR and LF. A diagnostic write failure
+preserves the original refusal status. The format-specific builders wrap
+that tree:
 
 - `packaging/rpm/build-rpm.sh` archives committed sources, builds the x86_64 RPM
   through the spec, and validates the produced payload;
