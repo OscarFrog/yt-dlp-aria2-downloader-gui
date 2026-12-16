@@ -1407,6 +1407,8 @@ test_monitor_composite_and_postprocess_progress() {
 # record before its last render. Compare whole lines, including padding.
 test_monitor_byte_estimates() {
     local dir="${TEST_ROOT}/byte-estimates" worker downloaded total estimate expected expected_bar topology key
+    local variant caption actual weighted_cases=0
+    local -a mismatches=()
     mkdir -- "${dir}"
     true &
     worker=$!
@@ -1456,6 +1458,53 @@ ESTIMATES
     printf '%s\n' 'FFMPEG_PROGRESS_DURATION|9000000000000000' 'out_time_us=4500000000000000' >"${dir}/log"
     timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
     assert_file_has_line "${dir}/out" '95' 'exact midpoint of the remux phase'
+
+    # Keep one component at zero. The other can contribute at most its
+    # own size, including after size revisions and counterless completion.
+    for variant in revised finished percent native-overrun aria-overrun; do
+        caption='# Downloading item 1/2 - 100%'
+        case ${variant} in
+            revised | finished | percent)
+                expected=70
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                    'YTDLP_PROGRESS_V2|m|a|downloading|0|30|0|0|0|||' >"${dir}/log"
+                if [[ ${variant} == revised ]]; then
+                    printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|80|0|100|0|0|||' \
+                        'YTDLP_PROGRESS_V2|m|v|finished|70|70|0|0|0|||' >>"${dir}/log"
+                else
+                    printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|10|70|0|0|0|||' >>"${dir}/log"
+                    if [[ ${variant} == finished ]]; then
+                        printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|finished|0|0|0|0|0|||' >>"${dir}/log"
+                    else
+                        expected=10
+                        printf '%s\n' 'YTDLP_PROGRESS_V2|m|v|downloading|10|0|0|0|0|100%||' >>"${dir}/log"
+                    fi
+                fi
+                ;;
+            native-overrun)
+                expected=10
+                printf '%s\n' 'YTDLP_PLAN_V2|2|v|a' \
+                    'YTDLP_PROGRESS_V2|m|a|downloading|0|90|0|0|0|||' \
+                    'YTDLP_PROGRESS_V2|m|v|downloading|100|10|0|0|0|||' >"${dir}/log"
+                ;;
+            aria-overrun)
+                expected=10
+                caption='# Downloading item 2/2 - 100% (aria2c)'
+                printf '%s\n' 'ARIA2_PLAN|2' '[#a 0B/90B(0%)]' '[#b 100B/10B(100%)]' >"${dir}/log"
+                ;;
+            *) test_error 'Unknown byte-weighting variant.' ;;
+        esac
+        timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
+        assert_file_has_line "${dir}/out" "${caption}" "last component update: ${variant}"
+        expected_bar=$(map_download_to_zenity "${expected}")
+        actual=$(max_percentage "${dir}/out")
+        if [[ ${actual} != "${expected_bar}" ]]; then
+            mismatches+=("${variant}=${actual}/${expected_bar}")
+        fi
+        ((weighted_cases += 1))
+    done
+    assert_equals 5 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 
 test_monitor_display_fields() {

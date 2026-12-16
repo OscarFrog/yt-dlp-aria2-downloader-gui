@@ -454,7 +454,7 @@ calculate_download_percent() {
     local block=1000000000000000000
     local -a keys=()
     local all_totals_known=true
-    local value
+    local value received
 
     if ((item_count <= 0)); then
         item_count=${seen_items}
@@ -477,7 +477,13 @@ calculate_download_percent() {
             continue
         fi
         sum_total=$((sum_total + value))
-        received_x100=$((received_x100 + 100 * ${ITEM_DOWNLOADED[${key}]:-0}))
+        # A revised size or a counter overrun must not contribute bytes
+        # belonging to another component. Keep the raw high-water mark.
+        received=${ITEM_DOWNLOADED[${key}]:-0}
+        if ((received > value)); then
+            received=${value}
+        fi
+        received_x100=$((received_x100 + 100 * received))
         if ((sum_total >= block)); then
             sum_total=$((sum_total - block))
             ((total_blocks += 1))
@@ -655,6 +661,11 @@ handle_v2_progress() {
     fi
     if [[ ${status} == finished ]]; then
         percent=100
+        # A final hook may omit both byte totals. A displayed percentage
+        # alone does not establish completion of a component.
+        if ((total == 0)); then
+            total=${ITEM_TOTAL[${key}]:-0}
+        fi
         if ((total > 0)); then
             downloaded=${total}
         fi

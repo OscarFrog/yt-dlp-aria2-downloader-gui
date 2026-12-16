@@ -2393,6 +2393,10 @@ The automated suite checks, among other things:
   pre-download `MetadataParser` hooks being misclassified as final post-processing;
 - separate video/audio transfers, direct audio, HLS, DASH, merge, remux,
   extraction, late progress, and error paths;
+- with one component still empty, check a reduced byte estimate, native
+  completion without counters, a percentage without completion, and excess
+  native and aria2 counters. Check the component label and the aggregate
+  gauge independently; no excess can count toward the other component;
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions; mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting. With Bash `nocasematch` both on
