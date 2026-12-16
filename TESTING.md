@@ -4877,6 +4877,10 @@ and duplicate entries. A similar archive name with a different separator
 must fail at Deno checksum selection while the valid yt-dlp update proceeds.
 The update status alone cannot prove refusal. Check the injection log,
 component diagnostics and activation links.
+For fresh yt-dlp installations, close stderr or direct it to a full device.
+Record the actual verifier status once and require the complete engine receipt
+on success. With a wrong digest and the same full device require verification
+failure, an empty receipt and no installation or active link.
 The bootstrap cleanup fixture reports a failure after the actual GnuPG or
 work directory removal. It checks both attempts in order, preserves the
 initial signature failure when present, and verifies that a failed fresh

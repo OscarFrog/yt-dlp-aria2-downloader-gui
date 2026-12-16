@@ -1476,6 +1476,8 @@ before activation. Each checksum lookup requires a successful read and
 exactly one matching SHA-256 entry for the literal asset name. Two entries
 are ambiguous even when their digests agree. The selected line still goes
 through `sha256sum --check` before installation or archive extraction.
+Both checks discard the verifier's standard output. Its exit status decides
+admission even if the diagnostic stream is closed or cannot accept a report.
 Personal curl and yt-dlp configuration and yt-dlp plugins
 cannot alter these probes or downloads. A managed pair serves every profile.
 The manager indexes option headings once and requires the complete set,

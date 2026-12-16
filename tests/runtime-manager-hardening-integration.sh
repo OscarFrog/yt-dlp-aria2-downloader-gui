@@ -444,6 +444,9 @@ EOF_YTDLP
     SHA2-256SUMS)
         dir=${output%/*}; asset=${MOCK_YTDLP_ASSET:?}
         hash=$(sha256sum -- "${dir}/${asset}"); hash=${hash%% *}
+        if [[ ${MOCK_SUMS_CASE:-} == wrong-yt ]]; then
+            hash=0000000000000000000000000000000000000000000000000000000000000000
+        fi
         printf '%s *%s\n' "${hash}" "${asset}" >"${output}"
         if [[ ${MOCK_SUMS_CASE:-} == duplicate ]]; then
             printf '%s  %s\n' "${hash}" "${asset}" >>"${output}"
@@ -1842,7 +1845,8 @@ EOF_BOOTSTRAP_REMOVAL
 
 check_runtime_checksum_selection() {
     local probe_bin="${TEST_ROOT}/checksum-bin"
-    local scenario data_home root expected
+    local scenario data_home root expected status receipt
+    local -a prepare=()
     mkdir -m 0700 -- "${probe_bin}"
     cat >"${probe_bin}/grep" <<'EOF_CHECKSUM_READER'
 #!/usr/bin/env bash
@@ -1860,6 +1864,49 @@ fi
 exec /usr/bin/grep "$@"
 EOF_CHECKSUM_READER
     chmod 0755 -- "${probe_bin}/grep"
+    # A failed check is different from a check that never ran. Preserve
+    # the real verifier's stdout and status, recording only its exit code.
+    cat >"${probe_bin}/sha256sum" <<'EOF_CHECKSUM_STATUS'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n ${MOCK_YT_CHECK_LOG:-} && $# == 2 && $1 == --check && $2 == CHECKSUM && -f ${MOCK_YTDLP_ASSET:?} ]]; then
+    status=0
+    /usr/bin/sha256sum "$@" || status=$?
+    printf '%s\n' "${status}" >>"${MOCK_YT_CHECK_LOG}"
+    exit "${status}"
+fi
+exec /usr/bin/sha256sum "$@"
+EOF_CHECKSUM_STATUS
+    chmod 0755 -- "${probe_bin}/sha256sum"
+    for scenario in full closed wrong-yt; do
+        data_home="${TEST_ROOT}/checksum-${scenario}"
+        root="${data_home}/yt-dlp-aria2-downloader/runtime/yt-dlp"
+        prepare=("${runtime_env[@]}" PATH="${probe_bin}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}"
+            MOCK_SUMS_CASE="${scenario}" MOCK_YT_CHECK_LOG="${data_home}.check"
+            YTDLP_ARIA2_YTDLP_CHANNEL=stable "${RUNTIME_MANAGER}" prepare update)
+        status=0
+        if [[ ${scenario} == closed ]]; then
+            "${prepare[@]}" >"${data_home}.out" 2>&- || status=$?
+        else
+            "${prepare[@]}" >"${data_home}.out" 2>/dev/full || status=$?
+        fi
+        expected=0
+        [[ ${scenario} != wrong-yt ]] || expected=1
+        assert_file_text_lf "${data_home}.check" "${expected}" \
+            "${scenario} unexpected verifier status" 'unable to confirm the yt-dlp checksum check'
+        assert_equals "${expected}" "${status}" "${scenario} bootstrap result"
+        if [[ ${scenario} == wrong-yt ]]; then
+            [[ -f ${data_home}.out && ! -s ${data_home}.out &&
+                ! -e ${root}/current && ! -L ${root}/current &&
+                ! -e ${root}/2026.07.04 && ! -L ${root}/2026.07.04 ]] \
+                || fail 'wrong yt-dlp checksum produced an installation or receipt'
+        else
+            assert_link_target "${root}/current" 2026.07.04 "${scenario} yt-dlp activation"
+            printf -v receipt 'runtime-contract=1\nyt-dlp-path=%s\nyt-dlp-version=2026.07.04\ndeno-path=%s\ndeno-version=2.9.5' \
+                "${root}/2026.07.04/${YTDLP_ASSET}" "${root%/*}/deno/2.9.5/deno"
+            assert_file_text_lf "${data_home}.out" "${receipt}" "${scenario} invalid receipt" 'cannot read receipt'
+        fi
+    done
     for scenario in read-error duplicate near-name; do
         data_home="${TEST_ROOT}/sums-${scenario}"
         make_recovery_fixture "${data_home}"
