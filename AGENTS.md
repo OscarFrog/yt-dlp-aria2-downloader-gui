@@ -106,6 +106,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
   [Group equivalent calls](TESTING.md#group-equivalent-calls) by resolved
   contract and path. Split exceptions. Use `site_partition` to reconcile
   reviewed groups and pending IDs against the independent selection.
+  For every progress update, use the [same call counts](TESTING.md#report-call-progress)
+  from `site_progress`. Keep priority, review, continuity, closure and execution
+  distinct. Reconcile scope changes before comparing snapshots.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,

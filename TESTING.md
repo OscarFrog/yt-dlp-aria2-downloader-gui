@@ -292,6 +292,45 @@ they disagree, retain the gap and use fixed site markers in a disposable
 copy without logging arguments. Check that the original verdict and cleanup
 still hold. A marker before a call establishes entry only.
 
+### Report call progress
+
+Use the [trusted helper module](#one-verification-pass-per-evidence-set)
+on the full verified selection, before ranking or grouping by function.
+Keep the commit, tree, path list, collector identity, scan and register
+digests with each snapshot. Use distinct source sites, including top-level
+calls. Count an embedded site once at its origin, never again in generated
+copies. Use disjoint, source-qualified IDs for both lists.
+
+```python
+report = helpers["site_progress"](commit=commit, tree=tree, direct=direct_ids,
+                                  embedded=embedded_ids, rows=ledger_rows)
+```
+
+Feed raw rows before indexing by ID. Each carries `commit`, `tree`, `id` and
+`decision`. Use `reference` and `reference_id` for the first three decisions
+below. Authenticate the referenced evidence and check its applicability
+separately. Missing rows, duplicates, substitutions and mixed identities fail.
+
+| Decision | Count in schema 1 |
+| --- | --- |
+| `local review` | `reviewed` within the stated scope, without a local reservation |
+| `output scope limited` | `limited` with an unresolved reservation |
+| `historical continuity pending` | `continuity` awaiting verification of an older proof |
+| `open` or `priority` | `open`, with `priority` a subset for scheduling only |
+| `not reconciled` | `unreconciled` for an explicitly inventoried portion awaiting ledger reconciliation |
+
+Report `direct`, `embedded` and `all` separately. The five exclusive counts
+sum to `total`. Only report `remaining_local = total - reviewed` where no
+sites are unreconciled. Otherwise the value is null. A pending proof need
+not require a new reading. Report declaration review, target, binding,
+behavior, output consumption, contract closure and execution separately
+from their own evidence. Never infer them from this partition.
+
+Compare only like scopes and definitions. On a change, publish both
+identities and reconcile IDs in both directions. Separate retained, moved,
+changed, added, retired and unmatched sites. Unmatched does not imply
+added or retired. Break the series explicitly if the criteria change.
+
 ### Verify review improvements
 
 Apply the [continuous improvement rule](AGENTS.md#continuous-improvement-on-every-task)

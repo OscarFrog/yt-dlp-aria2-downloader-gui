@@ -51,6 +51,47 @@ def site_partition(expected: Sequence[str], groups: Mapping[str, Sequence[str]],
     return links
 
 
+def site_progress(*, commit: str, tree: str, direct: Sequence[str], embedded: Sequence[str],
+                  rows: Iterable[Mapping]) -> dict:
+    """Report scoped review of distinct calls, never infer contract closure or execution."""
+    if not all(isinstance(s, str) and re.fullmatch(r"[a-f0-9]{40}", s) for s in (commit, tree)):
+        raise ValueError("invalid candidate")
+    statuses = {"local review": "reviewed", "output scope limited": "limited",
+                "historical continuity pending": "continuity", "open": "open",
+                "not reconciled": "unreconciled"}
+    groups = defaultdict(list)
+    priorities = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or (row.get("commit"), row.get("tree")) != (commit, tree):
+            raise ValueError("candidate mismatch")
+        site, decision = row.get("id"), row.get("decision")
+        if not isinstance(site, str) or not site.strip() or not isinstance(decision, str):
+            raise ValueError("invalid site decision")
+        if decision == "priority":
+            priorities.add(site)
+            decision = "open"
+        if decision not in statuses:
+            raise ValueError("unknown site decision")
+        if statuses[decision] in ("reviewed", "limited", "continuity") and not all(
+                isinstance(row.get(k), str) and row[k].strip() for k in ("reference", "reference_id")):
+            raise ValueError("missing evidence link")
+        groups[statuses[decision]].append(site)
+
+    if not all(isinstance(ids, (list, tuple)) for ids in (direct, embedded)):
+        raise ValueError("invalid selection")
+    selected = [*direct, *embedded]
+    links = site_partition(selected, groups, [])
+
+    def counts(ids: Sequence[str]) -> dict:
+        tally = Counter(links[site] for site in ids)
+        return {**{name: tally[name] for name in statuses.values()},
+                "total": len(ids), "priority": sum(site in priorities for site in ids),
+                "remaining_local": None if tally["unreconciled"] else len(ids) - tally["reviewed"]}
+
+    return {"schema": 1, "commit": commit, "tree": tree, "direct": counts(direct),
+            "embedded": counts(embedded), "all": counts(selected)}
+
+
 def plan_checks(durations_ms: Mapping[str, int], workers: int) -> tuple[list[str], int, int]:
     """Advise on independent local checks. Return order, original and proposed estimates in ms."""
     if type(workers) is not int or not 1 <= workers <= 4 or not durations_ms:

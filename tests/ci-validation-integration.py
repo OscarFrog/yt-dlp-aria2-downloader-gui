@@ -4629,6 +4629,41 @@ class ReviewEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"^{reason}$"):
                     partition(selected, groups, pending)
 
+    def test_progress_separates_priority_history_and_unreconciled_fragments(self):
+        source = {"commit": "a" * 40, "tree": "b" * 40}
+        selection = dict(source, direct=["a", "b", "c", "d"], embedded=["e"])
+        rows = [dict(source, id=site, decision=decision, reference="proof", reference_id=site)
+                for site, decision in (("a", "local review"), ("b", "output scope limited"),
+                                       ("c", "historical continuity pending"), ("d", "priority"),
+                                       ("e", "not reconciled"))]
+        progress = self.reader.site_progress
+        report = progress(**selection, rows=iter(rows))
+        self.assertEqual(report["direct"], dict(total=4, reviewed=1, limited=1, continuity=1,
+                                                open=1, priority=1, unreconciled=0, remaining_local=3))
+        self.assertEqual(report["embedded"]["unreconciled"], 1)
+        self.assertEqual(report["all"]["total"], 5)
+        self.assertIsNone(report["all"]["remaining_local"])
+        rows[-1]["decision"] = "open"
+        summary = progress(**selection, rows=reversed(rows))["all"]
+        self.assertEqual((summary["open"], summary["priority"], summary["remaining_local"]), (2, 1, 4))
+
+        for change, reason in (({"id": "b"}, "repeated site"),
+                               ({"id": "z"}, "site selection mismatch"),
+                               ({"decision": "pass"}, "unknown site decision"),
+                               ({"reference_id": ""}, "missing evidence link"),
+                               ({"commit": "c" * 40}, "candidate mismatch"),
+                               ({"tree": "d" * 40}, "candidate mismatch")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                progress(**selection, rows=[{**rows[0], **change}, *rows[1:]])
+        with self.assertRaisesRegex(ValueError, "^empty or duplicate selection$"):
+            progress(**{**selection, "embedded": ["a"]}, rows=rows)
+        with self.assertRaisesRegex(ValueError, "^site selection mismatch$"):
+            progress(**selection, rows=rows[:-1])
+        with self.assertRaisesRegex(ValueError, "^invalid selection$"):
+            progress(**{**selection, "embedded": "e"}, rows=rows)
+        with self.assertRaisesRegex(ValueError, "^invalid candidate$"):
+            progress(**{**selection, "commit": "abc"}, rows=rows)
+
     def test_plan_preserves_jobs_ties_and_better_original_schedule(self):
         plan = self.reader.plan_checks
         self.assertEqual(plan({"b": 1, "a": 1, "c": 3}, 2), (["c", "b", "a"], 4, 3))
