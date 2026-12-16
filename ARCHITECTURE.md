@@ -1419,7 +1419,13 @@ before activation. Personal curl and yt-dlp configuration and yt-dlp plugins
 cannot alter these probes or downloads. A managed pair serves every profile.
 The manager indexes option headings once and requires the complete set,
 including fragment failure handling, multiple audio streams and the separate
-subtitle stage. Descriptive mentions and longer option names do not count.
+subtitle stage. Both the manager and the standalone engine recognize only
+the leftmost option column of the C-locale help. Optional short aliases
+are accepted. Longer names and indented examples do not declare options.
+The standalone engine still checks optional profiles only when enabled.
+Probe output failures propagate unless the probe already failed. Version and
+attestation writers stop at the first failed field. Readers must still check
+the producer status and the complete record before using any field.
 The final validation captures both
 immutable paths and versions; engine attestations reuse that exact result
 instead of probing the executables again or resolving the mutable activation

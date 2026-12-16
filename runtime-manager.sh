@@ -619,6 +619,7 @@ run_ytdlp_probe() {
     local candidate=$1
     local probe_output=''
     local probe_status=0
+    local write_status=0
     shift
 
     if LC_ALL=C YTDLP_NO_PLUGINS=1 \
@@ -633,8 +634,9 @@ run_ytdlp_probe() {
     else
         probe_status=$?
     fi
-    printf '%s' "${probe_output}"
-    return "${probe_status}"
+    printf '%s' "${probe_output}" || write_status=$?
+    ((probe_status == 0)) || return "${probe_status}"
+    return "${write_status}"
 }
 
 component_path() {
@@ -925,6 +927,7 @@ validate_ytdlp() {
     local help=''
     local impersonation=''
     local option line
+    local column=-1
     local -A available=()
     local version_output=''
 
@@ -954,11 +957,17 @@ validate_ytdlp() {
         return 1
     fi
 
-    # Index option headings once. Descriptions, prefixes and case variants
-    # cannot supply a missing switch. Keep the first missing option in order.
+    # Only the leftmost option column declares switches. Wrapped examples
+    # can begin with an exact option name much farther to the right.
     while IFS= read -r line; do
-        if [[ ${line} == *--* && ${line} =~ ^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
-            available[${BASH_REMATCH[2]}]=1
+        if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
+                column=${#BASH_REMATCH[1]}
+                available=()
+            fi
+            if ((${#BASH_REMATCH[1]} == column)); then
+                available[${BASH_REMATCH[3]}]=1
+            fi
         fi
     done <<<"${help}" || return 1
 
@@ -1919,7 +1928,7 @@ prepare_runtime_storage() {
 
 print_runtime_versions() {
     require_runtime || return $?
-    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}"
+    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}" || return $?
     printf 'Deno %s\n' "${VALIDATED_DENO_VERSION}"
 }
 
@@ -1949,10 +1958,10 @@ print_engine_runtime_attestation() {
         return 69
     fi
 
-    printf 'runtime-contract=%s\n' "${ENGINE_RUNTIME_CONTRACT_VERSION}"
-    printf 'yt-dlp-path=%s\n' "${VALIDATED_YTDLP_PATH}"
-    printf 'yt-dlp-version=%s\n' "${VALIDATED_YTDLP_VERSION}"
-    printf 'deno-path=%s\n' "${VALIDATED_DENO_PATH}"
+    printf 'runtime-contract=%s\n' "${ENGINE_RUNTIME_CONTRACT_VERSION}" || return $?
+    printf 'yt-dlp-path=%s\n' "${VALIDATED_YTDLP_PATH}" || return $?
+    printf 'yt-dlp-version=%s\n' "${VALIDATED_YTDLP_VERSION}" || return $?
+    printf 'deno-path=%s\n' "${VALIDATED_DENO_PATH}" || return $?
     printf 'deno-version=%s\n' "${VALIDATED_DENO_VERSION}"
 }
 

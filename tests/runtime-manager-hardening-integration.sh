@@ -159,6 +159,7 @@ case \${operation} in
         --no-embed-metadata --no-embed-subs --keep-video; do
         if [[ \${MOCK_YTDLP_OMIT_OPTION:-} == "\${option}" ]]; then
             printf '%s\\n' "mentions \${option}" "\${option}-extension" "\${option^^}"
+            printf '%s\\n' "                                    \${option} example"
         else
             printf '%s\\n' "\${option}"
         fi

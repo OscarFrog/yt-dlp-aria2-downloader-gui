@@ -1164,6 +1164,57 @@ exit 19
                 if mode == 'denied':
                     self.assertTrue((root / 'stat-calls').read_bytes().startswith(b'refused\n'))
 
+    def test_runtime_output_failure_stops_the_record_and_preserves_probe_errors(self):
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+YTDLP_ROOT=/mock/yt
+YTDLP_ASSET=yt-dlp_linux
+YTDLP_CHANNEL=stable
+DENO_ROOT=/mock/deno
+RUNTIME_VALIDATE_TIMEOUT_SECONDS=5
+require_runtime() {
+    VALIDATED_YTDLP_VERSION=2026.11.23
+    VALIDATED_YTDLP_PATH=/mock/yt/2026.11.23/yt-dlp_linux
+    VALIDATED_DENO_VERSION=2.9.5
+    VALIDATED_DENO_PATH=/mock/deno/2.9.5/deno
+}
+capture_bounded_timed_output() {
+    [[ $# == 8 && $1 == probe_output && $3 == 5 && $4 == /mock/yt-dlp &&
+        $5 == --ignore-config && $6 == --no-plugin-dirs && $7 == --no-update && $8 == --version ]] || exit 81
+    probe_output=2026.11.23
+    return "$producer"
+}
+index=0
+printf() {
+    ((index += 1))
+    if ((index == fault)); then
+        builtin printf '%s\n' "injected $index" >&2
+        return 74
+    fi
+    builtin printf "$@"
+}
+fault=$2 producer=$3
+case $1 in
+    prepare) dispatch_runtime_command prepare require ;;
+    versions) dispatch_runtime_command versions ;;
+    probe) run_ytdlp_probe /mock/yt-dlp --version ;;
+esac
+'''
+        for action, producer, records in (
+                ('prepare', 0, (b'runtime-contract=1\n', b'yt-dlp-path=/mock/yt/2026.11.23/yt-dlp_linux\n',
+                                b'yt-dlp-version=2026.11.23\n', b'deno-path=/mock/deno/2.9.5/deno\n',
+                                b'deno-version=2.9.5\n')),
+                ('versions', 0, (b'yt-dlp 2026.11.23 (stable)\n', b'Deno 2.9.5\n')),
+                ('probe', 0, (b'2026.11.23',)), ('probe', 17, (b'2026.11.23',))):
+            for fault in range(len(records) + 1):
+                with self.subTest(action=action, producer=producer, fault=fault):
+                    result = subprocess.run(['bash', '-c', actor, 'actor', action, str(fault), str(producer)],
+                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                    self.assertEqual(result.stderr, f'injected {fault}\n'.encode('ascii') if fault else b'')
+                    self.assertEqual(result.returncode, producer or (74 if fault else 0))
+                    self.assertEqual(result.stdout, b''.join(records[:fault - 1] if fault else records))
+
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
         # action or package transaction is needed for these refusals.

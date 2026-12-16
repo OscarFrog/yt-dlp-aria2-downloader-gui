@@ -477,9 +477,13 @@ if [[ ${probe_operation} == '--help' ]]; then
         '--color STREAM:POLICY'
     if [[ ${MOCK_YTDLP_MISSING_FRAGMENT_ABORT:-0} != 1 ]]; then
         printf '%s\n' '--abort-on-unavailable-fragments'
+    else
+        printf '%s\n' '                                    --abort-on-unavailable-fragments (example)'
     fi
     if [[ ${MOCK_YTDLP_MISSING_AUDIO_QUALITY:-0} != 1 ]]; then
         printf '%s\n' '--audio-quality QUALITY'
+    else
+        printf '%s\n' '                                    --audio-quality 0'
     fi
     exit 0
 fi

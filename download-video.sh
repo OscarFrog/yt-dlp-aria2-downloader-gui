@@ -596,7 +596,10 @@ check_deno_runtime() {
 }
 
 check_ytdlp_capabilities() {
-    local required_option
+    local LC_ALL=C
+    local required_option line
+    local column=-1
+    local -A available=()
     local yt_dlp_help
 
     if ! yt_dlp_help=$(LC_ALL=C "${YTDLP_BIN}" \
@@ -604,6 +607,19 @@ check_ytdlp_capabilities() {
         error 'unable to inspect yt-dlp capabilities.'
         return 1
     fi
+    # Only the leftmost option column declares switches. Wrapped examples
+    # can begin with an exact option name much farther to the right.
+    while IFS= read -r line; do
+        if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
+                column=${#BASH_REMATCH[1]}
+                available=()
+            fi
+            if ((${#BASH_REMATCH[1]} == column)); then
+                available[${BASH_REMATCH[3]}]=1
+            fi
+        fi
+    done <<<"${yt_dlp_help}" || return 1
     for required_option in \
         --cookies-from-browser \
         --extractor-args \
@@ -646,16 +662,14 @@ check_ytdlp_capabilities() {
         --progress \
         --color \
         --no-update; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|$)" <<<"${yt_dlp_help}"; then
+        if [[ -z ${available[${required_option}]+present} ]]; then
             error "this yt-dlp build does not support ${required_option}."
             return 1
         fi
     done
     if [[ ${JS_RUNTIME_AVAILABLE} == true ]]; then
         required_option='--js-runtimes'
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|$)" <<<"${yt_dlp_help}"; then
+        if [[ -z ${available[${required_option}]+present} ]]; then
             error "this yt-dlp build does not support ${required_option}."
             return 1
         fi
@@ -666,8 +680,7 @@ check_ytdlp_capabilities() {
             --no-write-auto-subs --keep-fragments \
             --sub-format --sub-langs --convert-subs --postprocessor-args \
             --no-embed-metadata --no-embed-subs --keep-video; do
-            if ! grep -Eq -- \
-                "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${required_option}([=[:space:]]|$)" <<<"${yt_dlp_help}"; then
+            if [[ -z ${available[${required_option}]+present} ]]; then
                 error "this yt-dlp build does not support ${required_option}."
                 return 1
             fi

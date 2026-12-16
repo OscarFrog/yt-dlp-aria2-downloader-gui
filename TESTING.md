@@ -2938,7 +2938,12 @@ The automated suite checks, among other things:
   executable-version binding to the resolved yt-dlp and Deno release tags,
   bounded runtime-probe output and invalid-version diagnostics, refusal of
   each missing fragment or private media switch with status 69, the exact
-  diagnostic and no attestation despite misleading help text, rejection of
+  diagnostic and no attestation despite misleading help text, including
+  wrapped examples that start with an exact option name. The external
+  engine must also refuse those examples before planning or transfer.
+  Inject a write failure in turn at every version and attestation field and
+  verify the exact prefix, the failure status and the priority of a failed
+  probe over a secondary write failure. Further checks cover rejection of
   malformed timeout settings before external operations, same-repository
   release redirects,
   single-member non-symlink Deno archive extraction, immutable attested paths
