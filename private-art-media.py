@@ -88,6 +88,14 @@ def private_media_stream(path: Path | str, flags: int, mode: str):
             yield handle
 
 
+def media_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject duplicate keys before decoding can hide a tag or its entire parent."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise MediaError("Media metadata contains duplicate JSON keys")
+    return fields
+
+
 def read_private_json(path: Path) -> dict:
     with private_media_stream(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, "rb") as handle:
         metadata = os.fstat(handle.fileno())
@@ -98,7 +106,7 @@ def read_private_json(path: Path) -> dict:
         raw = handle.read(MAX_JSON_BYTES + 1)
     if len(raw) > MAX_JSON_BYTES:
         raise MediaError("Validation input exceeds the size limit")
-    value = json.loads(raw)
+    value = json.loads(raw, object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Validation input must be a JSON object")
     return value
@@ -401,7 +409,7 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
 
 def run_probe(arguments: list[str]) -> dict:
-    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"]))
+    value = json.loads(run_media_tool("ffprobe", [*arguments, "-of", "json"]), object_pairs_hook=media_object)
     if not isinstance(value, dict):
         raise MediaError("Media probe returned an invalid object")
     return value
@@ -473,10 +481,34 @@ def content_streams(probe: dict) -> tuple[list[dict], list[dict], list[dict]]:
     return categories["video"], categories["audio"], categories["subtitle"]
 
 
+def checked_track_tags(stream: dict, selected: str, *, source: bool) -> dict:
+    """Use the same language key rules for source evidence and the final mux."""
+    tags = stream.get("tags", {})
+    if not isinstance(tags, dict):
+        raise MediaError("Output contains invalid track metadata")
+    reported = [value for key, value in tags.items() if key.lower() == "language"]
+    if len(reported) > 1:
+        raise MediaError("Media metadata contains duplicate language tags")
+    actual = reported[0] if reported else None
+    if source and (not reported or actual == "und"):
+        return tags
+    if not source and stream["codec_type"] == "audio" and selected == "und":
+        # Matroska can omit this tag for authenticated undetermined audio.
+        if reported and (not isinstance(actual, str) or actual.lower() != "und"):
+            raise MediaError("Output audio language differs from the selected undetermined language")
+    elif language(actual) != language(selected):
+        raise MediaError("Output language differs from the selected source")
+    return tags
+
+
 def check_counts(probe: dict, expected: dict, *, source: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
     video, audio, subtitles = content_streams(probe)
     if len(video) != 1 or len(audio) != len(expected["audio"]) or len(subtitles) != (0 if source else len(expected["subtitles"])):
         raise MediaError("Output track count differs from the selected tracks")
+    if source:
+        # Retained components and the pre-remux baseline also pass here.
+        for stream, track in zip(audio, expected["audio"], strict=True):
+            checked_track_tags(stream, track["language"], source=True)
     return video, audio, subtitles
 
 
@@ -760,37 +792,21 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
             raise MediaError("Packet evidence does not match the requested stream duration")
         if type(packet.get("count")) is not int or packet["count"] <= 0 or end is None or target is None or end < target:
             raise MediaError("Video or audio packets end before the required duration")
-    for kind, streams, selected in (("audio", audio, expected["audio"]),
-                                    ("subtitle", subtitles, expected["subtitles"])):
-        for stream, track in zip(streams, selected):
-            disposition = stream.get("disposition") or {}
-            tags = stream.get("tags") or {}
-            if not isinstance(tags, dict):
-                raise MediaError("Output contains invalid track metadata")
-            actual_language = tags.get("language")
-            if not source and kind == "audio" and track["language"] == "und":
-                # Matroska omits the stream language tag for und. Only the
-                # authenticated audio selection can supply that missing value.
-                reported = [value for key, value in tags.items() if key.lower() == "language"]
-                if reported and (len(reported) != 1 or not isinstance(reported[0], str)
-                                 or reported[0].lower() != "und"):
-                    raise MediaError("Output audio language differs from the selected undetermined language")
-            elif source and actual_language in (None, "und"):
-                pass
-            elif language(actual_language) != language(track["language"]):
-                raise MediaError("Output language differs from the selected source")
-            if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
-                raise MediaError("Selected subtitle contains no packets")
-            if source:
-                continue
-            if tags.get("title") != track["title"]:
-                raise MediaError("Output track title differs from the selection")
-            if disposition.get("default", 0) != int(track["default"]):
-                raise MediaError("Output default track disposition differs from the selection")
-            forced = track.get("forced", False)
-            if disposition.get("forced", 0) != int(forced):
-                raise MediaError("Output forced subtitle disposition differs from the selection")
     if not source:
+        for kind, streams, selected in (("audio", audio, expected["audio"]),
+                                        ("subtitle", subtitles, expected["subtitles"])):
+            for stream, track in zip(streams, selected):
+                disposition = stream.get("disposition") or {}
+                tags = checked_track_tags(stream, track["language"], source=False)
+                if kind == "subtitle" and evidence.get(str(stream["index"]), {}).get("count", 0) <= 0:
+                    raise MediaError("Selected subtitle contains no packets")
+                if tags.get("title") != track["title"]:
+                    raise MediaError("Output track title differs from the selection")
+                if disposition.get("default", 0) != int(track["default"]):
+                    raise MediaError("Output default track disposition differs from the selection")
+                forced = track.get("forced", False)
+                if disposition.get("forced", 0) != int(forced):
+                    raise MediaError("Output forced subtitle disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues") or {}
         if set(cues) != {track["id"] for track in prepared["tracks"]}:

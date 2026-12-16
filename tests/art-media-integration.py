@@ -276,6 +276,12 @@ class SubtitleReferenceTests(unittest.TestCase):
             # Supply two disposable component paths; the admission and cleanup are real.
             with self.subTest(document="components", version=version), mock.patch.object(MEDIA, "component_paths", return_value=paths):
                 if allowed:
+                    tags = records["streams"][1]["tags"]
+                    tags["LANGUAGE"] = "deu"
+                    with self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+                        MEDIA.cleanup_components(records, self.expected, {})
+                    self.assertTrue(all(path.read_bytes() == b"retained" for path in paths))
+                    del tags["LANGUAGE"]
                     MEDIA.cleanup_components(records, self.expected, {})
                     self.assertTrue(all(not path.exists() for path in paths))
                 else:
@@ -517,6 +523,15 @@ class MediaValidationTests(unittest.TestCase):
                     tags["language"] = reported
                     MEDIA.validate_media(self.probe, self.expected, {})
             track["language"] = "fr"
+            for other in ("deu", "fra"):
+                tags.update(language="fra", LANGUAGE=other)
+                with self.subTest(kind=kind, duplicate=other), self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
+                del tags["LANGUAGE"]
+            tags["Language"] = tags.pop("language")
+            with self.subTest(kind=kind, key="Language"):
+                MEDIA.validate_media(self.probe, self.expected, {})
+            del tags["Language"]
             for invalid in ("fra-!", "fr-", "fr--CA", "fr-C", "fr-abcdefghi", "fr-CA!",
                             "fr-CA-fr", "zh-Han1-CN", "zh-Hans-CHN", "zh-Hans-CN-extra",
                             "fr-éé", "fr-CA\n", "f", "fren", "", None):
@@ -535,7 +550,12 @@ class MediaValidationTests(unittest.TestCase):
         tags = self.probe["streams"][1]["tags"]
         del tags["language"]
         MEDIA.validate_media(self.probe, self.expected, {})
+        tags["LANGUAGE"] = "UND"
+        MEDIA.validate_media(self.probe, self.expected, {})
         tags["language"] = "und"
+        with self.assertRaisesRegex(MEDIA.MediaError, "duplicate language"):
+            MEDIA.validate_media(self.probe, self.expected, {})
+        del tags["LANGUAGE"]
         MEDIA.validate_media(self.probe, self.expected, {})
         for value in ("fra", "", None, "und-!", False, []):
             tags["language"] = value
@@ -671,10 +691,32 @@ class MediaValidationTests(unittest.TestCase):
                     MEDIA.validate_media(candidate, self.expected, {})
 
     def test_source_language_mismatch_cannot_be_relabelled(self) -> None:
-        self.probe["streams"][1]["tags"]["language"] = "deu"
         self.probe["streams"].pop()
+        audio = self.probe["streams"][1]
+        for tags in ({}, {"language": "und"}, {"LANGUAGE": "jpn"}, {"Language": "ja-JP"}):
+            with self.subTest(accepted=tags):
+                audio["tags"] = tags
+                MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+        for tags, reason in (({"language": "deu"}, "language differs"),
+                             ({"LANGUAGE": "deu"}, "language differs"),
+                             ({"language": "jpn", "Language": "deu"}, "duplicate language"),
+                             ({"language": None}, "Track language is missing"),
+                             ([], "invalid track metadata")):
+            with self.subTest(rejected=tags), self.assertRaisesRegex(MEDIA.MediaError, reason):
+                audio["tags"] = tags
+                MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+        final = probe_fixture()
+        for probe in (self.probe, final):
+            for index in (0, 1):
+                probe["streams"][index]["time_base"] = "1/1000"
+                probe["packet_evidence"][str(index)].update(
+                    first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
+                    head_timestamps=[{"pts": "0", "dts": "0"}])
+        audio["tags"] = {"LANGUAGE": "jpn"}
+        MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
+        audio["tags"] = {"LANGUAGE": "deu"}
         with self.assertRaisesRegex(MEDIA.MediaError, "language differs"):
-            MEDIA.validate_media(self.probe, self.expected, {}, source=True)
+            MEDIA.validate_media(final, self.expected, {}, baseline=self.probe)
 
     def test_excluded_role_and_hearing_disposition_are_rejected(self) -> None:
         self.expected["audio"][0]["role"] = "hearing_impaired"
@@ -1245,6 +1287,18 @@ class MediaValidationTests(unittest.TestCase):
                 MEDIA.read_private_json(data)
             data.chmod(0o600)
             self.assertEqual(MEDIA.read_private_json(data), {})
+            arguments = ["-show_streams", "fixture.mkv"]
+            for key, duplicated in (
+                ("language", b'{"streams":[{"tags":{"language":"deu","language":"jpn"}}]}'),
+                ("tags", b'{"streams":[{"tags":{"language":"deu"},"tags":{"language":"jpn"}}]}'),
+            ):
+                data.write_bytes(duplicated)
+                with self.subTest(origin="record", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
+                    MEDIA.read_private_json(data)
+                with mock.patch.object(MEDIA, "run_media_tool", return_value=duplicated) as tool:
+                    with self.subTest(origin="probe", key=key), self.assertRaisesRegex(MEDIA.MediaError, "duplicate JSON"):
+                        MEDIA.run_probe(arguments)
+                    tool.assert_called_once_with("ffprobe", [*arguments, "-of", "json"])
             alias = root / "alias.json"
             alias.symlink_to(data)
             with self.assertRaises(OSError) as caught:

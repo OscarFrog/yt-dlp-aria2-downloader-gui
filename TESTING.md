@@ -3151,6 +3151,13 @@ When updating the script table, use the public four-letter `Type: script`
 subtags from IANA, omitting the private-use range. Keep a negative case
 for an ordinary four-letter word before a possible role suffix.
 Exercise numeric regions, primary-language mux tags and invalid trailing subtags.
+Vary the case of the language key in source and final stream tags. Check a
+valid baseline before changing only its language. Reject contradictory or
+repeated tags, including repeated language keys and repeated parent objects
+in raw probe and private input.
+Check that a rejected component record leaves both files intact. Distinguish
+an omitted source tag from null and keep final omissions specific to audio
+selected as `und`.
 
 The GUI selection fixture models unconfirmed shutdown during a channel
 open failure and a stalled analysis dialog. Both paths must report the
