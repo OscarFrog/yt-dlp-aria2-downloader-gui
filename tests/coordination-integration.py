@@ -434,6 +434,129 @@ exit "$status"
                     self.assertTrue(os.path.samestat(original, saved.lstat()))
                     self.assertEqual(saved.read_bytes(), b'profile=video\n')
 
+    def test_settings_preserve_literal_values_and_reject_partial_input(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+CONFIG_DIR=$PWD/config
+CONFIG_FILE=$CONFIG_DIR/gui.conf
+if [[ $1 == roundtrip ]]; then save_settings "$PWD/été=" audio || exit 81; fi
+if [[ $1 == case-* ]]; then shopt -s nocasematch; fi
+if [[ $1 == changed || $1 == truncated || $1 == overflow ]]; then
+    response=1
+    if [[ $1 == truncated ]]; then response=15; fi
+    if [[ $1 == overflow ]]; then response=18446744073709551616; fi
+    exec 3>&2
+    stat() {
+        [[ $# == 4 && $1 == -c && $2 == %s && $3 == -- && $4 == "$CONFIG_FILE" ]] || exit 82
+        printf 'size\n' >&3
+        printf '%s\n' "$response"
+    }
+fi
+load_settings
+printf '%s\0%s\0' "$LAST_OUTPUT_DIR" "$LAST_PROFILE"
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            config = root / 'config'
+            config.mkdir(mode=0o700)
+            saved = config / 'gui.conf'
+            for name in ('été', 'été='):
+                (root / name).mkdir()
+            target = bytes(root / 'été=')
+            record = b'output_dir=' + target + b'\nprofile=audio\n'
+            for name, payload, folder, profile in (
+                ('roundtrip', b'', target, b'audio'),
+                ('separator', b'profile=audio=\n', b'', b'video'),
+                ('case-key', b'PROFILE=audio\n', b'', b'video'),
+                ('case-value', b'profile=AUDIO\n', b'', b'video'),
+                ('changed', b'profile=audio\n', b'', b'video'),
+                ('truncated', b'profile=audio\n', b'', b'video'),
+                ('overflow', b'profile=audio\n', b'', b'video'),
+                ('nul', b'output_dir=ignored\nprofile=au\0dio', b'', b'video'),
+                ('crlf', b'output_dir=a=b==\r\nprofile=audio-m4a\r\n', b'a=b==', b'audio'),
+                ('trailing', b'profile=audio\n' + b'\n' * 128, b'', b'video'),
+                ('boundary', b'\n' * 127 + b'profile=audio', b'', b'audio'),
+            ):
+                with self.subTest(case=name):
+                    saved.write_bytes(payload)
+                    result = subprocess.run(
+                        ['bash', '-s', '--', name], input=actor.encode(), cwd=root,
+                        capture_output=True, timeout=5, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(saved.read_bytes(), record if name == 'roundtrip' else payload)
+                    injected = name in ('changed', 'truncated', 'overflow')
+                    self.assertEqual(result.stderr, b'size\n' if injected else b'')
+                    self.assertEqual(result.stdout, folder + b'\0' + profile + b'\0')
+
+    def test_pruning_uses_only_exact_log_names_under_inherited_globbing(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD/state
+case $1 in
+    casefold) shopt -s nocaseglob nocasematch ;;
+    missing) shopt -s failglob ;;
+    ignored) GLOBIGNORE='*' ;;
+    ignored-no-dots) GLOBIGNORE='*'; shopt -u dotglob ;;
+    literal) set -f ;;
+    signal)
+        trap 'handle_gui_signal 143' TERM
+        stat() {
+            if [[ $2 == '%d:%i:%u:%a:%Y' && $4 == "$STATE_DIR/download-fixture.log" &&
+                ! -e injected ]]; then
+                command stat "$@" || exit 83
+                printf 'TERM\n' >injected || exit 84
+                kill -TERM "$$" || exit 85
+            else
+                command stat "$@"
+            fi
+        } ;;
+    *) exit 80 ;;
+esac
+case $1 in
+    casefold) shopt -q nocaseglob && shopt -q nocasematch || exit 86 ;;
+    missing) shopt -q failglob || exit 87 ;;
+    ignored) test "$GLOBIGNORE" = '*' && shopt -q dotglob || exit 88 ;;
+    ignored-no-dots) test "$GLOBIGNORE" = '*' && ! shopt -q dotglob || exit 90 ;;
+    literal) [[ $- == *f* ]] || exit 89 ;;
+esac
+# GLOBIGNORE can enable dotglob before Bash refreshes BASHOPTS.
+options=$(shopt -p)
+state="$SHELLOPTS:${GLOBIGNORE-}"
+prune_old_logs
+after=$(shopt -p)
+test "$options" = "$after" && test "$state" = "$SHELLOPTS:${GLOBIGNORE-}" || exit 81
+printf 'pruned\n'
+'''
+        for mode in ('casefold', 'missing', 'ignored', 'ignored-no-dots', 'literal', 'signal'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                state = root / 'state'
+                state.mkdir(mode=0o700)
+                foreign = ('DOWNLOAD-fixture.LOG', '.DOWNLOAD-20241220-114500-AbCd7812.LOG.PART')
+                logs = ('download-fixture.log', 'download-next.log') if mode == 'signal' else ('download-fixture.log',)
+                for name in (*logs, *foreign):
+                    path = state / name
+                    path.write_bytes(name.encode('ascii'))
+                    path.chmod(0o600)
+                    os.utime(path, (1_600_000_000, 1_600_000_000))
+                result = subprocess.run(
+                    ['bash', '-s', '--', mode], input=actor.encode(), cwd=root,
+                    capture_output=True, timeout=5, check=False,
+                )
+                if mode == 'signal':
+                    self.assertEqual((root / 'injected').read_bytes(), b'TERM\n')
+                    self.assertEqual(result.returncode, 143, result.stderr)
+                    self.assertEqual(result.stdout, b'')
+                    foreign = (*logs, *foreign)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b'pruned\n')
+                self.assertEqual({p.name: p.read_bytes() for p in state.iterdir()},
+                                 {name: name.encode('ascii') for name in foreign})
+
     def test_gui_private_roots_do_not_select_a_sibling(self):
         source = (PROJECT / 'download-video-gui.sh').read_bytes()
         self.assertTrue(source.endswith(b'main "$@"\n'))

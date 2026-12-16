@@ -167,7 +167,10 @@ claiming post-return immutability.
    files, and `setsid` capabilities. Unsafe optional roots fall back to the
    independently validated standard locations.
 2. Load `gui.conf` only when it is a regular non-symbolic-link file within the
-   64 KiB and 128-line limits. Collect the URL, classify its normalized host
+   64 KiB and 128-line limits. Require EOF at the measured byte count and
+   reject embedded NULs before applying either preference. Split each line at
+   its first equals sign and compare keys and profiles case-sensitively.
+   Collect the URL, classify its normalized host
    with the engine's exact YouTube host set, and offer exactly two profiles:
    authenticated Firefox HLS video and native audio for YouTube, complete MKV
    video and native audio for every other host. A remembered audio profile stays
@@ -250,6 +253,9 @@ claiming post-return immutability.
    output use that same dialog with a mode-`0600` diagnostic inside a private
    temporary directory, then remove it immediately after the interaction. The
    GUI never falls back to the private raw worker log.
+   Pruning uses case-sensitive log patterns in an isolated shell scope.
+   Missing matches are harmless. The caller's glob options and ignore list
+   cannot widen the set of removable files or suppress eligible names.
 
 `LOG_FILE` always identifies the private live session log;
 `RETAINED_LOG_FILE` identifies a separate sanitized point-in-time snapshot.

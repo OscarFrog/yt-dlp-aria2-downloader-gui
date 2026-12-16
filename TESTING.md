@@ -2425,7 +2425,12 @@ The automated suite checks, among other things:
   preserve a Unicode lookalike and restore the caller's locale. Interpret
   padded seconds as decimal and require rejection of an oversized clock
   before reading log metadata. Check the final marker in the parent after
-  each scenario.
+  each scenario. In `DiagnosticStatusTests`, also exercise inherited case
+  folding, unmatched patterns under `failglob`, `GLOBIGNORE`, and disabled
+  globbing. Require removal of an expired lowercase witness, byte-exact
+  survival of the unrelated uppercase files and unchanged caller options.
+  Send TERM to the GUI during the first metadata probe. Require the
+  injection marker, status 143 and preservation of both expired files.
 - atomic process-group publication, bounded cancellation tests, explicit
   progress-pipe closure, termination, and verification that no worker process
   remains after GUI scenarios;
@@ -2847,7 +2852,10 @@ The automated suite checks, among other things:
   private live diagnostics kept under the runtime temporary directory;
 - GUI configuration acceptance at the exact 64 KiB and 128-line limits,
   atomic fallback above either limit, and non-blocking replacement of FIFO or
-  symbolic-link configuration paths;
+  symbolic-link configuration paths. Round-trip a Unicode folder ending in
+  `=` beside its shorter sibling. Check CRLF, legacy profiles, an absent
+  final LF, trailing empty lines, case-sensitive keys and values, embedded
+  NULs, a changed byte count and an oversized decimal size response;
 - complete-video rejection when either the video or audio stream is absent,
   plus audio-mode rejection when a content-video stream remains in the final file;
 - real MP3/ID3 attached-cover qualification proving the combined JSON summary

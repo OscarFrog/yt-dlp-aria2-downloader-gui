@@ -2282,12 +2282,14 @@ cleanup() {
 }
 
 load_settings() {
-    local candidate_output_dir=''
-    local candidate_profile='video'
+    local LC_ALL=C
     local config_size=''
+    local contents=''
     local key=''
-    local line_count=0
+    local line=''
+    local read_status=0
     local value=''
+    local -a lines=()
 
     LAST_OUTPUT_DIR=''
     LAST_PROFILE='video'
@@ -2296,44 +2298,44 @@ load_settings() {
         ! -f ${CONFIG_FILE} || ! -r ${CONFIG_FILE} ]]; then
         return 0
     fi
-    if ! config_size=$(stat -c '%s' -- "${CONFIG_FILE}" 2>/dev/null) \
-        || [[ ! ${config_size} =~ ^[0-9]+$ ]] \
-        || ((config_size > CONFIG_MAX_BYTES)); then
+    if ! config_size=$(LC_ALL=C stat -c '%s' -- "${CONFIG_FILE}" 2>/dev/null) \
+        || [[ ! ${config_size} =~ ^[0-9]{1,5}$ ]] \
+        || ((10#${config_size} > CONFIG_MAX_BYTES)); then
         return 0
     fi
 
-    while IFS='=' read -r key value || [[ -n ${key}${value} ]]; do
-        ((line_count += 1))
-        if ((line_count > CONFIG_MAX_LINES)); then
-            return 0
+    # Require EOF at the measured byte count. A NUL or a growing file must
+    # not turn a partial preference into a valid folder or profile.
+    {
+        IFS= read -r -d '' -n "$((CONFIG_MAX_BYTES + 1))" contents \
+            || read_status=$?
+    } 2>/dev/null <"${CONFIG_FILE}" || return 0
+    [[ ${read_status} == 1 && ${#contents} == "${config_size}" ]] || return 0
+    # The here-string supplies one final LF. Preserve any other empty lines.
+    mapfile -t -n "$((CONFIG_MAX_LINES + 1))" lines <<<"${contents%$'\n'}" || return 0
+    ((${#lines[@]} <= CONFIG_MAX_LINES)) || return 0
+
+    for line in "${lines[@]}"; do
+        [[ ${line} == *=* ]] || continue
+        line=${line%$'\r'}
+        key=${line%%=*}
+        value=${line#*=}
+        # Literal test comparisons are independent of inherited nocasematch.
+        if test "${key}" = output_dir; then
+            LAST_OUTPUT_DIR=${value}
+        elif test "${key}" = profile; then
+            if test "${value}" = audio || test "${value}" = audio-mp3 \
+                || test "${value}" = audio-m4a || test "${value}" = audio-opus; then
+                # Migrate the audio profiles written by versions 2.0.x.
+                LAST_PROFILE='audio'
+            elif test "${value}" = youtube-hls; then
+                LAST_PROFILE='youtube-hls'
+            else
+                LAST_PROFILE='video'
+            fi
         fi
-        key=${key%$'\r'}
-        value=${value%$'\r'}
-
-        case ${key} in
-            output_dir)
-                candidate_output_dir=${value}
-                ;;
-            profile)
-                case ${value} in
-                    video | youtube-hls | audio)
-                        candidate_profile=${value}
-                        ;;
-                    audio-mp3 | audio-m4a | audio-opus)
-                        # Migrate settings written by versions 2.0.x.
-                        candidate_profile='audio'
-                        ;;
-                    *)
-                        candidate_profile='video'
-                        ;;
-                esac
-                ;;
-            *) ;; # Ignore settings added by future versions.
-        esac
-    done <"${CONFIG_FILE}"
-
-    LAST_OUTPUT_DIR=${candidate_output_dir}
-    LAST_PROFILE=${candidate_profile}
+    done
+    return 0
 }
 
 save_settings() {
@@ -2380,6 +2382,29 @@ save_settings() {
 }
 
 prune_old_logs() {
+    # Keep the purge in the shell that handles cancellation. Limit changes
+    # to the matching rules to this call, including an inherited ignore list.
+    local -
+    local option=''
+    local -a restore=()
+
+    for option in failglob nocaseglob nocasematch dotglob; do
+        if shopt -q "${option}"; then
+            restore+=("${option}")
+        fi
+    done
+    set +f
+    shopt -u failglob nocaseglob nocasematch
+    prune_old_logs_impl
+    # Restoring a nonempty GLOBIGNORE implicitly enables dotglob.
+    shopt -u dotglob
+    if ((${#restore[@]})); then
+        shopt -s "${restore[@]}"
+    fi
+}
+
+prune_old_logs_impl() {
+    local GLOBIGNORE=''
     # Match mktemp suffixes and parse clock and stat fields in the C locale.
     local -x LC_ALL=C
     local current_time=''
