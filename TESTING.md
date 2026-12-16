@@ -2765,6 +2765,15 @@ The automated suite checks, among other things:
   output identifies a regular file inside the destination. Require a real
   call to the resolver double and a positive control for the same record.
   No install or download is attempted;
+- `DiagnosticStatusTests.test_zenity_diagnostic_rechecks_ownership_after_question`
+  drives the temporary diagnostic with a synthetic Zenity reply. Check URL
+  redaction, the exact viewer path and refusal of a sibling, a second hard
+  link or a replacement of either the directory or the file. Exercise Close,
+  replacement during creation and after viewing, a foreign entry and a
+  failed first `rmdir`. Inject TERM and a failed file identity read with
+  valid output at registration. Require the exact injected event.
+  Require survival of foreign contents, an EXIT retry on an empty directory
+  and the original status;
 - `DiagnosticStatusTests.test_gui_session_registers_only_owned_paths`
   checks both session and live-log allocation. Inject failed commands with
   output, empty and extra records, foreign paths, symlinks, group-readable

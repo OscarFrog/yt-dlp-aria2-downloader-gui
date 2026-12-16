@@ -846,6 +846,140 @@ printf 'prepared\n'
                     else:
                         self.assertEqual(list(runtime.iterdir()), [])
 
+    def test_zenity_diagnostic_rechecks_ownership_after_question(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+RUNTIME_TMPDIR="$PWD/runtime été"
+trap cleanup EXIT
+fault=$1
+trap 'handle_gui_signal 143' TERM
+stat() {
+    if [[ ${*: -1} == "$RUNTIME_TMPDIR"/zenity-diagnostic.????????/diagnostic.txt &&
+        ! -e injected && $fault == @(during-write|signal|denied) ]]; then
+        command stat "$@" || exit 88
+        case $fault in
+            during-write)
+                mv -- "${*: -1}" saved || exit 89
+                printf 'replacement\n' >"${*: -1}" || exit 90 ;;
+            signal) kill -TERM "$$" || exit 91 ;;
+            denied) printf 'denied\n' >injected; return 1 ;;
+        esac
+        printf '%s\n' "$fault" >injected
+    else
+        command stat "$@"
+    fi
+}
+if [[ $fault == retry ]]; then
+    rmdir() {
+        [[ $# == 2 && $1 == -- && $2 == "$ZENITY_DIAGNOSTIC_DIR" ]] || exit 86
+        [[ ! -e $2/diagnostic.txt ]] || exit 87
+        printf 'rmdir\n'
+        if [[ $CLEANUP_DONE == false ]]; then return 1; fi
+        command rmdir "$@"
+    }
+fi
+run_zenity_capture() {
+    local dir=$ZENITY_DIAGNOSTIC_DIR
+    ZENITY_STATUS=0
+    case $2 in
+        --question)
+            [[ $(<"$dir/diagnostic.txt") == 'fixture [REDACTED_URL]' ]] || exit 80
+            printf 'question\n'
+            case $fault in
+                directory)
+                    mv -- "$dir" saved
+                    mkdir -m 700 -- "$dir"
+                    mv -- saved/diagnostic.txt "$dir/diagnostic.txt" ;;
+                file|close)
+                    mv -- "$dir/diagnostic.txt" saved
+                    printf 'replacement\n' >"$dir/diagnostic.txt"
+                    if [[ $fault == close ]]; then ZENITY_STATUS=1; fi ;;
+                extra) printf 'other\n' >"$dir/other" ;;
+                sibling)
+                    printf 'other\n' >"$dir/other"
+                    if resolve_viewable_diagnostic reply temporary "$dir" "$dir/other"; then
+                        exit 81
+                    fi
+                    command rm -- "$dir/other" ;;
+                hard-link) ln -- "$dir/diagnostic.txt" saved ;;
+                normal|after-view|retry) ;;
+                *) exit 82 ;;
+            esac ;;
+        --text-info)
+            [[ $4 == "--filename=$dir/diagnostic.txt" ]] || exit 83
+            printf 'viewer\n'
+            if [[ $fault == after-view ]]; then
+                mv -- "$dir/diagnostic.txt" saved
+                printf 'replacement\n' >"$dir/diagnostic.txt"
+            fi ;;
+        --error)
+            if [[ $fault == during-write || $fault == denied ]]; then
+                [[ $4 == $'--text=Synthetic diagnostic\n\nA safe diagnostic could not be prepared.' ]] || exit 92
+            else
+                [[ $4 == '--text=The diagnostic is no longer available.' ]] || exit 84
+            fi
+            printf 'refused\n' ;;
+        *) exit 85 ;;
+    esac
+}
+ZENITY_ERROR='fixture https://example.invalid/private'
+show_zenity_error 'Synthetic diagnostic'
+exit 42
+'''
+        for fault in ('normal', 'sibling', 'directory', 'file', 'close', 'extra',
+                      'hard-link', 'after-view', 'retry', 'during-write', 'signal', 'denied'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                runtime = root / 'runtime été'
+                runtime.mkdir(mode=0o700)
+                result = subprocess.run(
+                    ['bash', '-s', '--', fault], input=actor.encode('utf-8'), cwd=root,
+                    capture_output=True, timeout=10, check=False,
+                )
+                if fault in ('during-write', 'signal', 'denied'):
+                    self.assertEqual((root / 'injected').read_bytes(), fault.encode('ascii') + b'\n')
+                    self.assertEqual(result.returncode, 143 if fault == 'signal' else 42, result.stderr)
+                    if fault == 'signal':
+                        self.assertEqual(result.stdout, b'')
+                        self.assertEqual(list(runtime.iterdir()), [])
+                    else:
+                        self.assertEqual(result.stdout, b'refused\n')
+                        (remaining,) = runtime.iterdir()
+                        self.assertEqual((remaining / 'diagnostic.txt').read_bytes(),
+                                         b'replacement\n' if fault == 'during-write' else b'')
+                    continue
+                self.assertEqual(result.returncode, 42, result.stderr)
+                expected = b'question\n'
+                if fault in ('directory', 'file', 'hard-link'):
+                    expected += b'refused\n'
+                elif fault != 'close':
+                    expected += b'viewer\n'
+                if fault == 'retry':
+                    expected += b'rmdir\nrmdir\n'
+                self.assertEqual(result.stdout, expected)
+                if fault == 'retry':
+                    self.assertIn(b'unable to remove the private Zenity diagnostic directory', result.stderr)
+                    self.assertEqual(list(runtime.iterdir()), [])
+                    continue
+                if fault in ('normal', 'sibling'):
+                    self.assertEqual(result.stderr, b'')
+                    self.assertEqual(list(runtime.iterdir()), [])
+                    continue
+                self.assertEqual(len(list(runtime.iterdir())), 1, 'cleanup removed an unowned entry')
+                (remaining,) = runtime.iterdir()
+                if fault == 'extra':
+                    self.assertEqual(list(remaining.iterdir()), [remaining / 'other'])
+                    self.assertEqual((remaining / 'other').read_bytes(), b'other\n')
+                elif fault in ('directory', 'hard-link'):
+                    self.assertEqual((remaining / 'diagnostic.txt').read_bytes(), b'fixture [REDACTED_URL]\n')
+                    if fault == 'hard-link':
+                        self.assertTrue((root / 'saved').samefile(remaining / 'diagnostic.txt'))
+                else:
+                    self.assertEqual((remaining / 'diagnostic.txt').read_bytes(), b'replacement\n')
+                self.assertIn(b'Warning:', result.stderr)
+                self.assertNotIn(b'example.invalid', result.stderr)
+
     def test_zenity_capture_rejects_an_unconfirmed_directory(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

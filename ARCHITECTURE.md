@@ -206,6 +206,14 @@ claiming post-return immutability.
    dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
    is uncertain. This check detects a replaced directory at inspection time
    and does not exclude a concurrent same-UID rename.
+   A separate temporary diagnostic owns one private directory and its
+   single-link `diagnostic.txt`. Record both devices and inodes, plus birth
+   times where supported. Write the sanitized text through the original
+   creation descriptor. Recheck before offering the viewer, after the
+   question and before unlinking. Remove the empty directory with `rmdir`.
+   Preserve foreign entries and keep an incomplete removal registered for
+   EXIT. These are point-in-time checks. They cannot exclude a concurrent
+   rename, inode reuse without a distinct birth time or in-place edits.
    On cancellation, HUP, INT, TERM, or failure, signal and
    reap Zenity and the monitor, and stop the worker's consumers before retiring
    the engine. Graceful delivery covers authenticated worker groups; KILL

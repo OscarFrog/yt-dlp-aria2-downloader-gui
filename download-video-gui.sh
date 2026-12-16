@@ -51,6 +51,8 @@ ZENITY_PID=''
 ZENITY_CAPTURE_DIR=''
 ZENITY_CAPTURE_IDENTITY=''
 ZENITY_DIAGNOSTIC_DIR=''
+ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
+ZENITY_DIAGNOSTIC_FILE_IDENTITY=''
 PROGRESS_MONITOR_PID=''
 PROGRESS_PIPE=''
 PROGRESS_MONITOR_ERROR_FILE=''
@@ -284,43 +286,122 @@ show_error() {
     return 0
 }
 
+# The private directory and its one payload have independent lifetimes.
+# Compare birth time too where available, since a deleted inode can be reused.
+read_zenity_diagnostic_identity() {
+    (($# == 3)) || return 2
+    local output_variable=$1
+    local directory=$2
+    local kind=$3
+    local LC_ALL=C
+    local path=''
+    local metadata=''
+    local expected=''
+
+    [[ ${RUNTIME_TMPDIR} == /* &&
+        ${directory} == "${RUNTIME_TMPDIR%/}"/zenity-diagnostic.???????? &&
+        ${directory##*.} =~ ^[[:alnum:]]{8}$ &&
+        -d ${directory} && ! -L ${directory} ]] || return 1
+    case ${kind} in
+        directory)
+            path=${directory}
+            expected="${EUID}:700:"
+            ;;
+        file)
+            path="${directory}/diagnostic.txt"
+            [[ -f ${path} && ! -L ${path} ]] || return 1
+            expected="${EUID}:600:1:"
+            ;;
+        *) return 2 ;;
+    esac
+    metadata=$(LC_ALL=C TZ=UTC0 stat -c '%u:%a:%h:%d:%i:%w' -- "${path}" 2>/dev/null) || return 1
+    [[ ${metadata} == "${expected}"* &&
+        ${metadata} =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:.+$ ]] || return 1
+    printf -v "${output_variable}" '%s' "${metadata}"
+}
+
+zenity_diagnostic_matches_registration() {
+    local identity=''
+    local directory=${ZENITY_DIAGNOSTIC_DIR}
+
+    # shellcheck disable=SC2310 # The directory must be confirmed before checking its payload.
+    read_zenity_diagnostic_identity identity "${directory}" directory || return 1
+    [[ ${identity} == "${ZENITY_DIAGNOSTIC_DIR_IDENTITY}" ]] || return 1
+    if [[ -z ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]]; then
+        [[ ! -e ${directory}/diagnostic.txt && ! -L ${directory}/diagnostic.txt ]]
+        return
+    fi
+    # shellcheck disable=SC2310 # Treat a failed inspection as lost ownership.
+    read_zenity_diagnostic_identity identity "${directory}" file || return 1
+    [[ ${identity} == "${ZENITY_DIAGNOSTIC_FILE_IDENTITY}" ]]
+}
+
+# Keep the creation descriptor until the filter finishes. Never reopen a
+# name that could now refer to a different file. Scope noclobber locally.
+write_zenity_diagnostic() {
+    (($# == 2)) || return 2
+    local -
+    local directory=$1
+    local diagnostic_text=$2
+    local file="${directory}/diagnostic.txt"
+    local identity=''
+    local forbidden_source_name=''
+
+    [[ ! -e ${file} && ! -L ${file} ]] || return 1
+    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162') || return 1
+    set -C
+    {
+        # shellcheck disable=SC2310 # Confirm the path and its open file before assigning ownership.
+        read_zenity_diagnostic_identity identity "${directory}" file || return 1
+        [[ ! -L ${file} && ${file} -ef /proc/${BASHPID}/fd/1 ]] || return 1
+        ZENITY_DIAGNOSTIC_FILE_IDENTITY=${identity}
+        printf '%s\n' "${diagnostic_text}" \
+            | LC_ALL=C sed -E \
+                -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
+                -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
+            | tail -c "${ZENITY_CAPTURE_MAX_BYTES}"
+    } >"${file}"
+}
+
 show_zenity_error() {
     local message=$1
     local diagnostic_dir=''
     local diagnostic_file=''
     local diagnostic_text=${ZENITY_ERROR}
-    local forbidden_source_name=''
 
     if [[ -z ${diagnostic_text} ]]; then
         show_error "${message}"
         return 0
     fi
 
+    # shellcheck disable=SC2310 # Do not overwrite an unresolved registration.
+    if ! remove_temporary_zenity_diagnostic; then
+        show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
+        return 0
+    fi
     begin_signal_registration
-    if ! ZENITY_DIAGNOSTIC_DIR=$(mktemp -d \
-        --tmpdir="${RUNTIME_TMPDIR}" zenity-diagnostic.XXXXXXXX); then
-        ZENITY_DIAGNOSTIC_DIR=''
+    # shellcheck disable=SC2310 # Reject failed allocation and malformed output before registration.
+    if ! diagnostic_dir=$(mktemp -d \
+        --tmpdir="${RUNTIME_TMPDIR}" zenity-diagnostic.XXXXXXXX && printf '.') \
+        || [[ ${diagnostic_dir} != *$'\n.' ]] \
+        || ! read_zenity_diagnostic_identity ZENITY_DIAGNOSTIC_DIR_IDENTITY \
+            "${diagnostic_dir%$'\n.'}" directory; then
         finish_signal_registration
         show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
         return 0
     fi
-    finish_signal_registration
-    diagnostic_dir=${ZENITY_DIAGNOSTIC_DIR}
+    diagnostic_dir=${diagnostic_dir%$'\n.'}
+    ZENITY_DIAGNOSTIC_DIR=${diagnostic_dir}
     diagnostic_file="${diagnostic_dir}/diagnostic.txt"
-    forbidden_source_name=$(printf '\170\150\141\155\163\164\145\162')
-    if ! chmod 700 -- "${diagnostic_dir}" \
-        || ! printf '%s\n' "${diagnostic_text}" \
-        | LC_ALL=C sed -E \
-            -e 's#https?://[^[:space:]]+#[REDACTED_URL]#gI' \
-            -e "s/${forbidden_source_name}/[REDACTED_SOURCE]/gI" \
-            | tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
-                >"${diagnostic_file}" \
-        || ! chmod 600 -- "${diagnostic_file}"; then
-        # shellcheck disable=SC2310 # Removal failure is reported internally; preserve the safe fallback dialog.
+    # shellcheck disable=SC2310 # A failed write must never offer a partial diagnostic.
+    if ! write_zenity_diagnostic "${diagnostic_dir}" "${diagnostic_text}"; then
+        finish_signal_registration
+        # shellcheck disable=SC2310 # Never unlink an unregistered file.
         remove_temporary_zenity_diagnostic || true
         show_error "${message}"$'\n\n''A safe diagnostic could not be prepared.'
         return 0
     fi
+    finish_signal_registration
 
     show_diagnostic_dialog \
         "${APP_DIALOG_TITLE}" \
@@ -1572,35 +1653,23 @@ validate_temporary_diagnostic_candidate() {
     local output_variable=$1
     local diagnostic_dir=$2
     local candidate_file=$3
-    local candidate_mode=''
-    local candidate_owner=''
     local candidate_size=''
-    local directory_metadata=''
-    local directory_mode=''
-    local directory_owner=''
     local resolved_candidate=''
     local resolved_directory=''
 
-    [[ -d ${diagnostic_dir} && ! -L ${diagnostic_dir} ]] || return 1
-    directory_metadata=$(stat -c '%u:%a' \
-        -- "${diagnostic_dir}" 2>/dev/null) || return 1
-    IFS=: read -r directory_owner directory_mode \
-        <<<"${directory_metadata}"
-    [[ ${directory_owner} == "${EUID}" && ${directory_mode} == 700 ]] \
-        || return 1
+    [[ ${diagnostic_dir} == "${ZENITY_DIAGNOSTIC_DIR}" &&
+        ${candidate_file} == "${diagnostic_dir}/diagnostic.txt" &&
+        -n ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]] || return 1
+    # shellcheck disable=SC2310 # A failed check withholds the viewer.
+    zenity_diagnostic_matches_registration || return 1
     resolved_directory=$(realpath -e -- "${diagnostic_dir}" 2>/dev/null) \
         || return 1
 
     [[ -s ${candidate_file} && -f ${candidate_file} &&
         ! -L ${candidate_file} && -r ${candidate_file} ]] || return 1
-    candidate_owner=$(stat -c '%u' -- "${candidate_file}" 2>/dev/null) \
+    candidate_size=$(LC_ALL=C stat -c '%s' -- "${candidate_file}" 2>/dev/null) \
         || return 1
-    candidate_mode=$(stat -c '%a' -- "${candidate_file}" 2>/dev/null) \
-        || return 1
-    candidate_size=$(stat -c '%s' -- "${candidate_file}" 2>/dev/null) \
-        || return 1
-    [[ ${candidate_owner} == "${EUID}" && ${candidate_mode} == 600 &&
-        ${candidate_size} =~ ^[0-9]{1,8}$ ]] || return 1
+    [[ ${candidate_size} =~ ^[0-9]{1,8}$ ]] || return 1
     ((10#${candidate_size} <= ZENITY_CAPTURE_MAX_BYTES)) || return 1
     resolved_candidate=$(realpath -e -- "${candidate_file}" 2>/dev/null) \
         || return 1
@@ -1698,6 +1767,10 @@ ${notice}" \
         --width=560
     case ${ZENITY_STATUS} in
         0)
+            # Recheck the registered spelling before resolving it for Zenity.
+            if [[ ${diagnostic_kind} == temporary ]]; then
+                viewable_file=${candidate_file}
+            fi
             view_diagnostic_file \
                 "${diagnostic_kind}" "${diagnostic_dir}" \
                 "${viewable_file}" \
@@ -2122,21 +2195,26 @@ remove_temporary_zenity_diagnostic() {
     local removed=false
 
     [[ -n ${diagnostic_dir} ]] || return 0
-    [[ ${diagnostic_dir} == /* && ${diagnostic_dir} != / &&
-        ${diagnostic_dir##*/} == zenity-diagnostic.* ]] || {
-        gui_cleanup_warning 'refusing to remove an invalid Zenity diagnostic path.'
-        return 1
-    }
-
     if [[ ${CLEANUP_DONE} != true ]]; then
         begin_signal_registration
         registered=true
     fi
-    if rm -rf -- "${diagnostic_dir}"; then
-        ZENITY_DIAGNOSTIC_DIR=''
-        removed=true
+    # shellcheck disable=SC2310 # Only the registered file and then an empty directory may be removed.
+    if ! zenity_diagnostic_matches_registration; then
+        gui_cleanup_warning 'unable to confirm the private Zenity diagnostic identity.'
+    elif [[ -n ${ZENITY_DIAGNOSTIC_FILE_IDENTITY} ]] \
+        && ! rm -f -- "${diagnostic_dir}/diagnostic.txt" 2>/dev/null; then
+        gui_cleanup_warning 'unable to remove the private Zenity diagnostic file.'
     else
-        gui_cleanup_warning 'unable to remove the private Zenity diagnostic.'
+        ZENITY_DIAGNOSTIC_FILE_IDENTITY=''
+        # shellcheck disable=SC2310 # Recheck the directory on each retry after unlink.
+        if zenity_diagnostic_matches_registration && rmdir -- "${diagnostic_dir}" 2>/dev/null; then
+            ZENITY_DIAGNOSTIC_DIR=''
+            ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
+            removed=true
+        else
+            gui_cleanup_warning 'unable to remove the private Zenity diagnostic directory.'
+        fi
     fi
     if [[ ${registered} == true ]]; then
         finish_signal_registration
@@ -2764,7 +2842,7 @@ initialize_gui_environment() {
 
     initialize_gui_paths
 
-    for command_name in bash chmod date grep mkdir mkfifo mv python3 realpath sed setsid sleep; do
+    for command_name in bash chmod date grep mkdir mkfifo mv python3 realpath rmdir sed setsid sleep; do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
             show_error "Required command '${command_name}' was not found."
             exit 127
