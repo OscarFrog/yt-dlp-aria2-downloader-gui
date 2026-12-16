@@ -4812,6 +4812,10 @@ and duplicate entries. A similar archive name with a different separator
 must fail at Deno checksum selection while the valid yt-dlp update proceeds.
 The update status alone cannot prove refusal. Check the injection log,
 component diagnostics and activation links.
+The bootstrap cleanup fixture reports a failure after the actual GnuPG or
+work directory removal. It checks both attempts in order, preserves the
+initial signature failure when present, and verifies that a failed fresh
+bootstrap emits no receipt even when activation has already succeeded.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1

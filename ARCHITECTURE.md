@@ -1499,6 +1499,10 @@ helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
 or probe subshell cannot remove its bootstrap files or release its lock.
 The owning manager removes authenticated temporaries before releasing the lock.
+The yt-dlp bootstrap attempts both temporary removals. A prior failure keeps
+its diagnostic. After installation, a cleanup error fails the bootstrap
+without undoing the verified activation. A required recovery then fails
+without a receipt. A routine update can still retain a revalidated pair.
 Changed identities and a GnuPG home whose agent cannot be stopped are preserved
 with a warning. SIGKILL cannot run this cleanup. There is no global residue scan,
 and capture files created inside probe command substitutions remain outside this

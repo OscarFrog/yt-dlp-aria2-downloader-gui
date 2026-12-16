@@ -1787,6 +1787,59 @@ SH_VERSION_READ
         'reactivating Deno replaced immutable runtime bytes'
 }
 
+check_bootstrap_cleanup_status() {
+    local probe_bin="${TEST_ROOT}/cleanup-bin"
+    local scenario data_home root status signature_failure
+    mkdir -m 0700 -- "${probe_bin}"
+    # Report an error after real removal. The fixture leaves no temporary
+    # home behind even when checking the first cleanup failure.
+    cat >"${probe_bin}/rm" <<'EOF_BOOTSTRAP_REMOVAL'
+#!/usr/bin/env bash
+set -euo pipefail
+/usr/bin/rm "$@"
+case ${!#} in
+    /tmp/.yt-dlp-gpg.*) slot=gpg ;;
+    "${XDG_DATA_HOME}"/yt-dlp-aria2-downloader/runtime/.yt-dlp-bootstrap.*) slot=work ;;
+    *) exit 0 ;;
+esac
+printf '%s\n' "${slot}" >>"${MOCK_REMOVAL_LOG:?}"
+if [[ ${MOCK_REMOVAL_FAILURE:?} == "${slot}" ]]; then
+    printf 'reported failure\n' >>"${MOCK_REMOVAL_LOG}"
+    exit 1
+fi
+EOF_BOOTSTRAP_REMOVAL
+    chmod 0755 -- "${probe_bin}/rm"
+    for scenario in gpg work primary; do
+        data_home="${TEST_ROOT}/cleanup-${scenario}"
+        root="${data_home}/yt-dlp-aria2-downloader/runtime"
+        signature_failure=0
+        [[ ${scenario} != primary ]] || signature_failure=1
+        status=0
+        "${runtime_env[@]}" PATH="${probe_bin}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+            MOCK_REMOVAL_LOG="${data_home}.events" MOCK_REMOVAL_FAILURE="${scenario/primary/gpg}" \
+            MOCK_GPG_VERIFY_FAIL="${signature_failure}" YTDLP_ARIA2_YTDLP_CHANNEL=stable \
+            "${RUNTIME_MANAGER}" prepare update >"${data_home}.receipt" 2>"${data_home}.err" || status=$?
+        if [[ ${scenario} == work ]]; then
+            assert_file_text_lf "${data_home}.events" $'gpg\nwork\nreported failure' \
+                'work cleanup injection missed' 'cannot read cleanup events'
+        else
+            assert_file_text_lf "${data_home}.events" $'gpg\nreported failure\nwork' \
+                'first cleanup failure skipped work removal' 'cannot read cleanup events'
+        fi
+        assert_equals 1 "${status}" "${scenario} bootstrap failure"
+        [[ -f ${data_home}.receipt && ! -s ${data_home}.receipt ]] || fail 'failed bootstrap emitted a receipt'
+        if [[ ${scenario} == primary ]]; then
+            assert_file_contains "${data_home}.err" 'SHA-256 manifest signature verification failed.' \
+                'cleanup masked the initial failure'
+            [[ ! -L ${root}/yt-dlp/current ]] || fail 'rejected bootstrap changed the active link'
+        else
+            assert_file_contains "${data_home}.err" 'yt-dlp installation completed but temporary cleanup failed.' \
+                'missing cleanup diagnostic'
+            assert_link_target "${root}/yt-dlp/current" 2026.07.04 'cleanup undid a verified installation'
+        fi
+    done
+}
+
 check_runtime_checksum_selection() {
     local probe_bin="${TEST_ROOT}/checksum-bin"
     local scenario data_home root expected
@@ -1844,6 +1897,7 @@ test_cached_runtime_file_identity() {
     local runtime_status=0
     local other_release='' expected_yt='' expected_deno='' recovery_root='' first_checks=''
 
+    check_bootstrap_cleanup_status
     check_runtime_checksum_selection
     mkdir -m 0700 -- "${comparison_bin}"
     cat >"${comparison_bin}/python3" <<'EOF_RUNTIME_IDENTITY_PROBE'

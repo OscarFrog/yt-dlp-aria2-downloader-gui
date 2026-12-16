@@ -1376,8 +1376,12 @@ select_runtime_checksum() {
 }
 
 cleanup_ytdlp_bootstrap_work() {
-    remove_runtime_temporary gpg || true
-    remove_runtime_temporary work || true
+    local cleanup_status=0
+
+    # Both slots return 0 or 1. Always release the second after a failure.
+    remove_runtime_temporary gpg || cleanup_status=1
+    remove_runtime_temporary work || cleanup_status=1
+    return "${cleanup_status}"
 }
 
 bootstrap_ytdlp_version() {
@@ -1470,7 +1474,10 @@ bootstrap_ytdlp_version() {
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    cleanup_ytdlp_bootstrap_work
+    if ! cleanup_ytdlp_bootstrap_work; then
+        error 'yt-dlp installation completed but temporary cleanup failed.'
+        return 1
+    fi
     return 0
 }
 
