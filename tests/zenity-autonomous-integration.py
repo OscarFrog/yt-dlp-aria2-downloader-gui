@@ -3449,6 +3449,18 @@ class LocaleProtocolTests(unittest.TestCase):
             ('unavailable', 'C', {'C': 'ANSI_X3.4-1968'}, ['C'], 69, None),
             ('list-error', 'C', {'C': 'ANSI_X3.4-1968'}, None, 69, None),
             ('probe-error', 'C', {}, [], 69, None),
+            ('nul', 'C', {'C': ['UTF-\x008\n', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('extra-lf', 'C', {'C': ['UTF-8\n\n', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('missing-lf', 'C', {'C': ['UTF-8', '', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('producer-error', 'C', {'C': ['UTF-8\n', '', 23], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('stderr-only', 'C', {'C': ['', 'UTF-8\n', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('mixed-streams', 'C', {'C': ['UTF-8\n', '\x00', 0], 'C.UTF-8': 'UTF8'}, [], 69, None),
+            ('candidate-missing-lf', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-8', '', 0],
+                                           'C.utf8': 'UTF-8'}, [], 0, 'C.utf8'),
+            ('candidate-nul', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-\x008\n', '', 0],
+                                    'C.utf8': 'UTF8'}, [], 0, 'C.utf8'),
+            ('candidate-lf', 'C', {'C': 'ANSI_X3.4-1968', 'C.UTF-8': ['UTF-8\n\n', '', 0],
+                                   'C.utf8': 'UTF-8'}, [], 0, 'C.utf8'),
             ('invalid-category', 'project_missing_LOCALE.utf8', {'project_missing_LOCALE.utf8': 'ANSI_X3.4-1968'}, [], 69, None),
         )
         with tempfile.TemporaryDirectory(prefix='zenity-locale-boundary-') as temporary:
@@ -3466,6 +3478,15 @@ class LocaleProtocolTests(unittest.TestCase):
                               'elif sys.argv[1:] == ["charmap"]:\n'
                               '    value = policy["charmaps"].get(os.environ.get("LC_ALL", ""))\n'
                               '    if value is None: sys.exit(1)\n'
+                              '    if isinstance(value, list):\n'
+                              '        raw, warning, code = value\n'
+                              '        sys.stdout.buffer.write(raw.encode("ascii"))\n'
+                              '        sys.stdout.flush()\n'
+                              '        sys.stderr.buffer.write(warning.encode("ascii"))\n'
+                              '        sys.stderr.flush()\n'
+                              '        with open(os.environ["LOCALE_TEST_RECORD"], "ab") as trace:\n'
+                              '            trace.write(json.dumps(value).encode("ascii"))\n'
+                              '        sys.exit(code)\n'
                               '    if os.environ.get("LC_ALL") == "project_missing_LOCALE.utf8": print("invalid locale", file=sys.stderr)\n'
                               '    print(value)\n'
                               'else: sys.exit(2)\n', encoding='utf-8')
@@ -3477,8 +3498,9 @@ class LocaleProtocolTests(unittest.TestCase):
             for label, inherited_all, charmaps, available, expected, selected in cases:
                 with self.subTest(case=label):
                     policy.write_text(json.dumps(dict(charmaps=charmaps, available=available)), encoding='utf-8')
+                    record = root / (label + '.record')
                     environment = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'],
-                                       LOCALE_TEST_POLICY=str(policy), LC_ALL=inherited_all, LC_CTYPE='C',
+                                       LOCALE_TEST_RECORD=str(record), LOCALE_TEST_POLICY=str(policy), LC_ALL=inherited_all, LC_CTYPE='C',
                                        LANG='fr_FR.utf8', LANGUAGE='fr_FR:fr')
                     for category in categories[4:]:
                         environment[category] = 'fr_FR.utf8'
@@ -3487,13 +3509,19 @@ class LocaleProtocolTests(unittest.TestCase):
                                   + 'status=$?\n' + probe + 'exit "$status"\n')
                     completed = subprocess.run(['bash', '-s'], input=(source + statements).encode('utf-8'),
                                                env=environment, capture_output=True, timeout=10)
+                    for value in charmaps.values():
+                        if isinstance(value, list):
+                            self.assertEqual(json.loads(record.read_bytes()), value)
                     self.assertEqual(completed.returncode, 42 if expected == 0 else expected, completed.stderr)
                     fields = completed.stdout.split(b'\0')
                     parent = [environment[name].encode('utf-8') for name in categories]
                     self.assertEqual(fields[:len(categories)], parent)
                     if expected:
                         self.assertEqual(len(fields), len(categories) + 1)
-                        self.assertIn(b'Error:', completed.stderr)
+                        if isinstance(charmaps.get(inherited_all), list):
+                            self.assertEqual(completed.stderr, b'Error: unable to inspect the character encoding for Zenity.\n')
+                        else:
+                            self.assertIn(b'Error:', completed.stderr)
                         continue
                     self.assertEqual(fields[len(categories):2 * len(categories)], parent)
                     child = dict(zip(categories, fields[2 * len(categories):3 * len(categories)]))

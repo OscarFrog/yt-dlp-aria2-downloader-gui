@@ -4457,6 +4457,13 @@ second `.aria2` entry. Require the exact injected exception before any
 publication attempt. Verify the control and both components, then check
 the independent duplicate-name refusal.
 
+Run `python3 -IB tests/zenity-autonomous-integration.py -v LocaleProtocolTests`
+for the dialog encoding boundary. Confirm each injected reply, including
+NUL, missing or surplus LF, stderr alone, both streams and a nonzero exit
+with valid stdout. For a failed session probe require the encoding error
+and status 69 even with a usable fallback. Skip a malformed candidate and
+check the next alias in the child while preserving the parent categories.
+
 The GUI allocator witness requires one invocation with the isolated helper
 arguments in both `C` and `C.UTF-8`. Verify an intact non-UTF-8 path and
 reject NUL, missing or surplus LF, another path, empty or oversized output

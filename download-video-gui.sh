@@ -223,6 +223,23 @@ gui_stderr() {
     (printf '%s\n' "$@" >&2) || :
 }
 
+# Accept exactly one nonempty LF-terminated record before substitution can
+# discard a NUL or trailing empty lines. The producer's locale is independent
+# of this byte count. All callers require pipefail.
+read_gui_record() {
+    local record=''
+
+    if IFS= LC_ALL=C read -r -d '' -n 65536 record; then
+        return 1
+    elif (($? != 1)); then
+        return 1
+    fi
+    [[ ${record} == *$'\n' ]] || return 1
+    record=${record%$'\n'}
+    [[ -n ${record} && ${record} != *$'\n'* ]] || return 1
+    printf '%s' "${record}"
+}
+
 resolve_runtime_tmpdir() {
     local output_variable=$1
     local helper_path="${SCRIPT_DIR}/private-aria2-plan.py"
@@ -234,22 +251,10 @@ resolve_runtime_tmpdir() {
     fi
     # GUI URL input and live diagnostics need the same local-filesystem and
     # private-permission guarantees as the engine's authentication metadata.
-    # Inspect the byte record before command substitution can hide a NUL or
-    # surplus LF. Pipefail also rejects a valid prefix from a failed helper.
-    resolved_candidate=$(
-        python3 -I -B "${helper_path}" private-root | (
-            if IFS= LC_ALL=C read -r -d '' -n 65536 resolved_candidate; then
-                exit 1
-            elif (($? != 1)); then
-                exit 1
-            fi
-            [[ ${resolved_candidate} == *$'\n' ]] || exit 1
-            resolved_candidate=${resolved_candidate%$'\n'}
-            # shellcheck disable=SC2310 # Reject the entire path before exporting it.
-            gui_private_root_name_is_safe "${resolved_candidate}" || exit 1
-            printf '%s' "${resolved_candidate}"
-        )
-    ) || return 1
+    # shellcheck disable=SC2310 # Check the whole allocator pipeline explicitly.
+    resolved_candidate=$(python3 -I -B "${helper_path}" private-root | read_gui_record) || return 1
+    # shellcheck disable=SC2310 # Reject the entire path before exporting it.
+    gui_private_root_name_is_safe "${resolved_candidate}" || return 1
 
     printf -v "${output_variable}" '%s' "${resolved_candidate}" || return 1
     return 0
@@ -428,11 +433,26 @@ show_zenity_error() {
 # GLib decodes dialog arguments using LC_CTYPE, including Unicode media paths.
 # Keep an existing UTF-8 environment intact; otherwise adapt only Zenity's
 # character encoding without changing the GUI shell, worker or message locale.
+# A locale diagnostic must veto the probe even when the exit status is
+# zero. Forward only stdout to the record reader and reject any stderr byte.
+gui_locale_charmap() {
+    {
+        locale charmap 2>&1 >&3 3>&- | {
+            if IFS= LC_ALL=C read -r -d '' -n1 _; then
+                return 1
+            else
+                [[ $? == 1 ]]
+            fi
+        }
+    } 3>&1 | read_gui_record
+}
+
 zenity_locale_is_utf8() {
     local candidate=$1
     local charmap=''
 
-    charmap=$(LC_ALL="${candidate}" locale charmap 2>&1) || return 1
+    # shellcheck disable=SC2310 # A failed probe rejects only this candidate.
+    charmap=$(LC_ALL="${candidate}" gui_locale_charmap) || return 1
     [[ ${charmap} == UTF-8 || ${charmap} == UTF8 ]]
 }
 
@@ -446,8 +466,8 @@ initialize_zenity_command() {
     ZENITY_COMMAND=(zenity)
     # locale may return zero while reporting invalid categories on stderr.
     # Its successful charmap protocol is exactly one nonempty line.
-    if ! charmap=$(locale charmap 2>&1) \
-        || [[ -z ${charmap} || ${charmap} == *$'\n'* ]]; then
+    # shellcheck disable=SC2310 # The probe explicitly propagates its pipeline status.
+    if ! charmap=$(gui_locale_charmap); then
         gui_stderr 'Error: unable to inspect the character encoding for Zenity.'
         return 69
     fi

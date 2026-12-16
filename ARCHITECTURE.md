@@ -177,6 +177,10 @@ claiming post-return immutability.
    temporary root, require the allocator to succeed and emit exactly one
    LF-terminated absolute path in fewer than 65,536 bytes including the LF.
    Reject NUL or extra lines before shell substitution can discard them.
+   Apply the same record limit to `locale charmap` for Zenity. Require one
+   nonempty line on stdout, no stderr bytes and status zero. A failed
+   session probe stops startup with 69. A failed fallback probe rejects only
+   that candidate. Change character encoding only for the Zenity child.
 2. Load `gui.conf` only when it is a regular non-symbolic-link file within the
    64 KiB and 128-line limits. Require EOF at the measured byte count and
    reject embedded NULs before applying either preference. Split each line at
