@@ -3766,6 +3766,16 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual(len(rows), 2)
             self.assertTrue(rows[-1]["expired"])
+            # The observer must outlive FULL and its KILL grace, even when
+            # the last suite never produces a completion event.
+            output = io.StringIO()
+            with patch.object(helper.time, "monotonic", side_effect=[0, 490, 490, 509, 509, 510]), \
+                    patch.object(helper.time, "sleep"), contextlib.redirect_stdout(output):
+                self.assertEqual(helper.observe(str(diagnostics)), 70)
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual([(row["elapsed_seconds"], row["expired"]) for row in rows],
+                             [(490, False), (509, False), (510, True)])
+            self.assertEqual(helper.MAX_SAMPLES, 511)
             with patch.object(helper.os, "open", side_effect=PermissionError(13, "secret-token")):
                 self.assertEqual(helper.counter("/proc/stat"), {"error": "PermissionError", "errno": 13})
 
@@ -3887,8 +3897,9 @@ run_integration_suites() { run_static_validation; }
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
         script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
-        command = "timeout --signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4"
+        command = "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
+        self.assertEqual(script.count("./tests/run-all.sh"), 1)
         fixture = r'''
 umask "${CHECK_INCOMING_UMASK}"
 TMPDIR="${RUNNER_TEMP}"
@@ -3904,7 +3915,7 @@ python3() {
     command python3 "$@"
 }
 timeout() {
-    [[ "$*" == '--signal=TERM --kill-after=10s 7m bash ./tests/run-all.sh --jobs 4' ]] || return 98
+    [[ "$*" == '--signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4' ]] || return 98
     # Exercise the EXIT path before normal collection or log handoff.
     if [[ ${CHECK_COMMAND_STATUS} == 27 ]]; then exit 27; fi
     shift 3
