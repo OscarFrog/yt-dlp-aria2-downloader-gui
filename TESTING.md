@@ -2475,8 +2475,11 @@ The automated suite checks, among other things:
   line, including the absence of the URL suffix. Both viewed diagnostics
   must have exactly one filename and disappear after viewing.
 - process-group recovery when PGID-file publication is delayed;
-- immediate readiness-record unlinking in standalone-PGID and shared-session
-  PID paths, including before an uncatchable worker crash;
+- immediate readiness-record removal in standalone-PGID and shared-session
+  PID paths, including before an uncatchable worker crash. Exercise a failed
+  allocator emitting an unowned path, an empty reply, TERM during allocation
+  and failed removal in both modes. Check the original file and companion,
+  launch refusal, status and cleanup after the last removal attempt.
 - authenticated-descriptor publication and failure cleanup of the result-path
   file, including a deterministic temporary-inode replacement mutation;
 - rejection of non-sticky shared destination/result ancestors, safe fallback

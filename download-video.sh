@@ -1705,16 +1705,13 @@ wait_for_download_ready() {
 }
 
 cleanup_download_registration_files() {
-    if [[ -n ${DOWNLOAD_PGID_FILE} ]]; then
-        rm -f -- \
-            "${DOWNLOAD_PGID_FILE}" \
-            "${DOWNLOAD_PGID_FILE}.tmp" || true
+    # Keep failed removals registered for the next quiescent cleanup or EXIT.
+    if [[ -n ${DOWNLOAD_PGID_FILE} ]] \
+        && rm -f -- "${DOWNLOAD_PGID_FILE}" "${DOWNLOAD_PGID_FILE}.tmp"; then
         DOWNLOAD_PGID_FILE=''
     fi
-    if [[ -n ${DOWNLOAD_READY_FILE} ]]; then
-        rm -f -- \
-            "${DOWNLOAD_READY_FILE}" \
-            "${DOWNLOAD_READY_FILE}.tmp" || true
+    if [[ -n ${DOWNLOAD_READY_FILE} ]] \
+        && rm -f -- "${DOWNLOAD_READY_FILE}" "${DOWNLOAD_READY_FILE}.tmp"; then
         DOWNLOAD_READY_FILE=''
     fi
 }
@@ -1828,6 +1825,7 @@ stop_download_worker() {
 
 run_supervised_command() {
     local registration_ready=false
+    local pending_record=''
     local worker_status=0
     local -a worker_command=("$@")
 
@@ -1840,8 +1838,13 @@ run_supervised_command() {
     DOWNLOAD_WORKER_START_TIME=''
     DOWNLOAD_WORKER_PGID=''
     DOWNLOAD_WORKER_PGID_START_TIME=''
-    DOWNLOAD_PGID_FILE=''
-    DOWNLOAD_READY_FILE=''
+    if [[ -n ${DOWNLOAD_PGID_FILE} || -n ${DOWNLOAD_READY_FILE} ]]; then
+        cleanup_download_registration_files
+        if [[ -n ${DOWNLOAD_PGID_FILE} || -n ${DOWNLOAD_READY_FILE} ]]; then
+            error 'unable to remove the previous command registration record.'
+            return 0
+        fi
+    fi
     DOWNLOAD_WAITED_STATUS=''
     DOWNLOAD_FORCE_STOP=false
 
@@ -1854,13 +1857,19 @@ run_supervised_command() {
         fi
         [[ -n ${engine_start_time} ]] || return 0
         DOWNLOAD_SESSION_ID=${BASHPID}
-        if ! DOWNLOAD_READY_FILE=$(mktemp \
+        # A failed allocator can still emit a name. Defer shutdown until EXIT
+        # owns a successful allocation, then honour cancellation before launch.
+        begin_signal_registration
+        if ! pending_record=$(mktemp \
             --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-ready.XXXXXXXX'); then
+            '.worker-ready.XXXXXXXX') || [[ -z ${pending_record} ]]; then
+            finish_signal_registration
             error 'unable to create the command-readiness file.'
             return 0
         fi
-        rm -f -- "${DOWNLOAD_READY_FILE}"
+        # The empty file cannot match a PID. The wrapper replaces it atomically.
+        DOWNLOAD_READY_FILE=${pending_record}
+        finish_signal_registration
 
         # The GUI has already placed this engine and every descendant in one
         # dedicated session. Do not create a nested session that the GUI could
@@ -1898,12 +1907,16 @@ run_supervised_command() {
         fi
         finish_signal_registration
     else
-        if ! DOWNLOAD_PGID_FILE=$(mktemp \
+        begin_signal_registration
+        if ! pending_record=$(mktemp \
             --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.worker-pgid.XXXXXXXX'); then
+            '.worker-pgid.XXXXXXXX') || [[ -z ${pending_record} ]]; then
+            finish_signal_registration
             error 'unable to create the command process-group file.'
             return 0
         fi
+        DOWNLOAD_PGID_FILE=${pending_record}
+        finish_signal_registration
 
         # Standalone CLI mode needs its own session so signals sent only to the
         # wrapper PID can be relayed to the complete command tree. The outer env

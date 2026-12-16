@@ -728,9 +728,13 @@ harvested the GUI's leader asynchronously, an inherited private token plus a
 fresh PID, PGID, SID, and start-time check authenticates a surviving member
 instead. Cancellation can therefore still reach a child that outlives the
 command wrapper without granting authority to a recycled numeric process
-group. Once readiness has been consumed into the in-memory PID or PGID state,
-its private record is unlinked before the registration critical section ends
-so a later SIGKILL cannot strand it.
+group. Only a successful, nonempty allocation registers a record for cleanup.
+The engine handles deferred cancellation after taking ownership and before
+launch. The empty reservation cannot match a PID. The wrapper replaces it
+atomically. Once readiness is in memory, the engine attempts removal before
+registration ends. If removal fails it retains the path for another attempt
+after shutdown and on exit. A new command cannot replace a pending record.
+An uncatchable signal can strand a record whose removal failed.
 
 ### Session state and ownership
 

@@ -7411,6 +7411,74 @@ exit "$?"
             os.close(descriptor)
         return pid
 
+    def test_engine_registration_record_ownership(self):
+        """Only successful allocations confer cleanup responsibility in either launch mode."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+REUSE_CURRENT_SESSION=$2
+OUTPUT_LOCK_ROOT=$PWD
+scenario=$3
+trap cleanup EXIT
+trap 'request_shutdown TERM 143' TERM
+mktemp() {
+    printf '%s\n' "$2" >>trace
+    [[ $scenario != empty ]] || return 0
+    printf '%s\n' "$PWD/record"
+    [[ $scenario != failed ]] || return 23
+    : >record
+    if [[ $scenario == cancel ]]; then kill -TERM "$$"; fi
+}
+if [[ $scenario == retry ]]; then
+    rm() {
+        [[ $# == 4 && $1 == -f && $2 == -- && $3 == "$PWD/record" && $4 == "$PWD/record.tmp" ]] || exit 93
+        printf 'refused\n' >>trace
+        return 73
+    }
+    run_supervised_command bash -c 'printf "ran\n" >active; exit 23'
+    [[ $DOWNLOAD_STATUS == 23 && $(<active) == ran ]] || exit 94
+    [[ -n $DOWNLOAD_PGID_FILE || -n $DOWNLOAD_READY_FILE ]] || exit 91
+    printf 'first=%s\n' "$DOWNLOAD_STATUS" >>trace
+fi
+env() { printf 'launch\n' >>trace; return 95; }
+run_supervised_command bash -c ': >unexpected'
+unset -f rm
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID ]] || exit 92
+exit "$DOWNLOAD_STATUS"
+'''
+        for reuse, kind in (('false', 'pgid'), ('true', 'ready')):
+            for case in ('failed', 'empty', 'cancel', 'retry'):
+                with self.subTest(kind=kind, case=case):
+                    work = self.root / f'{kind}-{case}'
+                    work.mkdir()
+                    record = work / 'record'
+                    alias = work / 'record.tmp'
+                    if case == 'failed':
+                        record.write_bytes(b'original')
+                        alias.write_bytes(b'companion')
+                    result = subprocess.run(
+                        ['bash', '-c', script, 'bash', str(source), reuse, case],
+                        cwd=work, start_new_session=True, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 143 if case == 'cancel' else 125, result.stderr)
+                    trace = (work / 'trace').read_text(encoding='ascii').splitlines()
+                    self.assertEqual(trace[:1], [f'.worker-{kind}.XXXXXXXX'])
+                    if case == 'retry':
+                        # The fast worker can exit before the initial readiness observation.
+                        self.assertIn(trace[1:-2], (['refused'], ['refused', 'refused']))
+                        self.assertEqual(trace[-2:], ['first=23', 'refused'])
+                        self.assertEqual((work / 'active').read_bytes(), b'ran\n')
+                    else:
+                        self.assertEqual(len(trace), 1, trace)
+                    self.assertFalse((work / 'unexpected').exists())
+                    if case == 'failed':
+                        self.assertTrue(record.is_file() and alias.is_file(), 'unowned registration removed')
+                        self.assertEqual(record.read_bytes(), b'original')
+                        self.assertEqual(alias.read_bytes(), b'companion')
+                    else:
+                        expected = {'trace', 'active'} if case == 'retry' else {'trace'}
+                        self.assertEqual({entry.name for entry in work.iterdir()}, expected)
+
     def engine_case(self, reuse):
         """Check cancellation and cleanup after the supervised producer exits."""
         self.child(slow=True)
