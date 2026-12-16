@@ -173,7 +173,7 @@ cleanup() {
         ARTE_MEDIA_VALIDATION_PENDING=true
     fi
     if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
-        if ! python3 "${PRIVATE_ARIA2_HELPER}" resource-state --action save \
+        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action save \
             --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
             "${RESOURCE_REGISTRY_OPTIONS[@]}" \
             --completed-path "${RESOURCE_COMPLETED_PATH}"; then
@@ -247,7 +247,7 @@ cleanup() {
         # Identity changes are external state, even under a known basename.
         if [[ ${active_staging_metadata_safe} == true &&
             ${PRIVATE_ARIA2_METADATA_CLEANUP_SAFE} == true ]]; then
-            if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
+            if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
                 --path "${PRIVATE_ARIA2_METADATA}" \
                 --identity "${PRIVATE_ARIA2_METADATA_IDENTITY}"; then
                 engine_stderr "Warning: preserving ambiguous private metadata directory: ${PRIVATE_ARIA2_METADATA}"
@@ -280,7 +280,7 @@ cleanup() {
             retained_options+=(--keep "${MEDIA_RETAINED_PATH}"
                 --keep-identity "${MEDIA_RETAINED_IDENTITY}")
         fi
-        if ! python3 "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
+        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" cleanup-workspace \
             --path "${MEDIA_WORKSPACE}" --identity "${MEDIA_WORKSPACE_IDENTITY}" \
             "${retained_options[@]}"; then
             engine_stderr "Warning: local media workspace cleanup was incomplete: ${MEDIA_WORKSPACE}"
@@ -883,7 +883,7 @@ resolve_lock_root() {
     fi
     # The shared Python allocator verifies the actual local filesystem and
     # owner-only access before any URL, cookie or subprocess temporary is written.
-    if ! candidate=$(python3 "${PRIVATE_ARIA2_HELPER}" private-root \
+    if ! candidate=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" private-root \
         "${root_options[@]}"); then
         error 'no safe local private directory is available for download metadata.'
         return 73
@@ -896,7 +896,7 @@ resolve_coordination_roots() {
     local candidates='' root
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
-    if ! candidates=$(python3 "${PRIVATE_ARIA2_HELPER}" coordination-roots && printf '.'); then
+    if ! candidates=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" coordination-roots && printf '.'); then
         error 'unable to authenticate every historical coordination directory; refusing admission.'
         return 73
     fi
@@ -991,7 +991,7 @@ read_native_output_template() {
     frame=$(
         set -o pipefail
         {
-            python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
+            python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-native-final \
                 --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
                 --final-output-dir "${FINAL_OUTPUT_DIR}" \
                 --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
@@ -1030,7 +1030,7 @@ acquire_resource_reservations() {
     local -a profile_options=() records=()
     [[ ${YOUTUBE_HLS_FIREFOX} != true ]] || profile_options+=(--hls)
     begin_signal_registration
-    reservation_keys=$(python3 "${PRIVATE_ARIA2_HELPER}" resource-plan \
+    reservation_keys=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-plan \
         --plan "${PRIVATE_ARIA2_PLAN}" --state "${pending_state}" \
         --url-file "${YTDLP_BATCH_FILE_TMP}" --mode "${MODE}" \
         --output-dir "${OUTPUT_DIR}" --final-output-dir "${FINAL_OUTPUT_DIR}" \
@@ -1105,7 +1105,7 @@ acquire_resource_reservations() {
     # Its transaction identity makes cleanup a no-op if admission never commits
     # or was refused; a signal after commit must not strand an active record.
     RESOURCE_STATE_ACTIVE=true
-    python3 "${PRIVATE_ARIA2_HELPER}" resource-state --action admit \
+    python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action admit \
         --state "${RESOURCE_STATE_FILE}" --registry "${RESOURCE_LOCK_ROOT}" \
         "${RESOURCE_REGISTRY_OPTIONS[@]}" || status=$?
     finish_signal_registration
@@ -1327,7 +1327,7 @@ download_group_is_absent() {
     # After losing the leader, require ESRCH or stable zombie-only inventories.
     # EPERM or incomplete observation preserves state. Signal zero grants no
     # authority to send a real signal to this possibly recycled group.
-    python3 - "${DOWNLOAD_WORKER_PGID}" <<'PY_GROUP_ABSENT'
+    python3 -I -B - "${DOWNLOAD_WORKER_PGID}" <<'PY_GROUP_ABSENT'
 import os
 from pathlib import Path
 import sys
@@ -1341,16 +1341,23 @@ def process_paths():
     return paths
 
 
+def process_stat(path):
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
+
+
 def process_quiescent(pid, start):
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
-        fields = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
         if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            row = (task / 'stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            row = process_stat(task / 'stat')
             if row[0] not in ('Z', 'X'):
                 return False
             tasks.add((task.name, row[19]))
@@ -1373,7 +1380,7 @@ zombies = []
 try:
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -1388,7 +1395,7 @@ try:
     repeated = []
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -1399,7 +1406,7 @@ try:
         sys.exit(1)
     for path, start in zombies:
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if fields[19] != start or not process_quiescent(path.parent.name, start):
@@ -2549,7 +2556,7 @@ capture_media_probe() {
     PROBE_OUTPUT_FILE=${capture_file}
     # A redirection can fail before supervision records a new worker status.
     # shellcheck disable=SC2310
-    LC_ALL=C run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
+    LC_ALL=C run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
         --timeout 15 --grace 2 -- ffprobe "$@" 2>/dev/null >"${capture_file}" || capture_status=$?
     if [[ -n ${REQUESTED_EXIT_STATUS} ]]; then
         exit "${REQUESTED_EXIT_STATUS}"
@@ -2577,9 +2584,9 @@ probe_media_summary() {
     ((probe_status != 124 && probe_status != 137)) || return 124
     ((probe_status == 0)) || return 1
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        python3 "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || return 1
+        python3 -I -B "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || return 1
     fi
-    summary_value=$(python3 -c '
+    summary_value=$(python3 -I -B -c '
 import json
 import sys
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, localcontext
@@ -2708,7 +2715,7 @@ validate_stream_tail_reaches_target() {
         -of json \
         "${media_path}" || probe_status=$?
     ((probe_status == 0)) || return 2
-    python3 -c '
+    python3 -I -B -c '
 import json
 import sys
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_FLOOR, getcontext
@@ -2883,8 +2890,8 @@ validate_arte_media_file() {
         fi
     fi
     FINAL_MEDIA_VALIDATION_REASON=track-validation
-    run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 2400 --grace 2 -- python3 "${ARTE_MEDIA_HELPER}" probe \
+    run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+        --timeout 2400 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe \
         --expected "${ARTE_EXPECTATION}" --input "${media_path}" --output "${probe_file}" \
         "${probe_options[@]}"
     if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
@@ -2893,7 +2900,7 @@ validate_arte_media_file() {
     if ((DOWNLOAD_STATUS != 0)); then
         return 1
     fi
-    python3 "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
+    python3 -I -B "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
         --plan "${PRIVATE_ARIA2_PLAN}" --probe "${probe_file}" \
         "${validation_options[@]}" || return 1
     FINAL_MEDIA_VALIDATION_REASON=ok
@@ -3258,6 +3265,19 @@ validate_mode_selection() {
             ;;
     esac
 
+    # Reject an incompatible explicit profile before inferring any track preset.
+    if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
+        if [[ ${MODE} != video ]]; then
+            error '--youtube-hls-firefox is available only with --mode video.'
+            exit 2
+        fi
+
+        if [[ ${IS_YOUTUBE_URL} != true ]]; then
+            error '--youtube-hls-firefox requires a YouTube URL.'
+            exit 2
+        fi
+    fi
+
     if [[ ${ARTE_NO_SUBTITLES} == true ]]; then
         if [[ -n ${ARTE_CATALOG}${ARTE_SELECTION} || ${ARTE_PRESET} == original-fr ]]; then
             error '--no-subtitles cannot override a structured selection or the legacy subtitle preset.'
@@ -3298,18 +3318,6 @@ validate_mode_selection() {
             exit 64
         fi
         ARTE_ENABLED=true
-    fi
-
-    if [[ ${YOUTUBE_HLS_FIREFOX} == true ]]; then
-        if [[ ${MODE} != video ]]; then
-            error '--youtube-hls-firefox is available only with --mode video.'
-            exit 2
-        fi
-
-        if [[ ${IS_YOUTUBE_URL} != true ]]; then
-            error '--youtube-hls-firefox requires a YouTube URL.'
-            exit 2
-        fi
     fi
 }
 
@@ -3552,11 +3560,11 @@ prepare_output_directory() {
     readonly FINAL_OUTPUT_IDENTITY
     acquire_output_lock "${OUTPUT_DIR}"
 
-    if python3 "${PRIVATE_ARIA2_HELPER}" media-local-safe --output-dir "${OUTPUT_DIR}"; then
+    if python3 -I -B "${PRIVATE_ARIA2_HELPER}" media-local-safe --output-dir "${OUTPUT_DIR}"; then
         report_abandoned_private_aria2_staging
     else
         local media_root=''
-        if ! media_root=$(python3 "${PRIVATE_ARIA2_HELPER}" private-root --disk); then
+        if ! media_root=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" private-root --disk); then
             error 'this destination requires a private local disk workspace, but none is usable.'
             exit 73
         fi
@@ -3920,15 +3928,15 @@ prepare_arte_selection() {
     local -a selection_options=()
 
     print_human_line 'Analysing available audio and subtitle tracks...'
-    run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 180 --grace 2 -- python3 "${ARTE_TRACKS_HELPER}" catalogue \
+    run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+        --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" catalogue \
         --plan "${PRIVATE_ARIA2_PLAN}" --output "${catalogue}"
     if ((DOWNLOAD_STATUS != 0)); then
         error 'track analysis failed; no media was downloaded.'
         exit "${DOWNLOAD_STATUS}"
     fi
     if [[ -n ${ARTE_CATALOG} ]]; then
-        python3 "${ARTE_TRACKS_HELPER}" public \
+        python3 -I -B "${ARTE_TRACKS_HELPER}" public \
             --catalogue "${catalogue}" --output "${ARTE_CATALOG}"
         print_human_line 'Waiting for audio and subtitle choices...'
         while [[ ! -e ${ARTE_SELECTION} && ! -L ${ARTE_SELECTION} ]]; do
@@ -3950,12 +3958,12 @@ prepare_arte_selection() {
         if [[ ${ARTE_NO_SUBTITLES} == true ]]; then
             selection_options=(--audio-mode "${ARTE_PRESET}" --subtitle-mode none)
         fi
-        python3 "${ARTE_TRACKS_HELPER}" select --catalogue "${catalogue}" \
+        python3 -I -B "${ARTE_TRACKS_HELPER}" select --catalogue "${catalogue}" \
             "${selection_options[@]}" --output "${ARTE_SELECTION}"
     fi
     ARTE_EXPECTATION="${PRIVATE_ARIA2_METADATA}/arte-expected.json"
-    run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 180 --grace 2 -- python3 "${ARTE_TRACKS_HELPER}" apply --plan "${PRIVATE_ARIA2_PLAN}" \
+    run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+        --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" apply --plan "${PRIVATE_ARIA2_PLAN}" \
         --catalogue "${catalogue}" --selection "${ARTE_SELECTION}" \
         --output "${selected_plan}" --expectation "${ARTE_EXPECTATION}" \
         --options "${options}"
@@ -3964,7 +3972,7 @@ prepare_arte_selection() {
         exit "${DOWNLOAD_STATUS}"
     fi
     register_arte_plan "${selected_plan}"
-    python3 "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
+    python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
     # mapfile also accepts a final field missing its NUL terminator.
     while IFS= LC_ALL=C read -r -d '' argument; do
@@ -4012,14 +4020,14 @@ prepare_arte_subtitles() {
     local subtitle_languages=''
     local subtitle_template=''
 
-    python3 "${ARTE_TRACKS_HELPER}" check-replay --plan "${PRIVATE_ARIA2_PLAN}" \
+    python3 -I -B "${ARTE_TRACKS_HELPER}" check-replay --plan "${PRIVATE_ARIA2_PLAN}" \
         --replay "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" --expectation "${ARTE_EXPECTATION}"
-    python3 "${PRIVATE_ARIA2_HELPER}" check-native-final \
+    python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-native-final \
         --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
         --final-output-dir "${FINAL_OUTPUT_DIR}" \
         --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
         --ownership "${RESOURCE_STATE_FILE}" >/dev/null
-    subtitle_languages=$(python3 "${ARTE_TRACKS_HELPER}" subtitle-languages \
+    subtitle_languages=$(python3 -I -B "${ARTE_TRACKS_HELPER}" subtitle-languages \
         --expected "${ARTE_EXPECTATION}")
     # An explicit empty selection never enters subtitle acquisition, reference
     # construction or conversion. Media validation still requires zero tracks.
@@ -4060,8 +4068,8 @@ prepare_arte_subtitles() {
         fi
     fi
     print_human_line 'Checking subtitle text and timing before media download...'
-    run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-        --timeout 240 --grace 2 -- python3 "${ARTE_SUBTITLES_HELPER}" build \
+    run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+        --timeout 240 --grace 2 -- python3 -I -B "${ARTE_SUBTITLES_HELPER}" build \
         --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
         --directory "${subtitle_directory}" --output "${ARTE_SUBTITLE_REFERENCE}"
     if ((DOWNLOAD_STATUS != 0)); then
@@ -4102,8 +4110,8 @@ plan_selected_transport() {
     if [[ ${ARTE_ENABLED} == true ]]; then
         prepare_arte_selection
     elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-            --timeout 180 --grace 2 -- python3 "${ARTE_TRACKS_HELPER}" audio-plan \
+        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+            --timeout 180 --grace 2 -- python3 -I -B "${ARTE_TRACKS_HELPER}" audio-plan \
             --plan "${PRIVATE_ARIA2_PLAN}" --output "${PRIVATE_ARIA2_METADATA}/arte-plan.json"
         if ((DOWNLOAD_STATUS != 0)); then
             error 'unable to select an admissible audio track. No media was downloaded.'
@@ -4114,7 +4122,7 @@ plan_selected_transport() {
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
         classifier_security_options+=(--allow-https-direct)
     fi
-    if ! classification_output=$(python3 \
+    if ! classification_output=$(python3 -I -B \
         "${PRIVATE_ARIA2_HELPER}" classify \
         "${classifier_security_options[@]}" \
         --plan "${PRIVATE_ARIA2_PLAN}"); then
@@ -4191,7 +4199,7 @@ configure_download_reporting() {
             --progress-template 'postprocess:YTDLP_POSTPROCESS|%(progress.status|unknown)s|%(progress.postprocessor|unknown)s'
         )
         if [[ ${ARTE_ENABLED} == true ]]; then
-            python3 "${PRIVATE_ARIA2_HELPER}" progress-plan --plan "${PRIVATE_ARIA2_PLAN}"
+            python3 -I -B "${PRIVATE_ARIA2_HELPER}" progress-plan --plan "${PRIVATE_ARIA2_PLAN}"
         else
             # The before_dl print makes yt-dlp quiet, routing postprocessor
             # templates to closed-filtered stderr. Report the real phase on
@@ -4226,10 +4234,10 @@ execute_selected_transport() {
     local -a native_output_options=()
 
     if [[ ${ARTE_ENABLED} == true ]]; then
-        python3 "${ARTE_TRACKS_HELPER}" check-replay --plan "${PRIVATE_ARIA2_PLAN}" \
+        python3 -I -B "${ARTE_TRACKS_HELPER}" check-replay --plan "${PRIVATE_ARIA2_PLAN}" \
             --replay "${PRIVATE_ARIA2_METADATA}/transfer-plan.json" --expectation "${ARTE_EXPECTATION}"
     elif [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        python3 "${ARTE_TRACKS_HELPER}" check-audio-replay --plan "${PRIVATE_ARIA2_PLAN}" \
+        python3 -I -B "${ARTE_TRACKS_HELPER}" check-audio-replay --plan "${PRIVATE_ARIA2_PLAN}" \
             --replay "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
     fi
     if [[ ${PRIVATE_TRANSPORT} == direct ]]; then
@@ -4250,7 +4258,7 @@ execute_selected_transport() {
             )
         fi
         begin_signal_registration
-        build_receipt=$(python3 "${PRIVATE_ARIA2_HELPER}" build --with-identities \
+        build_receipt=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" build --with-identities \
             "${builder_security_options[@]}" \
             --plan "${PRIVATE_ARIA2_PLAN}" \
             --output-dir "${OUTPUT_DIR}" \
@@ -4346,7 +4354,7 @@ execute_selected_transport() {
 
         if ((aria2_status == 0)); then
             commit_status=0
-            python3 "${PRIVATE_ARIA2_HELPER}" commit \
+            python3 -I -B "${PRIVATE_ARIA2_HELPER}" commit \
                 --manifest "${PRIVATE_ARIA2_MANIFEST}" \
                 >/dev/null || commit_status=$?
 
@@ -4434,8 +4442,8 @@ execute_selected_transport() {
         fi
         ARTE_AV_TRANSFER_ACTIVE=false
         ARTE_COMPONENT_RECORDS="${PRIVATE_ARIA2_METADATA}/arte-components.json"
-        run_supervised_command python3 "${PROCESS_SUPERVISOR}" \
-            --timeout 600 --grace 2 -- python3 "${ARTE_MEDIA_HELPER}" probe-components \
+        run_supervised_command python3 -I -B "${PROCESS_SUPERVISOR}" \
+            --timeout 600 --grace 2 -- python3 -I -B "${ARTE_MEDIA_HELPER}" probe-components \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --output "${ARTE_COMPONENT_RECORDS}"
         if ((DOWNLOAD_STATUS != 0)); then
@@ -4789,7 +4797,7 @@ remux_hls_result() {
         if [[ -n ${ARTE_SUBTITLE_REFERENCE} ]]; then
             reference_options=(--reference "${ARTE_SUBTITLE_REFERENCE}")
         fi
-        python3 "${ARTE_MEDIA_HELPER}" remux-arguments \
+        python3 -I -B "${ARTE_MEDIA_HELPER}" remux-arguments \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             "${reference_options[@]}" >"${remux_arguments}"
         mapfile -d '' -t remux_options <"${remux_arguments}"
@@ -4994,7 +5002,7 @@ validate_and_publish_result() {
             exit 73
         fi
         emit_machine_postprocess started MediaPublication
-        run_supervised_command python3 "${PRIVATE_ARIA2_HELPER}" publish-media \
+        run_supervised_command python3 -I -B "${PRIVATE_ARIA2_HELPER}" publish-media \
             --source "${final_media_path}" --source-identity "${MEDIA_RETAINED_IDENTITY}" \
             --output-dir "${FINAL_OUTPUT_DIR}" \
             --output-identity "${FINAL_OUTPUT_IDENTITY}" >"${publication_record}"
@@ -5109,7 +5117,7 @@ finalize_download() {
     fi
     validate_and_publish_result
     if [[ ${ARTE_ENABLED} == true ]]; then
-        if ! python3 "${ARTE_MEDIA_HELPER}" cleanup-components \
+        if ! python3 -I -B "${ARTE_MEDIA_HELPER}" cleanup-components \
             --expected "${ARTE_EXPECTATION}" --plan "${PRIVATE_ARIA2_PLAN}" \
             --records "${ARTE_COMPONENT_RECORDS}"; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
@@ -5141,7 +5149,7 @@ main() {
     plan_selected_transport
     acquire_resource_reservations
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
-        if ! python3 "${PRIVATE_ARIA2_HELPER}" check-space \
+        if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-space \
             --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}"; then
             error 'the private local media disk cannot accommodate this download.'
             exit 73

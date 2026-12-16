@@ -320,7 +320,7 @@ for label, prepare, previous, worker, dispatch, signal_status, operation, expect
     assert str(output) not in result.stderr, (label, 'capture pathname was printed')
     if prepare:
         assert called.read_bytes().split(b'\0') == [
-            b'python3', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
+            b'python3', b'-I', b'-B', b'fixture-supervisor', b'--timeout', b'15', b'--grace', b'2',
             b'--', b'ffprobe', b'-v', b'error', b'local media', b'',
         ], label
         assert output.read_bytes() == b'fixture output\n', label
@@ -688,6 +688,8 @@ test_mock_runtime_media_validation() {
 
 test_mock_runtime_dependencies() {
     local managed_deno_args managed_deno_output transfer_logs
+    local updated_probe="${TEST_ROOT}/updated-ffprobe.bin"
+    local -a updated_arguments
     local deno_receipt="${TEST_ROOT}/dependency-deno.status"
     local deno_error='Deno 2.3.0 or later is required for YouTube extraction.'
     local -a activity_logs=()
@@ -777,6 +779,23 @@ PY_ARIA2_VERSION_TEXT
         -- 'https://example.com/watch?v=gnutls-direct-fixed'
     [[ -s ${MOCK_ARIA2_ARG_LOG} ]] \
         || fail 'Fixed-generation aria2 GnuTLS build did not use direct HTTPS.'
+    rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
+
+    # Synthetic forward versions exercise the complete path, not just parsing.
+    prepare_argument_log 'fedora-tool-update'
+    assert_status 0 'compatible tool updates still reach final media validation' \
+        env MOCK_ARIA2_VERSION=2.0.1-3.fc45 MOCK_ARIA2_TLS_LIBRARY=GnuTLS/3.9.0 \
+        MOCK_DENO_VERSION=3.1.0 MOCK_YTDLP_VERSION=2027.01.01-1.fc45 \
+        MOCK_FFPROBE_ARG_LOG="${updated_probe}" \
+        "${PROJECT_DIR}/download-video.sh" \
+        --output-dir "${OUTPUT_DIR}" --mode audio \
+        -- 'https://example.com/watch?v=fedora-update'
+    [[ -s ${MOCK_ARIA2_ARG_LOG} && -s ${OUTPUT_DIR}/'Mock media [abc123].webm' ]] \
+        || fail 'Updated tools missed direct transfer or media publication.'
+    # shellcheck disable=SC2034 # Read through nameref assertion helpers.
+    updated_arguments=()
+    read_arguments "${updated_probe}" updated_arguments
+    assert_option_value updated_arguments '-of' json 'updated tools require structured FFprobe output'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'missing-required-ytdlp-capability'

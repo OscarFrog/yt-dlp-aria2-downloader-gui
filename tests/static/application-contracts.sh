@@ -171,7 +171,7 @@ test_static_application_contracts() {
         'CLI signals relayed to worker group'
     # shellcheck disable=SC2016
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
-        'python3 "${PRIVATE_ARIA2_HELPER}" private-root' \
+        'python3 -I -B "${PRIVATE_ARIA2_HELPER}" private-root' \
         'engine uses the shared validated local private storage allocator'
     assert_file_contains "${SCRIPT_DIR}/download-video.sh" \
         '%(title).160B [%(id).64B].%(ext)s' \

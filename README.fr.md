@@ -69,6 +69,12 @@ fraîche. Il vérifie les signatures, active RPM Fusion Free si nécessaire,
 remplace `ffmpeg-free` par le `ffmpeg` complet, installe les dépendances et
 prépare les runtimes yt-dlp et Deno vérifiés propres à l'utilisateur.
 
+L’installateur vérifie le RPM de l’application dans un trousseau isolé avant
+d’activer RPM Fusion. Il importe la clé de l’application dans la base système
+une fois les dépendances multimédias installées. En cas d’interruption,
+consultez les avertissements et l’historique DNF. Les changements apportés
+aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**
 Pour remplacer une installation ZIP/Git, retirez d'abord son ancien lanceur
@@ -384,6 +390,13 @@ Depuis un dossier ZIP/Git, téléchargez et préparez explicitement les runtimes
 ```bash
 ./runtime-manager.sh ensure
 ```
+
+Après un redémarrage du système, `ensure` ou `update` peut supprimer d’anciennes
+versions de yt-dlp et Deno sur les stockages locaux pris en charge. Les deux
+liens actifs doivent être inchangés depuis un démarrage antérieur. Le gestionnaire
+conserve les versions courante et précédente, les installations sans marqueur
+et les fichiers dont l’identité ou le contenu a changé. Il n’y a pas de plafond
+fixe d’espace disque.
 
 Si une version précédente vérifiée est disponible, réactivez celle du composant concerné :
 

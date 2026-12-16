@@ -38,7 +38,6 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
 MAX_STREAMS = 48
-POLICY = "ordinary-tracks-v2"
 LANGUAGES = {
     "ja": "jpn", "jpn": "jpn", "fr": "fra", "fra": "fra", "fre": "fra",
     "de": "deu", "deu": "deu", "ger": "deu", "en": "eng", "eng": "eng",
@@ -147,11 +146,10 @@ def language(value: object) -> str:
     if not isinstance(value, str) or not 2 <= len(value) <= 32:
         raise MediaError("Track language is missing or invalid")
     # Match the complete discovery tag before reducing it to a Matroska language.
-    match = re.fullmatch(r"([A-Za-z]{2,3})(?:[-_][A-Za-z0-9]{2,8})?", value)
-    if match is None:
+    if not track_validator().LANGUAGE_TAG.fullmatch(value):
         raise MediaError("Track language is invalid")
     # Keep an unrecognized language literal. Never silently label it undetermined.
-    base = match[1].lower()
+    base = value.lower().replace("_", "-").partition("-")[0]
     return LANGUAGES.get(base, base)
 
 
@@ -161,7 +159,7 @@ def version_one(document: dict) -> bool:
 
 
 def checked_expected(expected: dict) -> None:
-    if not version_one(expected) or expected.get("policy") != POLICY:
+    if not version_one(expected) or expected.get("policy") != track_validator().POLICY:
         raise MediaError("Selection policy changed; select the tracks again")
     video = expected.get("video")
     audio = expected.get("audio")
@@ -197,11 +195,17 @@ def checked_expected(expected: dict) -> None:
 def track_validator():
     source = Path(__file__).with_name("private-art-tracks.py")
     spec = importlib.util.spec_from_file_location("art_tracks_validation", source)
-    if spec is None or spec.loader is None:
+    if source.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Provenance validator is unavailable")
     sys.dont_write_bytecode = True
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Provenance validator is unavailable") from exc
+    if (not isinstance(getattr(module, "POLICY", None), str) or not module.POLICY
+            or not isinstance(getattr(module, "LANGUAGE_TAG", None), re.Pattern)):
+        raise MediaError("Provenance validator is unavailable")
     return module
 
 

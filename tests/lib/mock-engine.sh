@@ -1224,6 +1224,13 @@ test_mock_engine_youtube_hls() {
     assert_text_contains "${ASSERT_OUTPUT}" \
         '--youtube-hls-firefox requires a YouTube URL.' \
         'YouTube HLS URL diagnostic'
+
+    assert_status 2 'YouTube HLS rejects an incompatible provider before track defaults' \
+        "${PROJECT_DIR}/download-video.sh" \
+        --mode video --youtube-hls-firefox \
+        -- 'https://www.arte.tv/fr/videos/000000-000-A/fixture/'
+    assert_equals 'Error: --youtube-hls-firefox requires a YouTube URL.' "${ASSERT_OUTPUT}" \
+        'The implicit track preset must not mask the explicit profile error.'
 }
 
 # Pin the replacement before starting the engine. The mock root owns both
@@ -2562,16 +2569,21 @@ get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY "${PRIVATE_ARIA2_METADATA}" di
 get_path_identity PRIVATE_ARIA2_PLAN_IDENTITY "${PRIVATE_ARIA2_PLAN}" regular-file
 get_path_identity FINAL_OUTPUT_IDENTITY "${FINAL_OUTPUT_DIR}" directory
 python3() {
-    if [[ $1 == fixture-tracks ]]; then
+    if [[ $1 == -I && ${2-} == -S ]]; then
+        command python3 "$@"
+        return
+    fi
+    [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
+    if [[ $3 == fixture-tracks ]]; then
         return 0
-    elif [[ $1 == fixture-media ]]; then
-        if [[ $2 == cleanup-components && ${fixture_case} == cleanup-refused ]]; then
+    elif [[ $3 == fixture-media ]]; then
+        if [[ $4 == cleanup-components && ${fixture_case} == cleanup-refused ]]; then
             return 65
-        elif [[ $2 == remux-arguments ]]; then
+        elif [[ $4 == remux-arguments ]]; then
             printf '%s\0' -c copy
         fi
         return 0
-    elif [[ $1 == "${PRIVATE_ARIA2_HELPER}" && $2 == check-native-final ]]; then
+    elif [[ $3 == "${PRIVATE_ARIA2_HELPER}" && $4 == check-native-final ]]; then
         printf '%s\n' "${MEDIA_WORKSPACE}/Ring.mkv"
     else
         command python3 "$@"

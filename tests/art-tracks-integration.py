@@ -222,12 +222,15 @@ class CatalogueTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(ARTE.language(raw), canonical)
                 self.assertEqual(ARTE.language(canonical), canonical)
-        for raw in ("fra-", "fra--CA", "fra-C", "fra-CA-part"):
+        for raw in ("fra-", "fra--CA", "fra-C", "fra-CA-part", "zh-Han1-CN",
+                    "zh-Hans-C", "zh-Hans-CHN", "zh-Hans-CN-extra", "fr-CA-fr"):
             with self.subTest(raw=raw), self.assertRaisesRegex(ARTE.ArteError, "^Track language is invalid$"):
                 ARTE.language(raw)
 
         for extracted, declared, language, subtitles in (
                 ("FRA_ca", "fre-CA", "fr-ca", []), ("fra-CA", "fr-CA", "fr-ca", []),
+                ("ZHO_Hans_CN", "chi-Hans-CN", "zh-hans-cn", ["fr"]),
+                ("chi-Hant-419", "zh-Hant-419", "zh-hant-419", ["fr"]),
                 ("deu-AT", "de-AT", "de-at", ["fr"])):
             with self.subTest(extracted=extracted, declared=declared):
                 selected, choice = self.choose_audio_with_language_evidence(extracted, declared)
@@ -235,6 +238,17 @@ class CatalogueTests(unittest.TestCase):
                 self.assertIs(selected["language_reliable"], True)
                 self.assertEqual(choice["subtitles"], subtitles)
                 self.assertEqual(choice["messages"], [])
+
+    def test_script_and_region_are_independent_of_subtitle_roles(self):
+        for index, key in enumerate(("zh-Hans-CN", "zh-Hans-CN-forced", "zh-Hant-TW", "zh-Hant-TW-acc")):
+            self.plan["subtitles"][key] = [{"url": BASE + f"local-{index}.vtt", "ext": "vtt"}]
+        catalogue = self.catalogue()
+        selected = ARTE.choose(ARTE.public_catalogue(catalogue), "all")
+        self.assertEqual(set(selected["subtitles"]), {
+            "fr", "fr-forced", "de", "de-forced", "zh-hans-cn", "zh-hans-cn-forced", "zh-hant-tw"})
+        self.assertIn({"kind": "subtitle", "id": "zh-hant-tw-acc", "role": "hearing_impaired"},
+                      catalogue["_private"]["excluded"])
+        self.assertEqual(self.fetch.calls, [MASTER])
 
     def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
         families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),

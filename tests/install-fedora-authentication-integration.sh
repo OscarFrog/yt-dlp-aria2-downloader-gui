@@ -75,7 +75,7 @@ if [[ ${MOCK_GPG_FAIL:-0} == 1 ]]; then
     trap 'printf "%s\0" gpg "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
     exit 2
 fi
-if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
+if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */signing-key.asc ]]; then
     key_path=${*: -1}
     key_content=$(<"${key_path}")
     if [[ ${key_content} == verified-key ]]; then
@@ -198,6 +198,9 @@ if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     for argument in "$@"; do
         [[ ${argument} != "${MOCK_ORIGINAL_KEY:?}" ]] || exit 74
     done
+    if [[ ${operand} == */rpmfusion-release.rpm || ${operand} == */rpmfusion-key.asc ]]; then
+        exit 0
+    fi
     if [[ " $* " == *' --checksig '* ]]; then
         [[ $(<"${operand}") == verified-rpm ]] || exit 1
         printf 'isolated-check-path=%s\nisolated-check-content=%s\n' \
@@ -205,6 +208,10 @@ if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 ]]; then
     elif [[ " $* " == *' --import '* && " $* " != *' --define '* ]]; then
         printf 'system-import-path=%s\nsystem-import-content=%s\n' \
             "${operand}" "$(<"${operand}")" >>"${MOCK_STAGE_LOG}"
+        if [[ ${MOCK_FAIL_TRANSACTION:-} == import ]]; then
+            printf 'injected=import\n' >>"${MOCK_STAGE_LOG}"
+            exit 74
+        fi
     fi
 fi
 if [[ ${MOCK_RPMFUSION_STAGE_MUTATION:-0} == 1 ]]; then
@@ -230,6 +237,19 @@ if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
 fi
 printf '%q ' "$@" >>"${MOCK_DNF_LOG}"
 printf '\n' >>"${MOCK_DNF_LOG}"
+if [[ -n ${MOCK_FAIL_TRANSACTION:-} ]]; then
+    case ${*: -1} in
+        */rpmfusion-release.rpm) phase=fusion ;;
+        */application.rpm) phase=application ;;
+        unzip) phase=dependencies ;;
+        *) exit 91 ;;
+    esac
+    printf 'transaction=%s\n' "${phase}" >>"${MOCK_STAGE_LOG}"
+    if [[ ${phase} == "${MOCK_FAIL_TRANSACTION}" ]]; then
+        printf 'injected=%s\n' "${phase}" >>"${MOCK_STAGE_LOG}"
+        exit 73
+    fi
+fi
 if [[ ${MOCK_APPLICATION_STAGE:-0} == 1 && ${*: -1} == */application.rpm ]]; then
     application_rpm=${*: -1}
     printf 'dnf-application-path=%s\ndnf-application-content=%s\n' \
@@ -509,6 +529,7 @@ run_application_stage_mutation() {
     env \
         PATH="${mock_bin}:/usr/bin:/bin" \
         MOCK_APPLICATION_STAGE=1 \
+        MOCK_FEDORA_VERSION=45 MOCK_FAIL_TRANSACTION="${5:-}" \
         MOCK_APPLICATION_VERSION="${application_version}" \
         MOCK_DNF_LOG="${TEST_ROOT}/dnf.log" \
         MOCK_ORIGINAL_RPM="${source_rpm}" \
@@ -518,6 +539,10 @@ run_application_stage_mutation() {
         MOCK_STAGE_LOG="${TEST_ROOT}/stage.log" \
         bash -s -- "${library_copy}" "${source_rpm}" "${source_key}" <<'EOF_APPLICATION_STAGE'
 source "$1"
+if [[ -n ${MOCK_FAIL_TRANSACTION} ]]; then
+    main "$2"
+    exit 92
+fi
 trap cleanup EXIT
 prepare_application_rpm "$2" "$3" signed false
 install_application_rpm "${STAGED_APPLICATION_RPM}" signed
@@ -948,7 +973,45 @@ main() {
         "${library_copy}" "${project_key_listing}"
 
     source_rpm="${TEST_ROOT}/application.rpm"
-    source_key="${TEST_ROOT}/project-signing-key.asc"
+    source_key="${TEST_ROOT}/RPM-GPG-KEY-OscarFrog"
+    local phase='' events='' expected='' status=0
+    for phase in fusion dependencies import application; do
+        printf '%s\n' verified-rpm >"${source_rpm}"
+        printf '%s\n' verified-key >"${source_key}"
+        : >"${TEST_ROOT}/stage.log"
+        status=73
+        [[ ${phase} != import ]] || status=74
+        assert_status_split "${status}" "transaction failure during ${phase}" \
+            run_application_stage_mutation \
+            "${library_copy}" "${mock_bin}" "${source_rpm}" "${source_key}" "${phase}"
+        events=$(sed -n '/^isolated-check-content=/p; /^transaction=/p; /^system-import-content=/p; /^injected=/p' \
+            "${TEST_ROOT}/stage.log") || test_error 'Cannot read the staged transaction log.'
+        expected=$'isolated-check-content=verified-rpm\ntransaction=fusion'
+        if [[ ${phase} != fusion ]]; then
+            expected+=$'\ntransaction=dependencies'
+        fi
+        if [[ ${phase} == application || ${phase} == import ]]; then
+            expected+=$'\nsystem-import-content=verified-key'
+        fi
+        if [[ ${phase} == application ]]; then
+            expected+=$'\ntransaction=application'
+        fi
+        assert_equals "${expected}"$'\n'"injected=${phase}" "${events}" \
+            "system import follows successful dependency installation (${phase})"
+        assert_text_contains "${ASSERT_STDERR}" 'RPM Fusion setup was attempted. Any imported key and repository changes are not rolled back.' \
+            "repository warning (${phase})"
+        if [[ ${phase} != fusion ]]; then
+            assert_text_contains "${ASSERT_STDERR}" 'system package changes are not rolled back' "package warning (${phase})"
+        fi
+        if [[ ${phase} == application || ${phase} == import ]]; then
+            assert_text_contains "${ASSERT_STDERR}" 'OscarFrog signing key may remain' 'application signing key warning'
+        else
+            assert_text_not_contains "${ASSERT_STDERR}" 'OscarFrog' 'no application key change before import'
+        fi
+        staged_rpm_path=$(sed -n 's/^isolated-check-path=//p' "${TEST_ROOT}/stage.log")
+        [[ ${staged_rpm_path} == /tmp/yt-dlp-aria2-downloader-application.*/application.rpm &&
+            ! -e ${staged_rpm_path%/*} ]] || fail "staging cleanup after ${phase}"
+    done
     printf '%s\n' verified-rpm >"${source_rpm}"
     printf '%s\n' verified-key >"${source_key}"
     : >"${TEST_ROOT}/root-commands.log"

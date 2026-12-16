@@ -24,6 +24,9 @@ readonly RPM_FUSION_RELEASE_URL='https://download1.rpmfusion.org/free/fedora/rpm
 ROOT_APPLICATION_STAGE=''
 STAGED_APPLICATION_RPM=''
 STAGED_APPLICATION_KEY=''
+APPLICATION_IMPORT_STARTED=false
+FUSION_SETUP_STARTED=false
+PACKAGE_TRANSACTION_STARTED=false
 STAGE_REGISTRATION_ACTIVE=false
 REQUESTED_EXIT_STATUS=''
 
@@ -155,6 +158,19 @@ cleanup() {
 
     trap '' HUP INT TERM
     trap - EXIT
+    # The shared RPM database has no per-run ownership of keys or packages.
+    # Report possible persistent changes even if the command failed midway.
+    if ((cleanup_status != 0)); then
+        if [[ ${FUSION_SETUP_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: RPM Fusion setup was attempted. Any imported key and repository changes are not rolled back.' >&2) || :
+        fi
+        if [[ ${APPLICATION_IMPORT_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: the OscarFrog signing key may remain in the system RPM database. Key imports are not rolled back.' >&2) || :
+        fi
+        if [[ ${PACKAGE_TRANSACTION_STARTED} == true ]]; then
+            (printf '%s\n' 'Warning: system package changes are not rolled back. Review DNF history before retrying.' >&2) || :
+        fi
+    fi
     if [[ -n ${ROOT_APPLICATION_STAGE} ]]; then
         # shellcheck disable=SC2310 # Cleanup is explicitly best-effort on exit.
         if ! remove_root_stage "${ROOT_APPLICATION_STAGE}"; then
@@ -324,6 +340,7 @@ ensure_rpm_verification_gpg() {
     # before any third-party repository is enabled.
     if ! command -v gpg >/dev/null 2>&1; then
         printf 'Installing GnuPG prerequisite for RPM authentication...\n'
+        PACKAGE_TRANSACTION_STARTED=true
         run_root dnf install --assumeyes gnupg2
     fi
     command -v gpg >/dev/null 2>&1 || {
@@ -485,18 +502,13 @@ verify_signed_rpm() {
         "${rpm_path}" "${key_path}" "${rpm_verify_keyring}"
 }
 
-authenticate_signed_rpm() {
-    local rpm_path=$1
-    local key_path=$2
-    local root_stage=$3
-
-    verify_signed_rpm "${rpm_path}" "${key_path}" "${root_stage}"
-
-    # DNF performs a second verification during the privileged transaction.
-    # Import only after the isolated pinned-certificate verification succeeded.
+import_application_signing_key() {
+    # Keep verification early, but defer the persistent import until DNF
+    # needs the previously authenticated, staged certificate.
     printf 'Importing pinned OscarFrog RPM signing key: %s\n' \
         "${RPM_SIGNING_FINGERPRINT}"
-    run_root rpmkeys --import "${key_path}"
+    APPLICATION_IMPORT_STARTED=true
+    run_root rpmkeys --import "${STAGED_APPLICATION_KEY}"
 }
 
 prepare_application_rpm() {
@@ -527,7 +539,7 @@ prepare_application_rpm() {
         exit 65
     fi
     if [[ ${staged_signature_state} == signed ]]; then
-        authenticate_signed_rpm \
+        verify_signed_rpm \
             "${STAGED_APPLICATION_RPM}" \
             "${STAGED_APPLICATION_KEY}" \
             "${ROOT_APPLICATION_STAGE}"
@@ -554,6 +566,7 @@ ensure_rpm_fusion_bootstrap_tools() {
     command -v gpg >/dev/null 2>&1 || missing_packages+=(gnupg2)
     if ((${#missing_packages[@]} > 0)); then
         printf 'Installing Fedora-repository bootstrap prerequisites...\n'
+        PACKAGE_TRANSACTION_STARTED=true
         run_root dnf install --assumeyes ca-certificates "${missing_packages[@]}"
     fi
     for command_name in curl gpg; do
@@ -631,6 +644,8 @@ enable_rpm_fusion() {
     fi
 
     ensure_rpm_fusion_bootstrap_tools
+    # The parent also handles interrupted bootstrap transactions.
+    FUSION_SETUP_STARTED=true
     (
         local bootstrap_root=''
         local pending_bootstrap=''
@@ -712,6 +727,7 @@ enable_rpm_fusion() {
 }
 
 install_media_dependencies() {
+    PACKAGE_TRANSACTION_STARTED=true
     if rpm -q ffmpeg-free >/dev/null 2>&1; then
         printf 'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\n'
         run_root dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg
@@ -727,6 +743,7 @@ install_application_rpm() {
 
     printf 'Installing %s...\n' "${PACKAGE_NAME}"
     if [[ ${signature_state} == signed ]]; then
+        import_application_signing_key
         run_root dnf install --assumeyes --allowerasing --setopt=localpkg_gpgcheck=True "${rpm_path}"
     else
         run_root dnf install --assumeyes --allowerasing --setopt=localpkg_gpgcheck=False "${rpm_path}"

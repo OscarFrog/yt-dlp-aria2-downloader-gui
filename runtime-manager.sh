@@ -523,7 +523,7 @@ run_timed_in_dir() (
         exec {LOCK_FD}>&- || return 1
     fi
     cd -- "${directory}" || return 1
-    exec python3 "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
 )
 
@@ -545,7 +545,7 @@ run_timed() (
     if [[ -n ${LOCK_FD:-} ]]; then
         exec {LOCK_FD}>&- || return 1
     fi
-    exec python3 "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
 )
 
@@ -846,6 +846,12 @@ recover_activation_transaction() {
 }
 
 recover_all_activation_transactions() {
+    # A replay can change rollback ownership. Defer retirement even when
+    # recovery succeeds and the current link itself has not changed.
+    if [[ -n ${1:-} && (-e ${YTDLP_ROOT}/.activation-journal || -L ${YTDLP_ROOT}/.activation-journal ||
+        -e ${DENO_ROOT}/.activation-journal || -L ${DENO_ROOT}/.activation-journal) ]]; then
+        printf -v "$1" '%s' false || return 1
+    fi
     recover_activation_transaction "${YTDLP_ROOT}" || return 1
     recover_activation_transaction "${DENO_ROOT}" || return 1
     return 0
@@ -1624,7 +1630,7 @@ validate_installed_runtime() {
 }
 
 ensure_runtime() {
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes "$@"
 }
 
 validate_active_runtimes() {
@@ -1699,8 +1705,8 @@ recover_invalid_active_runtime() {
         esac
     fi
 
-    # A probe can fail after update_runtime's initial admission. Revoke
-    # this component's permission even if recovery reuses the same path.
+    # A probe can fail after initial admission. Revoke the caller's update
+    # or retention permission even when recovery reuses the same path.
     if [[ -n ${update_permission} ]]; then
         printf -v "${update_permission}" '%s' false || return 1
     fi
@@ -1725,7 +1731,7 @@ recover_invalid_active_runtime() {
 }
 
 recover_invalid_active_runtimes() {
-    # Only the pre-update pass supplies the two caller-owned flag names.
+    # Update supplies independent flags. Ensure can revoke a shared flag.
     recover_invalid_active_runtime yt-dlp "${1:-}" || {
         error 'the active yt-dlp runtime is invalid and rollback failed.'
         return 1
@@ -1761,15 +1767,224 @@ acquire_runtime_lock_or_use_active() {
     return "${lock_status}"
 }
 
+# Only an already validated pair under the manager's update lock can earn
+# receipts. A previous boot with the same current links excludes readers
+# still holding other attested paths on this local host. Never probe orphans.
+maintain_runtime_versions() {
+    local action=$1
+
+    [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" &&
+        ${VALIDATED_YTDLP_PATH} == "${YTDLP_ROOT}/${VALIDATED_YTDLP_VERSION}/${YTDLP_ASSET}" &&
+        ${VALIDATED_DENO_PATH} == "${DENO_ROOT}/${VALIDATED_DENO_VERSION}/deno" ]] || return 0
+    # shellcheck disable=SC2310 # Lock inspection is an explicit predicate.
+    runtime_lock_identity_is_safe true || return 0
+    if ! run_child python3 -I -B - "${action}" "${RUNTIME_ROOT}" "${BASHPID}" "${LOCK_FD}" \
+        "${VALIDATED_YTDLP_VERSION}" "${VALIDATED_DENO_VERSION}" >/dev/null 2>&1 <<'PY_RUNTIME_RETENTION'
+import errno
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from contextlib import ExitStack
+
+ATTR = "user.yt-dlp-aria2-downloader.runtime-v1"
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+action, path, owner, lock_fd, yt_version, deno_version = sys.argv[1:]
+try:
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+except (OSError, UnicodeError):
+    sys.exit(0)
+if (not re.fullmatch(UUID, boot) or not re.fullmatch("[0-9a-f]{32}", machine)
+        or machine == "0" * 32 or boot.replace("-", "") == "0" * 32):
+    sys.exit(0)
+components = {
+    "yt-dlp": (yt_version, "yt-dlp_linux", r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]{6})?"),
+    "deno": (deno_version, "deno", r"[0-9]+\.[0-9]+\.[0-9]+"),
+}
+
+
+def digest(*fields):
+    return hashlib.sha256(ascii(fields).encode("ascii")).hexdigest()
+
+
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        return next(line.split()[1] for line in info if line.startswith(b"mnt_id:"))
+
+
+def directory(stack, name, parent=None):
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError
+    if parent is not None and mount_id(fd) != mount:
+        raise ValueError
+    return fd
+
+
+def identity(info):
+    # Device numbers can change across boots. Check the live mount and
+    # device separately, including samestat immediately before removal.
+    return (info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+            info.st_nlink, info.st_size, info.st_ctime_ns)
+
+
+def link(fd, name, pattern):
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    target = os.readlink(name, dir_fd=fd)
+    if info.st_uid != os.geteuid() or info.st_nlink != 1 or not re.fullmatch(pattern, target):
+        raise ValueError
+    return target, digest(target, identity(info))
+
+
+def protected():
+    # The helper closes its copy of the lock. Check the original manager's
+    # still-open descriptor against the named inode before each mutation.
+    lock = os.stat("update.lock", dir_fd=root, follow_symlinks=False)
+    if (str(os.getppid()) != owner or lock.st_mode != (stat.S_IFREG | 0o600)
+            or lock.st_uid != os.geteuid() or lock.st_nlink != 1
+            or not os.path.samestat(lock, os.stat(f"/proc/{owner}/fd/{lock_fd}"))
+            or not os.path.samestat(os.fstat(root), os.stat(path, follow_symlinks=False))):
+        raise ValueError
+    result = {}
+    for component, fd in roots.items():
+        version, _, pattern = components[component]
+        if not os.path.samestat(os.fstat(fd), os.stat(component, dir_fd=root, follow_symlinks=False)):
+            raise ValueError
+        try:
+            os.stat(".activation-journal", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError
+        current = link(fd, "current", pattern)
+        if current[0] != version:
+            raise ValueError
+        try:
+            previous = link(fd, "previous", pattern)
+        except FileNotFoundError:
+            previous = ("", "")
+        result[component] = current, previous
+    return result
+
+
+def inspect_version(fd, binary):
+    with os.scandir(fd) as entries:
+        if getattr(next(entries, None), "name", None) != binary or next(entries, None) is not None:
+            raise ValueError
+    item = os.open(binary, os.O_PATH | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        info = os.fstat(item)
+        if (mount_id(item) != mount or info.st_mode != (stat.S_IFREG | 0o755)
+                or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_size == 0):
+            raise ValueError
+    finally:
+        os.close(item)
+    # Writing a directory xattr changes its ctime, but not its mtime.
+    folder = os.fstat(fd)
+    return folder.st_ino, folder.st_mtime_ns, identity(info)
+
+
+def receipt(fd, component, name, evidence, current_hash=None):
+    def encode(epoch, link_hash):
+        seal = digest(ATTR, machine, path, component, name, epoch, link_hash, evidence)
+        return f"{epoch}:{link_hash}:{seal}".encode("ascii")
+
+    prior = None
+    try:
+        prior = os.getxattr(fd, ATTR)
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES):
+            sys.exit(0)
+        if error.errno != errno.ENODATA:
+            raise
+    old_boot = None
+    if prior is not None:
+        text = prior.decode("ascii")
+        if not re.fullmatch(fr"{UUID}:[0-9a-f]{{64}}:[0-9a-f]{{64}}", text):
+            raise ValueError
+        epoch, old_hash, _ = text.split(":")
+        # A repaired active binary has a new inode. Only its fresh validation
+        # authorizes a new receipt. An obsolete seal never permits collection.
+        if prior == encode(epoch, old_hash) and (current_hash is None or old_hash == current_hash):
+            old_boot = epoch
+    if current_hash is not None:
+        fresh = encode(boot, current_hash)
+        if fresh != prior:
+            if protected() != links:
+                raise ValueError
+            try:
+                os.setxattr(fd, ATTR, fresh, os.XATTR_CREATE if prior is None else os.XATTR_REPLACE)
+            except OSError as error:
+                if error.errno in (errno.ENOTSUP, errno.EPERM, errno.EACCES, errno.EROFS):
+                    sys.exit(0)
+                raise
+    return old_boot
+
+
+with ExitStack() as stack:
+    root = directory(stack, path)
+    mount = mount_id(root)
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        source = next(row for row in mounts if row.startswith(mount + b" "))
+    if source.split(b" - ", 1)[1].split()[0] not in {b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"tmpfs"}:
+        sys.exit(0)
+    roots = {key: directory(stack, key, root) for key in components}
+    links = protected()
+    epochs = set()
+    for key, base in roots.items():
+        active, asset, _ = components[key]
+        active_fd = directory(stack, active, base)
+        proof = inspect_version(active_fd, asset)
+        epochs.add(receipt(active_fd, key, active, proof, links[key][0][1]))
+    # Refresh the pair first. A partial write or interrupted collection must
+    # not let another invocation repeat or widen this boot's deletion window.
+    if action != "collect" or len(epochs) != 1 or None in epochs or boot in epochs:
+        sys.exit(0)
+    for key, base in roots.items():
+        active, asset, syntax = components[key]
+        with os.scandir(base) as versions:
+            for entry in versions:
+                name = entry.name
+                if name in (active, links[key][1][0]) or not re.fullmatch(syntax, name):
+                    continue
+                with ExitStack() as candidate:
+                    try:
+                        fd = directory(candidate, name, base)
+                        proof = inspect_version(fd, asset)
+                        if receipt(fd, key, name, proof) in (None, boot):
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                    if protected() != links:
+                        raise ValueError
+                    if (not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False))
+                            or inspect_version(fd, asset) != proof):
+                        continue
+                    os.unlink(asset, dir_fd=fd)
+                    if os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=base, follow_symlinks=False)):
+                        os.rmdir(name, dir_fd=base)
+PY_RUNTIME_RETENTION
+    then
+        warning 'runtime retention could not be completed safely.'
+    fi
+    return 0
+}
+
 update_runtime() {
     local lock_acquired=false
     local active='' update_ytdlp_allowed=false update_deno_allowed=false
+    local collect_allowed=true recorded_pair=''
 
     acquire_runtime_lock_or_use_active lock_acquired \
         'unable to acquire the runtime update lock safely.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions || {
+    recover_all_activation_transactions collect_allowed || {
         error 'unable to recover an interrupted runtime activation.'
         return 1
     }
@@ -1782,6 +1997,10 @@ update_runtime() {
         update_deno_allowed=true
     fi
     recover_invalid_active_runtimes update_ytdlp_allowed update_deno_allowed || return 1
+    if [[ ${collect_allowed} == true && ${update_ytdlp_allowed} == true && ${update_deno_allowed} == true ]]; then
+        maintain_runtime_versions collect
+        recorded_pair="${VALIDATED_YTDLP_VERSION}:${VALIDATED_DENO_VERSION}"
+    fi
 
     if [[ ${update_ytdlp_allowed} == true ]] && ! update_ytdlp; then
         warning 'yt-dlp update check failed; keeping the last verified runtime.'
@@ -1790,20 +2009,29 @@ update_runtime() {
         warning 'Deno update check failed; keeping the last verified runtime.'
     fi
 
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes || return 1
+    if [[ ${recorded_pair} != "${VALIDATED_YTDLP_VERSION}:${VALIDATED_DENO_VERSION}" ]]; then
+        maintain_runtime_versions record
+    fi
 }
 
 ensure_runtime_locked() {
     local lock_acquired=false
+    local collect_allowed=true
 
     acquire_runtime_lock_or_use_active lock_acquired \
         'unable to acquire the runtime update lock.' || return $?
     [[ ${lock_acquired} == true ]] || return 0
 
-    recover_all_activation_transactions || return 1
-    ensure_runtime || return 1
+    recover_all_activation_transactions collect_allowed || return 1
+    ensure_runtime collect_allowed collect_allowed || return 1
 
-    recover_invalid_active_runtimes
+    recover_invalid_active_runtimes collect_allowed collect_allowed || return 1
+    if [[ ${collect_allowed} == true ]]; then
+        maintain_runtime_versions collect
+    else
+        maintain_runtime_versions record
+    fi
 }
 
 rollback_runtime_locked() {

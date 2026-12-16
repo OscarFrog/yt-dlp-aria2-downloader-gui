@@ -1888,6 +1888,167 @@ EOF_CHECKSUM_READER
     done
 }
 
+check_runtime_version_collection() {
+    local work="${TEST_ROOT}/version-collection" root='' release=''
+    root="${work}/data/yt-dlp-aria2-downloader/runtime"
+    for release in 1 2 3 4 5; do
+        make_ytdlp "${root}/yt-dlp/2026.07.0${release}/${YTDLP_ASSET}" "2026.07.0${release}"
+        make_deno "${root}/deno/2.9.${release}/deno" "2.9.${release}"
+    done
+    "${runtime_env[@]}" XDG_DATA_HOME="${work}/data" MOCK_NETWORK_FORBIDDEN=1 \
+        MOCK_NETWORK_MARKER="${work}/network" python3 -I -B - "${RUNTIME_MANAGER}" "${work}" "${YTDLP_ASSET}" <<'PY_RUNTIME_COLLECTION'
+import errno
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+manager, work = map(Path, sys.argv[1:3])
+root = work / "data/yt-dlp-aria2-downloader/runtime"
+components = ((root / "yt-dlp", "2026.07.0", sys.argv[3]), (root / "deno", "2.9.", "deno"))
+marker = "user.yt-dlp-aria2-downloader.runtime-v1"
+old_boot = "00000000-0000-4000-8000-000000000001"
+next_boot = "00000000-0000-4000-8000-000000000002"
+unavailable = {errno.ENOTSUP, errno.EPERM, errno.EACCES, errno.EROFS}
+
+# Decide which outcome to demand independently of the manager's result.
+# Container images can have an empty machine ID or non-local storage.
+filesystem = subprocess.check_output(["stat", "-f", "-c", "%t", "--", work],
+                                     env=dict(os.environ, LC_ALL="C")).strip()
+try:
+    machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+except (OSError, UnicodeError):
+    machine = boot = ""
+supported = (filesystem in {b"ef53", b"58465342", b"9123683e", b"1021994"}
+             and re.fullmatch(r"[0-9a-f]{32}", machine) is not None and machine != "0" * 32
+             and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", boot) is not None
+             and boot.replace("-", "") != "0" * 32)
+assert boot not in (old_boot, next_boot)
+if supported:
+    try:
+        os.setxattr(work, marker, b"x" * 166)
+        assert os.getxattr(work, marker) == b"x" * 166
+        os.removexattr(work, marker)
+    except OSError as exc:
+        if exc.errno not in unavailable:
+            raise
+        supported = False
+if not supported:
+    print("Runtime collection: checking preservation only (local receipt prerequisites unavailable).")
+
+# Simulate only the kernel boot ID. All validation, locking and receipts
+# come from the manager, including the marks on versions later superseded.
+source = manager.read_bytes()
+probe = b'boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()'
+assert source.count(probe) == 1
+(work / "keys").mkdir(mode=0o700)
+for name in ("packaging/keys/yt-dlp-public.key", "private-process-supervisor.py"):
+    shutil.copyfile(manager.parent / name, work / name.removeprefix("packaging/"))
+
+
+def simulated_manager(epoch):
+    if not supported:
+        return manager
+    script = work / manager.name
+    script.write_bytes(source.replace(probe, f'boot = "{epoch}"'.encode("ascii")))
+    script.chmod(0o700)
+    return script
+
+
+def ensure(script):
+    subprocess.run([script, "ensure"], check=True, timeout=30)
+    assert not (work / "network").exists(), "version collection requested a download"
+
+
+def check_unmarked(directory):
+    try:
+        assert marker not in os.listxattr(directory, follow_symlinks=False), directory
+    except OSError as exc:
+        if supported or exc.errno not in unavailable:
+            raise
+
+
+def check_mark(directory, expected_boot):
+    if not supported:
+        return check_unmarked(directory)
+    receipt = os.getxattr(directory, marker, follow_symlinks=False).decode("ascii")
+    assert re.fullmatch(expected_boot + r"(:[0-9a-f]{64}){2}", receipt), directory
+    return receipt
+
+
+earlier = simulated_manager(old_boot)
+for release in range(2, 6):
+    for directory, prefix, _asset in components:
+        for link, number in (("current", release), ("previous", release - 1)):
+            path = directory / link
+            path.unlink(missing_ok=True)
+            path.symlink_to(prefix + str(number))
+    ensure(earlier)
+    for directory, prefix, _asset in components:
+        check_mark(directory / (prefix + str(release)), old_boot)
+
+# Version 1 was never active. Version 2 is eligible only across boots.
+# Version 3 has a valid old mark but no longer matches the original contents.
+with (root / "yt-dlp/2026.07.03" / sys.argv[3]).open("ab") as stream:
+    stream.write(b"\n# locally modified\n")
+(root / "deno/2.9.3/extra").write_bytes(b"retain")
+
+
+def inventory():
+    entries = {}
+    for directory, prefix, _asset in components:
+        for link, number in (("current", 5), ("previous", 4)):
+            assert os.readlink(directory / link) == prefix + str(number)
+        # A failed lookup must not count as proof that a version is gone.
+        pending = list(directory.iterdir())
+        while pending:
+            entry = pending.pop()
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(entry.iterdir())
+            payload = entry.read_bytes() if stat.S_ISREG(info.st_mode) else None
+            entries[entry] = (info.st_dev, info.st_ino, info.st_mode, payload)
+    return entries
+
+
+# Repair a validated current executable without switching its link or
+# discarding the prior receipt on its directory. The old proof cannot
+# authorize collection, but a healthy pair must acquire new receipts.
+active = root / "yt-dlp/2026.07.05" / sys.argv[3]
+old_receipt = check_mark(active.parent, old_boot)
+original = active.stat()
+replacement = active.with_suffix(".replacement")
+shutil.copy(active, replacement)
+replacement.replace(active)
+assert not os.path.samestat(original, active.stat())
+assert check_mark(active.parent, old_boot) == old_receipt
+retained = inventory()
+for directory, prefix, asset in components:
+    for number in range(1, 6):
+        assert directory / (prefix + str(number)) / asset in retained
+    check_unmarked(directory / (prefix + "1"))
+ensure(manager)
+assert inventory() == retained, "repair authorized premature version collection"
+for directory, prefix, asset in components:
+    check_mark(directory / (prefix + "5"), boot)
+    if supported:
+        obsolete = directory / (prefix + "2")
+        del retained[obsolete / asset], retained[obsolete]
+later = simulated_manager(next_boot)
+for _ in range(2):
+    ensure(later)
+    assert inventory() == retained, "collection changed the wrong entries or failed to remove a stale version"
+    for directory, prefix, _asset in components:
+        check_mark(directory / (prefix + "5"), next_boot)
+if supported:
+    print("Runtime collection: repaired active receipt refreshed, obsolete yt-dlp and Deno removed, repeat stable.")
+PY_RUNTIME_COLLECTION
+}
+
 test_cached_runtime_file_identity() {
     local comparison_bin="${TEST_ROOT}/runtime-file-comparison-bin"
     local component='' case_root='' case_data='' component_root=''
@@ -1899,6 +2060,7 @@ test_cached_runtime_file_identity() {
 
     check_bootstrap_cleanup_status
     check_runtime_checksum_selection
+    check_runtime_version_collection
     mkdir -m 0700 -- "${comparison_bin}"
     cat >"${comparison_bin}/python3" <<'EOF_RUNTIME_IDENTITY_PROBE'
 #!/usr/bin/env bash

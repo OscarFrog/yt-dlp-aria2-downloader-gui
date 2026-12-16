@@ -70,6 +70,20 @@ class FixtureSafetyTests(unittest.TestCase):
     def root(self):
         return Path(os.fsdecode(self.observed.read_bytes()))
 
+    def test_mock_start_time_uses_the_whole_process_name(self):
+        shell = self.base / "test) \nworker"
+        shell.symlink_to("/usr/bin/bash")
+        result = subprocess.run([shell, "-c", r"""
+source "$SOURCE_ROOT/tests/lib/mock-common.sh"
+cat "/proc/$$/stat" || exit 92
+read_mock_process_start_time observed "$BASHPID" || exit 93
+printf '%s' "$observed"
+"""], env=self.environment, capture_output=True, timeout=5)
+        self.assertIn(b'(test) \nworker) ', result.stdout)
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+        record, observed = result.stdout.rsplit(b'\n', 1)
+        self.assertEqual(observed, record.rsplit(b') ', 1)[1].split()[19])
+
     def test_real_progress_creates_media_inside_its_private_fixture(self):
         binary = self.base / 'ffmpeg-bin'
         binary.mkdir()

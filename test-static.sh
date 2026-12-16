@@ -4414,7 +4414,7 @@ test_static_packaging_signing_contracts() {
         validate_rpm_signing_certificate \
         verify_rpm_with_pinned_keyring \
         verify_signed_rpm \
-        authenticate_signed_rpm \
+        import_application_signing_key \
         prepare_application_rpm \
         release_application_stage \
         ensure_rpm_fusion_bootstrap_tools \

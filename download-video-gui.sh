@@ -235,7 +235,7 @@ resolve_runtime_tmpdir() {
     # GUI URL input and live diagnostics need the same local-filesystem and
     # private-permission guarantees as the engine's authentication metadata.
     # shellcheck disable=SC2310 # A rejected private path cannot host a dialog.
-    if ! resolved_candidate=$(python3 "${helper_path}" private-root) \
+    if ! resolved_candidate=$(python3 -I -B "${helper_path}" private-root) \
         || ! gui_private_root_name_is_safe "${resolved_candidate}"; then
         return 1
     fi
@@ -1048,16 +1048,23 @@ def process_paths():
     return paths
 
 
+def process_stat(path):
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
+
+
 def process_quiescent(pid, start):
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
-        fields = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
         if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            row = (task / 'stat').read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            row = process_stat(task / 'stat')
             if row[0] not in ('Z', 'X'):
                 return False
             tasks.add((task.name, row[19]))
@@ -1080,7 +1087,7 @@ zombies = []
 try:
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -1095,7 +1102,7 @@ try:
     repeated = []
     for path in process_paths():
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if int(fields[2]) == number or int(fields[3]) == number:
@@ -1106,7 +1113,7 @@ try:
         sys.exit(1)
     for path, start in zombies:
         try:
-            fields = path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+            fields = process_stat(path)
         except FileNotFoundError:
             continue
         if fields[19] != start or not process_quiescent(path.parent.name, start):

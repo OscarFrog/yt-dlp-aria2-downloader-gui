@@ -50,6 +50,10 @@ NATIVE_MEDIA_FLAGS = ("--audio-multistreams", "--no-write-auto-subs", "--no-writ
 WEBVTT_HEADER = re.compile(r"WEBVTT(?:[ \t][^\r\n]*)?(?=[\r\n]|\Z)")
 WEBVTT_PROOF_PREFIX = "webvtt-v1:"
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)(?:,|$)')
+# Keep existing single subtags. Two subtags must be a four-letter script
+# followed by an alphabetic or numeric region, never two regions or a role.
+REGIONAL_TAG = r"[a-z]{2,3}(?:[-_][a-z]{4})?[-_](?:[a-z]{2}|[0-9]{3})"
+LANGUAGE_TAG = re.compile(r"(?:[a-z]{2,3}(?:[-_][a-z0-9]{2,8})?|" + REGIONAL_TAG + r")", re.ASCII | re.I)
 LANGUAGES = {"fr": "French", "de": "German", "ja": "Japanese", "en": "English",
              "es": "Spanish", "it": "Italian", "pl": "Polish", "pt": "Portuguese",
              "ar": "Arabic", "ru": "Russian", "zh": "Chinese", "ko": "Korean",
@@ -496,10 +500,10 @@ def attributes(line: str) -> dict:
 
 
 def language(value: object) -> str:
-    value = text_value(value or "und", limit=32).lower().replace("_", "-")
-    if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", value):
+    value = text_value(value or "und", limit=32)
+    if not LANGUAGE_TAG.fullmatch(value):
         raise ArteError("Track language is invalid")
-    base, separator, suffix = value.partition("-")
+    base, separator, suffix = value.lower().replace("_", "-").partition("-")
     return LANG_CODES.get(base, base) + separator + suffix
 
 
@@ -539,7 +543,7 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
     technical = field in ("role", "roles", "kind", "accessibility", "accessibilityrole", "characteristics", "audiopurpose")
     # Rendered titles can begin with a raw language code, including sdh.
     # Do not reinterpret that language as a role during replay or probing.
-    if title and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})? — (?:original audio|audio|(?:full|forced) subtitles)"
+    if title and re.fullmatch(LANGUAGE_TAG.pattern + r" — (?:original audio|audio|(?:full|forced) subtitles)"
                               r"(?: \(variant [0-9a-f]{10}\))?", value):
         return None
     if title or field in ("formatid", "resourcepath"):
@@ -547,13 +551,13 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
         # track-specific title, format ID or filename can confirm the suffix.
         stem = re.sub(r"\.(?:m3u8|vtt|webvtt|srt|ttml|xml)$", "", value, flags=re.I) if field == "resourcepath" else value
         suffix = SDH_SUFFIX.search(stem)
-        if (not suffix and re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", lang)
+        if (not suffix and LANGUAGE_TAG.fullmatch(lang)
                 and stem.strip().casefold().replace("_", "-") == lang):
             return None
         if kind == "subtitle" and suffix:
             prefix = stem[:suffix.start()]
-            pattern = r"[a-z]{2,3}(?:[-_](?:[a-z]{2}|[0-9]{3}))?$"
-            if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.I):
+            pattern = r"(?:[a-z]{2,3}|" + REGIONAL_TAG + r")$"
+            if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.ASCII | re.I):
                 return "hearing_impaired"
     if kind == "audio":
         if (DESCRIPTION_LABEL.search(text) or VERSION_DESCRIPTION.search(text)
@@ -787,10 +791,10 @@ def selected_root(plan: dict) -> dict:
 
 
 def key_language(raw_key: str) -> str:
-    """Strip only extractor suffixes, preserving a language and region."""
+    """Keep the script and region separate from extractor role suffixes."""
     base = SDH_SUFFIX.sub("", raw_key)
     base = re.sub(r"-forced$", "", base, flags=re.I)
-    return base if re.fullmatch(r"[a-z]{2,3}[-_](?:[a-z]{2}|[0-9]{3})", base, re.I) else re.split("[-_]", base)[0]
+    return base if re.fullmatch(REGIONAL_TAG, base, re.ASCII | re.I) else re.split("[-_]", base)[0]
 
 
 def exclusion_diagnostic(entries: list) -> str:

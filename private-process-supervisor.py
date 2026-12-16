@@ -18,7 +18,10 @@ def process_stat(path: Path) -> list[str]:
     """Decode identity fields independently of locale and arbitrary comm bytes."""
     # Linux truncates comm at a byte boundary, including inside UTF-8. Its
     # uninterpreted bytes do not make the following ASCII identity unreadable.
-    return path.read_text(encoding='ascii', errors='surrogateescape').rsplit(') ', 1)[1].split()
+    record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
+    if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
+        raise OSError('incomplete process identity')
+    return record.rsplit(') ', 1)[1].split()
 
 
 def process_paths() -> list[Path]:

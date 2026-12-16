@@ -69,6 +69,12 @@ system. It verifies the signatures, enables RPM Fusion Free when needed,
 replaces `ffmpeg-free` with the full `ffmpeg`, installs dependencies and prepares
 the verified per-user yt-dlp and Deno runtimes.
 
+The installer verifies the application RPM in isolation before enabling RPM
+Fusion. It imports the application signing key into the system database only
+after the media dependencies are ready. If installation stops, review the
+warnings and DNF history. Shared keys, repositories and package changes are
+not automatically undone.
+
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**
 When replacing a ZIP/Git installation, first remove its old launcher from that
@@ -362,6 +368,12 @@ From a ZIP/Git directory, explicitly download and prepare missing runtimes with:
 ```bash
 ./runtime-manager.sh ensure
 ```
+
+After a system restart, `ensure` or `update` can reclaim older yt-dlp and
+Deno versions on supported local storage. Both active links must be unchanged
+since a previous boot. The manager keeps the current and previous versions,
+unmarked installations and files whose identity or contents no longer match.
+There is no fixed disk usage limit.
 
 If a verified previous version is available, roll back the affected component:
 

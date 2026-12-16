@@ -869,6 +869,12 @@ evidence are described in [Python quality audit](#python-quality-audit).
 
 ## Python changes
 
+Keep application Python invocations isolated, including the supervisor's
+Python payload. The GUI allocator test exercises an unrelated user module
+on `PYTHONPATH` under C and UTF-8 locales. The media integration suite changes
+the selection policy in a private copy of its producer, then requires both
+consumers to accept new plans and reject old ones.
+
 The production minimum is Fedora Python 3.15 with standard-library dependencies. Read
 the helper's entry point, imports and Bash callers; review stdout/stderr and
 exit-status contracts, bounded parsing, subprocess groups/timeouts, private
@@ -2095,6 +2101,10 @@ Rust is a development and qualification dependency.
 
 ### Mock suite groups
 
+The runtime compatibility group drives synthetic newer tool versions through
+direct transfer, a structured probe and final publication. This complements
+the real Fedora media checks. It does not certify future package releases.
+
 The complete mock contract is divided into nine isolated scheduler suites
 (`engine-core`, `engine-hls`, `engine-staging`, `engine-network`, `gui-progress`, `gui-state`,
 `signals`, `runtime-compat`, and `runtime-validation`) so `run-all.sh --jobs N`
@@ -2642,6 +2652,10 @@ The automated suite checks, among other things:
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
   the unchanged staged bytes;
+- simulate failed RPM Fusion, dependency and application transactions (73)
+  and a failed system application key import (74). Check the isolated signature
+  verification, exact operation order, failure marker, stage-specific warnings,
+  original status and staging cleanup without changing any system package;
 - RPM Fusion staging tests that emit an unowned directory on an allocator
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.
@@ -3048,6 +3062,10 @@ python3 -B tests/art-media-integration.py --real-tools
 ./tests/progress-monitor-integration.sh
 ./tests/private-aria2-plan-integration.sh
 ```
+
+The language fixtures keep script and region together through selection,
+including forced and adapted subtitle keys. Exercise mixed catalogues,
+numeric regions, primary-language mux tags and invalid trailing subtags.
 
 The GUI selection fixture models unconfirmed shutdown during a channel
 open failure and a stalled analysis dialog. Both paths must report the
@@ -4803,6 +4821,13 @@ can write its marker. An invalid version directory name must prevent that
 probe through the active link, explicit rollback and automatic recovery.
 Recovery with a missing active link also checks the report and both links
 when the verified rollback target is already active.
+The cache-identity fixture simulates boot changes in private manager copies.
+Check both components across repeated activations, active-file replacement,
+receipt refresh and a subsequent stable boot. Compare the entire directory
+inventory before and after. Only the two obsolete marked executables and
+their empty directories may disappear. A host without local receipt support
+reports preservation-only coverage.
+
 The cache-identity fixture fails only the second version probe of an active
 binary. For each component it requires both probe markers, the injected
 diagnostic, a local rollback, a release lookup for the other component

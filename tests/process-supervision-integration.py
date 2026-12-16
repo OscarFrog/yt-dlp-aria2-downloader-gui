@@ -4393,7 +4393,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
 
         def read(_path, **kwargs):
             state['reads'] += 1
-            return '42001 (fixture) ' + ' '.join(fields)
+            return '42001 (fixture) ' + ' '.join(fields) + '\n'
 
         def pidfd_send(_descriptor, _number):
             # The original exited after the second read. The handle remains
@@ -4554,10 +4554,11 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         import errno
 
         module = self.supervisor_module()
-        foreign_stat = Path('/proc/0/stat')
+        foreign_stat = Path('/fixture/1210922/stat')
         own_stat = Path(f'/proc/{os.getpid()}/stat')
         real_read = Path.read_text
         normal = real_read(own_stat, encoding='ascii', errors='surrogateescape')
+        normal = foreign_stat.parent.name + ' ' + normal.split(' ', 1)[1]
         # Captured from a real child while its parent reaped it, followed by
         # ENOENT on a fresh open. Retain the kernel bytes for deterministic
         # regression: reproducing the scheduling race is not a test premise.
@@ -4629,6 +4630,52 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                                 'process launched with an unconfirmed stat identity')):
                             self.assertEqual(module.supervise(['unused-command'], 1, .1), 69)
                 self.assertEqual(len(reads), len(replies), 'admission did not confirm exactly once')
+
+    def check_procfs_predicates(self, namespace):
+        # Compare behavior across the standalone supervisor and three embedded
+        # predicates without granting authority to signal any modeled process.
+        own = Path(f'/proc/{os.getpid()}')
+        leader = Path('/proc/42001')
+        task = leader / 'task' / leader.name
+        with mock.patch.object(Path, 'iterdir', return_value=[own, Path('/proc/self'), leader]):
+            self.assertEqual(namespace['process_paths'](), [own / 'stat', leader / 'stat'])
+        foreign = Path(f'/proc/{os.getpid() + 1}')
+        with mock.patch.object(Path, 'iterdir', return_value=[Path('/proc/self'), foreign]):
+            with self.assertRaisesRegex(OSError, '^incomplete process inventory$'):
+                namespace['process_paths']()
+
+        # A partial start tick can still look valid. CR alone must not become
+        # a final LF through universal newline translation.
+        complete = b'42001 (name) S\nworker) Z 1 101 101' + b' 0' * 15 + b' 19\n'
+        with (mock.patch.object(Path, 'read_text', return_value=complete.decode('ascii')),
+              mock.patch.object(Path, 'iterdir', return_value=[]) as tasks):
+            self.assertIs(namespace['process_quiescent'](42001, '19'), False)
+            tasks.assert_called_once_with()
+        paths = [leader / 'stat', task / 'stat'] * 2
+        for case, records, expected in (
+                ('complete', [complete] * 4, True),
+                ('short-leader', [complete[:-1]], None),
+                ('wrong-leader', [complete.replace(b'42001', b'42002')], None),
+                ('reused-leader', [complete.replace(b' 19\n', b' 20\n')], False),
+                ('wrong-task', [complete, complete.replace(b'42001', b'42002')], None),
+                ('short-task', [complete] * 3 + [complete[:-1] + b'\r'], None),
+                ('changed-task', [complete] * 3 + [complete.replace(b' 19\n', b' 20\n')], False),
+                ('live-task', [complete, complete.replace(b') Z ', b') S ')], False)):
+            reads = []
+
+            def read(path, *, replies=records, seen=reads, **kwargs):
+                seen.append(path)
+                with io.TextIOWrapper(io.BytesIO(replies[len(seen) - 1]), **kwargs) as stream:
+                    return stream.read()
+
+            with (self.subTest(case=case), mock.patch.object(Path, 'read_text', read),
+                  mock.patch.object(Path, 'iterdir', return_value=[task])):
+                if expected is None:
+                    with self.assertRaisesRegex(OSError, '^incomplete process identity$'):
+                        namespace['process_quiescent'](42001, '19')
+                else:
+                    self.assertIs(namespace['process_quiescent'](42001, '19'), expected)
+                self.assertEqual(reads, paths[:len(records)])
 
     def test_procfs_identity_ignores_arbitrary_thread_name_bytes(self):
         # A modeled leader can use a multiline name without changing the host's
@@ -5007,12 +5054,16 @@ done
 
         module = self.supervisor_module()
         predicates = []
+        with self.subTest(source='private-process-supervisor.py'):
+            self.check_procfs_predicates(vars(module))
         for filename, marker in (('download-video.sh', 'PY_GROUP_ABSENT'),
                                  ('download-video-gui.sh', 'PY_GUI_GROUP_ABSENT'),
                                  ('private-process-signals.sh', 'PY_ESCALATE_OWNED')):
             source = (PROJECT / filename).read_text(encoding='utf-8')
             code = source.split(f"<<'{marker}'\n", 1)[1].split(f'\n{marker}', 1)[0]
             namespace = self.process_predicates(code, f'{filename}:{marker}')
+            with self.subTest(source=filename, predicate=marker):
+                self.check_procfs_predicates(namespace)
             predicates.append((filename, marker, namespace))
         worker = r'''import ctypes, os, sys, threading
 def named_thread():
@@ -5028,7 +5079,7 @@ thread.join()
 '''
         # Only a non-leader thread has this name. It is absent from /proc's
         # root PID inventory, so the fixture cannot poison unrelated suites.
-        for name in (b'private-worker', 'révision'.encode(), ('a' * 14 + 'é').encode()):
+        for name in (b'private-worker', b'name) S\nworker', 'révision'.encode(), ('a' * 14 + 'é').encode()):
             with self.subTest(name=name.hex()):
                 child = subprocess.Popen(
                     [sys.executable, '-I', '-B', '-c', worker, name.hex()],
@@ -7756,8 +7807,10 @@ WORKER_IDENTITY_TOKEN=independent-worker-token
 YTDLP_ARIA2_GUI_WORKER_TOKEN=$WORKER_IDENTITY_TOKEN setsid --wait bash -c '
     timeout --signal=TERM --kill-after=2s 20s python3 "$1" &
     timeout_pid=$!
-    IFS= read -r timeout_stat <"/proc/$timeout_pid/stat" || exit 1
-    printf "%s\\n" "$timeout_stat" >"$2/timeout.stat"
+    mapfile -d "" -n 1 timeout_stat <"/proc/$timeout_pid/stat" || exit 1
+    printf -v lf "\\n"
+    [[ ${timeout_stat[0]-} == *"$lf" ]] || exit 1
+    printf "%s" "${timeout_stat[0]}" >"$2/timeout.stat"
     while [[ ! -s $2/ready ]]; do sleep .01; done
     while [[ ! -e $2/release ]]; do sleep .01; done
 ' bash "$2/consumer.py" "$2" &

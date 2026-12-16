@@ -145,8 +145,22 @@ test_installer_initial_installation() {
         'desktop terminal setting'
     assert_file_has_no_line "${DESKTOP_FILE}" 'Terminal=true' \
         'desktop terminal is never enabled'
-    assert_file_has_line "${DESKTOP_FILE}" 'Categories=AudioVideo;' \
-        'desktop category'
+    assert_file_has_line "${DESKTOP_FILE}" 'Categories=AudioVideo;Network;' \
+        'desktop categories'
+    assert_file_has_line "${DESKTOP_FILE}" 'StartupNotify=false' \
+        'the portable launcher does not implement startup notification'
+    python3 -I -B - "${DESKTOP_FILE}" "${PROJECT_DIR}/packaging/yt-dlp-aria2-downloader.desktop" \
+        "${LAUNCHER_LINK}" <<'PY_PORTABLE_DESKTOP'
+from pathlib import Path
+import sys
+
+portable, packaged = (Path(path).read_text(encoding="utf-8").splitlines() for path in sys.argv[1:3])
+assert [line for line in portable if not line.startswith(("Exec=", "TryExec="))] == [
+    line for line in packaged if not line.startswith(("Exec=", "TryExec="))]
+assert sum(line.startswith("Exec=") for line in portable) == 1
+check, = (line.removeprefix("TryExec=") for line in portable if line.startswith("TryExec="))
+assert check == sys.argv[3].replace("\\", "\\\\").replace("\t", "\\t")
+PY_PORTABLE_DESKTOP
     assert_file_has_line "${DESKTOP_FILE}" \
         'Comment=Download a video or extract an audio track' \
         'English desktop comment'

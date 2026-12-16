@@ -227,7 +227,7 @@ run_private_launcher_helper() {
     local completed_pid
 
     INSTALLER_HELPER_PHASE=starting
-    python3 "${PRIVATE_LAUNCHER_HELPER}" "$@" &
+    python3 -I -B "${PRIVATE_LAUNCHER_HELPER}" "$@" &
     INSTALLER_HELPER_PID=$!
     INSTALLER_HELPER_PHASE=waiting
 

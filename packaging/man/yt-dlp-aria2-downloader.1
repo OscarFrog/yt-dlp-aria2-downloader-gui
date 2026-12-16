@@ -11,6 +11,8 @@ as a complete MKV video or as the best available native audio track. Direct
 HTTP(S) media may use aria2; admitted DASH and non-live HLS use yt-dlp's native
 downloader.
 yt-dlp and Deno are managed in per-user runtime storage and verified before use.
+After a system restart the manager may remove obsolete, unchanged versions
+on supported local storage. Current, previous and unmarked versions are kept.
 .SH OPTIONS
 .TP
 .BR -o ", " --output-dir " " DIR

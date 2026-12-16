@@ -57,7 +57,7 @@ def process_paths():
     return paths
 
 
-def stat_fields(path):
+def process_stat(path):
     record = path.read_text(encoding='ascii', errors='surrogateescape', newline='')
     if not record.startswith(f'{path.parent.name} (') or not record.endswith('\n'):
         raise OSError('incomplete process identity')
@@ -68,12 +68,12 @@ def process_quiescent(pid, start):
     """A zombie thread-group leader can still have running sibling threads."""
     previous = None
     for attempt in (0, 1):
-        fields = process_fields(pid)
+        fields = process_stat(Path(f'/proc/{pid}/stat'))
         if fields[19] != str(start) or fields[0] not in ('Z', 'X'):
             return False
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            row = stat_fields(task / 'stat')
+            row = process_stat(task / 'stat')
             if row[0] not in ('Z', 'X'):
                 return False
             tasks.add((task.name, row[19]))
@@ -84,7 +84,7 @@ def process_quiescent(pid, start):
 
 
 def process_fields(pid):
-    return stat_fields(Path(f'/proc/{pid}/stat'))
+    return process_stat(Path(f'/proc/{pid}/stat'))
 
 
 def frozen_children(pid):
@@ -93,7 +93,7 @@ def frozen_children(pid):
     for observation in range(2):
         tasks = set()
         for task in Path(f'/proc/{pid}/task').iterdir():
-            fields = stat_fields(task / 'stat')
+            fields = process_stat(task / 'stat')
             if fields[0] not in ('T', 't', 'Z', 'X'):
                 raise ValueError('thread is not stopped')
             tasks.add((task.name, fields[19]))
@@ -118,7 +118,7 @@ def other_session_members_quiescent(pid, session):
             if path.parent.name == str(pid):
                 continue
             try:
-                fields = stat_fields(path)
+                fields = process_stat(path)
             except FileNotFoundError:
                 continue
             if int(fields[3]) == session:

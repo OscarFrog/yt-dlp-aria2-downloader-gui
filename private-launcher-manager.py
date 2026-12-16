@@ -661,18 +661,25 @@ def build_desktop_content(data_home: str) -> bytes:
             f"{launcher_path}"
         )
     desktop_exec = quote_desktop_exec_path(launcher_path)
+    # TryExec is one desktop string. Exec also needs command-line quoting.
+    try_exec = launcher_path.replace("\\", "\\\\").replace("\t", "\\t")
     desktop_text = (
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Version=1.0\n"
         "Name=yt-dlp aria2 downloader\n"
+        "GenericName=Video and audio downloader\n"
+        "GenericName[fr]=Téléchargeur vidéo et audio\n"
         "Comment=Download a video or extract an audio track\n"
         "Comment[fr]=Télécharger une vidéo ou extraire une piste audio\n"
+        "Keywords=video;audio;download;yt-dlp;aria2;\n"
+        "Keywords[fr]=vidéo;audio;téléchargement;yt-dlp;aria2;\n"
         f"Exec={desktop_exec}\n"
+        f"TryExec={try_exec}\n"
         f"Icon={APP_ID}\n"
         "Terminal=false\n"
-        "Categories=AudioVideo;\n"
-        "StartupNotify=true\n"
+        "Categories=AudioVideo;Network;\n"
+        "StartupNotify=false\n"
     )
     try:
         return desktop_text.encode("utf-8")

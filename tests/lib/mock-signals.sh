@@ -250,8 +250,13 @@ trap cleanup EXIT
 # and the production Python helper. The destination lock has no role here.
 acquire_output_lock() { :; }
 python3() {
-    if [[ $1 == "${PRIVATE_ARIA2_HELPER}" ]]; then
-        case ${2:-} in
+    if [[ $1 == -I && ${2-} == -S ]]; then
+        command python3 "$@"
+        return
+    fi
+    [[ $# -ge 3 && $1 == -I && $2 == -B ]] || exit 98
+    if [[ $3 == "${PRIVATE_ARIA2_HELPER}" ]]; then
+        case ${4:-} in
             media-local-safe) return 1 ;;
             private-root)
                 printf '%s\n' "${REGISTRATION_CASE_ROOT}/media-root"

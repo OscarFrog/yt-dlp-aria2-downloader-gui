@@ -19,6 +19,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -1629,6 +1630,23 @@ def write_classification(transport: str, count: int) -> int:
     return 0
 
 
+def arte_track_policy() -> str:
+    """Load the adjacent producer only for plans requiring track selection."""
+    source = Path(__file__).with_name("private-art-tracks.py")
+    spec = importlib.util.spec_from_file_location("arte_track_policy", source)
+    if source.is_symlink() or spec is None or spec.loader is None:
+        raise PlanError("track filtering policy is unavailable")
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise PlanError("track filtering policy is unavailable") from exc
+    policy = getattr(module, "POLICY", None)
+    if not isinstance(policy, str) or not policy:
+        raise PlanError("track filtering policy is unavailable")
+    return policy
+
+
 def classify_plan(args: argparse.Namespace) -> int:
     plan = read_json(Path(args.plan), "yt-dlp plan")
     root = selected_download(plan)
@@ -1638,7 +1656,7 @@ def classify_plan(args: argparse.Namespace) -> int:
     if any(item.get("extractor_key") in ("ArteTV", "ArteTVEmbed")
            or item.get("extractor") in ("ArteTV", "arte:tv", "arte") for item in (plan, root)):
         binding = root.get("arte_selection") or root.get("arte_audio_selection")
-        if not isinstance(binding, dict) or binding.get("policy") != "ordinary-tracks-v2":
+        if not isinstance(binding, dict) or binding.get("policy") != arte_track_policy():
             raise PlanError("track filtering is required; analyse the programme using its direct page")
 
     requested_formats = root.get("requested_formats")

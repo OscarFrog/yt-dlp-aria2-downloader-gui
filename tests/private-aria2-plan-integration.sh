@@ -1327,6 +1327,7 @@ import os
 import sys
 from types import SimpleNamespace
 
+assert sys.flags.isolated and sys.flags.dont_write_bytecode
 assert sys.argv[2] == 'check-space'
 spec = importlib.util.spec_from_file_location('original_helper', sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -1386,7 +1387,10 @@ finalize_download() {{
     printf '%s\\n' publication >>{shlex.quote(str(events))}
     cp -- "${{OUTPUT_DIR}}/media.bin" "${{FINAL_OUTPUT_DIR}}/media.bin"
 }}
-python3() {{ command {shlex.quote(sys.executable)} -I -B {shlex.quote(str(controlled))} "$@"; }}
+python3() {{
+    [[ $# == 8 && $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == check-space ]] || exit 98
+    command {shlex.quote(sys.executable)} "$1" "$2" {shlex.quote(str(controlled))} "${{@:3}}"
+}}
 main "$@"
 ''')
         result = subprocess.run(['bash', str(engine)], env={**os.environ, 'FIXTURE_CAPACITY': str(available)},

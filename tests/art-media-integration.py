@@ -119,7 +119,7 @@ def fixture_probe(path: Path, *replies: tuple[int | None, str | None, dict]) -> 
 
 def expected_fixture() -> dict:
     return {
-        "version": 1, "policy": MEDIA.POLICY,
+        "version": 1, "policy": TRACKS.POLICY,
         "video": {"format_id": "video", "duration": 20},
         "audio": [{"id": "ja", "format_id": "audio-日本語", "language": "ja", "role": "main",
                    "title": "Japanese original", "default": True, "duration": 20}],
@@ -510,6 +510,7 @@ class MediaValidationTests(unittest.TestCase):
             for selected, reported in (("fr", "fr"), ("fra", "FRA"), ("fre", "fre"),
                                        ("fr_CA", "FRE-ca"), ("fr-CA", "fr_CA"),
                                        ("zh-Hant", "chi-Hant"), ("es-419", "spa-419"),
+                                       ("zh-Hans-CN", "zho"), ("ZHO_Hant_419", "chi-Hant-419"),
                                        ("ast", "ast")):
                 with self.subTest(kind=kind, selected=selected, reported=reported):
                     track["language"] = TRACKS.language(selected)
@@ -517,7 +518,8 @@ class MediaValidationTests(unittest.TestCase):
                     MEDIA.validate_media(self.probe, self.expected, {})
             track["language"] = "fr"
             for invalid in ("fra-!", "fr-", "fr--CA", "fr-C", "fr-abcdefghi", "fr-CA!",
-                            "fr-CA-fr", "fr-éé", "fr-CA\n", "f", "fren", "", None):
+                            "fr-CA-fr", "zh-Han1-CN", "zh-Hans-CHN", "zh-Hans-CN-extra",
+                            "fr-éé", "fr-CA\n", "f", "fren", "", None):
                 with self.subTest(kind=kind, invalid=invalid):
                     tags["language"] = invalid
                     with self.assertRaisesRegex(MEDIA.MediaError, "Track language is"):
@@ -682,6 +684,62 @@ class MediaValidationTests(unittest.TestCase):
         self.probe["streams"][2]["disposition"]["hearing_impaired"] = 1
         with self.assertRaisesRegex(MEDIA.MediaError, "excluded"):
             MEDIA.validate_media(self.probe, self.expected, {})
+
+    def test_adjacent_track_policy_change(self) -> None:
+        video = {"format_id": "video", "vcodec": "avc1", "acodec": "none", "protocol": "https",
+                 "ext": "mp4", "url": "https://example.invalid/video.mp4"}
+        audio = {"format_id": "audio", "vcodec": "none", "acodec": "aac", "protocol": "https",
+                 "ext": "m4a", "url": "https://example.invalid/audio.m4a", "language": "fr"}
+        raw = {"extractor_key": "ArteTV", "id": "fixture", "duration": 20, "formats": [video, audio],
+               "requested_downloads": [{"requested_formats": [video, audio]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("private-aria2-plan.py", "private-art-media.py"):
+                shutil.copyfile(PROJECT / name, root / name)
+            tracks = root / "private-art-tracks.py"
+            source = (PROJECT / tracks.name).read_text(encoding="utf-8")
+            original = f'POLICY = "{TRACKS.POLICY}"'
+            changed = TRACKS.POLICY + "-fixture"
+            self.assertEqual(source.count(original), 1)
+            tracks.write_text(source.replace(original, f'POLICY = "{changed}"'), encoding="utf-8")
+            copied_spec = importlib.util.spec_from_file_location("changed_art_tracks", tracks)
+            producer = importlib.util.module_from_spec(copied_spec)
+            copied_spec.loader.exec_module(producer)
+            self.assertEqual(producer.POLICY, changed)
+            plan_path, expected_path = root / "plan.json", root / "expected.json"
+            classify = [sys.executable, "-I", "-B", root / "private-aria2-plan.py", "classify", "--plan", plan_path]
+            remux = [sys.executable, "-I", "-B", root / "private-art-media.py", "remux-arguments",
+                     "--plan", plan_path, "--expected", expected_path]
+            for module in (TRACKS, producer):
+                catalogue = module.build_catalogue(raw, fetch=self.fail)
+                selection = module.choose(catalogue, audio_mode="auto", subtitle_mode="none")
+                plan, expected, _ = module.apply_selection(raw, catalogue, selection, fetch=self.fail)
+                self.assertEqual(plan["arte_selection"]["policy"], module.POLICY)
+                self.assertEqual(expected["policy"], module.POLICY)
+                write_json(plan_path, plan)
+                write_json(expected_path, expected)
+                route = subprocess.run(classify, capture_output=True, timeout=10)
+                options = subprocess.run(remux, capture_output=True, timeout=10)
+                if module is TRACKS:
+                    for result, reason in ((route, b"track filtering is required"), (options, b"Selection policy changed")):
+                        self.assertEqual((result.returncode, result.stdout), (65, b""), result.stderr)
+                        self.assertIn(reason, result.stderr)
+                else:
+                    for result in (route, options):
+                        self.assertEqual((result.returncode, result.stderr), (0, b""))
+                    self.assertEqual(route.stdout, b"transport=native\ntransfer_count=2\n")
+                    self.assertIn(b"language=fra", options.stdout.split(b"\0"))
+            tracks.unlink()
+            for command, reason in ((classify, b"track filtering policy is unavailable"),
+                                    (remux, b"Provenance validator is unavailable")):
+                result = subprocess.run(command, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout), (65, b""), result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn(os.fsencode(directory), result.stderr)
+            write_json(plan_path, {"requested_downloads": [video]})
+            route = subprocess.run(classify, capture_output=True, timeout=10)
+            self.assertEqual((route.returncode, route.stderr), (0, b""))
+            self.assertEqual(route.stdout, b"transport=native\ntransfer_count=1\n")
 
     def test_excluded_tracks_cannot_be_authorized_by_remux_metadata(self) -> None:
         for role in ("description", "audio_description", "audio_comfort"):
@@ -1286,9 +1344,10 @@ qualification_calls=$1/helper-calls
 tracks_path=$2
 python3() {
     printf '%s\0' "$#" "$@" >> "${qualification_calls}"
-    case "$1 $2" in
+    [[ $1 == -I && $2 == -B ]] || return 99
+    case "$3 $4" in
         'tracks check-replay' | 'resource check-native-final') return 0 ;;
-        'tracks subtitle-languages') command python3 -B "$tracks_path" "${@:2}" ;;
+        'tracks subtitle-languages') command python3 "$1" "$2" "$tracks_path" "${@:4}" ;;
         *) return 99 ;;
     esac
 }
@@ -1303,7 +1362,7 @@ prepare_arte_subtitles
             calls.touch(mode=0o600)
             expectation = Path(directory) / "expected"
             expectation.touch(mode=0o600)
-            expectation.write_text(json.dumps({"version": 1, "policy": "ordinary-tracks-v2",
+            expectation.write_text(json.dumps({"version": 1, "policy": TRACKS.POLICY,
                                                 "subtitles": []}), encoding="utf-8")
             result = subprocess.run(["bash", "-s", "--", directory, PROJECT / "private-art-tracks.py"],
                                     input=source + program, env=dict(os.environ, PYTHONIOENCODING="cp037"),
@@ -1312,12 +1371,12 @@ prepare_arte_subtitles
             self.assertEqual(result.stdout, "")
             self.assertEqual(result.stderr, "")
             expected_calls = [
-                ["tracks", "check-replay", "--plan", "plan", "--replay", f"{directory}/metadata/transfer-plan.json",
-                 "--expectation", str(expectation)],
-                ["resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
+                ["-I", "-B", "tracks", "check-replay", "--plan", "plan",
+                 "--replay", f"{directory}/metadata/transfer-plan.json", "--expectation", str(expectation)],
+                ["-I", "-B", "resource", "check-native-final", "--plan", "plan", "--output-dir", f"{directory}/output",
                  "--final-output-dir", f"{directory}/output", "--final-output-identity", "identity",
                  "--mode", "video", "--ownership", "ownership"],
-                ["tracks", "subtitle-languages", "--expected", str(expectation)],
+                ["-I", "-B", "tracks", "subtitle-languages", "--expected", str(expectation)],
             ]
             expected = b"".join(os.fsencode(argument) + b"\0" for call in expected_calls
                                 for argument in [str(len(call)), *call])

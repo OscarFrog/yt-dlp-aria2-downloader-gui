@@ -602,6 +602,10 @@ fi
 '''
         with tempfile.TemporaryDirectory() as work:
             root = Path(work).resolve()
+            # A user import directory must not change the private allocator.
+            shadow = root / 'user-modules'
+            shadow.mkdir()
+            (shadow / 'json.py').write_text("raise ImportError('shadow json fixture')\n", encoding='ascii')
             for suffix in ('', '\u0085'):
                 target = root / ('dossier été Å %' + suffix)
                 target.mkdir(mode=0o700)
@@ -609,11 +613,11 @@ fi
                 expected = b'refused\n' if suffix else os.fsencode(leaf) + b'\n'
                 for locale in ('C', 'C.UTF-8'):
                     with self.subTest(suffix=suffix, locale=locale):
-                        env = dict(os.environ, XDG_RUNTIME_DIR=str(target), LC_ALL=locale)
+                        env = dict(os.environ, XDG_RUNTIME_DIR=str(target), LC_ALL=locale, PYTHONPATH=str(shadow))
                         result = subprocess.run(['bash', '-s', '--', str(PROJECT)], input=actor,
                                                 cwd=root, env=env, capture_output=True, timeout=5)
-                        self.assertTrue(leaf.is_dir())
                         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+                        self.assertTrue(leaf.is_dir())
 
     def test_completion_never_substitutes_another_media_path(self):
         actions = {
@@ -1852,7 +1856,7 @@ class CoordinationTests(unittest.TestCase):
         # the engine's public Python helper interface is otherwise unchanged.
         (self.root / 'helper-wrapper.py').write_text(
             'import os, sys\n'
-            f'os.execv(sys.executable, [sys.executable, "-B", {str(self.root / "helper.py")!r}, '
+            f'os.execv(sys.executable, [sys.executable, "-I", "-B", {str(self.root / "helper.py")!r}, '
             f'{str(HELPER)!r}, *sys.argv[1:]])\n')
         (self.root / 'actor.sh').write_text(ACTOR)
         self.env = dict(os.environ, COORDINATION_FIXTURE=str(self.root),
@@ -1870,7 +1874,7 @@ if [[ $CASE == transfer-plan.json || $CASE == resources.json ]]; then
     mv -- "$COORDINATION_FIXTURE/neighbour" "$PRIVATE_ARIA2_METADATA/$CASE"
 else
     python3() {
-        if [[ $2 != resource-plan || $CASE == close-* ]]; then
+        if [[ $1 != -I || $2 != -B || $3 != "$PRIVATE_ARIA2_HELPER" || $4 != resource-plan || $CASE == close-* ]]; then
             command python3 "$@"
         elif [[ $CASE == output ]]; then
             command python3 "$@" >/dev/full
@@ -2071,7 +2075,7 @@ replace() {
     printf '%s\n' "$PRIVATE_ARIA2_METADATA/$TARGET" >&3
 }
 python3() {
-    if [[ $1 == "$PRIVATE_ARIA2_HELPER" && $2 == build ]]; then
+    if [[ $1 == -I && $2 == -B && $3 == "$PRIVATE_ARIA2_HELPER" && $4 == build ]]; then
         if [[ $PHASE == collision ]]; then replace; fi
         if [[ $PHASE == short ]]; then
             receipt=$(command python3 "$@") || exit 82
@@ -2189,6 +2193,11 @@ RESOURCE_LOCK_ROOT=$PWD/registry
 RESOURCE_LOCK_ROOTS=("$RESOURCE_LOCK_ROOT")
 template_phase=first
 python3() {
+    if [[ $1 != -I || $2 != -B || ($3 != tracks-fixture && $3 != "$PRIVATE_ARIA2_HELPER") ]]; then
+        command python3 "$@"
+        return
+    fi
+    shift 2
     if [[ $1 == tracks-fixture ]]; then
         case $2 in
             verified-summary)
@@ -2240,25 +2249,28 @@ python3() {
         printf '%s\n' "$OUTPUT_DIR/media.ts"
         return 0
     fi
-    command python3 "$@"
+    command python3 -I -B "$@"
 }
 if [[ $CASE == arte-* ]]; then
     PROCESS_SUPERVISOR=supervisor-fixture
     ARTE_TRACKS_HELPER=tracks-fixture
     printf 'source plan\n' >"$PRIVATE_ARIA2_PLAN"
     run_supervised_command() {
-        [[ $9 == tracks-fixture && ${11} == --plan && ${12} == "$PRIVATE_ARIA2_METADATA/plan.json" ]] || exit 86
-        case ${10} in
+        [[ $1 == python3 && $2 == -I && $3 == -B && $4 == supervisor-fixture &&
+           $9 == -- && ${10} == python3 && ${11} == -I && ${12} == -B ]] || exit 86
+        shift 12
+        [[ $1 == tracks-fixture && $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/plan.json" ]] || exit 86
+        case $2 in
             catalogue) ;;
             apply)
-                [[ ${17} == --output && ${18} == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] || exit 87
+                [[ $9 == --output && ${10} == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] || exit 87
                 if [[ $CASE == arte-refused ]]; then
-                    mv -- "$PWD/neighbour" "${18}"
+                    mv -- "$PWD/neighbour" "${10}"
                     printf '%s\nrefused\n' "$YTDLP_BATCH_FILE_TMP" >&3
                     DOWNLOAD_STATUS=65
                     return
                 fi
-                printf 'selected plan\n' >"${18}"
+                printf 'selected plan\n' >"${10}"
                 ;;
             *) exit 88 ;;
         esac
@@ -2931,8 +2943,9 @@ wait_for_download_exit() {
     [[ $1 == 10 ]]
 }
 python3() {
-    printf '%s\n' "$2"
-    [[ $2 != "$fault" ]]
+    [[ $1 == -I && $2 == -B && $3 == fixture ]] || exit 97
+    printf '%s\n' "$4"
+    [[ $4 != "$fault" ]]
 }
 trap cleanup EXIT
 exit "$2"

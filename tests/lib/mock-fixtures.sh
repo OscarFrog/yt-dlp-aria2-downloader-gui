@@ -2203,11 +2203,12 @@ ${before}${anchor}${witness}${after}"
     fi
 fi
 
-if [[ ${MOCK_NETWORK_PERMISSIONS:-0} == 1 &&
-    ${1##*/} == private-aria2-plan.py && ${2:-} == media-local-safe ]]; then
+if [[ ${MOCK_NETWORK_PERMISSIONS:-0} == 1 && $# -ge 4 &&
+    ${3##*/} == private-aria2-plan.py && $4 == media-local-safe ]]; then
+    [[ $1 == -I && $2 == -B ]] || exit 98
     # Run the production classifier with only the selected descriptor's
     # filesystem type simulated. This does not emulate SMB kernel I/O behavior.
-    exec /usr/bin/python3 -I -B - "$@" <<'PY_NETWORK_FILESYSTEM'
+    exec /usr/bin/python3 "$1" "$2" - "${@:3}" <<'PY_NETWORK_FILESYSTEM'
 import importlib.util
 import os
 import sys
@@ -2235,9 +2236,10 @@ module.filesystem_type = network_filesystem_type
 raise SystemExit(module.main())
 PY_NETWORK_FILESYSTEM
 fi
-if [[ -n ${MOCK_NETWORK_PUBLICATION_FAULT:-} &&
-    ${1##*/} == private-aria2-plan.py && ${2:-} == publish-media ]]; then
-    exec /usr/bin/python3 -I -B - "$@" <<'PY_NETWORK_PUBLICATION'
+if [[ -n ${MOCK_NETWORK_PUBLICATION_FAULT:-} && $# -ge 4 &&
+    ${3##*/} == private-aria2-plan.py && $4 == publish-media ]]; then
+    [[ $1 == -I && $2 == -B ]] || exit 98
+    exec /usr/bin/python3 "$1" "$2" - "${@:3}" <<'PY_NETWORK_PUBLICATION'
 import errno
 import hashlib
 import importlib.util

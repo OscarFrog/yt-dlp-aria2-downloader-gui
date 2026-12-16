@@ -72,6 +72,10 @@ mode `0644` and are invoked explicitly with `python3`; they are not public
 commands. The aria2 and timed-process helpers belong to the native package
 payload; the launcher helper is specific to ZIP and Git installations.
 
+The portable desktop entry uses the RPM entry's localized names, keywords,
+categories and startup notification setting. Its stable per-user launcher
+path is a single string in `TryExec` and a quoted command in `Exec`.
+
 The portable launcher manager requires the data root and managed directories to
 be owned by the current user and not writable by group or others, rejects the
 filesystem root, rejects data paths that are not valid UTF-8 desktop-entry
@@ -758,6 +762,12 @@ large cosmetic rewrite of their callers.
 
 ## Transport boundary and Python helper
 
+The engine, GUI, installer and runtime manager launch the project's Python
+helpers in isolated mode (`-I`). This keeps inherited Python import paths,
+the user site and the working directory out of their module search. Script
+dependencies between adjacent helpers use explicit paths. Both interpreter
+invocations in a supervised Python operation need their own flags.
+
 The initial yt-dlp pass resolves formats and filenames but does not download.
 `private-aria2-plan.py` provides the shared storage allocator and these transport commands:
 
@@ -1060,6 +1070,18 @@ the helper never produces it. Shell capture removes trailing newlines before
 parsing classification output; internal blank or unrecognized lines are errors.
 
 ### Track catalogue, selection and assembly
+
+`private-art-tracks.py` owns the selection policy identifier. The transfer
+classifier loads it only for a provider plan requiring this binding. The
+media validator reads it from the same adjacent module used for track roles.
+An obsolete binding requires a new selection. The engine validates the
+explicit YouTube profile before it infers any default track preset.
+
+Discovery and media validation share the language grammar. A primary code
+can also carry both a four-letter script and a two-letter or three-digit
+region. Selection retains both subtags. The muxer and final probe compare
+the primary language only after validation of the whole tag. Extractor
+suffixes such as `-forced` and `-acc` describe roles separately.
 
 For video accepted by the track-selection helper, the GUI starts the ordinary
 supervised engine with private `--track-catalog` and `--track-selection` paths.
@@ -1409,9 +1431,25 @@ Each component has version directories and a `current` activation link.
 Activation preserves installed binaries, including when a failed probe leads
 to downloading an identical verified candidate: identical bytes retain their
 existing inode. Repair may atomically replace a damaged copy whose bytes differ
-from the verified candidate. Older version directories remain available because
-an engine can still hold an attested path after several later activations;
-keeping only `current` and `previous` would not protect those engines.
+from the verified candidate. An engine can retain an attested path across
+several activations in one boot. Activation never removes an older version.
+
+Under the update lock, `ensure` and `update` mark validated active versions
+with a user extended attribute. The receipt binds the machine, boot, root,
+component, version, current link and file identities. Live device and mount
+checks are separate from persistent identity. Only a pair of unchanged links
+and matching receipts from the same earlier boot permits collection. Repair
+or reactivation starts a new observation period. Refresh both receipts before
+removal. Never probe an orphan or collect from a pending recovery.
+
+This assumes cooperative writers on a single local host. Only ext2/3/4,
+XFS, Btrfs and tmpfs are eligible. Without the required identities or extended
+attributes, retain the versions. Preserve both activation targets and every
+unmarked, changed or ambiguous entry. Recheck the lock owner, links, private
+directories and single regular executable before unlinking by directory
+descriptor. Remove only the resulting empty version directory. Neither
+`require`, path queries nor rollback initiate collection.
+
 Updates are serialized with a lock, candidates are downloaded into
 private work areas, authenticated or checksum-verified according to the
 component contract, and validated for exact version and required capabilities
@@ -1568,6 +1606,14 @@ The other persistent paths are:
 | Network publication temporary | Selected destination / `.yt-dlp-publish.*.partial` | Copied media only; exclusive creation, no final name until copy/fsync, preserve ambiguous outcomes |
 
 ## Packaging architecture
+
+The standalone installer authenticates the staged signed application RPM
+against its isolated keyring before configuring RPM Fusion. The persistent
+application key import runs immediately before the signed DNF transaction,
+after media dependencies. An installation failure reports possible persistent
+changes according to the stages attempted, preserving the original status.
+Shared keys, repositories and packages have no exclusive installer ownership.
+Only private staging belongs to the cleanup path.
 
 Fedora 45 x86_64 is the only officially supported platform. The graphical reference is Fedora 45 Workstation on Wayland. The managed runtime assets are `yt-dlp_linux` and `deno-x86_64-unknown-linux-gnu.zip`. The release contains a x86_64 RPM and portable Fedora source ZIP. Application jobs use the pinned Fedora amd64 image manifest, verify Fedora 45 in `/etc/os-release`, check `uname -m` and the RPM architecture, and record the host kernel. CodeQL and GitHub API verification use hosted infrastructure.
 
@@ -2008,7 +2054,7 @@ current happy path is not proof that a compatibility consumer is dead.
 | Historical desktop schemas | Direct FR/EN/bilingual launchers and an older stable-link desktop using the generic icon; not emitted by current installer | RPM install/upgrade migration recognizes exact old schemas; retain so user entries do not mask the system launcher. Modified/custom entries remain preserved |
 | Historical launcher temporaries | Old eight-alphanumeric tokens; current stages/backups use 24 hex characters | Launcher cleanup recognizes both narrow namespaces; interrupted old installations remain possible inputs |
 | Partial launcher installations | Failed/interrupted transactions, including current ones | Optional branches remain `None`; rollback must never reinterpret them as the current directory. Preserve backups when restoration fails |
-| Older runtime versions | Engines retain immutable attested paths while other sessions update `current`/`previous`; still produced | Keep older installed versions and identical inodes. No automatic collection based only on the activation links |
+| Older runtime versions | Engines can retain attested paths after several activations | Keep older versions during the same boot. Collection requires the cross-boot evidence described under managed runtimes |
 | `YTDLP_PROGRESS` | Old single-item progress records; current engine emits V2, fixtures still exercise legacy records | Monitor retains the legacy consumer. Removal requires an explicit interface-compatibility decision, not merely a producer grep |
 | Forked `setsid` topology | Worker wrapper with a distinct direct-child session leader; normal current GUI launch is no-fork | GUI retains the authenticated direct-child leader fallback. It does not accept an arbitrary old numeric PGID |
 | Unmarked aria2 staging | Older layouts or incomplete acquisition; no completed current session intentionally omits its marker | Old residue is reported/preserved, never adopted as deletion authority. There is no supported unmarked-cleanup mode |
