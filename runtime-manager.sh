@@ -1363,6 +1363,18 @@ latest_deno_version() {
     return 0
 }
 
+# The two fixed asset names use only ASCII letters, digits, dots, - and _.
+# Match dots literally. A second entry makes even identical sums ambiguous.
+select_runtime_checksum() {
+    local manifest=$1 asset=$2 output_variable=$3
+    local entry=''
+
+    entry=$(LC_ALL=C grep -I -m 2 -Ex -- \
+        "[[:xdigit:]]{64}[[:blank:]]+\\*?${asset//./[.]}" "${manifest}") || return 1
+    [[ -n ${entry} && ${entry} != *$'\n'* ]] || return 1
+    printf -v "${output_variable}" '%s' "${entry}"
+}
+
 cleanup_ytdlp_bootstrap_work() {
     remove_runtime_temporary gpg || true
     remove_runtime_temporary work || true
@@ -1433,11 +1445,8 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    sums_line=$(grep -E \
-        "^[[:xdigit:]]{64}[[:space:]]+\\*?${YTDLP_ASSET}$" \
-        "${work}/SHA2-256SUMS" || true)
-    if [[ -z ${sums_line} ]]; then
-        error "yt-dlp bootstrap failed: SHA-256 manifest has no entry for ${YTDLP_ASSET}."
+    if ! select_runtime_checksum "${work}/SHA2-256SUMS" "${YTDLP_ASSET}" sums_line; then
+        error 'yt-dlp bootstrap failed: cannot select a unique checksum entry.'
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
@@ -1500,11 +1509,8 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    checksum_line=$(grep -E \
-        "^[[:xdigit:]]{64}[[:space:]]+\\*?${DENO_ASSET}$" \
-        "${work}/${checksum_file}" || true)
-    if [[ -z ${checksum_line} ]]; then
-        error 'Deno bootstrap failed: release checksum entry is missing or malformed.'
+    if ! select_runtime_checksum "${work}/${checksum_file}" "${DENO_ASSET}" checksum_line; then
+        error 'Deno bootstrap failed: cannot select a unique checksum entry.'
         remove_runtime_temporary work || true
         return 1
     fi

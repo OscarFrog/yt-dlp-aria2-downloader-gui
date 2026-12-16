@@ -4807,6 +4807,11 @@ The cache-identity fixture fails only the second version probe of an active
 binary. For each component it requires both probe markers, the injected
 diagnostic, a local rollback, a release lookup for the other component
 alone and an exact final engine receipt.
+The same group exercises both checksum readers with a late read failure
+and duplicate entries. A similar archive name with a different separator
+must fail at Deno checksum selection while the valid yt-dlp update proceeds.
+The update status alone cannot prove refusal. Check the injection log,
+component diagnostics and activation links.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1

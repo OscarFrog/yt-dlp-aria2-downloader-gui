@@ -1415,7 +1415,11 @@ keeping only `current` and `previous` would not protect those engines.
 Updates are serialized with a lock, candidates are downloaded into
 private work areas, authenticated or checksum-verified according to the
 component contract, and validated for exact version and required capabilities
-before activation. Personal curl and yt-dlp configuration and yt-dlp plugins
+before activation. Each checksum lookup requires a successful read and
+exactly one matching SHA-256 entry for the literal asset name. Two entries
+are ambiguous even when their digests agree. The selected line still goes
+through `sha256sum --check` before installation or archive extraction.
+Personal curl and yt-dlp configuration and yt-dlp plugins
 cannot alter these probes or downloads. A managed pair serves every profile.
 The manager indexes option headings once and requires the complete set,
 including fragment failure handling, multiple audio streams and the separate

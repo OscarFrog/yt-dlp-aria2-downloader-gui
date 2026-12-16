@@ -445,6 +445,10 @@ EOF_YTDLP
         dir=${output%/*}; asset=${MOCK_YTDLP_ASSET:?}
         hash=$(sha256sum -- "${dir}/${asset}"); hash=${hash%% *}
         printf '%s *%s\n' "${hash}" "${asset}" >"${output}"
+        if [[ ${MOCK_SUMS_CASE:-} == duplicate ]]; then
+            printf '%s  %s\n' "${hash}" "${asset}" >>"${output}"
+            printf 'yt-dlp\n' >>"${MOCK_SUMS_LOG:?}"
+        fi
         ;;
     SHA2-256SUMS.sig) printf 'mock signature\n' >"${output}" ;;
     *) exit 64 ;;
@@ -467,6 +471,16 @@ EOF_YTDLP
             hash=0000000000000000000000000000000000000000000000000000000000000000
         fi
         printf '%s *%s\n' "${hash}" "${archive}" >"${output}"
+        case ${MOCK_SUMS_CASE:-} in
+            duplicate)
+                printf '%s  %s\n' "${hash}" "${archive}" >>"${output}"
+                printf 'deno\n' >>"${MOCK_SUMS_LOG:?}"
+                ;;
+            near-name)
+                printf '%s *%sXzip\n' "${hash}" "${archive%.zip}" >"${output}"
+                printf 'deno\n' >>"${MOCK_SUMS_LOG:?}"
+                ;;
+        esac
         ;;
     *) exit 64 ;;
     esac
@@ -1773,6 +1787,54 @@ SH_VERSION_READ
         'reactivating Deno replaced immutable runtime bytes'
 }
 
+check_runtime_checksum_selection() {
+    local probe_bin="${TEST_ROOT}/checksum-bin"
+    local scenario data_home root expected
+    mkdir -m 0700 -- "${probe_bin}"
+    cat >"${probe_bin}/grep" <<'EOF_CHECKSUM_READER'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${MOCK_SUMS_CASE:-} == read-error ]]; then
+    case ${!#} in
+        */SHA2-256SUMS) component=yt-dlp ;;
+        *.sha256sum) component=deno ;;
+        *) exec /usr/bin/grep "$@" ;;
+    esac
+    /usr/bin/grep "$@" || exit $?
+    printf '%s\n' "${component}" >>"${MOCK_SUMS_LOG:?}"
+    exit 2
+fi
+exec /usr/bin/grep "$@"
+EOF_CHECKSUM_READER
+    chmod 0755 -- "${probe_bin}/grep"
+    for scenario in read-error duplicate near-name; do
+        data_home="${TEST_ROOT}/sums-${scenario}"
+        make_recovery_fixture "${data_home}"
+        root="${data_home}/yt-dlp-aria2-downloader/runtime"
+        expected=$'yt-dlp\ndeno'
+        if [[ ${scenario} == near-name ]]; then
+            expected=deno
+        fi
+        "${runtime_env[@]}" PATH="${probe_bin}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+            MOCK_SUMS_CASE="${scenario}" MOCK_SUMS_LOG="${data_home}/injected" \
+            YTDLP_ARIA2_YTDLP_CHANNEL=stable "${RUNTIME_MANAGER}" update >"${data_home}/out" 2>"${data_home}/err"
+        assert_file_text_lf "${data_home}/injected" "${expected}" \
+            "${scenario} did not reach the expected manifests" 'cannot check manifest injection'
+        assert_link_target "${root}/deno/current" 2.8.0 "${scenario} changed active Deno"
+        assert_link_target "${root}/deno/previous" 2.7.0 "${scenario} changed previous Deno"
+        assert_file_contains "${data_home}/err" 'Deno bootstrap failed: cannot select a unique checksum entry.' \
+            "${scenario} missed the Deno manifest rejection"
+        if [[ ${scenario} == near-name ]]; then
+            assert_link_target "${root}/yt-dlp/current" 2026.07.04 'unrelated valid manifest was rejected'
+        else
+            assert_link_target "${root}/yt-dlp/current" 2026.06.09 "${scenario} changed active yt-dlp"
+            assert_link_target "${root}/yt-dlp/previous" 2026.03.17 "${scenario} changed previous yt-dlp"
+            assert_file_contains "${data_home}/err" 'yt-dlp bootstrap failed: cannot select a unique checksum entry.' \
+                "${scenario} missed the yt-dlp manifest rejection"
+        fi
+    done
+}
+
 test_cached_runtime_file_identity() {
     local comparison_bin="${TEST_ROOT}/runtime-file-comparison-bin"
     local component='' case_root='' case_data='' component_root=''
@@ -1782,6 +1844,7 @@ test_cached_runtime_file_identity() {
     local runtime_status=0
     local other_release='' expected_yt='' expected_deno='' recovery_root='' first_checks=''
 
+    check_runtime_checksum_selection
     mkdir -m 0700 -- "${comparison_bin}"
     cat >"${comparison_bin}/python3" <<'EOF_RUNTIME_IDENTITY_PROBE'
 #!/usr/bin/env bash
