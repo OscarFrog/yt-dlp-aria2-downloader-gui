@@ -2540,7 +2540,9 @@ The automated suite checks, among other things:
 - Zenity timeout and unexpected-error handling;
 - folder-chooser fallback behavior on Zenity 4;
 - minimum versions, suffixed yt-dlp versions, required capabilities, and
-  behavior under a hostile inherited locale;
+  behavior under a hostile inherited locale. At the direct HTTPS threshold
+  for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata
+  alongside a distribution suffix and a word that only starts with `pre`;
 - aria2 help lines containing short-option aliases and builds that omit the
   optional netrc capability;
 - the portable installer test waits for the stable launcher's marker when GIO is

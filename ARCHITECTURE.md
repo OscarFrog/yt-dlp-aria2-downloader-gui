@@ -304,7 +304,10 @@ to the current single native-audio profile.
    a private mode-`0600` capture file.
 3. Validate the yt-dlp, Deno, aria2c, and `setsid` versions or capabilities used
    by the current option contract, and require FFmpeg, FFprobe, and the other
-   host commands used later in the pipeline.
+   host commands used later in the pipeline. At an equal numeric triplet,
+   an explicit alpha, beta, pre, preview or rc suffix after a hyphen falls
+   below the stable threshold regardless of ASCII case or build metadata.
+   This also governs direct HTTPS eligibility for aria2 with GnuTLS.
 4. Resolve and record the final destination identity, then acquire the stable
    same-user destination lock in shared mode for legacy compatibility. Fine
    filename-family reservations follow metadata planning. A shared media destination need not have private

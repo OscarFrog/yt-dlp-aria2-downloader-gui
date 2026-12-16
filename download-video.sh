@@ -509,7 +509,9 @@ compare_versions() {
     normalize_decimal_component current_minor "${BASH_REMATCH[2]}"
     normalize_decimal_component current_patch "${BASH_REMATCH[3]}"
     current_suffix=${current#"${current_triplet}"}
-    if [[ ${current_suffix} =~ ^-(alpha|beta|pre|preview|rc)([.0-9-]|$) ]]; then
+    # Match the release label in ASCII regardless of nocasematch. A build
+    # suffix can follow a prerelease label without making it stable.
+    if [[ ${current_suffix,,} =~ ^-(alpha|beta|pre|preview|rc)([.0-9+-]|$) ]]; then
         current_is_prerelease=true
     fi
 

@@ -727,6 +727,11 @@ for version, backend, detector, status, expected in (
     ('1.37.0', 'OpenSSL/fixture', 'ordinary', 0, 'true'),
     ('1.38.0', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.38.0-rc.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-RC.1', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-rc+build', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-PreView2', 'GnuTLS/fixture', 'ordinary', 0, 'false'),
+    ('1.38.0-prefix', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
+    ('1.38.0-1.fc45', 'GnuTLS/fixture', 'ordinary', 0, 'true'),
     ('1.37.0', 'GnuTLS/fixture', 'ordinary', 42, None),
     ('1.37.0', 'GnuTLS/fixture', 'unavailable', 0, 'false'),
 ):
