@@ -757,6 +757,38 @@ def validator_child_has_exited(process: subprocess.Popen[bytes]) -> bool:
     return result is not None
 
 
+def validator_process_fields(pid: str) -> list[str] | None:
+    """Retry one transient reap observation without treating it as absence."""
+    message = "unable to inspect desktop-file-validate group"
+    for attempt in (0, 1):
+        try:
+            with open(
+                f"/proc/{pid}/stat", encoding="ascii", errors="surrogateescape", newline=""
+            ) as process_file:
+                raw = process_file.read()
+        except FileNotFoundError:
+            return None
+        except ProcessLookupError as exc:
+            if attempt:
+                raise LauncherError(message) from exc
+            continue
+        # A partial SID can look like a different, valid session. Keep
+        # embedded newlines in comm and require the complete kernel record.
+        if not raw.startswith(f"{pid} (") or not raw.endswith("\n"):
+            raise LauncherError(message)
+        record = raw.rsplit(") ", 1)
+        if len(record) != 2:
+            raise LauncherError(message)
+        fields = record[1].split()
+        if len(fields) < 20 or not fields[19].isdecimal():
+            raise LauncherError(message)
+        if fields[2].isdecimal() and fields[3].isdecimal():
+            return fields
+        if fields[0] not in {"R", "S", "D", "T", "t", "X", "Z", "P", "I"} or fields[1:4] != ["0", "-1", "-1"]:
+            raise LauncherError(message)
+    raise LauncherError(message)
+
+
 def validator_group_has_live_member(group_id: int) -> bool:
     """Observe same-session processes while the unreaped leader anchors PGID."""
 
@@ -764,18 +796,9 @@ def validator_group_has_live_member(group_id: int) -> bool:
         for entry in entries:
             if not entry.name.isdigit():
                 continue
-            try:
-                with open(
-                    f"/proc/{entry.name}/stat", encoding="ascii", errors="replace"
-                ) as process_file:
-                    record = process_file.read().rsplit(") ", 1)
-            except (FileNotFoundError, ProcessLookupError):
+            fields = validator_process_fields(entry.name)
+            if fields is None:
                 continue
-            if len(record) != 2:
-                raise LauncherError("unable to inspect desktop-file-validate group")
-            fields = record[1].split()
-            if len(fields) < 4:
-                raise LauncherError("unable to inspect desktop-file-validate group")
             if (
                 fields[0] not in {"Z", "X"}
                 and fields[2] == str(group_id)

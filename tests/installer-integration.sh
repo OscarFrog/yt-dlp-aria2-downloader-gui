@@ -3080,6 +3080,45 @@ temporary_name = ".desktop-under-test"
 applications_fd = os.open(applications, module.directory_open_flags())
 original_which = module.shutil.which
 original_validator_timeout = module.VALIDATOR_TIMEOUT_SECONDS
+# A truncated session ID must not turn a live member into a foreign process.
+stat_prefix = "314 (name) with\nline) S 1 101 "
+stat_tail = " 0" * 15 + " 42\n"
+live = stat_prefix + "101" + stat_tail
+reaping = "314 (worker) S 0 -1 -1" + stat_tail
+for label, samples, expected_member in (
+    ("member", [live], True),
+    ("foreign", [stat_prefix + "102" + stat_tail], False),
+    ("cut-session", [stat_prefix + "10"], None),
+    ("short", [stat_prefix + "10\n"], None),
+    ("wrong-pid", ["315" + live[3:]], None),
+    ("invalid-start", [live[:-3] + "bad\n"], None),
+    ("reap-member", [reaping, live], True),
+    ("reap-removed", [reaping, FileNotFoundError()], False),
+    ("gone-member", [ProcessLookupError(), live], True),
+    ("gone-removed", [ProcessLookupError(), FileNotFoundError()], False),
+    ("persistent", [reaping, reaping], None),
+    ("persistent-error", [ProcessLookupError(), ProcessLookupError()], None),
+    ("mixed", [reaping, ProcessLookupError()], None),
+    ("mixed-reverse", [ProcessLookupError(), reaping], None),
+    ("malformed", ["314 (worker) S 1 -1 -1" + stat_tail], None),
+):
+    entry = pathlib.Path("/proc/314")
+    replies = [io.StringIO(x) if isinstance(x, str) else x for x in samples]
+    with mock.patch.object(module.os, "scandir", return_value=contextlib.nullcontext([entry])) as census, \
+            mock.patch.object(module, "open", create=True, side_effect=replies) as opened:
+        try:
+            member = module.validator_group_has_live_member(101)
+        except module.LauncherError as error:
+            if expected_member is not None or str(error) != "unable to inspect desktop-file-validate group":
+                raise
+        else:
+            if expected_member is None or member is not expected_member:
+                raise AssertionError(f"unexpected validator census result for {label}: {member}")
+        census.assert_called_once_with("/proc")
+        if ([call.args for call in opened.call_args_list] != [("/proc/314/stat",)] * len(samples)
+                or any(not x.closed for x in replies if isinstance(x, io.StringIO))):
+            raise AssertionError(f"incomplete validator observation or cleanup for {label}")
+
 reaped_events: list[str] = []
 
 

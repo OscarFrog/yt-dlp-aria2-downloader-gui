@@ -767,7 +767,7 @@ enumerate_users() {
 }
 
 usage() {
-    cat >&2 <<EOF
+    cat >&2 <<EOF || :
 Usage:
   ${0##*/} --all-users
   ${0##*/} --all-users-migrate-launcher

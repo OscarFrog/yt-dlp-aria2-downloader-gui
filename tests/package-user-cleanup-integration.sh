@@ -735,6 +735,15 @@ test_unavailable_home() {
     local home="${root}/owned home"
     local missing="${root}/does-not-exist"
     local mode='' expected=''
+    local usage_status=0 usage_stdout=''
+
+    assert_status_split 2 'missing HOME argument with inherited errexit' \
+        env SHELLOPTS=errexit bash "${HELPER}" --user-home
+    assert_text_contains "${ASSERT_STDERR}" '--user-home ABSOLUTE_HOME' 'cleanup usage on stderr'
+    assert_equals '' "${ASSERT_STDOUT}" 'cleanup usage leaves stdout empty'
+    usage_stdout=$(env SHELLOPTS=errexit bash "${HELPER}" --user-home 2>&-) || usage_status=$?
+    assert_equals 2 "${usage_status}" 'closed stderr preserves the cleanup usage status'
+    assert_equals '' "${usage_stdout}" 'closed stderr does not redirect usage to stdout'
 
     assert_status_split 0 'explicit missing HOME' bash "${HELPER}" --user-home "${missing}"
     assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
