@@ -2547,11 +2547,9 @@ default_output_dir() {
 
     if command -v xdg-user-dir >/dev/null 2>&1; then
         for kind in DOWNLOAD VIDEOS; do
-            candidate=$(xdg-user-dir "${kind}" 2>/dev/null && printf '.') || continue
-            [[ ${candidate} == *$'\n.' ]] || continue
-            candidate=${candidate%$'\n.'}
-            if [[ ${candidate} == /* && ${candidate} != *$'\n'* &&
-                ${candidate} != *$'\r'* && -d ${candidate} ]]; then
+            # shellcheck disable=SC2310 # Reject the entire reply and try the next directory.
+            candidate=$(xdg-user-dir "${kind}" 2>/dev/null | read_gui_record) || continue
+            if [[ ${candidate} == /* && ${candidate} != *$'\r'* && -d ${candidate} ]]; then
                 printf '%s\n' "${candidate}"
                 return
             fi

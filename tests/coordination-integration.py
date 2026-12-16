@@ -470,11 +470,9 @@ xdg-user-dir() {
     printf 'request %s\n' "$1" >&3
     case $1 in
         DOWNLOAD)
-            printf '%s\n' "$PWD/download"
-            case $mode in
-                failed) return 37 ;;
-                extra) printf '\n' ;;
-            esac ;;
+            cat -- response || exit 83
+            printf 'emitted %s\n' "$mode" >&3
+            if [[ $mode == failed ]]; then return 37; fi ;;
         VIDEOS) printf '%s\n' "$PWD/videos" ;;
         *) exit 82 ;;
     esac
@@ -486,14 +484,21 @@ printf 'result %s\n' "$selected"
             root = Path(work).resolve()
             for name in ('download', 'download\n', 'videos'):
                 (root / name).mkdir()
-            for mode in ('ok', 'failed', 'extra'):
+            path = os.fsencode(root / 'download')
+            for mode, payload in (('ok', path + b'\n'), ('failed', path + b'\n'),
+                                  ('extra', path + b'\n\n'), ('truncated', path),
+                                  ('nul', path[:-4] + b'\0load\n')):
                 with self.subTest(mode=mode):
+                    (root / 'response').write_bytes(payload)
                     result = subprocess.run(['bash', '-s', '--', mode], input=actor.encode(), cwd=root,
                                             capture_output=True, timeout=5)
-                    calls = b'request DOWNLOAD\n' + (b'' if mode == 'ok' else b'request VIDEOS\n')
+                    calls = b'request DOWNLOAD\nemitted ' + mode.encode('ascii') + b'\n'
+                    if mode != 'ok':
+                        calls += b'request VIDEOS\n'
                     expected = os.fsencode(root / ('download' if mode == 'ok' else 'videos'))
-                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, calls + b'result ' + expected + b'\n')
+                    self.assertEqual(result.stderr, b'')
 
     def test_settings_publication_requires_both_writes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

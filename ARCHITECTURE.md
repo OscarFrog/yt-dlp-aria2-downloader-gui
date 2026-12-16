@@ -191,7 +191,11 @@ claiming post-return immutability.
    video and native audio for every other host. Accept only an exact match
    for one of the two displayed rows. A remembered audio profile stays
    selected; every other saved value, including absent or invalid preferences,
-   selects the compatible video profile for the current URL. Collect the destination,
+   selects the compatible video profile for the current URL. When no saved
+   directory is usable, accept an XDG suggestion only after a successful
+   probe and one complete path record under the same byte limit as the
+   allocator. Try Downloads before Videos, then the home defaults.
+   Collect the destination,
    then persist only the destination and selected compatible profile; never
    persist the URL.
 3. Create a private temporary session containing a mode-`0600` URL file, live

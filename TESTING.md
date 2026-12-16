@@ -2828,8 +2828,9 @@ The automated suite checks, among other things:
   Exercise GUI configuration and state aliases with a trailing LF and a
   valid sibling. Verify the HOME fallback and the same control-character
   policy for private GUI roots under C and C.UTF-8, leaving LC_ALL intact.
-  A failed or multiline XDG probe must not select a directory even when
-  its first line names an existing one. Check the YouTube menu under C,
+  A failed, NUL-containing, truncated or multiline XDG reply must never
+  preselect an existing sibling. Require the exact probe sequence and the
+  fallback directory after each refusal. Check the YouTube menu under C,
   C.UTF-8 and Turkish UTF-8 when available. Require ASCII host matching
   and preserve the dialog locale, including for Unicode lookalikes.
   With `nocasematch` enabled, accept only the two displayed profile labels.
