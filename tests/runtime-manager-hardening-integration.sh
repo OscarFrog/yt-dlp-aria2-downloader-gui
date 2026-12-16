@@ -783,14 +783,15 @@ test_bounded_runtime_probes() {
     ((scan_status == 0)) || return 2
     [[ ${probe_entry} == directory ]] || test_error 'Cannot inspect the runtime probe capture directory.'
 
+    # Use valid directory names so admission reaches each malformed reply.
     # A successful probe can still return invalid data below the capture cap.
     # Its diagnostic must obey the smaller display bound while failing closed.
     current_ytdlp_target=$(readlink -- "${ytdlp_root}/current")
     printf -v oversized_version '%32768s' 'oversized-invalid-version'
-    make_ytdlp "${ytdlp_root}/oversized-version/${YTDLP_ASSET}" \
+    make_ytdlp "${ytdlp_root}/2026.01.23/${YTDLP_ASSET}" \
         "invalid-version-${oversized_version}"
     rm -f -- "${ytdlp_root}/current"
-    ln -s oversized-version "${ytdlp_root}/current"
+    ln -s 2026.01.23 "${ytdlp_root}/current"
     status=0
     MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
         "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
@@ -842,9 +843,9 @@ test_bounded_runtime_probes() {
         'bounded Deno failure diagnostic'
     assert_runtime_diagnostic_size "${diagnostic_file}" 'Deno failure diagnostic'
 
-    make_deno "${deno_root}/suffix-version/deno" '2.9.5+metadata'
+    make_deno "${deno_root}/2.9.4/deno" '2.9.4+metadata'
     rm -f -- "${deno_root}/current"
-    ln -s suffix-version "${deno_root}/current"
+    ln -s 2.9.4 "${deno_root}/current"
     status=0
     diagnostic=$(
         MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" \
@@ -1347,7 +1348,7 @@ test_runtime_link_exact_targets() {
 
 test_rollback_candidate_admission() {
     local component scenario data_home root asset current previous candidate
-    local status marker before after
+    local status marker before after valid_previous
 
     for component in yt-dlp deno; do
         if [[ ${component} == yt-dlp ]]; then
@@ -1359,7 +1360,9 @@ test_rollback_candidate_admission() {
             current=2.8.0
             previous=2.7.0
         fi
-        for scenario in file-symlink directory-symlink directory fifo wrong-version; do
+        valid_previous=${previous}
+        for scenario in file-symlink directory-symlink directory fifo wrong-version invalid-name; do
+            previous=${valid_previous}
             data_home="${TEST_ROOT}/rollback-admission-${component}-${scenario}"
             make_recovery_fixture "${data_home}"
             root="${data_home}/yt-dlp-aria2-downloader/runtime/${component}"
@@ -1390,6 +1393,27 @@ test_rollback_candidate_admission() {
                     mkfifo -- "${candidate}"
                     chmod 0700 "${candidate}"
                     ;;
+                invalid-name)
+                    # A direct executable in an impossible version directory
+                    # must not even be probed through current or previous.
+                    previous="${valid_previous}.invalid"
+                    candidate="${root}/${previous}/${asset}"
+                    mkdir -- "${root}/${previous}"
+                    printf '#!/usr/bin/env bash\nprintf "executed\\n" >%q\n' "${marker}" >"${candidate}"
+                    chmod 0755 "${candidate}"
+                    "${candidate}" --version
+                    assert_file_text_lf "${marker}" executed 'wrong probe marker' 'cannot read probe marker'
+                    rm -- "${marker}"
+                    ln -sfn -- "${previous}" "${root}/current"
+                    status=0
+                    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
+                        "${RUNTIME_MANAGER}" require >/dev/null 2>&1 || status=$?
+                    assert_equals 69 "${status}" "${component} invalid active version name"
+                    assert_link_target "${root}/current" "${previous}" 'offline admission changed current'
+                    [[ ! -e ${marker} ]] || fail "${component} probed an invalid active version name"
+                    ln -sfn -- "${current}" "${root}/current"
+                    ln -sfn -- "${previous}" "${root}/previous"
+                    ;;
                 wrong-version)
                     if [[ ${component} == yt-dlp ]]; then
                         make_ytdlp "${candidate}" "${current}"
@@ -1404,7 +1428,7 @@ test_rollback_candidate_admission() {
                 XDG_DATA_HOME="${data_home}" \
                 "${RUNTIME_MANAGER}" rollback "${component}" >/dev/null 2>&1 || status=$?
             assert_equals 1 "${status}" "${component} ${scenario} rollback admission"
-            [[ ! -e ${marker} ]] || fail "${component} executed an indirect rollback candidate"
+            [[ ! -e ${marker} ]] || fail "${component} executed a rejected ${scenario} rollback candidate"
             assert_link_target "${root}/current" "${current}" 'rejected rollback changed current'
             assert_link_target "${root}/previous" "${previous}" 'rejected rollback changed previous'
             after=$(stat -c '%d:%i:%s:%Y' -- "${root}/${current}/${asset}")
@@ -1427,7 +1451,7 @@ test_rollback_candidate_admission() {
             }
             MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                 "${RUNTIME_MANAGER}" require
-            [[ ! -e ${marker} ]] || fail 'automatic recovery executed an indirect previous runtime'
+            [[ ! -e ${marker} ]] || fail "${component} recovery executed a rejected ${scenario} previous runtime"
         done
     done
 }
@@ -1487,6 +1511,18 @@ test_structurally_missing_active_recovery() {
                 MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
                     "${RUNTIME_MANAGER}" prepare require >/dev/null
                 assert_activation_journal_cleared "${root}" 'structural recovery left an activation journal'
+                if [[ ${scenario} == absent-link && ${previous_state} == valid ]]; then
+                    assert_link_target "${root}/previous" "${previous}" 'recovery lost the previous version'
+                    MOCK_NETWORK_FORBIDDEN=1 "${runtime_env[@]}" XDG_DATA_HOME="${data_home}" \
+                        "${RUNTIME_MANAGER}" rollback "${component}" >"${data_home}/output" 2>"${data_home}/report"
+                    [[ -f ${data_home}/output && ! -s ${data_home}/output ]] \
+                        || fail 'idempotent rollback must leave stdout empty'
+                    assert_file_text_lf "${data_home}/report" "${component} rollback target is active: ${previous}." \
+                        'rollback claimed a version switch' 'cannot read rollback result'
+                    assert_link_target "${root}/current" "${previous}" 'idempotent rollback changed current'
+                    assert_link_target "${root}/previous" "${previous}" 'idempotent rollback changed previous'
+                    assert_activation_journal_cleared "${root}" 'idempotent rollback left a journal'
+                fi
                 after=$(sha256sum -- "${root}/${previous}/${asset}")
                 assert_equals "${before}" "${after}" 'structural recovery changed the previous executable'
             done

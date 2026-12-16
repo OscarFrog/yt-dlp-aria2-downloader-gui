@@ -1431,12 +1431,16 @@ immutable paths and versions; engine attestations reuse that exact result
 instead of probing the executables again or resolving the mutable activation
 links a second time. Activation uses a journal so interrupted link changes can
 be recovered; a validated previous version remains available for rollback.
-Rollback uses the same structural and exact-version admission as installed
-version reuse, before executing a candidate. A structurally absent active link,
+Active and rollback candidates share installed-version admission. Before any
+probe, require a direct regular executable under a real version directory
+named for a stable or nightly yt-dlp release or a stable Deno triple. Then
+require the reported version to equal that name. A structurally absent active link,
 directory or executable still permits local recovery from a valid previous
 runtime before bootstrap. The three-field activation journal remains compatible:
 when the old target directory is gone, activation/recovery retain a real earlier
 previous target or remove only its unusable pointer, never publish a dangling link.
+If recovery retains the same target for both links, a verified rollback is
+idempotent. Its message describes the active version even when no switch occurs.
 Journal records split at the first `=` to preserve an exact target name.
 The historical `old=-` and `previous=-` still mean an absent link. Only a
 literal dash in an existing link uses `old-literal=-` or `previous-literal=-`.

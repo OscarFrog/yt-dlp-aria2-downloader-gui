@@ -4798,6 +4798,11 @@ recovery matrices without imposing one serial deadline on all independent
 fixtures. The runner-manifest and phase-coverage controls require their union to
 execute every original phase exactly once. This retains stateful transaction
 stress without multiplying ten internal cycles by ten complete-suite wrappers.
+For both components, rollback admission first proves that a direct probe
+can write its marker. An invalid version directory name must prevent that
+probe through the active link, explicit rollback and automatic recovery.
+Recovery with a missing active link also checks the report and both links
+when the verified rollback target is already active.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1

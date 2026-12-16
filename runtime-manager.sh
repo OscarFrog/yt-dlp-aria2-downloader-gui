@@ -882,6 +882,11 @@ is_valid_ytdlp_version() {
     [[ ${1:-} =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}([.][0-9]{6})?$ ]]
 }
 
+is_valid_deno_version() {
+    local LC_ALL=C
+    [[ ${1:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
 # Status 0 means older, 1 means equal or newer, and 2 means indeterminate.
 version_is_older() {
     local candidate=$1
@@ -1350,8 +1355,7 @@ latest_deno_version() {
         return 1
     fi
     resolved_version=${effective_url#"${expected_prefix}"}
-    local LC_ALL=C
-    if [[ ! ${resolved_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! is_valid_deno_version "${resolved_version}"; then
         error 'Deno latest-release lookup returned an invalid stable tag URL.'
         return 1
     fi
@@ -1474,7 +1478,7 @@ bootstrap_deno_version() {
     local checksum_line=''
     local base_url=''
 
-    [[ ${version} =~ ^[0123456789]+\.[0123456789]+\.[0123456789]+$ ]] || return 1
+    is_valid_deno_version "${version}" || return 1
     if reuse_installed_deno_version "${version}"; then
         return 0
     fi
@@ -1592,11 +1596,13 @@ validate_installed_runtime() {
     case ${component} in
         yt-dlp)
             [[ ${candidate} == "${YTDLP_ROOT}/${expected_version}/${YTDLP_ASSET}" ]] || return 1
+            is_valid_ytdlp_version "${expected_version}" || return 1
             validate_ytdlp "${candidate}" || return 1
             [[ ${VALIDATED_YTDLP_VERSION} == "${expected_version}" ]] || return 1
             ;;
         deno)
             [[ ${candidate} == "${DENO_ROOT}/${expected_version}/deno" ]] || return 1
+            is_valid_deno_version "${expected_version}" || return 1
             validate_deno "${candidate}" || return 1
             [[ ${VALIDATED_DENO_VERSION} == "${expected_version}" ]] || return 1
             ;;
@@ -1662,7 +1668,8 @@ rollback_component() {
         error "unable to activate a verified previous ${component} runtime."
         return 1
     }
-    runtime_stderr "Rolled back ${component} to ${previous_target}."
+    # Recovery can leave current and previous pointing to the same version.
+    runtime_stderr "${component} rollback target is active: ${previous_target}."
     return 0
 }
 
