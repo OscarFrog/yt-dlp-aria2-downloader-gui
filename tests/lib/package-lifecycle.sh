@@ -284,7 +284,9 @@ extractor-args extractor-retries fixup format fragment-retries ignore-config js-
 list-impersonate-targets load-info-json merge-output-format no-clean-info-json no-overwrites
 no-playlist no-plugin-dirs no-post-overwrites no-update newline output parse-metadata print
 print-to-file progress progress-delta progress-template remux-video retries retry-sleep
-skip-download socket-timeout'''.split()
+skip-download socket-timeout abort-on-unavailable-fragments audio-multistreams write-subs
+no-write-subs no-write-auto-subs keep-fragments sub-format sub-langs convert-subs
+postprocessor-args no-embed-metadata no-embed-subs keep-video'''.split()
     require(os.uname().machine == 'x86_64', 'installed helpers require native x86_64')
     executable(yt_dir / 'yt-dlp_linux', f'#!{sys.executable}\n' + f'''import sys
 args = sys.argv[1:]

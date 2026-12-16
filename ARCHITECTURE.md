@@ -1416,7 +1416,11 @@ Updates are serialized with a lock, candidates are downloaded into
 private work areas, authenticated or checksum-verified according to the
 component contract, and validated for exact version and required capabilities
 before activation. Personal curl and yt-dlp configuration and yt-dlp plugins
-cannot alter these probes or downloads. The final validation captures both
+cannot alter these probes or downloads. A managed pair serves every profile.
+The manager indexes option headings once and requires the complete set,
+including fragment failure handling, multiple audio streams and the separate
+subtitle stage. Descriptive mentions and longer option names do not count.
+The final validation captures both
 immutable paths and versions; engine attestations reuse that exact result
 instead of probing the executables again or resolving the mutable activation
 links a second time. Activation uses a journal so interrupted link changes can

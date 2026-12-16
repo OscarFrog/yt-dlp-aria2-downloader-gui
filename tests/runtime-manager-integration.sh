@@ -67,6 +67,10 @@ case \${operation} in
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--help' >>"\${MOCK_RUNTIME_PROBE_LOG}"
     printf '%s\\n' \\
+        '--abort-on-unavailable-fragments' '--audio-multistreams' '--write-subs' \\
+        '--no-write-subs' '--no-write-auto-subs' '--keep-fragments' \\
+        '--sub-format' '--sub-langs' '--convert-subs' '--postprocessor-args' \\
+        '--no-embed-metadata' '--no-embed-subs' '--keep-video' \\
         '--audio-format FORMAT' \\
         '--audio-quality QUALITY' \\
         '--batch-file FILE' \\

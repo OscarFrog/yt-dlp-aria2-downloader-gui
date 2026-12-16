@@ -920,10 +920,12 @@ version_is_older() {
 }
 
 validate_ytdlp() {
+    local LC_ALL=C
     local candidate=$1
     local help=''
     local impersonation=''
-    local option
+    local option line
+    local -A available=()
     local version_output=''
 
     VALIDATED_YTDLP_VERSION=''
@@ -952,9 +954,16 @@ validate_ytdlp() {
         return 1
     fi
 
-    # This is the complete option contract used by download-video.sh. Managed
-    # runtimes are attested only after this profile succeeds, so the engine does
-    # not need to start the same executable a second time merely to inspect it.
+    # Index option headings once. Descriptions, prefixes and case variants
+    # cannot supply a missing switch. Keep the first missing option in order.
+    while IFS= read -r line; do
+        if [[ ${line} == *--* && ${line} =~ ^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
+            available[${BASH_REMATCH[2]}]=1
+        fi
+    done <<<"${help}" || return 1
+
+    # A managed pair is shared by every profile. Include the fragment
+    # refusal and private subtitle stages without a second executable probe.
     for option in \
         --batch-file \
         --break-match-filters \
@@ -997,10 +1006,21 @@ validate_ytdlp() {
         --retries \
         --retry-sleep \
         --skip-download \
-        --socket-timeout; do
-        if ! grep -Eq -- \
-            "^[[:space:]]*(-[^,[:space:]]+,[[:space:]]+)?${option}([=[:space:]]|$)" \
-            <<<"${help}"; then
+        --socket-timeout \
+        --abort-on-unavailable-fragments \
+        --audio-multistreams \
+        --write-subs \
+        --no-write-subs \
+        --no-write-auto-subs \
+        --keep-fragments \
+        --sub-format \
+        --sub-langs \
+        --convert-subs \
+        --postprocessor-args \
+        --no-embed-metadata \
+        --no-embed-subs \
+        --keep-video; do
+        if [[ -z ${available[${option}]+present} ]]; then
             error "yt-dlp runtime validation failed: required option is absent: ${option}"
             return 1
         fi

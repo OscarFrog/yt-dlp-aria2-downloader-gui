@@ -2936,7 +2936,9 @@ The automated suite checks, among other things:
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
   executable-version binding to the resolved yt-dlp and Deno release tags,
-  bounded runtime-probe output and invalid-version diagnostics, rejection of
+  bounded runtime-probe output and invalid-version diagnostics, refusal of
+  each missing fragment or private media switch with status 69, the exact
+  diagnostic and no attestation despite misleading help text, rejection of
   malformed timeout settings before external operations, same-repository
   release redirects,
   single-member non-symlink Deno archive extraction, immutable attested paths

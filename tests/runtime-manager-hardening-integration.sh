@@ -152,6 +152,17 @@ case \${operation} in
     if [[ \${MOCK_YTDLP_OMIT_AUDIO_QUALITY:-0} != 1 ]]; then
         printf '%s\\n' '--audio-quality QUALITY'
     fi
+    for option in \\
+        --abort-on-unavailable-fragments --audio-multistreams --write-subs \\
+        --no-write-subs --no-write-auto-subs --keep-fragments \\
+        --sub-format --sub-langs --convert-subs --postprocessor-args \\
+        --no-embed-metadata --no-embed-subs --keep-video; do
+        if [[ \${MOCK_YTDLP_OMIT_OPTION:-} == "\${option}" ]]; then
+            printf '%s\\n' "mentions \${option}" "\${option}-extension" "\${option^^}"
+        else
+            printf '%s\\n' "\${option}"
+        fi
+    done
     ;;
 --list-impersonate-targets) printf '%s\\n' 'Chrome-140 Linux curl_cffi' ;;
 *) exit 64 ;;
@@ -378,6 +389,10 @@ fi
 case \${operation} in
 --version) printf '%s\\n' '${candidate_version}' ;;
 --help) printf '%s\\n' \\
+    '--abort-on-unavailable-fragments' '--audio-multistreams' '--write-subs' \\
+    '--no-write-subs' '--no-write-auto-subs' '--keep-fragments' \\
+    '--sub-format' '--sub-langs' '--convert-subs' '--postprocessor-args' \\
+    '--no-embed-metadata' '--no-embed-subs' '--keep-video' \\
     '--audio-format FORMAT' \\
     '--audio-quality QUALITY' \\
     '--batch-file FILE' \\
@@ -739,6 +754,8 @@ assert_runtime_diagnostic_size() {
 
 test_bounded_runtime_probes() {
     local current_ytdlp_target=''
+    local omitted_option
+    local attestation="${TEST_ROOT}/probe-attestation"
     local diagnostic=''
     local diagnostic_file="${TEST_ROOT}/probe-diagnostic.log"
     local oversized_version=''
@@ -797,6 +814,23 @@ test_bounded_runtime_probes() {
         || fail "incomplete managed yt-dlp capability set returned ${status}, expected 69"
     grep -Fq 'required option is absent: --audio-quality' <<<"${diagnostic}" \
         || fail 'managed yt-dlp capability contract omitted --audio-quality'
+
+    # A description, a longer option or different case cannot supply the switch.
+    for omitted_option in \
+        --abort-on-unavailable-fragments --audio-multistreams --write-subs \
+        --no-write-subs --no-write-auto-subs --keep-fragments \
+        --sub-format --sub-langs --convert-subs --postprocessor-args \
+        --no-embed-metadata --no-embed-subs --keep-video; do
+        status=0
+        MOCK_YTDLP_OMIT_OPTION="${omitted_option}" MOCK_NETWORK_FORBIDDEN=1 \
+            "${runtime_env[@]}" "${RUNTIME_MANAGER}" prepare require \
+            >"${attestation}" 2>"${diagnostic_file}" || status=$?
+        [[ ${status} == 69 ]] \
+            || fail "managed runtime without ${omitted_option} returned ${status}, expected 69"
+        grep -Fx -- "Error: yt-dlp runtime validation failed: required option is absent: ${omitted_option}" \
+            "${diagnostic_file}" >/dev/null || fail "missing diagnostic for ${omitted_option}"
+        cmp -s -- /dev/null "${attestation}" || fail "unexpected attestation without ${omitted_option}"
+    done
 
     status=0
     MOCK_DENO_PROBE_FAILURE=1 MOCK_NETWORK_FORBIDDEN=1 \
