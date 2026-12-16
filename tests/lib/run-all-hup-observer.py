@@ -44,6 +44,15 @@ _run_all_hup_trace() {
             ;;
         startup | startup_closed)
             [[ ${child_pid:-} == "${_RUN_ALL_HUP_WATCHED}" ]] || return 0
+            target=${child_pid}
+            ;;
+        trap)
+            # HUP can exit the runner between clearing the startup flag and
+            # tracing that change. Bind the flag sampled here to this slot.
+            if [[ ${TEST_RUNNER_STARTING_CHILD:-} == false &&
+                ${child_pid:-} == "${_RUN_ALL_HUP_WATCHED}" ]]; then
+                target=${child_pid}
+            fi
             ;;
         wait | waited) [[ ${target} == "${_RUN_ALL_HUP_WATCHED}" ]] || return 0 ;;
         poll) ((_RUN_ALL_HUP_WATCHED > 0)) || return 0 ;;
@@ -286,24 +295,29 @@ class HupObserver:
     def complete(self) -> bool:
         events = self.trace()
         names = {item["event"] for item in events}
-        if (self.errors or names.intersection({"clock_unavailable", "critical_limit"})
-                or not {"startup", "startup_closed"}.issubset(names)):
+        if self.errors or self.supervisor <= 0 or names.intersection({"clock_unavailable", "critical_limit"}):
             return False
-        registered, signaled = set(), set()
-        trapped = guarded = waited = False
+        registered = started = closed = False
+        trapped = guarded = signaled = waited = False
         for item in events:
             event, target = item["event"], item["target"]
-            if event == "child" and target == self.supervisor and target > 0:
-                registered.add(target)
+            if event == "child" and target == self.supervisor:
+                registered = True
+            elif event == "startup" and registered and target == self.supervisor and item["starting"]:
+                started = True
+            elif event == "startup_closed" and started and target == self.supervisor and not item["starting"]:
+                closed = True
             elif event == "trap" and item["signal"] == "HUP":
-                trapped = True
+                if started and target == self.supervisor and not item["starting"]:
+                    closed = True
+                trapped = closed and not item["starting"]
             elif event == "guard" and trapped and item["signal"] == "HUP":
                 guarded = True
-            elif event == "transmit" and guarded and item["signal"] == "HUP" and -target in registered:
+            elif event == "transmit" and guarded and item["signal"] == "HUP" and target == -self.supervisor:
                 # The marked command is already in a dedicated session. A
                 # signal to its supervisor alone cannot establish group delivery.
-                signaled.add(-target)
-            elif event == "waited" and target in signaled:
+                signaled = True
+            elif event == "waited" and signaled and target == self.supervisor:
                 waited = True
             elif event == "cleanup" and waited:
                 return True
@@ -332,10 +346,11 @@ def check_contract(project: Path, test_root: Path) -> None:
     observer.pid = os.getpid()
     observer.supervisor = 51
     uptime = (observer.uptime_origin_ms + 10) / 1000
-    phases = (("child", "none", 51, 0), ("startup", "none", 0, 0), ("startup_closed", "none", 0, 0),
+    phases = (("child", "none", 51, 0), ("startup", "none", 51, 0), ("startup_closed", "none", 51, 0),
               ("trap", "HUP", 0, 0), ("guard", "HUP", 0, 0), ("transmit", "HUP", -51, 0),
               ("waited", "none", 51, 129), ("cleanup", "none", 0, 0))
-    lines = [f"{event} {uptime:.2f} {observer.pid} false none {number} {target} {status}\n"
+    lines = [f"{event} {uptime:.2f} {observer.pid} {'true' if event in ('child', 'startup') else 'false'} "
+             f"none {number} {target} {status}\n"
              for event, number, target, status in phases]
     valid = "".join(lines)
     observer.trace_path.write_text(valid, encoding="ascii")
@@ -358,7 +373,14 @@ def check_contract(project: Path, test_root: Path) -> None:
     if observer.complete() or observer.errors != ["unconfirmed_supervisor", "trace_unavailable"]:
         raise AssertionError("HUP diagnostic lost the first observation fault")
     observer.errors = []
-    for incomplete in (valid.replace(" HUP ", " none "), valid.replace(" HUP -51 ", " HUP 0 "),
+    interrupted = "".join([*lines[:2], lines[3].replace(" HUP 0 ", " HUP 51 "), *lines[4:]])
+    observer.trace_path.write_text(interrupted, encoding="ascii")
+    if not observer.complete():
+        raise AssertionError("HUP lost the marked child's closed startup state at trap entry")
+    for incomplete in (interrupted.replace(" HUP 51 ", " HUP 52 "), interrupted.replace(" HUP 51 ", " HUP 0 "),
+                       interrupted.replace("false none HUP 51", "true none HUP 51"),
+                       interrupted.replace(lines[1], ""), valid.replace(lines[2], ""),
+                       valid.replace(" HUP ", " none "), valid.replace(" HUP -51 ", " HUP 0 "),
                        valid.replace(" HUP -51 ", " HUP -52 "), valid.replace(" none 51 129", " none 52 129"),
                        "".join([*lines[:3], lines[4], lines[3], *lines[5:]])):
         observer.trace_path.write_text(incomplete, encoding="ascii")

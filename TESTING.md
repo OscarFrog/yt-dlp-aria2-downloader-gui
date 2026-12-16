@@ -1809,8 +1809,12 @@ recording its child so earlier tasks cannot exhaust the event budget. Require
 HUP transmission to the already established group and a wait for its leader,
 the direct supervisor of the marked command. A signal to that PID alone or a
 complete sequence for another active slot must fail. Direct signalling during
-early startup remains a separate contract. Preserve an earlier identity fault
-when the trace is also unavailable. Relative monotonic observations distinguish startup,
+early startup remains a separate contract. If HUP interrupts the runner after
+the startup flag is cleared but before the next trace write, require the
+same supervisor's observed startup and the cleared flag at trap entry.
+Reject a missing or different supervisor, an active flag or a missing startup.
+Preserve an earlier identity fault when the trace is also unavailable.
+Relative monotonic observations distinguish startup,
 deferred-signal replay, signal-guard entry, authenticated transmission and wait
 completion without exporting arguments or environment values. Missing or
 inaccessible observations remain explicit. These diagnostics do not replace
