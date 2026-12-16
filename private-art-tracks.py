@@ -46,6 +46,7 @@ MAX_NETWORK = 32 * 1024 * 1024
 MAX_TRACKS = 32
 KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,95}$")
 FORMAT_RE = re.compile(r"^[\w.:-]{1,128}$")
+NATIVE_MEDIA_FLAGS = ("--audio-multistreams", "--no-write-auto-subs", "--no-write-subs", "--no-embed-subs")
 WEBVTT_HEADER = re.compile(r"WEBVTT(?:[ \t][^\r\n]*)?(?=[\r\n]|\Z)")
 WEBVTT_PROOF_PREFIX = "webvtt-v1:"
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)(?:,|$)')
@@ -1372,11 +1373,10 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     # mergeall reverses the sorted format order in yt-dlp. Exact discovered
     # identifiers preserve the selected audio order, which the media validator
     # binds to stream order. FORMAT_RE excludes every selector metacharacter.
-    args = ["--format", result["format_id"], "--audio-multistreams", "--no-write-auto-subs"]
     # Native subtitles are acquired and verified in a separate private stage
     # under the same engine supervision. The media pass must never redownload
     # or convert them through yt-dlp's unchecked FFmpeg subtitle processor.
-    args += ["--no-write-subs", "--no-embed-subs"]
+    args = ["--format", result["format_id"], *NATIVE_MEDIA_FLAGS]
     return result, expected, {"version": 1, "argv": args}
 
 
@@ -1644,6 +1644,7 @@ def create_parser() -> argparse.ArgumentParser:
     verified = commands.add_parser("verified-summary")
     verified.add_argument("--plan", required=True)
     verified.add_argument("--expectation", required=True)
+    verified.add_argument("--options")
     return parser
 
 
@@ -1663,6 +1664,27 @@ def diagnostic_output():
                 yield
     else:
         yield
+
+
+def emit_native_options(options: dict, plan: dict | None = None) -> None:
+    """Write only the media pass, bound to verified component order when supplied."""
+    argv = options.get("argv")
+    if not has_schema_version(options, 1) or not isinstance(argv, list) or len(argv) != 2 + len(NATIVE_MEDIA_FLAGS):
+        raise ArteError("Native transfer options are invalid")
+    if argv[0] != "--format" or not isinstance(argv[1], str):
+        raise ArteError("Native format options are invalid")
+    identifiers = argv[1].split("+")
+    if not 2 <= len(identifiers) <= 16 or any(not FORMAT_RE.fullmatch(item) for item in identifiers):
+        raise ArteError("Native format options are invalid")
+    if tuple(argv[2:]) != NATIVE_MEDIA_FLAGS:
+        raise ArteError("Native subtitle options are invalid")
+    if plan is not None and (argv[1] != plan["format_id"]
+                             or identifiers != [item["format_id"] for item in plan["requested_formats"]]):
+        raise ArteError("Native format options differ from the selected tracks")
+    # Validate the whole array before exposing any prefix to Bash.
+    payload = b"".join(text_value(argument, limit=8192).encode("utf-8") + b"\0" for argument in argv)
+    if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
+        raise OSError(errno.EIO, "Incomplete native arguments")
 
 
 def main() -> int:
@@ -1718,26 +1740,7 @@ def run_cli() -> int:
             if sys.stdout is None or os.write(sys.stdout.fileno(), record) != len(record):
                 raise OSError(errno.EIO, "Incomplete subtitle language record")
         elif args.command == "options":
-            options = read_json(args.options)
-            argv = options.get("argv")
-            if not has_schema_version(options, 1) or not isinstance(argv, list) or not 4 <= len(argv) <= 16:
-                raise ArteError("Native transfer options are invalid")
-            if (argv[0] != "--format" or not isinstance(argv[1], str)
-                    or not 2 <= len(argv[1].split("+")) <= 16
-                    or any(not FORMAT_RE.fullmatch(item) for item in argv[1].split("+"))
-                    or argv[2:4] != ["--audio-multistreams", "--no-write-auto-subs"]):
-                raise ArteError("Native format options are invalid")
-            remaining = argv[4:]
-            if remaining != ["--no-write-subs", "--no-embed-subs"]:
-                if (len(remaining) != 6 or remaining[:5] != ["--write-subs", "--embed-subs", "--convert-subs", "srt", "--sub-langs"]
-                        or not isinstance(remaining[5], str) or not 1 <= len(remaining[5].split(",")) <= MAX_TRACKS
-                        or any(not KEY_RE.fullmatch(item) for item in remaining[5].split(","))):
-                    raise ArteError("Native subtitle options are invalid")
-            # Validate the whole array before exposing any prefix to Bash.
-            # Report a failed handoff here, before interpreter shutdown.
-            payload = b"".join(text_value(argument, limit=8192).encode("utf-8") + b"\0" for argument in argv)
-            if sys.stdout is None or os.write(sys.stdout.fileno(), payload) != len(payload):
-                raise OSError(errno.EIO, "Incomplete native arguments")
+            emit_native_options(read_json(args.options))
         elif args.command == "summary":
             catalogue, selection = read_json(args.catalogue), read_json(args.selection)
             validate_selection(catalogue, selection)
@@ -1749,14 +1752,18 @@ def run_cli() -> int:
         elif args.command == "verified-summary":
             plan, expected = read_json(args.plan), read_json(args.expectation)
             validate_plan_provenance(plan, expected)
-            print("MKV selected: one video; " + str(len(expected["audio"])) + " audio(s); " + str(len(expected["subtitles"])) + " subtitle(s)")
+            summary = sys.stderr if args.options is not None else sys.stdout
+            print("MKV selected: one video; " + str(len(expected["audio"])) + " audio(s); "
+                  + str(len(expected["subtitles"])) + " subtitle(s)", file=summary)
             for kind in ("audio", "subtitles"):
                 for item in expected[kind]:
-                    print(text_value(item["title"], limit=256))
+                    print(text_value(item["title"], limit=256), file=summary)
             for message in plan["arte_selection"]["selection"]["messages"]:
                 if message not in MESSAGE_TEXT:
                     raise ArteError("Selection messages are invalid")
-                print(MESSAGE_TEXT[message])
+                print(MESSAGE_TEXT[message], file=summary)
+            if args.options is not None:
+                emit_native_options(read_json(args.options), plan)
         return 0
     except ArteError as error:
         with suppress(OSError):

@@ -2859,6 +2859,9 @@ The automated suite checks, among other things:
   65 with only the header refusal and its recovery advice on stderr, empty
   stdout and no input or manifest entry, including dangling links. A failed
   inspection invalidates the test;
+- a private media handoff requiring the ordered selector, a separate summary
+  and exactly six NUL-terminated arguments. Reject the old subtitle embedding
+  vector, a changed selector or a substituted flag without emitting a prefix;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - source and redirect admission with public headers, including an empty
   user field, invalid ports, preserved IPv6 targets, no opener or cache

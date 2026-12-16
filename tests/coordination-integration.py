@@ -2140,8 +2140,18 @@ template_phase=first
 python3() {
     if [[ $1 == tracks-fixture ]]; then
         case $2 in
-            verified-summary) [[ $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/arte-plan.json" ]] ;;
-            options) printf '%s\0' --no-write-subs ;;
+            verified-summary)
+                [[ $# == 8 && $3 == --plan && $4 == "$PRIVATE_ARIA2_METADATA/arte-plan.json" &&
+                    $5 == --expectation && $6 == "$PRIVATE_ARIA2_METADATA/arte-expected.json" &&
+                    $7 == --options && $8 == "$PRIVATE_ARIA2_METADATA/arte-options.json" ]] || exit 85
+                printf '%s\0' --format video+audio --audio-multistreams --no-write-auto-subs --no-write-subs
+                if [[ $CASE == arte-truncated ]]; then
+                    printf '%s' --no-embed-subs
+                    printf 'missing-nul\n' >&3
+                else
+                    printf '%s\0' --no-embed-subs
+                fi
+                ;;
             *) exit 85 ;;
         esac
         return
@@ -2258,7 +2268,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
         invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
                              'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
         for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
-                     'cancel-owned', 'cancel-replaced', *invalid_templates):
+                     'cancel-owned', 'cancel-replaced', 'arte-truncated', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             interrupted = case.startswith('cancel-')
@@ -2276,7 +2286,11 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root, env=env,
                                             capture_output=True, timeout=10)
                     lines = result.stdout.splitlines()
-                    if invalid:
+                    if case == 'arte-truncated':
+                        self.assertEqual(lines, [b'missing-nul'])
+                        self.assertEqual(result.returncode, 65)
+                        self.assertIn(b'invalid transfer options.', result.stderr)
+                    elif invalid:
                         self.assertEqual((root / 'template-receipt').read_bytes(), (case + '\n').encode())
                         expected_status = 70 if case in ('last-failure', 'last-nul-failure') else 65
                         self.assertEqual(result.returncode, expected_status)
@@ -2323,10 +2337,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             if name == replace:
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
-                    before_reservation = case in ('failed', 'arte-refused')
+                    before_reservation = case in ('failed', 'arte-refused', 'arte-truncated')
                     expected_locks = [] if before_reservation else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
-                    if case == 'failed' or owned or invalid:
+                    if case in ('failed', 'arte-truncated') or owned or invalid:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case == 'cleanup' or replace:
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)

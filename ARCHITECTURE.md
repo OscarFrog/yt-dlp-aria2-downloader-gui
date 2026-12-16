@@ -1174,6 +1174,10 @@ rejects any subtitle stream; an old nonempty resume plan cannot be reused.
 Native and remux argument arrays use UTF-8 bytes and a NUL after every
 element. The helpers check the complete write. A missing, short or failed
 output returns 65 before the engine reads the file into a Bash array.
+The media pass obtains its six arguments from the same process that verifies
+the selection summary. It checks the selector against the ordered components,
+writes the summary to stderr and reserves stdout for the arguments. Earlier
+vectors asking yt-dlp to embed or convert subtitles are incompatible.
 The expected-result file
 binds the actual plan digest and source identities. `arte_selection` also
 enters the filename-family resume binding with the exclusion policy, default

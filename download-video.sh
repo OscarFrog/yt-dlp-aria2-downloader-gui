@@ -3902,6 +3902,7 @@ prepare_arte_selection() {
     local options="${PRIVATE_ARIA2_METADATA}/arte-options.json"
     local arguments="${PRIVATE_ARIA2_METADATA}/arte-arguments"
     local deadline=$((SECONDS + 1800))
+    local argument=''
     local -a arte_options=()
     local -a selection_options=()
 
@@ -3951,10 +3952,16 @@ prepare_arte_selection() {
     fi
     register_arte_plan "${selected_plan}"
     python3 "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
-        --expectation "${ARTE_EXPECTATION}" >&2
-    python3 "${ARTE_TRACKS_HELPER}" options --options "${options}" >"${arguments}"
-    mapfile -d '' -t arte_options <"${arguments}"
-    if ((${#arte_options[@]} == 0 || ${#arte_options[@]} > 32)); then
+        --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
+    # mapfile also accepts a final field missing its NUL terminator.
+    while IFS= LC_ALL=C read -r -d '' argument; do
+        if [[ -z ${argument} ]] || ((${#arte_options[@]} >= 6)); then
+            arte_options=()
+            break
+        fi
+        arte_options+=("${argument}")
+    done <"${arguments}"
+    if ((${#arte_options[@]} != 6)) || [[ -n ${argument} ]] || ! test "${arte_options[5]}" = --no-embed-subs; then
         error 'invalid transfer options.'
         exit 65
     fi

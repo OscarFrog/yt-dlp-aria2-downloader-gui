@@ -1198,13 +1198,36 @@ class CatalogueTests(unittest.TestCase):
 
     def test_verified_summary_reports_resolved_counts_without_private_sources(self):
         catalogue = self.catalogue()
-        selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        selected, expected, options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
         with tempfile.TemporaryDirectory(prefix="arte-summary-test.") as directory:
             plan_path, expected_path = Path(directory) / "plan.json", Path(directory) / "expected.json"
             ARTE.write_json(plan_path, selected)
             ARTE.write_json(expected_path, expected)
             result = subprocess.run([sys.executable, "-B", str(ROOT / "private-art-tracks.py"), "verified-summary",
                                      "--plan", str(plan_path), "--expectation", str(expected_path)], capture_output=True, text=True)
+            command = [sys.executable, "-IB", str(ROOT / "private-art-tracks.py"), "verified-summary",
+                       "--plan", plan_path, "--expectation", expected_path, "--options"]
+            options_path = Path(directory) / "media.json"
+            ARTE.write_json(options_path, options)
+            media = subprocess.run([*command, options_path], capture_output=True)
+            self.assertEqual(media.returncode, 0, media.stderr)
+            self.assertEqual(media.stderr, result.stdout.encode("utf-8"))
+            ids = [item["format_id"] for item in selected["requested_formats"]]
+            self.assertEqual(media.stdout, b"--format\0" + "+".join(ids).encode("utf-8") +
+                             b"\0--audio-multistreams\0--no-write-auto-subs\0--no-write-subs\0--no-embed-subs\0")
+            for name, selector in (("substitute", "video+unselected"), ("reordered", "+".join(reversed(ids)))):
+                with self.subTest(name=name):
+                    changed = Path(directory) / name
+                    ARTE.write_json(changed, dict(options, argv=["--format", selector, *options["argv"][2:]]))
+                    refused = subprocess.run([*command, changed], capture_output=True)
+                    self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                    self.assertIn(b"[TRACK_SELECTION] Native format options differ from the selected tracks\n", refused.stderr)
+                    self.assertNotIn(b"https:", refused.stderr)
+            reordered = dict(selected, requested_formats=selected["requested_formats"][::-1])
+            with mock.patch.object(ARTE.os, "write") as writer:
+                with self.assertRaisesRegex(ARTE.ArteError, "^Native format options differ from the selected tracks$"):
+                    ARTE.emit_native_options(options, reordered)
+                writer.assert_not_called()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("3 audio(s); 4 subtitle(s)", result.stdout)
         self.assertNotIn("https:", result.stdout + result.stderr)
@@ -2184,6 +2207,16 @@ class PrivateHandoffTests(unittest.TestCase):
                     self.assertEqual(refused.returncode, 65)
                     self.assertEqual(refused.stdout, b"")
                     self.assertEqual(refused.stderr, b"[TRACK_SELECTION] Native format options are invalid\n")
+            for name, tail, reason in (
+                    ("legacy", ["--write-subs", "--embed-subs", "--convert-subs", "srt", "--sub-langs", "fr-sdh"], "transfer"),
+                    ("embed", ["--no-write-subs", "--embed-subs"], "subtitle"),
+                    ("write", ["--write-subs", "--no-embed-subs"], "subtitle")):
+                with self.subTest(name=name):
+                    path = root / name
+                    ARTE.write_json(path, {"version": 1, "argv": [*allowed[:4], *tail]})
+                    refused = subprocess.run([*command, str(path)], capture_output=True)
+                    self.assertEqual((refused.returncode, refused.stdout), (65, b""))
+                    self.assertEqual(refused.stderr, f"[TRACK_SELECTION] Native {reason} options are invalid\n".encode("ascii"))
             path = root / "valid"
             ARTE.write_json(path, {"version": 1, "argv": allowed})
             accepted = subprocess.run([*command, str(path)], capture_output=True)
