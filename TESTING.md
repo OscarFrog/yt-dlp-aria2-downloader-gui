@@ -5041,7 +5041,10 @@ It independently compares source and preexisting-file contents, inode and
 timestamps, checks failure status and empty result output, and rejects private
 exception sentinels in diagnostics. Server-applied rename/link errors preserve
 the final name and local source. HUP/INT/TERM during synchronization, atomic
-publication and confirmation cannot produce success. Directory replacement
+publication and confirmation cannot produce success. A signal received during
+an unsupported rename must prevent the hard-link fallback. Check the attempted
+rename, absent link call, signal-specific exit, empty receipt, unchanged source
+and absence of new names in the destination. Directory replacement
 before or after publication cannot redirect writes to the replacement.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.

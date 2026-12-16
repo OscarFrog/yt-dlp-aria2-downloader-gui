@@ -371,7 +371,8 @@ to the current single native-audio profile.
    failure, the local recovery source and the destination. Do not request
    wider read permissions or emit a success path.
    Unsupported primitives and ambiguous remote results fail closed, retaining
-   the valid local source. Catchable signals are checked after the atomic
+   the valid local source. An unsupported rename has no effect, so check for
+   cancellation again before attempting a hard link. Check after the atomic
    operation and after confirmation/descriptor cleanup and handler restoration,
    before emitting a success path. A server-created final name is preserved
    when acknowledgement fails or cancellation arrives during publication.

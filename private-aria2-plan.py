@@ -1981,6 +1981,9 @@ def publish_media(args: argparse.Namespace) -> int:
                             if exc.errno not in NO_REPLACE_UNSUPPORTED:
                                 raise
                             publication_attempted = False
+                            # The refused rename had no effect. A pending
+                            # cancellation must preclude a new publication.
+                            checkpoint()
                             # A hard link is also atomic and cannot replace an
                             # existing leaf. This fallback is never check+rename.
                             try:

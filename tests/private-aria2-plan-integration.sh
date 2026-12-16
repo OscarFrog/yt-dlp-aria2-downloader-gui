@@ -2442,13 +2442,17 @@ for delta in (-1, 1):
     unchanged(snapshots)
     assert list(output.iterdir()) == [snapshots[1][0]]
 
-for stage in ("sync", "rename", "link", "confirmation"):
+for stage in ("sync", "rename-refused", "rename", "link", "confirmation"):
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         source, output, args, snapshots = guarded_case(f"late-signal-{stage}-{number}")
         delivered = False
 
         def interrupted_operation(*positional, **keywords):
             global delivered
+            if stage == "rename-refused":
+                delivered = True
+                os.kill(os.getpid(), number)
+                raise OSError(errno.EOPNOTSUPP, "unsupported atomic rename")
             operation = {"sync": real_fsync, "rename": original_rename,
                          "link": real_link, "confirmation": real_stat}[stage]
             result = operation(*positional, **keywords)
@@ -2461,17 +2465,23 @@ for stage in ("sync", "rename", "link", "confirmation"):
         with ExitStack() as stack:
             if stage == "link":
                 stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
-            owner, operation = ((module, "rename_without_overwrite") if stage == "rename" else
+            if stage == "rename-refused":
+                fallback = stack.enter_context(patch.object(module.os, "link", wraps=real_link))
+            owner, operation = ((module, "rename_without_overwrite") if stage in ("rename", "rename-refused") else
                                 (module.os, {"sync": "fsync", "link": "link", "confirmation": "stat"}[stage]))
             stack.enter_context(patch.object(owner, operation, interrupted_operation))
             status, stdout, stderr = publish_result(args)
+        if stage == "rename-refused":
+            fallback.assert_not_called()
         assert delivered and status == 128 + number and stdout == "", (
             "late publication signal was reported as success", stage, number, status, stdout, stderr)
         assert "Interrupted: [PUB_INTERRUPTED]" in stderr and "Error:" not in stderr
         assert "The local source passed the copy checks" in stderr
-        assert ("A destination result may already exist" in stderr) == (stage != "sync")
+        before_publication = stage in ("sync", "rename-refused")
+        assert ("A destination result may already exist" in stderr) == (not before_publication)
         unchanged(snapshots)
-        if stage == "sync":
+        if before_publication:
+            assert "No new final name was published by this attempt." in stderr
             assert list(output.iterdir()) == [snapshots[1][0]]
         else:
             assert (output / source.name).read_bytes() == snapshots[0][1]
