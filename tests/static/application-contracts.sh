@@ -121,10 +121,12 @@ test_static_application_contracts() {
         'successful-download log viewing returns to the completion dialog' \
         'show_success_dialog() {' \
         '    while true; do' \
-        "if [[ \${success_action} == 'View log' ]]" \
+        "if test \"\${success_action}\" = 'View log'; then" \
         '            view_retained_log' \
         '            continue' \
-        '        break'
+        "if test \"\${success_action}\" = 'New download'; then" \
+        '        break' \
+        "if [[ -z \${success_action} ]] && command -v xdg-open"
     assert_file_contains "${SCRIPT_DIR}/tests/lib/test-runner.sh" \
         'TEST_RUNNER_STARTING_CHILD=true' \
         'test runner marks the launch/registration critical section'

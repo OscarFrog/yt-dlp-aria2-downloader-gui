@@ -187,7 +187,10 @@ Depuis un dossier ZIP ou Git, utilisez plutôt :
    Pour YouTube, le choix vidéo est **YouTube video - Firefox cookies (HLS/MKV)**.
 3. Choisissez un dossier de destination, puis les pistes audio/sous-titres lorsqu'elles sont proposées.
 4. La fenêtre de progression affiche le débit et le temps restant lorsque
-   l’outil fournit une valeur reconnue pour chacun. **Cancel** arrête la session. Après un succès, utilisez
+   l’outil fournit une valeur reconnue pour chacun. **Cancel** demande l’arrêt.
+   Si le fichier est déjà enregistré et le résultat confirmé, l’interface peut
+   encore indiquer la fin du téléchargement. Dans ce cas, toute erreur de
+   publication signalée reste prioritaire. Après un succès, utilisez
    **Open folder** (ouvrir le dossier), **New download** (nouveau téléchargement) ou **Close** (fermer).
 
 ### Vidéo YouTube HLS authentifiée

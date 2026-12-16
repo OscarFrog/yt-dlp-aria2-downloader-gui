@@ -855,6 +855,73 @@ handle_worker_result
                                      (int(code != 0), f'resolution {code}\n'.encode('ascii') + action, b''))
                     self.assertEqual((media.read_bytes(), prefix.read_bytes()), (b'media', b'other'))
 
+    def test_late_cancel_preserves_collected_worker_errors(self):
+        """A readable receipt cannot convert a publication error into success."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
+ZENITY_COMMAND=(false)
+PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
+requested=$1
+if [[ $requested != missing ]]; then
+    (exit "$requested") &
+    WORKER_PID=$!
+fi
+stop_gui_children() {
+    wait "$PROGRESS_MONITOR_PID" || exit 81
+    PROGRESS_MONITOR_PID=''
+    printf 'monitor\n'
+}
+wait_for_worker_exit() { [[ $1 == 2 ]] || exit 82; return 1; }
+stop_worker() {
+    if [[ -n $WORKER_PID ]]; then
+        local code=0
+        wait "$WORKER_PID" || code=$?
+        WORKER_PID=''
+        WAITED_WORKER_STATUS=$code
+    fi
+    printf 'collected %s\n' "${WAITED_WORKER_STATUS:-missing}"
+}
+show_success_dialog() { [[ $1 == "$PWD/video.mkv" ]] || exit 83; printf 'success\n'; }
+show_error_with_log() {
+    [[ $1 == 'Download failed' ]] || exit 84
+    if [[ $WORKER_STATUS == 0 ]]; then
+        [[ $2 == *'final media file could not be confirmed'* ]] || exit 86
+        printf 'unconfirmed\n'
+    else
+        [[ $2 == "The download failed with status ${WORKER_STATUS}." ]] || exit 87
+        printf 'error %s\n' "$WORKER_STATUS"
+    fi
+}
+run_zenity_capture() { [[ $2 == --info ]] || exit 85; printf 'cancel\n'; }
+run_progress_dialog
+handle_worker_result
+'''
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            media = root / 'video.mkv'
+            media.write_bytes(b'media')
+            record = root / 'result'
+            for status, published, expected, message in (
+                ('0', True, 0, 'success'), ('143', True, 0, 'success'),
+                ('13', True, 13, 'error 13'), ('73', True, 73, 'error 73'),
+                ('missing', True, 130, 'cancel'), ('143', False, 130, 'cancel'),
+                ('73', False, 130, 'cancel'), ('0', False, 1, 'unconfirmed'),
+            ):
+                with self.subTest(status=status, published=published):
+                    if published:
+                        record.write_bytes(os.fsencode(media) + b'\n')
+                    else:
+                        record.unlink(missing_ok=True)
+                    result = subprocess.run(['bash', '-s', '--', status], input=actor.encode('utf-8'),
+                                            cwd=root, capture_output=True, timeout=10, check=False)
+                    events = f'monitor\ncollected {status}\n{message}\n'.encode('ascii')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, events, b''))
+                    self.assertEqual(media.read_bytes(), b'media')
+                    self.assertEqual(record.exists(), published)
+
     def test_completion_actions_require_a_valid_dialog_status(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
@@ -864,7 +931,7 @@ SCRIPT_PATH=$PWD/restart
 LOG_FILE=$PWD/live
 OUTPUT_DIR=$PWD
 exec 3>&1
-xdg-open() { printf 'unexpected-open\n' >&3; }
+xdg-open() { [[ $# == 1 && $1 == "$OUTPUT_DIR" ]] || printf 'wrong target\n' >&3; printf 'open\n' >&3; }
 reply=$1
 code=$2
 zenity() {
@@ -893,21 +960,27 @@ show_zenity_error() {
     printf 'error\n'
 }
 show_success_dialog /synthetic/completed
+wait
 '''
+        cases = [(0, '', 'open\n'), (1, '', ''), (0, 'Unknown', '')]
         for reply, accepted in (('View log', 'view\nclose\n'), ('New download', 'restart\n')):
-            for code, expected in ((0, accepted), (1, accepted), (5, 'timeout\n'), (42, 'error\n')):
-                with self.subTest(reply=reply, code=code), tempfile.TemporaryDirectory() as work:
-                    root = Path(work)
-                    (root / 'live').write_bytes(b'synthetic log')
-                    (root / 'restart').write_text("printf 'restart\\n'\n", encoding='ascii')
-                    result = subprocess.run(['bash', '-s', '--', reply, str(code)], cwd=root, input=actor.encode('utf-8'),
-                                            capture_output=True, timeout=10, check=False)
-                    self.assertEqual((result.returncode, result.stderr), (0, b''))
-                    self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
-                                     (f'reply {code} {reply}\n{expected}'.encode('ascii'),
-                                      ['answered', 'restart'] if code in (0, 1) else ['answered', 'live', 'restart']))
-                    if code in (5, 42):
-                        self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
+            cases.extend(((0, reply, accepted), (1, reply, accepted), (5, reply, 'timeout\n'), (42, reply, 'error\n'),
+                          (0, reply.lower(), ''), (1, reply.lower(), '')))
+        for code, reply, expected in cases:
+            with self.subTest(reply=reply, code=code), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                (root / 'live').write_bytes(b'synthetic log')
+                (root / 'restart').write_text("printf 'restart\\n'\n", encoding='ascii')
+                options = ['-O', 'nocasematch'] if reply in ('view log', 'new download') else []
+                result = subprocess.run(['bash', *options, '-s', '--', reply, str(code)], cwd=root,
+                                        input=actor.encode('utf-8'),
+                                        capture_output=True, timeout=10, check=False)
+                self.assertEqual((result.returncode, result.stderr), (0, b''))
+                self.assertEqual((result.stdout, sorted(item.name for item in root.iterdir())),
+                                 (f'reply {code} {reply}\n{expected}'.encode('ascii'),
+                                  ['answered', 'restart'] if code in (0, 1) else ['answered', 'live', 'restart']))
+                if code in (5, 42):
+                    self.assertEqual((root / 'live').read_bytes(), b'synthetic log')
 
     def test_zenity_capture_retains_ownership_after_failed_removal(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

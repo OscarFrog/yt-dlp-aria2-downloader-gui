@@ -240,8 +240,13 @@ claiming post-return immutability.
    retained until ESRCH proves absence or two complete, matching inventories
    and revalidated identities establish zombie-only presence. Neither proof
    grants authority to send a real signal to an unauthenticated group.
-7. Accept success only when the worker succeeded and the private result record
-   names a valid final path. The engine, GUI and progress monitor count the
+7. Require a successful worker and a private record naming a valid final path.
+   A late Cancel may also accept a collected status of 143 after confirmed
+   shutdown and path resolution. A readable record never turns a missing
+   status or a technical failure into success. Completion actions require
+   exact button labels even under inherited case-insensitive matching. Open
+   folder requires status zero and an empty response.
+   The engine, GUI and progress monitor count the
    bytes read including actual LF separators and compare against the size of
    the regular record. A NUL silently skipped by Bash must invalidate the
    record. The last nonempty line may lack a final LF. Compare the canonical

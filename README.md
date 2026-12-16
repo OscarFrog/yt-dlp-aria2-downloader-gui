@@ -183,7 +183,10 @@ From a ZIP or Git directory instead:
    For YouTube URLs, the video choice is **YouTube video - Firefox cookies (HLS/MKV)**.
 3. Choose a destination folder, then audio/subtitle tracks when offered.
 4. The progress dialog shows speed and time remaining when the downloader
-   reports a recognized value for each. **Cancel** stops the session. After success, use
+   reports a recognized value for each. **Cancel** requests a stop. If the file
+   has already been saved and the result is confirmed, the GUI can still show
+   completion. In that case, any reported publication error takes precedence.
+   After success, use
    **Open folder**, **New download** or **Close**.
 
 ### Authenticated YouTube HLS video

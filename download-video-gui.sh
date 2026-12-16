@@ -3652,9 +3652,8 @@ run_progress_dialog() {
         fi
         # shellcheck disable=SC2310
         if stop_worker; then
-            worker_status=${WAITED_WORKER_STATUS:-143}
+            worker_status=${WAITED_WORKER_STATUS}
         else
-            worker_status=143
             shutdown_confirmed=false
             gui_cleanup_warning 'the canceled worker did not terminate after SIGKILL.'
         fi
@@ -3663,17 +3662,15 @@ run_progress_dialog() {
             timeout_text='The progress dialog timed out and process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
         fi
 
-        # The result file is the engine's atomic success boundary. If it was
-        # published before TERM won the exit-status race, report the confirmed
-        # media rather than contradicting on-disk success with "canceled".
+        # A late Cancel may race with TERM after publication. Only a collected
+        # status 143 can be reconciled with a confirmed path. A readable
+        # record cannot override a worker error or stand in for a missing wait.
         # shellcheck disable=SC2310 # Result validation intentionally selects the cancel-race outcome.
-        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true ]] \
-            && resolve_confirmed_final_path confirmed_result; then
-            worker_status=0
-        fi
-
-        if ((zenity_status == 1 && worker_status == 0)) \
-            && [[ ${shutdown_confirmed} == true ]]; then
+        if ((zenity_status == 1)) && [[ ${shutdown_confirmed} == true && -n ${worker_status} ]] \
+            && { ((worker_status == 0)) || resolve_confirmed_final_path confirmed_result; }; then
+            if ((worker_status == 143)); then
+                worker_status=0
+            fi
             zenity_status=0
             monitor_status=0
         elif ((zenity_status == 1)); then
@@ -3823,12 +3820,12 @@ show_success_dialog() {
         # A failed dialog can leave a button label on stdout.
         ((success_status == 0 || success_status == 1)) || break
 
-        if [[ ${success_action} == 'View log' ]]; then
+        if test "${success_action}" = 'View log'; then
             view_retained_log
             success_action=''
             continue
         fi
-        if [[ ${success_action} == 'New download' ]]; then
+        if test "${success_action}" = 'New download'; then
             # exec does not run EXIT cleanup; remove the completed private
             # session before starting a fresh GUI lifecycle.
             # shellcheck disable=SC2310 # Failure retains a safe diagnostic before cleanup.
@@ -3865,7 +3862,7 @@ show_success_dialog() {
 
     case ${success_status} in
         0)
-            if command -v xdg-open >/dev/null 2>&1; then
+            if [[ -z ${success_action} ]] && command -v xdg-open >/dev/null 2>&1; then
                 xdg-open "${OUTPUT_DIR}" >/dev/null 2>&1 &
             fi
             ;;

@@ -3772,6 +3772,15 @@ residual descendants. Its default output is under
 generated evidence rather than permanent source documentation. Pass an
 explicit second path when another evidence store owns the result.
 
+Before the graphical campaign, the coordination suite simulates a late Cancel
+with a collected worker status and an independently readable result. Verify
+that errors 13 and 73 survive, a missing status cannot prove success, and 143
+requires a confirmed result. Without a result, a canceled nonzero exit
+remains a cancellation and an unconfirmed zero exit must fail.
+A case-changed reply must not restart the GUI or
+open a log even under inherited case-insensitive matching. Only an empty
+reply with status zero can request the folder viewer.
+
 ### Autonomous route
 
 Use Fedora 45 Workstation in a graphical Wayland session with Zenity,
