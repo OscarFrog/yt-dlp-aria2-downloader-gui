@@ -208,7 +208,7 @@ parse_fedora_arguments() {
 require_fedora_installer_commands() {
     local command_name=''
 
-    for command_name in awk chmod dnf head install mkdir mktemp rm rpm rpmkeys realpath; do
+    for command_name in awk chmod dnf install mkdir mktemp rm rpm rpmkeys realpath; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required installer command is absent: ${command_name}"
             exit 127
@@ -782,6 +782,7 @@ update_managed_runtimes() {
     local runtime_manager=''
     local managed_ytdlp=''
     local managed_deno=''
+    local detected_ytdlp='' detected_deno=''
 
     runtime_manager="${PRIVATE_DIR}/runtime-manager.sh"
     [[ -x ${runtime_manager} ]] || {
@@ -795,22 +796,33 @@ update_managed_runtimes() {
     managed_ytdlp=$("${runtime_manager}" path yt-dlp)
     managed_deno=$("${runtime_manager}" path deno)
 
-    YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
-        --ignore-config --no-plugin-dirs --no-update --version
-    "${managed_deno}" --version | head -n 1
-    printf -v "${ytdlp_output_variable}" '%s' "${managed_ytdlp}"
-    printf -v "${deno_output_variable}" '%s' "${managed_deno}"
+    # Report the same successful probes without launching either runtime again.
+    detected_ytdlp=$(LC_ALL=C YTDLP_NO_PLUGINS=1 "${managed_ytdlp}" \
+        --ignore-config --no-plugin-dirs --no-update --version) || return "$?"
+    detected_ytdlp=${detected_ytdlp%%$'\n'*}
+    [[ -n ${detected_ytdlp} ]] || {
+        error 'unable to read the managed yt-dlp version.'
+        return 65
+    }
+    printf '%s\n' "${detected_ytdlp}"
+    detected_deno=$(LC_ALL=C "${managed_deno}" --version) || return "$?"
+    detected_deno=${detected_deno%%$'\n'*}
+    [[ -n ${detected_deno} ]] || {
+        error 'unable to read the managed Deno version.'
+        return 65
+    }
+    printf '%s\n' "${detected_deno}"
+    printf -v "${ytdlp_output_variable}" '%s' "${detected_ytdlp}"
+    printf -v "${deno_output_variable}" '%s' "${detected_deno}"
 }
 
 report_fedora_installation() {
     local ffmpeg_vendor=$1
-    local ytdlp_bin=$2
-    local deno_bin=$3
+    local ytdlp_version=$2
+    local deno_version=$3
     local application_version=''
     local ffmpeg_version=''
     local aria2_version=''
-    local ytdlp_version=''
-    local deno_version=''
 
     application_version=$(/usr/bin/yt-dlp-aria2-downloader --version) || {
         error 'unable to read the installed application version.'
@@ -826,16 +838,6 @@ report_fedora_installation() {
         exit 65
     }
     aria2_version=${aria2_version%%$'\n'*}
-    ytdlp_version=$("${ytdlp_bin}" --version) || {
-        error 'unable to read the managed yt-dlp version.'
-        exit 65
-    }
-    ytdlp_version=${ytdlp_version%%$'\n'*}
-    deno_version=$("${deno_bin}" --version) || {
-        error 'unable to read the managed Deno version.'
-        exit 65
-    }
-    deno_version=${deno_version%%$'\n'*}
 
     printf '\nInstallation completed successfully.\n'
     printf 'Application : %s\n' "${application_version}"
@@ -854,8 +856,8 @@ install_fedora() {
     local key_path=''
     local fedora_version=''
     local ffmpeg_vendor=''
-    local ytdlp_bin=''
-    local deno_bin=''
+    local ytdlp_version=''
+    local deno_version=''
 
     trap cleanup EXIT
     trap 'request_shutdown 129' HUP
@@ -876,8 +878,8 @@ install_fedora() {
     install_application_rpm "${STAGED_APPLICATION_RPM}" "${signature_state}"
     release_application_stage
     validate_installed_system ffmpeg_vendor
-    update_managed_runtimes ytdlp_bin deno_bin
-    report_fedora_installation "${ffmpeg_vendor}" "${ytdlp_bin}" "${deno_bin}"
+    update_managed_runtimes ytdlp_version deno_version
+    report_fedora_installation "${ffmpeg_vendor}" "${ytdlp_version}" "${deno_version}"
 }
 
 main() {

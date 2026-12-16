@@ -2658,6 +2658,10 @@ The automated suite checks, among other things:
 - the installer fixture checks that both RPM Fusion downloads pass
   `--disable` first to curl. The ordered source check covers the same two
   downloads in media CI. Personal curl settings must not change either transfer.
+- the installer probes each managed runtime once after updating. The fixture
+  checks the arguments, first lines and both displays. A nonzero probe keeps
+  its status even after printing a version. An empty first line fails with 65.
+  Neither case may print a success report.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only

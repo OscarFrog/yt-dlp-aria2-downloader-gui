@@ -734,6 +734,95 @@ print('Fedora staging acquisition, registration, repeated signals and chmod fail
 PY_STAGING_SIGNALS
 }
 
+test_runtime_version_report() {
+    local library_copy=$1
+    local root="${TEST_ROOT}/version probes"
+    local mode='' expected=0 diagnostic=''
+
+    mkdir -- "${root}"
+    # Redirect only the two installed paths in this copy. The runtime
+    # manager returns the names of shell functions in the child below.
+    # shellcheck disable=SC2016 # The child supplies the private directory.
+    sed -e 's|^readonly PRIVATE_DIR=.*|readonly PRIVATE_DIR="$2"|' \
+        -e 's|/usr/bin/yt-dlp-aria2-downloader --version|fixture_application --version|' \
+        "${library_copy}" >"${root}/report.sh"
+    cat >"${root}/runtime-manager.sh" <<'EOF_VERSION_MANAGER'
+#!/usr/bin/env bash
+[[ $# == 1 && $1 == update ]] && exit 0
+[[ $# == 2 && $1 == path ]] || exit 92
+case $2 in
+    yt-dlp) printf '%s\n' fixture_ytdlp ;;
+    deno) printf '%s\n' fixture_deno ;;
+    *) exit 92 ;;
+esac
+EOF_VERSION_MANAGER
+    chmod 0700 -- "${root}/runtime-manager.sh"
+    for mode in success failed-ytdlp failed-deno empty-ytdlp empty-deno; do
+        diagnostic=''
+        case ${mode} in
+            success) expected=0 ;;
+            failed-ytdlp | failed-deno) expected=23 ;;
+            empty-ytdlp)
+                expected=65
+                diagnostic='Error: unable to read the managed yt-dlp version.'
+                ;;
+            empty-deno)
+                expected=65
+                diagnostic='Error: unable to read the managed Deno version.'
+                ;;
+            *) test_error "Unknown version probe case: ${mode}" ;;
+        esac
+        printf 'not started\n' >"${root}/calls"
+        assert_status_split "${expected}" "runtime version report ${mode}" \
+            bash -s -- "${root}/report.sh" "${root}" "${mode}" <<'EOF_VERSION_REPORT'
+source "$1"
+[[ ${PRIVATE_DIR} == "$2" ]] || exit 91
+mode=$3
+exec 3>"$2/calls"
+fixture_application() { printf 'fixture application\n'; }
+ffmpeg() { printf 'fixture ffmpeg\n'; }
+aria2c() { printf 'fixture aria2\n'; }
+fixture_ytdlp() {
+    printf 'yt-dlp\n' >&3
+    [[ ${LC_ALL:-} == C && ${YTDLP_NO_PLUGINS:-} == 1 && $# == 4 && $1 == --ignore-config &&
+        $2 == --no-plugin-dirs && $3 == --no-update && $4 == --version ]] || return 93
+    [[ ${mode} == empty-ytdlp ]] && return 0
+    printf '2026.01.01\n'
+    [[ ${mode} != failed-ytdlp ]] || return 23
+}
+fixture_deno() {
+    printf 'deno\n' >&3
+    [[ ${LC_ALL:-} == C && $# == 1 && $1 == --version ]] || return 94
+    if [[ ${mode} == empty-deno ]]; then
+        printf '\nengine details\n'
+        return 0
+    fi
+    printf 'deno 2.0.0\nengine details\n'
+    [[ ${mode} != failed-deno ]] || return 23
+}
+update_managed_runtimes ytdlp_version deno_version
+report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
+EOF_VERSION_REPORT
+        if [[ ${mode} == *-ytdlp ]]; then
+            assert_equals yt-dlp "$(<"${root}/calls")" 'stop after the first runtime failure'
+        else
+            assert_equals $'yt-dlp\ndeno' "$(<"${root}/calls")" 'one invocation per runtime'
+        fi
+        if [[ ${mode} == success ]]; then
+            assert_text_contains "${ASSERT_STDOUT}" $'\n2026.01.01\ndeno 2.0.0\n' 'initial runtime versions'
+            assert_text_contains "${ASSERT_STDOUT}" $'yt-dlp      : 2026.01.01\nDeno        : deno 2.0.0' 'reported versions'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
+        else
+            assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no premature success'
+            assert_text_not_contains "${ASSERT_STDOUT}" 'deno 2.0.0' 'no failed or unprobed Deno version'
+            if [[ ${mode} == *-ytdlp ]]; then
+                assert_text_not_contains "${ASSERT_STDOUT}" '2026.01.01' 'no failed yt-dlp version'
+            fi
+        fi
+        assert_equals "${diagnostic}" "${ASSERT_STDERR}" "runtime probe diagnostic ${mode}"
+    done
+}
+
 test_installer_account() {
     local mock_bin=$1
     local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
@@ -789,6 +878,7 @@ main() {
     mock_bin="${TEST_ROOT}/bin"
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
+    test_runtime_version_report "${library_copy}"
     # A terminal LF in a symlink target must not select its RPM sibling.
     path_case=${TEST_ROOT}/$'path\n'
     mkdir -- "${path_case}"
