@@ -2792,15 +2792,16 @@ PY_ARTE_RECOVERY
 test_mock_engine_network_publication_failures() {
     local scenario output result phases expected workspace existing_identity current_identity
 
-    for scenario in write-enospc rename-uncertain rename-term; do
+    for scenario in write-enospc rename-uncertain rename-term receipt-nul receipt-extra receipt-other; do
         output="${TEST_ROOT}/publication é % ${scenario}"
         result="${TEST_ROOT}/publication-${scenario}.result"
         phases="${TEST_ROOT}/publication-${scenario}.phases"
         mkdir -m 0700 -- "${output}"
-        printf '%s\n' 'preexisting media' >"${output}/existing-media"
-        existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
+        printf '%s\n' 'preexisting media' >"${output}/Existing media file.webm"
+        existing_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/Existing media file.webm")
         expected=70
         [[ ${scenario} != rename-term ]] || expected=143
+        [[ ${scenario} != receipt-* ]] || expected=73
         mkdir -m 0700 -- "${phases}.cache"
         prepare_argument_log "publication-${scenario}"
         assert_status "${expected}" "publication ${scenario} cannot report success" \
@@ -2815,10 +2816,14 @@ test_mock_engine_network_publication_failures() {
         assert_mock_result_absent "${result}" \
             'Unconfirmed publication created a success record.'
         assert_file_has_line "${phases}.fault" "${scenario}" \
-            'publication reached the injected syscall boundary'
+            'publication reached the injected failure boundary'
+        if [[ ${scenario} == receipt-* ]]; then
+            assert_text_contains "${ASSERT_OUTPUT}" 'unable to record the published media destination.' \
+                'publication rejected the malformed receipt'
+        fi
         assert_text_not_contains "${ASSERT_OUTPUT}" 'NETWORK_FIXTURE_' \
             'publication errors never expose exception payloads'
-        current_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/existing-media")
+        current_identity=$(stat -c '%d:%i:%s:%y:%z' -- "${output}/Existing media file.webm")
         assert_equals "${existing_identity}" "${current_identity}" \
             'publication failure preserves preexisting inode and timestamps'
         # This independent snapshot checks actual recovery data, not a diagnostic
@@ -2843,8 +2848,8 @@ assert (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
 ), "validated local source identity changed"
 assert hashlib.sha256(source.read_bytes()).hexdigest() == record["digest"], "local source changed"
 output = Path(sys.argv[2])
-assert (output / "existing-media").read_bytes() == b"preexisting media\n", "existing media changed"
-expected = {"existing-media"}
+assert (output / "Existing media file.webm").read_bytes() == b"preexisting media\n", "existing media changed"
+expected = {"Existing media file.webm"}
 if sys.argv[3] != "write-enospc":
     expected.add(source.name)
     assert hashlib.sha256((output / source.name).read_bytes()).hexdigest() == record["digest"], "server result changed"

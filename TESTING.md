@@ -5046,6 +5046,9 @@ an unsupported rename must prevent the hard-link fallback. Check the attempted
 rename, absent link call, signal-specific exit, empty receipt, unchanged source
 and absence of new names in the destination. Directory replacement
 before or after publication cannot redirect writes to the replacement.
+After a real copy and publication in the simulated network fixture, inject a NUL,
+an extra line or a different existing name of equal byte length. Require status 73,
+no success record, local recovery and unchanged destination contents.
 After a real hard link, deny removal of the temporary name. Require status 70,
 an empty receipt, both names on the private inode and unchanged local media.
 Keep the original EACCES at `temporary-cleanup` even when reporting fails with ENOSPC.

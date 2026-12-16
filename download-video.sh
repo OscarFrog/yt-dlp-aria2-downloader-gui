@@ -4976,6 +4976,19 @@ remux_hls_result() {
         "${hls_source_path}" "${hls_final_path}" "${hls_source_identity}"
 }
 
+publication_record_matches() {
+    local LC_ALL=C
+    local record=$1 expected=$2 reported='' size
+
+    # The helper owes exactly the requested name and one LF. Counting bytes
+    # first also catches NULs discarded by read and any additional record.
+    [[ -f ${record} && ! -L ${record} ]] || return 1
+    size=$(LC_ALL=C stat -c '%s' -- "${record}") || return 1
+    test "${size}" = "$((${#expected} + 1))" || return 1
+    IFS= read -r reported <"${record}" || return 1
+    test "${reported}" = "${expected}"
+}
+
 # Validate the final media and atomically publish or discard its path record.
 validate_and_publish_result() {
     local current_parent_identity=''
@@ -5072,13 +5085,15 @@ validate_and_publish_result() {
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
             exit "${DOWNLOAD_STATUS}"
         fi
-        if ! IFS= read -r final_media_path <"${publication_record}" \
-            || [[ -z ${final_media_path} ]] \
-            || ! printf '%s\n' "${final_media_path}" >"${PATH_RECORD_FD_PATH}"; then
+        final_media_path="${FINAL_OUTPUT_DIR%/}/${final_media_path##*/}"
+        # shellcheck disable=SC2310 # Each receipt check explicitly propagates failure.
+        if ! publication_record_matches "${publication_record}" "${final_media_path}" \
+            || ! printf '%s\n' "${final_media_path}" >"${PATH_RECORD_FD_PATH}" \
+            || ! normalize_path_record "${PATH_RECORD_FD_PATH}" "${FINAL_OUTPUT_DIR}"; then
+            emit_machine_postprocess error MediaPublication
             error 'unable to record the published media destination.'
             exit 73
         fi
-        normalize_path_record "${PATH_RECORD_FD_PATH}" "${FINAL_OUTPUT_DIR}"
         MEDIA_RETAINED_PATH=''
         MEDIA_RETAINED_IDENTITY=''
         MEDIA_RETAINED_PATHS=()
