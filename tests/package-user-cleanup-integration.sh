@@ -713,7 +713,45 @@ PY_MARKER_CHANNELS
 }
 
 test_unavailable_home() {
-    bash "${HELPER}" --user-home "${root}/does-not-exist"
+    local library="${root}/cleanup-dispatch.sh"
+    local home="${root}/owned home"
+    local missing="${root}/does-not-exist"
+    local mode='' expected=''
+
+    assert_status_split 0 'explicit missing HOME' bash "${HELPER}" --user-home "${missing}"
+    assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
+        "${ASSERT_STDERR}" 'explicit requests still report missing homes'
+
+    sed '$d' "${HELPER}" >"${library}"
+    mkdir -- "${home}"
+    ln -s -- loop "${root}/loop"
+    for mode in --user-home --user-home-migrate-launcher; do
+        # The real dispatcher sees only private fixtures. Intercept the final
+        # timeout so no account switch or actual home cleanup can occur.
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 0 "enumerated HOME dispatch ${mode}" bash -c '
+            source "$1"
+            setpriv() { exit 82; }
+            timeout() {
+                [[ $1 == 30s ]] || exit 81
+                printf "%s\n" "${@: -2}"
+                return 124
+            }
+            run_as_user "${EUID}" 0 "$3" "$4" enumerated
+            run_as_user "$((EUID == 0 ? 1 : 0))" 0 "$2" "$4" enumerated
+            run_as_user "${EUID}" 0 "$2" "$4" enumerated
+            run_as_user "${EUID}" 0 "$5" "$4" enumerated
+            stat() { return 1; }
+            run_as_user "${EUID}" 0 "$2" "$4" enumerated
+        ' bash "${library}" "${home}" "${missing}" "${mode}" "${root}/loop/home"
+        assert_equals "${mode}"$'\n'"${home}" "${ASSERT_STDOUT}" \
+            'only the owned directory reached the worker, exactly once'
+        expected="Warning: per-user operation failed or timed out for uid=${EUID} home=${home}; continuing"
+        expected+=$'\n'"Warning: user home unavailable, skipping uid=${EUID}: ${root}/loop/home"
+        expected+=$'\n'"Warning: cannot determine home owner, skipping uid=${EUID}: ${home}"
+        assert_equals "${expected}" "${ASSERT_STDERR}" \
+            'worker, traversal and owner lookup failures each warn'
+    done
 }
 
 test_oversized_marker() {
@@ -846,6 +884,7 @@ test_launcher_migration_account_selection() {
 
                 run_as_user() {
                     [[ $3 == "${fixture_root}/"* ]] || return 0
+                    [[ $# == 5 && $5 == enumerated ]] || exit 91
                     printf "%s:%s:%s:%s\n" "$1" "$2" "$3" "$4"
                 }
 

@@ -406,6 +406,9 @@ sudo dnf remove yt-dlp-aria2-downloader-gui
 ```
 
 Final RPM removal attempts cleanup of verified managed runtimes and known legacy
+user files. Upgrades preserve them. Automatic cleanup quietly skips missing
+home directories and homes owned by another account. Cleanup failures still
+produce warnings.
 Portable launcher links are preserved by package cleanup.
 
 For a launcher installed from a portable ZIP or Git checkout, run from its source directory:

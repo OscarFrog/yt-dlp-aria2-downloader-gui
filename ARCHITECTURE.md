@@ -1655,7 +1655,11 @@ builders wrap that tree:
   migration skips accounts whose login shell ends in `/nologin`, `/false`,
   `/sync`, `/shutdown`, or `/halt`, without imposing UID or HOME-location
   restrictions on other accounts. This filter does not apply to final-erase
-  enumeration or explicitly requested single-home operations. Both modes
+  enumeration or explicitly requested single-home operations. In both
+  automatic passes the dispatcher silently skips missing homes and directories
+  owned by another UID before launching a worker. It warns on owner lookup
+  failure or a path inspection error. Each worker independently checks ownership under its effective UID.
+  Explicit single-home requests keep their diagnostics. Both modes
   reject the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.

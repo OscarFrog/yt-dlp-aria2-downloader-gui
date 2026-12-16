@@ -145,13 +145,33 @@ read_metadata_records() {
     ((bytes == 10#${size}))
 }
 
-home_owned_by_effective_user() {
+# Bash file predicates also fail on permission errors and broken path
+# components. Only an absent directory entry allows a silent skip.
+home_is_absent() {
+    python3 -I -B -S - "$1" 2>/dev/null <<'PY_HOME_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY_HOME_ABSENCE
+}
+
+# A mismatch is normal during enumeration. A failed lookup is not evidence
+# that the home belongs to another account.
+home_owned_by_uid() {
     local home=$1
+    local uid=$2
     local owner=''
 
-    [[ -d ${home} ]] || return 1
-    owner=$(LC_ALL=C stat -Lc '%u' -- "${home}" 2>/dev/null) || return 1
-    [[ ${owner} == "${EUID}" ]]
+    owner=$(LC_ALL=C stat -Lc '%u' -- "${home}" 2>/dev/null) || return 2
+    [[ ${owner} =~ ^[0-9]+$ ]] || return 2
+    [[ ${owner} == "${uid}" ]]
 }
 
 path_has_symlink_parent_below_base() {
@@ -590,6 +610,7 @@ run_as_user() {
     local gid=$2
     local home=$3
     local helper_mode=${4:---user-home}
+    local origin=${5:-explicit}
     local normalized_uid=''
     local normalized_gid=''
 
@@ -612,8 +633,23 @@ run_as_user() {
     }
 
     if [[ ! -d ${home} ]]; then
+        # shellcheck disable=SC2310 # Failure retains the unavailable-home warning.
+        if [[ ${origin} == enumerated ]] && home_is_absent "${home}"; then
+            return 0
+        fi
         warn "user home unavailable, skipping uid=${uid}: ${home}"
         return 0
+    fi
+
+    # Service accounts often share directories they do not own. This check
+    # only skips work. The worker must still recheck ownership as its own UID.
+    if [[ ${origin} == enumerated ]]; then
+        home_owned_by_uid "${home}" "${uid}" || {
+            if (($? != 1)); then
+                warn "cannot determine home owner, skipping uid=${uid}: ${home}"
+            fi
+            return 0
+        }
     fi
 
     if ((uid == 0)); then
@@ -724,7 +760,7 @@ enumerate_users() {
         [[ -z ${seen["${key}"]+x} ]] || continue
         seen["${key}"]=1
 
-        run_as_user "${uid}" "${gid}" "${home}" "${helper_mode}"
+        run_as_user "${uid}" "${gid}" "${home}" "${helper_mode}" enumerated
     done
 
     return 0
@@ -774,7 +810,7 @@ run_user_home_mode() {
         warn "refusing invalid HOME: $2"
         exit 64
     }
-    if [[ -d $2 ]] && ! home_owned_by_effective_user "$2"; then
+    if [[ -d $2 ]] && ! home_owned_by_uid "$2" "${EUID}"; then
         warn "refusing --user-home for a HOME not owned by effective uid ${EUID}: $2"
         exit 77
     fi
@@ -790,7 +826,7 @@ run_user_home_migrate_launcher_mode() {
         warn "refusing invalid HOME: $2"
         exit 64
     }
-    if [[ -d $2 ]] && ! home_owned_by_effective_user "$2"; then
+    if [[ -d $2 ]] && ! home_owned_by_uid "$2" "${EUID}"; then
         warn "refusing --user-home-migrate-launcher for a HOME not owned by effective uid ${EUID}: $2"
         exit 77
     fi

@@ -3016,7 +3016,10 @@ The automated suite checks, among other things:
   preservation of a portable ZIP/Git launcher;
 - automatic launcher migration skips disabled-login and maintenance shells
   while retaining root, low-UID users, custom homes, and empty or unknown login
-  shells; final-erase enumeration retains its existing account coverage;
+  shells. Final erase still considers accounts with disabled logins. In both
+  automatic passes, missing and foreign-owned homes must not invoke a worker
+  or warn. Verify one dispatch for a matching UID, distinct diagnostics on
+  timeout, a symlink loop and owner lookup failure, and an explicit missing-home warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
   runtime symlinks, overflowing UID/GID text, and refusal of direct root cleanup
