@@ -506,12 +506,15 @@ jobs:
           chgrp qualification "${wrong_rpm}"
           chmod 0640 "${wrong_rpm}"
           set +e
-          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp \
+          runuser -u qualification -- env -i HOME="${INSTALLER_HOME}" PATH=/usr/bin:/usr/sbin TMPDIR=/var/tmp LC_ALL=C \
             bash ./install-fedora.sh "${wrong_rpm}" >"${log}" 2>&1
           status=$?
           set -e
 
           [[ ${status} -eq 65 ]]
+          # A refused sudo invocation also returns the installer diagnostic.
+          # Require RPM's own verdict for the staged copy with intact digests.
+          LC_ALL=C grep -Exq '/tmp/yt-dlp-aria2-downloader-application[.][a-zA-Z0-9]{8}/application[.]rpm: digests SIGNATURES NOT OK' "${log}"
           grep -Fq 'RPM OpenPGP signature verification failed against the isolated pinned certificate.' "${log}"
 
           rpmkeys --erase "${wrong_fingerprint}"

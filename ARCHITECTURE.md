@@ -1664,7 +1664,9 @@ builders wrap that tree:
   enumeration or explicitly requested single-home operations. In both
   automatic passes the dispatcher silently skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
-  failure or a path inspection error. Each worker independently checks ownership under its effective UID.
+  failure or a path inspection error. An empty local and NSS account list
+  also raises a warning. A worker stops at a missing HOME. Otherwise it must
+  establish ownership under its effective UID before entering either action.
   Explicit single-home requests keep their diagnostics. Both modes
   reject the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. Cleanup rejects ASCII controls, UTF-8 C1 controls and the

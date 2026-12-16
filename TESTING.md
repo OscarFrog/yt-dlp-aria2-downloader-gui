@@ -2647,7 +2647,10 @@ The automated suite checks, among other things:
   fingerprints through GnuPG;
 - a package-CI negative test that imports a different ephemeral signer into
   the host RPM database, signs the unsigned PR RPM with that key, and proves
-  the production bootstrap still rejects it before merge;
+  the production bootstrap still rejects it before merge. Require both the
+  bootstrap error and the C-locale RPM 6 verdict for the staged application
+  with intact digests and a rejected signature. A sudo failure alone cannot
+  qualify the isolated verification;
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
@@ -3019,7 +3022,9 @@ The automated suite checks, among other things:
   shells. Final erase still considers accounts with disabled logins. In both
   automatic passes, missing and foreign-owned homes must not invoke a worker
   or warn. Verify one dispatch for a matching UID, distinct diagnostics on
-  timeout, a symlink loop and owner lookup failure, and an explicit missing-home warning;
+  timeout, a symlink loop and owner lookup failure, and an explicit missing-home
+  warning. Neither worker may enter its action after observing a missing home
+  or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
   runtime symlinks, overflowing UID/GID text, and refusal of direct root cleanup

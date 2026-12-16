@@ -4235,8 +4235,9 @@ test_static_cleanup_and_qualification_contracts() {
         enumerate_users \
         run_all_users_mode \
         run_all_users_migrate_launcher_mode \
-        run_user_home_mode \
-        run_user_home_migrate_launcher_mode \
+        home_is_absent \
+        home_owned_by_uid \
+        dispatch_user_home \
         run_numeric_home_mode; do
         assert_file_contains "${SCRIPT_DIR}/packaging/package-user-cleanup.sh" \
             "${cleanup_phase}() {" \

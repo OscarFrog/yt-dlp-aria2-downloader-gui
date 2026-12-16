@@ -697,8 +697,6 @@ enumerate_users() {
     local getent_output=''
     local _name _passwd uid gid _gecos home login_shell key
     local normalized_uid normalized_gid
-    local passwd_source_usable=false
-    local getent_source_usable=false
     local -a records=()
     local -A seen=()
 
@@ -708,25 +706,22 @@ enumerate_users() {
     esac
 
     if [[ -r /etc/passwd ]]; then
-        passwd_source_usable=true
         while IFS= read -r line || [[ -n ${line} ]]; do
-            records+=("${line}")
+            [[ -z ${line} ]] || records+=("${line}")
         done </etc/passwd
     fi
 
     if command -v getent >/dev/null 2>&1; then
         if getent_output=$(timeout 8s getent passwd 2>/dev/null); then
-            getent_source_usable=true
             if [[ -n ${getent_output} ]]; then
                 while IFS= read -r line || [[ -n ${line} ]]; do
-                    records+=("${line}")
+                    [[ -z ${line} ]] || records+=("${line}")
                 done <<<"${getent_output}"
             fi
         fi
     fi
 
-    if [[ ${passwd_source_usable} == false &&
-        ${getent_source_usable} == false ]]; then
+    if ((${#records[@]} == 0)); then
         warn 'unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup'
         return 0
     fi
@@ -801,23 +796,11 @@ run_all_users_migrate_launcher_mode() {
     enumerate_users --user-home-migrate-launcher
 }
 
-run_user_home_mode() {
-    (($# == 2)) || {
-        usage
-        exit 2
-    }
-    safe_home "$2" || {
-        warn "refusing invalid HOME: $2"
-        exit 64
-    }
-    if [[ -d $2 ]] && ! home_owned_by_uid "$2" "${EUID}"; then
-        warn "refusing --user-home for a HOME not owned by effective uid ${EUID}: $2"
-        exit 77
-    fi
-    cleanup_one_home "$2"
-}
+# Both single-home entry points finish here if the directory is absent.
+# A later appearance must never change a skipped owner check into permission.
+dispatch_user_home() {
+    local owner_status=0
 
-run_user_home_migrate_launcher_mode() {
     (($# == 2)) || {
         usage
         exit 2
@@ -826,11 +809,24 @@ run_user_home_migrate_launcher_mode() {
         warn "refusing invalid HOME: $2"
         exit 64
     }
-    if [[ -d $2 ]] && ! home_owned_by_uid "$2" "${EUID}"; then
-        warn "refusing --user-home-migrate-launcher for a HOME not owned by effective uid ${EUID}: $2"
+    if [[ ! -d $2 ]]; then
+        warn "HOME is unavailable or not mounted; skipping: $2"
+        return 0
+    fi
+    home_owned_by_uid "$2" "${EUID}" || owner_status=$?
+    if ((owner_status != 0)); then
+        if ((owner_status == 1)); then
+            warn "refusing $1 for a HOME not owned by effective uid ${EUID}: $2"
+        else
+            warn "refusing $1 because the HOME owner could not be determined: $2"
+        fi
         exit 77
     fi
-    migrate_launcher_one_home "$2"
+    case $1 in
+        --user-home) cleanup_one_home "$2" ;;
+        --user-home-migrate-launcher) migrate_launcher_one_home "$2" ;;
+        *) return 2 ;;
+    esac
 }
 
 run_numeric_home_mode() {
@@ -863,8 +859,7 @@ main() {
     case ${1:-} in
         --all-users) run_all_users_mode "$@" ;;
         --all-users-migrate-launcher) run_all_users_migrate_launcher_mode "$@" ;;
-        --user-home) run_user_home_mode "$@" ;;
-        --user-home-migrate-launcher) run_user_home_migrate_launcher_mode "$@" ;;
+        --user-home | --user-home-migrate-launcher) dispatch_user_home "$@" ;;
         --numeric-home) run_numeric_home_mode "$@" ;;
         *)
             usage

@@ -726,6 +726,28 @@ test_unavailable_home() {
     mkdir -- "${home}"
     ln -s -- loop "${root}/loop"
     for mode in --user-home --user-home-migrate-launcher; do
+        # A missing HOME must finish at admission. A second availability
+        # check inside a worker must never grant an unchecked late arrival.
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 0 "${mode} skips before worker dispatch" bash -c '
+            source "$1"
+            cleanup_one_home() { exit 91; }
+            migrate_launcher_one_home() { exit 92; }
+            main "$2" "$3"
+        ' bash "${library}" "${mode}" "${missing}"
+        assert_equals "Warning: HOME is unavailable or not mounted; skipping: ${missing}" \
+            "${ASSERT_STDERR}" 'missing directory finishes with one warning'
+        # shellcheck disable=SC2016 # Positional arguments belong to the child.
+        assert_status_split 77 "${mode} refuses an uncertain owner" bash -c '
+            source "$1"
+            stat() { return 1; }
+            cleanup_one_home() { exit 93; }
+            migrate_launcher_one_home() { exit 94; }
+            main "$2" "$3"
+        ' bash "${library}" "${mode}" "${home}"
+        assert_equals "Warning: refusing ${mode} because the HOME owner could not be determined: ${home}" \
+            "${ASSERT_STDERR}" 'lookup failure is distinct from a foreign owner'
+
         # The real dispatcher sees only private fixtures. Intercept the final
         # timeout so no account switch or actual home cleanup can occur.
         # shellcheck disable=SC2016 # Positional arguments belong to the child.
@@ -822,12 +844,28 @@ test_numeric_identity_bounds() {
 
 test_launcher_migration_account_selection() {
     local cleanup_source_copy="${root}/package-user-enumeration-source-only.sh"
+    local empty_copy="${root}/empty-account-sources.sh"
     local fixture_root="${root}/account-selection"
     local helper_mode=''
     local expected=''
 
     sed '$d' "${HELPER}" >"${cleanup_source_copy}"
     chmod 0600 -- "${cleanup_source_copy}"
+
+    # A readable but empty local source plus an empty NSS result must not
+    # suppress the diagnostic. Never dispatch a real account in this fixture.
+    sed -e 's| -r /etc/passwd | -r /dev/null |' -e 's|</etc/passwd|</dev/null|' \
+        "${cleanup_source_copy}" >"${empty_copy}"
+    # shellcheck disable=SC2016 # Positional arguments belong to the child.
+    assert_status_split 0 'no account records' bash -c '
+        source "$1"
+        getent() { return 0; }
+        timeout() { shift; "$@"; }
+        run_as_user() { exit 95; }
+        enumerate_users
+    ' bash "${empty_copy}"
+    assert_equals 'Warning: unable to enumerate users from /etc/passwd or getent; skipping all-user cleanup' \
+        "${ASSERT_STDERR}" 'lack of account records is reported'
 
     for helper_mode in --user-home-migrate-launcher --user-home; do
         # Mock every account operation, including records from the host passwd
