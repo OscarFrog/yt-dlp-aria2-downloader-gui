@@ -3888,7 +3888,7 @@ test_static_release_contracts() {
     assert_file_fragments_ordered "${SCRIPT_DIR}/download-video.sh" \
         'shared legacy destination locks across all historical roots' \
         'resolve_coordination_roots() {' \
-        '"${PRIVATE_ARIA2_HELPER}" coordination-roots' \
+        'capture_aria2_reply candidates coordination-roots' \
         'mapfile -t RESOURCE_LOCK_ROOTS' \
         'acquire_output_lock() {' \
         'if ! resolve_coordination_roots; then' \

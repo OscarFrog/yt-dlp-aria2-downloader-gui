@@ -2736,6 +2736,12 @@ The automated suite checks, among other things:
   distinct diagnostics for absent, duplicate and invalid transport fields.
   An empty first value must fail even when followed by a valid one. Valid
   ownership headers must reach the distinct file checks (73 and 13).
+  Inject embedded NUL into all three replies, missing or surplus classifier LF
+  and trailing LF after each receipt terminator. Require 65 before any file
+  identity can be adopted. Keep the helper error when a read also fails.
+  Reject malformed private and coordination root replies with 73. Fail the
+  shell's end marker after a successful build and require 65. Only the
+  helper's actual collision may report an existing destination and exit 1.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed

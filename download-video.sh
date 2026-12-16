@@ -883,8 +883,8 @@ resolve_lock_root() {
     fi
     # The shared Python allocator verifies the actual local filesystem and
     # owner-only access before any URL, cookie or subprocess temporary is written.
-    if ! candidate=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" private-root \
-        "${root_options[@]}"); then
+    # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
+    if ! capture_aria2_reply candidate private-root "${root_options[@]}"; then
         error 'no safe local private directory is available for download metadata.'
         return 73
     fi
@@ -896,11 +896,12 @@ resolve_coordination_roots() {
     local candidates='' root
     # One root can be valid after alias deduplication. Require the final
     # delimiter and a separate end marker before trusting a short read.
-    if ! candidates=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" coordination-roots && printf '.'); then
+    # shellcheck disable=SC2310 # Capture checks both pipeline statuses.
+    if ! capture_aria2_reply candidates coordination-roots; then
         error 'unable to authenticate every historical coordination directory; refusing admission.'
         return 73
     fi
-    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}" || return 73
+    mapfile -t RESOURCE_LOCK_ROOTS <<<"${candidates}"$'\n.' || return 73
     ((${#RESOURCE_LOCK_ROOTS[@]} >= 2)) || return 73
     [[ ${RESOURCE_LOCK_ROOTS[-1]} == . ]] || return 73
     unset 'RESOURCE_LOCK_ROOTS[-1]'
@@ -983,28 +984,34 @@ acquire_output_lock() {
     return 0
 }
 
-# Assign one absolute template to the caller only after the producer and the
-# frame both succeed. Keep the final LF observable across command substitution.
-read_native_output_template() {
-    local output_variable=$1 frame=''
+# The caller supplies a local variable name, the helper action and its argv.
+# Read bytes before command substitution can discard NUL or trailing newlines.
+capture_aria2_reply() {
+    (($# >= 2)) || return 2
+    local reply_variable=$1
+    shift
+    local reply_bytes='' line_terminated
+    case $1 in
+        resource-plan | build) line_terminated=false ;;
+        private-root | coordination-roots | classify | check-native-final) line_terminated=true ;;
+        *) return 2 ;;
+    esac
     local -a statuses=()
-    frame=$(
+    reply_bytes=$(
         set -o pipefail
         {
-            python3 -I -B "${PRIVATE_ARIA2_HELPER}" check-native-final \
-                --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
-                --final-output-dir "${FINAL_OUTPUT_DIR}" \
-                --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
-                --ownership "${RESOURCE_STATE_FILE}" && printf '.'
+            python3 -I -B "${PRIVATE_ARIA2_HELPER}" "$@" || exit $?
+            # Only the helper can report an existing destination with status 1.
+            printf '.' || exit 65
         } | (
             # Normal EOF leaves a short unterminated record. Success means
             # NUL or the byte limit, both invalid before Bash can discard NUL.
-            if IFS= LC_ALL=C read -r -d '' -n 65536 frame; then
+            if IFS= LC_ALL=C read -r -d '' -n 65536 reply_bytes; then
                 exit 65
             elif (($? != 1)); then
                 exit 65
             fi
-            printf '%s' "${frame}" || exit 65
+            printf '%s' "${reply_bytes}" || exit 65
         ) || {
             statuses=("${PIPESTATUS[@]}")
             # A malformed response must not hide an explicit helper error.
@@ -1015,8 +1022,29 @@ read_native_output_template() {
             exit 65
         }
     ) || return $?
-    [[ ${frame} == /*$'\n.' ]] || return 65
-    frame=${frame%$'\n.'}
+    # Keep the producer's own final dot for the receipt parser. For other
+    # actions remove exactly one LF, leaving any extra record visible.
+    [[ ${reply_bytes} == *. ]] || return 65
+    reply_bytes=${reply_bytes%.}
+    if [[ ${line_terminated} == true ]]; then
+        [[ ${reply_bytes} == *$'\n' ]] || return 65
+        reply_bytes=${reply_bytes%$'\n'}
+    fi
+    if [[ $1 == private-root ]]; then
+        [[ ${reply_bytes} == /* && ${reply_bytes} != *$'\n'* && ${reply_bytes} != *$'\r'* ]] || return 65
+    fi
+    printf -v "${reply_variable}" '%s' "${reply_bytes}"
+}
+
+read_native_output_template() {
+    local output_variable=$1 frame=''
+    # shellcheck disable=SC2310 # Preserve the helper status on refusal.
+    capture_aria2_reply frame check-native-final \
+        --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
+        --final-output-dir "${FINAL_OUTPUT_DIR}" \
+        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
+        --ownership "${RESOURCE_STATE_FILE}" || return $?
+    [[ ${frame} == /* ]] || return 65
     [[ ${frame} != */ && ${frame} != *$'\n'* && ${frame} != *$'\r'* ]] || return 65
     printf -v "${output_variable}" '%s' "${frame}"
 }
@@ -1030,18 +1058,19 @@ acquire_resource_reservations() {
     local -a profile_options=() records=()
     [[ ${YOUTUBE_HLS_FIREFOX} != true ]] || profile_options+=(--hls)
     begin_signal_registration
-    reservation_keys=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-plan \
+    # shellcheck disable=SC2310 # Finish registration before propagating failure.
+    capture_aria2_reply reservation_keys resource-plan \
         --plan "${PRIVATE_ARIA2_PLAN}" --state "${pending_state}" \
         --url-file "${YTDLP_BATCH_FILE_TMP}" --mode "${MODE}" \
         --output-dir "${OUTPUT_DIR}" --final-output-dir "${FINAL_OUTPUT_DIR}" \
-        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}" --with-identities) || status=$?
+        --final-output-identity "${FINAL_OUTPUT_IDENTITY}" "${profile_options[@]}" --with-identities || status=$?
     if ((status != 0)); then
         finish_signal_registration
         return "${status}"
     fi
     # Only the producer can identify its exclusive creations. A later stat
     # confirms that receipt, never grants ownership of a different file.
-    if [[ ${reservation_keys} == *$'\n'* && ${reservation_keys%%$'\n'*} =~ ${PRIVATE_OUTPUT_IDENTITIES} ]]; then
+    if [[ ${reservation_keys} == *$'\n.' && ${reservation_keys%%$'\n'*} =~ ${PRIVATE_OUTPUT_IDENTITIES} ]]; then
         state_identity=${BASH_REMATCH[1]}
         PRIVATE_ARIA2_REPLAY_IDENTITY=${BASH_REMATCH[2]}
     else
@@ -3588,7 +3617,8 @@ prepare_output_directory() {
         report_abandoned_private_aria2_staging
     else
         local media_root=''
-        if ! media_root=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" private-root --disk); then
+        # shellcheck disable=SC2310 # An invalid disk-root reply forbids workspace creation.
+        if ! capture_aria2_reply media_root private-root --disk; then
             error 'this destination requires a private local disk workspace, but none is usable.'
             exit 73
         fi
@@ -4146,10 +4176,10 @@ plan_selected_transport() {
     if [[ ${ARIA2_HTTPS_DIRECT_SAFE} == true ]]; then
         classifier_security_options+=(--allow-https-direct)
     fi
-    if ! classification_output=$(python3 -I -B \
-        "${PRIVATE_ARIA2_HELPER}" classify \
+    # shellcheck disable=SC2310 # Any helper or frame error forbids transport.
+    if ! capture_aria2_reply classification_output classify \
         "${classifier_security_options[@]}" \
-        --plan "${PRIVATE_ARIA2_PLAN}"); then
+        --plan "${PRIVATE_ARIA2_PLAN}"; then
         error 'unable to classify the selected download transport.'
         exit 65
     fi
@@ -4282,14 +4312,15 @@ execute_selected_transport() {
             )
         fi
         begin_signal_registration
-        build_receipt=$(python3 -I -B "${PRIVATE_ARIA2_HELPER}" build --with-identities \
+        # shellcheck disable=SC2310 # Keep destination collisions distinct from other failures.
+        capture_aria2_reply build_receipt build --with-identities \
             "${builder_security_options[@]}" \
             --plan "${PRIVATE_ARIA2_PLAN}" \
             --output-dir "${OUTPUT_DIR}" \
             --staging-dir "${PRIVATE_ARIA2_STAGING}" \
             --private-dir "${PRIVATE_ARIA2_METADATA}" \
             --aria2-input "${PRIVATE_ARIA2_INPUT}" \
-            --manifest "${PRIVATE_ARIA2_MANIFEST}") || build_status=$?
+            --manifest "${PRIVATE_ARIA2_MANIFEST}" || build_status=$?
         if ((build_status != 0)); then
             finish_signal_registration
             if ((build_status == 1)); then

@@ -167,11 +167,26 @@ run_supervised_ytdlp() { DOWNLOAD_STATUS=0; }
 python3() {
     test "$1 $2 $3 $4" = "-I -B helper $phase" || return 92
     printf 'injected %s\n' "$phase" >&2
-    printf '%s' "$payload"
+    [[ $payload != '<COLLISION>' ]] || return 1
+    if [[ $payload == *'<NUL>'* ]]; then
+        printf '%s\0%s' "${payload%%<NUL>*}" "${payload#*<NUL>}"
+    else
+        printf '%s' "$payload"
+    fi
 }
 get_path_identity() { return 1; }
 parse_arguments() {
     phase=$1 payload=$2
+    if [[ $payload == '<END-ERROR>' ]]; then
+        payload=$'owned 1:2 3:4\n.'
+        printf() {
+            if [[ $# == 1 && $1 == . ]]; then
+                builtin printf 'end failed\n' >&2
+                return 1
+            fi
+            builtin printf "$@"
+        }
+    fi
     PRIVATE_ARIA2_HELPER=helper PRIVATE_ARIA2_PLAN=/dev/null
     MODE=audio MACHINE_PROGRESS=false YOUTUBE_HLS_FIREFOX=false
     OUTPUT_DIR=. YTDLP_BIN=unused YT_DLP_OPTIONS=()
@@ -180,6 +195,8 @@ parse_arguments() {
         classify) plan_selected_transport; printf '%s %s\n' "$PRIVATE_TRANSPORT" "$PRIVATE_TRANSFER_COUNT" ;;
         resource-plan) acquire_resource_reservations ;;
         build) execute_selected_transport ;;
+        private-root) resolve_lock_root; [[ $OUTPUT_LOCK_ROOT == /tmp ]] || exit 94 ;;
+        coordination-roots) resolve_coordination_roots; [[ $RESOURCE_LOCK_ROOT == /tmp ]] || exit 95 ;;
         *) exit 93 ;;
     esac
     exit 0
@@ -190,6 +207,20 @@ main "$@"
         for command, payload, status, diagnostic in (
             ('classify', 'transport=direct\ntransfer_count=1\n', 0, ''),
             ('classify', 'transfer_count=16\ntransport=native\n', 0, ''),
+            ('private-root', '/tmp\n', 0, ''),
+            ('private-root', '/t<NUL>mp\n', 73, 'no safe local private directory'),
+            ('private-root', '/tmp\n\n', 73, 'no safe local private directory'),
+            ('coordination-roots', '/tmp\n', 0, ''),
+            ('coordination-roots', '/t<NUL>mp\n', 73, 'unable to authenticate every historical'),
+            ('classify', 'transport=direct\ntransfer_count=1', 65, 'unable to classify'),
+            ('classify', 'transport=direct\ntransfer_count=1\n\n', 65, 'unexpected output'),
+            ('classify', 'transport=dir<NUL>ect\ntransfer_count=1\n', 65, 'unable to classify'),
+            ('resource-plan', 'ow<NUL>ned 1:2 3:4\n.', 65, ''),
+            ('resource-plan', 'owned 1:2 3:4\n.\n', 65, ''),
+            ('build', 'ow<NUL>ned 1:2 3:4\n.', 65, 'unable to build'),
+            ('build', '<END-ERROR>', 65, 'unable to build'),
+            ('build', '<COLLISION>', 1, 'destination already exists'),
+            ('build', 'owned 1:2 3:4\n.\n', 65, 'invalid ownership receipt'),
             ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=\ntransport=direct\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=native\ntransfer_count=1\ntransport=direct\n', 65, 'duplicate transports'),
@@ -206,9 +237,10 @@ main "$@"
                                         input=actor, text=True, capture_output=True, timeout=5)
                 marker = f'injected {command}\n'
                 self.assertEqual(result.stderr.count(marker), 1)
+                self.assertEqual(result.stderr.count('end failed\n'), int(payload == '<END-ERROR>'))
                 self.assertEqual(result.returncode, status, result.stderr)
                 expected = 'native 16\n' if payload.startswith('transfer_count=16') else 'direct 1\n'
-                self.assertEqual(result.stdout, expected if status == 0 else '')
+                self.assertEqual(result.stdout, expected if command == 'classify' and status == 0 else '')
                 if diagnostic:
                     self.assertIn(diagnostic, result.stderr)
                 else:

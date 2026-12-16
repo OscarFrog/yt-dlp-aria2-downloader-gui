@@ -788,6 +788,12 @@ dependencies between adjacent helpers use explicit paths. Both interpreter
 invocations in a supervised Python operation need their own flags.
 
 The initial yt-dlp pass resolves formats and filenames but does not download.
+The Bash engine reads short helper replies before command substitution can
+strip NUL or trailing LF. It requires fewer than 65,536 bytes including the
+engine's completion marker. The helper must succeed. Path and classification
+replies end with LF. Reservation and build receipts end with their own dot
+and no trailing bytes. Only the reader uses the C locale for byte counting.
+
 `private-aria2-plan.py` provides the shared storage allocator and these transport commands:
 
 - `resource-plan` derives normalized filename-family locks and the full
