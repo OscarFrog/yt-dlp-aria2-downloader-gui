@@ -32,10 +32,12 @@ class ContractReader(NamedTuple):
     check_paths: Callable[[list[str]], None]
     digest_bytes: Callable[[bytes], str]
     distinct_keys: Callable[[list[tuple]], dict]
+    emit_report: Callable[[dict | bytes], None]
     finite_number: Callable[[str], float]
     impact_summary: Callable[[dict, set, set], dict]
     import_candidates: Callable[[str, list], set]
     read_regular: Callable[[Path, int], bytes]
+    report_error: Callable[[Exception], int]
     source_language: Callable[[str], str | None]
 
 
@@ -785,13 +787,12 @@ def main(argv=None):
     try:
         if args.action == "tools":
             inventory = tool_inventory(args.expect)
-            print(json.dumps(inventory, separators=(",", ":")))
+            contracts.emit_report(inventory)
             return 65 if inventory["unavailable"] or inventory["matches"] is False else 0
         if args.action == "index":
-            if sys.stdout.isatty():
+            if sys.stdout is None or sys.stdout.isatty():
                 raise contracts.RegisterError("redirect the private index to a new file")
-            sys.stdout.buffer.write(build_index(args))
-            sys.stdout.buffer.flush()
+            contracts.emit_report(build_index(args))
             return 0
         if args.action == "selection":
             result = selection_receipt(args.inventory, args.inventory_sha256, args.expect)
@@ -801,13 +802,10 @@ def main(argv=None):
             result = lookup_index(args)
         # Assemble before writing. A refusal on the last file must not publish
         # an apparently usable partial report for preceding files.
-        print(json.dumps(result, ensure_ascii=True, separators=(",", ":"), allow_nan=False))
+        contracts.emit_report(result)
     except (OSError, sqlite3.Error, ValueError, SyntaxError,
             RecursionError, OverflowError) as error:
-        message = (str(error) if isinstance(error, contracts.RegisterError)
-                   else "cannot read or export contract inventory")
-        print(f"Error: {message}.", file=sys.stderr)
-        return 65
+        return contracts.report_error(error)
     return 0
 
 

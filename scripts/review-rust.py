@@ -153,6 +153,7 @@ def scan_rust(source: bytes, parser_fd: int) -> dict:
     owners: list[tuple[int, int]] = []
     names: set[str] = set()
     sites: list[dict] = []
+    call_ranges: set[tuple[int, int]] = set()
     exits: list[dict] = []
     boundaries: list[dict] = []
     for line in lines:
@@ -178,11 +179,13 @@ def scan_rust(source: bytes, parser_fd: int) -> dict:
             anonymous = {"Closure": "<closure>", "AsyncBlock": "<async>"}.get(kind)
             if (name_range == "-") != (anonymous is not None):
                 raise ValueError("invalid Rust declaration name")
-            name = (
-                anonymous
-                if anonymous is not None
-                else coords.text(coords.offsets(name_range, extent))
-            )
+            name_end = extent[0]
+            if anonymous is None:
+                name_bounds = coords.offsets(name_range, extent)
+                name = coords.text(name_bounds)
+                name_end = name_bounds[1]
+            else:
+                name = anonymous
             identifier = f"{name}@{location[0]}:{location[1]}"
             if identifier in names:
                 raise ValueError("duplicate Rust declaration identity")
@@ -205,6 +208,8 @@ def scan_rust(source: bytes, parser_fd: int) -> dict:
                 raise ValueError("invalid Rust parameters")
             if has_params:
                 position = coords.offsets(params, extent)
+                if position[0] < name_end:
+                    raise ValueError("invalid Rust parameter order")
                 entry.update(
                     parameters=coords.text(position),
                     parameter_span=coords.span(position),
@@ -212,6 +217,10 @@ def scan_rust(source: bytes, parser_fd: int) -> dict:
             declarations.append(entry)
             owners.append(extent)
         elif tag == "C":
+            # Nested calls can share a start, but never their entire span.
+            if extent in call_ranges:
+                raise ValueError("duplicate Rust call span")
+            call_ranges.add(extent)
             raw_callee, raw_receiver, raw_args = extra
             callee = coords.offsets(raw_callee, extent)
             if (kind == "MethodCall") != (raw_receiver != "-") or (

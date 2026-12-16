@@ -51,8 +51,39 @@ def site_partition(expected: Sequence[str], groups: Mapping[str, Sequence[str]],
     return links
 
 
+def _owner_sites(sources: Iterable[tuple[str, str, Mapping]], direct: Sequence[str],
+                 embedded: Sequence[str]) -> dict:
+    """Partition verified syntax by source and lexical owner, including top-level calls."""
+    remaining = {"direct": set(direct), "embedded": set(embedded)}
+    grouped = {}
+    seen = set()
+    for scope, source, records in sources:
+        if (scope not in remaining or not isinstance(source, str) or not source.strip()
+                or source in seen):
+            raise ValueError("invalid or duplicate progress source")
+        seen.add(source)
+        grouped[scope, source, None] = []
+        for declaration in records["declarations"]:
+            owner = declaration["id"]
+            if not isinstance(owner, str) or not owner.strip() or (scope, source, owner) in grouped:
+                raise ValueError("invalid or duplicate progress owner")
+            grouped[scope, source, owner] = []
+        for call in records["sites"]:
+            key = scope, source, call["owner"]
+            if key not in grouped:
+                raise ValueError("unknown progress owner")
+            site = source + "@" + ":".join(map(str, call["span"]))
+            if site not in remaining[scope]:
+                raise ValueError("unexpected or repeated owner site")
+            remaining[scope].remove(site)
+            grouped[key].append(site)
+    if any(remaining.values()):
+        raise ValueError("incomplete owner selection")
+    return grouped
+
+
 def site_progress(*, commit: str, tree: str, direct: Sequence[str], embedded: Sequence[str],
-                  rows: Iterable[Mapping]) -> dict:
+                  rows: Iterable[Mapping], sources: Iterable[tuple[str, str, Mapping]] | None = None) -> dict:
     """Report scoped review of distinct calls, never infer contract closure or execution."""
     if not all(isinstance(s, str) and re.fullmatch(r"[a-f0-9]{40}", s) for s in (commit, tree)):
         raise ValueError("invalid candidate")
@@ -88,8 +119,15 @@ def site_progress(*, commit: str, tree: str, direct: Sequence[str], embedded: Se
                 "total": len(ids), "priority": sum(site in priorities for site in ids),
                 "remaining_local": None if tally["unreconciled"] else len(ids) - tally["reviewed"]}
 
-    return {"schema": 1, "commit": commit, "tree": tree, "direct": counts(direct),
-            "embedded": counts(embedded), "all": counts(selected)}
+    result: dict = {"schema": 1, "commit": commit, "tree": tree, "direct": counts(direct),
+                    "embedded": counts(embedded), "all": counts(selected)}
+    if sources is not None:
+        grouped = _owner_sites(sources, direct, embedded)
+        result["owners"] = [
+            {"scope": scope, "source": source, "owner": owner, **counts(ids)}
+            for (scope, source, owner), ids in grouped.items()
+        ]
+    return result
 
 
 def plan_checks(durations_ms: Mapping[str, int], workers: int) -> tuple[list[str], int, int]:

@@ -108,7 +108,9 @@ evidence. For a small edit the diff and its focused check usually suffice.
   reviewed groups and pending IDs against the independent selection.
   For every progress update, use the [same call counts](TESTING.md#report-call-progress)
   from `site_progress`. Keep priority, review, continuity, closure and execution
-  distinct. Reconcile scope changes before comparing snapshots.
+  distinct. Reconcile scope changes before comparing snapshots. For per-function
+  exports include embedded owners and top-level calls. Check every row against
+  its site IDs and reconcile the columns with both source totals.
 - For repeated lookups in any review, build or reuse the
   [private contract index](TESTING.md#look-up-functions-and-calls) with
   `scripts/review-index.py` from the verified detailed scan. Batch names,

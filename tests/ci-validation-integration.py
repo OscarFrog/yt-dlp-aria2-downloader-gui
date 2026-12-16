@@ -4550,6 +4550,7 @@ class ContractRegisterTests(unittest.TestCase):
     def test_malformed_operands_are_refused_in_summary_and_detail(self):
         for operands, flow, reason in (('[42]', None, b"invalid source operands"),
                                        (42, None, b"invalid structured syntax"),
+                                       ('[]', '{"path":{"used":false,"used":true}}', b"duplicate key"),
                                        ('[]', '{"x":NaN}', b"invalid numeric value"),
                                        ('[]', '{"x":1e999}', b"invalid numeric value")):
             with contextlib.closing(sqlite3.connect(self.database)) as db:
@@ -4663,6 +4664,41 @@ class ReviewEvidenceTests(unittest.TestCase):
             progress(**{**selection, "embedded": "e"}, rows=rows)
         with self.assertRaisesRegex(ValueError, "^invalid candidate$"):
             progress(**{**selection, "commit": "abc"}, rows=rows)
+
+    def test_owner_rows_keep_embedded_top_level_and_homonyms_distinct(self):
+        source = {"commit": HEAD, "tree": TREE}
+        unit = "host.sh@4:body.py"
+        records = {"declarations": [{"id": "f"}, {"id": "empty"}],
+                   "sites": [{"span": [1, 0, 1, 3], "owner": None},
+                             {"span": [2, 0, 2, 3], "owner": "f"}]}
+        direct = ["host.sh@1:0:1:3", "host.sh@2:0:2:3"]
+        embedded = [unit + "@1:0:1:3", unit + "@2:0:2:3"]
+        rows = [dict(source, id=site, decision=decision, reference="e", reference_id=site)
+                for site, decision in zip(direct + embedded, ("priority", "local review",
+                                          "not reconciled", "historical continuity pending"), strict=True)]
+        inputs = dict(source, direct=direct, embedded=embedded, rows=rows)
+        sources = [("direct", "host.sh", records), ("embedded", unit, records)]
+        report = self.reader.site_progress(**inputs, sources=iter(sources))
+        groups = report.pop("owners")
+        self.assertEqual(report, self.reader.site_progress(**inputs))
+        self.assertEqual([(g["source"], g["owner"], g["total"], g["remaining_local"]) for g in groups],
+                         [("host.sh", None, 1, 1), ("host.sh", "f", 1, 0), ("host.sh", "empty", 0, 0),
+                          (unit, None, 1, None), (unit, "f", 1, 1), (unit, "empty", 0, 0)])
+        self.assertEqual([groups[i][field] for i, field in enumerate(
+            ["priority", "reviewed", "total", "unreconciled", "continuity"])], [1, 1, 0, 1, 1])
+        first, second = records["sites"]
+        for damaged, reason in (
+                (sources[:1], "incomplete owner selection"),
+                (sources + sources[:1], "invalid or duplicate progress source"),
+                ([sources[0], ("direct", unit, records)], "unexpected or repeated owner site"),
+                ([sources[0], ("embedded", unit, dict(records, sites=[first, first]))],
+                 "unexpected or repeated owner site"),
+                ([sources[0], ("embedded", unit, dict(records, declarations=[{"id": "f"}] * 2))],
+                 "invalid or duplicate progress owner"),
+                ([sources[0], ("embedded", unit, dict(records, sites=[first, dict(second, owner="other")]))],
+                 "unknown progress owner")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                self.reader.site_progress(**inputs, sources=damaged)
 
     def test_plan_preserves_jobs_ties_and_better_original_schedule(self):
         plan = self.reader.plan_checks
@@ -5171,6 +5207,42 @@ class BashSyntaxTests(unittest.TestCase):
                     self.assertEqual(str(caught.exception), reason)
             parser.assert_not_called()
 
+    def test_missing_word_parts_cannot_invent_a_literal_exit(self):
+        raw = b'exit"$suffix"\n'
+        start, middle, end = ({"Offset": n, "Line": 1, "Col": n + 1} for n in (0, 4, 13))
+        parts = [{"Type": "Lit", "Pos": start, "End": middle},
+                 {"Type": "DblQuoted", "Pos": middle, "End": end}]
+        word = {"Pos": start, "End": end, "Parts": parts}
+        command = {"Type": "CallExpr", "Pos": start, "End": end, "Args": [word]}
+        tree = {"Type": "File", "Stmts": [{"Cmd": command}]}
+        for altered, reason in ((parts, None), (parts[:1], "incomplete Bash word parts"),
+                                (parts[1:], "incomplete Bash word parts"),
+                                ([parts[0], *parts], "invalid Bash word part order or span")):
+            damaged = copy.deepcopy(tree)
+            damaged["Stmts"][0]["Cmd"]["Args"][0]["Parts"] = altered
+            with self.subTest(reason=reason), patch.object(self.backend, "parse_image", return_value=damaged) as injected:
+                if reason:
+                    with self.assertRaisesRegex(self.backend.BashScanError, f"^{reason}$"):
+                        self.backend.scan_bash(raw, 3)
+                else:
+                    records = self.backend.scan_bash(raw, 3)
+                    self.assertIsNone(records["sites"][0]["command"]["literal"])
+                    self.assertEqual(records["exits"], [])
+                injected.assert_called_once_with(raw, 3)
+
+    def test_parser_survives_closed_standard_input(self):
+        source = self.root / "closed.sh"
+        source.write_bytes(b"echo ok\n")
+        # Close only the fixture child's stream, before opening the pinned parser.
+        close = "import os,sys; os.close(0); os.execv(sys.executable,[sys.executable,'-IB',*sys.argv[1:]])"
+        result = subprocess.run([sys.executable, "-IB", "-c", close,
+                                 str(PROJECT / "scripts/review-contracts.py"), "scan", "--details",
+                                 "--shfmt", str(self.cached_parser()), "--", source.name],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15, cwd=self.root)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        site, = json.loads(result.stdout)["files"][source.name]["records"]["sites"]
+        self.assertEqual(site["command"]["literal"], "echo")
+
     def test_pinned_parser_bounds_collect_the_child_and_preserve_the_callers_descriptor(self):
         parser = self.cached_parser()
         pin = (PROJECT / "scripts/dev-tools/shfmt-pin.env").read_text(encoding="ascii")
@@ -5573,6 +5645,37 @@ class IncrementalSyntaxTests(unittest.TestCase):
         spec.loader.exec_module(reader)
         return reader
 
+    def test_no_success_on_incomplete_or_missing_output(self):
+        reader = self.load_reader()
+        inventory = self.root / "inventory"
+        inventory.write_bytes(b"probe.py\n")
+        args = ["selection", "--inventory", str(inventory), "--inventory-sha256",
+                hashlib.sha256(inventory.read_bytes()).hexdigest()]
+        with contextlib.redirect_stdout(None), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(reader.main(args), 65)
+        self.assertEqual(err.getvalue(), "Error: missing report output.\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(None):
+            self.assertEqual(reader.main([*args[:-1], "0" * 64]), 65)
+        self.assertEqual(out.getvalue(), "")
+        for binary in (False, True):
+            for step in ("write", "flush"):
+                with self.subTest(binary=binary, step=step), patch.object(sys, "stdout") as stream:
+                    stream.isatty.return_value = False
+                    sink = stream.buffer if binary else stream
+                    sink.write.side_effect = len if step == "flush" else lambda data: len(data) - 1
+                    sink.flush.side_effect = OSError(errno.ENOSPC, "synthetic output failure")
+                    with patch.object(reader, "build_index", return_value=b"synthetic index") as build, \
+                            contextlib.redirect_stderr(io.StringIO()) as err:
+                        index = ["index", "--baseline", "unused", "--baseline-sha256", "0" * 64,
+                                 "--commit", HEAD, "--tree", TREE]
+                        self.assertEqual(reader.main(index if binary else args), 65)
+                    self.assertEqual(build.call_count, int(binary))
+                    sink.write.assert_called_once()
+                    self.assertEqual(sink.flush.call_count, int(step == "flush"))
+                    reason = ("cannot read or export contract inventory" if step == "flush" else
+                              "incomplete index output" if binary else "incomplete report output")
+                    self.assertEqual(err.getvalue(), f"Error: {reason}.\n")
+
     def test_index_build_refuses_lost_or_aliased_site_lookups(self):
         """A missing duplicate must fail even when both calls occupy the same source line."""
         source = self.root / "a.py"
@@ -5960,6 +6063,7 @@ class IncrementalSyntaxTests(unittest.TestCase):
         (self.root / "sample.py").write_bytes(b"f(x,y)\ng(z)\n")
         scan = self.scan(self.root, "sample.py")
         for field, reason in (
+                ("duplicate", b"duplicate syntax call span"),
                 ("callee", b"callee outside syntax call"),
                 ("order", b"invalid syntax operand order or range"),
                 ("extent", b"invalid syntax operand order or range"),
@@ -5968,7 +6072,9 @@ class IncrementalSyntaxTests(unittest.TestCase):
                 damaged = copy.deepcopy(scan)
                 row = damaged["files"]["sample.py"]
                 first, second = row["records"]["sites"]
-                if field == "callee":
+                if field == "duplicate":
+                    row["records"]["sites"][1] = copy.deepcopy(first)
+                elif field == "callee":
                     first["callee"] = second["callee"]
                 elif field == "order":
                     first["operands"].reverse()
@@ -6078,6 +6184,7 @@ class RustSyntaxTests(unittest.TestCase):
         complete = header + row + end
         cases = (
             ("valid", complete, 0, None),
+            ("parameter-over-name", complete.replace("4:6", "3:4"), 0, "invalid Rust parameter order"),
             ("empty", "", 0, "Rust parser failed or produced an invalid report size"),
             ("stale", complete.replace("{nonce}", "old"), 0, "Rust syntax report source or request mismatch"),
             ("wrong-source", complete.replace("{ino}", "0"), 0, "Rust syntax report source or request mismatch"),
@@ -6127,6 +6234,20 @@ class RustSyntaxTests(unittest.TestCase):
         spec.loader.exec_module(reader)
         return reader
 
+    def test_duplicate_rust_site_does_not_replace_a_call_with_the_same_start(self):
+        backend = self.review_module("review-rust")
+        source = b"f()()"
+        outer = "C\t-\tCall\t0:5\t0:3\t-\t"
+        inner = "C\t-\tCall\t0:3\t0:1\t-\t"
+        with patch.object(backend, "read_report", return_value=[outer, inner]) as reader:
+            sites = backend.scan_rust(source, -1)["sites"]
+            self.assertEqual([s["span"] for s in sites], [[1, 0, 1, 5], [1, 0, 1, 3]])
+            reader.assert_called_once_with(source, -1)
+        with patch.object(backend, "read_report", return_value=[outer, outer]) as reader:
+            with self.assertRaisesRegex(ValueError, "^duplicate Rust call span$"):
+                backend.scan_rust(source, -1)
+            reader.assert_called_once_with(source, -1)
+
     def test_receiver_must_precede_the_method_in_both_protocols(self):
         """Use x.f() with a real, overlapping or trailing receiver."""
         backend = self.review_module("review-rust")
@@ -6150,6 +6271,18 @@ class RustSyntaxTests(unittest.TestCase):
                         reader.validate_call_ranges("rust", site)
                 else:
                     reader.validate_call_ranges("rust", site)
+
+    def test_rust_parameter_coordinates_include_delimiters_and_utf8_columns(self):
+        reader = self.review_module("review-contracts")
+        entry = dict(kind="Method", span=[1, 0, 3, 5], parameters="(\n    é: T)",
+                     parameter_span=[1, 4, 2, 10])
+        reader.validate_rust_parameters(entry)
+        reader.validate_rust_parameters(dict(entry, kind="Closure", parameters="||", parameter_span=[1, 0, 1, 2]))
+        for change in ({"parameter_span": None}, {"parameter_span": [1, 4, 2, 9]},
+                       {"parameter_span": [3, 1, 4, 10]}, {"parameters": "f"},
+                       {"kind": "Impl"}, {"kind": "Closure"}):
+            with self.subTest(change=change), self.assertRaisesRegex(reader.RegisterError, "^invalid Rust parameter span$"):
+                reader.validate_rust_parameters(entry | change)
 
     def test_rust_call_forms_survive_only_with_complete_protocol_fields(self):
         """A missing kind or receiver must not downgrade a cached method to a call."""
@@ -6181,12 +6314,18 @@ class RustSyntaxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as private:
             (Path(private) / "probe.rs").write_bytes(source)
             (Path(private) / "empty.rs").write_bytes(b"// No declarations.\n")
+            # syn retains this incomplete declaration as opaque tokens.
+            (Path(private) / "opaque.rs").write_bytes(b"impl A { fn absent(); }")
             command = [sys.executable, "-IB", str(PROJECT / "scripts/review-contracts.py"), "scan",
                        "--details", "--rust-parser", binary, "--rust-parser-sha256", digest,
-                       "--", "probe.rs", "empty.rs"]
+                       "--", "probe.rs", "empty.rs", "opaque.rs"]
             result = subprocess.run(command, cwd=private, capture_output=True, timeout=30)
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         files = json.loads(result.stdout)["files"]
+        opaque = files["opaque.rs"]["records"]
+        scope, = opaque["declarations"]
+        self.assertEqual((scope["kind"], scope["name"]), ("Impl", "A"))
+        self.assertEqual(opaque["boundaries"], [{"kind": "Verbatim", "span": [1, 9, 1, 21], "owner": scope["id"]}])
         self.assertEqual(files["empty.rs"]["counts"], {"declarations": 0, "sites": 0, "exits": 0, "boundaries": 0})
         self.assertEqual(files["probe.rs"]["source_sha256"], hashlib.sha256(source).hexdigest())
         records = files["probe.rs"]["records"]

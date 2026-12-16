@@ -210,10 +210,26 @@ impl<'ast> Visit<'ast> for Index {
         }
     }
 
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        if let syn::ImplItem::Verbatim(_) = node {
+            self.record(3, "Verbatim", node.span(), &[]);
+        } else {
+            visit::visit_impl_item(self, node);
+        }
+    }
+
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
         self.function("Method", node.span(), &node.sig, |s| {
             visit::visit_impl_item_fn(s, node)
         });
+    }
+
+    fn visit_trait_item(&mut self, node: &'ast syn::TraitItem) {
+        if let syn::TraitItem::Verbatim(_) = node {
+            self.record(3, "Verbatim", node.span(), &[]);
+        } else {
+            visit::visit_trait_item(self, node);
+        }
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
@@ -420,6 +436,22 @@ mod tests {
         );
         assert!(out.body.contains("B\t0\tAttribute\t"));
         assert!(out.body.contains("B\t-\tVerbatim\t"));
+    }
+
+    #[test]
+    fn preserves_opaque_impl_and_trait_members() {
+        let out = collect("impl A { fn absent(); fn live() { ok(); } }").unwrap();
+        assert_eq!(out.counts, [2, 1, 0, 1]);
+        assert!(out.body.contains("B\t0\tVerbatim\t9:21\n"));
+        assert!(out.body.contains("C\t1\tCall\t"));
+
+        // Exercise the visitor independently of which trait syntax syn accepts.
+        let source = "fn future();";
+        let opaque = syn::TraitItem::Verbatim(source.parse().unwrap());
+        let mut index = Index::new(0, source.len());
+        index.visit_trait_item(&opaque);
+        assert_eq!(index.error, None);
+        assert_eq!(index.body, "B\t-\tVerbatim\t0:12\n");
     }
 
     #[test]

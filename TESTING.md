@@ -326,6 +326,27 @@ not require a new reading. Report declaration review, target, binding,
 behavior, output consumption, contract closure and execution separately
 from their own evidence. Never infer them from this partition.
 
+For per-function tables, also pass `sources` to `site_progress`. Use the
+verified records for each source and fragment with its own qualified ID.
+The source-specific site spelling for this option is
+`source@start_line:start_byte:end_line:end_byte`.
+
+```python
+sources = [("direct", path, data["records"]) for path, data in scan["files"].items()]
+sources.extend(("embedded", key, item["syntax"]["records"]) for key, item in fragments.items())
+report = helpers["site_progress"](commit=commit, tree=tree, direct=direct_ids,
+                                  embedded=embedded_ids, rows=ledger_rows, sources=sources)
+```
+
+In `report["owners"]`, join on scope, source and declaration ID. Keep the
+`None` owner for top-level calls and retain declarations with zero sites.
+Missing or duplicate site assignments and unknown owners invalidate the
+export. Reopen the table, verify each row against its source IDs and sum
+each status separately, including unresolved sites. The label of a host
+file cannot substitute for a fragment ID. Derive line references from
+the current command and operands, including generated launcher routes.
+An index of the host alone does not establish coverage of its fragments.
+
 Compare only like scopes and definitions. On a change, publish both
 identities and reconcile IDs in both directions. Separate retained, moved,
 changed, added, retired and unmatched sites. Unmatched does not imply
@@ -870,13 +891,18 @@ in the contract register. Record the exact selection and open boundaries so
 another agent can resume the same work.
 
 The scanner checks the order and containment of each callee, optional Rust
-method receiver and operand both on collection and on reuse. A malformed
+method receiver and operand both on collection and on reuse. Nested calls
+may start at the same byte but must have distinct complete spans. Keep
+parameter text and byte ranges together for Rust and reject repeated JSON
+keys even in structured fields of the register. A malformed
 record invalidates the entire receipt. Preserve it for diagnosis and rebuild
 from verified sources. Geometry alone cannot authenticate the original
 source or prove execution. Literal Bash `command -p` dispatch can identify
 a possible `return` or `exit`. Lookup flags and computed words still require
-separate review. Rust `safe fn` declarations inside foreign blocks retain
-their external implementation boundary. Unsupported foreign tokens appear
+separate review. Require ordered coverage of each Bash word, allowing
+escaped line continuations between its parts. Rust `safe fn` declarations
+inside foreign blocks retain their external implementation boundary.
+Opaque foreign, implementation and trait items appear
 as `Verbatim` and remain open for manual inspection.
 
 To check the CLI from a clean checkout, run
@@ -884,7 +910,10 @@ To check the CLI from a clean checkout, run
 The tests build local fixtures and compare a two-tree incremental scan with
 a cold result. They also exercise malformed snapshots and stale parser receipts.
 Exit 0 from the scanner means that it exported the requested syntax. An
-inspection refusal exits 65; discard its stdout. Confirm the selected and
+inspection refusal exits 65. Discard stdout on any failure, including a
+short write or failed flush. Require a complete report and its digest
+before reuse. A closed input stream must not displace a parser executable
+when the child installs its own streams. Confirm the selected and
 executed native parser tests independently when reviewing backend changes.
 
 Run the reader and both adapters together with `ContractRegisterTests`,
@@ -1110,6 +1139,11 @@ comparison on matching inputs. See [Verify review improvements](#verify-review-i
 For compact deltas include the path, owner, rule, severity, diagnostic and
 matched source context. Keep unmatched or ambiguous moves visible. Check
 the tool's exit status and complete output before comparing any rows.
+
+On Python 3.15 with Pylint 4.1.5 and dill 0.4.1, use `--jobs=1` for the
+whole selection. The parallel serializer reads the removed `co_lnotab`
+attribute before analysis starts. Recheck parallel mode on a toolchain
+change with the same files and diagnostics before enabling it.
 
 | Tool | Evidence to collect |
 | --- | --- |
