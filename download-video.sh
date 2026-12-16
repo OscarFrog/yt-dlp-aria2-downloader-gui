@@ -4144,6 +4144,13 @@ plan_selected_transport() {
                     exit 65
                 fi
                 PRIVATE_TRANSPORT=${classification_line#transport=}
+                case ${PRIVATE_TRANSPORT} in
+                    direct | native) ;;
+                    *)
+                        error 'the private transfer classifier returned an invalid transport.'
+                        exit 65
+                        ;;
+                esac
                 ;;
             transfer_count=*)
                 if [[ -n ${PRIVATE_TRANSFER_COUNT} ]]; then
@@ -4172,13 +4179,6 @@ plan_selected_transport() {
         exit 65
     fi
 
-    case ${PRIVATE_TRANSPORT} in
-        direct | native) ;;
-        *)
-            error 'the private transfer classifier returned an invalid transport.'
-            exit 65
-            ;;
-    esac
     if [[ ${ARTE_ENABLED} == true || ${ARTE_AUDIO_ONLY} == true ]]; then
         # HLS video, audio and WebVTT are all handled by the native downloader.
         PRIVATE_TRANSPORT=native

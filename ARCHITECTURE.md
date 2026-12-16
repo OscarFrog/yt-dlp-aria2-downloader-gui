@@ -1044,7 +1044,7 @@ the fallback must never offer the raw live log.
 | Exchange | Producer / consumer | Schema and rejection policy |
 | --- | --- | --- |
 | yt-dlp plan | Planning pass / `classify`, `build`, `check-native-final` | UTF-8 JSON from `--dump-single-json --no-clean-info-json`; upstream schema, not a project version. Exactly one `requested_downloads` object is required. Unknown yt-dlp metadata is not globally rejected; selected fields, component count and paths are validated before use |
-| Classification | `classify` / engine | Two LF-terminated `key=value` lines: `transport=direct` or `transport=native`, then `transfer_count=N` where N is 1–16 without leading zero. The reader allows either order, requires both values, rejects unknown keys, repeated counts, repeated nonempty transport values and invalid final values |
+| Classification | `classify` / engine | Two LF-terminated `key=value` lines containing `transport=direct` or `transport=native`, then `transfer_count=N` where N is 1–16 without leading zero. The reader accepts either order and requires each key exactly once with a valid value. Unknown keys are rejected |
 | Direct-transfer manifest | `build` / `commit` | JSON version `2`, six top-level fields described below; no v1 compatibility. Unknown keys are ignored, not a strict closed-key schema |
 | aria2 input | `build` / aria2c | aria2's line format: one URL followed by indented `out=...` and allowed `header=...` options per item. Contains sensitive replay data; it is not the manifest and never belongs on a shared destination |
 | Build receipt | `build --with-identities` / engine | ASCII `owned DEV:INO DEV:INO`, LF and a final dot. The engine checks both identities, owners and private file modes before transfer. Without the flag the helper emits `transfer_count=N` plus LF |
@@ -1078,10 +1078,10 @@ and consumers must change together. Ignored JSON keys are not authority to
 change the meaning of existing fields.
 The engine disables inherited Bash `nocasematch` on entry. Protocol keys,
 transport names and ownership receipts use literal case in every locale.
-The classification transport duplicate check records only a nonempty value:
-an empty transport record preceding a valid one is currently tolerated, although
-the helper never produces it. Shell capture removes trailing newlines before
-parsing classification output; internal blank or unrecognized lines are errors.
+The engine validates each classification field as it arrives. An empty
+transport fails immediately even if followed by a valid one. Shell capture
+removes trailing newlines before parsing classification output. Internal
+blank or unrecognized lines are errors.
 
 ### Track catalogue, selection and assembly
 

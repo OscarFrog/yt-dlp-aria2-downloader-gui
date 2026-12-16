@@ -2713,7 +2713,9 @@ The automated suite checks, among other things:
   installer without running their entry points automatically. Invoke the
   engine entry point with inherited `nocasematch` and inject one classifier,
   reservation or build reply. Require literal protocol spelling, both valid
-  transports and rejection of uppercase replies with status 65. Valid
+  transports and rejection of uppercase replies with status 65. Check
+  distinct diagnostics for absent, duplicate and invalid transport fields.
+  An empty first value must fail even when followed by a valid one. Valid
   ownership headers must reach the distinct file checks (73 and 13).
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
