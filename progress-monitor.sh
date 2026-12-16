@@ -12,8 +12,14 @@ cleanup() {
     exec 3<&- 2>/dev/null || true
 }
 
+# A failed startup diagnostic must not trigger the progress reader's PIPE
+# handler in the parent or replace the selected error under errexit.
+monitor_stderr() {
+    (printf '%s\n' "$@" >&2) || :
+}
+
 usage() {
-    printf 'Usage: %s LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR\n' "${0##*/}" >&2
+    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR"
 }
 
 process_is_running() {
@@ -1079,23 +1085,23 @@ initialize_progress_inputs() {
     # shellcheck disable=SC2310 # Each resolution failure rejects the supplied directory.
     if ! resolve_progress_path output_dir "${output_dir}" \
         || [[ ! -d ${output_dir} ]]; then
-        printf 'Error: invalid output directory: %s\n' "$5" >&2
+        monitor_stderr "Error: invalid output directory: $5"
         exit 2
     fi
 
     if [[ ! ${worker_pid} =~ ^[1-9][0-9]*$ ]]; then
-        printf 'Error: invalid worker PID: %s\n' "${worker_pid}" >&2
+        monitor_stderr "Error: invalid worker PID: ${worker_pid}"
         exit 2
     fi
     case ${profile} in
         video | audio) ;;
         *)
-            printf 'Error: invalid profile: %s\n' "${profile}" >&2
+            monitor_stderr "Error: invalid profile: ${profile}"
             exit 2
             ;;
     esac
     if [[ ! -f ${log_file} || ! -r ${log_file} ]]; then
-        printf 'Error: progress log is missing or unreadable: %s\n' "${log_file}" >&2
+        monitor_stderr "Error: progress log is missing or unreadable: ${log_file}"
         exit 66
     fi
 
@@ -1141,8 +1147,10 @@ open_progress_log() {
     # read -N returns all bytes currently available at EOF, including a partial
     # record, so no asynchronous tail/tr pipeline or timed-read fragment can be
     # lost. Carriage-return console updates are normalized in memory.
-    if ! exec 3<"${LOG_FILE}"; then
-        printf 'Error: unable to open progress log: %s\n' "${LOG_FILE}" >&2
+    # Keep FD 3 in this shell. Suppress only Bash's redirection diagnostic,
+    # which would otherwise reach the same failed stderr before ours.
+    if ! { exec 3<"${LOG_FILE}"; } 2>/dev/null; then
+        monitor_stderr "Error: unable to open progress log: ${LOG_FILE}"
         return 66
     fi
 }

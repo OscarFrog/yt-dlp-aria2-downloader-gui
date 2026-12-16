@@ -52,12 +52,16 @@ does not implement a second download pipeline.
 | Portable launcher management | `install-gui.sh` plus `private-launcher-manager.py` | Run from a Git checkout or ZIP | Validate the request, then install or remove the current user's desktop launcher through anchored filesystem operations |
 | Fedora bootstrap | `install-fedora.sh` | Published beside release packages | Authenticate a release RPM on Fedora 45, install dependencies and the package, then prepare managed runtimes |
 
-The engine, GUI, runtime manager and Fedora installer select their own
+The engine, GUI, progress monitor, runtime manager and Fedora installer select their own
 exit statuses for invalid input or failed startup. A failed diagnostic write
 must preserve that decision. Isolate the stderr writer from SIGPIPE without
 changing signal handling in the parent or its workers. The same rule applies
 to fallback dialog messages, transfer failures, recovery notices and EXIT
 warnings. Record an HLS cleanup veto before reporting the mismatch.
+The monitor reserves normal termination on a broken progress pipe for
+the Zenity reader. A broken diagnostic sink during startup preserves
+status 2 for invalid inputs or 66 for an unavailable log, including a
+failed open after a successful readability check.
 Requested help on stdout
 and machine-readable outputs retain their own delivery contracts.
 

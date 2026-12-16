@@ -1240,7 +1240,22 @@ exit 0"""
 prune_old_logs
 printf 'continued\\n'
 exit 0"""
+        vanished_log = r"""printf 'log\n' >admitted
+initialize_progress_state() {
+    [[ $LOG_FILE == admitted && -f $LOG_FILE ]] || exit 81
+    mv -- admitted vanished || exit 82
+    printf 'log moved\n'
+}
+main admitted 1 result video ."""
         cases = (
+            ('progress-monitor.sh', 'main', 2, b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR\n'),
+            ('progress-monitor.sh', 'main foreign 1 result video missing', 2,
+             b'Error: invalid output directory: missing\n'),
+            ('progress-monitor.sh', 'main foreign 0 result video .', 2, b'Error: invalid worker PID: 0\n'),
+            ('progress-monitor.sh', 'main foreign 1 result invalid .', 2, b'Error: invalid profile: invalid\n'),
+            ('progress-monitor.sh', 'main missing 1 result video .', 66,
+             b'Error: progress log is missing or unreadable: missing\n'),
+            ('progress-monitor.sh', vanished_log, 66, b'Error: unable to open progress log: admitted\n'),
             ('download-video.sh', plan, 39, b'Download failed during format planning with exit code 39.\n'),
             ('download-video.sh', 'DOWNLOAD_STATUS=143\nfinalize_download', 143, b'Download failed with exit code 143.\n'),
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
@@ -1297,7 +1312,12 @@ exit 0"""
                             actor += 'exec 2>&-\n'
                         result = run_actor(root, actor + code + '\nexit 91', stderr=target)
                         markers = b'ready\n'
-                        if code in (dialog, diagnostic):
+                        if code == vanished_log:
+                            markers += b'log moved\n'
+                            self.assertEqual((Path(root) / 'vanished').read_bytes(), b'log\n')
+                            self.assertFalse(os.path.lexists(Path(root) / 'admitted'))
+                            (Path(root) / 'vanished').unlink()
+                        elif code in (dialog, diagnostic):
                             markers += b'dialog failed\n'
                         elif code == settings:
                             markers += b'settings refused\ncontinued\n'
@@ -1309,7 +1329,9 @@ exit 0"""
                             markers += b'probe reached\n'
                         self.assertEqual(result.stdout, markers)
                         if sink == 'normal':
-                            if message.startswith(b'Usage:'):
+                            if filename == 'progress-monitor.sh':
+                                self.assertEqual(result.stderr, message)
+                            elif message.startswith(b'Usage:'):
                                 self.assertTrue(result.stderr.startswith(message), result.stderr)
                             else:
                                 # realpath can print its own localized diagnostic first.

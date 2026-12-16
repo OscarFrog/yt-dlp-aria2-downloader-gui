@@ -2793,6 +2793,13 @@ The automated suite checks, among other things:
   injection only after creating the intended state. Require the exact
   cleanup events, status, intact foreign inode and contents, and successful
   preparation of the FIFO and private files in the positive controls;
+- `DiagnosticStatusTests.test_primary_status_survives_diagnostic_write_failure`
+  checks the monitor's argument count, directory, PID, profile and log
+  diagnostics on normal, closed, full and broken stderr. Move a readable log
+  between admission and opening, require the move marker and its contents,
+  and preserve status 66. Require the exact normal diagnostic on each path.
+  The separate progress-reader tests still require a normal exit on a closed
+  Zenity pipe;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,
