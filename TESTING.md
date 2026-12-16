@@ -2765,6 +2765,13 @@ The automated suite checks, among other things:
   output identifies a regular file inside the destination. Require a real
   call to the resolver double and a positive control for the same record.
   No install or download is attempted;
+- `DiagnosticStatusTests.test_gui_session_registers_only_owned_paths`
+  checks both session and live-log allocation. Inject failed commands with
+  output, empty and extra records, foreign paths, symlinks, group-readable
+  modes and TERM. Reject a nonempty or multiply linked new log. Record the
+  injection only after creating the intended state. Require the exact
+  cleanup events, status, intact foreign inode and contents, and successful
+  preparation of the FIFO and private files in the positive controls;
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,

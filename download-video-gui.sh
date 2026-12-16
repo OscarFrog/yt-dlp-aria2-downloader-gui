@@ -2903,6 +2903,47 @@ collect_download_request() {
     fi
 }
 
+# Only a successful, complete mktemp record may authorize recursive cleanup
+# or log retention. Keep the final LF distinct from bytes in the pathname.
+register_gui_session_path() {
+    (($# == 1)) || return 2
+    local LC_ALL=C
+    local candidate=''
+    local metadata=''
+    local parent=''
+    local prefix=''
+    local -a options=()
+
+    case $1 in
+        directory)
+            parent=${RUNTIME_TMPDIR}
+            prefix=yt-dlp-gui.
+            options=(-d)
+            ;;
+        log)
+            parent=${TEMP_DIR}
+            prefix=live-download-log.
+            ;;
+        *) return 2 ;;
+    esac
+    [[ ${parent} == /* && -d ${parent} && ! -L ${parent} ]] || return 1
+    candidate=$(mktemp "${options[@]}" --tmpdir="${parent}" "${prefix}XXXXXXXX" && printf '.') || return 1
+    [[ ${candidate} == "${parent%/}/${prefix}"????????$'\n.' ]] || return 1
+    candidate=${candidate%$'\n.'}
+    [[ ${candidate##*.} =~ ^[[:alnum:]]{8}$ && ! -L ${candidate} ]] || return 1
+    if [[ $1 == directory ]]; then
+        [[ -d ${candidate} ]] || return 1
+        metadata=$(LC_ALL=C stat -c '%u:%a' -- "${candidate}" 2>/dev/null) || return 1
+        [[ ${metadata} == "${EUID}:700" ]] || return 1
+        TEMP_DIR=${candidate}
+    else
+        [[ -f ${candidate} ]] || return 1
+        metadata=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${candidate}" 2>/dev/null) || return 1
+        [[ ${metadata} == "${EUID}:600:1:0" ]] || return 1
+        LOG_FILE=${candidate}
+    fi
+}
+
 # Create the private session state and build the engine command.
 prepare_gui_session() {
     local validated_state=''
@@ -2934,21 +2975,27 @@ Path: ${STATE_DIR}"
         exit 1
     fi
     prune_old_logs
-    if ! TEMP_DIR=$(mktemp -d --tmpdir="${RUNTIME_TMPDIR}" yt-dlp-gui.XXXXXXXX); then
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Replay signals before starting a failure dialog.
+    if ! register_gui_session_path directory; then
+        finish_signal_registration
         show_error 'Unable to create the temporary working directory.'
         exit 1
     fi
+    finish_signal_registration
     WORKER_IDENTITY_TOKEN="${TEMP_DIR}/worker-identity"
     if ! LOG_TIMESTAMP=$(date '+%Y%m%d-%H%M%S'); then
         show_error 'Unable to determine the timestamp for the diagnostic log.'
         exit 1
     fi
-    if ! LOG_FILE=$(mktemp \
-        --tmpdir="${TEMP_DIR}" \
-        'live-download-log.XXXXXXXX'); then
+    begin_signal_registration
+    # shellcheck disable=SC2310 # Failure leaves the log unregistered.
+    if ! register_gui_session_path log; then
+        finish_signal_registration
         show_error 'Unable to create the private live diagnostic log.'
         exit 1
     fi
+    finish_signal_registration
     readonly RESULT_FILE="${TEMP_DIR}/result.txt"
     readonly PGID_FILE="${TEMP_DIR}/pgid"
     PROGRESS_PIPE="${TEMP_DIR}/progress.pipe"

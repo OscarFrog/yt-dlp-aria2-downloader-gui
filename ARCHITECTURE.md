@@ -176,7 +176,12 @@ claiming post-return immutability.
    then persist only the destination and selected compatible profile; never
    persist the URL.
 3. Create a private temporary session containing a mode-`0600` URL file, live
-   log, result record, and process-group record.
+   log, result record, and process-group record. Register the session directory
+   and live log only after GNU `mktemp` succeeds and emits one complete path
+   under the intended parent. Check the name, type, owner and private mode.
+   The new log must be empty with a single link. Replay a pending signal
+   after accepting or rejecting each path. This assumes a trusted allocator
+   and does not protect against a later replacement by the same UID.
 4. With shell job control explicitly disabled, start `download-video.sh` as the
    directly supervised leader of a dedicated session using no-fork
    `setsid --wait`; the registered PID, PGID, and SID are therefore identical.

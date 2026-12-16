@@ -737,6 +737,115 @@ exit 143
                 if mode == 'replace':
                     self.assertEqual((root / 'original/stdout').read_bytes(), b'PRIVATE_FIXTURE\n')
 
+    def test_gui_session_registers_only_owned_paths(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD/state
+RUNTIME_TMPDIR="$PWD/runtime été"
+PROFILE=audio OUTPUT_DIR=$PWD DOWNLOAD_SCRIPT=unused URL=https://example.invalid/fixture
+stage=$1 fault=$2
+exec 3>&1
+trap cleanup EXIT
+trap 'handle_gui_signal 143; printf "deferred %s\n" "$DEFERRED_SIGNAL_STATUS" >&3' TERM
+show_error() { printf '%s\n' "$1"; }
+signal_gui_children() {
+    [[ $1 == TERM && ! $ZENITY_PID && ! $PROGRESS_MONITOR_PID ]] || exit 81
+    [[ $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 82
+    if [[ -n $TEMP_DIR ]]; then printf 'directory\n'; fi
+    if [[ -n $LOG_FILE ]]; then printf 'log\n'; fi
+}
+mktemp() {
+    local parent target kind path template=${*: -1} status=0
+    case $template in
+        yt-dlp-gui.XXXXXXXX)
+            kind=directory parent=$RUNTIME_TMPDIR
+            [[ $# == 3 && $1 == -d && $2 == "--tmpdir=$parent" ]] || return 83 ;;
+        live-download-log.XXXXXXXX)
+            kind=log parent=$TEMP_DIR
+            [[ -n $parent && $# == 2 && $1 == "--tmpdir=$parent" ]] || return 84 ;;
+        *) command mktemp "$@"; return ;;
+    esac
+    if [[ $stage != "$kind" ]]; then command mktemp "$@"; return; fi
+    target=$PWD/foreign
+    path="$parent/${template%XXXXXXXX}abcdefgh"
+    case $fault in
+        failure) printf '%s\n' "$target" || return 88; status=73 ;;
+        failed-valid) command mktemp "$@" || return 88; status=73 ;;
+        empty) : ;;
+        outside) printf '%s\n' "$target" ;;
+        link)
+            ln -s -- "$target" "$path" || return 86
+            printf '%s\n' "$path" ;;
+        hard-link)
+            path=$(command mktemp "$@") || return 88
+            ln -- "$path" "$PWD/pinned" || return 89
+            printf '%s\n' "$path" ;;
+        nonempty)
+            path=$(command mktemp "$@") || return 88
+            printf 'untrusted\n' >"$path" || return 89
+            printf '%s\n' "$path" ;;
+        extra-lf) command mktemp "$@" && printf '\n' ;;
+        mode)
+            path=$(command mktemp "$@") || return 88
+            chmod g+r -- "$path" || return 89
+            printf '%s\n' "$path" ;;
+        signal|valid) command mktemp "$@" ;;
+        *) return 87 ;;
+    esac || return 88
+    printf 'inject %s %s\n' "$kind" "$fault" >&3 || return 85
+    if [[ $fault == signal ]]; then kill -TERM "$$" || return 90; fi
+    return "$status"
+}
+prepare_gui_session
+[[ -p $PROGRESS_PIPE && -f $LOG_FILE && $(<"$URL_FILE") == https://example.invalid/fixture ]] || exit 88
+printf 'prepared\n'
+'''
+        for stage, message in (('directory', b'Unable to create the temporary working directory.\n'),
+                               ('log', b'Unable to create the private live diagnostic log.\n')):
+            faults = ('failure', 'failed-valid', 'empty', 'outside', 'link', 'extra-lf', 'mode', 'signal', 'valid')
+            if stage == 'log':
+                faults += ('hard-link', 'nonempty')
+            for fault in faults:
+                with self.subTest(stage=stage, fault=fault), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    runtime = root / 'runtime été'
+                    runtime.mkdir(mode=0o700)
+                    foreign = root / 'foreign'
+                    if stage == 'directory':
+                        foreign.mkdir(mode=0o700)
+                        foreign = foreign / 'keep'
+                    foreign.write_bytes(b'PRIVATE_FIXTURE\n')
+                    with foreign.open('rb') as original:
+                        result = subprocess.run(
+                            ['bash', '-s', '--', stage, fault], input=actor.encode('utf-8'),
+                            cwd=root, capture_output=True, timeout=10, check=False,
+                        )
+                        self.assertTrue(foreign.is_file())
+                        self.assertTrue(os.path.samestat(os.fstat(original.fileno()), foreign.lstat()))
+                        self.assertEqual(foreign.read_bytes(), b'PRIVATE_FIXTURE\n')
+                    events = f'inject {stage} {fault}\n'.encode('ascii')
+                    if fault == 'valid':
+                        status = 0
+                        events += b'prepared\ndirectory\nlog\n'
+                    elif fault == 'signal':
+                        status = 143
+                        events += b'deferred 143\ndirectory\n' + (b'log\n' if stage == 'log' else b'')
+                    else:
+                        status = 1
+                        events += message + (b'directory\n' if stage == 'log' else b'')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (status, events, b''))
+                    self.assertEqual(list((root / 'state').iterdir()), [])
+                    if fault == 'hard-link':
+                        self.assertEqual((root / 'pinned').read_bytes(), b'')
+                    if stage == 'directory' and fault in ('link', 'failed-valid', 'extra-lf', 'mode'):
+                        # A rejected receipt grants no authority to remove even an empty directory.
+                        (remaining,) = runtime.iterdir()
+                        self.assertEqual(remaining.is_symlink(), fault == 'link')
+                        self.assertEqual(list(remaining.iterdir()), [remaining / 'keep'] if fault == 'link' else [])
+                    else:
+                        self.assertEqual(list(runtime.iterdir()), [])
+
     def test_zenity_capture_rejects_an_unconfirmed_directory(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
