@@ -4888,6 +4888,17 @@ ordinary observer settings. The
 consumer's ready marker establishes its own progress. Helpers and descendants
 can still exit or change parent while procfs is sampled.
 
+In the GUI timeout subgroup case, two private FIFOs keep the worker and
+its owner from spawning polling children during the first sample. The
+worker publishes the timeout identity and opens its gate before notifying
+the owner. Wait for group recovery and consumer readiness. Only a complete
+sample and a live, matching consumer permit normal release (`R`). A refusal
+uses a separate cleanup byte (`C`) and stays fatal. Require the exact
+acknowledgement, TERM and worker shutdown. Preserve incomplete cleanup as
+a note on the first refusal, including a missing acknowledgement after
+a successful wait. Check the pidfd before draining pipes. Never retry
+a refused sample to obtain a verdict.
+
 A successful observation emits nothing. On the first refusal at a covered
 boundary, the test writes one `process_first_failure` JSON record to stderr.
 It identifies the native operation, phase, attribution and available errno.

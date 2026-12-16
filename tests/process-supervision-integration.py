@@ -1640,12 +1640,14 @@ class ObservationFailureTests(unittest.TestCase):
                         os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
     def test_timeout_subgroup_refusal_keeps_owner_until_shutdown(self):
-        for finish_error in (None, OSError(errno.EIO, 'private test detail'),
+        for finish_error in (None, 'withheld-ack', OSError(errno.EIO, 'private test detail'),
                              subprocess.TimeoutExpired('private test command', 10)):
             with self.subTest(finish_error=type(finish_error).__name__), ExitStack() as handles:
                 method = 'test_gui_stops_timeout_subgroup_after_leader_exit'
                 case = ProcessTests(method)
                 case.setUp()
+                # Direct invocation bypasses unittest's pidfd and gate cleanup.
+                handles.callback(case.doCleanups)
                 parent_fd = os.open(case.root.parent, os.O_RDONLY | os.O_DIRECTORY)
                 handles.callback(os.close, parent_fd)
                 root_name = case.root.name
@@ -1659,6 +1661,8 @@ class ObservationFailureTests(unittest.TestCase):
 
                 def reject_sample(connection, command):
                     if command == 'SAMPLE' and not descriptors:
+                        self.assertEqual((case.root / 'bound').read_bytes(), b'B')
+                        self.assertFalse((case.root / 'ack').exists())
                         consumer = int((case.root / 'ready').read_text())
                         timeout, = case.adoptees
                         for pid, start in ((case.processes[0].pid, None), (consumer, None), timeout):
@@ -1678,7 +1682,9 @@ class ObservationFailureTests(unittest.TestCase):
 
                 def finish(owner, timeout):
                     result = ProcessTests.finish(case, owner, timeout)
-                    if finish_error is not None:
+                    if finish_error == 'withheld-ack':
+                        (case.root / 'ack').rename(case.root / 'withheld-ack')
+                    elif finish_error is not None:
                         raise finish_error
                     return result
 
@@ -1693,6 +1699,8 @@ class ObservationFailureTests(unittest.TestCase):
                     notes = ['Timeout fixture owner collection incomplete'] if finish_error is not None else []
                     self.assertEqual(getattr(first, '__notes__', []), notes)
                     self.assertEqual(case.processes[0].returncode, 0, 'fixture owner was not collected before rescue')
+                    receipt = 'withheld-ack' if finish_error == 'withheld-ack' else 'ack'
+                    self.assertEqual((case.root / receipt).read_bytes(), b'C')
                     self.assertTrue((case.root / 'term').is_file())
                     self.assertTrue((case.root / 'stopped').is_file())
                 finally:
@@ -7884,65 +7892,87 @@ finally:
 
     def test_gui_stops_timeout_subgroup_after_leader_exit(self):
         self.child(resistant=True)
+        # Both shells must be parked before SAMPLE. External polling children
+        # can otherwise disappear during the observer's descendant census.
+        for gate in ('started', 'release'):
+            os.mkfifo(self.root / gate, 0o600)
         source = self.root / 'gui-functions.sh'
         source.write_text(self.source_without_main('download-video-gui.sh'), encoding='utf-8')
         wrapper = self.root / 'gui.sh'
         wrapper.write_text('''#!/bin/bash
 source "$1"
 WORKER_IDENTITY_TOKEN=independent-worker-token
+exec 9<>"$2/started"
 YTDLP_ARIA2_GUI_WORKER_TOKEN=$WORKER_IDENTITY_TOKEN setsid --wait bash -c '
-    timeout --signal=TERM --kill-after=2s 20s python3 "$1" &
+    timeout --signal=TERM --kill-after=2s 20s python3 "$1" 9>&- &
     timeout_pid=$!
     mapfile -d "" -n 1 timeout_stat <"/proc/$timeout_pid/stat" || exit 1
     printf -v lf "\\n"
     [[ ${timeout_stat[0]-} == *"$lf" ]] || exit 1
-    printf "%s" "${timeout_stat[0]}" >"$2/timeout.stat"
-    while [[ ! -s $2/ready ]]; do sleep .01; done
-    while [[ ! -e $2/release ]]; do sleep .01; done
+    printf "%s" "${timeout_stat[0]}" >"$2/timeout.stat" || exit 1
+    exec 8<>"$2/release" || exit 1
+    printf S >&9 || exit 1
+    exec 9>&-
+    IFS= read -r -t 10 -N 1 -u 8 gate || exit 125
+    [[ $gate == R || $gate == C ]] || exit 125
+    printf "%s" "$gate" >"$2/ack" || exit 1
 ' bash "$2/consumer.py" "$2" &
 WORKER_PID=$!
 process_is_direct_child_of "$WORKER_PID" "$BASHPID" WORKER_PID_START_TIME true
-while [[ ! -s $2/ready ]]; do sleep .01; done
+IFS= read -r -t 10 -N 1 -u 9 started || exit 125
+[[ $started == S ]] || exit 125
+exec 9>&-
 recover_worker_pgid "$WORKER_PID"
-deadline=$((SECONDS + 10))
-while [[ ! -e $2/admitted ]]; do
-    ((SECONDS < deadline)) || exit 125
-    sleep .01
-done
-: >"$2/release"
-wait "$WORKER_PID"
+printf B >"$2/bound"
+status=0
+wait "$WORKER_PID" || status=$?
+if ((status != 0)); then
+    stop_worker || :
+    exit "$status"
+fi
 stop_worker
 printf stopped >"$2/stopped"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root)])
+        self.assertEqual(self.wait_file('bound', p), 'B')
         consumer = int(self.wait_file('ready', p))
         status = self.wait_file('timeout.stat', p)
         pid, _, fields = status.rpartition(') ')
         timeout_pid = int(pid.split(' (', 1)[0])
         self.adoptees.add((timeout_pid, int(fields.split()[19])))
-        release = self.root / 'admitted'
+        release = os.open(self.root / 'release', os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, release)
         try:
-            state = self.sample_consumers()
-            row = state['live'][str(consumer)]
+            row = observer.current_process(consumer)
+            self.assertIsNotNone(row)
             self.assertEqual(row['parent'], timeout_pid)
             descriptor = os.pidfd_open(consumer)
             self.addCleanup(os.close, descriptor)
             self.assertTrue(observer.same_process(consumer, row))
-            self.assertFalse(self.timeout_pidfd_terminal(descriptor))
+            self.admit_timeout_launcher({consumer: row}, {consumer: descriptor}, release)
         except BaseException as primary:
             # Unblock the owner for cleanup without converting a refusal to success.
             try:
-                release.touch(exist_ok=False)
+                if os.write(release, b'C') != 1:
+                    primary.add_note('Timeout fixture cleanup acknowledgement incomplete')
+            except OSError:
+                primary.add_note('Timeout fixture cleanup acknowledgement failed')
+            try:
                 self.finish(p, 10)
+                if (p.returncode != 0 or (self.root / 'ack').read_bytes() != b'C'
+                        or (self.root / 'stopped').read_bytes() != b'stopped'
+                        or not (self.root / 'term').is_file()):
+                    primary.add_note('Timeout fixture owner collection incomplete')
             except (OSError, subprocess.TimeoutExpired):
                 primary.add_note('Timeout fixture owner collection incomplete')
             raise
-        release.touch(exist_ok=False)
         # Inherited pipes can outlive the wrapper and hide a premature return.
         self.assertEqual(p.wait(timeout=10), 0)
         self.assertTrue(self.timeout_pidfd_terminal(descriptor),
                         'GUI returned before the timed consumer stopped')
         p.communicate(timeout=5)
+        self.assertEqual((self.root / 'ack').read_bytes(), b'R')
+        self.assertEqual((self.root / 'stopped').read_bytes(), b'stopped')
         self.assertFalse(self.sample_consumers()['live'], 'GUI claimed complete closure with a live timed probe')
         self.assertTrue((self.root / 'term').exists())
 
