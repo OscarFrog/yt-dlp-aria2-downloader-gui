@@ -233,7 +233,14 @@ claiming post-return immutability.
    and revalidated identities establish zombie-only presence. Neither proof
    grants authority to send a real signal to an unauthenticated group.
 7. Accept success only when the worker succeeded and the private result record
-   names a valid final path. Retain a sanitized diagnostic log only when useful;
+   names a valid final path. The engine, GUI and progress monitor count the
+   bytes read including actual LF separators and compare against the size of
+   the regular record. A NUL silently skipped by Bash must invalidate the
+   record. The last nonempty line may lack a final LF. Compare the canonical
+   destination prefix including its slash byte for byte, even under inherited
+   case-insensitive shell matching. The root directory admits any absolute path
+   that passes the remaining checks.
+   Retain a sanitized diagnostic log only when useful;
    when its source exceeds 8 MiB, discard the first potentially partial tail
    line before URL redaction and abandon retention if no useful safe payload
    remains. After validating the state directory's owner and mode, assemble the

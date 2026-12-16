@@ -2769,6 +2769,11 @@ The automated suite checks, among other things:
   GUI rejects a failed final path resolution even when its full or partial
   output identifies a regular file inside the destination. Require a real
   call to the resolver double and a positive control for the same record.
+  Exercise the engine, GUI and monitor against distinct sibling directories
+  differing only in case under `nocasematch`. Reject a NUL in an otherwise
+  valid media path before remux, success or 100% progress. Preserve valid
+  Unicode, trailing empty records and an unterminated last path. Check both
+  the record bytes and the original media inodes and contents.
   No install or download is attempted;
 - `DiagnosticStatusTests.test_zenity_diagnostic_rechecks_ownership_after_question`
   drives the temporary diagnostic with a synthetic Zenity reply. Check URL

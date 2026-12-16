@@ -926,22 +926,34 @@ resolve_progress_path() {
 }
 
 result_file_confirms_output() {
+    local LC_ALL=C
     local candidate=''
     local final_path=''
     local resolved_path=''
+    local record_size=''
+    local bytes=0
 
+    # Bash read discards NUL. Count the bytes and actual LF delimiters so
+    # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
-    while IFS= read -r candidate || [[ -n ${candidate} ]]; do
+    record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
+    while IFS= read -r candidate; do
+        bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${RESULT_FILE}"
+    done <"${RESULT_FILE}" || return 1
+    if [[ -n ${candidate} ]]; then
+        bytes=$((bytes + ${#candidate}))
+        final_path=${candidate}
+    fi
+    test "${bytes}" = "${record_size}" || return 1
 
     [[ -n ${final_path} && ! -L ${final_path} ]] || return 1
     # shellcheck disable=SC2310 # A malformed record cannot justify completion.
     resolve_progress_path resolved_path "${final_path}" || return 1
     [[ -f ${resolved_path} && ! -L ${resolved_path} ]] || return 1
-    [[ ${OUTPUT_DIR} == / || ${resolved_path} == "${OUTPUT_DIR}"/* ]]
+    [[ ${OUTPUT_DIR} == / ]] || test "${resolved_path:0:${#OUTPUT_DIR}+1}" = "${OUTPUT_DIR}/"
 }
 
 render_tick() {

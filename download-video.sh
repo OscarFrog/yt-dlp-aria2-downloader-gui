@@ -2948,17 +2948,29 @@ validate_final_media_file() {
 }
 
 normalize_path_record() {
+    local LC_ALL=C
     local record_file=$1
     local output_dir=$2
     local candidate=''
     local final_path=''
+    local record_size=''
+    local bytes=0
 
-    [[ -f ${record_file} ]] || return 1
-    while IFS= read -r candidate || [[ -n ${candidate} ]]; do
+    # Bash read discards NUL. Count the bytes and actual LF delimiters so
+    # a shortened record cannot silently name a different existing file.
+    [[ -f ${record_file} && -s ${record_file} ]] || return 1
+    record_size=$(LC_ALL=C stat -Lc '%s' -- "${record_file}" 2>/dev/null) || return 1
+    while IFS= read -r candidate; do
+        bytes=$((bytes + ${#candidate} + 1))
         if [[ -n ${candidate} ]]; then
             final_path=${candidate}
         fi
-    done <"${record_file}"
+    done <"${record_file}" || return 1
+    if [[ -n ${candidate} ]]; then
+        bytes=$((bytes + ${#candidate}))
+        final_path=${candidate}
+    fi
+    test "${bytes}" = "${record_size}" || return 1
 
     # A reported symlink cannot authorize remux or cleanup of its target.
     [[ -n ${final_path} && ! -L ${final_path} ]] || return 1
@@ -2969,9 +2981,8 @@ normalize_path_record() {
     final_path=${final_path%$'\n.'}
     [[ ${final_path} != *$'\n'* && ${final_path} != *$'\r'* &&
         -f ${final_path} && ! -L ${final_path} ]] || return 1
-    if [[ ${output_dir} != / && ${final_path} != "${output_dir}"/* ]]; then
-        return 1
-    fi
+    # The directory boundary must stay byte-exact under nocasematch.
+    [[ ${output_dir} == / ]] || test "${final_path:0:${#output_dir}+1}" = "${output_dir}/" || return 1
 
     printf '%s\n' "${final_path}" >"${record_file}" || return 2
     return 0

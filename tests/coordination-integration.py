@@ -644,7 +644,13 @@ report_progress_completion
 ''',
         }
         with tempfile.TemporaryDirectory() as work, ExitStack() as opened:
-            root = Path(work).resolve()
+            parent = Path(work).resolve()
+            root = parent / 'Films été'
+            other = parent / 'films été'
+            root.mkdir()
+            other.mkdir()
+            outside = other / 'film été.ts'
+            outside.write_bytes(b'outside')
             receipt = root / 'receipt'
             ordinary = root / 'film été.ts'
             ordinary.write_bytes(b'other')
@@ -654,7 +660,10 @@ report_progress_completion
             (root / 'nested\nfolder').mkdir()
             (root / 'nested\nfolder' / 'film.ts').write_bytes(b'nested')
             (root / 'alias').symlink_to('nested\nfolder')
-            originals = {ordinary: b'other', root / 'film été.ts\n': b'different',
+            self.assertTrue((root / 'alias' / 'film.ts').is_file())
+            self.assertTrue((root / 'safe' / ordinary.name).samefile(ordinary))
+            self.assertFalse(outside.samefile(ordinary))
+            originals = {ordinary: b'other', outside: b'outside', root / 'film été.ts\n': b'different',
                          root / 'film été.ts\r': b'different', root / 'nested\nfolder/film.ts': b'nested'}
             handles = {path: opened.enter_context(path.open('rb')) for path in originals}
             media = os.fsencode(ordinary)
@@ -669,26 +678,42 @@ report_progress_completion
                 'download-video-gui.sh': (1, b'unconfirmed\n', b''),
                 'progress-monitor.sh': (0, b'37\n# Download ended before the final file was confirmed.\n', b''),
             }
+            cases = {
+                'ordinary': (media + b'\n', True),
+                'safe-parent': (os.fsencode(root / 'safe' / ordinary.name) + b'\n', True),
+                'newline-parent': (os.fsencode(root / 'alias/film.ts') + b'\n', False),
+                'case-different-sibling': (os.fsencode(outside) + b'\n', False),
+                'nul-in-path': (media[:-3] + b'\0' + media[-3:] + b'\n', False),
+                'last-nonempty': (b'unused\n' + media + b'\n\n', True),
+                'unterminated': (media, True),
+            }
+            links = {root / 'safe': '.', root / 'alias': 'nested\nfolder'}
+            for index, suffix in enumerate(('', '\n', '\r')):
+                link = root / f'reported-{index}.ts'
+                link.symlink_to(ordinary.name + suffix)
+                links[link] = ordinary.name + suffix
+                self.assertTrue(link.is_file())
+                cases[f'final-link-{index}'] = (os.fsencode(link) + b'\n', False)
+            folded = {'case-different-sibling', 'nul-in-path', 'last-nonempty', 'unterminated'}
+            self.assertTrue(folded <= cases.keys())
             for script, action in actions.items():
                 source = (PROJECT / script).read_bytes()
                 self.assertTrue(source.endswith(b'main "$@"\n'))
-                actor = source.removesuffix(b'main "$@"\n') + action.encode()
-                for target in (None, 'safe/film été.ts', 'film été.ts', 'film été.ts\n', 'film été.ts\r', 'alias/film.ts'):
-                    with self.subTest(script=script, target=target):
-                        selected = ordinary
-                        valid = target in (None, 'safe/film été.ts')
-                        if target in ('alias/film.ts', 'safe/film été.ts'):
-                            selected = root / target
-                        elif target is not None:
-                            selected = root / 'reported.ts'
-                            selected.unlink(missing_ok=True)
-                            selected.symlink_to(target)
-                        self.assertTrue(selected.is_file())
-                        record = os.fsencode(selected) + b'\n'
+                for case, (record, valid) in cases.items():
+                    with self.subTest(script=script, case=case):
                         receipt.write_bytes(record)
-                        result = subprocess.run(['bash', '-s'], input=actor, cwd=root, capture_output=True, timeout=5)
+                        options = ['-O', 'nocasematch'] if case in folded else []
+                        guard = b'shopt -q nocasematch || exit 83\n' if case in folded else b''
+                        actor = source.removesuffix(b'main "$@"\n') + guard + action.encode()
+                        for link, target in links.items():
+                            self.assertEqual(os.readlink(link), target)
+                        result = subprocess.run(['bash', *options, '-s'], input=actor, cwd=root,
+                                                env=dict(os.environ, LC_ALL='C.UTF-8' if options else 'C'),
+                                                capture_output=True, timeout=5)
                         expected = (0, accepted[script], b'') if valid else refused[script]
                         self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
+                        for link, target in links.items():
+                            self.assertEqual(os.readlink(link), target)
                         normalized = valid and script == 'download-video.sh'
                         self.assertEqual(receipt.read_bytes(), media + b'\n' if normalized else record)
                         for path, handle in handles.items():

@@ -3734,18 +3734,29 @@ run_progress_dialog() {
 # Resolve the final result and prove that it belongs to the selected directory.
 resolve_confirmed_final_path() {
     (($# == 1)) || return 2
+    local LC_ALL=C
     local output_name=$1
     local candidate=''
     local result_path=''
     local resolved=''
+    local record_size=''
+    local bytes=0
 
-    if [[ -s ${RESULT_FILE} ]]; then
-        while IFS= read -r result_path || [[ -n ${result_path} ]]; do
-            if [[ -n ${result_path} ]]; then
-                candidate=${result_path}
-            fi
-        done <"${RESULT_FILE}"
+    # Bash read discards NUL. Count the bytes and actual LF delimiters so
+    # a shortened record cannot silently name a different existing file.
+    [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
+    record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
+    while IFS= read -r result_path; do
+        bytes=$((bytes + ${#result_path} + 1))
+        if [[ -n ${result_path} ]]; then
+            candidate=${result_path}
+        fi
+    done <"${RESULT_FILE}" || return 1
+    if [[ -n ${result_path} ]]; then
+        bytes=$((bytes + ${#result_path}))
+        candidate=${result_path}
     fi
+    test "${bytes}" = "${record_size}" || return 1
 
     [[ -n ${candidate} && ! -L ${candidate} ]] || return 1
     resolved=$(realpath -e -- "${candidate}" 2>/dev/null && printf '.') || return 1
@@ -3753,7 +3764,7 @@ resolve_confirmed_final_path() {
     resolved=${resolved%$'\n.'}
     [[ ${resolved} != *$'\n'* && ${resolved} != *$'\r'* &&
         -f ${resolved} && ! -L ${resolved} ]] || return 1
-    [[ ${OUTPUT_DIR} == / || ${resolved} == "${OUTPUT_DIR}"/* ]] || return 1
+    [[ ${OUTPUT_DIR} == / ]] || test "${resolved:0:${#OUTPUT_DIR}+1}" = "${OUTPUT_DIR}/" || return 1
 
     printf -v "${output_name}" '%s' "${resolved}"
 }
