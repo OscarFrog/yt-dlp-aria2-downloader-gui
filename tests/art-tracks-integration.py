@@ -250,6 +250,34 @@ class CatalogueTests(unittest.TestCase):
                       catalogue["_private"]["excluded"])
         self.assertEqual(self.fetch.calls, [MASTER])
 
+    def test_script_only_keys_and_adapted_siblings_stay_distinct(self):
+        for evidence in ({"url": BASE + "zh-Hans-acc.vtt"},
+                         {"url": BASE + "zh_Hant_MAL.vtt"},
+                         {"url": BASE + "alternate.vtt", "name": "zh-Hans-acc"}):
+            with self.subTest(evidence=evidence):
+                plan, resources = raw_fixture()
+                plan["subtitles"].update({
+                    "zh-Hans": [{"url": BASE + "zh-Hans.vtt", "ext": "vtt"}],
+                    "zh_Hant_FORCED": [{"url": BASE + "ordinary.vtt", "ext": "vtt"}],
+                    "zh": [{"ext": "vtt", **evidence}, {"url": BASE + "translation.vtt", "ext": "vtt"}],
+                })
+                catalogue = ARTE.build_catalogue(plan, FakeFetch(resources))
+                selected = ARTE.choose(ARTE.public_catalogue(catalogue), "all")
+                self.assertEqual({k for k in selected["subtitles"] if k.startswith("zh")},
+                                 {"zh", "zh-hans", "zh-hant-forced"})
+                entries = catalogue["_private"]["subtitles"]
+                self.assertEqual(entries["zh"]["source"]["url"], BASE + "translation.vtt")
+                self.assertEqual(entries["zh-hant-forced"]["role"], "forced")
+                self.assertIn({"kind": "subtitle", "id": "zh-acc", "role": "hearing_impaired"},
+                              catalogue["_private"]["excluded"])
+                self.assertNotIn(evidence["url"], json.dumps(entries))
+
+        self.assertEqual(ARTE.key_language("fr-full"), "fr")
+        self.assertEqual(ARTE.key_language("sr-Latn"), "sr-Latn")
+        for path in ("/le-film-mal.vtt", "/en-full-acc.vtt", "/zh-Hans.vtt", "/sr-Latn.vtt"):
+            with self.subTest(path=path):
+                self.assertEqual(ARTE.role_of({"resource_path": path}, "subtitle"), ("full", False))
+
     def test_spoken_language_aliases_preserve_automatic_subtitle_choice(self):
         families = (("nl", ("nld", "dut")), ("ru", ("rus",)), ("zh", ("chi",)),
                     ("tr", ("tur",)), ("uk", ("ukr",)), ("sv", ("swe",)),
@@ -768,13 +796,18 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue)
         selected, expected, _options = self.apply(catalogue, selection)
-        catalogue["_private"].pop("catalogue_policy")
-        with self.assertRaisesRegex(ARTE.ArteError, "admission policy is obsolete"):
-            self.apply(catalogue, selection)
-        selected["arte_selection"].pop("catalogue_policy")
-        expected["plan_digest"] = ARTE.canonical_digest(selected)
-        with self.assertRaisesRegex(ARTE.ArteError, "admission policy is obsolete"):
-            ARTE.validate_plan_provenance(selected, expected)
+        for previous in (None, "track-local-accessibility-v3"):
+            with self.subTest(previous=previous):
+                for record in (catalogue["_private"], selected["arte_selection"]):
+                    if previous is None:
+                        record.pop("catalogue_policy")
+                    else:
+                        record["catalogue_policy"] = previous
+                with self.assertRaisesRegex(ARTE.ArteError, "admission policy is obsolete"):
+                    self.apply(catalogue, selection)
+                expected["plan_digest"] = ARTE.canonical_digest(selected)
+                with self.assertRaisesRegex(ARTE.ArteError, "admission policy is obsolete"):
+                    ARTE.validate_plan_provenance(selected, expected)
 
     def test_ambiguous_removed_alias_cannot_reenter_with_consistent_digests(self):
         catalogue = self.coherent_alias_catalogue()

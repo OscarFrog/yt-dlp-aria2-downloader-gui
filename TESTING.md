@@ -3080,9 +3080,14 @@ python3 -B tests/art-media-integration.py --real-tools
 ./tests/private-aria2-plan-integration.sh
 ```
 
-The language fixtures keep script and region together through selection,
-including forced and adapted subtitle keys. Exercise mixed catalogues,
-numeric regions, primary-language mux tags and invalid trailing subtags.
+The language fixtures keep script and region through selection, independently
+and together. For script-only tags, check full and forced choices alongside
+adapted siblings identified only by filename or title. Verify the ordinary
+source survives and reject the preceding catalogue policy at apply and resume.
+When updating the script table, use the public four-letter `Type: script`
+subtags from IANA, omitting the private-use range. Keep a negative case
+for an ordinary four-letter word before a possible role suffix.
+Exercise numeric regions, primary-language mux tags and invalid trailing subtags.
 
 The GUI selection fixture models unconfirmed shutdown during a channel
 open failure and a stalled analysis dialog. Both paths must report the

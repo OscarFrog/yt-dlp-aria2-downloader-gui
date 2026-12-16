@@ -1092,8 +1092,13 @@ An obsolete binding requires a new selection. The engine validates the
 explicit YouTube profile before it infers any default track preset.
 
 Discovery and media validation share the language grammar. A primary code
-can also carry both a four-letter script and a two-letter or three-digit
-region. Selection retains both subtags. The muxer and final probe compare
+can carry a four-letter script, a two-letter or three-digit region, or both
+in that order. Extractor keys and track-local accessibility suffixes use the
+same prefix grammar. For a script without a region the key parser uses the
+registered public script codes in the [IANA language subtag registry](https://www.iana.org/assignments/language-subtag-registry/language-subtag-registry).
+For example, `zh-Hans` identifies a script and
+`zh-Hans-acc` also marks adapted subtitles. Earlier catalogue bindings
+require a fresh analysis. The muxer and final probe compare
 the primary language only after validation of the whole tag. Extractor
 suffixes such as `-forced` and `-acc` describe roles separately.
 

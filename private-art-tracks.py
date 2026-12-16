@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v3"
+CATALOGUE_POLICY = "track-local-accessibility-v4"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -54,6 +54,26 @@ ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)(?:,|$)')
 # followed by an alphabetic or numeric region, never two regions or a role.
 REGIONAL_TAG = r"[a-z]{2,3}(?:[-_][a-z]{4})?[-_](?:[a-z]{2}|[0-9]{3})"
 LANGUAGE_TAG = re.compile(r"(?:[a-z]{2,3}(?:[-_][a-z0-9]{2,8})?|" + REGIONAL_TAG + r")", re.ASCII | re.I)
+# A four-letter word alone is ambiguous in a key, label or filename.
+# IANA Language Subtag Registry, Type: script (2026-11-30), excluding
+# private use. This only disambiguates script-only prefixes. It does not
+# restrict a track's declared language or infer a role from that language.
+SCRIPT_SUBTAGS = (
+    "adlm|afak|aghb|ahom|arab|aran|armi|armn|avst|bali|bamu|bass|batk|beng|berf|bhks|blis|bopo"
+    "|brah|brai|bugi|buhd|cakm|cans|cari|cham|cher|chis|chrs|cirt|copt|cpmn|cprt|cyrl|cyrs|deva"
+    "|diak|dogr|dsrt|dupl|egyd|egyh|egyp|elba|elym|ethi|gara|geok|geor|glag|gong|gonm|goth|gran"
+    "|grek|gujr|gukh|guru|hanb|hang|hani|hano|hans|hant|hatr|hebr|hira|hluw|hmng|hmnp|hntl|hrkt"
+    "|hung|inds|ital|jamo|java|jpan|jurc|kali|kana|kawi|khar|khmr|khoj|kitl|kits|knda|kore|kpel"
+    "|krai|kthi|lana|laoo|latf|latg|latn|leke|lepc|limb|lina|linb|lisu|loma|lyci|lydi|mahj|maka"
+    "|mand|mani|marc|maya|medf|mend|merc|mero|mlym|modi|mong|moon|mroo|mtei|mult|mymr|nagm|nand"
+    "|narb|nbat|newa|nkdb|nkgb|nkoo|nshu|ogam|olck|onao|orkh|orya|osge|osma|ougr|palm|pauc|pcun"
+    "|pelm|perm|phag|phli|phlp|phlv|phnx|piqd|plrd|prti|psin|ranj|rjng|rohg|roro|runr|samr|sara"
+    "|sarb|saur|seal|sgnw|shaw|shrd|shui|sidd|sidt|sind|sinh|sogd|sogo|sora|soyo|sund|sunu|sylo"
+    "|syrc|syre|syrj|syrn|tagb|takr|tale|talu|taml|tang|tavt|tayo|telu|teng|tfng|tglg|thaa|thai"
+    "|tibt|tirh|tnsa|todr|tols|toto|tutg|ugar|vaii|visp|vith|wara|wcho|wole|xpeo|xsux|yezi|yiii"
+    "|zanb|zinh|zmth|zsye|zsym|zxxx|zyyy|zzzz"
+)
+KEY_LANGUAGE = r"(?:" + REGIONAL_TAG + r"|[a-z]{2,3}(?:[-_](?:" + SCRIPT_SUBTAGS + r"))?)"
 LANGUAGES = {"fr": "French", "de": "German", "ja": "Japanese", "en": "English",
              "es": "Spanish", "it": "Italian", "pl": "Polish", "pt": "Portuguese",
              "ar": "Arabic", "ru": "Russian", "zh": "Chinese", "ko": "Korean",
@@ -556,7 +576,7 @@ def label_role(value: str, kind: str, field: str, lang: str = "") -> str | None:
             return None
         if kind == "subtitle" and suffix:
             prefix = stem[:suffix.start()]
-            pattern = r"(?:[a-z]{2,3}|" + REGIONAL_TAG + r")$"
+            pattern = KEY_LANGUAGE + r"$"
             if re.search((r"^" if title else r"(?:^|[-_. ])") + pattern, prefix, re.ASCII | re.I):
                 return "hearing_impaired"
     if kind == "audio":
@@ -793,8 +813,8 @@ def selected_root(plan: dict) -> dict:
 def key_language(raw_key: str) -> str:
     """Keep the script and region separate from extractor role suffixes."""
     base = SDH_SUFFIX.sub("", raw_key)
-    base = re.sub(r"-forced$", "", base, flags=re.I)
-    return base if re.fullmatch(REGIONAL_TAG, base, re.ASCII | re.I) else re.split("[-_]", base)[0]
+    base = re.sub(r"[-_]forced$", "", base, flags=re.I)
+    return base if re.fullmatch(KEY_LANGUAGE, base, re.ASCII | re.I) else re.split("[-_]", base)[0]
 
 
 def exclusion_diagnostic(entries: list) -> str:
@@ -896,7 +916,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                     representation = None
             identity = (url, canonical_digest(source["http_headers"]), representation)
             if kind == "subtitle":
-                if not rendition and raw_key.casefold().endswith("-forced"):
+                if not rendition and raw_key.casefold().endswith(("-forced", "_forced")):
                     evidence.setdefault("forced", True)
             role, original = role_of(evidence, kind)
             if role in EXCLUDED_ROLES:
