@@ -1255,8 +1255,11 @@ python3 -B tests/process-supervision-integration.py YtdlpDiagnosticTests YtdlpRe
 ```
 
 The synthetic checks cover bounded lines/output under a memory ceiling, continued
-drainage, descendant-held stderr, filter failure, exact producer status/stdout,
+drainage, descendant-held stderr, filter failure with and without inherited
+`errexit`, exact producer status/stdout,
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
+The process suite also injects `noglob` through `SHELLOPTS` and requires both
+entry points and a fresh child shell to find their own procfs stat records.
 The real-tool suite requires the loopback Unsupported URL, Generic identifier
 and HTTP reason witnesses for its selected yt-dlp binary, including each pinned
 CI matrix version. Raw witness output is inspected in memory only; regression
@@ -1383,6 +1386,7 @@ use the fixed maintenance action for the exact branch.
 | `fix/test-oracle-verdicts` | `./scripts/git-inspect.sh attest-test-oracles` |
 | `audit/tests-apres-fusion` | `./scripts/git-inspect.sh attest-test-audit` |
 | `audit/fonctions-production` | `./scripts/git-inspect.sh attest-production-audit` |
+| `audit/contrats-production` | `./scripts/git-inspect.sh attest-production-contracts` |
 
 Submit each action for explicit review before its first use on a real checkout.
 After approval, invoke it without additional arguments from the physical root
@@ -2746,7 +2750,11 @@ The automated suite checks, among other things:
   the three strict direct-Exec comment variants (including an exact 302-byte
   fixture) and the later stable-link variant, while preserving portable target
   links and any current, modified, out-of-HOME, symbolic-link, mode-changed,
-  or non-regular launcher candidate observed during validation;
+  case-mismatched or non-regular launcher candidate observed during validation.
+  Run the 302-byte fixture under a short private `TMPDIR` that leaves room for
+  its fixed 81-byte target. Exercise inherited `nocasematch` on both exact
+  legacy launchers and near matches. The portable installer must reject
+  uppercase actions with usage status 2 under the same option;
 - real privileged installation and removal of the generated RPM in Fedora 45
   `fresh` and `ffmpeg-free` GitHub Actions environments, including launcher and
   icon cleanup;
@@ -3215,6 +3223,12 @@ python3 -B tests/art-media-integration.py --real-tools
 ./tests/progress-monitor-integration.sh
 ./tests/private-aria2-plan-integration.sh
 ```
+
+Require the GUI to refuse a truncated audio or subtitle choice even if the
+first ID is valid. Keep the successful two-track handoff as a control.
+For media validation, distinguish missing or unavailable stream origins from
+invalid ones at duration, packet probing and final comparison. Exercise flags
+and packet presence with Boolean and fractional impostors as well as integers.
 
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside
