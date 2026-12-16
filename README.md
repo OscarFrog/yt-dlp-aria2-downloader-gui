@@ -211,6 +211,9 @@ download fails instead of publishing an incomplete result.
 ## Audio and subtitles
 
 On compatible sites, **Complete video (MKV)** analyses available tracks.
+After an update, analyse the programme again if an older selection is
+refused. The downloader checks that all references to the same manifest
+agree on the request headers before fetching it.
 Two checklists follow: **Audio tracks**, then **Subtitles**.
 Each window has only **Cancel** and **Continue**; continuing from subtitles starts the download.
 

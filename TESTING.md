@@ -2729,6 +2729,11 @@ The automated suite checks, among other things:
   The bounded validator fixture combines capture, group inspection and wait
   faults with a real child. It checks the first exception by identity, the
   injection order, reaping and pipe closure before fixture cleanup.
+  Simulate a cut SID, a missing start tick, a mismatched PID and malformed
+  ticks alongside intact foreign and local members with a multiline name.
+  A short record must never establish that the group is empty. ESRCH and
+  the kernel reap tuple share a single retry. Check the observed calls and
+  file closure for confirmation, disappearance and repeated uncertainty.
   Wrapper-only and foreground-group HUP/INT/TERM must return
   129/130/143 only after validator reaping and rollback, including deterministic
   retained-non-child PID rejection, already-reaped validator-group rejection,
@@ -2754,7 +2759,8 @@ The automated suite checks, among other things:
   Run the 302-byte fixture under a short private `TMPDIR` that leaves room for
   its fixed 81-byte target. Exercise inherited `nocasematch` on both exact
   legacy launchers and near matches. The portable installer must reject
-  uppercase actions with usage status 2 under the same option;
+  uppercase actions with usage status 2 under the same option. Missing cleanup
+  arguments must also keep status 2 with inherited errexit and closed stderr.
 - real privileged installation and removal of the generated RPM in Fedora 45
   `fresh` and `ffmpeg-free` GitHub Actions environments, including launcher and
   icon cleanup;
@@ -3229,6 +3235,10 @@ first ID is valid. Keep the successful two-track handoff as a control.
 For media validation, distinguish missing or unavailable stream origins from
 invalid ones at duration, packet probing and final comparison. Exercise flags
 and packet presence with Boolean and fractional impostors as well as integers.
+Check both saved and extracted cue times against integer 0 and 1, equal
+Boolean and floating values, and malformed metadata or cue maps. Require
+parser import and child setup failures to retain their causes without a
+cleanup attempt on a process that was never acquired.
 
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside
@@ -3292,7 +3302,11 @@ selection modes retain explicit choices and reject obsolete selection states.
 Discovery must fetch only master metadata. Exercise ordinary audio and
 subtitle aliases with and without URL fragments before display. Check the
 selected format and original URL, distinct queries and header scopes, and
-separate DASH representations on a master with a fragment.
+separate DASH representations on a master with a fragment. Check mixed
+spellings of one master with and without a fragment. Expect one request,
+preserved replay URLs and the same role exclusions. Reject conflicting
+headers before fetching, including an upper-case scheme. A different query
+still requires its own request. Reject private v5 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
 Unknown or contradictory subtitle languages are retained
@@ -4281,7 +4295,10 @@ A held foreign stat descriptor produces real ESRCH after reaping: retirement mus
 refuse, resume the authenticated parent and leave its sibling/pipe alive until
 the test releases its own barrier after the verdict.
 Confirmed zombie-only state requires stable inventories of every
-thread; a zombie leader alone is insufficient. It means no live consumer can
+thread. The timed supervisor and the three embedded predicates must reject
+a repeated nondecimal start tick on the leader or a sibling. The valid case
+must read both full inventories. A zombie leader alone is insufficient.
+Quiescence means no live consumer can
 use a descriptor, not that the application reaped every descendant. Production engine/GUI
 lost-authority checks require two complete, stable inventories and identity/state
 revalidation, with uncertain observations preserving state. Timed helpers also
@@ -4326,6 +4343,10 @@ share a two-read limit. Tests cover every known kernel state sampled before
 reap, a fresh valid identity, disappearance, persistent/transposed transient
 errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
+An exit before the initial stop must wake the non-consuming probe wait,
+fail admission and still reach child retirement, close and mask restoration.
+Check session and start identities before and after opening a simulated
+pidfd. A malformed generation must not authorize delivery.
 The disposable capability probe retires its child, attempts pidfd closure and
 restores the caller's signal mask even after a failed close. A cleanup OS error
 keeps an earlier failure primary. A Python interrupt delivered while restoring

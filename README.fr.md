@@ -216,6 +216,9 @@ le téléchargement échoue au lieu de publier un résultat incomplet.
 ## Audio et sous-titres
 
 Sur les sites compatibles, **Complete video (MKV)** analyse les pistes disponibles.
+Après une mise à jour, relancez l’analyse du programme si une ancienne
+sélection est refusée. Avant de récupérer un manifeste, le logiciel vérifie
+que toutes les références à ce manifeste prévoient les mêmes en-têtes HTTP.
 Deux listes à cocher suivent : **Audio tracks**, puis **Subtitles**.
 Chaque fenêtre comporte uniquement **Cancel** (annuler) et **Continue** (continuer) ;
 continuer depuis les sous-titres lance le téléchargement.

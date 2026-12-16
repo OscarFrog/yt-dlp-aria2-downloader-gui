@@ -240,11 +240,18 @@ def validate_provenance(plan: dict, expected: dict) -> None:
 def subtitle_parser():
     source = Path(__file__).with_name("private-art-subtitle.py")
     spec = importlib.util.spec_from_file_location("art_subtitle_validation", source)
-    if spec is None or spec.loader is None:
+    if source.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Subtitle reference parser is unavailable")
     sys.dont_write_bytecode = True
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Subtitle reference parser is unavailable") from exc
+    error = getattr(module, "SubtitleError", None)
+    if (not callable(getattr(module, "parse_srt", None))
+            or not isinstance(error, type) or not issubclass(error, Exception)):
+        raise MediaError("Subtitle reference parser is unavailable")
     return module
 
 
@@ -253,6 +260,13 @@ def parse_subtitle_cues(parser, payload: bytes) -> list[dict]:
         return parser.parse_srt(payload)
     except parser.SubtitleError as exc:
         raise MediaError(str(exc)) from exc
+
+
+def has_integer_cue_times(cues: object) -> bool:
+    """Enforce the SRT parser's millisecond types before comparing saved JSON values."""
+    return (isinstance(cues, list) and bool(cues)
+            and all(isinstance(cue, dict) and type(cue.get("start_ms")) is int
+                    and type(cue.get("end_ms")) is int for cue in cues))
 
 
 def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
@@ -283,7 +297,8 @@ def read_subtitle_reference(path: Path | None, expected: dict) -> dict:
                 raise MediaError("Prepared subtitle is not a bounded private file")
             payload = handle.read(MAX_JSON_BYTES + 1)
         if (len(payload) > MAX_JSON_BYTES or hashlib.sha256(payload).hexdigest() != entry.get("sha256")
-                or not entry.get("cues") or parse_subtitle_cues(parser, payload) != entry["cues"]):
+                or not has_integer_cue_times(entry.get("cues"))
+                or parse_subtitle_cues(parser, payload) != entry["cues"]):
             raise MediaError("Prepared subtitle differs from its independent source reference")
     return reference
 
@@ -371,9 +386,13 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
     selector = None
     primary = None
-    process = subprocess.Popen([executable, "-v", "error", *arguments],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               preexec_fn=child_limit)
+    try:
+        process = subprocess.Popen([executable, "-v", "error", *arguments],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   preexec_fn=child_limit)
+    except subprocess.SubprocessError as exc:
+        # A refused child resource limit fails before Popen transfers ownership.
+        raise MediaError("Media probe could not be opened") from exc
     try:
         data = bytearray()
         deadline = time.monotonic() + timeout
@@ -827,11 +846,11 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                 if type(forced) is not int or forced != int(track["role"] == "forced"):
                     raise MediaError("Output forced subtitle disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
-        cues = probe.get("subtitle_cues") or {}
-        if set(cues) != {track["id"] for track in prepared["tracks"]}:
+        cues = probe.get("subtitle_cues", {})
+        if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:
             raise MediaError("Final subtitle reference inventory changed")
         for track in prepared["tracks"]:
-            if not cues.get(track["id"]) or cues[track["id"]] != track["cues"]:
+            if not has_integer_cue_times(cues.get(track["id"])) or cues[track["id"]] != track["cues"]:
                 raise MediaError("Final subtitle cues differ in count, text or exact millisecond timing")
         if baseline is not None:
             source_video, source_audio, _ = check_counts(baseline, expected, source=True)
@@ -840,12 +859,13 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
         video_default = video[0].get("disposition", {}).get("default", 0)
         if type(video_default) is not int or video_default != 1:
             raise MediaError("Output video default disposition is invalid")
-        format_tags = (probe.get("format") or {}).get("tags") or {}
+        container = probe.get("format", {})
+        format_tags = container.get("tags", {}) if isinstance(container, dict) else None
         if not isinstance(format_tags, dict) or set(key.lower() for key in format_tags) - {"encoder"}:
             raise MediaError("Output retains unexpected extraction metadata")
         for stream in [*video, *audio, *subtitles]:
-            tags = stream.get("tags") or {}
-            if set(key.lower() for key in tags) - {"language", "title", "duration", "encoder"}:
+            tags = stream.get("tags", {})
+            if not isinstance(tags, dict) or set(key.lower() for key in tags) - {"language", "title", "duration", "encoder"}:
                 raise MediaError("Output retains unexpected stream metadata")
 
 

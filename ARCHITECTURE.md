@@ -130,6 +130,10 @@ cannot publish only a subset of the three managed leaves. Validator cleanup
 observes child exit with `waitid(WNOWAIT)` without releasing the leader's PID.
 It sends KILL only while that unreaped child still anchors the session group,
 checks group quiescence, and then reaps the leader and closes captured output.
+Group inspection requires a PID-prefixed, LF-terminated stat record with
+decimal group, session and start fields. A truncated SID cannot exclude a
+member from the group. ESRCH or the kernel's transient reap tuple allows a
+single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
 group and wait errors. A failed wait still closes the capture pipe. Neither
 closing it nor reporting a warning establishes successful child reaping.
@@ -591,7 +595,10 @@ sufficient. Unavailable capabilities cause status 69. The supervisor's
 bounded diagnostic is best effort on stderr only. An absent, closed or
 broken diagnostic stream must preserve that status and leave stdout alone.
 Failure after admission
-never grants cleanup permission. A zombie thread leader remains active while
+never grants cleanup permission. The initial stop observation also waits for
+exit without reaping the probe. An early exit fails admission. Both process
+and thread start ticks must be decimal before they can identify a generation.
+A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `private-process-signals.sh` beside the physical entry point. It defines the identity-bound signal and escalation functions. Each caller owns its traps, grace periods and cleanup decisions.
@@ -655,8 +662,9 @@ authenticated PID, checks its start identity and SID, sends STOP through the
 pidfd and verifies a stopped state (`T`/`t`) with unchanged identity. While the
 target is frozen, two complete task inventories must find every thread stopped
 and the same nonempty set of task IDs/start identities. Children of every thread
-are inspected. A stat record needs its numeric PID prefix and final newline,
-and each child ID needs its terminating space. A child must name the frozen
+are inspected. A stat record needs its numeric PID prefix, decimal start
+ticks and final newline, and each child ID needs its terminating space.
+A child must name the frozen
 parent both before and after the child pidfd is opened. Authenticated children
 in the same session are stopped recursively
 while their parent remains frozen, preventing a startup wrapper from recreating
@@ -1182,7 +1190,12 @@ It caches a complete body only after its stream closes successfully. The opener
 handles intermediate redirect bodies separately. A refusal by the track header
 or URL policy closes its intermediate response without consuming its body.
 For discovery, compare HTTP requests without client-side URL fragments.
-Keep query strings and header scopes distinct. A shared DASH manifest,
+Check all aliases of each master for conflicting headers before the first
+fetch. Fetch the first spelling once per request and associate the DASH
+representation table with every alias.
+Normalize the scheme consistently with and without a fragment. Preserve
+queries, including an empty query delimiter. Earlier private catalogues
+and replays require fresh analysis. A shared DASH manifest,
 including one named with a fragment, still requires a representation match.
 Keep each chosen source URL intact for the private plan and replay checks.
 Reject previous catalogue policies at apply and replay, including audio-only
@@ -1376,7 +1389,11 @@ expected tail and agrees with its source component's clock; a long
 subtitle/container duration cannot compensate for a truncated audio or video.
 Every final subtitle is extracted as SRT and its complete normalized text,
 cue count and start/end milliseconds are compared with the independent
-reference after all postprocessing. One FFmpeg pass extracts every selected
+reference after all postprocessing. Both sets of cue times must contain
+integer milliseconds. Optional metadata and cue maps may be absent, but
+explicit values must be objects. Parser loading errors and failure to set
+the extraction child's file size limit stop validation before publication.
+One FFmpeg pass extracts every selected
 subtitle, with per-file and aggregate output limits and a size-dependent
 60–1800-second deadline. FFprobe output and time are bounded, with per-stream
 15-second probes under an overall supervised deadline. Once probing ends,
@@ -1774,7 +1791,7 @@ that tree:
   reject the placeholder homes `/nonexistent` and `/var/empty` even with a
   trailing slash. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
-  The caller's locale does not affect the decision. Warnings and
+  The caller's locale does not affect the decision. Usage text, warnings and
   removal notices are best effort. A broken output pipe must preserve the
   helper's status and let independent cleanup continue;
 

@@ -804,7 +804,8 @@ class CatalogueTests(unittest.TestCase):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue)
         selected, expected, _options = self.apply(catalogue, selection)
-        for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4"):
+        for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
+                         "track-local-accessibility-v5"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1014,11 +1015,17 @@ class CatalogueTests(unittest.TestCase):
             ARTE.validate_plan_provenance(plan, expected)
 
     def test_master_request_uses_agreed_resource_scopes(self):
-        fetch = mock.Mock(side_effect=AssertionError("admission must precede network access"))
         self.plan["formats"][0]["http_headers"] = {"X-Test-Scope": "fixture"}
-        with self.assertRaisesRegex(ARTE.ArteError, "conflicting request header scopes"):
-            ARTE.build_catalogue(self.plan, fetch)
-        fetch.assert_not_called()
+        upper = MASTER.replace("https:", "HTTPS:")
+        for alias in (MASTER, MASTER + "#variant", upper, upper + "#variant"):
+            with self.subTest(alias=alias):
+                fetch = mock.Mock(side_effect=AssertionError("admission must precede network access"))
+                self.plan["formats"][0]["manifest_url"] = alias
+                with self.assertRaisesRegex(ARTE.ArteError, "^Master manifest has conflicting request header scopes$"):
+                    ARTE.build_catalogue(self.plan, fetch)
+                fetch.assert_not_called()
+        self.plan["formats"][0]["manifest_url"] = MASTER
+        self.plan["formats"][1]["manifest_url"] = MASTER + "#second"
         for fmt in self.plan["formats"]:
             fmt["http_headers"] = {}
         self.plan["http_headers"] = {"X-Test-Scope": "fixture"}
@@ -1032,6 +1039,14 @@ class CatalogueTests(unittest.TestCase):
              for key, entry in catalogue["_private"]["subtitles"].items()},
             {"fr": {}, "fr-forced": {}, "de": {}, "de-forced": {}},
         )
+        for suffix in ("?", "?other=1", "?b=2&a=%23"):
+            with self.subTest(query=suffix):
+                query = MASTER + suffix
+                self.plan["formats"][1]["manifest_url"] = query
+                self.plan["formats"][2]["manifest_url"] = query + "#alias"
+                fetch = FakeFetch({MASTER: self.resources[MASTER], query: self.resources[MASTER]})
+                ARTE.build_catalogue(self.plan, fetch)
+                self.assertEqual(fetch.calls, [MASTER, query])
 
     def test_fetch_caches_only_a_complete_bounded_response(self):
         class Segments(io.BytesIO):
@@ -1543,6 +1558,18 @@ class CatalogueTests(unittest.TestCase):
                                   ["ordinary", "original"])
             self.assertEqual([row["source"]["format_id"] for row in visible["_private"]["subtitles"].values()],
                              ["ordinary_sub"])
+        # A second spelling must share the same evidence, including the
+        # rejected roles. Retain the selected source's exact replay URL.
+        for entry in [*plan["formats"][1:], *plan["subtitles"]["fr"]]:
+            entry["manifest_url"] = manifest
+        fetch = FakeFetch({marked: self.resources[manifest]})
+        visible = ARTE.build_catalogue(plan, fetch)
+        self.assertEqual(fetch.calls, [marked])
+        audio = {row["source"]["format_id"]: row["source"]["manifest_url"]
+                 for row in visible["_private"]["audio"].values()}
+        self.assertEqual(audio, {"ordinary": marked, "original": manifest})
+        self.assertEqual([row["source"]["format_id"] for row in visible["_private"]["subtitles"].values()],
+                         ["ordinary_sub"])
         self.plan["formats"][0]["format_id"] = "unattributed"
         with self.assertRaisesRegex(ARTE.ArteError, "bind the track"):
             self.catalogue()
@@ -1596,12 +1623,14 @@ class CatalogueTests(unittest.TestCase):
         replay = {k: v for k, v in selected.items() if k not in ("webpage_url", "original_url")}
         replay["formats"] = [{k: v for k, v in replay.items() if k not in ("formats", "requested_downloads")}]
         ARTE.check_audio_replay(selected, replay)
-        outdated, old_replay = copy.deepcopy((selected, replay))
-        # Both views agree. Only the admission policy is obsolete.
-        outdated["arte_audio_selection"]["catalogue_policy"] = "track-local-accessibility-v4"
-        self.assertEqual(old_replay["formats"][0]["arte_audio_selection"], outdated["arte_audio_selection"])
-        with self.assertRaisesRegex(ARTE.ArteError, "Audio replay is obsolete"):
-            ARTE.check_audio_replay(outdated, old_replay)
+        for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5"):
+            with self.subTest(previous=previous):
+                outdated, old_replay = copy.deepcopy((selected, replay))
+                # Both views agree. Only the admission policy is obsolete.
+                outdated["arte_audio_selection"]["catalogue_policy"] = previous
+                self.assertEqual(old_replay["formats"][0]["arte_audio_selection"], outdated["arte_audio_selection"])
+                with self.assertRaisesRegex(ARTE.ArteError, "Audio replay is obsolete"):
+                    ARTE.check_audio_replay(outdated, old_replay)
         for change in ({"visual_impaired": True}, {"url": excluded["url"]}):
             altered = copy.deepcopy(selected)
             altered["formats"][0].update(change)

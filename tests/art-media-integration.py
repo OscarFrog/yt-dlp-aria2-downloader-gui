@@ -293,10 +293,48 @@ class SubtitleReferenceTests(unittest.TestCase):
         self.write_reference([self.entry])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"],
                          [self.entry])
+        payload = b"1\n00:00:00,000 --> 00:00:00,001\nSynthetic dialogue\n\n"
+        Path(self.entry["path"]).write_bytes(payload)
+        cue = {"start_ms": 0, "end_ms": 1, "text": "Synthetic dialogue"}
+        entry = dict(self.entry, sha256=hashlib.sha256(payload).hexdigest(), cues=[cue])
+        self.write_reference([entry])
+        self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [entry])
+        for field, value in (("start_ms", False), ("start_ms", 0.0), ("end_ms", True), ("end_ms", 1.0)):
+            with self.subTest(reference_field=field, value=value):
+                self.write_reference([dict(entry, cues=[{**cue, field: value}])])
+                reason = r"^Prepared subtitle differs from its independent source reference\Z"
+                with self.assertRaisesRegex(MEDIA.MediaError, reason):
+                    MEDIA.read_subtitle_reference(self.path, self.expected)
         self.expected["subtitles"] = []
         self.assertEqual(MEDIA.read_subtitle_reference(None, self.expected), {"tracks": []})
         self.write_reference([])
         self.assertEqual(MEDIA.read_subtitle_reference(self.path, self.expected)["tracks"], [])
+
+    def test_subtitle_parser_failure_stays_inside_media_boundary(self) -> None:
+        self.write_reference([self.entry])
+        source = self.root / "private-art-subtitle.py"
+        failure = r"^Subtitle reference parser is unavailable\Z"
+        with mock.patch.object(MEDIA, "__file__", str(self.root / "private-art-media.py")):
+            for content, cause in (("def parse_srt(:\n", SyntaxError),
+                                   ("raise ImportError('private parser path')\n", ImportError),
+                                   ("parse_srt = None\nSubtitleError = Exception\n", None),
+                                   ("def parse_srt(payload): return []\nSubtitleError = 'invalid'\n", None),
+                                   ("def parse_srt(payload): return []\nSubtitleError = str\n", None)):
+                with self.subTest(content=content):
+                    source.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
+                        MEDIA.read_subtitle_reference(self.path, self.expected)
+                    if cause is not None:
+                        self.assertIsInstance(result.exception.__cause__, cause)
+                    else:
+                        self.assertIsNone(result.exception.__cause__)
+            source.unlink()
+            target = self.root / "other.py"
+            target.write_text("raise AssertionError('unexpected parser import')\n", encoding="utf-8")
+            source.symlink_to(target)
+            with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
+                MEDIA.read_subtitle_reference(self.path, self.expected)
+            self.assertIsNone(result.exception.__cause__)
 
     def test_subtitle_extraction_preserves_primary_when_workspace_cleanup_fails(self) -> None:
         self.write_reference([self.entry])
@@ -390,6 +428,22 @@ class SubtitleReferenceTests(unittest.TestCase):
 
 
 class MediaValidationTests(unittest.TestCase):
+    def test_extraction_setup_failure_precedes_child_ownership(self) -> None:
+        fault = subprocess.SubprocessError("Exception occurred in preexec_fn.")
+        with mock.patch.object(MEDIA.subprocess, "Popen", side_effect=fault) as spawn, \
+                mock.patch.object(MEDIA, "finish_media_probe") as finish:
+            with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe could not be opened\Z") as result:
+                MEDIA.run_media_tool("ffmpeg", ["-nostdin"], output_file_limit=8 * 1024 * 1024)
+        self.assertIs(result.exception.__cause__, fault)
+        spawn.assert_called_once_with(["ffmpeg", "-v", "error", "-nostdin"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=mock.ANY)
+        limit = spawn.call_args.kwargs["preexec_fn"]
+        self.assertIsInstance(limit, functools.partial)
+        self.assertIs(limit.func, MEDIA.resource.setrlimit)
+        self.assertEqual(limit.args, (MEDIA.resource.RLIMIT_FSIZE, (8 * 1024 * 1024,) * 2))
+        self.assertEqual(limit.keywords, {})
+        finish.assert_not_called()
+
     def test_media_tool_preserves_primary_and_reaps_owned_resources(self):
         for stage in ('selector-close', 'kill', 'wait', 'stdout-close', 'cleanup-only', 'unconfirmed-wait', 'unconfirmed-live'):
             with self.subTest(stage=stage), tempfile.TemporaryFile() as owned:
@@ -508,6 +562,28 @@ class MediaValidationTests(unittest.TestCase):
 
     def test_complete_selected_streams_accept_long_subtitle_container(self) -> None:
         MEDIA.validate_media(self.probe, self.expected, {})
+        for field in ("format", "format tags", "video tags"):
+            for value in (None, False, [], ["title"]):
+                with self.subTest(field=field, value=value):
+                    probe = copy.deepcopy(self.probe)
+                    if field == "format":
+                        probe["format"] = value
+                    elif field == "format tags":
+                        probe["format"]["tags"] = value
+                    else:
+                        probe["streams"][0]["tags"] = value
+                    category = "stream" if field == "video tags" else "extraction"
+                    with self.assertRaisesRegex(MEDIA.MediaError, f"^Output retains unexpected {category} metadata$"):
+                        MEDIA.validate_media(probe, self.expected, {})
+        self.expected["subtitles"] = []
+        self.probe["streams"].pop()
+        del self.probe["packet_evidence"]["2"], self.probe["subtitle_cues"]
+        MEDIA.validate_media(self.probe, self.expected, {})
+        for value in (None, False, []):
+            with self.subTest(empty_cues=value):
+                self.probe["subtitle_cues"] = value
+                with self.assertRaisesRegex(MEDIA.MediaError, "^Final subtitle reference inventory changed$"):
+                    MEDIA.validate_media(self.probe, self.expected, {})
 
     def test_identified_languages_validate_the_complete_tag_before_normalization(self) -> None:
         for kind, index in (("audio", 1), ("subtitles", 2)):
@@ -894,6 +970,18 @@ class MediaValidationTests(unittest.TestCase):
         self.assertNotIn("-vf", arguments)
 
     def test_subtitle_final_cues_require_exact_count_text_and_milliseconds(self) -> None:
+        cue = {"start_ms": 0, "end_ms": 1, "text": "Complete dialogue"}
+        prepared = {"tracks": [{"id": "fr", "cues": [cue]}]}
+        probe = copy.deepcopy(self.probe)
+        with mock.patch.object(MEDIA, "read_subtitle_reference", return_value=prepared):
+            probe["subtitle_cues"]["fr"] = [dict(cue)]
+            MEDIA.validate_media(probe, self.expected, {})
+            for field, value in (("start_ms", False), ("start_ms", 0.0), ("end_ms", True), ("end_ms", 1.0)):
+                with self.subTest(probe_field=field, value=value):
+                    probe["subtitle_cues"]["fr"] = [{**cue, field: value}]
+                    reason = r"^Final subtitle cues differ in count, text or exact millisecond timing\Z"
+                    with self.assertRaisesRegex(MEDIA.MediaError, reason):
+                        MEDIA.validate_media(probe, self.expected, {})
         for change in ("missing", "empty", "text", "start", "end"):
             with self.subTest(change=change):
                 probe = copy.deepcopy(self.probe)

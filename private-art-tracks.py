@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v5"
+CATALOGUE_POLICY = "track-local-accessibility-v6"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -334,7 +334,10 @@ def source_url(value: object) -> str:
 
 def request_url(value: object) -> str:
     """Compare HTTP requests without the client-side fragment. Retain the query."""
-    return urllib.parse.urldefrag(source_url(value)).url
+    # Normalize the scheme even when there is no fragment. Preserve all
+    # other request bytes, including an explicit empty query delimiter.
+    scheme, _, resource = source_url(value).partition("#")[0].partition(":")
+    return scheme.lower() + ":" + resource
 
 
 def headers(value: object) -> dict:
@@ -847,7 +850,8 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
     for item in [*formats, *(value for _, value in raw_sources)]:
         if not item.get("manifest_url"):
             continue
-        url = source_url(item["manifest_url"])
+        url = item["manifest_url"]
+        request = request_url(url)
         if item.get("http_headers") is not None:
             candidate_headers = headers(item["http_headers"])
             header_source = item.get("url")
@@ -855,18 +859,23 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
             candidate_headers = request_headers
             header_source = plan_origin
         check_header_origin(header_source, url, candidate_headers)
-        if url in masters and masters[url] != candidate_headers:
+        # Fragments distinguish source records, not HTTP requests. Check all
+        # scopes before fetching and retain every spelling for DASH lookup.
+        if request not in masters:
+            masters[request] = (url, candidate_headers, set())
+        _, agreed, aliases = masters[request]
+        if agreed != candidate_headers:
             raise ArteError("Master manifest has conflicting request header scopes")
-        masters[url] = candidate_headers
+        aliases.add(url)
     if len(masters) > 16:
         raise ArteError("The track inventory contains too many master manifests")
     renditions = {"audio": [], "subtitle": []}
     origins = {}
     dash = {}
-    for url, master_headers in masters.items():
+    for url, master_headers, aliases in masters.values():
         payload = fetch(url, master_headers, MAX_MANIFEST)
         if payload.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
-            dash[url] = dash_roles(payload)
+            dash.update(dict.fromkeys(aliases, dash_roles(payload)))
             continue
         manifest = hls_text(payload)
         for line in manifest.replace("\r\n", "\n").split("\n"):
