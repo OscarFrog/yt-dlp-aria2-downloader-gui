@@ -1615,6 +1615,13 @@ changes according to the stages attempted, preserving the original status.
 Shared keys, repositories and packages have no exclusive installer ownership.
 Only private staging belongs to the cleanup path.
 
+The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
+installed query and the staged file must identify exactly one
+`rpmfusion-free-release:0:45:noarch` (name, numeric epoch, version and
+architecture). Any revision, including an older one, can match. The
+downloaded file must first pass the pinned signature checks. This policy
+does not apply to the application's exact package identity.
+
 Fedora 45 x86_64 is the only officially supported platform. The graphical reference is Fedora 45 Workstation on Wayland. The managed runtime assets are `yt-dlp_linux` and `deno-x86_64-unknown-linux-gnu.zip`. The release contains a x86_64 RPM and portable Fedora source ZIP. Application jobs use the pinned Fedora amd64 image manifest, verify Fedora 45 in `/etc/os-release`, check `uname -m` and the RPM architecture, and record the host kernel. CodeQL and GitHub API verification use hosted infrastructure.
 
 `packaging/install-tree.sh` is the common payload assembler. The format-specific
@@ -1737,7 +1744,10 @@ retains routing, aria2 behavior, FFmpeg progress and HLS duration on one pinned
 wheel and freshly resolved Fedora dependencies. It gates final verification
 and publication independently of package builds.
 
-The media jobs use DNF in the admitted Fedora image. The shared CI helper authenticates the RPM Fusion key, exact release package and signature using an isolated keyring before enabling the repository. Media provisioning is bounded independently of each functional scenario.
+The media jobs use DNF in the admitted Fedora image. The shared CI helper
+uses the same RPM Fusion identity fields and isolated signature check as the
+installer before enabling the repository. Media provisioning is bounded
+independently of each functional scenario.
 
 Within a release run, builds, signing, package tests, publication and public
 download verification pass immutable Actions artifact IDs through job outputs.

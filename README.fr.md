@@ -74,6 +74,10 @@ d’activer RPM Fusion. Il importe la clé de l’application dans la base syst�
 une fois les dépendances multimédias installées. En cas d’interruption,
 consultez les avertissements et l’historique DNF. Les changements apportés
 aux clés, dépôts et paquets partagés ne sont pas annulés automatiquement.
+La révision du paquet de configuration RPM Fusion Free peut évoluer sous
+Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
+et l’architecture. La signature du paquet téléchargé doit aussi être validée
+avec le certificat attendu.
 
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**

@@ -21,7 +21,7 @@ provision_media() (
     umask 077
 
     readonly rpmfusion_fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E
-    readonly rpmfusion_nevra=rpmfusion-free-release-45-2.noarch
+    readonly rpmfusion_id=rpmfusion-free-release:0:45:noarch
     bootstrap_dir=$(mktemp -d)
     gpg_home=$(mktemp -d)
     key_listing=$(mktemp)
@@ -96,13 +96,13 @@ provision_media() (
         --define "_rpmlock_path ${rpm_keyring}/.rpm.lock" \
         --checksig "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"
 
-    resolved_nevra=$(
-        rpm -qp --qf '%{NEVRA}\n' \
+    resolved_id=$(
+        LC_ALL=C rpm -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
             "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"
     )
-    if [[ ${resolved_nevra} != "${rpmfusion_nevra}" ]]; then
+    if ! builtin test "${resolved_id}" = "${rpmfusion_id}"; then
         printf 'Error: unexpected RPM Fusion bootstrap package: %s\n' \
-            "${resolved_nevra}" >&2
+            "${resolved_id}" >&2
         exit 65
     fi
 

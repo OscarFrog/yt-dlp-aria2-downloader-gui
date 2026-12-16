@@ -133,10 +133,10 @@ if [[ ${1:-} == -q ]]; then
         printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
         [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
     fi
-    [[ ${3:-} == '%{NEVRA}\n' ]] || exit 64
+    [[ ${3:-} == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' ]] || exit 64
     if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
         printf '%s\n' \
-            "${MOCK_INSTALLED_RPM_FUSION_NEVRA:-rpmfusion-free-release-45-2.noarch}"
+            "${MOCK_INSTALLED_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
         exit 0
     fi
     exit 1
@@ -171,12 +171,12 @@ if [[ ${1:-} == -qp ]]; then
             "${MOCK_APPLICATION_VERSION:?}" "${MOCK_PACKAGE_ARCH:-x86_64}"
         exit 0
     fi
-    [[ ${query_format} == '%{NEVRA}\n' ]] || exit 64
+    [[ ${query_format} == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' ]] || exit 64
     if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
         printf '%s\0' identity "$@" >>"${MOCK_FUSION_EVENTS}"
     fi
     printf '%s\n' \
-        "${MOCK_RPM_FUSION_NEVRA:-rpmfusion-free-release-45-2.noarch}"
+        "${MOCK_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
     exit 0
 fi
 exit 64
@@ -363,7 +363,7 @@ assert_rpm_fusion_trace() {
     (($# == 1)) || test_error 'assert_rpm_fusion_trace requires one transaction phase.'
     local phase=$1 events="${TEST_ROOT}/fusion.events" comparison=0
     local package='' stage='' keyring='' signature=signed
-    local -a isolated=() expected_trace=(query -q --qf '%{NEVRA}\n' rpmfusion-free-release)
+    local -a isolated=() expected_trace=(query -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release)
     case ${phase} in
         curl) expected_trace+=(curl 22) ;;
         gpg) expected_trace+=(gpg 2) ;;
@@ -394,7 +394,7 @@ assert_rpm_fusion_trace() {
     if [[ ${phase} == invalid ]]; then
         expected_trace+=(injected 1)
     elif [[ ${phase} == identity || ${phase} == install ]]; then
-        expected_trace+=(identity -qp --qf '%{NEVRA}\n' -- "${package}")
+        expected_trace+=(identity -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' -- "${package}")
     fi
     if [[ ${phase} == install ]]; then
         expected_trace+=(
@@ -410,18 +410,18 @@ assert_rpm_fusion_trace() {
 
 # Verify the installed-package query and preserve the child's diagnostic channel.
 assert_installed_rpm_fusion_release() {
-    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and NEVRA.'
-    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 nevra=$5
+    (($# == 5)) || test_error 'assert_installed_rpm_fusion_release requires a status, label, library, mock directory and identity.'
+    local expected=$1 label=$2 library_copy=$3 mock_bin=$4 identity=$5
     local capture='' actual=0 comparison=0
     capture=$(mktemp -d -- "${TEST_ROOT}/installed-rpm-query.XXXXXXXX") \
         || test_error 'Cannot prepare the installed RPM Fusion query records.'
-    printf '%s\0' -q --qf '%{NEVRA}\n' rpmfusion-free-release >"${capture}/expected" \
+    printf '%s\0' -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release >"${capture}/expected" \
         || test_error 'Cannot prepare the installed RPM Fusion query reference.'
     : >"${capture}/query" || test_error 'Cannot prepare the installed RPM Fusion argument record.'
     {
         # shellcheck disable=SC2310 # The wrapper executes one env command whose status is captured here.
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_NEVRA="${nevra}" \
+            MOCK_RPM_FUSION_INSTALLED=1 MOCK_INSTALLED_RPM_FUSION_ID="${identity}" \
             MOCK_INSTALLED_QUERY_LOG="${capture}/query" MOCK_CURL_FAIL=1 || actual=$?
     } >"${capture}/stdout" 2>"${capture}/stderr" || test_error 'Cannot capture the installed RPM Fusion command output.'
     assert_equals "${expected}" "${actual}" "${label}"
@@ -436,7 +436,7 @@ assert_installed_rpm_fusion_release() {
         {
             # shellcheck disable=SC2310 # The helper returns its one grep command's status.
             _file_has_exact_line "${capture}/stderr" \
-                "Error: installed RPM Fusion release package is outside the qualified contract: ${nevra}" \
+                "Error: installed RPM Fusion release package is outside the qualified contract: ${identity}" \
                 || comparison=$?
         } 2>/dev/null || test_error "${label}: cannot start the installed-release stderr reader."
         case ${comparison} in
@@ -825,9 +825,18 @@ main() {
     [[ ! -e ${staged_rpmfusion_path%/*} ]] \
         || fail 'root-owned RPM Fusion staging survived successful installation.'
     assert_installed_rpm_fusion_release 0 'qualified installed RPM Fusion release is accepted' \
-        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-2.noarch
-    assert_installed_rpm_fusion_release 65 'unqualified installed RPM Fusion release is rejected' \
-        "${library_copy}" "${mock_bin}" rpmfusion-free-release-45-99.noarch
+        "${library_copy}" "${mock_bin}" rpmfusion-free-release:0:45:noarch
+    local wrong_id=''
+    for wrong_id in rpmfusion-nonfree-release:0:45:noarch rpmfusion-free-release:1:45:noarch \
+        rpmfusion-free-release:0:46:noarch rpmfusion-free-release:0:45:x86_64; do
+        assert_installed_rpm_fusion_release 65 "wrong installed identity (${wrong_id})" \
+            "${library_copy}" "${mock_bin}" "${wrong_id}"
+        assert_status_split 65 "wrong downloaded identity (${wrong_id})" \
+            run_enable_rpm_fusion "${library_copy}" "${mock_bin}" MOCK_RPM_FUSION_ID="${wrong_id}"
+        assert_equals "Error: unexpected RPM Fusion bootstrap package: ${wrong_id}" \
+            "${ASSERT_STDERR}" 'RPM Fusion identity refusal reason'
+        assert_rpm_fusion_trace identity
+    done
 
     assert_status_split 65 'wrong RPM Fusion fingerprint is rejected' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
@@ -843,13 +852,6 @@ main() {
         'Error: unexpected RPM Fusion bootstrap certificate: count=1 fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E validity=r' \
         "${ASSERT_STDERR}" 'RPM Fusion revocation refusal reason'
     assert_rpm_fusion_trace none
-    assert_status_split 65 'wrong RPM Fusion NEVRA is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-45-99.noarch
-    assert_equals \
-        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-45-99.noarch' \
-        "${ASSERT_STDERR}" 'RPM Fusion identity refusal reason'
-    assert_rpm_fusion_trace identity
     assert_status_split 65 'RPM Fusion bootstrap refuses missing OpenPGP metadata' \
         run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
         MOCK_FUSION_SIGNATURE=unsigned
@@ -878,13 +880,6 @@ main() {
         'Error: unable to inspect the RPM signing public certificate.' \
         "${ASSERT_STDERR}" 'RPM Fusion certificate inspection refusal reason'
     assert_rpm_fusion_trace gpg
-    assert_status_split 65 'a different RPM Fusion epoch is rejected' \
-        run_enable_rpm_fusion "${library_copy}" "${mock_bin}" \
-        MOCK_RPM_FUSION_NEVRA=rpmfusion-free-release-1:45-2.noarch
-    assert_equals \
-        'Error: unexpected RPM Fusion bootstrap package: rpmfusion-free-release-1:45-2.noarch' \
-        "${ASSERT_STDERR}" 'RPM Fusion epoch refusal reason'
-    assert_rpm_fusion_trace identity
     # shellcheck disable=SC2016 # Positional parameters belong to bash -c.
     assert_status 0 'the Fedora 45 bootstrap is admitted' \
         env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FEDORA_VERSION=45 \

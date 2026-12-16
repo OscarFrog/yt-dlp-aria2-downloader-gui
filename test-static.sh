@@ -3980,8 +3980,8 @@ test_static_release_contracts() {
         'readonly rpmfusion_fingerprint=E9A491A3DE247814E7E067EAE06F8ECDD651FF2E' \
         'Fedora qualification pins the RPM Fusion bootstrap signer'
     assert_file_contains "${SCRIPT_DIR}/scripts/ci-fedora-media.sh" \
-        'rpmfusion-free-release-45-2.noarch' \
-        'Fedora qualification pins the reviewed RPM Fusion bootstrap NEVRA'
+        'readonly rpmfusion_id=rpmfusion-free-release:0:45:noarch' \
+        'Fedora qualification binds the RPM Fusion name, epoch, version and architecture'
     # shellcheck disable=SC2016 # Literal workflow authentication contract.
     assert_file_fragments_ordered "${SCRIPT_DIR}/scripts/ci-fedora-media.sh" \
         'RPM Fusion bootstrap requires its authorized signature before installation' \
@@ -3991,7 +3991,8 @@ test_static_release_contracts() {
         'exit 65' \
         '--define "_keyring fs"' \
         '--checksig "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"' \
-        'if [[ ${resolved_nevra} != "${rpmfusion_nevra}" ]]; then' \
+        "LC_ALL=C rpm -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\\n'" \
+        'if ! builtin test "${resolved_id}" = "${rpmfusion_id}"; then' \
         'rpmkeys --import "${bootstrap_dir}/RPM-GPG-KEY-rpmfusion-free-fedora-2020"' \
         'dnf install --assumeyes --setopt=localpkg_gpgcheck=True'
     assert_file_contains "${SCRIPT_DIR}/.github/workflows/shfmt-update.yml" \
@@ -4445,8 +4446,8 @@ test_static_packaging_signing_contracts() {
         "readonly RPM_FUSION_SIGNING_FINGERPRINT='E9A491A3DE247814E7E067EAE06F8ECDD651FF2E'" \
         'Fedora bootstrap pins the RPM Fusion signing fingerprint'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
-        "readonly RPM_FUSION_RELEASE_NEVRA='rpmfusion-free-release-45-2.noarch'" \
-        'Fedora bootstrap pins the reviewed RPM Fusion NEVRA'
+        "readonly RPM_FUSION_RELEASE_ID='rpmfusion-free-release:0:45:noarch'" \
+        'Fedora bootstrap binds the RPM Fusion name, epoch, version and architecture'
     assert_file_contains "${SCRIPT_DIR}/install-fedora.sh" \
         '--proto '\''=https'\''' \
         'Fedora bootstrap constrains RPM Fusion transport to HTTPS'

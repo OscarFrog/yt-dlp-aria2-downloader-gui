@@ -3459,7 +3459,9 @@ Pull-request CI builds one unsigned x86_64 RPM and proves that the production
 bootstrap rejects it unless `--allow-unsigned-dev` is explicitly selected.
 The separate Fedora RPM Fusion dependency bootstrap never admits an unsigned
 package: its signature must verify against the exact pinned public certificate
-in an isolated keyring, with the expected NEVRA. The authenticated certificate
+in an isolated keyring. Require the exact name, epoch zero, Fedora version
+45 and noarch architecture independent of the packaging revision. Check each
+field's refusal independently before system import. The authenticated certificate
 is then imported into the transaction keyring and DNF must enforce
 `localpkg_gpgcheck=True`. The RPM6 suite executes this workflow block with
 synthetic authorized, unsigned, foreign-signed, corrupt and wrong-identity

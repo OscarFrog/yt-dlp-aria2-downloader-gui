@@ -17,7 +17,9 @@ readonly RPM_SIGNING_FINGERPRINT='7B54065FE061E78ED2C96252E3BE996196ABEA7F'
 readonly RPM_SIGNING_SUBKEY_FINGERPRINT='1F5B769CE48A08AAC0A7D9DDECC9894B41830245'
 readonly RPM_FUSION_SUPPORTED_FEDORA='45'
 readonly RPM_FUSION_SIGNING_FINGERPRINT='E9A491A3DE247814E7E067EAE06F8ECDD651FF2E'
-readonly RPM_FUSION_RELEASE_NEVRA='rpmfusion-free-release-45-2.noarch'
+# The Fedora 45 bootstrap URL follows packaging revisions. Match the exact
+# name, epoch, Fedora version and architecture independently of RELEASE.
+readonly RPM_FUSION_RELEASE_ID='rpmfusion-free-release:0:45:noarch'
 readonly RPM_FUSION_KEY_URL='https://download1.rpmfusion.org/free/fedora/RPM-GPG-KEY-rpmfusion-free-fedora-2020'
 readonly RPM_FUSION_RELEASE_URL='https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm'
 
@@ -610,34 +612,34 @@ validate_rpm_fusion_certificate() {
 
 validate_rpm_fusion_release_identity() {
     local rpm_path=$1
-    local resolved_nevra=''
+    local resolved_id=''
 
     # shellcheck disable=SC2310 # Failure is converted to an identity diagnostic.
-    resolved_nevra=$(LC_ALL=C run_root \
-        rpm -qp --qf '%{NEVRA}\n' \
+    resolved_id=$(LC_ALL=C run_root \
+        rpm -qp --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
         -- "${rpm_path}") || {
         error 'unable to inspect the RPM Fusion bootstrap package.'
         exit 65
     }
-    if [[ ${resolved_nevra} != "${RPM_FUSION_RELEASE_NEVRA}" ]]; then
-        error "unexpected RPM Fusion bootstrap package: ${resolved_nevra:-missing}"
+    if ! builtin test "${resolved_id}" = "${RPM_FUSION_RELEASE_ID}"; then
+        error "unexpected RPM Fusion bootstrap package: ${resolved_id:-missing}"
         exit 65
     fi
 }
 
 enable_rpm_fusion() {
     local fedora_version=$1
-    local installed_nevra=''
+    local installed_id=''
 
     [[ ${fedora_version} == "${RPM_FUSION_SUPPORTED_FEDORA}" ]] || {
         error "no authenticated RPM Fusion bootstrap is pinned for Fedora ${fedora_version}."
         exit 69
     }
-    if installed_nevra=$(rpm -q --qf \
-        '%{NEVRA}\n' \
+    if installed_id=$(LC_ALL=C rpm -q --qf \
+        '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
         rpmfusion-free-release 2>/dev/null); then
-        [[ ${installed_nevra} == "${RPM_FUSION_RELEASE_NEVRA}" ]] || {
-            error "installed RPM Fusion release package is outside the qualified contract: ${installed_nevra:-missing}"
+        builtin test "${installed_id}" = "${RPM_FUSION_RELEASE_ID}" || {
+            error "installed RPM Fusion release package is outside the qualified contract: ${installed_id:-missing}"
             exit 65
         }
         return 0

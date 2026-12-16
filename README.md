@@ -74,6 +74,9 @@ Fusion. It imports the application signing key into the system database only
 after the media dependencies are ready. If installation stops, review the
 warnings and DNF history. Shared keys, repositories and package changes are
 not automatically undone.
+The RPM Fusion Free release package may change revision within Fedora 45.
+The installer checks its name, epoch, Fedora version and architecture. A
+downloaded package must also verify against the pinned signing certificate.
 
 With the RPM, the launcher and icon are installed automatically in the desktop application menu.
 **Do not run `install-gui.sh` after installing a package.**

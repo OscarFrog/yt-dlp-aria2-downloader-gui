@@ -692,20 +692,23 @@ fingerprint = sys.argv[9]
 body = helper.read_text()
 for name, pin, fixture in (
         ('rpmfusion_fingerprint', 'E9A491A3DE247814E7E067EAE06F8ECDD651FF2E', 'fixture_fingerprint'),
-        ('rpmfusion_nevra', 'rpmfusion-free-release-45-2.noarch', 'fixture_nevra')):
+        ('rpmfusion_id', 'rpmfusion-free-release:0:45:noarch', 'fixture_id')):
     declaration = f'readonly {name}={pin}\n'
     if body.count(declaration) != 1:
         raise AssertionError(f'expected a unique pinned {name}')
     body = body.replace(declaration, f'readonly {name}="${{{fixture}}}"\n')
-nevra = subprocess.check_output(
-    ['rpm', '-qp', '--qf', '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}', '--', str(unsigned)],
-    text=True,
-)
+# The unsigned project fixture has no Epoch tag. Construct the expected
+# identity independently of the helper's query and packaging revision.
+name, version, arch = subprocess.check_output(
+    ['rpm', '-qp', '--qf', '%{NAME}\\n%{VERSION}\\n%{ARCH}', '--', str(unsigned)],
+    text=True, encoding='ascii',
+).splitlines()
+package_id = f'{name}:0:{version}:{arch}'
 
 # Supply downloads locally, intercept DNF and keep both RPM trust stores private.
 prefix = r'''set -Eeuo pipefail
 umask 077
-readonly fixture_dir=$1 fixture_fingerprint=$2 fixture_nevra=$3
+readonly fixture_dir=$1 fixture_fingerprint=$2 fixture_id=$3
 export TMPDIR=${fixture_dir}
 system_keyring=${fixture_dir}/system-keyring
 events=${fixture_dir}/events
@@ -769,7 +772,7 @@ dnf() {
 '''
 
 
-def run(label, package, key=key_a, expected_nevra=nevra, implementation=body):
+def run(label, package, key=key_a, expected_id=package_id, implementation=body):
     with tempfile.TemporaryDirectory(prefix='bootstrap-' + label + '-', dir=root) as directory:
         case = Path(directory)
         (case / 'system-keyring').mkdir(mode=0o700)
@@ -786,7 +789,7 @@ def run(label, package, key=key_a, expected_nevra=nevra, implementation=body):
                         '--define', f'_rpmlock_path {case / "system-keyring/.rpm.lock"}',
                         '--import', str(key_b)], check=True, capture_output=True)
         result = subprocess.run(['bash', '-c', prefix + implementation, 'bootstrap-test',
-                                 str(case), fingerprint, expected_nevra],
+                                 str(case), fingerprint, expected_id],
                                 capture_output=True, text=True, timeout=20)
         events = (case / 'events').read_text().splitlines() if (case / 'events').exists() else []
         if hashlib.sha256(staged.read_bytes()).hexdigest() != before:
@@ -817,8 +820,10 @@ multiple_keys = root / 'two-bootstrap-certificates.asc'
 multiple_keys.write_bytes(key_a.read_bytes() + key_b.read_bytes())
 require_refusal(run('multiple-certificates', good, multiple_keys), [], 'multiple primary keys reached verification',
                 'unexpected RPM Fusion bootstrap key: count=2 ')
-require_refusal(run('wrong-nevra', good, expected_nevra=nevra + '-different'),
-                ['verify'], 'wrong NEVRA reached installation', 'unexpected RPM Fusion bootstrap package:')
+for field, other in (('name', f'{name}-other:0:{version}:{arch}'), ('epoch', f'{name}:1:{version}:{arch}'),
+                     ('version', f'{name}:0:{version}.1:{arch}'), ('arch', f'{name}:0:{version}:noarch')):
+    require_refusal(run('wrong-' + field, good, expected_id=other), ['verify'],
+                    'wrong ' + field + ' reached installation', 'unexpected RPM Fusion bootstrap package:')
 
 # Keep the real native verification policy. RPM 6.1's all/signature policy
 # independently refuses unsigned payloads even after the explicit presence
@@ -857,7 +862,7 @@ else:
     raise AssertionError('signature-presence deletion escaped the refusal oracle')
 
 verify_start = body.index('rpmkeys \\\n', body.index('rpmkeys \\\n') + 1)
-verify_end = body.index('\n    resolved_nevra=', verify_start)
+verify_end = body.index('\n    resolved_id=', verify_start)
 without_verification = body[:verify_start] + body[verify_end:]
 observed = run('mutant-verifier', wrong, implementation=without_verification)
 if observed[0].returncode or observed[1] != ['system-import', 'dnf']:
