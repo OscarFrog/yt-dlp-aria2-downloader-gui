@@ -2816,6 +2816,40 @@ for boundary in ("temporary-close", "source-close", "handler-restoration"):
         unchanged(snapshots)
         assert (output / source.name).read_bytes() == snapshots[0][1]
 
+# A failed restoration must not mask a collision or certify a completed copy.
+for collision in (True, False):
+    source, output, args, snapshots = guarded_case(f"restore-fault-{collision}")
+    final = output / source.name
+    if collision:
+        final.write_bytes(b"existing destination")
+        snapshots.append((final, final.read_bytes(), final.stat()))
+    initial = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    real_signal = signal.signal
+    attempts = []
+
+    def fail_first_restore(sig, handler):
+        if handler is initial[sig]:
+            attempts.append(sig)
+            if len(attempts) == 1:
+                raise OSError(errno.EIO, "PRIVATE_RESTORE")
+        return real_signal(sig, handler)
+
+    with ExitStack() as cleanup, patch.object(signal, "signal", fail_first_restore):
+        for sig, handler in initial.items():
+            cleanup.callback(real_signal, sig, handler)
+        status, stdout, stderr = publish_result(args)
+        restored = {sig for sig in initial if signal.getsignal(sig) is initial[sig]}
+    if stdout or "PRIVATE_RESTORE" in stderr or status != (1 if collision else 70):
+        raise AssertionError(f"wrong publication result after restoration fault: {status}, {stderr}")
+    if len(attempts) != 3 or set(attempts) != set(initial) or restored != set(attempts[1:]):
+        raise AssertionError(f"incomplete publication handler cleanup: {attempts}, {restored}")
+    unchanged(snapshots)
+    if collision:
+        assert "[DESTINATION_EXISTS]" in stderr and "stage=collision-check" in stderr
+    else:
+        assert "[PUB_UNCERTAIN]" in stderr and "code=EIO" in stderr and "stage=handler-restoration" in stderr
+        assert final.read_bytes() == snapshots[0][1]
+
 # Remove or break the diagnostic sink before the real interpreter starts.
 # Syntax, validation and requested help retain their own channels and statuses.
 verify_stderr = """
@@ -5520,6 +5554,7 @@ test_private_plan_late_commit_signal() {
     new_case 'late-commit-signal'
     python3 -I -B - "${HELPER}" "${CASE_ROOT}" <<'PY_LATE_COMMIT_SIGNAL'
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -5534,8 +5569,9 @@ helper, root = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location('late_commit_signal', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-    output = root / str(number)
+for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT, False),
+                              (signal.SIGTERM, False), (signal.SIGHUP, True)):
+    output = root / f"{number}-{restore_fault}"
     output.mkdir(mode=0o700)
     staging = output / 'staging'
     staging.mkdir(mode=0o700)
@@ -5578,19 +5614,29 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     original = signal.signal
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     delivered = []
+    attempts = []
 
     def restore(sig, handler):
-        if sig == number and handler is handlers[sig] and not delivered:
-            delivered.append(sig)
-            os.kill(os.getpid(), number)
+        if handler is handlers[sig]:
+            attempts.append(sig)
+            if sig == number and not delivered:
+                if signal.getsignal(sig) is handler:
+                    raise AssertionError("commit signal handler was not installed")
+                delivered.append(sig)
+                os.kill(os.getpid(), number)
+                if restore_fault:
+                    raise OSError(errno.EIO, "PRIVATE_RESTORE")
         return original(sig, handler)
 
     stderr = io.StringIO()
-    with tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
+    with contextlib.ExitStack() as cleanup, tempfile.TemporaryFile('w+', encoding='cp037') as stdout, \
             patch.object(module.signal, 'signal', side_effect=restore), \
             patch.object(sys, 'argv', [str(helper), 'commit', '--manifest', str(manifest)]), \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        for sig, handler in handlers.items():
+            cleanup.callback(original, sig, handler)
         status = module.main()
+        unrestored = {sig for sig in handlers if signal.getsignal(sig) is not handlers[sig]}
         stdout.seek(0)
         summary = stdout.buffer.read()
     expected = 128 + number if number else 0
@@ -5602,8 +5648,10 @@ for number in (0, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         raise AssertionError('late cancellation rolled back committed content')
     if (destination.stat().st_dev, destination.stat().st_ino) != identity:
         raise AssertionError('late cancellation replaced the committed inode')
-    if any(signal.getsignal(sig) != handler for sig, handler in handlers.items()):
-        raise AssertionError('publication handler was not restored')
+    if len(attempts) != 3 or set(attempts) != set(handlers) or unrestored != ({number} if restore_fault else set()):
+        raise AssertionError(f'incomplete commit handler cleanup: {attempts}, {unrestored}')
+    if restore_fault and ('[PUB_INTERRUPTED]' not in stderr.getvalue() or 'PRIVATE_RESTORE' in stderr.getvalue()):
+        raise AssertionError('restoration failure masked an earlier commit signal')
     if number and delivered != [number]:
         raise AssertionError('late-signal boundary was not exercised')
 print('Late commit signals preserve publication and return interrupted status.')

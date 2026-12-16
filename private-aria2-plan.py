@@ -139,6 +139,7 @@ PUBLICATION_OPERATIONS = {
     "result-record": "reporting the published path",
     "close-temporary": "closing the destination copy",
     "close-source": "closing the local source",
+    "handler-restoration": "restoring publication signal handlers",
 }
 
 
@@ -1836,6 +1837,29 @@ def share_media(args: argparse.Namespace) -> int:
     return 0
 
 
+def restore_publication_handlers(
+    handlers: dict, checkpoint: Callable[[], None], primary: BaseException | None,
+) -> None:
+    """Attempt each restoration once, preserving the first failure or recorded signal."""
+    failure = primary
+    for number, previous in handlers.items():
+        try:
+            signal.signal(number, previous)
+        except OSError as secondary:
+            if failure is None:
+                # A deferred signal can precede the failed restoration itself.
+                try:
+                    checkpoint()
+                except PublicationInterrupted as interrupted:
+                    failure = interrupted
+                else:
+                    failure = OSError(secondary.errno, "publication handler restoration failed")
+                    continue
+            failure.add_note(f"Signal restoration also failed (errno {diagnostic_errno(secondary.errno)}).")
+    if primary is None and failure is not None:
+        raise failure
+
+
 def publish_media(args: argparse.Namespace) -> int:
     """Copy local validated media to one exclusively staged destination inode."""
     source = Path(args.source)
@@ -1884,6 +1908,7 @@ def publish_media(args: argparse.Namespace) -> int:
             primary.add_note(f"Temporary preservation warning also failed (errno {diagnostic_errno(report_error.errno)}).")
 
     previous_handlers = {}
+    publication_failure: BaseException | None = None
     try:
         for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous_handlers[number] = signal.signal(number, remember_signal)
@@ -2053,15 +2078,19 @@ def publish_media(args: argparse.Namespace) -> int:
     except OSError as exc:
         # Exception text and filenames may contain private upstream data.
         # Preserve the errno/status contract while emitting only our stage.
-        raise publication_error(OSError(
-            exc.errno,
-            "media publication failed",
-        )) from exc
-    except PlanError as exc:
-        raise publication_error(exc)
+        publication_failure = OSError(exc.errno, "media publication failed")
+        raise publication_error(publication_failure) from exc
+    except BaseException as exc:
+        publication_failure = exc
+        if isinstance(exc, PlanError):
+            raise publication_error(exc)
+        raise
     finally:
-        for number, previous in previous_handlers.items():
-            signal.signal(number, previous)
+        try:
+            restore_publication_handlers(previous_handlers, checkpoint, publication_failure)
+        except OSError as exc:
+            stage = "handler-restoration"
+            raise publication_error(exc)
     checkpoint()
     # The final name already exists. Never report a different path after
     # lossy stdout conversion, or acknowledge a failed result record.
@@ -2445,6 +2474,7 @@ def commit_plan(args: argparse.Namespace) -> int:
     # Record requests until an entire component is registered; keep recording
     # later signals while rollback restores the transaction's original state.
     previous_handlers = {}
+    publication_failure: BaseException | None = None
     try:
         for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             previous_handlers[signal_number] = signal.signal(
@@ -2463,9 +2493,11 @@ def commit_plan(args: argparse.Namespace) -> int:
                     f"{len(rollback_failures)} component(s)"
                 ) from exc
             raise
+    except BaseException as exc:
+        publication_failure = exc
+        raise
     finally:
-        for signal_number, previous_handler in previous_handlers.items():
-            signal.signal(signal_number, previous_handler)
+        restore_publication_handlers(previous_handlers, check_interruption, publication_failure)
 
     # A request recorded while handlers were restored must not report success.
     # The transaction is already committed here; preserve its published files.
