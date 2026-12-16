@@ -1166,7 +1166,7 @@ process_is_running() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             return 0
         fi
-        read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
         [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
         [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
         [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
@@ -1198,7 +1198,7 @@ process_is_session_group_leader() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -1239,7 +1239,7 @@ process_is_direct_child_of() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -1292,7 +1292,7 @@ process_threads_are_quiescent() {
                 || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
             fi
-            read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
@@ -1305,7 +1305,7 @@ process_threads_are_quiescent() {
         || [[ ${task_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
 
@@ -1333,7 +1333,7 @@ download_group_has_live_member() {
                 continue
             fi
             process_fields=()
-            read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} == "${session_id}" ]] || continue
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
@@ -1579,7 +1579,7 @@ signal_download_session_members() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
-        read -r -a fields <<<"${stat_record[0]##*) }" || continue
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
         process_pid=${stat_record[0]%% *}
@@ -1596,7 +1596,7 @@ signal_download_session_members() {
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
             continue
         fi
-        read -r -a current <<<"${stat_record[0]##*) }" || continue
+        IFS=' ' read -r -a current <<<"${stat_record[0]##*) }" || continue
         [[ ${current[19]:-} == "${start_time}" && ${current[3]:-} == "${session_id}" ]] || continue
         if [[ ${signal_name} == KILL ]]; then
             # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
@@ -1672,7 +1672,7 @@ signal_download_worker() {
             local -a worker_stat=() fields=()
             if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
                 && [[ ${worker_stat[0]-} == *$'\n' ]]; then
-                read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
+                IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
                 [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
                 # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
                 escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
@@ -2000,7 +2000,7 @@ run_supervised_command() {
                             || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
                             return 1
                         fi
-                        read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+                        IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
                         [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
                         tasks+="${task_path}:${fields[19]} "
@@ -2013,7 +2013,7 @@ run_supervised_command() {
                     || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
                     return 1
                 fi
-                read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+                IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                 [[ ${fields[19]:-} == "${expected_start}" ]]
             }
             printf -v stat_lf "\n"
@@ -2042,7 +2042,7 @@ run_supervised_command() {
                             continue
                         fi
                         process_fields=()
-                        if ! read -r -a process_fields <<<"${process_stat[0]##*) }" \
+                        if ! IFS=" " read -r -a process_fields <<<"${process_stat[0]##*) }" \
                             || ((${#process_fields[@]} <= 19)); then
                             group_member_alive=true
                             break

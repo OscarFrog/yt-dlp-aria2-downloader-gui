@@ -2535,6 +2535,10 @@ The automated suite checks, among other things:
   the signal received by the runtime manager;
 - requested-signal status preservation when a supervised child exits during
   process-group discovery;
+- process identity, stale-generation refusal and signal destinations with
+  default, empty and colon IFS. Exercise the same multiline stat records and
+  partial-read failures in each case. The installer checks direct ownership
+  without granting signal authority on an incomplete record;
 - forwarding of termination signals during the wrapper-managed HLS FFmpeg remux;
 - preservation of immediate command failure statuses before PGID observation;
 - GUI-owned engine wrappers share the outer worker session; runtime and FFprobe

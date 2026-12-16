@@ -147,7 +147,7 @@ installer_helper_is_direct_child() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 2
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 2
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 2
     ((${#process_fields[@]} >= 20)) || return 2
     [[ ${process_fields[1]} == "${BASHPID}" ]] || return 1
     [[ ${process_fields[19]} =~ ^[0-9]+$ ]] || return 2

@@ -4848,7 +4848,7 @@ for DOWNLOAD_WORKER_START_TIME in '' 12344; do
 done
 printf '%s\n' "$original" >900005/stat
 DOWNLOAD_WORKER_START_TIME=12345
-escalate_owned_process() { (($# == 3)) || exit 98; printf 'force %s\n' "$*"; }
+escalate_owned_process() { local IFS=' '; (($# == 3)) || exit 98; printf 'force %s\n' "$*"; }
 signal_download_worker KILL
 read() {
     builtin read "$@" || exit 99
@@ -4927,8 +4927,8 @@ wait_for_download_exit 1
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
             ('download-video.sh', direct + ('signal_download_session_members',), common + r'''
 REUSE_CURRENT_SESSION=false
-signal_owned_process() { printf 'send %s\n' "$*"; }
-escalate_owned_process() { printf 'force %s\n' "$*"; }
+signal_owned_process() { local IFS=' '; printf 'send %s\n' "$*"; }
+escalate_owned_process() { local IFS=' '; printf 'force %s\n' "$*"; }
 process_threads_are_quiescent() { exit 95; }
 mkdir 900004
 write_member() {
@@ -5008,6 +5008,18 @@ for saved in '' 143; do
 done
 ''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'),
+            ('install-gui.sh', ('installer_helper_is_direct_child',), r'''
+installer_helper_is_direct_child 900001 child
+[[ $child == 12345 ]]
+status=0
+installer_helper_is_direct_child 900002 partial || status=$?
+[[ $status == 1 && ! -v partial ]]
+printf 'direct\n'
+''' + failed_split + r'''
+status=0
+installer_helper_is_direct_child 900001 partial || status=$?
+[[ $status == 2 && ! -v partial ]]
+''', 'direct\nfault\n'),
             ('tests/lib/test-runner.sh', ('test_runner_read_start_time',
                                           'test_runner_read_active_child_start_time',
                                           'test_runner_pid_has_group_identity'), r'''
@@ -5030,7 +5042,7 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
 leader=''
 child=''
 unset -v partial
-kill() { [[ $1 == -0 ]] || printf '%s\n' "$*"; }
+kill() { local IFS=' '; [[ $1 == -0 ]] || printf '%s\n' "$*"; }
 mkdir 900003
 for pid in 900001 900002; do
     mkdir "$pid"
@@ -5046,11 +5058,15 @@ done
                 for name in names:
                     start = source.index(f'\n{name}() {{\n') + 1
                     program += source[start:source.index('\n}\n', start) + 3].replace('/proc/', './')
-                result = subprocess.run(['bash', '-s'], input=program + checks, cwd=root,
-                                        encoding='utf-8', capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stderr, '')
-                self.assertEqual(result.stdout, expected_output)
+                # A trap can inherit the temporary IFS of an interrupted read.
+                # Keep the mock call transcripts independent of that separator.
+                for setting in ('', 'IFS=', 'IFS=:'):
+                    with self.subTest(separator=setting), tempfile.TemporaryDirectory(dir=root) as work:
+                        result = subprocess.run(['bash', '-s'], input=program + setting + '\n' + checks, cwd=work,
+                                                encoding='utf-8', capture_output=True, timeout=5)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, '')
+                        self.assertEqual(result.stdout, expected_output)
 
         module = self.supervisor_module()
         predicates = []
@@ -5894,11 +5910,13 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short')
-            for scenario in ('fork', 'one-pass', 'foreign', 'zombie', *faults):
+            for scenario in ('fork', 'one-pass', 'foreign', 'zombie', 'empty-ifs', *faults):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
                     setup = prologue
+                    if scenario == 'empty-ifs':
+                        setup += 'IFS=\n'
                     if label == 'sentinel':
                         # A live consumer or unreadable inventory must retain the sentinel.
                         # Stop this deterministic observation at its first wait.

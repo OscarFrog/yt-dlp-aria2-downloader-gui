@@ -576,9 +576,12 @@ never grants cleanup permission. A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `private-process-signals.sh` beside the physical entry point. It defines the identity-bound signal and escalation functions. Each caller owns its traps, grace periods and cleanup decisions.
-The GUI checks session members using the complete LF-terminated procfs stat
-record. A newline or closing parenthesis inside a member name does not
-change its session or start ticks. Token-only leader authentication retains
+The engine, GUI and launcher installer split the fields after the command
+name in a complete LF-terminated procfs stat record on explicit spaces.
+A signal handler can inherit the temporary IFS of an interrupted read.
+That must not change the process identity check. A newline or closing
+parenthesis inside a member name does not change its session or start ticks.
+Token-only leader authentication retains
 its stricter multiline-name refusal. Incomplete evidence never grants
 delivery authority or confirms that the last consumer has exited.
 

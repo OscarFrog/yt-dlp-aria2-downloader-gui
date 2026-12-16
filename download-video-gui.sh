@@ -781,7 +781,7 @@ process_is_session_group_leader() {
     fi
     # A token-only group recheck must still refuse an ambiguous renamed leader.
     [[ -n ${expected_parent} || ${stat_record[0]%$'\n'} != *$'\n'* ]] || return 1
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -848,7 +848,7 @@ process_is_direct_child_of() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_parent=${process_fields[1]}
@@ -922,7 +922,7 @@ process_has_worker_group_identity() {
     # leader check from process_is_session_group_leader.
     [[ ${pid} != "${WORKER_PGID}" || ${process_stat[0]%$'\n'} != *$'\n'* ]] || return 1
     # stop_worker runs as a predicate. A failed split can still assign fields.
-    read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 1
     ((${#process_fields[@]} > 19)) || return 1
     process_state=${process_fields[0]}
     process_session=${process_fields[3]}
@@ -982,7 +982,7 @@ process_threads_are_quiescent() {
                 || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
             fi
-            read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+            IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
@@ -995,7 +995,7 @@ process_threads_are_quiescent() {
         || [[ ${task_stat[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a fields <<<"${task_stat[0]##*) }" || return 1
+    IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
     [[ ${fields[19]:-} == "${expected_start}" ]]
 }
 
@@ -1022,7 +1022,7 @@ worker_group_has_live_member() {
                 [[ ! -d ${process_dir} ]] || return 0
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
@@ -1189,7 +1189,7 @@ gui_child_is_running() {
         || [[ ${stat_record[0]-} != *$'\n' ]]; then
         return 1
     fi
-    read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
+    IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     [[ ${process_fields[1]} == "${BASHPID}" &&
         ${process_fields[0]} != Z && ${process_fields[0]} != X &&
@@ -1348,7 +1348,7 @@ signal_worker_tree() {
                 || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 continue
             fi
-            read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
+            IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || continue
             # A second stat may be short or describe a replacement without the token.
             [[ ${process_fields[19]:-} == "${member_start}" && ${process_fields[2]} != "${WORKER_PGID}" ]] || continue
             # shellcheck disable=SC2310 # Recheck immediately before individual delivery.
@@ -1416,7 +1416,7 @@ signal_worker_consumers_kill() {
             [[ ! -d ${process_dir} ]] || consumers_alive=true
             continue
         fi
-        if ! read -r -a fields <<<"${process_stat[0]##*) }" || ((${#fields[@]} < 20)); then
+        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || ((${#fields[@]} < 20)); then
             consumers_alive=true
         elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
             # A terminal thread-group leader can still share open files
@@ -1440,7 +1440,7 @@ signal_worker_consumers_kill() {
     if [[ -n ${WORKER_PID} ]] && worker_pid_is_current false; then
         if { mapfile -d '' -n 1 process_stat <"/proc/${WORKER_PID}/stat"; } 2>/dev/null \
             && [[ ${process_stat[0]-} == *$'\n' ]]; then
-            read -r -a fields <<<"${process_stat[0]##*) }" || return 0
+            IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || return 0
             [[ ${fields[19]-} == "${WORKER_PID_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
             escalate_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${fields[3]}" || true
         fi
