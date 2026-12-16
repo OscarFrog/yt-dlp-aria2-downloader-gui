@@ -676,14 +676,14 @@ enable_rpm_fusion() {
         release_rpm="${bootstrap_root}/rpmfusion-free-release-45.noarch.rpm"
 
         printf 'Downloading authenticated RPM Fusion metadata...\n'
-        curl --fail --location --proto '=https' --tlsv1.2 \
+        curl --disable --fail --location --proto '=https' --tlsv1.2 \
             --connect-timeout 15 --max-time 120 \
             --retry 3 --retry-all-errors \
             --output "${key_path}" "${RPM_FUSION_KEY_URL}" || {
             error 'unable to download the RPM Fusion signing certificate.'
             exit 69
         }
-        curl --fail --location --proto '=https' --tlsv1.2 \
+        curl --disable --fail --location --proto '=https' --tlsv1.2 \
             --connect-timeout 15 --max-time 120 \
             --retry 3 --retry-all-errors \
             --output "${release_rpm}" "${RPM_FUSION_RELEASE_URL}" || {

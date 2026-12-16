@@ -3997,6 +3997,10 @@ test_static_release_contracts() {
     # shellcheck disable=SC2016 # Literal workflow authentication contract.
     assert_file_fragments_ordered "${SCRIPT_DIR}/scripts/ci-fedora-media.sh" \
         'RPM Fusion bootstrap requires its authorized signature before installation' \
+        'curl --disable --fail --location' \
+        '--output "${bootstrap_dir}/RPM-GPG-KEY-rpmfusion-free-fedora-2020"' \
+        'curl --disable --fail --location' \
+        '--output "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm"' \
         'if [[ ${primary_count} != 1 ||' \
         "'%|OPENPGP?{signed}:{unsigned}|\\n'" \
         'if [[ ${signature_state} != signed ]]; then' \

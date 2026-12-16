@@ -41,6 +41,10 @@ prepare_fixture() {
     cat >"${mock_bin}/curl" <<'EOF_CURL'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ ${1:-} == --disable ]] || {
+    printf 'RPM Fusion download did not disable curl configuration first.\n' >&2
+    exit 64
+}
 if [[ ${MOCK_CURL_FAIL:-0} == 1 ]]; then
     trap 'printf "%s\0" curl "$?" >>"${MOCK_FUSION_EVENTS:?}"' EXIT
     exit 22

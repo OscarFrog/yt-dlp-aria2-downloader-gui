@@ -2655,6 +2655,9 @@ The automated suite checks, among other things:
   bootstrap error and the C-locale RPM 6 verdict for the staged application
   with intact digests and a rejected signature. A sudo failure alone cannot
   qualify the isolated verification;
+- the installer fixture checks that both RPM Fusion downloads pass
+  `--disable` first to curl. The ordered source check covers the same two
+  downloads in media CI. Personal curl settings must not change either transfer.
 - root-owned Fedora staging mutation tests that replace the original
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only

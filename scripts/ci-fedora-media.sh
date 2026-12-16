@@ -40,11 +40,11 @@ provision_media() (
         ca-certificates cargo curl findutils gawk gcc git gnupg2 grep gzip procps-ng \
         python3 python3-pip rpm rust sed tar unzip util-linux
 
-    curl --fail --location --proto '=https' --tlsv1.2 \
+    curl --disable --fail --location --proto '=https' --tlsv1.2 \
         --retry 3 --retry-all-errors \
         --output "${bootstrap_dir}/RPM-GPG-KEY-rpmfusion-free-fedora-2020" \
         'https://download1.rpmfusion.org/free/fedora/RPM-GPG-KEY-rpmfusion-free-fedora-2020'
-    curl --fail --location --proto '=https' --tlsv1.2 \
+    curl --disable --fail --location --proto '=https' --tlsv1.2 \
         --retry 3 --retry-all-errors \
         --output "${bootstrap_dir}/rpmfusion-free-release-45.noarch.rpm" \
         'https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm'
