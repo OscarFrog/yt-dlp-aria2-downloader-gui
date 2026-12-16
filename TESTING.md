@@ -4474,7 +4474,7 @@ unrelated timeout or rescue killing the witness is not an oracle success.
 | --- | --- | --- |
 | Process observation | Marked orphan in a new SID, plus the intentionally opened external viewer | Disable marker observation: the actual Zenity verdict must no longer satisfy the orphan-rejection assertion |
 | Deno checksum | A valid ZIP with a deliberately wrong expected checksum; reject before extraction, execution or activation | Disable checksum verification: the integrity/no-extraction assertion must fail |
-| Copy stability | Change the source in place after the first destination write, at both constant and changed size; unchanged source succeeds | Disable post-copy source-stability verification: mutated-source publication must violate the rejection assertion |
+| Copy stability | Change the source in place after the first write, at constant and changed size. Separately shorten or lengthen only the copy by one byte at sync. Reject both causes at copy validation, identify the affected side and preserve the source. An intact copy succeeds. | Disable source-stability verification or attribute a size mismatch in the destination alone to the local source. The corresponding rejection or diagnostic assertion must fail. |
 | GUI result containment | A separate engine returns success with an outside path; an inside path is the positive control | Disable GUI containment: the outside-result rejection assertion must fail |
 
 Record source identity, the intended assertion and pre-rescue outcome for each
@@ -4999,6 +4999,9 @@ exception sentinels in diagnostics. Server-applied rename/link errors preserve
 the final name and local source. HUP/INT/TERM during synchronization, atomic
 publication and confirmation cannot produce success. Directory replacement
 before or after publication cannot redirect writes to the replacement.
+After a real hard link, deny removal of the temporary name. Require status 70,
+an empty receipt, both names on the private inode and unchanged local media.
+Keep the original EACCES at `temporary-cleanup` even when reporting fails with ENOSPC.
 The Bash network group separately checks ENOSPC, a server-applied rename with
 lost acknowledgement, and TERM after rename through the complete engine,
 including retained source, absent result record and stopped consumers.

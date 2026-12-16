@@ -332,6 +332,8 @@ with a private, user-owned file when that matters. URLs containing
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
   If copying fails or its outcome is uncertain, inspect the reported retained source
   and destination before retrying. Do not remove uncertain temporary files or locks.
+  If a share creates the final hard link but fails to remove the temporary link,
+  the download reports failure and keeps the local source even if the final name is visible.
 - Verified per-user runtimes update by default. A failed update check keeps the last
   verified runtime. [Runtime controls and recovery](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#managed-runtimes-and-persistent-state).
 

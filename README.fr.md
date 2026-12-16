@@ -349,6 +349,9 @@ personnelle et les plugins yt-dlp sont désactivés.
   destination. Un stockage non pris en charge est refusé. Si la copie échoue ou
   reste incertaine, inspectez la source conservée signalée et la destination avant
   de réessayer. Ne supprimez pas les temporaires ou verrous incertains.
+  Si le partage crée le lien physique final mais ne parvient pas à supprimer le lien
+  temporaire, le téléchargement signale un échec et conserve la source locale,
+  même si le nom final est visible.
 - Les runtimes vérifiés propres à l'utilisateur sont mis à jour par défaut. Un
   échec du contrôle de mise à jour conserve le dernier runtime vérifié.
   [Réglages et récupération des runtimes](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md#managed-runtimes-and-persistent-state).

@@ -134,6 +134,7 @@ PUBLICATION_OPERATIONS = {
     "identity-validation": "rechecking the destination identity",
     "rename": "publishing the final name atomically",
     "link": "publishing the final name with an atomic hard link",
+    "temporary-cleanup": "removing the temporary link to the published media",
     "confirmation": "confirming the published result",
     "result-record": "reporting the published path",
     "close-temporary": "closing the destination copy",
@@ -1925,6 +1926,7 @@ def publish_media(args: argparse.Namespace) -> int:
                     )
                     temporary_identity = None
                     temporary_error = None
+                    linked = False
                     try:
                         stage = "temporary-validation"
                         temporary_stat = os.fstat(temporary_fd)
@@ -1952,10 +1954,11 @@ def publish_media(args: argparse.Namespace) -> int:
                              current.st_mtime_ns, current.st_ctime_ns)
                             != (original.st_dev, original.st_ino, original.st_size,
                                 original.st_mtime_ns, original.st_ctime_ns)
-                            or os.fstat(temporary_fd).st_size != original.st_size
                         ):
                             source_state = "changed"
                             raise PlanError("local media changed during publication")
+                        if os.fstat(temporary_fd).st_size != original.st_size:
+                            raise PlanError("destination copy size differs from the local media")
                         source_state = "copy-checked"
                         stage = "identity-validation"
                         if (
@@ -1988,6 +1991,7 @@ def publish_media(args: argparse.Namespace) -> int:
                                     src_dir_fd=output_fd, dst_dir_fd=output_fd,
                                     follow_symlinks=False,
                                 )
+                                linked = True
                             except FileExistsError as collision:
                                 publication_attempted = False
                                 raise DestinationExistsError("final media destination already exists") from collision
@@ -2019,11 +2023,16 @@ def publish_media(args: argparse.Namespace) -> int:
                         # An uncertain close also precludes removal of the temporary.
                         if not closed or temporary_identity is None:
                             warn_temporary(temporary_error)
-                        elif not publication_attempted or published:
+                        elif not publication_attempted or linked:
+                            # A successful rename consumed the temporary name.
+                            # A hard link still requires removal of our alias.
                             try:
                                 if anchored_file_matches(output_fd, temporary_name, temporary_identity):
                                     os.unlink(temporary_name, dir_fd=output_fd)
                             except OSError:
+                                if temporary_error is None:
+                                    stage = "temporary-cleanup"
+                                    raise
                                 warn_temporary(temporary_error)
                 except BaseException as error:
                     source_error = error

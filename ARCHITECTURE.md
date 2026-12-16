@@ -366,6 +366,10 @@ to the current single native-audio profile.
    and destination descriptors into an exclusive destination temporary. Check
    source identity, size and modification timestamps, all writes and fsync,
    then use actual `renameat2(RENAME_NOREPLACE)` or atomic hard-link publication.
+   A successful rename consumes the temporary name. If cleanup of the
+   temporary link fails after a successful hard link, preserve the first
+   failure, the local recovery source and the destination. Do not request
+   wider read permissions or emit a success path.
    Unsupported primitives and ambiguous remote results fail closed, retaining
    the valid local source. Catchable signals are checked after the atomic
    operation and after confirmation/descriptor cleanup and handler restoration,

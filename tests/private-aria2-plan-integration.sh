@@ -2023,8 +2023,9 @@ for change_size in (False, True):
     with patch.object(module.os, "write", mutate_during_copy), no_read_grant():
         try:
             module.publish_media(args)
-        except module.PlanError:
-            pass
+        except module.PlanError as error:
+            assert str(error) == "local media changed during publication"
+            assert error.publication_diagnostic == ("copy-validation", "changed", False, False)
         else:
             raise AssertionError(f'in-place source mutation accepted: changed-size={change_size}')
     assert changed and identity(source) == original_inode
@@ -2241,14 +2242,19 @@ assert source.read_bytes() == (output / source.name).read_bytes()
 # Exercise the public helper boundary so failure status, empty result output
 # and sanitized diagnostics are independent of its internal exception classes.
 def publish_result(arguments):
-    stdout, stderr = io.StringIO(), io.StringIO()
+    stderr = io.StringIO()
     argv = [sys.argv[1], "publish-media", "--source", arguments.source,
             "--source-identity", arguments.source_identity,
             "--output-dir", arguments.output_dir,
             "--output-identity", arguments.output_identity]
-    with patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(stderr):
+    # Keep a real receipt outside both media directories. A TemporaryFile
+    # fallback could hit the injected os.unlink before publication.
+    receipt = Path(arguments.source).parent.parent / "publication-receipt"
+    with receipt.open("x+b") as stdout, patch.object(sys, "argv", argv), \
+            redirect_stdout(stdout), redirect_stderr(stderr):
         status = module.main()
-    return status, stdout.getvalue(), stderr.getvalue()
+        stdout.seek(0)
+        return status, os.fsdecode(stdout.read()), stderr.getvalue()
 
 
 def check_fifo_substitution(command):
@@ -2417,6 +2423,25 @@ def unchanged(snapshots):
 
 
 real_link, real_stat, real_fsync = module.os.link, module.os.stat, module.os.fsync
+for delta in (-1, 1):
+    source, output, args, snapshots = guarded_case(f"copy-length-{delta}")
+
+    def resize_copy(descriptor):
+        temporary, = output.glob(".yt-dlp-publish.*.partial")
+        assert os.path.samestat(os.fstat(descriptor), temporary.stat())
+        assert temporary.read_bytes() == snapshots[0][1]
+        os.ftruncate(descriptor, len(snapshots[0][1]) + delta)
+        real_fsync(descriptor)
+
+    with patch.object(os, "fsync", side_effect=resize_copy) as sync, no_read_grant():
+        status, stdout, stderr = publish_result(args)
+    sync.assert_called_once()
+    assert status == 65 and not stdout and "stage=copy-validation" in stderr
+    assert "[PUB_REFUSED] destination copy size differs from the local media" in stderr
+    assert "local media changed" not in stderr and "No new final name" in stderr
+    unchanged(snapshots)
+    assert list(output.iterdir()) == [snapshots[1][0]]
+
 for stage in ("sync", "rename", "link", "confirmation"):
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         source, output, args, snapshots = guarded_case(f"late-signal-{stage}-{number}")
@@ -2452,6 +2477,41 @@ for stage in ("sync", "rename", "link", "confirmation"):
             assert (output / source.name).read_bytes() == snapshots[0][1]
 
 secret = "https://publication.invalid/media?token=PRIVATE_IO_TOKEN"
+for failed_report in (False, True):
+    source, output, args, snapshots = guarded_case(f"link-cleanup-{failed_report}")
+    final = output / source.name
+
+    def deny_removal(name, *, dir_fd):
+        assert name.endswith(".partial") and os.path.samestat(os.fstat(dir_fd), output.stat())
+        assert os.path.samestat((output / name).stat(), final.stat())
+        raise OSError(errno.EACCES, secret)
+
+    with ExitStack() as stack:
+        stack.enter_context(no_read_grant())
+        stack.enter_context(patch.object(module, "rename_without_overwrite", fail_with(errno.EOPNOTSUPP)))
+        remove = stack.enter_context(patch.object(os, "unlink", side_effect=deny_removal))
+        report = stack.enter_context(patch.object(module, "report_error", wraps=module.report_error))
+        if failed_report:
+            diagnostic = stack.enter_context(patch.object(
+                module, "render_diagnostic", side_effect=OSError(errno.ENOSPC, secret)))
+        status, stdout, stderr = publish_result(args)
+    remove.assert_called_once()
+    report.assert_called_once()
+    failure_report = report.call_args.args[0]
+    assert status == 70 and not stdout and failure_report.errno == errno.EACCES
+    assert failure_report.publication_diagnostic == ("temporary-cleanup", "copy-checked", True, True)
+    if failed_report:
+        diagnostic.assert_called_once()
+        assert not stderr and failure_report.__notes__ == [
+            f"Reporting this failure also failed (errno {errno.ENOSPC})."]
+    else:
+        assert "[PUB_UNCERTAIN]" in stderr and "stage=temporary-cleanup" in stderr
+        assert "code=EACCES" in stderr and secret not in stderr and source.name not in stderr
+    unchanged(snapshots)
+    temporary, = output.glob(".yt-dlp-publish.*.partial")
+    assert os.path.samestat(temporary.stat(), final.stat()) and final.read_bytes() == snapshots[0][1]
+    assert stat.S_IMODE(final.stat().st_mode) == 0o600
+
 for behavior in ("refused", "ignored"):
     source, output, args, snapshots = guarded_case("read-access-" + behavior)
     final = output / source.name
@@ -2461,14 +2521,10 @@ for behavior in ("refused", "ignored"):
         if behavior == "refused":
             raise PermissionError(errno.EACCES, secret, "PRIVATE_FILENAME_TOKEN")
 
-    stderr = io.StringIO()
-    with tempfile.TemporaryFile() as receipt, redirect_stdout(receipt), redirect_stderr(stderr), \
-            patch.object(os, "fchmod", side_effect=unsupported_mode) as grant:
-        assert module.publish_media(args) == 0
-        grant.assert_called_once()
-        receipt.seek(0)
-        assert receipt.read() == os.fsencode(final) + b"\n"
-    warning = stderr.getvalue()
+    with patch.object(os, "fchmod", side_effect=unsupported_mode) as grant:
+        status, stdout, warning = publish_result(args)
+    grant.assert_called_once()
+    assert status == 0 and os.fsencode(stdout) == os.fsencode(final) + b"\n"
     assert warning.count("Warning: [MEDIA_READ_ACCESS]") == 1 and "Error:" not in warning, warning
     for private in (secret, "PRIVATE_FILENAME_TOKEN", source.name, str(output), str(root)):
         assert private not in warning

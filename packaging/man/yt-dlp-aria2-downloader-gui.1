@@ -73,6 +73,9 @@ No extra write or execute permissions are granted. Use a private directory
 for personal media. Directory permissions, ACLs and Samba settings can still
 limit access. If the file mode cannot be confirmed, the engine warns and
 keeps the download. Temporary files and recovery copies remain private.
+If removal of the temporary link fails after hard-link publication, the
+engine retains the local source and reports failure. Inspect both locations
+before retrying, even if the final name is visible.
 .PP
 Independent GUI and CLI instances may transfer and process media concurrently
 in the same folder. Final files appear directly there. Overlapping filename
