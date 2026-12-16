@@ -252,14 +252,21 @@ main "$@"
         actor = source.removesuffix('main "$@"\n') + r'''
 expected_locale=$LC_ALL
 LAST_PROFILE=video
+unset reply
 run_zenity_capture() {
     [[ $1 == selected && $2 == --list && $3 == --radiolist ]] || exit 81
     local destination=$1
     shift
     while [[ ${1-} == --* ]]; do shift; done
-    [[ $# == 4 && $1 == TRUE && $3 == FALSE ]] || exit 82
-    [[ $4 == "$PROFILE_LABEL_AUDIO" && $LC_ALL == "$expected_locale" ]] || exit 83
-    printf -v "$destination" '%s' "$2"
+    test "$#" = 4 && test "$1" = TRUE && test "$3" = FALSE || exit 82
+    if test "$youtube" = true; then
+        test "$2" = "$PROFILE_LABEL_YOUTUBE_HLS" || exit 85
+    else
+        test "$2" = "$PROFILE_LABEL_VIDEO" || exit 86
+    fi
+    test "$4" = "$PROFILE_LABEL_AUDIO" && test "$LC_ALL" = "$expected_locale" || exit 83
+    invoked=yes
+    printf -v "$destination" '%s' "${reply-$2}"
     ZENITY_STATUS=0
 }
 for host in 'YOUTUBE-NOCOOKIE.COM' 'www.YOUTUBE-NOCOOKIE.COM.:443' 'youtu.be' \
@@ -272,6 +279,18 @@ for host in 'YOUTUBE-NOCOOKIE.COM' 'www.YOUTUBE-NOCOOKIE.COM.:443' 'youtu.be' \
     select_profile chosen "$youtube"
     printf '%s %s\n' "$code" "$chosen"
 done
+shopt -s nocasematch
+for youtube in false true; do
+    for reply in "$PROFILE_LABEL_VIDEO" "$PROFILE_LABEL_YOUTUBE_HLS" "$PROFILE_LABEL_AUDIO" \
+        "${PROFILE_LABEL_VIDEO,}" "${PROFILE_LABEL_YOUTUBE_HLS,}" "${PROFILE_LABEL_AUDIO,}"; do
+        chosen=unset
+        invoked=no
+        code=0
+        select_profile chosen "$youtube" || code=$?
+        test "$invoked" = yes && shopt -q nocasematch || exit 84
+        printf '%s %s\n' "$code" "$chosen"
+    done
+done
 '''
         locales = subprocess.run(['locale', '-a'], capture_output=True, check=True, timeout=5).stdout.splitlines()
         for language in ['C', 'C.UTF-8'] + (['tr_TR.utf8'] if b'tr_TR.utf8' in locales else []):
@@ -279,7 +298,9 @@ done
                 result = subprocess.run(['bash', '-s'], input=actor.encode(), capture_output=True,
                                         env=dict(os.environ, LC_ALL=language), timeout=5)
                 self.assertEqual((result.returncode, result.stderr), (0, b''))
-                self.assertEqual(result.stdout, b'0 youtube-hls\n' * 3 + b'1 video\n' * 3)
+                self.assertEqual(result.stdout, b'0 youtube-hls\n' * 3 + b'1 video\n' * 3
+                                 + b'0 video\n2 unset\n0 audio\n' + b'2 unset\n' * 3
+                                 + b'2 unset\n0 youtube-hls\n0 audio\n' + b'2 unset\n' * 3)
 
     def test_folder_capture_rejects_nul_and_size_changes(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

@@ -188,7 +188,8 @@ claiming post-return immutability.
    Collect the URL, classify its normalized host
    with the engine's exact YouTube host set, and offer exactly two profiles:
    authenticated Firefox HLS video and native audio for YouTube, complete MKV
-   video and native audio for every other host. A remembered audio profile stays
+   video and native audio for every other host. Accept only an exact match
+   for one of the two displayed rows. A remembered audio profile stays
    selected; every other saved value, including absent or invalid preferences,
    selects the compatible video profile for the current URL. Collect the destination,
    then persist only the destination and selected compatible profile; never

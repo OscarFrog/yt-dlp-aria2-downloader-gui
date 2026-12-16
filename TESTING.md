@@ -2832,6 +2832,9 @@ The automated suite checks, among other things:
   its first line names an existing one. Check the YouTube menu under C,
   C.UTF-8 and Turkish UTF-8 when available. Require ASCII host matching
   and preserve the dialog locale, including for Unicode lookalikes.
+  With `nocasematch` enabled, accept only the two displayed profile labels.
+  Reject case variants and the other host's video label with status 2
+  without assigning the output or changing shell options.
   Require the selected status, ordinary message, fixture markers and survival
   of an unrelated inode and its bytes. Exercise planning, cancellation,
   duration loss and media rejection. On HLS identity mismatches require

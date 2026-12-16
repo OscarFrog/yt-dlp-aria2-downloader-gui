@@ -2653,36 +2653,25 @@ url_is_arte() {
 select_profile() {
     local output_variable=$1
     local is_youtube=$2
-    local default_video=FALSE
-    local default_youtube_hls=FALSE
+    local video_label=${PROFILE_LABEL_VIDEO}
+    local video_profile=video
+    local default_video=TRUE
     local default_audio=FALSE
     local selected
     local capture_status
     local selected_profile
-    local -a profile_rows=()
 
-    [[ ${is_youtube} == true || ${is_youtube} == false ]] || return 2
+    if test "${is_youtube}" = true; then
+        video_label=${PROFILE_LABEL_YOUTUBE_HLS}
+        video_profile=youtube-hls
+    elif ! test "${is_youtube}" = false; then
+        return 2
+    fi
 
-    if [[ ${LAST_PROFILE:-} == audio ]]; then
+    if test "${LAST_PROFILE:-}" = audio; then
+        default_video=FALSE
         default_audio=TRUE
-    elif [[ ${is_youtube} == true ]]; then
-        default_youtube_hls=TRUE
-    else
-        default_video=TRUE
     fi
-
-    if [[ ${is_youtube} == true ]]; then
-        profile_rows=(
-            "${default_youtube_hls}" "${PROFILE_LABEL_YOUTUBE_HLS}"
-        )
-    else
-        profile_rows=(
-            "${default_video}" "${PROFILE_LABEL_VIDEO}"
-        )
-    fi
-    profile_rows+=(
-        "${default_audio}" "${PROFILE_LABEL_AUDIO}"
-    )
 
     run_zenity_capture selected --list \
         --radiolist \
@@ -2696,25 +2685,22 @@ select_profile() {
         --cancel-label='Cancel' \
         --width=620 \
         --height=305 \
-        "${profile_rows[@]}"
+        "${default_video}" "${video_label}" \
+        "${default_audio}" "${PROFILE_LABEL_AUDIO}"
     capture_status=${ZENITY_STATUS}
 
     if ((capture_status != 0)); then
         return "${capture_status}"
     fi
 
-    case ${selected} in
-        "${PROFILE_LABEL_VIDEO}")
-            [[ ${is_youtube} == false ]] || return 2
-            selected_profile='video'
-            ;;
-        "${PROFILE_LABEL_YOUTUBE_HLS}")
-            [[ ${is_youtube} == true ]] || return 2
-            selected_profile='youtube-hls'
-            ;;
-        "${PROFILE_LABEL_AUDIO}") selected_profile='audio' ;;
-        *) return 2 ;;
-    esac
+    # Accept only the two displayed labels, even with inherited nocasematch.
+    if test "${selected}" = "${video_label}"; then
+        selected_profile=${video_profile}
+    elif test "${selected}" = "${PROFILE_LABEL_AUDIO}"; then
+        selected_profile=audio
+    else
+        return 2
+    fi
 
     printf -v "${output_variable}" '%s' "${selected_profile}" || return 70
     return 0
