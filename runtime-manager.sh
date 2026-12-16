@@ -1553,7 +1553,10 @@ bootstrap_deno_version() {
         remove_runtime_temporary work || true
         return 1
     fi
-    remove_runtime_temporary work || return 1
+    if ! remove_runtime_temporary work; then
+        error 'Deno installation completed but temporary cleanup failed.'
+        return 1
+    fi
     return 0
 }
 
@@ -1732,12 +1735,13 @@ recover_invalid_active_runtime() {
 
 recover_invalid_active_runtimes() {
     # Update supplies independent flags. Ensure can revoke a shared flag.
+    # Recovery can fail during cleanup after activating a verified runtime.
     recover_invalid_active_runtime yt-dlp "${1:-}" || {
-        error 'the active yt-dlp runtime is invalid and rollback failed.'
+        error 'could not complete yt-dlp runtime recovery.'
         return 1
     }
     recover_invalid_active_runtime deno "${2:-}" || {
-        error 'the active Deno runtime is invalid and rollback failed.'
+        error 'could not complete Deno runtime recovery.'
         return 1
     }
 }

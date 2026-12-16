@@ -4985,10 +4985,12 @@ For fresh yt-dlp installations, close stderr or direct it to a full device.
 Record the actual verifier status once and require the complete engine receipt
 on success. With a wrong digest and the same full device require verification
 failure, an empty receipt and no installation or active link.
-The bootstrap cleanup fixture reports a failure after the actual GnuPG or
-work directory removal. It checks both attempts in order, preserves the
-initial signature failure when present, and verifies that a failed fresh
-bootstrap emits no receipt even when activation has already succeeded.
+The bootstrap cleanup fixture reports a failure after removing the GnuPG
+home, the yt-dlp workspace or the Deno workspace. It checks the exact
+removal sequence, preserves any initial signature failure and requires
+status 1 with an empty receipt. After activation, verify the current
+links and require a cleanup diagnostic without declaring the newly
+installed runtime invalid.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1

@@ -1532,6 +1532,10 @@ are ambiguous even when their digests agree. The selected line still goes
 through `sha256sum --check` before installation or archive extraction.
 Both checks discard the verifier's standard output. Its exit status decides
 admission even if the diagnostic stream is closed or cannot accept a report.
+When fresh recovery activates a verified runtime and temporary cleanup
+then fails, the manager preserves the active link, reports the cleanup
+failure and returns 1 without a preparation receipt. The recovery status
+alone cannot establish whether the current runtime is invalid.
 Personal curl and yt-dlp configuration and yt-dlp plugins
 cannot alter these probes or downloads. A managed pair serves every profile.
 The manager indexes option headings once and requires the complete set,

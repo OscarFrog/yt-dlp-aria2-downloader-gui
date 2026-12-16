@@ -1803,6 +1803,7 @@ set -euo pipefail
 case ${!#} in
     /tmp/.yt-dlp-gpg.*) slot=gpg ;;
     "${XDG_DATA_HOME}"/yt-dlp-aria2-downloader/runtime/.yt-dlp-bootstrap.*) slot=work ;;
+    "${XDG_DATA_HOME}"/yt-dlp-aria2-downloader/runtime/.deno-bootstrap.*) slot=deno ;;
     *) exit 0 ;;
 esac
 printf '%s\n' "${slot}" >>"${MOCK_REMOVAL_LOG:?}"
@@ -1812,7 +1813,7 @@ if [[ ${MOCK_REMOVAL_FAILURE:?} == "${slot}" ]]; then
 fi
 EOF_BOOTSTRAP_REMOVAL
     chmod 0755 -- "${probe_bin}/rm"
-    for scenario in gpg work primary; do
+    for scenario in gpg work primary deno; do
         data_home="${TEST_ROOT}/cleanup-${scenario}"
         root="${data_home}/yt-dlp-aria2-downloader/runtime"
         signature_failure=0
@@ -1822,7 +1823,10 @@ EOF_BOOTSTRAP_REMOVAL
             MOCK_REMOVAL_LOG="${data_home}.events" MOCK_REMOVAL_FAILURE="${scenario/primary/gpg}" \
             MOCK_GPG_VERIFY_FAIL="${signature_failure}" YTDLP_ARIA2_YTDLP_CHANNEL=stable \
             "${RUNTIME_MANAGER}" prepare update >"${data_home}.receipt" 2>"${data_home}.err" || status=$?
-        if [[ ${scenario} == work ]]; then
+        if [[ ${scenario} == deno ]]; then
+            assert_file_text_lf "${data_home}.events" $'gpg\nwork\ndeno\nreported failure' \
+                'Deno cleanup injection missed' 'cannot read cleanup events'
+        elif [[ ${scenario} == work ]]; then
             assert_file_text_lf "${data_home}.events" $'gpg\nwork\nreported failure' \
                 'work cleanup injection missed' 'cannot read cleanup events'
         else
@@ -1835,10 +1839,19 @@ EOF_BOOTSTRAP_REMOVAL
             assert_file_contains "${data_home}.err" 'SHA-256 manifest signature verification failed.' \
                 'cleanup masked the initial failure'
             [[ ! -L ${root}/yt-dlp/current ]] || fail 'rejected bootstrap changed the active link'
+        elif [[ ${scenario} == deno ]]; then
+            assert_link_target "${root}/yt-dlp/current" 2026.07.04 'Deno cleanup disturbed yt-dlp'
+            assert_link_target "${root}/deno/current" 2.9.5 'cleanup undid a verified Deno installation'
+            assert_file_contains "${data_home}.err" 'Deno installation completed but temporary cleanup failed.' \
+                'missing Deno cleanup diagnostic'
+            assert_file_not_contains "${data_home}.err" 'the active Deno runtime is invalid and rollback failed.' \
+                'cleanup failure misreported the newly installed Deno as invalid'
         else
             assert_file_contains "${data_home}.err" 'yt-dlp installation completed but temporary cleanup failed.' \
                 'missing cleanup diagnostic'
             assert_link_target "${root}/yt-dlp/current" 2026.07.04 'cleanup undid a verified installation'
+            assert_file_not_contains "${data_home}.err" 'the active yt-dlp runtime is invalid and rollback failed.' \
+                'cleanup failure misreported the newly installed yt-dlp as invalid'
         fi
     done
 }
