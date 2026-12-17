@@ -1184,6 +1184,16 @@ class MediaValidationTests(unittest.TestCase):
 
         old = copy.deepcopy(tail)
         old[-1]["duration_time"] = "0.005"
+        for position, packet in (("initial", head[0]), ("terminal", old[-1])):
+            for value in (True, None, "malformed", "1_2", "N/A"):
+                with self.subTest(clock=position, dts=value), mock.patch.dict(packet, dts_time=value):
+                    if value == "N/A":
+                        evidence = observe(original, old, "5.005")
+                        clock = evidence["head_timestamps"][0] if position == "initial" else evidence["terminal_packet"]
+                        self.assertIsNone(clock["dts"])
+                    else:
+                        with self.assertRaisesRegex(MEDIA.MediaError, r"^Invalid packet decode timestamp\Z"):
+                            observe(original, old, "5.005")
         reference = observe(original, old, "5.005")
         remux = observe(current, tail, "5.020")
         self.assertEqual(reference["terminal_packet"]["pts"], "5")
@@ -1472,6 +1482,48 @@ class MediaValidationTests(unittest.TestCase):
             with self.assertRaises(MEDIA.MediaError):
                 MEDIA.read_private_json(fifo)
 
+    def test_component_validator_must_load_before_probing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(MEDIA, "validate_provenance") as gate, \
+                mock.patch.object(MEDIA, "__file__", str(Path(directory) / "private-art-media.py")):
+            source = Path(directory) / "private-aria2-plan.py"
+            failure = r"^Component path validator is unavailable\Z"
+            for content, cause in (("def bad(:\n", SyntaxError), ("raise ImportError('injected')\n", ImportError)):
+                with self.subTest(cause=cause):
+                    source.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
+                        MEDIA.component_paths({}, self.expected)
+                    self.assertIsInstance(result.exception.__cause__, cause)
+            source.unlink()
+            target = Path(directory) / "other.py"
+            target.write_text("raise AssertionError('unexpected import')\n", encoding="utf-8")
+            source.symlink_to(target)
+            with self.assertRaisesRegex(MEDIA.MediaError, failure) as result:
+                MEDIA.component_paths({}, self.expected)
+            self.assertIsNone(result.exception.__cause__)
+            self.assertEqual(gate.call_count, 3)
+
+    def test_component_stream_index_is_checked_before_packet_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "video.mp4"
+            source.write_bytes(b"fixture")
+            expected = dict(self.expected, plan_digest="plan", selection_digest="selection")
+            expected["video"]["source_identity"] = "bound"
+            for index in ("v", False, 0.0, 1, -1, 0):
+                stream = {"index": index, "codec_type": "video", "duration": "1"}
+                with self.subTest(index=index), mock.patch.object(MEDIA, "component_paths", return_value=[source]), \
+                        mock.patch.object(MEDIA, "run_probe", return_value={"streams": [stream]}) as probe, \
+                        mock.patch.object(MEDIA, "stream_evidence") as packets:
+                    if type(index) is int and index == 0:
+                        # The component must be measured before it is renumbered.
+                        result = MEDIA.probe_components({}, expected)
+                        packets.assert_called_once_with(source, stream, expected["video"], Decimal(1))
+                        self.assertEqual(result["streams"], [stream])
+                    else:
+                        with self.assertRaisesRegex(MEDIA.MediaError, r"^Source component contains unexpected streams\Z"):
+                            MEDIA.probe_components({}, expected)
+                        packets.assert_not_called()
+                    probe.assert_called_once()
+
     def test_component_cleanup_preserves_replaced_or_symbolic_sources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1495,12 +1547,21 @@ class MediaValidationTests(unittest.TestCase):
             root = Path(directory)
             selected = root / "video.mp4"
             external = root / "unrelated.txt"
-            selected.write_bytes(b"owned component")
+            selected.write_bytes(b"x")
             external.write_text("preserve")
             parent = root.stat()
             records = {"files": [{"identity": MEDIA.file_identity(selected.stat()),
                                     "parent_identity": [parent.st_dev, parent.st_ino]}]}
             with mock.patch.object(MEDIA, "validate_component_records", return_value=[selected]):
+                for key, index, changed in (("identity", 2, True), ("identity", 2, 1.0),
+                                            ("parent_identity", 0, float(parent.st_dev))):
+                    with self.subTest(key=key, index=index, changed=changed):
+                        malformed = copy.deepcopy(records)
+                        self.assertEqual(malformed["files"][0][key][index], changed)
+                        malformed["files"][0][key][index] = changed
+                        with self.assertRaisesRegex(MEDIA.MediaError, "^Source component identity changed;"):
+                            MEDIA.cleanup_components(malformed, self.expected, {})
+                        self.assertEqual(selected.read_bytes(), b"x")
                 MEDIA.cleanup_components(records, self.expected, {})
             self.assertFalse(selected.exists())
             self.assertEqual(external.read_text(), "preserve")

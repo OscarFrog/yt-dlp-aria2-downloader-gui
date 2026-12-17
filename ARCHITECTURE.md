@@ -1201,6 +1201,9 @@ including one named with a fragment, still requires a representation match.
 Keep each chosen source URL intact for the private plan and replay checks.
 Reject previous catalogue policies at apply and replay, including audio-only
 replay, so a saved duplicate cannot re-enter through an old selection.
+Group exact subtitle aliases only after accessibility filtering. Compare
+all keys for one request and representation before choosing a reliable
+language. Conflicting reliable primary languages require quarantine.
 Cross-host subtitle aliases require content identity, not equal paths
 alone. Entries whose language remains unknown or contradictory are retained
 in private quarantine with a bounded diagnostic, outside every selectable
@@ -1406,6 +1409,10 @@ engine to act. Such a failure remains explicit, with any earlier probe error
 preserved. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
 by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
+An omitted DTS or FFprobe's `N/A` represents an unavailable decode clock.
+Reject any other malformed DTS. Each retained single-stream input must
+report index zero before packet selection. Cleanup requires matching
+directory and file identities encoded as integer arrays.
 For audio without a requested duration, both the packet probe and the
 validator use the video duration as the requested length. They apply the
 existing tolerance to the longer of the measured and requested durations.

@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v6"
+CATALOGUE_POLICY = "track-local-accessibility-v7"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -951,7 +951,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                     excluded.append({"kind": kind, "id": tag, "role": rejected[identity]})
                     recorded.add(identity)
                 continue
-            yield raw_key, source, rendition, evidence, role, original
+            yield raw_key, source, rendition, evidence, role, original, identity
 
     audio_entries = []
     for item in formats:
@@ -965,7 +965,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                 raise ArteError("Audio matching exceeds its limit")
     groups: dict[tuple[object, ...], DiscoveredTrack] = {}
     metadata = {}
-    for _, source, rendition, evidence, role, original in eligible(audio_entries, "audio"):
+    for _, source, rendition, evidence, role, original, _ in eligible(audio_entries, "audio"):
         fmt_id = source.get("format_id")
         if not isinstance(fmt_id, str) or not FORMAT_RE.fullmatch(fmt_id):
             raise ArteError("Audio format identifier is not representable")
@@ -1027,51 +1027,32 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
                                 if request_url(source.get("url")) not in represented)
     else:
         subtitle_entries = [(key, source, None) for key, source in raw_sources]
-    subtitles: list[DiscoveredTrack] = []
-    seen = set()
-    for raw_key, source, rendition, evidence, role, _ in eligible(subtitle_entries, "subtitle"):
+    # The extractor key can be the only language evidence. Keep every key
+    # until the same request and DASH representation have been compared.
+    exact_sources: dict[tuple, list[DiscoveredTrack]] = {}
+    for raw_key, source, rendition, evidence, role, _, request in eligible(subtitle_entries, "subtitle"):
         declared_language = (rendition or {}).get("LANGUAGE") or source.get("language")
         lang = language(declared_language or key_language(raw_key))
-        identity = source_identity(source, evidence)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        subtitles.append({"language": lang, "role": role, "forced": role == "forced", "source": source,
-                          "evidence": evidence, "source_identity": identity})
-    # Discovery is metadata-only: a provisional automatic subtitle choice may
-    # still be disabled before confirmation. Equal URLs and headers establish
-    # exact resource aliases without downloading any subtitle body. Similar
-    # paths on different origins provide no proof and cannot merge resources.
-    by_path = {}
-    for item in subtitles:
-        if item["source"].get("manifest_url") not in dash:
-            by_path.setdefault(item["evidence"]["resource_path"], []).append(item)
-    remove = set()
-    for candidates in by_path.values():
-        if len(candidates) < 2:
-            continue
-        exact_sources = {}
-        for item in candidates:
-            identity = canonical_digest({"url": request_url(item["source"]["url"]), "headers": item["source"]["http_headers"]})
-            exact_sources.setdefault(identity, []).append(item)
-        for identical in exact_sources.values():
-            if len(identical) < 2:
-                continue
-            # A full translation wins over its misleading forced alias, but
-            # genuinely different full/forced resources remain separate.
-            canonical = min(identical, key=lambda item: (subtitle_language_issue(item) is not None,
-                                                       item["role"] != "full", item["language"]))
-            for item in identical:
-                if item is not canonical:
-                    remove.add(id(item))
-    subtitles = [item for item in subtitles if id(item) not in remove]
+        exact_sources.setdefault(request, []).append({
+            "language": lang, "role": role, "forced": role == "forced", "source": source,
+            "evidence": evidence, "source_identity": source_identity(source, evidence),
+        })
+    subtitles: list[DiscoveredTrack] = []
     quarantined = []
-    for item in subtitles:
-        issue = subtitle_language_issue(item)
+    for aliases in exact_sources.values():
+        reliable = [alias for alias in aliases if not subtitle_language_issue(alias)]
+        # A full translation wins over a misleading forced alias. A sort
+        # order alone cannot settle contradictory primary languages.
+        item = min(reliable or aliases, key=lambda alias: (alias["role"] != "full", alias["language"]))
+        if len({alias["language"].partition("-")[0] for alias in reliable}) > 1:
+            issue = "conflicting_language"
+        else:
+            issue = None if reliable else subtitle_language_issue(item)
         if issue:
             item["quarantine_reason"] = issue
             quarantined.append(item)
-    subtitles = [item for item in subtitles if not item.get("quarantine_reason")]
+        else:
+            subtitles.append(item)
     if not 1 <= len(audio) <= 15 or len(subtitles) > MAX_TRACKS:
         raise ArteError("Track selection requires between one and fifteen admissible audios and bounded subtitles")
     private_tracks: dict[str, dict[str, DiscoveredTrack]] = {"audio": {}, "subtitles": {}}

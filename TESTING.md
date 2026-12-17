@@ -3309,7 +3309,10 @@ separate DASH representations on a master with a fragment. Check mixed
 spellings of one master with and without a fragment. Expect one request,
 preserved replay URLs and the same role exclusions. Reject conflicting
 headers before fetching, including an upper-case scheme. A different query
-still requires its own request. Reject private v5 catalogues and replays.
+still requires its own request. Exercise both orders of unknown and known
+keys for one request, including repeated DASH representations. Keep separate
+representations, quarantine conflicting primary languages and reject an
+excluded alias in either order. Reject private v5 and v6 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
 Unknown or contradictory subtitle languages are retained
@@ -3431,6 +3434,10 @@ packet span, including negative AAC priming timestamps. That value is derived
 from the actual packets, never a fixed offset or a larger clock tolerance.
 Missing terminal packets, changed clocks, packet identities or inconsistent duration
 metadata must fail; real copy mutations also exercise truncation.
+Exercise malformed decode times in both packet windows and the explicit
+unavailable value. Reject invalid single-stream indices before selecting
+packets. Check component helper import failures and require exact integers
+in the recorded directory and file identities before removing components.
 Network-destination regressions preserve completed multitrack components
 and intermediates on validation refusal while cleaning private authentication
 metadata, and retain normal cleanup for incomplete transfers and successful

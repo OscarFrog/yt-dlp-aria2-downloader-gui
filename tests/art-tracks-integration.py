@@ -630,6 +630,26 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("fr", [item["id"] for item in catalogue["subtitles"]])
         self.assertEqual(ARTE.choose(catalogue)["subtitles"], ["fr"])
 
+    def test_exact_subtitle_keys_are_resolved_before_deduplication(self):
+        self.resources[MASTER] = b"\n".join(line for line in self.resources[MASTER].split(b"\n")
+                                             if b"TYPE=SUBTITLES" not in line)
+        shared = {"url": BASE + "ordinary.vtt", "ext": "vtt"}
+        for other, expected in (("und", ["fr"]), ("fr-CA", ["fr"]), ("de", []), ("de-sdh", [])):
+            for keys in ((other, "fr"), ("fr", other)):
+                with self.subTest(keys=keys):
+                    self.plan["subtitles"] = {key: [shared.copy()] for key in keys}
+                    self.fetch.calls.clear()
+                    catalogue = self.catalogue()
+                    self.assertEqual(self.fetch.calls, [MASTER])
+                    self.assertEqual([entry["id"] for entry in catalogue["subtitles"]], expected)
+                    for preset in (None, "all"):
+                        self.assertEqual(ARTE.choose(catalogue, preset)["subtitles"], expected)
+                    self.assertEqual([item["quarantine_reason"] for item in catalogue["_private"]["quarantined"]],
+                                     ["conflicting_language"] if other == "de" else [])
+                    self.assertEqual([item["role"] for item in catalogue["_private"]["excluded"]
+                                      if item["kind"] == "subtitle"],
+                                     ["hearing_impaired"] if other == "de-sdh" else [])
+
     def test_exact_uri_with_different_headers_does_not_prove_alias(self):
         item = copy.deepcopy(self.plan["subtitles"]["fr"][0])
         item.update(language="fr", http_headers={"X-Test-Scope": "other"})
@@ -805,7 +825,7 @@ class CatalogueTests(unittest.TestCase):
         selection = ARTE.choose(catalogue)
         selected, expected, _options = self.apply(catalogue, selection)
         for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
-                         "track-local-accessibility-v5"):
+                         "track-local-accessibility-v5", "track-local-accessibility-v6"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1543,6 +1563,19 @@ class CatalogueTests(unittest.TestCase):
         for kind, allowed in (("audio", {"ordinary", "original"}), ("subtitles", {"ordinary_sub"})):
             self.assertEqual({i["source"]["format_id"] for i in catalogue["_private"][kind].values()}, allowed)
         self.assertEqual(self.fetch.calls, [manifest])
+        ordinary = self.plan["subtitles"]["fr"][0]
+        second = dict(ordinary, format_id="other_sub")
+        for keys in (("und", "fr"), ("fr", "und")):
+            with self.subTest(dash_aliases=keys):
+                plan = dict(self.plan, subtitles={key: [ordinary.copy()] for key in keys})
+                plan["subtitles"]["de"] = [second]
+                fetch = FakeFetch({manifest: self.resources[manifest].replace(
+                    b'<Representation id="ordinary_sub"/>',
+                    b'<Representation id="ordinary_sub"/><Representation id="other_sub"/>')})
+                result = ARTE.build_catalogue(plan, fetch)
+                self.assertEqual(fetch.calls, [manifest])
+                self.assertCountEqual([row["id"] for row in result["subtitles"]], ["fr", "de"])
+                self.assertEqual(result["_private"]["quarantined"], [])
         # A fragment on the master must not spread a rejected role to
         # unrelated representations served by the same HTTP request.
         marked = manifest + "#period"
@@ -1623,7 +1656,7 @@ class CatalogueTests(unittest.TestCase):
         replay = {k: v for k, v in selected.items() if k not in ("webpage_url", "original_url")}
         replay["formats"] = [{k: v for k, v in replay.items() if k not in ("formats", "requested_downloads")}]
         ARTE.check_audio_replay(selected, replay)
-        for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5"):
+        for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5", "track-local-accessibility-v6"):
             with self.subTest(previous=previous):
                 outdated, old_replay = copy.deepcopy((selected, replay))
                 # Both views agree. Only the admission policy is obsolete.

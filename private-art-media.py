@@ -544,6 +544,17 @@ def check_counts(probe: dict, expected: dict, *, source: bool = False) -> tuple[
     return video, audio, subtitles
 
 
+def packet_dts(packet: dict) -> Decimal | None:
+    """Only an omitted or explicitly unavailable decode clock is optional."""
+    raw = packet.get("dts_time", "N/A")
+    if raw == "N/A":
+        return None
+    result = decimal_value(raw)
+    if result is None or isinstance(raw, str) and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", raw):
+        raise MediaError("Invalid packet decode timestamp")
+    return result
+
+
 def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: Decimal) -> dict:
     duration = duration_from_stream(stream) or video_duration
     requested = decimal_value(selected.get("duration"), positive=True)
@@ -574,7 +585,7 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         if size == 0:
             continue
         pts = decimal_value(packet.get("pts_time"))
-        dts = decimal_value(packet.get("dts_time"))
+        dts = packet_dts(packet)
         packet_duration = decimal_value(packet.get("duration_time"), positive=True) or Decimal(0)
         if pts is None or last_pts is None or pts > last_pts:
             observed = {"pts": str(pts) if pts is not None else None, "dts": str(dts) if dts is not None else None,
@@ -607,18 +618,24 @@ def stream_evidence(path: Path, stream: dict, selected: dict, video_duration: De
         "-select_streams", str(stream["index"]), "-read_intervals", "%+5",
         "-show_packets", "-show_entries", "packet=pts_time,dts_time,size", str(path),
     ]).get("packets", [])
-    head = [packet for packet in head if packet_bytes(packet) > 0]
-    for field in ("pts_time", "dts_time"):
-        values = [decimal_value(packet.get(field)) for packet in head]
-        values = [value for value in values if value is not None]
-        if not values and field == "pts_time":
-            raise MediaError("Stream has no initial packet timestamp")
-        evidence["first_" + field] = str(min(values)) if values else None
-    evidence["head_timestamps"] = [
-        {"pts": str(decimal_value(packet.get("pts_time"))),
-         "dts": str(decimal_value(packet.get("dts_time"))) if decimal_value(packet.get("dts_time")) is not None else None}
-        for packet in head if decimal_value(packet.get("pts_time")) is not None
-    ]
+    first_pts = first_dts = None
+    clocks = []
+    for packet in head:
+        if not packet_bytes(packet):
+            continue
+        pts = decimal_value(packet.get("pts_time"))
+        dts = packet_dts(packet)
+        if dts is not None and (first_dts is None or dts < first_dts):
+            first_dts = dts
+        if pts is not None:
+            if first_pts is None or pts < first_pts:
+                first_pts = pts
+            clocks.append({"pts": str(pts), "dts": str(dts) if dts is not None else None})
+    if first_pts is None:
+        raise MediaError("Stream has no initial packet timestamp")
+    evidence["first_pts_time"] = str(first_pts)
+    evidence["first_dts_time"] = str(first_dts) if first_dts is not None else None
+    evidence["head_timestamps"] = clocks
     return evidence
 
 
@@ -626,10 +643,13 @@ def component_paths(plan: dict, expected: dict) -> list[Path]:
     validate_provenance(plan, expected)
     module_path = Path(__file__).with_name("private-aria2-plan.py")
     spec = importlib.util.spec_from_file_location("arte_component_paths", module_path)
-    if spec is None or spec.loader is None:
+    if module_path.is_symlink() or spec is None or spec.loader is None:
         raise MediaError("Component path validator is unavailable")
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
+    try:
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise MediaError("Component path validator is unavailable") from exc
     try:
         selected = helper.selected_download(plan)
         destination = Path(selected.get("filename") or selected.get("_filename"))
@@ -661,7 +681,11 @@ def probe_components(plan: dict, expected: dict) -> dict:
                            "stream=index,codec_type,codec_name,start_time,duration,time_base,sample_rate:stream_tags:stream_disposition", str(path)])
         streams = probe.get("streams")
         kind = "video" if index == 0 else "audio"
-        if not isinstance(streams, list) or len(streams) != 1 or streams[0].get("codec_type") != kind:
+        # The unfiltered component probe must report a single stream at
+        # index zero before that index can be used as an FFprobe selector.
+        if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+                or streams[0].get("codec_type") != kind
+                or type(streams[0].get("index")) is not int or streams[0]["index"] != 0):
             raise MediaError("Source component contains unexpected streams")
         stream = streams[0]
         if kind == "audio":
@@ -694,6 +718,11 @@ def validate_component_records(records: dict, expected: dict, plan: dict) -> lis
     return paths
 
 
+def matches_component_identity(saved: object, observed: list[int]) -> bool:
+    """Numeric equality alone would let JSON booleans and floats authorize removal."""
+    return isinstance(saved, list) and saved == observed and all(type(value) is int for value in saved)
+
+
 def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
     paths = validate_component_records(records, expected, plan)
     parent = paths[0].parent
@@ -703,13 +732,13 @@ def cleanup_components(records: dict, expected: dict, plan: dict) -> None:
         parent_identity = [metadata.st_dev, metadata.st_ino]
         for path, entry in zip(paths, records["files"]):
             current = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
-            if (path.parent != parent or parent_identity != entry.get("parent_identity")
+            if (path.parent != parent or not matches_component_identity(entry.get("parent_identity"), parent_identity)
                     or not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid()
-                    or file_identity(current) != entry.get("identity")):
+                    or not matches_component_identity(entry.get("identity"), file_identity(current))):
                 raise MediaError("Source component identity changed; retained for inspection")
         for path, entry in zip(paths, records["files"]):
             current = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode) or file_identity(current) != entry["identity"]:
+            if not stat.S_ISREG(current.st_mode) or not matches_component_identity(entry["identity"], file_identity(current)):
                 raise MediaError("Source component changed during cleanup; retained for inspection")
             os.unlink(path.name, dir_fd=descriptor)
     except BaseException as primary:
