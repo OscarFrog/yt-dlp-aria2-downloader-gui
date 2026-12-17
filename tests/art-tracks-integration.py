@@ -2157,7 +2157,8 @@ select_arte_tracks
 
     def test_selected_durations_and_replay_use_the_same_source(self):
         for label, delta, seconds in (("inherit", {}, 18), ("override", {"duration": 12}, 12),
-                                      ("unknown", {"duration": None}, None)):
+                                      ("unknown", {"duration": None}, None),
+                                      ("limit", {"duration": 9_000_000_000}, 9_000_000_000)):
             with self.subTest(case=label):
                 plan, resources = raw_fixture()
                 plan["requested_downloads"][0].update(delta)
@@ -2168,6 +2169,16 @@ select_arte_tracks
                 self.assertEqual(expected["video"]["duration"], seconds)
                 self.assertEqual([row["duration"] for row in expected["audio"]], [seconds] * 3)
                 ARTE.validate_plan_provenance(selected, expected)
+
+        for seconds in (9_000_000_001, 9_000_000_000.5):
+            with self.subTest(download=seconds):
+                plan, resources = raw_fixture()
+                plan["requested_downloads"][0]["duration"] = seconds
+                fetch = FakeFetch(resources)
+                catalogue = ARTE.build_catalogue(plan, fetch)
+                choice = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="none")
+                with self.assertRaisesRegex(ARTE.ArteError, "^Component duration is outside the supported range$"):
+                    ARTE.apply_selection(plan, catalogue, choice, fetch)
 
         # A true Boolean compares equal to a one-second float in Python.
         self.plan["requested_downloads"][0]["requested_formats"][0]["duration"] = 1
@@ -2191,12 +2202,13 @@ select_arte_tracks
                     with self.assertRaisesRegex(ARTE.ArteError, "^Expected component duration changed;"):
                         ARTE.validate_plan_provenance(selected, altered)
 
-        with self.subTest(case="unrepresentable seconds"):
-            oversized = copy.deepcopy(selected)
-            oversized["_arte_sources"]["video"]["source"]["duration"] = 10**400
-            updated = dict(expected, plan_digest=ARTE.canonical_digest(oversized))
-            with self.assertRaisesRegex(ARTE.ArteError, "^Component duration is outside the supported range$"):
-                ARTE.validate_plan_provenance(oversized, updated)
+        for seconds in (9_000_000_001, 9_000_000_000.5, 10**400):
+            with self.subTest(stored=seconds):
+                oversized = json.loads(json.dumps(selected))
+                oversized["_arte_sources"]["video"]["source"]["duration"] = seconds
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(oversized))
+                with self.assertRaisesRegex(ARTE.ArteError, "^Component duration is outside the supported range$"):
+                    ARTE.validate_plan_provenance(oversized, updated)
 
         for origin in ("stored", "executed"):
             for kind in ("audio", "video"):

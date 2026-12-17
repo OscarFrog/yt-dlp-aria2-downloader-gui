@@ -1541,7 +1541,10 @@ report index zero before packet selection. Cleanup requires matching
 directory and file identities encoded as integer arrays.
 Each requested video or audio duration in seconds comes from the component
 first, then from the selected download. An absent download field inherits
-the plan value. An explicit null overrides it. Recheck that duration against
+the plan value. An explicit null overrides it. Selection and replay reject
+component or fallback durations outside the media clock range (absolute
+value at most 9,000,000,000 seconds). An out-of-range request must never
+become an unrequested duration. Recheck that duration against
 both the retained source and the executed component before relying on the
 separate expectations. The native replay must also preserve the root and
 effective durations. Reanalyse old selections whose durations disagree.

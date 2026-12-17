@@ -1278,11 +1278,13 @@ def validate_selection(catalogue: dict, selection: dict) -> None:
 
 
 def duration(value: object) -> float | None:
-    if type(value) is int and abs(value) > sys.float_info.max:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    # Match the media clock domain before conversion. An out-of-range request
+    # must not turn into a missing duration and fall back to the measured video.
+    if abs(value) > 9_000_000_000:
         raise ArteError("Component duration is outside the supported range")
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
-        return float(value)
-    return None
+    return float(value) if value > 0 else None
 
 
 def component_duration(component: dict, selected: dict) -> float | None:

@@ -3431,6 +3431,9 @@ Generic `transcribes-spoken-dialog` does not exclude a full translation.
 Check inherited, overridden and explicitly unknown download durations
 against component-specific seconds. Replaying a missing, Boolean or changed
 duration must fail for video and every audio, even when the plan is unchanged.
+Accept the inclusive media clock boundary of 9,000,000,000 seconds. Reject
+both integer and fractional excess at selection and on a retained source
+with a recomputed plan digest, before any measured-duration fallback.
 Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,
 missing complete French subtitles, and multiple audio defaults. Independent
