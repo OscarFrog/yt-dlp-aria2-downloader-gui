@@ -1442,6 +1442,70 @@ for failure_step in (1, 2, 3):
     assert_no_private_artifacts(data_home)
 
 
+# If removal and then restoration both fail, the remaining links can be
+# the only copies. A later transaction must not sweep them as stale stages.
+recovery_home = test_root / "failed-restoration"
+module.install_launcher(str(recovery_home), str(old_target), str(old_icon))
+originals = (
+    recovery_home / "applications" / module.DESKTOP_NAME,
+    recovery_home / module.APP_ID / "launch",
+    recovery_home / "icons/hicolor/scalable/apps" / module.ICON_NAME,
+)
+saved = {leaf.name: (leaf, leaf.lstat(), path_state(leaf)) for leaf in originals}
+backups: dict[str, pathlib.Path] = {}
+primary = OSError(errno.EIO, "injected after final removal")
+real_unlink = module.unlink_known_file
+real_replace = module.os.replace
+
+
+def interrupt_after_removal(directory_fd: int, name: str, label: str) -> bool:
+    removed = real_unlink(directory_fd, name, label)
+    if name == module.ICON_NAME and removed:
+        raise primary
+    return removed
+
+
+def refuse_restore(source: str, target: str, **_kwargs: object) -> None:
+    backups[target] = saved[target][0].with_name(source)
+    raise OSError(errno.EIO, "injected restoration failure")
+
+
+def check_recovery_copies() -> None:
+    for name, copy in backups.items():
+        _, identity, state = saved[name]
+        if not os.path.lexists(copy) or not os.path.samestat(identity, copy.lstat()):
+            raise RuntimeError(f"lost original launcher backup for {name}")
+        if path_state(copy) != state:
+            raise RuntimeError(f"changed original launcher backup for {name}")
+
+
+diagnostics = io.StringIO()
+module.unlink_known_file = interrupt_after_removal
+module.os.replace = refuse_restore
+try:
+    with contextlib.redirect_stderr(diagnostics):
+        module.uninstall_launcher(str(recovery_home))
+except OSError as error:
+    if error is not primary:
+        raise
+else:
+    raise RuntimeError("final removal injection was not observed")
+finally:
+    module.os.replace = real_replace
+    module.unlink_known_file = real_unlink
+if list(backups) != list(reversed(saved)) or any(map(os.path.lexists, originals)):
+    raise RuntimeError("rollback did not attempt all three removed leaves in reverse")
+if diagnostics.getvalue().count("injected restoration failure") != 3:
+    raise RuntimeError("missing rollback diagnostics")
+check_recovery_copies()
+module.uninstall_launcher(str(recovery_home))
+check_recovery_copies()
+module.install_launcher(str(recovery_home), str(new_target), str(new_icon))
+check_recovery_copies()
+module.uninstall_launcher(str(recovery_home))
+check_recovery_copies()
+
+
 def expect_interrupted_install(
     data_home: pathlib.Path,
     signal_number: int,

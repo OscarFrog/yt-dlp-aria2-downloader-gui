@@ -440,6 +440,10 @@ For a launcher installed from a portable ZIP or Git checkout, run from its sourc
 ./install-gui.sh uninstall
 ```
 
+If a launcher change is interrupted or cannot be rolled back, look for hidden
+`.*.recovery.*.backup` files beside the desktop entry, icon or launcher link.
+Later installer runs preserve these copies for manual recovery.
+
 ## More documentation
 
 - [Architecture and safety boundaries](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md)

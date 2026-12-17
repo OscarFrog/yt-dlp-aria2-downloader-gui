@@ -468,6 +468,11 @@ Pour un lanceur installé depuis une archive ZIP portable ou un checkout Git, ex
 ./install-gui.sh uninstall
 ```
 
+Si une modification du lanceur est interrompue ou si sa restauration échoue,
+recherchez les fichiers cachés `.*.recovery.*.backup` à côté de l’entrée de
+bureau, de l’icône ou du lien de lancement. Les exécutions suivantes de
+l’installateur conservent ces copies pour une récupération manuelle.
+
 ## Documentation complémentaire
 
 - [Architecture et frontières de sécurité](https://github.com/OscarFrog/yt-dlp-aria2-downloader-gui/blob/main/ARCHITECTURE.md)

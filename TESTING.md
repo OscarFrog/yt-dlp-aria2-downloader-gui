@@ -2766,6 +2766,10 @@ The automated suite checks, among other things:
   cases preserved. A real staging `mkdir` collision after stale cleanup must preserve the
   original directory, link and target while removing owned temporary files.
   An open failure after successful creation must remove the new stage.
+  Inject a failure after the last removal and refuse all three restores.
+  Require the original exception, reverse restoration order and all three
+  diagnostics. Check each surviving inode and its content or link target
+  before and after the next removal, reinstallation and removal.
   Overlapping install/uninstall transactions must follow a serial order, each
   publication/removal fault must restore the prior three-leaf state, late root
   or executable-target replacement must reject success, lock/validator waits

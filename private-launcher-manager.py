@@ -1050,7 +1050,9 @@ def create_backup_link(
         )
 
     for _attempt in range(32):
-        backup_name = f"{prefix}{secrets.token_hex(12)}.backup"
+        # A failed restore can leave the only copy here. Keep it outside
+        # the stale-file namespace from the start, even if rename fails.
+        backup_name = f"{prefix}recovery.{secrets.token_hex(12)}.backup"
         try:
             os.link(
                 source_name,

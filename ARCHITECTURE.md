@@ -96,6 +96,12 @@ then revalidates its identity and executable mode before success. Python
 removal. Desktop validation has bounded time and captured output. Private hard
 link backups in each destination directory allow every already-attempted leaf
 publication or removal to roll back in reverse order when a later step fails.
+Each new backup uses `<prefix>recovery.<24 hex digits>.backup` from creation.
+The owning transaction removes it after commit or successful restoration.
+Later sweeps never claim it. If restoration or cleanup fails, or the process
+dies abruptly, a hidden copy may remain for manual recovery. Earlier
+`<prefix><24 hex digits>.backup` files carry no restoration status and
+remain subject to the historical cleanup rules.
 The full path chain and strict managed-directory policy are revalidated before
 stale cleanup, before publication/removal, and during final validation; refusal
 never attempts to repair permissions on an unsafe ancestor. A refusal before
@@ -2398,7 +2404,7 @@ current happy path is not proof that a compatibility consumer is dead.
 | Legacy audio profile values | Older selectable MP3/M4A/Opus profiles; current settings writer emits `audio` instead | GUI maps `audio-mp3`, `audio-m4a`, `audio-opus` to `audio`; retain migration of existing settings |
 | Older `download-*.log` names | Retained diagnostics predating the current naming/footer contract; old files persist | GUI pruning requires complete metadata reads for both directory and file before checking ownership, mode and identity. Cleanup eligibility does not make an old log eligible for the current safe-view interface |
 | Historical desktop schemas | Direct FR/EN/bilingual launchers and an older stable-link desktop using the generic icon; not emitted by current installer | RPM install/upgrade migration recognizes exact old schemas; retain so user entries do not mask the system launcher. Modified/custom entries remain preserved |
-| Historical launcher temporaries | Old eight-alphanumeric tokens; current stages/backups use 24 hex characters | Launcher cleanup recognizes both narrow namespaces; interrupted old installations remain possible inputs |
+| Historical launcher temporaries | Eight-alphanumeric tokens and 24-hex stages or legacy backups | Cleanup recognizes both narrow namespaces and excludes backups marked `recovery.` |
 | Partial launcher installations | Failed/interrupted transactions, including current ones | Optional branches remain `None`; rollback must never reinterpret them as the current directory. Preserve backups when restoration fails |
 | Older runtime versions | Engines can retain attested paths after several activations | Keep older versions during the same boot. Collection requires the cross-boot evidence described under managed runtimes |
 | `YTDLP_PROGRESS` | Old single-item progress records; current engine emits V2, fixtures still exercise legacy records | Monitor retains the legacy consumer. Removal requires an explicit interface-compatibility decision, not merely a producer grep |
