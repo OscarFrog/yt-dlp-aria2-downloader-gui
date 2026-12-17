@@ -255,15 +255,20 @@ def require_local_filesystem(descriptor: int, *, disk: bool = False) -> None:
 def descriptor_mount_id(descriptor: int) -> int:
     """Read the opened mount identity; st_dev cannot distinguish bind mounts."""
     try:
-        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as descriptor_info:
-            values = []
+        # Preserve CR and read through EOF before trusting the single mount ID.
+        mount_id = None
+        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii", newline="\n") as descriptor_info:
             for line in descriptor_info:
-                key, separator, value = line.partition(":")
-                if separator and key == "mnt_id":
-                    values.append(value.strip())
-        if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
-            raise ValueError("missing or ambiguous mount identity")
-        return int(values[0])
+                if not line.endswith("\n") or "\r" in line:
+                    raise ValueError("incomplete or malformed descriptor information")
+                if line.startswith("mnt_id:"):
+                    field = re.fullmatch(r"mnt_id:[ \t]*([0-9]+)\n", line)
+                    if field is None or mount_id is not None:
+                        raise ValueError("invalid or duplicate mount identity")
+                    mount_id = int(field[1])
+        if mount_id is None:
+            raise ValueError("missing mount identity")
+        return mount_id
     except (OSError, ValueError) as exc:
         raise PlanError("unable to authenticate mount identity; preserving workspace") from exc
 

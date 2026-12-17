@@ -986,16 +986,22 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
 
 def descriptor_mount_id(descriptor: int) -> int | None:
     try:
+        # Preserve CR and read through EOF before trusting the single mount ID.
+        mount_id = None
         with open(
-            f"/proc/self/fdinfo/{descriptor}", encoding="ascii"
+            f"/proc/self/fdinfo/{descriptor}", encoding="ascii", newline="\n"
         ) as descriptor_info:
             for line in descriptor_info:
-                key, separator, value = line.partition(":")
-                if separator and key == "mnt_id":
-                    return int(value.strip())
+                if not line.endswith("\n") or "\r" in line:
+                    raise ValueError("incomplete or malformed descriptor information")
+                if line.startswith("mnt_id:"):
+                    field = re.fullmatch(r"mnt_id:[ \t]*([0-9]+)\n", line)
+                    if field is None or mount_id is not None:
+                        raise ValueError("invalid or duplicate mount identity")
+                    mount_id = int(field[1])
+        return mount_id
     except (OSError, ValueError):
         return None
-    return None
 
 
 def remove_nondirectory_at(parent_fd: int, name: str) -> None:

@@ -3022,7 +3022,10 @@ The automated suite checks, among other things:
   when `st_dev` is unchanged, including a mounted workspace root. Deterministic
   fdinfo fixtures verify no descent or deletion through such boundaries and
   preservation when mount identity is unavailable or changes between passes;
-  these fixtures perform no real mount;
+  these fixtures perform no real mount. Exercise both the launcher and
+  workspace readers with duplicate IDs, truncated ID and trailing lines,
+  CR, CRLF and nondecimal spellings. Check the launcher's unknown identity
+  and the planner's preservation error before any nested traversal.
 - real-tools refusal of pre-existing ordinary-video MKVs for direct two-stream,
   native HTTP (single and merged streams), HLS and DASH transfers. Repeated runs
   and changed metadata preserve bytes, inode and modification/change timestamps,

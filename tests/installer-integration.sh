@@ -3367,9 +3367,11 @@ test_installer_stale_mount_boundaries() {
         "${TEST_ROOT}/installer-stale-mounts" \
         "${COPIED_PROJECT}/download-video-gui.sh" <<'PYTHON_STALE_MOUNTS'
 import importlib.util
+import io
 import os
 import pathlib
 import sys
+from unittest.mock import patch
 
 helper_path, test_root_raw, launcher_target = sys.argv[1:]
 test_root = pathlib.Path(test_root_raw)
@@ -3435,9 +3437,35 @@ def unknown_mount_id(descriptor: int) -> None:
 
 
 launcher_fd = os.open(launcher, module.directory_open_flags())
-module.descriptor_mount_id = unknown_mount_id
 try:
-    module.remove_stale_artifacts(None, launcher_fd, None)
+    # Model open's newline conversion so a default text reader would hide CR.
+    def fdinfo_open(filename, **options):
+        if filename != f"/proc/self/fdinfo/{launcher_fd}":
+            raise AssertionError("unexpected launcher descriptor")
+        return io.StringIO(record, newline=options.get("newline"))
+
+    for record, expected in (
+        ("pos:\t0\nmnt_id:\t17\nino:\t1\n", 17), ("mnt_id:\t0\n", 0),
+        ("ino:\t1\n", None), ("mnt_id:\t17", None), ("mnt_id:\t17\nino:\t1", None),
+        ("mnt_id:\t17\r", None), ("mnt_id:\t17\r\n", None), ("mnt_id:\t17\nino:\t1\r\n", None),
+        ("mnt_id:\t1_7\n", None), ("mnt_id:\t+17\n", None),
+        ("mnt_id:\t17\nmnt_id:\t17\n", None), ("mnt_id:\t0\nmnt_id:\t17\n", None),
+    ):
+        with patch.object(module, "open", fdinfo_open, create=True):
+            actual = module.descriptor_mount_id(launcher_fd)
+        if type(actual) is not type(expected) or actual != expected:
+            raise AssertionError(("unexpected launcher mount identity", record, actual))
+
+    module.descriptor_mount_id = unknown_mount_id
+    real_listdir = os.listdir
+
+    def checked_listdir(fd):
+        if os.path.samestat(os.fstat(fd), stage_identity):
+            raise AssertionError("inspected a stage with unknown mount identity")
+        return real_listdir(fd)
+
+    with patch.object(module.os, "listdir", checked_listdir):
+        module.remove_stale_artifacts(None, launcher_fd, None)
 finally:
     module.descriptor_mount_id = original_mount_id
     os.close(launcher_fd)

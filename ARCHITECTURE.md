@@ -1048,6 +1048,8 @@ Cleanup requires a child name under a verified physical parent. It rejects
 a filesystem root or a final `..` before opening the parent. It then
 authenticates the live session's workspace identity and snapshots its tree;
 foreign ownership, links, mount boundaries or replaced entries are preserved.
+Both the portable launcher and workspace cleanup require LF termination
+on every ASCII fdinfo line, no CR and exactly one decimal `mnt_id` field.
 Directory mount boundaries are checked with the opened descriptors' Linux
 `/proc/self/fdinfo` `mnt_id`, not `st_dev` alone: a same-filesystem bind mount
 still has a distinct mount identity. The workspace must share its immediate

@@ -3087,8 +3087,17 @@ def descriptor_inode(descriptor):
     return metadata.st_dev, metadata.st_ino
 
 
+invalid_records = {
+    "short-id": "mnt_id:\t17",
+    "short-tail": "mnt_id:\t17\nino:\t1",
+    "cr-id": "mnt_id:\t17\r",
+    "crlf-id": "mnt_id:\t17\r\n",
+    "crlf-tail": "mnt_id:\t17\nino:\t1\r\n",
+    "underscore-id": "mnt_id:\t1_7\n",
+    "signed-id": "mnt_id:\t+17\n",
+}
 for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
-                 "malformed-id", "duplicate-id", "unreadable-id", "changed-id"):
+                 "malformed-id", "duplicate-id", "unreadable-id", "changed-id", *invalid_records):
     workspace = root / scenario
     workspace.mkdir(mode=0o700)
     nested = workspace / "nested"
@@ -3147,7 +3156,10 @@ for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
             elif scenario == "duplicate-id":
                 replacement = f"{mount.group(0)}\n{mount.group(0)}"
         text = text[:mount.start()] + replacement + text[mount.end():]
-        return io.BytesIO(text.encode("ascii")) if binary else io.StringIO(text)
+        if scenario in invalid_records:
+            # A permissive reader would see the same ID on all three descriptors.
+            text = invalid_records[scenario] if affected else "mnt_id:\t17\n"
+        return io.BytesIO(text.encode("ascii")) if binary else io.StringIO(text, newline=kwargs.get("newline"))
 
     arguments = argparse.Namespace(
         path=str(workspace), identity=f"{root_identity[0]}:{root_identity[1]}",
@@ -3159,7 +3171,11 @@ for scenario in ("ordinary", "zero-id", "child-bind", "root-bind", "missing-id",
          patch.object(module.os, "unlink", observed_unlink):
         try:
             result = module.cleanup_workspace(arguments)
-        except (module.PlanError, OSError):
+        except (module.PlanError, OSError) as exc:
+            if scenario in {"missing-id", "malformed-id", "duplicate-id", "unreadable-id", *invalid_records}:
+                assert nested_identity in observations, (scenario, "child fdinfo not observed")
+                assert type(exc) is module.PlanError, (scenario, type(exc))
+                assert str(exc) == "unable to authenticate mount identity; preserving workspace", scenario
             refused = True
         else:
             assert result == 0
