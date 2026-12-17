@@ -2773,6 +2773,10 @@ The automated suite checks, among other things:
   entrypoint-return windows while preserving the first request through a
   flag-only asynchronous handler; an absent managed branch must never redirect
   backup, removal, or rollback operations to same-named working-directory decoys;
+- construct the native RPM with phase scripts confined to the private build
+  workspace. Verify the extracted package license is a regular file matching
+  the source bytes with mode `0644`. A failing install-tree command must stop
+  the RPM install phase before copying the license.
 - package install-tree layout, stable command symlinks, system desktop entry,
   dedicated hicolor icon, documentation permissions, positive inclusion of the
   native aria2 helper, and exclusion of tests, obsolete images, and the

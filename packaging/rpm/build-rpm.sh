@@ -57,8 +57,8 @@ require_rpm_build_commands() {
     fi
 
     for command_name in \
-        basename cp cpio desktop-file-validate dirname find git gzip mkdir \
-        mktemp realpath rm rpm2cpio rpmbuild; do
+        basename cmp cp cpio desktop-file-validate dirname find git gzip mkdir \
+        mktemp realpath rm rpm2cpio rpmbuild stat; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             printf 'Error: required command is absent: %s\n' \
                 "${command_name}" >&2
@@ -133,6 +133,8 @@ prepare_rpmbuild_tree() {
         "${prepared_topdir}/BUILD" "${prepared_topdir}/BUILDROOT" \
         "${prepared_topdir}/RPMS" "${prepared_topdir}/SOURCES" \
         "${prepared_topdir}/SPECS" "${prepared_topdir}/SRPMS"
+    # RPM otherwise creates its phase scripts outside the private build workspace.
+    mkdir -m 0700 -- "${prepared_topdir}/TMP"
     printf -v "${output_variable}" '%s' "${prepared_topdir}"
 }
 
@@ -149,6 +151,7 @@ build_rpm_payload() {
 
     rpmbuild -bb \
         --define "_topdir ${topdir}" \
+        --define '_tmppath %{_topdir}/TMP' \
         --define "_rpmformat 4" \
         --define "project_version ${VERSION}" \
         "${topdir}/SPECS/${PACKAGE_NAME}.spec"
@@ -180,6 +183,8 @@ validate_rpm_artifact() {
     local package_format=''
     local package_name=''
     local extracted="${work_dir}/extracted"
+    local license_mode=''
+    local license_path="${extracted}/usr/share/licenses/${PACKAGE_NAME}/LICENSE"
     local packaged_version=''
 
     if ! package_format=$(
@@ -214,6 +219,13 @@ validate_rpm_artifact() {
         cd -- "${extracted}" || exit $?
         cpio -idm --quiet
     ) <"${work_dir}/payload.cpio" || return $?
+    if [[ ! -f ${license_path} || -L ${license_path} ]] \
+        || ! license_mode=$(stat -c '%a' -- "${license_path}") \
+        || [[ ${license_mode} != 644 ]] \
+        || ! cmp -s -- "${PROJECT_DIR}/LICENSE" "${license_path}"; then
+        printf '%s\n' 'Error: invalid packaged license or permissions.' >&2
+        return 65
+    fi
     packaged_version=$(
         "${extracted}/usr/bin/yt-dlp-aria2-downloader" --version
     )

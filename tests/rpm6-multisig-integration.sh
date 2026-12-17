@@ -531,6 +531,7 @@ source <(sed '$d' -- "$1")
 if [[ $2 == builder ]]; then
     work_dir=$3
     VERSION=$4
+    PROJECT_DIR=$6
     validate_rpm_artifact "$5"
 else
     WORK_DIR=$3
@@ -551,7 +552,7 @@ for site, script in [('builder', 'build-rpm.sh'), ('lifecycle', 'test-package-li
                    REAL_RPM2CPIO=shutil.which('rpm2cpio'), REAL_CPIO=shutil.which('cpio'),
                    CASE=case, EVENTS=str(events))
         workspace = stage.name if case == 'relative' else stage
-        rc = subprocess.run(['bash', '-c', entry, 'extract', path, site, workspace, version, package],
+        rc = subprocess.run(['bash', '-c', entry, 'extract', path, site, workspace, version, package, project],
                             cwd=fixture, env=env, capture_output=True, timeout=20).returncode
         observed = events.read_text(encoding='ascii').splitlines() if events.exists() else []
         if rc != expected or observed != ['reader'] * calls:
