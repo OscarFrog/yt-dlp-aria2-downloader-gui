@@ -1903,8 +1903,8 @@ SH_VERSION_READ
 
 check_bootstrap_cleanup_status() {
     local probe_bin="${TEST_ROOT}/cleanup-bin"
-    local scenario data_home root status signature_failure
-    mkdir -m 0700 -- "${probe_bin}"
+    local scenario data_home root status signature_failure probe_path candidate
+    mkdir -m 0700 -- "${probe_bin}" "${probe_bin}/staged"
     # Report an error after real removal. The fixture leaves no temporary
     # home behind even when checking the first cleanup failure.
     cat >"${probe_bin}/rm" <<'EOF_BOOTSTRAP_REMOVAL'
@@ -1923,18 +1923,45 @@ if [[ ${MOCK_REMOVAL_FAILURE:?} == "${slot}" ]]; then
     exit 1
 fi
 EOF_BOOTSTRAP_REMOVAL
-    chmod 0755 -- "${probe_bin}/rm"
-    for scenario in gpg work primary deno; do
+    # Forward the real absence marker, then fail before activation. A
+    # caller checking only the marker would accept this incomplete probe.
+    cat >"${probe_bin}/staged/python3" <<'EOF_RUNTIME_STAGE_PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 5 && $1 == -I && $2 == -S && $3 == -B && $4 == - ]]; then
+    root="${XDG_DATA_HOME}/yt-dlp-aria2-downloader/runtime"
+    case ${MOCK_REMOVAL_FAILURE}:$5 in
+        yt-staged:"${root}"/yt-dlp/2026.07.04/."${MOCK_YTDLP_ASSET}".*.new | deno-staged:"${root}"/deno/2.9.5/.deno.*.new)
+            marker=$(/usr/bin/python3 "$@")
+            [[ ${marker} == absent ]] || exit 79
+            printf '%s\n' "${marker}"
+            printf 'staged lookup failed\n' >>"${MOCK_REMOVAL_LOG:?}"
+            exit 1
+            ;;
+    esac
+fi
+exec /usr/bin/python3 "$@"
+EOF_RUNTIME_STAGE_PROBE
+    chmod 0755 -- "${probe_bin}/rm" "${probe_bin}/staged/python3"
+    for scenario in gpg work primary deno yt-staged deno-staged; do
         data_home="${TEST_ROOT}/cleanup-${scenario}"
         root="${data_home}/yt-dlp-aria2-downloader/runtime"
         signature_failure=0
         [[ ${scenario} != primary ]] || signature_failure=1
         status=0
-        "${runtime_env[@]}" PATH="${probe_bin}:${MOCK_BIN}:${PATH}" XDG_DATA_HOME="${data_home}" \
+        probe_path="${probe_bin}:${MOCK_BIN}:${PATH}"
+        [[ ${scenario} != *-staged ]] || probe_path="${probe_bin}/staged:${probe_path}"
+        "${runtime_env[@]}" PATH="${probe_path}" XDG_DATA_HOME="${data_home}" \
             MOCK_REMOVAL_LOG="${data_home}.events" MOCK_REMOVAL_FAILURE="${scenario/primary/gpg}" \
             MOCK_GPG_VERIFY_FAIL="${signature_failure}" YTDLP_ARIA2_YTDLP_CHANNEL=stable \
             "${RUNTIME_MANAGER}" prepare update >"${data_home}.receipt" 2>"${data_home}.err" || status=$?
-        if [[ ${scenario} == deno ]]; then
+        if [[ ${scenario} == yt-staged ]]; then
+            assert_file_text_lf "${data_home}.events" $'staged lookup failed\ngpg\nwork' \
+                'yt-dlp staged probe missed' 'cannot read cleanup events'
+        elif [[ ${scenario} == deno-staged ]]; then
+            assert_file_text_lf "${data_home}.events" $'gpg\nwork\nstaged lookup failed\ndeno' \
+                'Deno staged probe missed' 'cannot read cleanup events'
+        elif [[ ${scenario} == deno ]]; then
             assert_file_text_lf "${data_home}.events" $'gpg\nwork\ndeno\nreported failure' \
                 'Deno cleanup injection missed' 'cannot read cleanup events'
         elif [[ ${scenario} == work ]]; then
@@ -1946,7 +1973,20 @@ EOF_BOOTSTRAP_REMOVAL
         fi
         assert_equals 1 "${status}" "${scenario} bootstrap failure"
         [[ -f ${data_home}.receipt && ! -s ${data_home}.receipt ]] || fail 'failed bootstrap emitted a receipt'
-        if [[ ${scenario} == primary ]]; then
+        if [[ ${scenario} == *-staged ]]; then
+            assert_file_contains "${data_home}.err" 'unable to confirm removal of a runtime temporary path.' \
+                'staged cleanup failure was not reported'
+            if [[ ${scenario} == deno-staged ]]; then
+                assert_link_target "${root}/yt-dlp/current" 2026.07.04 'Deno probe disturbed yt-dlp'
+                root+=/deno
+                candidate="${root}/2.9.5/deno"
+            else
+                root+=/yt-dlp
+                candidate="${root}/2026.07.04/${YTDLP_ASSET}"
+            fi
+            [[ -f ${candidate} && ! -L ${candidate} && -x ${candidate} ]] || fail 'missing renamed candidate'
+            [[ ! -L ${root}/current && ! -e ${root}/current ]] || fail 'failed probe allowed activation'
+        elif [[ ${scenario} == primary ]]; then
             assert_file_contains "${data_home}.err" 'SHA-256 manifest signature verification failed.' \
                 'cleanup masked the initial failure'
             [[ ! -L ${root}/yt-dlp/current ]] || fail 'rejected bootstrap changed the active link'

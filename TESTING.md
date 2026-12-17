@@ -3258,6 +3258,10 @@ The automated suite checks, among other things:
   identity relative to the open component directory, status 1 from the failed
   inspection and intact link identities, targets and journal bytes. An
   indirect old target must still allow recovery to a real earlier directory.
+  Then extend the searchable root until lookup of each activation link and
+  the journal fails with ENAMETOOLONG. Prove existence by directory descriptor,
+  require status 1 from each operation and preserve the output variable,
+  entry identities and journal bytes.
   The `runtime-compat` mock group exercises versioned paths containing spaces,
   Unicode and `=`. It requires status 69 and the parser diagnostic before
   planning or downloading on unsupported records, NUL, missing or extra LF,
@@ -5367,6 +5371,10 @@ removal sequence, preserves any initial signature failure and requires
 status 1 with an empty receipt. After activation, verify the current
 links and require a cleanup diagnostic without declaring the newly
 installed runtime invalid.
+For each component, also fail the absence probe after it emits the real
+staging result. Check the exact event order, cleanup diagnostic, status 1,
+empty receipt, renamed executable and absence of a new active link. A Deno
+failure must preserve the already activated yt-dlp version.
 The recovery group replays both old and previous links named `-` or `v=`
 with a real `v` sibling. It checks both links and the journal after replay.
 Duplicate fields across spellings and invalid literal values must return 1

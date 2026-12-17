@@ -612,6 +612,48 @@ exit "$status"
             raise AssertionError('rollback inspection changed the recorded state')
     finally:
         os.close(descriptor)
+    # Keep the root searchable while even the shortest reserved name
+    # exceeds PATH_MAX. Relative access independently proves it exists.
+    tight = deep / ('e' * 93)
+    tight.mkdir(mode=0o700)
+    descriptor = os.open(tight, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        for name in ('current', 'previous'):
+            os.symlink('existing', name, dir_fd=descriptor)
+        with os.fdopen(os.open('.activation-journal', os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                               0o600, dir_fd=descriptor), 'wb') as stream:
+            stream.write(payload)
+        saved = {}
+        for name in ('current', 'previous', '.activation-journal'):
+            saved[name] = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            try:
+                (tight / name).lstat()
+            except OSError as error:
+                if error.errno != errno.ENAMETOOLONG:
+                    raise
+            else:
+                raise AssertionError(f'lookup fault missed for {name}')
+        reserved = r'''source "$1" || exit 78
+[[ -d $2 && ! -L $2 && -x $2 ]] || exit 82
+active_target=untouched
+read_runtime_link "$2" current active_target
+[[ $? == 1 && ${active_target} == untouched ]] || exit 83
+publish_activation_previous "$2" '' ''
+[[ $? == 1 ]] || exit 84
+recover_activation_transaction "$2"
+[[ $? == 1 ]] || exit 85
+'''
+        result = subprocess.run(['bash', '-c', reserved, 'bash', source, tight], capture_output=True, timeout=5)
+        if result.returncode or result.stdout or result.stderr:
+            raise AssertionError(('uninspectable runtime entry', result.returncode, result.stderr))
+        for name, receipt in saved.items():
+            if not os.path.samestat(receipt, os.stat(name, dir_fd=descriptor, follow_symlinks=False)):
+                raise AssertionError(f'lookup fault replaced {name}')
+        with os.fdopen(os.open('.activation-journal', os.O_RDONLY, dir_fd=descriptor), 'rb') as stream:
+            if stream.read() != payload:
+                raise AssertionError('lookup fault changed journal bytes')
+    finally:
+        os.close(descriptor)
     # A symlink to a real directory is inspectable but never eligible.
     fallback = parent.parent / 'fallback'
     fallback.mkdir(mode=0o700)

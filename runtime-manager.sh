@@ -95,12 +95,35 @@ register_runtime_temporary() {
     return 0
 }
 
+# Negative Bash file tests also cover failed lookups. Only ENOENT from
+# a successful probe permits treating a reserved name as absent.
+runtime_entry_is_absent() {
+    local path=$1
+    local inspection=''
+
+    inspection=$(
+        run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_RUNTIME_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError:
+    raise SystemExit(1) from None
+else:
+    raise SystemExit(1)
+PY_RUNTIME_ABSENCE
+    ) || return 1
+    [[ ${inspection} == absent ]]
+}
+
 remove_runtime_temporary() {
     local slot=$1
     local path=${RUNTIME_TEMP_PATHS[${slot}]:-}
     local temporary_fd=${RUNTIME_TEMP_FDS[${slot}]:-}
     local current_identity=''
-    local inspection=''
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
@@ -129,28 +152,9 @@ remove_runtime_temporary() {
                 rm -f -- "${path}" || removal_status=1
             fi
         fi
-    else
-        # Both tests can fail on a lookup error. Only ENOENT confirms that
-        # an earlier rename or removal consumed the registered name.
-        inspection=$(
-            run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_TEMPORARY_ABSENCE'
-import os
-import sys
-
-try:
-    os.lstat(sys.argv[1])
-except FileNotFoundError:
-    print("absent")
-except OSError:
-    raise SystemExit(1) from None
-else:
-    raise SystemExit(1)
-PY_TEMPORARY_ABSENCE
-        ) || inspection=''
-        if [[ ${inspection} != absent ]]; then
-            warning 'unable to confirm removal of a runtime temporary path.'
-            removal_status=1
-        fi
+    elif ! runtime_entry_is_absent "${path}"; then
+        warning 'unable to confirm removal of a runtime temporary path.'
+        removal_status=1
     fi
     if [[ -n ${temporary_fd} ]]; then
         exec {temporary_fd}>&- || removal_status=1
@@ -736,6 +740,8 @@ read_runtime_link() {
     elif [[ -e ${path} ]]; then
         error "runtime link path is not a symbolic link: ${path}"
         return 1
+    elif ! runtime_entry_is_absent "${path}"; then
+        return 1
     fi
     printf -v "${output_variable}" '%s' "${target}" || return 1
     return 0
@@ -808,7 +814,7 @@ PY_ROLLBACK_ENTRY
     # Recovery can run long after the previous link was inspected. Never
     # remove a regular file that now occupies the reserved link name.
     if [[ ! -L ${root}/previous ]]; then
-        [[ ! -e ${root}/previous ]] || return 1
+        runtime_entry_is_absent "${root}/previous" || return 1
         return 0
     fi
     rm -f -- "${root}/previous"
@@ -858,6 +864,7 @@ recover_activation_transaction() {
 
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     [[ -e ${journal} || -L ${journal} ]] || {
+        runtime_entry_is_absent "${journal}" || return 1
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
             "${root}"/.activation-journal.*.new 2>/dev/null || true
         return 0
@@ -1354,7 +1361,7 @@ install_ytdlp_candidate() {
             remove_runtime_temporary staged || true
             return 1
         }
-        remove_runtime_temporary staged || true
+        remove_runtime_temporary staged || return 1
     elif ((retention_status != 0)); then
         return 1
     fi
@@ -1409,7 +1416,7 @@ install_deno_candidate() {
             remove_runtime_temporary staged || true
             return 1
         }
-        remove_runtime_temporary staged || true
+        remove_runtime_temporary staged || return 1
     elif ((retention_status != 0)); then
         return 1
     fi

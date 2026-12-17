@@ -1778,6 +1778,9 @@ Each spelling occupies the same field and duplicates are invalid. An older
 journal cannot distinguish a pre-existing literal dash from absence.
 When no earlier target is usable, recovery removes only a symbolic link.
 An ordinary file at `previous` blocks replay and leaves the journal intact.
+When shell tests cannot find an activation link or the journal, recovery
+requires an explicit `ENOENT` result from a successful `lstat` probe before
+treating the name as absent. A lookup error stops recovery before cleanup.
 
 The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path
@@ -1830,6 +1833,9 @@ helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
 or probe subshell cannot remove its bootstrap files or release its lock.
 The owning manager removes authenticated temporaries before releasing the lock.
+After a staged binary is renamed, the manager must confirm removal of the
+staging name and close its descriptor before activating the version. Failure
+leaves the verified copy on disk without switching the active link.
 The yt-dlp bootstrap attempts both temporary removals. A prior failure keeps
 its diagnostic. After installation, a cleanup error fails the bootstrap
 without undoing the verified activation. A required recovery then fails
