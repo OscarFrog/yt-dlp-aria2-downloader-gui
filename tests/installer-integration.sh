@@ -1217,7 +1217,6 @@ import inspect
 import io
 import os
 import pathlib
-import runpy
 import signal
 import stat
 import sys
@@ -1777,6 +1776,10 @@ def fail_main_uninstall(_data_home: str) -> None:
     raise module.LauncherError("injected diagnostic failure")
 
 
+def fail_main_io(_data_home: str) -> None:
+    raise OSError(errno.EIO, "injected launcher I/O failure")
+
+
 class SignalDuringDiagnostic(io.StringIO):
     injected = False
 
@@ -1811,6 +1814,10 @@ try:
                 raise RuntimeError("diagnostic return masked or replaced the first signal")
             if not fail_write and sink.getvalue() != "Error: injected diagnostic failure.\n":
                 raise RuntimeError("incomplete launcher diagnostic")
+    module.uninstall_launcher = fail_main_io
+    with contextlib.redirect_stdout(None), contextlib.redirect_stderr(io.StringIO()) as errors:
+        if module.main() != 70 or "injected launcher I/O failure" not in errors.getvalue():
+            raise RuntimeError("missing stdout masked a launcher I/O failure")
 finally:
     module.build_argument_parser = original_parser_builder
     module.uninstall_launcher = original_uninstall
@@ -1854,15 +1861,22 @@ if not immediate_delivery_hit:
 if main_return_status != 128 + signal.SIGTERM:
     raise RuntimeError("main final return window lost the shutdown signal")
 
-# The process entrypoint catches the still-later window on main's actual return
-# event and converts it to SystemExit with the same conventional signal status.
+# Observe both the SystemExit selected on main's return and the real process
+# status after interpreter shutdown, when buffered output could still fail.
+entrypoint_probe = """
+import os
+import pathlib
+import runpy
+import signal
+import sys
+
+sys.argv = sys.argv[1:]
+helper_resolved = pathlib.Path(sys.argv[0]).resolve()
 entrypoint_signal_hit = False
-entrypoint_data_home = test_root / "signal-entrypoint-return"
-helper_resolved = pathlib.Path(helper_path).resolve()
 
 
 def signal_at_entrypoint_return(
-    frame: object, event: str, _argument: object
+    frame: object, event: str, return_value: object
 ) -> object:
     global entrypoint_signal_hit
     if (
@@ -1871,6 +1885,8 @@ def signal_at_entrypoint_return(
         and pathlib.Path(frame.f_code.co_filename).resolve() == helper_resolved
         and not entrypoint_signal_hit
     ):
+        if return_value != 0:
+            raise RuntimeError("absent launcher failed before the return signal")
         entrypoint_signal_hit = True
         sys.settrace(None)
         os.kill(os.getpid(), signal.SIGTERM)
@@ -1878,28 +1894,84 @@ def signal_at_entrypoint_return(
     return signal_at_entrypoint_return
 
 
-saved_argv = sys.argv[:]
-sys.argv = [
-    str(helper_resolved),
-    "uninstall",
-    "--data-home",
-    str(entrypoint_data_home),
-]
 sys.settrace(signal_at_entrypoint_return)
 try:
-    try:
-        runpy.run_path(str(helper_resolved), run_name="__main__")
-    except SystemExit as error:
-        entrypoint_status = error.code
-    else:
-        raise RuntimeError("launcher entrypoint did not terminate with SystemExit")
+    runpy.run_path(str(helper_resolved), run_name="__main__")
+except SystemExit as error:
+    if not entrypoint_signal_hit:
+        raise RuntimeError("entrypoint return signal was not injected")
+    if error.code != 128 + signal.SIGTERM:
+        raise RuntimeError("entrypoint return lost the shutdown signal")
+    raise
+else:
+    raise RuntimeError("launcher entrypoint did not terminate with SystemExit")
+"""
+
+
+def check_launcher_reports(home: pathlib.Path, output: int) -> None:
+    def check(command: list[str], expected: str, status: int = 0) -> None:
+        result = module.subprocess.run(
+            command, stdout=output, stderr=module.subprocess.PIPE,
+            env={**os.environ, "XDG_DATA_HOME": str(home),
+                 "PATH": str(report_bin) + os.pathsep + os.environ["PATH"]},
+            timeout=15, check=False,
+        )
+        if result.returncode != status or result.stderr:
+            raise RuntimeError(
+                f"{home.name} expected status {status} and quiet stderr, got "
+                f"{result.returncode} and {len(result.stderr)} diagnostic bytes"
+            )
+        if output == module.subprocess.PIPE and result.stdout != os.fsencode(expected):
+            raise RuntimeError("launcher report changed on a working stdout")
+
+    python = [sys.executable, "-I", "-B"]
+    uninstall = [helper_path, "uninstall", "--data-home", str(home)]
+    desktop = home / "applications" / module.DESKTOP_NAME
+    icon = home / "icons/hicolor/scalable/apps" / module.ICON_NAME
+    absent = f"No launcher is installed at: {desktop}\n"
+    for options in ([], ["-u"]):
+        check([*python, *options, *uninstall], absent)
+        check([*python, *options, "-c", entrypoint_probe, *uninstall], absent, 143)
+    if output == module.subprocess.PIPE:
+        check(["/usr/bin/bash", "-c", 'exec 1>&-; exec "$@"', "close-stdout",
+               *python, *uninstall], "")
+    wrapper = pathlib.Path(helper_path).with_name("install-gui.sh")
+    check(["/usr/bin/bash", str(wrapper), "uninstall"], absent)
+    if os.path.lexists(home):
+        raise RuntimeError("an absent launcher report created the data home")
+
+    check(
+        [*python, helper_path, "install", "--data-home", str(home),
+         "--launcher-target", str(new_target), "--icon-source", str(new_icon)],
+        f"Launcher installed: {desktop}\nLauncher target:    {new_target}\n"
+        f"Application icon:   {icon}\n"
+        "Reinstall the launcher if the project directory is moved.\n",
+    )
+    if launcher_state(home) != (
+        ("file", 0o644, module.build_desktop_content(str(home))),
+        ("symlink", str(new_target)),
+        ("file", 0o644, new_icon.read_bytes()),
+    ):
+        raise RuntimeError("launcher report left an incomplete installation")
+    assert_no_private_artifacts(home)
+    check([*python, *uninstall], f"Launcher removed: {desktop}\n")
+    if launcher_state(home) != (("absent",),) * 3:
+        raise RuntimeError("launcher report left an incomplete removal")
+    assert_no_private_artifacts(home)
+    check([*python, *uninstall], absent)
+
+
+# A known validator avoids optional-tool diagnostics in the stderr oracle.
+report_bin = test_root / "report-bin"
+report_bin.mkdir(mode=0o700)
+write_executable(report_bin / "desktop-file-validate", "successful validator")
+check_launcher_reports(test_root / "stdout-captured", module.subprocess.PIPE)
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    check_launcher_reports(test_root / "stdout-broken", writer)
 finally:
-    sys.settrace(None)
-    sys.argv = saved_argv
-if not entrypoint_signal_hit:
-    raise RuntimeError("entrypoint return signal was not injected")
-if entrypoint_status != 128 + signal.SIGTERM:
-    raise RuntimeError("entrypoint return lost the shutdown signal")
+    os.close(writer)
 
 # Descriptor-close diagnostics are secondary to the transaction error.
 module.shutil.which = lambda _name: None

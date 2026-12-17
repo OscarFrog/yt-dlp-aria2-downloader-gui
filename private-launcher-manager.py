@@ -97,24 +97,35 @@ class LauncherInterruptedError(BaseException):
         super().__init__(f"launcher transaction interrupted by signal {signal_number}")
 
 
-def report_diagnostic(message: str) -> None:
-    """Keep stderr failure secondary to the transaction and pending signals."""
-    stream = sys.stderr
+def write_report(message: str, *, diagnostic: bool) -> None:
+    """Keep reporting failures secondary to the transaction and pending signals."""
+    stream = sys.stderr if diagnostic else sys.stdout
     if stream is None:
         return
     with suppress(OSError, ValueError):
-        if stream is not sys.__stderr__:
+        original = sys.__stderr__ if diagnostic else sys.__stdout__
+        if stream is not original:
             print(message, file=stream)
             return
         # A buffered retry at interpreter shutdown can replace the selected
         # exit status with 120. Keep partial writes on the same descriptor.
         descriptor = stream.fileno()
-        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+        errors = "backslashreplace" if diagnostic else (stream.errors or "strict")
+        remaining = memoryview((message + "\n").encode(stream.encoding or "utf-8", errors))
         while remaining:
             written = os.write(descriptor, remaining)
             if written <= 0:
                 break
             remaining = remaining[written:]
+
+
+def report_diagnostic(message: str) -> None:
+    write_report(message, diagnostic=True)
+
+
+def report_success(message: str) -> None:
+    """A failed summary must not turn a committed result into a file error."""
+    write_report(message, diagnostic=False)
 
 
 def raise_pending_shutdown() -> None:
@@ -1572,10 +1583,10 @@ def install_launcher(
     icon_path = child_display_path(
         child_display_path(data_home, "icons/hicolor/scalable/apps"), ICON_NAME
     )
-    print(f"Launcher installed: {desktop_path}")
-    print(f"Launcher target:    {launcher_target}")
-    print(f"Application icon:   {icon_path}")
-    print("Reinstall the launcher if the project directory is moved.")
+    report_success(f"Launcher installed: {desktop_path}")
+    report_success(f"Launcher target:    {launcher_target}")
+    report_success(f"Application icon:   {icon_path}")
+    report_success("Reinstall the launcher if the project directory is moved.")
     raise_pending_shutdown()
 
 
@@ -1598,7 +1609,7 @@ def uninstall_launcher(
             stack=stack,
         )
         if data_fd is None:
-            print(f"No launcher is installed at: {desktop_path}")
+            report_success(f"No launcher is installed at: {desktop_path}")
             return
 
         if after_anchor is not None:
@@ -1763,9 +1774,9 @@ def uninstall_launcher(
 
     raise_pending_shutdown()
     if launcher_removed:
-        print(f"Launcher removed: {desktop_path}")
+        report_success(f"Launcher removed: {desktop_path}")
     else:
-        print(f"No launcher is installed at: {desktop_path}")
+        report_success(f"No launcher is installed at: {desktop_path}")
     raise_pending_shutdown()
 
 

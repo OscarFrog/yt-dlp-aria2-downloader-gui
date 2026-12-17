@@ -145,6 +145,10 @@ window.
 Launcher transaction diagnostics are best effort on stderr. A missing
 or broken stream must preserve the outcome and pending signal, keep stdout
 free of diagnostics and let rollback and descriptor cleanup finish.
+The launcher reports a committed installation, removal or confirmed absence
+on stdout. These messages are informational. A missing or broken stdout
+must preserve the transaction result and any pending signal through
+interpreter shutdown. Transaction errors retain their diagnostics and status.
 An absent optional branch remains represented by `None` only at orchestration
 boundaries; backup and rollback helpers explicitly reject or skip it so Python
 can never reinterpret it as the process working directory.

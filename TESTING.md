@@ -2714,6 +2714,13 @@ The automated suite checks, among other things:
   with stderr absent. Require empty stdout. Inject HUP followed by TERM
   during a diagnostic write with and without a write failure. Both paths
   must return 129, and a working stream must receive the complete message.
+  Compare captured and broken stdout for installation, removal and absence.
+  Check the messages on a working stream, quiet stderr and all three leaves.
+  On an absent root, check buffered and unbuffered Python exits with and
+  without TERM at main's return (143 and 0 respectively), and the wrapper's
+  ordinary success. Also close stdout before starting the helper. A launcher
+  I/O error with absent stdout must retain
+  status 70 and its diagnostic.
 - `.desktop` launcher installation through a stable private link, exact Exec
   escaping, restrictive-path handling, validation, permissions, reinstall, and
   removal. Compare every byte of the stable link target after reinstall
