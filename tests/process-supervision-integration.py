@@ -4944,7 +4944,7 @@ discover() {
 }
 ''' + generation, admissions),
             ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
-                                                'wait_for_worker_pgid'), r'''
+                                                'wait_for_worker_pgid', 'process_directory_is_absent'), r'''
 extra=direct_unpublished
 discover() {
     WORKER_PID=900005 WORKER_PID_START_TIME=$ticks WORKER_PGID=- WORKER_PGID_START_TIME=-
@@ -4955,7 +4955,7 @@ discover() {
 }
 ''' + generation, admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
             ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
-                                                'wait_for_worker_pgid'), launch + r'''
+                                                'wait_for_worker_pgid', 'process_directory_is_absent'), launch + r'''
 # A failed first delay must end polling while the wrapper is still live.
 : >"$list"
 WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID='' WORKER_PGID_START_TIME=''
@@ -5017,7 +5017,8 @@ mapfile() {
 signal_download_worker KILL
 ''', recovered + 'force 900005 12345 700000\nsession split failed\nreturned\n'
                  'force 900005 12345 700000\nchanged generation\n'),
-            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree'),
+            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
+                                                'process_directory_is_absent'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
     recover_worker_pgid "$WORKER_PID" || status=$?
@@ -5187,6 +5188,32 @@ for generation in '' 12345; do
     printf 'retained worker %s\n' "${generation:-unknown}"
 done
 unset -f mapfile
+# Signal-zero can be refused before the real worker publishes its session.
+# Use the actual absence helper against a directory, a dangling link and ENOENT.
+(
+    ln -s missing 900007
+    worker_group_may_be_alive() { return 1; }
+    kill() {
+        [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$WORKER_PID" ]] || exit 117
+        ((probes += 1))
+        return 1
+    }
+    for candidate in 900001 900007 900008; do
+        WORKER_PID=$candidate WORKER_PID_START_TIME='' WAITED_WORKER_STATUS=''
+        result=0 probes=0 pauses=0
+        wait() {
+            [[ $candidate == 900008 && $# == 1 && $1 == "$candidate" ]] || exit 118
+            return 17
+        }
+        wait_for_worker_exit 1 || result=$?
+        [[ $probes == 1 ]] || exit 119
+        if [[ $candidate == 900008 ]]; then
+            [[ $result == 0 && -z $WORKER_PID && $WAITED_WORKER_STATUS == 17 && $pauses == 0 ]] || exit 120
+        else
+            [[ $result == 1 && $WORKER_PID == "$candidate" && -z $WAITED_WORKER_STATUS && $pauses == 1 ]] || exit 121
+        fi
+    done
+)
 WORKER_PID=900003 WORKER_PID_START_TIME=''
 worker_group_may_be_alive() {
     [[ $WORKER_PGID == 900003 && -z $WORKER_PGID_START_TIME ]] || exit 109

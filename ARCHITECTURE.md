@@ -796,6 +796,9 @@ accepting quiescence. A live member, a changed inventory, permission/read/parse
 errors or any other uncertainty preserves the state. This proves no live
 consumer remains, not that the application reaped every descendant. Before readiness
 adoption, the no-fork worker PID supplies the same observation-only candidate.
+For the GUI worker, a refused signal-zero probe alone cannot establish exit.
+A visible process directory or an inconclusive absence check blocks the wait
+without granting permission to signal the process.
 Unconfirmed shutdown preserves remaining readiness records and the private
 aria2 input as well as media resources; a new supervised command cannot discard
 the pending tracking. If Bash has already

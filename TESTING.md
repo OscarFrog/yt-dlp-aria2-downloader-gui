@@ -4519,7 +4519,9 @@ or a terminal leader with a live sibling must exhaust both shutdown phases
 without entering wait. Confirm collection after all tasks terminate or
 the process directory disappears.
 Exercise the GUI worker wait before PGID publication with missing ticks
-and an unreadable identity. The bounded attempt must retain the worker
+and an unreadable identity. Refuse the signal-zero probe with a live worker,
+a non-directory entry and an absent PID. Only the last permits collection
+when there is no group veto. In the first two cases the bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
 For the engine, distinguish an interrupted wait from an attributed child

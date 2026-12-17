@@ -4520,6 +4520,7 @@ import time
 project, root = map(Path, sys.argv[1:])
 engine_source = (project / 'download-video.sh').read_text().rsplit('main "$@"', 1)[0]
 gui_source = (project / 'download-video-gui.sh').read_text().rsplit('main "$@"', 1)[0]
+gui_source += (project / 'private-process-signals.sh').read_text()
 events = []
 
 

@@ -1191,7 +1191,15 @@ process_is_running() {
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    if ! kill -0 -- "${pid}" 2>/dev/null; then
+        # A refused probe can precede setsid while the child is still live.
+        # Only confirmed absence permits the caller to consider waiting.
+        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
+        if [[ ! -d /proc/${pid} ]] && process_directory_is_absent "/proc/${pid}"; then
+            return 1
+        fi
+        return 0
+    fi
 
     # kill -0 also succeeds for a zombie. A zombie has already terminated and
     # must not keep the progress producer alive while Bash is waiting to reap it.
