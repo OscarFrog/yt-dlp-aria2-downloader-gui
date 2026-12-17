@@ -4507,8 +4507,11 @@ children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
-For the engine's direct KILL fallback, require the exact PID, start ticks
-and SID on a normal wrapper and one with a multiline name. A failed SID
+Require a pinned individual GUI child delivery, fallback to its authenticated
+wrapper only on refusal, and no numeric individual retry. Check the SID
+independently of the PID and group. For the engine's direct TERM and KILL
+fallbacks, require the exact PID, start ticks and SID. Include a multiline
+wrapper for KILL. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
 After collecting the fixture command, fail the engine and sentinel polling

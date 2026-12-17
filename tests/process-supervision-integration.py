@@ -5053,9 +5053,15 @@ for DOWNLOAD_WORKER_START_TIME in '' 12344; do
     signal_download_worker TERM
     [[ -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WORKER_PGID_START_TIME ]] || exit 112
 done
-printf '%s\n' "$original" >900005/stat
+printf '%s\n' "${original/700000 700000/700002 700000}" >900005/stat
 DOWNLOAD_WORKER_START_TIME=12345
 escalate_owned_process() { local IFS=' '; (($# == 3)) || exit 98; printf 'force %s\n' "$*"; }
+signal_owned_process() {
+    [[ $# == 4 && $1 == 900005 && $2 == 12345 && $3 == 700000 && $4 == TERM ]] || exit 121
+    printf 'wrapper refused\n'
+    return 1
+}
+signal_download_worker TERM
 signal_download_worker KILL
 read() {
     builtin read "$@" || exit 99
@@ -5066,10 +5072,11 @@ read() {
     fi
 }
 signal_download_worker KILL || exit 101
+signal_download_worker TERM || exit 122
 printf 'returned\n'
 unset -f read
 {
-    printf '900005 (ui) Z\nchild) S %s 700000 700000' "$BASHPID"
+    printf '900005 (ui) Z\nchild) S %s 700002 700000' "$BASHPID"
     printf ' 0%.0s' {1..15}
     printf ' 12345\n'
 } >900005/stat
@@ -5082,17 +5089,38 @@ mapfile() {
     worker_stat[0]=${worker_stat[0]%12345*}$'12346\n'
 }
 signal_download_worker KILL
-''', recovered + 'force 900005 12345 700000\nsession split failed\nreturned\n'
-                 'force 900005 12345 700000\nchanged generation\n'),
+signal_download_worker TERM
+mapfile() {
+    builtin mapfile "$@" || exit 102
+    [[ ${*: -1} == worker_stat ]] || return 0
+    [[ ${worker_stat[0]} == *" S $BASHPID "* ]] || exit 124
+    printf 'changed parent\n'
+    worker_stat[0]=${worker_stat[0]/" S $BASHPID "/" S $((BASHPID + 1)) "}
+}
+signal_download_worker TERM
+''', recovered + 'wrapper refused\nforce 900005 12345 700000\nsession split failed\n'
+                 'session split failed\nreturned\nforce 900005 12345 700000\n'
+                 'changed generation\nchanged generation\nchanged parent\n'),
             ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current', 'signal_worker_tree',
                                                 'process_directory_is_absent'),
              children + r'''
     WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID=- WORKER_PGID_START_TIME=-
     recover_worker_pgid "$WORKER_PID" || status=$?
     printf '%s %s %s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
-    WORKER_PGID=700000
+    WORKER_PGID=700003
     worker_group_is_current() { return 1; }
     process_has_worker_group_identity() { return 1; }
+    signal_owned_process() {
+        [[ $# == 4 && $3 == 700000 && $4 == TERM ]] || exit 121
+        if [[ $1 == 900006 && $2 == 23456 ]]; then
+            printf 'child %s\n' "$outcome"
+            [[ $outcome == sent ]]
+            return
+        fi
+        [[ $1 == 900005 && $2 == 12345 ]] || exit 122
+        printf 'wrapper refused\n'
+        return 1
+    }
     signal_worker_tree TERM || exit 97
 done
 wrapper=$(<900005/stat)
@@ -5109,9 +5137,22 @@ for group in 900006 700000; do
     printf '%s\n' "$wrapper" >900005/stat
     printf '%s\n' "${child/900005 900006/900005 "$group"}" >900006/stat
     signal_worker_tree TERM || exit 115
+    observed_sid=unchanged
+    worker_pid_is_current false observed_sid && exit 124
+    [[ $observed_sid == unchanged ]] || exit 125
 done
-''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'
-                 'wrapper changed\nwrapper changed\n'),
+unset -f mapfile
+printf '%s\n' "${wrapper/700000 700000/700002 700000}" >900005/stat
+{
+    printf '900006 (child) S 900005 700001 700000'
+    printf ' 0%.0s' {1..15}
+    printf ' 23456\n'
+} >900006/stat
+for outcome in sent refused; do
+    signal_worker_tree TERM || exit 123
+done
+''', '0 900006 12345\n-TERM -- -900006\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
+                 'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'),
             ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''

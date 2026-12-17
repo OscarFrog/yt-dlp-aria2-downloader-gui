@@ -690,7 +690,11 @@ or sentinel supervising the session. The GUI observes the whole outer worker SID
 process groups; it authenticates individual targets through the inherited
 worker token and revalidated start identity. Private timed-command SIDs remain
 the helper's responsibility, with the live helper connecting their lifetime to
-outer supervision. For forced escalation the engine opens a Linux pidfd for an
+outer supervision. Graceful fallback to a single wrapper or child uses
+its observed start ticks and SID, which can still be the launching session
+before setsid. A failed pidfd send never retries that PID by number or
+establishes quiescence. Group delivery remains a separate operation.
+For forced escalation the engine opens a Linux pidfd for an
 authenticated PID, checks its start identity and SID, sends STOP through the
 pidfd and verifies a stopped state (`T`/`t`) with unchanged identity. While the
 target is frozen, two complete task inventories must find every thread stopped

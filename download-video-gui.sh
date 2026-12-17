@@ -865,8 +865,9 @@ worker_group_is_current() {
     worker_group_has_identity_token
 }
 
+# Direct delivery also needs the SID from this same stat record.
 process_is_direct_child_of() {
-    (($# == 4)) || return 2
+    (($# == 4 || $# == 5)) || return 2
     local pid=$1
     local expected_parent=$2
     local output_variable=$3
@@ -897,21 +898,32 @@ process_is_direct_child_of() {
     fi
     [[ ${process_start_time} =~ ^[1-9][0-9]*$ ]] || return 1
     kill -0 -- "${pid}" 2>/dev/null || return 1
+    if (($# == 5)); then
+        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
+        printf -v "$5" '%s' "${process_fields[3]}" || return 1
+    fi
     printf -v "${output_variable}" '%s' "${process_start_time}" || return 1
     return 0
 }
 
 worker_pid_is_current() {
-    (($# == 1)) || return 2
+    (($# == 1 || $# == 2)) || return 2
     local allow_zombie=$1
-    local current_start_time=''
+    local current_start_time='' current_sid=''
+    local -a session_output=()
 
     [[ -n ${WORKER_PID} && -n ${WORKER_PID_START_TIME} ]] || return 1
+    if (($# == 2)); then
+        session_output=(current_sid)
+    fi
     # shellcheck disable=SC2310 # Failure is this identity predicate's result.
     process_is_direct_child_of \
-        "${WORKER_PID}" "${BASHPID}" current_start_time "${allow_zombie}" \
+        "${WORKER_PID}" "${BASHPID}" current_start_time "${allow_zombie}" "${session_output[@]}" \
         || return 1
-    [[ ${current_start_time} == "${WORKER_PID_START_TIME}" ]]
+    [[ ${current_start_time} == "${WORKER_PID_START_TIME}" ]] || return 1
+    if (($# == 2)); then
+        printf -v "$2" '%s' "${current_sid}" || return 1
+    fi
 }
 
 process_has_worker_identity_token() {
@@ -1363,7 +1375,7 @@ signal_worker_tree() {
     local candidate
     local signaled_target=false
     local group_signal_succeeded=false
-    local candidate_start_time=''
+    local candidate_start_time='' candidate_sid='' wrapper_sid=''
     local -a child_pids=()
 
     if [[ -z ${WORKER_PGID} && -n ${WORKER_PID} ]]; then
@@ -1451,9 +1463,9 @@ signal_worker_tree() {
                     signaled_target=true
                 fi
             elif process_is_direct_child_of \
-                "${candidate}" "${WORKER_PID}" candidate_start_time false \
+                "${candidate}" "${WORKER_PID}" candidate_start_time false candidate_sid \
                 && worker_pid_is_current false \
-                && kill "-${signal_name}" -- "${candidate}" 2>/dev/null; then
+                && signal_owned_process "${candidate}" "${candidate_start_time}" "${candidate_sid}" "${signal_name}"; then
                 signaled_target=true
             fi
         done
@@ -1464,8 +1476,8 @@ signal_worker_tree() {
     # shellcheck disable=SC2310 # The launch identity gates direct-PID fallback delivery.
     if [[ ${signaled_target} == false ]] \
         && [[ -n ${WORKER_PID} ]] \
-        && worker_pid_is_current false; then
-        kill "-${signal_name}" -- "${WORKER_PID}" 2>/dev/null || true
+        && worker_pid_is_current false wrapper_sid; then
+        signal_owned_process "${WORKER_PID}" "${WORKER_PID_START_TIME}" "${wrapper_sid}" "${signal_name}" || true
     fi
 }
 

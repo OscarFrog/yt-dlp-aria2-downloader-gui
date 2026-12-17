@@ -1702,17 +1702,20 @@ signal_download_worker() {
         if ! download_worker_is_current false; then
             return 0
         fi
-        if [[ ${signal_name} == KILL ]]; then
-            local -a worker_stat=() fields=()
-            if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
-                && [[ ${worker_stat[0]-} == *$'\n' ]]; then
-                IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
-                [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        # A wrapper may still be in the launching session before setsid.
+        # Bind delivery to the observed child and SID, even for TERM.
+        local -a worker_stat=() fields=()
+        if { mapfile -d '' -n 1 worker_stat <"/proc/${DOWNLOAD_WORKER_PID}/stat"; } 2>/dev/null \
+            && [[ ${worker_stat[0]-} == "${DOWNLOAD_WORKER_PID} ("*$'\n' ]]; then
+            IFS=' ' read -r -a fields <<<"${worker_stat[0]##*) }" || return 0
+            [[ ${fields[19]-} == "${DOWNLOAD_WORKER_START_TIME}" &&
+                ${fields[1]-} == "${BASHPID}" && ${fields[3]-} =~ ^[1-9][0-9]*$ ]] || return 0
+            if [[ ${signal_name} == KILL ]]; then
                 # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
                 escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
+            else
+                signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
             fi
-        else
-            kill "-${signal_name}" -- "${DOWNLOAD_WORKER_PID}" 2>/dev/null || true
         fi
     fi
 
