@@ -2846,12 +2846,13 @@ wait_for_worker_pgid() {
             return 1
         fi
 
-        sleep 0.1
+        sleep 0.1 || return 4
     done
 
     # Status 1 means the worker exited before its process group was published;
     # status 2 is the bounded publication timeout while the worker stayed live.
     # Status 3 rejects an identity change during marker authentication.
+    # Status 4 reports a failed polling delay.
     return 2
 }
 

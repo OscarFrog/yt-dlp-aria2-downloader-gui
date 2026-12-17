@@ -4954,6 +4954,21 @@ discover() {
     actual="$WORKER_PGID $WORKER_PGID_START_TIME"
 }
 ''' + generation, admissions + ''.join(f'direct_unpublished {case}\n' for case in cases)),
+            ('download-video-gui.sh', direct + ('recover_worker_pgid', 'worker_pid_is_current',
+                                                'wait_for_worker_pgid'), launch + r'''
+# A failed first delay must end polling while the wrapper is still live.
+: >"$list"
+WORKER_PID=900005 WORKER_PID_START_TIME=12345 WORKER_PGID='' WORKER_PGID_START_TIME=''
+PGID_WAIT_ATTEMPTS=2
+sleep() {
+    [[ $# == 1 && $1 == 0.1 ]] || exit 89
+    printf 'delay failed\n'
+    return 1
+}
+status=0
+wait_for_worker_pgid missing "$WORKER_PID" || status=$?
+printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+''', 'delay failed\n4||\n'),
             ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'signal_download_worker'), children + r'''
     DOWNLOAD_WORKER_START_TIME=12345
