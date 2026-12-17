@@ -963,6 +963,8 @@ validate_ytdlp() {
     local candidate=$1
     local help=''
     local impersonation=''
+    local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
+    local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
     local option line
     local column=-1
     local -A available=()
@@ -1078,10 +1080,11 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! grep -E \
-        '^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+curl_cffi[^[:space:]]*([[:space:]]|$)' \
-        <<<"${impersonation}" \
-        | grep -Eiv '\((unavailable|not available)\)' >/dev/null; then
+    # The bounded probe includes diagnostics. Require a versioned client
+    # and the available handler itself, never a dependency suggestion.
+    if ! LC_ALL=C grep -Ex \
+        "[[:blank:]]*${client}[[:blank:]]+${platform}[[:blank:]]+curl_cffi[[:blank:]]*" \
+        <<<"${impersonation}" >/dev/null; then
         error 'yt-dlp runtime validation failed: no usable curl_cffi impersonation target.'
         print_probe_diagnostic "${impersonation}"
         return 1
@@ -2190,8 +2193,8 @@ initialize_runtime_platform() {
     readonly DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
 
     for command_name in \
-        bash cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
-        python3 sha256sum stat timeout uname unzip; do
+        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        python3 sha256sum stat uname unzip; do
         command -v "${command_name}" >/dev/null 2>&1 || {
             error "required runtime-manager command is absent: ${command_name}"
             return 127
@@ -2212,8 +2215,11 @@ prepare_runtime_storage() {
 }
 
 print_runtime_versions() {
+    local installed_channel=stable
     require_runtime || return $?
-    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${YTDLP_CHANNEL}" || return $?
+    # A rollback or a change of update policy can leave the other channel active.
+    [[ ${VALIDATED_YTDLP_VERSION} != *.*.*.* ]] || installed_channel=nightly
+    printf 'yt-dlp %s (%s)\n' "${VALIDATED_YTDLP_VERSION}" "${installed_channel}" || return $?
     printf 'Deno %s\n' "${VALIDATED_DENO_VERSION}"
 }
 

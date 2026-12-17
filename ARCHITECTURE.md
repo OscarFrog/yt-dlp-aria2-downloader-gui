@@ -1666,7 +1666,9 @@ recovery, it revokes that component's earlier update decision before
 rollback or bootstrap. The other component keeps its independent decision.
 An indeterminate comparison fails that
 component's update check and preserves the verified active runtime. Explicit
-rollback and yt-dlp channel changes remain available.
+rollback and yt-dlp channel changes remain available. The versions command
+reports the channel of the validated active version. A different configured
+update channel takes effect when the corresponding build is activated.
 
 The manager records an ownership sentinel for custom XDG data roots. Its
 secondary registry under HOME is resolved and checked independently, including

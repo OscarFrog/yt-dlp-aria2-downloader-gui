@@ -3127,6 +3127,14 @@ The automated suite checks, among other things:
   diagnostic and no attestation despite misleading help text, including
   wrapped examples that start with an exact option name. The external
   engine must also refuse those examples before planning or transfer.
+  Run the manager with a private PATH missing only `chmod` and require exit
+  127 before storage or registry creation. Without GNU `timeout`, require
+  the ordinary empty-store refusal and a complete five-line attestation
+  with installed fixtures. The test driver still uses GNU `timeout` for the
+  lock-contention check. For invalid impersonation tables, compare the
+  selected reply, the three yt-dlp probe records and the exact diagnostic.
+  Require exit 69 before the Deno probe, with empty stdout and curl logs.
+  A mixed table with a usable target must also reach the Deno version probe.
   Inject a write failure in turn at every version and attestation field and
   verify the exact prefix, the failure status and the priority of a failed
   probe over a secondary write failure. Further checks cover rejection of
@@ -4510,8 +4518,14 @@ weekly entry resolves the selected stable wheel's own extra and checks Deno
 compatibility as described above.
 Its managed-runtime admission requires a usable `curl_cffi` target: successful
 `--version`, `--help` or `--list-impersonate-targets` exit statuses alone do not
-satisfy that contract. A wheel without those dependencies is refused with 69;
-the fixture does not bypass admission or fabricate an impersonation target.
+satisfy that contract. At least one complete Client, OS and Source row
+must name exactly `curl_cffi`. Require a versioned client and an OS token
+or the placeholder `-`. A three-word warning without a client version,
+a longer provider name or an unavailable dependency cannot establish
+support. This bounded probe combines both streams and assumes the vetted
+executable uses that row format only for an available target.
+A wheel without those dependencies is refused with 69.
+This real-media fixture uses the wheel's own impersonation table.
 It uses real yt-dlp, aria2, FFprobe and FFmpeg,
 a loopback media server and scripted Zenity answers. It shares HOME, all XDG
 roots, preferences and managed runtimes between instances. HTTP barriers prove

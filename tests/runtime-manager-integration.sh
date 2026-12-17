@@ -42,22 +42,9 @@ make_ytdlp() {
     cat >"${path}" <<EOF_YTDLP
 #!/usr/bin/env bash
 set -euo pipefail
-operation=''
-seen_ignore_config=false
-seen_no_plugin_dirs=false
-seen_no_update=false
-for argument in "\$@"; do
-    case \${argument} in
-    --ignore-config) seen_ignore_config=true ;;
-    --no-plugin-dirs) seen_no_plugin_dirs=true ;;
-    --no-update) seen_no_update=true ;;
-    --version | --help | --list-impersonate-targets) operation=\${argument} ;;
-    *) exit 64 ;;
-    esac
-done
-[[ \${seen_ignore_config} == true && \${seen_no_plugin_dirs} == true &&
-    \${seen_no_update} == true && \${YTDLP_NO_PLUGINS:-} == 1 ]] || exit 68
-case \${operation} in
+[[ \$# == 4 && \$1 == --ignore-config && \$2 == --no-plugin-dirs &&
+    \$3 == --no-update && \${YTDLP_NO_PLUGINS:-} == 1 ]] || exit 68
+case \$4 in
 --version)
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--version' >>"\${MOCK_RUNTIME_PROBE_LOG}"
@@ -117,7 +104,15 @@ case \${operation} in
 --list-impersonate-targets)
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'yt-dlp:--list-impersonate-targets' >>"\${MOCK_RUNTIME_PROBE_LOG}"
-    printf '%s\\n' 'Chrome-140 Linux curl_cffi'
+    targets="\${MOCK_RUNTIME_SOURCE-Chrome-140 Linux curl_cffi}"
+    if [[ -n \${MOCK_RUNTIME_PROBE_LOG:-} && -v MOCK_RUNTIME_SOURCE ]]; then
+        printf '%s\\n' "\${targets}" >>"\${MOCK_RUNTIME_PROBE_LOG}.targets"
+    fi
+    if [[ \${targets} == 'WARNING missing curl_cffi' ]]; then
+        printf '%s\\n' "\${targets}" >&2
+    else
+        printf '%s\\n' "\${targets}"
+    fi
     ;;
 *)
     exit 64
@@ -136,6 +131,7 @@ make_deno() {
 set -euo pipefail
 case \${1:-} in
 --version)
+    [[ \$# == 1 ]] || exit 68
     [[ -z \${MOCK_RUNTIME_PROBE_LOG:-} ]] \
         || printf '%s\n' 'deno:--version' >>"\${MOCK_RUNTIME_PROBE_LOG}"
     printf '%s\\n' 'deno ${version} (stable, release, x86_64-unknown-linux-gnu)'
@@ -208,7 +204,7 @@ EOF_CURL
     ln -s -- '2.8.0' "${deno_root}/previous"
 
     runtime_env=(
-        env
+        env -u MOCK_RUNTIME_SOURCE
         HOME="${HOME_DIR}"
         XDG_DATA_HOME="${DATA_HOME}"
         PATH="${MOCK_BIN}:${PATH}"
@@ -590,6 +586,106 @@ assert_runtime_attestation() {
     esac
 }
 
+test_runtime_admission() {
+    local no_chmod="${TEST_ROOT}/no-chmod" no_timeout="${TEST_ROOT}/no-timeout"
+    local empty_home="${TEST_ROOT}/admission-home"
+    local refused="${TEST_ROOT}/refused.stdout" diagnostic="${TEST_ROOT}/admission.stderr"
+    local attestation="${TEST_ROOT}/admission.stdout"
+    local required='Error: verified managed yt-dlp and Deno runtimes are required but are missing or invalid.'
+    local unavailable='Error: yt-dlp runtime validation failed: no usable curl_cffi impersonation target.'
+    local targets="${PROBE_LOG}.targets"
+    local probes=$'yt-dlp:--version\nyt-dlp:--help\nyt-dlp:--list-impersonate-targets'
+    local command_name command_path row quiet status=0
+    local -a isolated=(
+        env -i
+        TMPDIR="${TEST_ROOT}"
+        MOCK_CURL_LOG="${CURL_LOG}"
+        MOCK_LOCK_LEAK_MARKER="${LOCK_LEAK_MARKER}"
+        MOCK_RUNTIME_PROBE_LOG="${PROBE_LOG}"
+    )
+
+    # Restrict only the manager's PATH. The test driver still uses timeout
+    # to bound the independent path lookup under a held lock.
+    mkdir -- "${no_chmod}" "${no_timeout}" "${empty_home}"
+    for command_name in \
+        bash chmod cmp curl flock gpg gpgconf grep head install ln mkdir mktemp mv readlink realpath rm \
+        python3 rpm sha256sum stat timeout uname unzip; do
+        if [[ ${command_name} == curl ]]; then
+            command_path="${MOCK_BIN}/curl"
+        else
+            command_path=$(type -P "${command_name}") || test_error "Cannot resolve ${command_name}."
+        fi
+        [[ ${command_path} == /* && -f ${command_path} && -x ${command_path} ]] \
+            || test_error "Invalid command fixture for ${command_name}."
+        if [[ ${command_name} != chmod ]]; then
+            ln -s -- "${command_path}" "${no_chmod}/${command_name}"
+        fi
+        if [[ ${command_name} != timeout ]]; then
+            ln -s -- "${command_path}" "${no_timeout}/${command_name}"
+        fi
+    done
+    : >"${CURL_LOG}"
+    : >"${PROBE_LOG}"
+    : >"${refused}"
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${PROBE_LOG}" "${refused}")
+    "${isolated[@]}" PATH="${no_chmod}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+    assert_equals 127 "${status}" 'missing chmod must fail before storage setup'
+    assert_mock_receipt "${diagnostic}" 'Error: required runtime-manager command is absent: chmod' \
+        'missing chmod diagnostic'
+    [[ ! -e ${empty_home}/data && ! -L ${empty_home}/data &&
+        ! -e ${empty_home}/.local && ! -L ${empty_home}/.local ]] \
+        || fail 'missing chmod allowed runtime storage or registry creation'
+
+    status=0
+    "${isolated[@]}" PATH="${no_timeout}" HOME="${empty_home}" XDG_DATA_HOME="${empty_home}/data" \
+        "${RUNTIME_MANAGER}" require >>"${refused}" 2>"${diagnostic}" || status=$?
+    assert_equals 69 "${status}" 'require without timeout reaches the empty runtime store'
+    assert_mock_receipt "${diagnostic}" "${required}" 'empty runtime store diagnostic'
+    [[ -d ${empty_home}/data/yt-dlp-aria2-downloader/runtime ]] \
+        || fail 'require without timeout did not initialize runtime storage'
+    assert_mock_logs_stayed_empty "${quiet}" 'unexpected network, probe or stdout before runtime discovery' \
+        "${CURL_LOG}" "${PROBE_LOG}" "${refused}"
+
+    # A usable row can follow an unavailable target in a padded table.
+    # Require the complete attestation and every supervised probe without timeout.
+    quiet=$(capture_empty_mock_logs "${CURL_LOG}" "${refused}")
+    : >"${targets}"
+    row=$'Client  OS  Source\nChrome-140 Linux curl_cffi (unavailable)\n  Safari-18.0\tMacos-15  curl_cffi\t'
+    "${isolated[@]}" PATH="${no_timeout}" HOME="${HOME_DIR}" XDG_DATA_HOME="${DATA_HOME}" \
+        MOCK_RUNTIME_SOURCE="${row}" "${RUNTIME_MANAGER}" prepare require >"${attestation}" 2>"${diagnostic}" \
+        || fail 'usable impersonation target rejected without timeout'
+    [[ -f ${diagnostic} && ! -s ${diagnostic} ]] || fail 'unexpected usable target diagnostic'
+    assert_runtime_attestation "${attestation}" 'mixed impersonation targets'
+    assert_mock_receipt "${targets}" "${row}" 'mixed target table emitted by the selected mock'
+    assert_mock_receipt "${PROBE_LOG}" "${probes}"$'\ndeno:--version' 'successful runtime probe order'
+
+    for row in \
+        'WARNING: missing curl_cffi' \
+        'WARNING missing curl_cffi' \
+        'Chrome-140 Linux: curl_cffi' \
+        'Chrome-140 Linux other_curl_cffi' \
+        'Chrome-140 Linux curl_cffi_other' \
+        'Chrome-140 Linux curl_cffi>=0.11' \
+        'Chrome-140 Linux curl_cffi (unavailable)' \
+        'Chrome-140 Linux curl_cffi (not available)' \
+        'Chrome-140 Linux curl_cffi>=0.11 (unavailable)' \
+        'Chrome-140 Linux curl_cffi extra'; do
+        : >"${PROBE_LOG}"
+        : >"${targets}"
+        status=0
+        "${runtime_env[@]}" MOCK_RUNTIME_SOURCE="${row}" "${RUNTIME_MANAGER}" prepare require \
+            >>"${refused}" 2>"${diagnostic}" || status=$?
+        assert_equals 69 "${status}" "reject invalid impersonation target: ${row}"
+        assert_mock_receipt "${targets}" "${row}" "selected impersonation target for ${row}"
+        assert_mock_receipt "${diagnostic}" "${unavailable}"$'\n'"${row}"$'\n'"${required}" \
+            "target validation diagnostic for ${row}"
+        assert_mock_receipt "${PROBE_LOG}" "${probes}" "rejection before Deno for ${row}"
+    done
+    assert_mock_logs_stayed_empty "${quiet}" 'network request or stdout on target refusal' \
+        "${CURL_LOG}" "${refused}"
+}
+
 test_runtime_paths_and_locking() {
     local attested_version=''
     local curl_reference=''
@@ -795,6 +891,7 @@ main() {
     prepare_runtime_manager_fixture
     test_runtime_registry_path_safety
     test_runtime_signal_cleanup
+    test_runtime_admission
     test_runtime_paths_and_locking
     test_runtime_offline_and_rollback
     test_runtime_bootstrap_and_architecture

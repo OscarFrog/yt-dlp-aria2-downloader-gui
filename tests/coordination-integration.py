@@ -1540,12 +1540,14 @@ exit 19
         actor = source.removesuffix('main "$@"\n') + r'''
 YTDLP_ROOT=/mock/yt
 YTDLP_ASSET=yt-dlp_linux
-YTDLP_CHANNEL=stable
+YTDLP_CHANNEL=${4:-stable}
 DENO_ROOT=/mock/deno
 RUNTIME_VALIDATE_TIMEOUT_SECONDS=5
+observed_version=${5:-2026.11.23}
 require_runtime() {
-    VALIDATED_YTDLP_VERSION=2026.11.23
-    VALIDATED_YTDLP_PATH=/mock/yt/2026.11.23/yt-dlp_linux
+    is_valid_ytdlp_version "${observed_version}" || exit 81
+    VALIDATED_YTDLP_VERSION=${observed_version}
+    VALIDATED_YTDLP_PATH=/mock/yt/${observed_version}/yt-dlp_linux
     VALIDATED_DENO_VERSION=2.9.5
     VALIDATED_DENO_PATH=/mock/deno/2.9.5/deno
 }
@@ -1584,6 +1586,13 @@ esac
                     self.assertEqual(result.stderr, f'injected {fault}\n'.encode('ascii') if fault else b'')
                     self.assertEqual(result.returncode, producer or (74 if fault else 0))
                     self.assertEqual(result.stdout, b''.join(records[:fault - 1] if fault else records))
+        for policy in ('stable', 'nightly'):
+            for version, channel in (('2026.11.23', 'stable'), ('2026.11.23.215500', 'nightly')):
+                with self.subTest(policy=policy, installed=version):
+                    result = subprocess.run(['bash', '-c', actor, 'actor', 'versions', '0', '0', policy, version],
+                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stderr), (0, b''))
+                    self.assertEqual(result.stdout, f'yt-dlp {version} ({channel})\nDeno 2.9.5\n'.encode('ascii'))
 
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
