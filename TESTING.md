@@ -3416,9 +3416,15 @@ headers before fetching, including an upper-case scheme. A different query
 still requires its own request. Exercise both orders of unknown and known
 keys for one request, including repeated DASH representations. Keep separate
 representations, quarantine conflicting primary languages and reject an
-excluded alias in either order. Reject private v5 through v7 catalogues and replays.
+excluded alias in either order. Reject private v5 through v8 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
+Replace the last selected private audio or subtitle entry with null. Require
+a controlled refusal before any fetch or output. On replay, remove or change
+the delivered HLS protocol across the selected tables and recompute the plan
+digest. Require refusal even if the recorded original is changed too.
+Also change only the private catalogue protocol before selection and verify
+that no subtitle fetch occurs. Exercise both HLS protocol spellings.
 Unknown or contradictory subtitle languages are retained
 in private quarantine, never selected or fetched. Consistent distinct resources
 remain available, with selected alias content compared after confirmation.

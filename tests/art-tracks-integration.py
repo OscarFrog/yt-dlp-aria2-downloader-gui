@@ -869,7 +869,7 @@ class CatalogueTests(unittest.TestCase):
         selected, expected, _options = self.apply(catalogue, selection)
         for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
                          "track-local-accessibility-v5", "track-local-accessibility-v6",
-                         "track-local-accessibility-v7"):
+                         "track-local-accessibility-v7", "track-local-accessibility-v8"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1367,6 +1367,75 @@ class CatalogueTests(unittest.TestCase):
         self.assertNotIn("https:", result.stdout + result.stderr)
         self.assertNotIn("verification pending", result.stdout)
 
+    def test_apply_refuses_malformed_private_tracks_before_fetch(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        for kind in ("audio", "subtitles"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+                self.fetch.calls.clear()
+                root = Path(work)
+                changed = copy.deepcopy(catalogue)
+                changed["_private"][kind][selection[kind][-1]] = None
+                for key, document in (("plan", self.plan), ("catalogue", changed), ("selection", selection)):
+                    ARTE.write_json(root / key, document)
+                argv = ["private-art-tracks.py", "apply"]
+                for key in ("plan", "catalogue", "selection", "output", "expectation", "options"):
+                    argv.extend(["--" + key, str(root / key)])
+                diagnostic = io.StringIO()
+                previous = os.umask(0o077)
+                try:
+                    with mock.patch.object(ARTE, "Fetcher", return_value=self.fetch), mock.patch.object(sys, "argv", argv), \
+                            contextlib.redirect_stderr(diagnostic), contextlib.redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(ARTE.main(), 65)
+                finally:
+                    os.umask(previous)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(diagnostic.getvalue(), "[TRACK_SELECTION] Selected private track is invalid\n")
+                self.assertEqual(self.fetch.calls, [])
+                self.assertEqual({p.name for p in root.iterdir()}, {"plan", "catalogue", "selection"})
+
+    def test_apply_binds_the_subtitle_protocol_before_fetch(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+        for protocol in (None, "https", "m3u8"):
+            with self.subTest(protocol=protocol):
+                self.fetch.calls.clear()
+                changed = copy.deepcopy(catalogue)
+                source = changed["_private"]["subtitles"]["fr"]["source"]
+                self.assertEqual(source.pop("protocol"), "m3u8_native")
+                if protocol is not None:
+                    source["protocol"] = protocol
+                with self.assertRaisesRegex(ARTE.ArteError, "^Selected source is excluded or changed;"):
+                    self.apply(changed, selection)
+                self.assertEqual(self.fetch.calls, [])
+
+    def test_resume_binds_the_delivered_subtitle_protocol(self):
+        catalogue = self.catalogue()
+        selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
+        plan, expected, _ = self.apply(catalogue, selection)
+        ARTE.validate_plan_provenance(plan, expected)
+        self.assertEqual(plan["requested_subtitles"]["fr"]["protocol"], "m3u8_native")
+        for protocol, original, error in (
+                (None, False, "Subtitle transfer protocol changed"),
+                ("https", False, "Subtitle transfer protocol changed"),
+                (None, True, "Requested track provenance changed"),
+                ("https", True, "Requested track provenance changed"),
+                ("m3u8", True, "Requested track provenance changed")):
+            with self.subTest(protocol=protocol, original=original):
+                checkpoint = json.loads(json.dumps(plan))
+                source = checkpoint["requested_subtitles"]["fr"]
+                if protocol is None:
+                    del source["protocol"]
+                else:
+                    source["protocol"] = protocol
+                checkpoint["requested_downloads"][0]["requested_subtitles"]["fr"] = copy.deepcopy(source)
+                checkpoint["subtitles"]["fr"] = [copy.deepcopy(source)]
+                if original:
+                    checkpoint["_arte_sources"]["subtitles"][0]["source"] = copy.deepcopy(source)
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(checkpoint))
+                with self.assertRaisesRegex(ARTE.ArteError, f"^{error}$"):
+                    ARTE.validate_plan_provenance(checkpoint, updated)
+
     def test_invalid_expected_track_records_return_a_controlled_refusal(self):
         catalogue = self.catalogue()
         plan, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -1701,7 +1770,8 @@ class CatalogueTests(unittest.TestCase):
         replay["formats"] = [{k: v for k, v in replay.items() if k not in ("formats", "requested_downloads")}]
         ARTE.check_audio_replay(selected, replay)
         for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5",
-                         "track-local-accessibility-v6", "track-local-accessibility-v7"):
+                         "track-local-accessibility-v6", "track-local-accessibility-v7",
+                         "track-local-accessibility-v8"):
             with self.subTest(previous=previous):
                 outdated, old_replay = copy.deepcopy((selected, replay))
                 # Both views agree. Only the admission policy is obsolete.

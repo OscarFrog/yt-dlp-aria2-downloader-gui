@@ -1291,6 +1291,12 @@ encryption, initialization maps, byte ranges and gaps before relying on
 the segment list. Malformed quotes in master `#EXT-X-MEDIA` attributes
 fail discovery. Replay checks the saved proof format, agreement and plan
 provenance without fetching the remote bytes again.
+Each selected private entry must be an object before any subtitle fetch.
+The private source identity binds the exact transfer protocol from discovery
+through playlist freezing and replay. A missing protocol remains valid for
+direct subtitles. The handed-off protocol must agree with the frozen source,
+including when a checkpoint has a consistent plan digest. Older private
+catalogues and plans require a fresh analysis and selection.
 Entries whose language remains unknown or contradictory are retained
 in private quarantine with a bounded diagnostic, outside every selectable
 inventory. They are never automatic fallbacks or payload requests. Distinct

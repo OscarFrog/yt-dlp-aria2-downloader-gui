@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v8"
+CATALOGUE_POLICY = "track-local-accessibility-v9"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -678,7 +678,8 @@ def source_identity(source: dict, evidence: dict) -> str:
     if not isinstance(source, dict) or not isinstance(evidence, dict):
         raise ArteError("Source identity metadata is invalid")
     return canonical_digest({"url": source_url(source.get("url")), "headers": headers(source.get("http_headers")),
-                             "format_id": source.get("format_id"), "evidence": evidence,
+                             "protocol": source.get("protocol"), "format_id": source.get("format_id"),
+                             "evidence": evidence,
                              "hls_manifest": canonical_digest(source["hls_media_playlist_data"]) if source.get("hls_media_playlist_data") else None})
 
 
@@ -1329,8 +1330,11 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     requested_selection = copy.deepcopy(selection)
     private = copy.deepcopy(private)
     for kind in ("audio", "subtitles"):
+        entries = private.get(kind)
         for key in selection[kind]:
-            entry = private[kind][key]
+            entry = entries.get(key) if isinstance(entries, dict) else None
+            if not isinstance(entry, dict):
+                raise ArteError("Selected private track is invalid")
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
             role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
@@ -1552,6 +1556,9 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             if (not isinstance(source, dict)
                     or accessibility_role(own_evidence(source), "audio" if kind == "audio" else "subtitle")):
                 raise ArteError("An accessibility track is forbidden by engine policy")
+            # The subtitle reader uses the protocol to choose fragment or direct validation.
+            if kind == "subtitles" and source.get("protocol") != entry["source"].get("protocol"):
+                raise ArteError("Subtitle transfer protocol changed")
             if source_identity(source, entry["evidence"]) != target.get("source_identity"):
                 raise ArteError("Requested track provenance changed")
 
