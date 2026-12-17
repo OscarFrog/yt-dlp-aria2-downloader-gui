@@ -2464,6 +2464,8 @@ The automated suite checks, among other things:
 - standardized Bash headers on every canonical shell script, including the canonical interpreter line, an SPDX MIT tag, project name, repository-relative file name and purpose;
 - argument validation, terminal `--`, and exactly one URL per run;
 - preservation of URLs containing shell metacharacters;
+- a failed runtime attestation allocation must preserve a named bystander
+  and stop before managed preparation, even when the allocator emits a path;
 - private request admission with and without a final newline, name replacement
   after descriptor admission, a witnessed read failure after a usable prefix
   and refusal of missing Python, short input, a lost record terminator or an

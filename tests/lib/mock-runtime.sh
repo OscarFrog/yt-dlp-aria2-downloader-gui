@@ -26,6 +26,7 @@ test_mock_managed_runtime_attestation() {
     local variant reference
     local root="${MANAGED_ENGINE_UNDER_TEST%/*}/runtime=été test"
     local reply="${MOCK_RUNTIME_MANAGER_LOG}.reply" sent="${MOCK_RUNTIME_MANAGER_LOG}.sent"
+    local proof neighbor held status=0
     local -a runtime_manager_arguments=()
 
     # A managed launch consumes one runtime-manager attestation and must not
@@ -110,6 +111,44 @@ test_mock_managed_runtime_attestation() {
         assert_mock_logs_stayed_empty "${reference}" "invalid attestation reached yt-dlp: ${variant}" \
             "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
     done
+
+    # A failed allocator can print the name of an existing, plausible capture.
+    # Keep it empty and single-linked so metadata alone cannot detect failure.
+    proof=$(mktemp -d --tmpdir="${TEST_ROOT}" 'attestation-refusal.XXXXXXXX') \
+        || test_error 'Cannot prepare the attestation allocator fixture.'
+    mkdir -m 700 -- "${proof}/yt-dlp-aria2-downloader-${EUID}"
+    neighbor=$(mktemp --tmpdir="${proof}/yt-dlp-aria2-downloader-${EUID}" '.runtime-attestation.XXXXXXXX') \
+        || test_error 'Cannot prepare the neighboring attestation.'
+    exec {held}<"${neighbor}" || test_error 'Cannot retain the neighboring attestation.'
+    cat >"${proof}/mktemp" <<'EOF_ATTESTATION_FAILURE'
+#!/usr/bin/env bash
+set -euo pipefail
+candidate=${MOCK_ATTESTATION_NEIGHBOR:?}
+[[ $# == 2 && $1 == "--tmpdir=${candidate%/*}" && $2 == .runtime-attestation.XXXXXXXX ]] || exit 91
+printf '%s\n' "${candidate}"
+printf '%s\n' "${candidate}" >>"${XDG_RUNTIME_DIR:?}/injected"
+exit 17
+EOF_ATTESTATION_FAILURE
+    chmod 700 -- "${proof}/mktemp"
+    : >"${proof}/manager"
+    : >"${proof}/stdout"
+    reference=$(capture_empty_mock_logs "${proof}/manager" "${proof}/stdout") || exit "$?"
+    env -u YTDLP_ARIA2_SKIP_RUNTIME_UPDATE YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0 \
+        PATH="${proof}:${PATH}" XDG_RUNTIME_DIR="${proof}" \
+        MOCK_RUNTIME_MANAGER_LOG="${proof}/manager" MOCK_ATTESTATION_NEIGHBOR="${neighbor}" \
+        "${MANAGED_ENGINE_UNDER_TEST}" --output-dir "${OUTPUT_DIR}" \
+        -- 'https://example.com/watch?v=managed-allocation' {held}<&- \
+        >"${proof}/stdout" 2>"${proof}/stderr" || status=$?
+    assert_mock_receipt "${proof}/injected" "${neighbor}" 'failed attestation allocation'
+    assert_equals 70 "${status}" 'attestation allocation refusal'
+    assert_mock_receipt "${proof}/stderr" 'Error: unable to create the private runtime attestation file.' \
+        'attestation allocation diagnostic'
+    assert_mock_logs_stayed_empty "${reference}" 'Failed allocation reached the manager or emitted stdout.' \
+        "${proof}/manager" "${proof}/stdout"
+    [[ -f ${neighbor} && ! -L ${neighbor} && ${neighbor} -ef /proc/self/fd/${held} && ! -s ${neighbor} ]] \
+        || fail 'The failed allocation removed, replaced or wrote the neighboring attestation.'
+    exec {held}<&- || test_error 'Cannot close the neighboring attestation.'
+    assert_path_mode "${neighbor}" 600 'neighboring attestation permissions'
 }
 
 test_mock_runtime_version_formats() {

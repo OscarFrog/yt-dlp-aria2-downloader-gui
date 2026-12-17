@@ -3461,6 +3461,7 @@ initialize_runtime_dependencies() {
     local script_dir
     local runtime_manager
     local runtime_action
+    local pending_attestation='' attestation_attributes=''
     local runtime_status=0
 
     # shellcheck disable=SC2310 # Both managed and external runtimes require this platform.
@@ -3540,16 +3541,23 @@ initialize_runtime_dependencies() {
             error 'unable to resolve the runtime-attestation directory.'
             exit 73
         fi
-        RUNTIME_ATTESTATION_TMP=$(mktemp \
+        # Failed allocation can still print a path. Keep it out of both
+        # the runtime redirection and EXIT cleanup until ownership is clear.
+        begin_signal_registration
+        if ! pending_attestation=$(mktemp \
             --tmpdir="${OUTPUT_LOCK_ROOT}" \
-            '.runtime-attestation.XXXXXXXX') || {
+            '.runtime-attestation.XXXXXXXX') \
+            || [[ ${pending_attestation%/*} != "${OUTPUT_LOCK_ROOT}" ||
+                ${pending_attestation##*/} != .runtime-attestation.???????? ||
+                -L ${pending_attestation} || ! -f ${pending_attestation} ]] \
+            || ! attestation_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_attestation}" 2>/dev/null) \
+            || [[ ${attestation_attributes} != "${EUID}:600:1:0" ]]; then
+            finish_signal_registration
             error 'unable to create the private runtime attestation file.'
             exit 70
-        }
-        if ! chmod 600 -- "${RUNTIME_ATTESTATION_TMP}"; then
-            error 'unable to secure the private runtime attestation file.'
-            exit 70
         fi
+        RUNTIME_ATTESTATION_TMP=${pending_attestation}
+        finish_signal_registration
         run_supervised_command \
             "${runtime_manager}" prepare "${runtime_action}" \
             >"${RUNTIME_ATTESTATION_TMP}"

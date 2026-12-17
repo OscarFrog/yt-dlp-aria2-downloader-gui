@@ -341,7 +341,10 @@ to the current single native-audio profile.
 2. Ask `runtime-manager.sh prepare update` for an attested yt-dlp/Deno pair, or
    `prepare require` when automatic managed-runtime updates are disabled. This
    command is supervised as a signal-aware child and writes its output through
-   a private mode-`0600` capture file.
+   a private mode-`0600` capture file. Only a successful allocation in the
+   selected private directory, with an empty, single-link file owned by the
+   caller at that mode, registers the path for writing and cleanup. Defer
+   cancellation until this registration decision is complete.
 3. Validate the yt-dlp, Deno, aria2c, and `setsid` versions or capabilities used
    by the current option contract, and require FFmpeg, FFprobe, and the other
    host commands used later in the pipeline. At an equal numeric triplet,
