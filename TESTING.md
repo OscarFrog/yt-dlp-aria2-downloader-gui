@@ -2687,7 +2687,10 @@ The automated suite checks, among other things:
   to claim shutdown (both bounded waits return 1, with matching intermediate
   and final receipts), preservation of private state and the inherited lock,
   no signal attempt through Bash or either pidfd helper, and cleanup after the
-  descendant actually exits. An unresolved shutdown must also reject the next
+  descendant actually exits. The ordinary signals group, including FULL, uses
+  real delays throughout. The stress group checks the same retry sequence
+  with the [pipe-held descendant](#stress-validation).
+  An unresolved shutdown must also reject the next
   command with status 125 and the specific tracking refusal. The cleanup
   fixture compares the complete active files and ownership marker byte for
   byte. A dangling symlink does not establish removal;
@@ -5131,8 +5134,16 @@ local deadline clock once non-consuming pidfd observations show that the
 intended child alone survives. They check the injection, deadline check,
 terminal `EBUSY`, independent rescue and cleanup. They exercise an expired
 deadline without measuring the physical grace period. Real signals, kernel
-observations and the owner's final collection still run. Other cases and the
-application retain their real clocks and deadlines.
+observations and the owner's final collection still run.
+
+In the three lost-leader cases, only the controller can release the descendant
+by pipe after checking the live process, retained files and destination lock.
+Only in `stress-signals`, after collecting the leader and before release,
+the fixture records the engine's 100 ms wait requests without sleeping.
+It checks the two initial polls, both 30 + 20 shutdown budgets (direct and
+EXIT) and the persistent force state. A missing or extra pause fails the case.
+All process scans, refusal checks, lock attempts, release and final reaping
+remain real. The application and other cases keep their clocks and deadlines.
 
 The FULL and every stress iteration use the same diagnostic policy in
 `ProcessTests`. Observations of real fixture consumers use

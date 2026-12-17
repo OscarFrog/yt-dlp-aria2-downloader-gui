@@ -15,7 +15,7 @@ write_mock_signal_functions() {
 # Caller-owned globals: declare names without assigning values or changing
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
-    TEST_ROOT PROJECT_DIR OUTPUT_DIR \
+    TEST_ROOT PROJECT_DIR OUTPUT_DIR MOCK_GROUP \
     MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     ASSERT_OUTPUT REAL_SETSID CLI_SIGNAL_REGISTRATION_UNDER_TEST \
     MOCK_RUNTIME_MANAGER_LOG MANAGED_ENGINE_UNDER_TEST RUNTIME_DIR \
@@ -761,7 +761,7 @@ EOF_RECORD_REGISTRATION_HARNESS
 test_mock_signal_cli_lost_group_leader() {
     # A vanished leader revokes signaling authority, not evidence that a live
     # descendant still owns the private files and inherited destination lock.
-    python3 -I - "${PROJECT_DIR}" "${TEST_ROOT}" "${REAL_SETSID}" <<'PY_LOST_GROUP_LEADER'
+    python3 -I - "${PROJECT_DIR}" "${TEST_ROOT}" "${REAL_SETSID}" "${MOCK_GROUP}" <<'PY_LOST_GROUP_LEADER'
 import ctypes
 import errno
 import fcntl
@@ -774,7 +774,7 @@ import time
 from unittest import mock
 
 project, root = map(Path, sys.argv[1:3])
-real_setsid = sys.argv[3]
+real_setsid, group = sys.argv[3:5]
 requested_signal = None
 
 def remember_signal(number, _frame):
@@ -914,6 +914,20 @@ escalate_owned_process() { reject_signal_attempt escalate_owned_process "$@"; }
 if [[ ${fixture_mode} == signal ]]; then
     signal_download_worker TERM
 fi
+
+# Only the parent can release the live descendant. In stress runs, record
+# each requested pause in the caller's retry budget, including EXIT cleanup.
+# Startup, real process discovery and post-release waits keep their clocks.
+if [[ ${10} == stress-signals ]]; then
+    sleep() {
+        if [[ ${FUNCNAME[1]} == wait_for_download_exit && $# == 1 && $1 == 0.1 ]]; then
+            printf '%s %s %s\n' "${BASH_SUBSHELL}" "${attempts}" "${DOWNLOAD_FORCE_STOP}" \
+                >>"${fixture_root}/pauses" || exit 70
+        else
+            command sleep "$@"
+        fi
+    }
+fi
 wait_status=0
 wait_for_download_exit 2 || wait_status=$?
 printf '%s\n' "${wait_status}" >"${fixture_root}/wait-observed"
@@ -925,6 +939,9 @@ run_supervised_command bash -c 'printf started >"$1"' bash \
 replacement_status=${DOWNLOAD_STATUS}
 cleanup_status=0
 (trap cleanup EXIT; exit 7) || cleanup_status=$?
+if [[ ${10} == stress-signals ]]; then
+    unset -f sleep
+fi
 printf '%s %s %s %s\n' "${wait_status}" "${stop_status}" \
     "${cleanup_status}" "${replacement_status}" >"${fixture_root}/observed"
 IFS= read -r -u "${observation_release}" _ || true
@@ -979,7 +996,7 @@ for mode in ("wait", "signal", "unadopted"):
     try:
         process = subprocess.Popen(
             ["bash", str(wrapper), str(source_copy), str(case_root),
-             *map(str, reads), mode, real_setsid, sys.executable, str(child_program)],
+             *map(str, reads), mode, real_setsid, sys.executable, str(child_program), group],
             pass_fds=tuple(reads), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         for descriptor in reads:
@@ -1006,6 +1023,13 @@ for mode in ("wait", "signal", "unadopted"):
         assert first_wait == wait_status == 1, (mode, "expected wait refusal", first_wait, observed)
         assert first_stop == stop_status == 1, (mode, "expected stop refusal", first_stop, observed)
         assert cleanup_status == 7, "cleanup replaced the original failure status"
+        if group == "stress-signals":
+            # Force stays latched when EXIT repeats shutdown in a subshell.
+            expected = (b"0 2 false\n" * 2 + b"0 30 false\n" * 30 + b"0 20 true\n" * 20
+                        + b"1 30 true\n" * 30 + b"1 20 true\n" * 20)
+            assert (case_root / "pauses").read_bytes() == expected, (mode, "unexpected shutdown retry sequence")
+        else:
+            assert not os.path.lexists(case_root / "pauses"), "unexpected simulated wait outside stress"
         assert replacement_status == 125 and not os.path.lexists(case_root / "unexpected-command"), "a new command discarded unresolved group state"
         assert (case_root / "active.url").read_bytes() == b"active private state\n", "cleanup removed live private state"
         for filename in ("worker.pgid", "worker.ready"):
