@@ -358,6 +358,8 @@ to the current single native-audio profile.
    an explicit alpha, beta, pre, preview or rc suffix after a hyphen falls
    below the stable threshold regardless of ASCII case or build metadata.
    This also governs direct HTTPS eligibility for aria2 with GnuTLS.
+   Pass `--no-netrc=true` when advertised. Only a successful inspection with
+   no matching option permits omission. A failed search stops admission.
 4. Resolve and record the final destination identity, then acquire the stable
    same-user destination lock in shared mode for legacy compatibility. Fine
    filename-family reservations follow metadata planning. A shared media destination need not have private

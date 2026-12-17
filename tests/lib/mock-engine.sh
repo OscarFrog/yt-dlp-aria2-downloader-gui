@@ -276,6 +276,8 @@ test_mock_engine_audio_downloads() {
         'private aria2 staging directory argument'
     assert_array_contains_prefix aria2_arguments '--load-cookies=' \
         'private aria2 cookie-file argument'
+    assert_array_contains aria2_arguments '--no-netrc=true' \
+        'aria2 disables netrc when supported'
     assert_array_contains aria2_arguments '--summary-interval=1' \
         'machine-progress aria2 summary interval'
     assert_array_contains aria2_arguments '--max-concurrent-downloads=1' \
@@ -388,6 +390,8 @@ test_mock_engine_audio_downloads() {
         "${MOCK_ARIA2_ARG_LOG}" \
         aria_without_netrc_direct_arguments
 
+    assert_array_contains_prefix aria_without_netrc_direct_arguments '--input-file=' \
+        'aria2 ran without netrc support'
     for aria2_option in "${aria_without_netrc_direct_arguments[@]}"; do
         # The direct engine uses separate numeric short operands and inline file options.
         if builtin test "${aria2_option%%=*}" = '--no-netrc' \

@@ -2693,7 +2693,9 @@ The automated suite checks, among other things:
   for aria2 with GnuTLS, exercise mixed-case prereleases and build metadata
   alongside a distribution suffix and a word that only starts with `pre`;
 - aria2 help lines containing short-option aliases and builds that omit the
-  optional netrc capability;
+  optional netrc capability. Check the actual direct arguments with and
+  without support. Force a search failure after finding the option and
+  require the capability diagnostic before transfer;
 - the portable installer test waits for the stable launcher's marker when GIO is
   available. `GIO_LAUNCH_TIMEOUT` accepts 1 through 9223372036854775807 seconds in
   ASCII decimal without leading zeroes, with a default of 20 for an unset or
