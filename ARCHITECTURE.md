@@ -1539,6 +1539,12 @@ An omitted DTS or FFprobe's `N/A` represents an unavailable decode clock.
 Reject any other malformed DTS. Each retained single-stream input must
 report index zero before packet selection. Cleanup requires matching
 directory and file identities encoded as integer arrays.
+Each requested video or audio duration in seconds comes from the component
+first, then from the selected download. An absent download field inherits
+the plan value. An explicit null overrides it. Recheck that duration against
+both the retained source and the executed component before relying on the
+separate expectations. The native replay must also preserve the root and
+effective durations. Reanalyse old selections whose durations disagree.
 For audio without a requested duration, both the packet probe and the
 validator use the video duration as the requested length. They apply the
 existing tolerance to the longer of the measured and requested durations.

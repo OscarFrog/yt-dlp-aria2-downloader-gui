@@ -3428,6 +3428,9 @@ Excessive metadata nesting in either an expectation or a probe must yield
 a controlled media refusal. Check the original classifier exception internally
 and a single fixed diagnostic with status 65 and empty stdout at the CLI.
 Generic `transcribes-spoken-dialog` does not exclude a full translation.
+Check inherited, overridden and explicitly unknown download durations
+against component-specific seconds. Replaying a missing, Boolean or changed
+duration must fail for video and every audio, even when the plan is unchanged.
 Automatic-selection regressions cover identified French/foreign originals,
 single-language sources, unknown or ambiguous originals, deterministic fallback,
 missing complete French subtitles, and multiple audio defaults. Independent

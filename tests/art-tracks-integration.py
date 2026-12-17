@@ -2155,6 +2155,65 @@ select_arte_tracks
                 with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
                     ARTE.validate_plan_provenance(selected, altered)
 
+    def test_selected_durations_and_replay_use_the_same_source(self):
+        for label, delta, seconds in (("inherit", {}, 18), ("override", {"duration": 12}, 12),
+                                      ("unknown", {"duration": None}, None)):
+            with self.subTest(case=label):
+                plan, resources = raw_fixture()
+                plan["requested_downloads"][0].update(delta)
+                fetch = FakeFetch(resources)
+                catalogue = ARTE.build_catalogue(plan, fetch)
+                selected, expected, _ = ARTE.apply_selection(plan, catalogue, ARTE.choose(catalogue, "all"), fetch)
+                self.assertEqual(selected["duration"], seconds)
+                self.assertEqual(expected["video"]["duration"], seconds)
+                self.assertEqual([row["duration"] for row in expected["audio"]], [seconds] * 3)
+                ARTE.validate_plan_provenance(selected, expected)
+
+        # A true Boolean compares equal to a one-second float in Python.
+        self.plan["requested_downloads"][0]["requested_formats"][0]["duration"] = 1
+        for item in self.plan["formats"]:
+            if item.get("vcodec") == "none":
+                item["duration"] = 1
+        catalogue = self.catalogue()
+        selected, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        self.assertEqual(expected["video"]["duration"], 1)
+        self.assertEqual([row["duration"] for row in expected["audio"]], [1] * 3)
+        ARTE.validate_plan_provenance(selected, expected)
+        for index in range(4):
+            for change in ("missing", None, True, 2):
+                with self.subTest(index=index, change=change):
+                    altered = copy.deepcopy(expected)
+                    target = altered["video"] if index == 0 else altered["audio"][index - 1]
+                    if change == "missing":
+                        del target["duration"]
+                    else:
+                        target["duration"] = change
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Expected component duration changed;"):
+                        ARTE.validate_plan_provenance(selected, altered)
+
+        with self.subTest(case="unrepresentable seconds"):
+            oversized = copy.deepcopy(selected)
+            oversized["_arte_sources"]["video"]["source"]["duration"] = 10**400
+            updated = dict(expected, plan_digest=ARTE.canonical_digest(oversized))
+            with self.assertRaisesRegex(ARTE.ArteError, "^Component duration is outside the supported range$"):
+                ARTE.validate_plan_provenance(oversized, updated)
+
+        for origin in ("stored", "executed"):
+            for kind in ("audio", "video"):
+                with self.subTest(origin=origin, kind=kind):
+                    frozen = json.loads(json.dumps(selected))
+                    held = frozen["_arte_sources"]
+                    if origin == "stored":
+                        row = held["video"] if kind == "video" else held["audio"][-1]
+                        row["source"]["duration"] = 2
+                    else:
+                        for table in (frozen["formats"], frozen["requested_formats"],
+                                      frozen["requested_downloads"][0]["requested_formats"]):
+                            table[0 if kind == "video" else -1]["duration"] = 2
+                    updated = dict(expected, plan_digest=ARTE.canonical_digest(frozen))
+                    with self.assertRaisesRegex(ARTE.ArteError, "^Expected component duration changed;"):
+                        ARTE.validate_plan_provenance(frozen, updated)
+
     def test_final_provenance_is_bound_to_exact_plan(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -2229,6 +2288,15 @@ select_arte_tracks
         replay["formats"] = [{key: value for key, value in item.items() if key not in ("webpage_url", "original_url")}
                              for item in plan["requested_formats"]]
         ARTE.check_replay(plan, replay, expected)
+        for location in ("root", "download"):
+            with self.subTest(location=location):
+                changed = copy.deepcopy(replay)
+                # Keep the effective duration unchanged when testing the root alone.
+                changed["requested_downloads"][0]["duration"] = plan["duration"]
+                row = changed if location == "root" else changed["requested_downloads"][0]
+                row["duration"] = 2
+                with self.assertRaisesRegex(ARTE.ArteError, "^Native replay duration differs from the selected plan$"):
+                    ARTE.check_replay(plan, changed, expected)
         replay["formats"][1]["url"] = BASE + "forbidden-comfort-audio.m3u8"
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)

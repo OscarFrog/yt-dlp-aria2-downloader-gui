@@ -1278,9 +1278,25 @@ def validate_selection(catalogue: dict, selection: dict) -> None:
 
 
 def duration(value: object) -> float | None:
+    if type(value) is int and abs(value) > sys.float_info.max:
+        raise ArteError("Component duration is outside the supported range")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
         return float(value)
     return None
+
+
+def component_duration(component: dict, selected: dict) -> float | None:
+    """Use seconds from the component, then the effective download, including explicit null overrides."""
+    return duration(component.get("duration")) or duration(selected.get("duration"))
+
+
+def check_component_duration(target: dict, original: dict, executed: dict, selected: dict) -> None:
+    """Keep the independent validation file bound to both copies of the source."""
+    value = target.get("duration")
+    if ("duration" not in target or (value is not None and type(value) not in (int, float))
+            or value != component_duration(original, selected)
+            or value != component_duration(executed, selected)):
+        raise ArteError("Expected component duration changed; analyse and select again")
 
 
 def checked_role(entry: dict, kind: str) -> tuple[str, bool]:
@@ -1381,7 +1397,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
     expected_tracks: dict[str, list[dict[str, object]]] = {"audio": [], "subtitles": []}
     sources = {"video": {"source": video, "evidence": video_evidence}, **source_tracks, "subtitle_aliases": removed}
     expected = {"version": 1, "policy": POLICY, "video": {"format_id": video["format_id"], "source_identity": source_identity(video, video_evidence),
-                "duration": duration(video.get("duration")) or duration(plan.get("duration"))}, **expected_tracks,
+                "duration": component_duration(video, root)}, **expected_tracks,
                 "selection_digest": canonical_digest(selection), "requested_selection_digest": canonical_digest(requested_selection)}
     for kind in ("audio", "subtitles"):
         for key in selection[kind]:
@@ -1395,7 +1411,7 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
                       "source_identity": entry["source_identity"]}
             if kind == "audio":
                 target.update(format_id=source["format_id"], original=original,
-                              duration=duration(source.get("duration")) or duration(plan.get("duration")))
+                              duration=component_duration(source, root))
                 selected_formats.append(source)
             else:
                 target["forced"] = role == "forced"
@@ -1542,6 +1558,7 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             or source_identity(video_source["source"], video_source.get("evidence")) != video.get("source_identity")
             or source_identity(formats[0], video_source.get("evidence")) != video.get("source_identity")):
         raise ArteError("Video provenance changed")
+    check_component_duration(video, video_source["source"], formats[0], selected)
     subtitles = selected.get("requested_subtitles", {})
     catalogue_subtitles = selected.get("subtitles", {})
     if subtitles != plan.get("requested_subtitles") or catalogue_subtitles != plan.get("subtitles"):
@@ -1584,6 +1601,8 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
                     or source_identity(entry["source"], entry["evidence"]) != target.get("source_identity")
                     or source_identity(source, entry["evidence"]) != target.get("source_identity")):
                 raise ArteError("Requested track provenance changed")
+            if kind == "audio":
+                check_component_duration(target, entry["source"], source, selected)
 
 
 def check_replay(plan: dict, replay: dict, expected: dict) -> None:
@@ -1596,6 +1615,9 @@ def check_replay(plan: dict, replay: dict, expected: dict) -> None:
         raise ArteError("Native replay must not re-extract an unavailable source")
     clean_formats = [{key: value for key, value in item.items() if key not in forbidden}
                      for item in original.get("requested_formats", [])]
+    if (canonical_digest(replay.get("duration")) != canonical_digest(plan.get("duration"))
+            or canonical_digest(executed.get("duration")) != canonical_digest(original.get("duration"))):
+        raise ArteError("Native replay duration differs from the selected plan")
     if replay.get("requested_formats") != plan.get("requested_formats"):
         raise ArteError("Native replay components differ from the selected plan")
     if replay.get("formats") != clean_formats:
