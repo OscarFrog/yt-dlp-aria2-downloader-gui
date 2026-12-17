@@ -1931,7 +1931,9 @@ that tree:
   establish ownership under its effective UID before entering either action.
   Explicit single-home requests keep their diagnostics. Both modes
   reject the placeholder homes `/nonexistent` and `/var/empty` even with a
-  trailing slash. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
+  trailing slash. After validating HOME, single-home workers drop one final
+  slash before building child paths, as in account enumeration. Repeated
+  separators remain invalid. Cleanup rejects ASCII controls, UTF-8 C1 controls and the
   UTF-8 line and paragraph separators even alongside other non-UTF-8 bytes.
   The caller's locale does not affect the decision. Usage text, warnings and
   removal notices are best effort. A broken output pipe must preserve the

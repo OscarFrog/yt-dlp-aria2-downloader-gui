@@ -211,6 +211,23 @@ test_legacy_portable_launcher_migration() {
     assert_absent "${desktop_path}"
     write_portable_desktop \
         "${desktop_path}" "${data_home}" video-x-generic
+    assert_status_split 0 'migration with a trailing HOME separator' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}/"
+    assert_absent "${desktop_path}"
+    assert_equals "Removed obsolete launcher override: ${desktop_path}" \
+        "${ASSERT_STDOUT}" 'canonical migration announcement'
+    assert_equals '' "${ASSERT_STDERR}" 'no warning with a trailing separator'
+    ln -s -- "${home}" "${home}-alias"
+    write_portable_desktop \
+        "${desktop_path}" "${home}-alias/.local/share" video-x-generic
+    assert_status_split 0 'migration rejects a linked HOME with a trailing slash' \
+        bash "${HELPER}" --user-home-migrate-launcher "${home}-alias/"
+    assert_equals "Warning: refusing launcher migration through a symbolic-link HOME: ${home}-alias" \
+        "${ASSERT_STDERR}" 'migration checks the normalized HOME itself'
+    assert_equals '' "${ASSERT_STDOUT}" 'no migration through a linked HOME'
+    assert_present "${desktop_path}"
+    write_portable_desktop \
+        "${desktop_path}" "${data_home}" video-x-generic
     check_cleanup_broken_pipe stdout --user-home-migrate-launcher "${home}" 0
     assert_absent "${desktop_path}"
     assert_present "${launcher_dir}/launch"
@@ -489,6 +506,13 @@ test_valid_custom_xdg_cleanup() {
     [[ -f ${home}/yt-dlp-aria2-downloader-gui-NOTES.txt ]] \
         || fail 'similarly named unrelated file was removed unexpectedly'
 
+    mkdir -p -- "${app_root}/runtime/another-probe"
+    assert_status_split 0 'cleanup with a trailing HOME separator' \
+        bash "${HELPER}" --user-home "${home}/"
+    assert_absent "${app_root}/runtime"
+    assert_present "${app_root}/launch"
+    assert_present "${home}/yt-dlp-aria2-downloader-gui-NOTES.txt"
+
     # A direct user invocation can inherit options that the RPM worker clears.
     local icons="${default_data}/icons/hicolor/scalable/apps"
     local hidden="${default_data}/icons/hicolor/.cache/apps/yt-dlp-aria2-downloader-gui.svg"
@@ -710,6 +734,10 @@ PY_MARKER_CHANNELS
             "${ASSERT_STDERR}" 'invalid HOME diagnostic on stderr'
         assert_equals '' "${ASSERT_STDOUT}" 'no announcement for invalid HOME'
         check_cleanup_broken_pipe stderr "${mode}" relative 64
+        assert_status_split 64 'empty component refused before normalization' \
+            bash "${HELPER}" "${mode}" "${home}//"
+        assert_equals "Warning: refusing invalid HOME: ${home}//" "${ASSERT_STDERR}" \
+            'double separator must not be repaired'
     done
 
     # Even matching ownership records cannot authorize a root containing U+0085.

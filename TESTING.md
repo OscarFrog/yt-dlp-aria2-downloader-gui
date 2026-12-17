@@ -3311,7 +3311,10 @@ The automated suite checks, among other things:
   for a non-root HOME. Break each diagnostic pipe before launching the
   helper. Check that the warning cannot replace status 64 for an invalid
   HOME. Test both excluded home names with and without a trailing slash
-  through the predicate alone. Include a non-UTF-8 byte in both an allowed
+  through the predicate alone. Exercise cleanup and migration on owned homes
+  with one trailing slash. Require their normal effects and preserve unrelated
+  files. Reject double separators before normalization.
+  Include a non-UTF-8 byte in both an allowed
   name and one with a control character. Check both UTF-8 line separators.
   Under `C` and `C.UTF-8`, a root containing
   U+0085 must be preserved even with an otherwise valid sentinel. Verify

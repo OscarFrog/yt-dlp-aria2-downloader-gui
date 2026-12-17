@@ -827,9 +827,12 @@ dispatch_user_home() {
         fi
         exit 77
     fi
+    # Only strip a single trailing separator after validating the original HOME.
+    # Appending a child to the raw form would create a rejected empty component.
+    local home=${2%/}
     case $1 in
-        --user-home) cleanup_one_home "$2" ;;
-        --user-home-migrate-launcher) migrate_launcher_one_home "$2" ;;
+        --user-home) cleanup_one_home "${home}" ;;
+        --user-home-migrate-launcher) migrate_launcher_one_home "${home}" ;;
         *) return 2 ;;
     esac
 }
