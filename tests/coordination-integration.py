@@ -2887,6 +2887,7 @@ PRIVATE_ARIA2_HELPER="$COORDINATION_FIXTURE/helper-wrapper.py"
 OUTPUT_DIR=$PWD/output
 OUTPUT_LOCK_ROOT=$PWD/runtime
 RESULT_FILE=$PWD/alias/receipt
+if [[ $RECEIPT_MODE == internal ]]; then RESULT_FILE=''; fi
 URL=https://example.invalid/synthetic
 exec 3>&1
 stat() {
@@ -2900,6 +2901,20 @@ stat() {
 mktemp() {
     if [[ ${!#} == '.yt-dlp-result.XXXXXXXX' ]]; then
         printf 'allocate\n' >&3 || exit 81
+        case $RECEIPT_MODE in
+            empty) return 0 ;;
+            truncated) printf '%s' "$RESULT_FILE_PARENT/.yt-dlp-result.12345678"; return ;;
+            failed) printf '%s\n' "$RESULT_FILE_PARENT/.yt-dlp-result.12345678"; return 17 ;;
+        esac
+    elif [[ ${!#} == '.yt-dlp-path.XXXXXXXX' ]]; then
+        if [[ $RECEIPT_MODE == internal ]]; then
+            printf 'internal\n' >&3 || exit 83
+            printf 'keep' >"$PRIVATE_ARIA2_METADATA/neighbour" || exit 84
+            printf '%s\n' "$PRIVATE_ARIA2_METADATA/neighbour"
+            return 0
+        fi
+        printf 'unexpected fallback\n' >&3
+        return 82
     fi
     command mktemp "$@"
 }
@@ -2907,26 +2922,54 @@ trap cleanup EXIT
 prepare_private_work_files
 printf 'parent %s\nidentity %s\nlocale %s\n' "$RESULT_FILE_PARENT" "$RESULT_FILE_PARENT_IDENTITY" "$LC_ALL"
 '''
-        for suffix in ('', '\n', '\r', '\nother'):
-            with self.subTest(suffix=suffix):
-                parent = self.root / ('dossier été %' + suffix)
-                parent.mkdir(mode=0o700)
-                self.alias.unlink()
-                self.alias.symlink_to(parent)
-                result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=self.root,
-                                        env=dict(self.env, LC_ALL='C.UTF-8'),
-                                        capture_output=True, timeout=10)
+        cases = [('', mode) for mode in ('valid', 'empty', 'truncated', 'failed')]
+        cases.extend((suffix, 'valid') for suffix in ('\n', '\r', '\nother'))
+        for suffix, mode in cases:
+            with self.subTest(suffix=suffix, mode=mode), tempfile.TemporaryDirectory(dir=self.root) as work:
+                root = Path(work)
+                sibling = root / 'dossier été %'
+                for directory in (root / 'output', root / 'runtime', sibling):
+                    directory.mkdir(mode=0o700)
+                parent = root / ('dossier été %' + suffix)
+                if suffix:
+                    parent.mkdir(mode=0o700)
+                (root / 'alias').symlink_to(parent)
+                neighbour = parent / '.yt-dlp-result.12345678'
+                neighbour.write_bytes(b'untouched')
+                with neighbour.open('rb') as original:
+                    result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root,
+                                            env=dict(self.env, LC_ALL='C.UTF-8', RECEIPT_MODE=mode),
+                                            capture_output=True, timeout=10)
+                    self.assertTrue(neighbour.is_file())
+                    self.assertTrue(os.path.samestat(neighbour.lstat(), os.fstat(original.fileno())))
+                    self.assertEqual(neighbour.read_bytes(), b'untouched')
+                neighbour.unlink()
                 if suffix:
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (2, b'', b'Error: the result-file path must not contain line breaks.\n'))
+                elif mode != 'valid':
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (13, b'probe C\nallocate\n',
+                                      b'Error: unable to create the temporary result file.\n'))
                 else:
                     info = parent.stat()
                     identity = f'{info.st_dev}:{info.st_ino}'.encode('ascii')
                     expected = (b'probe C\nallocate\ndescriptor C\nparent ' + os.fsencode(parent)
                                 + b'\nidentity ' + identity + b'\nlocale C.UTF-8\n')
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
-                for directory in (self.output, self.root / 'runtime', parent, self.root / 'dossier été %'):
+                for directory in (root / 'output', root / 'runtime', parent, sibling):
                     self.assertEqual(list(directory.iterdir()), [], directory)
+
+        result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=self.root,
+                                env=dict(self.env, LC_ALL='C', RECEIPT_MODE='internal'),
+                                capture_output=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (13, b'internal\n', b'Error: unable to create the internal result-path file.\n'))
+        preserved = list((self.root / 'runtime').iterdir())
+        self.assertEqual(len(preserved), 1)
+        self.assertTrue((preserved[0] / 'neighbour').is_file())
+        self.assertEqual((preserved[0] / 'neighbour').read_bytes(), b'keep')
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_private_root_records_use_filesystem_bytes(self):
         # Verify the same root list at the consumer, before any lock is opened.

@@ -2928,6 +2928,11 @@ The automated suite checks, among other things:
   GUI and the engine before handing off to the destination lock.
   For `--result-file`, reject a resolved parent containing CR or LF before
   allocating the receipt. Keep a valid sibling present to detect redirection.
+  Reject empty and unterminated allocator replies and a failed producer
+  naming an existing neighbour. Verify its inode and bytes after EXIT.
+  Require status 13 before opening the receipt and
+  verify that no internal allocation is attempted. An unrecognized internal
+  reply must preserve the metadata directory and its unrelated contents.
   Fail the URL batch allocator after it prints a neighbour's path. Replace a
   registered batch before normal removal and before EXIT. Verify the original
   status, neighbour inode and bytes, and normal disposal of an owned batch.

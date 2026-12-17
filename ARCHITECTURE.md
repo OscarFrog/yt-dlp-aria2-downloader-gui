@@ -855,6 +855,13 @@ cannot interrupt the wait, checkpoint or cleanup, or replace the saved status.
 | `RESULT_FILE_TMP` / `INTERNAL_PATH_FILE_TMP` / `PATH_RECORD_TMP` | Exactly one first-choice temporary is allocated: beside the requested result record, or internally when none was requested. `PATH_RECORD_TMP` selects that same inode; its identity/FD bind yt-dlp reporting and validation | Finalization publishes the external record or removes the internal record; EXIT uses the common selected path, not three independent files |
 | `LOG_FILE` / `RETAINED_LOG_FILE` | GUI owns the private live log and separately published sanitized snapshot | Confirmed shutdown permits session cleanup; snapshot retention never removes a live producer's path |
 
+The result record, internal path record and remux share a bounded reader.
+Require a successful allocator and one complete LF-terminated name in the
+selected directory, with the expected prefix, eight alphanumerics and the
+matching suffix. A missing or malformed external reply fails with status 13
+before opening the record. It cannot select the internal path. An ambiguous
+internal allocation disables recursive metadata cleanup before signal replay.
+
 HLS recovery defers shutdown while registering the repaired source and
 while moving a verified remux into retention. EXIT needs the path and
 identity together to protect each file during workspace cleanup. If the

@@ -3859,21 +3859,22 @@ prepare_private_work_files() {
 
         # Defer signals until cleanup can identify the newly created inode.
         begin_signal_registration
+        # shellcheck disable=SC2310 # The reader rejects incomplete records explicitly.
         if ! RESULT_FILE_TMP=$(mktemp \
             --tmpdir="${result_parent}" \
-            '.yt-dlp-result.XXXXXXXX'); then
+            '.yt-dlp-result.XXXXXXXX' | read_media_temp_name "${result_parent}" result); then
             finish_signal_registration
             error 'unable to create the temporary result file.'
             exit 13
         fi
-    fi
-
-    if [[ -z ${RESULT_FILE_TMP} ]]; then
-        # Always retain the final yt-dlp path internally for FFprobe validation.
+    else
+        # Only a request without an external record uses the internal path.
         begin_signal_registration
+        # shellcheck disable=SC2310 # The reader rejects incomplete records explicitly.
         if ! INTERNAL_PATH_FILE_TMP=$(mktemp \
             --tmpdir="${PRIVATE_ARIA2_METADATA}" \
-            '.yt-dlp-path.XXXXXXXX'); then
+            '.yt-dlp-path.XXXXXXXX' | read_media_temp_name "${PRIVATE_ARIA2_METADATA}" path); then
+            PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=false
             finish_signal_registration
             error 'unable to create the internal result-path file.'
             exit 13
@@ -4965,9 +4966,15 @@ read_arte_remux_options() {
 
 # Validate the complete mktemp reply before command substitution can discard
 # NUL or trailing newlines. The caller also checks the producer via pipefail.
-read_hls_remux_name() {
+read_media_temp_name() {
     local LC_ALL=C
-    local parent=$1 record=''
+    local parent=$1 kind=$2 record='' suffix=''
+
+    case ${kind} in
+        result | path) ;;
+        remux) suffix='.mkv' ;;
+        *) return 1 ;;
+    esac
 
     if IFS= read -r -d '' -n 65536 record; then
         return 1
@@ -4975,9 +4982,9 @@ read_hls_remux_name() {
         return 1
     fi
     record=${record%$'\n'}
-    [[ ${record##*/} =~ ^[.]yt-dlp-remux[.]([A-Za-z0-9]{8})[.]mkv$ ]] || return 1
+    [[ ${record##*/} =~ [.]([A-Za-z0-9]{8})([.]mkv)?$ ]] || return 1
     # Keep both the directory and fixed name byte-exact under nocasematch.
-    test "${record}" = "${parent%/}/.yt-dlp-remux.${BASH_REMATCH[1]}.mkv" || return 1
+    test "${record}" = "${parent%/}/.yt-dlp-${kind}.${BASH_REMATCH[1]}${suffix}" || return 1
     printf '%s' "${record}"
 }
 
@@ -5077,7 +5084,7 @@ remux_hls_result() {
     if ! pending_remux=$(mktemp \
         --tmpdir="${hls_source_dir:-/}" \
         --suffix='.mkv' \
-        '.yt-dlp-remux.XXXXXXXX' | read_hls_remux_name "${hls_source_dir:-/}") \
+        '.yt-dlp-remux.XXXXXXXX' | read_media_temp_name "${hls_source_dir:-/}" remux) \
         || [[ -L ${pending_remux} || ! -f ${pending_remux} ]] \
         || ! remux_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_remux}" 2>/dev/null) \
         || [[ ! ${remux_attributes} =~ ^${EUID}:(0|[246]00):1:0$ ]]; then
