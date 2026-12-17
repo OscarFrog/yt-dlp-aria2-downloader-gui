@@ -2130,7 +2130,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             import hashlib
             print('Choice read:', hashlib.sha256(answer.encode('utf-8')).hexdigest(), file=sys.stderr)
 ''')
-    functions.write_text(source[:-len(entrypoint)], encoding='utf-8')
+    signals = (project / 'private-process-signals.sh').read_text(encoding='utf-8')
+    functions.write_text(source[:-len(entrypoint)] + signals, encoding='utf-8')
     binary = root / 'bin'
     binary.mkdir()
     zenity = binary / 'zenity'
@@ -2429,40 +2430,63 @@ while True:
 ''')
     # Model uncertain shutdown with a real, waitable child. A new message
     # would take over the slot needed by EXIT to retain the first dialog.
+    gate = root / 'analysis-release'
+    os.mkfifo(gate, 0o600)
     refusal = r'''
 source "$1"
-ZENITY_COMMAND=(true)
+exec {release_fd}<>"$4"
+analysis_dialog() {
+    local message=''
+    IFS= read -r -t 4 -u "$release_fd" message && [[ $message == release ]] || exit 91
+}
+ZENITY_COMMAND=(analysis_dialog)
 PROGRESS_PIPE="$2"
 PROGRESS_DIALOG_ERROR_FILE=/dev/null
 ARTE_CATALOG_FILE="$1"
 # A positive liveness probe does not always grant signal authority.
 identity="$3"
 gui_child_is_running() { [[ $1 == "$!" && $identity == known ]]; }
-process_is_running() { [[ $1 == "$!" ]]; }
+probes=0
+kill() {
+    [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$!" && $ZENITY_PID == "$!" &&
+        -z $PROGRESS_MONITOR_PID && -z $ARTE_PROGRESS_FD ]] || exit 94
+    # The registered child is still alive even when its probe is refused.
+    builtin kill -0 -- "$3" || exit 95
+    ((probes += 1))
+    [[ $identity != denied ]]
+}
 wait() { exit 92; }
 pauses=0
 sleep() { [[ $# == 1 && $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
 stop_gui_children() {
     [[ ${ZENITY_PID} == "$!" ]] || exit 81
-    printf 'refused %s\n' "$pauses"
+    printf 'refused %s %s\n' "$pauses" "$probes"
     return 1
 }
 show_error() { printf 'replacement\n'; }
-trap 'status=0; builtin wait "$!" || status=$?; [[ ${ZENITY_PID} == "$!" ]] && printf "retained %s\n" "$status"' EXIT
+release_dialog() {
+    local status=0
+    printf 'release\n' >&"$release_fd" || exit 96
+    builtin wait "$!" || status=$?
+    [[ $ZENITY_PID == "$!" ]] && printf 'retained %s\n' "$status"
+}
+trap release_dialog EXIT
 wait_for_arte_catalogue
 '''
     for channel, identity, child_status, reason in (
         ('/dev/null', 'known', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'unknown', 0, 'The track analysis dialog did not close.'),
+        ('/dev/null', 'denied', 0, 'The track analysis dialog did not close.'),
         (str(root / 'absent' / 'fifo'), 'known', 1, 'Unable to open the track analysis progress channel.'),
     ):
-        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity],
+        result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity, str(gate)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False)
         # A failed FIFO open can also write a shell diagnostic from the
         # child, on either side of the parent's fixed message.
-        pauses = 20 if channel == '/dev/null' else 0
-        expected = f'refused {pauses}\nretained {child_status}\n'.encode('ascii')
+        pauses, probes = (20, 21) if channel == '/dev/null' else (0, 0)
+        expected = f'refused {pauses} {probes}\nretained {child_status}\n'.encode('ascii')
         if (result.returncode != 1 or result.stdout != expected
+                or (channel == '/dev/null' and len(result.stderr.splitlines()) != 1)
                 or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
             raise AssertionError(f'analysis shutdown lost ownership: {identity} {reason} {result.returncode} {result.stdout!r}')
     analysis_fixture = r'''

@@ -5155,6 +5155,7 @@ signal_download_session_members TERM 900010
                  'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'),
             ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
                                                 'gui_child_is_running', 'signal_gui_children',
+                                                'process_threads_are_quiescent', 'process_directory_is_absent',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
              common + r'''
 process_is_session_group_leader 900001 '' unknown false && exit 83
@@ -5208,6 +5209,65 @@ for saved in '' 143; do
     [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME &&
         $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
 done
+# A zombie GUI leader can still have a live sibling. Only a terminal
+# inventory or confirmed absence allows a blocking wait in either slot.
+mkdir -p 900003/task/900003 900003/task/900004
+leader=$(<900003/stat)
+printf '%s\n' "${leader/ X / Z }" >900003/stat
+ln 900003/stat 900003/task/900003/stat
+kill() {
+    [[ $# == 3 && $2 == -- ]] || exit 111
+    if [[ $scenario == mixed && $1 == -0 && $3 == 900005 ]]; then
+        ((missing_probes += 1))
+        return 1
+    fi
+    [[ $3 == "$fixture_pid" ]] || exit 111
+    if [[ $1 == -0 ]]; then
+        ((probes += 1))
+        [[ $fixture_pid == 900003 ]]
+    else
+        [[ $fixture_pid == 900001 && ( $1 == -TERM || $1 == -KILL ) ]] || exit 112
+        return 1
+    fi
+}
+wait() {
+    [[ $# == 1 && $1 == "$fixture_pid" ]] || exit 113
+    ((collections += 1))
+    return 143
+}
+for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
+    scenarios=(sibling terminal denied gone)
+    # A missing dialog must not hide a monitor with a live sibling.
+    [[ $slot != PROGRESS_MONITOR_PID ]] || scenarios+=(mixed)
+    for scenario in "${scenarios[@]}"; do
+        case $scenario in
+            sibling | mixed) fixture_pid=900003 task_state=S ;;
+            terminal) fixture_pid=900003 task_state=Z ;;
+            denied) fixture_pid=900001 task_state=Z ;;
+            gone) fixture_pid=900005 task_state=Z ;;
+        esac
+        {
+            printf '900004 (helper) %s 1 900003 900003' "$task_state"
+            printf ' 0%.0s' {1..15}
+            printf ' 12346\n'
+        } >900003/task/900004/stat
+        ZENITY_PID='' PROGRESS_MONITOR_PID=''
+        printf -v "$slot" '%s' "$fixture_pid"
+        [[ $scenario != mixed ]] || ZENITY_PID=900005
+        probes=0 missing_probes=0 pauses=0 collections=0 result=0
+        stop_gui_children || result=$?
+        if [[ $scenario == sibling || $scenario == denied || $scenario == mixed ]]; then
+            [[ $result == 1 && ${!slot} == "$fixture_pid" && $probes == 2 &&
+                $pauses == 2 && $collections == 0 ]] || exit 114
+            if [[ $scenario == mixed ]]; then
+                [[ $ZENITY_PID == 900005 && $missing_probes == 2 ]] || exit 116
+            fi
+        else
+            [[ $result == 0 && -z $ZENITY_PID && -z $PROGRESS_MONITOR_PID &&
+                $probes == 1 && $pauses == 0 && $collections == 1 ]] || exit 115
+        fi
+    done
+done
 ''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'),
             ('install-gui.sh', ('installer_helper_is_direct_child',), r'''
@@ -5240,6 +5300,8 @@ test_runner_pid_has_group_identity 900001 900001 '' 123 && exit 91
         ):
             with self.subTest(source=filename), tempfile.TemporaryDirectory(dir=self.root) as root:
                 source = (PROJECT / filename).read_text(encoding='utf-8')
+                if 'process_directory_is_absent' in names:
+                    source += (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
                 program = r'''set -euo pipefail
 leader=''
 child=''

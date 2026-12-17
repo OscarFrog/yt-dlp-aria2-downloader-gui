@@ -4500,6 +4500,10 @@ session or in the zombie and its task. Remove only the final newline or
 fail one field split after assignment, isolating the process inventory,
 first task read and final leader recheck. Each fault must be observed
 and veto retirement.
+For each GUI child slot, a refused signal-zero probe with a visible process
+or a terminal leader with a live sibling must exhaust both shutdown phases
+without entering wait. Confirm collection after all tasks terminate or
+the process directory disappears.
 Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. The bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent

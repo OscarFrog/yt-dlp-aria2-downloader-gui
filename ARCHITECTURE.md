@@ -253,7 +253,10 @@ claiming post-return immutability.
    rename, inode reuse without a distinct birth time or in-place edits.
    On cancellation, HUP, INT, TERM, or failure, signal and
    reap Zenity and the monitor, and stop the worker's consumers before retiring
-   the engine. Graceful delivery covers authenticated worker groups; KILL
+   the engine. Before waiting for Zenity or the monitor during bounded shutdown,
+   confirm process directory absence after a failed `kill -0`. For a terminal
+   leader, require two matching inventories of terminal tasks.
+   Graceful delivery covers authenticated worker groups. KILL
    escalation is delegated with CONT to the authenticated engine launched with
    `WORKER_ENGINE_SUPERVISION`. The engine alone freezes targets and checks all
    their threads twice before leaf KILL or parent CONT, never worker-group KILL.

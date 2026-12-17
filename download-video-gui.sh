@@ -1247,16 +1247,29 @@ signal_gui_children() {
 }
 
 gui_children_are_running() {
-    # Unreadable identity forbids signalling but cannot justify a blocking wait.
-    # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
-    if [[ -n ${ZENITY_PID} ]] && process_is_running "${ZENITY_PID}"; then
-        return 0
-    fi
-    # shellcheck disable=SC2310 # Both predicates intentionally probe liveness.
-    if [[ -n ${PROGRESS_MONITOR_PID} ]] \
-        && process_is_running "${PROGRESS_MONITOR_PID}"; then
-        return 0
-    fi
+    local child_pid=''
+    local -a stat_record=() fields=()
+
+    # A blocking wait needs proof that every thread has stopped. A refused
+    # signal probe or the state of the main thread alone cannot supply it.
+    for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
+        [[ -n ${child_pid} ]] || continue
+        [[ ${child_pid} =~ ^[1-9][0-9]*$ ]] || return 0
+        if ! kill -0 -- "${child_pid}" 2>/dev/null; then
+            # shellcheck disable=SC2310 # Only confirmed absence permits collection.
+            process_directory_is_absent "/proc/${child_pid}" || return 0
+            continue
+        fi
+        if ! { mapfile -d '' -n 1 stat_record <"/proc/${child_pid}/stat"; } 2>/dev/null \
+            || [[ ${stat_record[0]-} != "${child_pid} ("*") "*$'\n' ]]; then
+            return 0
+        fi
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        [[ ${fields[0]-} == Z || ${fields[0]-} == X ]] || return 0
+        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        # shellcheck disable=SC2310 # Live siblings and uncertain inventories veto wait.
+        process_threads_are_quiescent "${child_pid}" "${fields[19]}" || return 0
+    done
     return 1
 }
 
@@ -3273,13 +3286,15 @@ wait_for_arte_catalogue() {
     done
     exec {ARTE_PROGRESS_FD}>&-
     ARTE_PROGRESS_FD=''
+    # Only Zenity is registered until selection finishes. Its main thread can
+    # exit while a sibling still holds the progress channel.
     for ((attempt = 0; attempt < 20; attempt++)); do
         # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
-        process_is_running "${ZENITY_PID}" || break
+        gui_children_are_running || break
         sleep 0.1
     done
     # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
-    if process_is_running "${ZENITY_PID}"; then
+    if gui_children_are_running; then
         fail_arte_analysis_dialog 'The track analysis dialog did not close.'
     fi
     wait "${ZENITY_PID}" || status=$?
