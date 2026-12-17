@@ -1044,7 +1044,6 @@ worker_group_has_live_member() {
         members=''
         inventory_self_seen=false
         for process_dir in /proc/[0-9]*; do
-            [[ -d ${process_dir} ]] || continue
             if [[ ${process_dir} == /proc/"${BASHPID}" ]]; then
                 inventory_self_seen=true
                 continue
@@ -1052,6 +1051,8 @@ worker_group_has_live_member() {
             if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
                 || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_dir} ]] || return 0
+                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+                process_directory_is_absent "${process_dir}" || return 0
                 continue
             fi
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
@@ -1447,7 +1448,10 @@ signal_worker_consumers_kill() {
         [[ ${process_pid} != "${WORKER_PGID}" && ${process_pid} != "${WORKER_PID}" ]] || continue
         if ! { mapfile -d '' -n 1 process_stat <"${process_dir}/stat"; } 2>/dev/null \
             || [[ ${process_stat[0]-} != *$'\n' ]]; then
-            [[ ! -d ${process_dir} ]] || consumers_alive=true
+            # shellcheck disable=SC2310 # Do not retire a leader while lookup is uncertain.
+            if [[ -d ${process_dir} ]] || ! process_directory_is_absent "${process_dir}"; then
+                consumers_alive=true
+            fi
             continue
         fi
         if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" \

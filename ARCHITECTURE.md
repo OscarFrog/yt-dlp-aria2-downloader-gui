@@ -673,7 +673,9 @@ retains its first 128+signal status. No PID service, systemd or cgroups are requ
 The engine's GUI-session liveness check excludes the engine itself, but retains
 all other live session members after a wrapper exits. Standalone commands retain
 their existing authenticated session sentinel until the complete session is
-quiescent. The GUI observes the whole outer worker SID, including additional
+quiescent. On a failed member stat read, only a confirmed missing process
+directory permits skipping the member. Lookup errors keep the engine, GUI
+or sentinel supervising the session. The GUI observes the whole outer worker SID, including additional
 process groups; it authenticates individual targets through the inherited
 worker token and revalidated start identity. Private timed-command SIDs remain
 the helper's responsibility, with the live helper connecting their lifetime to

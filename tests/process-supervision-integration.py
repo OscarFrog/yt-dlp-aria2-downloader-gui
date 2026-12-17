@@ -5986,6 +5986,11 @@ esac
         identity += gui[gui.index('process_threads_are_quiescent() {'):
                         gui.index('worker_group_has_live_member() {')]
         signals = gui[gui.index('signal_worker_tree() {'):gui.index('wait_for_worker_exit() {')]
+        # Import only the read-only dependency. All delivery helpers remain doubles.
+        if 'process_directory_is_absent' in signals:
+            library = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+            start = library.index('process_directory_is_absent() {')
+            identity += library[start:library.index('\n}\n', start) + 3]
         program = (identity + signals).replace('/proc/', './') + r'''set -euo pipefail
 WORKER_PGID=515151
 group=515152
@@ -6022,11 +6027,12 @@ fi
 token=fixture
 [[ $scenario != unmarked ]] || token=other
 printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
-if [[ $scenario == veto || $scenario == *_sid ]]; then
+if [[ $scenario == veto || $scenario == *_sid || $scenario == *_lookup ]]; then
     # A live unmarked consumer bars retirement unless its SID excludes membership.
     mkdir 900002
     case $scenario in
         veto) fixture_sid=900001 ;;
+        veto_lookup|retired_lookup) fixture_sid=$WORKER_PGID ;;
         veto_bad_sid) fixture_sid=1_7 ;;
         veto_padded_sid) fixture_sid=0900001 ;;
         retired_zero_sid) fixture_sid=0 ;;
@@ -6079,6 +6085,19 @@ read() {
 }
 mapfile() {
     builtin mapfile "$@" || exit 88
+    if [[ $scenario == *_lookup && ${FUNCNAME[1]} == signal_worker_consumers_kill &&
+        ${*: -1} == process_stat && ${process_stat[0]} == "900002 "* ]]; then
+        # The failed read has already reached the live, unmarked consumer.
+        [[ $process_dir == ./view/900002 && $process_dir/stat -ef ./900002/stat &&
+            ${process_stat[0]} == "900002 (user) S 1 900002 $WORKER_PGID "* ]] || exit 93
+        if [[ $scenario == veto_lookup ]]; then
+            mv -Tf -- loop view || exit 94
+        else
+            mv -T -- 900002 departed || exit 95
+        fi
+        printf '%s\n' "$scenario" || exit 96
+        return 1
+    fi
     if [[ ${*: -1} == process_stat && $scenario == wrapper_replaced ]]; then
         [[ ${process_stat[0]} == *$' 12345\n' ]] || exit 91
         process_stat[0]=${process_stat[0]%12345*}$'67890\n'
@@ -6094,7 +6113,7 @@ mapfile() {
     fi
 }
 case $scenario in
-    recheck|subgroup|veto|wrapper)
+    recheck|subgroup|veto|wrapper|*_lookup)
         # stop_worker is used as a predicate, so errexit cannot guard the reads.
         signal_worker_tree "$1" || exit 87 ;;
     *) signal_worker_tree "$1" ;;
@@ -6106,6 +6125,7 @@ exit 143
                  ('KILL', 'member', 'escalate|900001|12345|515151\n'),
                  ('KILL', 'leader', 'escalate|900001|12345|900001\n'),
                  ('KILL', 'wrapper', 'escalate|900001|12345|515151\n'))
+        lookups = ('veto_lookup', 'retired_lookup')
         for action, role, call in cases:
             scenarios = ['stable', 'short', 'no_lf', 'renamed', 'replaced', 'unmarked', 'recheck']
             if role == 'member':
@@ -6117,15 +6137,35 @@ exit 143
                                   'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
             elif role == 'wrapper':
                 scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
+            if action == 'KILL' and role in ('leader', 'wrapper'):
+                scenarios.extend(lookups)
             for scenario in scenarios:
                 with (self.subTest(action=action, role=role, scenario=scenario),
                       tempfile.TemporaryDirectory(dir=self.root) as root):
-                    result = subprocess.run(['bash', '-s', '--', action, scenario, role], input=program,
+                    case_program = program
+                    if scenario in lookups:
+                        # Keep the target accessible when only the consumer scan loses its prefix.
+                        (Path(root) / 'view').symlink_to('.')
+                        (Path(root) / 'loop').symlink_to('view')
+                        prefix, loop, suffix = program.rpartition('for process_dir in ./[0-9]*; do')
+                        self.assertIn('signal_worker_consumers_kill() {', prefix)
+                        case_program = prefix + loop.replace('./', './view/') + suffix
+                    result = subprocess.run(['bash', '-s', '--', action, scenario, role], input=case_program,
                                             cwd=root, encoding='utf-8', capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 143, result.stderr)
                     self.assertEqual(result.stderr, '')
                     observed = 'token read\n'
-                    if role == 'wrapper':
+                    if scenario in lookups:
+                        member = Path(root) / 'view' / '900002'
+                        expected = errno.ELOOP if scenario == 'veto_lookup' else errno.ENOENT
+                        for path in (member, member / 'stat'):
+                            with self.assertRaises(OSError) as caught:
+                                os.lstat(path)
+                            self.assertEqual(caught.exception.errno, expected)
+                        observed = f'{scenario}\n'
+                        if scenario == 'retired_lookup' and role == 'leader':
+                            observed += 'token read\n'
+                    elif role == 'wrapper':
                         observed = {'wrapper': 'wrapper split failed\n',
                                     'wrapper_replaced': 'wrapper generation changed\n'}.get(scenario, '')
                     elif scenario == 'veto':
@@ -6145,8 +6185,8 @@ exit 143
                         if scenario in ('recheck', 'subgroup'):
                             observed += 'split failed\n'
                     # A token-only group leader still needs an unambiguous name.
-                    deliver = scenario in ('stable', 'multiline', 'retired', 'retired_zero_sid') or (
-                        scenario == 'renamed' and role == 'member')
+                    deliver = scenario in ('stable', 'multiline', 'retired', 'retired_zero_sid',
+                                           'retired_lookup') or (scenario == 'renamed' and role == 'member')
                     delivery = call if deliver else ''
                     self.assertEqual(result.stdout, f'{observed}{delivery}completed\n')
 
@@ -6190,7 +6230,38 @@ task_reads=0
 if [[ $scenario == foreign* ]]; then
     write_state 900000003 S $'other)\nname' 900000003
 fi
+# Reach the same member through a second name for the directory. Only this
+# prefix can become unsearchable. The supervisor remains visible in both scans.
+lose_lookup() {
+    if [[ $scenario == *-loop ]]; then
+        mv -Tf -- "loop-$observation" view || exit 86
+    else
+        mv -T -- 900000001 departed || exit 87
+    fi
+    printf '%s' "$scenario" >changed || exit 88
+}
+lookup_candidate() {
+    [[ ${process_path:-${process_dir:-}/stat} == ./900000001/stat ]] || return 0
+    mv -Tf -- "ready-$observation" view || exit 89
+    [[ ./view/900000001/stat -ef ./900000001/stat ]] || exit 90
+    if [[ $lookup_role == gui-current-leader ]]; then
+        process_dir=./view/900000001
+    else
+        process_path=./view/900000001/stat
+    fi
+    if [[ $scenario == open-* ]]; then
+        lose_lookup
+    fi
+}
 mapfile() {
+    if [[ $scenario == read-* && ${*: -1} == process_stat &&
+        ${process_path:-${process_dir:-}/stat} == ./view/900000001/stat ]]; then
+        # The descriptor was opened on this live member before the failed read.
+        builtin mapfile "$@" || exit 91
+        [[ ${process_stat[0]} == "900000001 (fixture) S 0 $fixture_session $fixture_session "* ]] || exit 92
+        lose_lookup
+        return 1
+    fi
     if [[ ${*: -1} == process_stat &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" &&
         ! -e $FIXTURE_ROOT/changed ]]; then
@@ -6281,7 +6352,8 @@ printf '%s\n' "$status"
             faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
                       'bad-sid', 'padded-sid', 'double-zero-sid')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
-            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults):
+            lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
@@ -6294,15 +6366,38 @@ printf '%s\n' "$status"
                         setup += "sleep() { printf 'held\\n'; exit 64; }\n"
                     directory = self.root / f'proc model {label} {scenario}'
                     directory.mkdir()
+                    if scenario in lookups:
+                        setup += 'lookup_role=$2\n'
+                        if label != 'sentinel':
+                            setup += 'source "$4"\n'
+                        # Keep the actual glob. Redirect its one selected name only
+                        # after expansion, before either a directory check or open.
+                        loop = ('for process_dir in /proc/[0-9]*; do' if label == 'gui-current-leader'
+                                else 'for process_path in /proc/[1-9]*/stat; do')
+                        self.assertEqual(code.count(loop), 1)
+                        code = code.replace(loop, loop + '\n    lookup_candidate')
+                        for number in (1, 2):
+                            (directory / f'ready-{number}').symlink_to('.')
+                            (directory / f'loop-{number}').symlink_to('view')
                     code = code.replace('/proc/', './')
                     completed = subprocess.run(
-                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario],
+                        ['bash', '-c', setup + code + suffix, 'bash', str(directory), label, scenario,
+                         str(PROJECT / 'private-process-signals.sh')],
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
                     self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
                     if scenario in faults or scenario in foreign:
                         self.assertEqual((directory / 'injected').read_bytes(), scenario.encode('ascii'))
-                    veto = scenario == 'fork' or scenario in faults
+                    if scenario in lookups:
+                        # A self-link in the prefix fails even for root. A vanished
+                        # member instead leaves its traversable prefix in place.
+                        member = directory / 'view' / '900000001'
+                        expected = errno.ELOOP if scenario.endswith('-loop') else errno.ENOENT
+                        for path in (member, member / 'stat'):
+                            with self.assertRaises(OSError) as caught:
+                                os.lstat(path)
+                            self.assertEqual(caught.exception.errno, expected)
+                    veto = scenario == 'fork' or scenario in faults or scenario.endswith('-loop')
                     wanted_status = 64 if label == 'sentinel' and veto else 0
                     self.assertEqual(completed.returncode, wanted_status, completed.stdout)
                     self.assertEqual(completed.stdout, retained if veto else released,

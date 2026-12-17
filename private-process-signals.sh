@@ -6,6 +6,29 @@
 # Purpose     : Signal and retire processes with authenticated kernel identities.
 # ==============================================================================
 
+# A failed procfs read can race with a normal exit. Only ENOENT on the
+# member directory confirms disappearance. Keep all other cases supervised.
+process_directory_is_absent() {
+    (($# == 1)) || return 1
+    local absent=''
+    if ! absent=$(
+        python3 -I -S -B - "$1" 2>/dev/null <<'PY_PROCESS_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print(1)
+except OSError:
+    raise SystemExit(1) from None
+PY_PROCESS_ABSENCE
+    ); then
+        return 1
+    fi
+    [[ ${absent} == 1 ]]
+}
+
 signal_owned_process() {
     python3 -I -B - "$@" <<'PY_SIGNAL_OWNED'
 import os

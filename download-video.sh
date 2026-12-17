@@ -1357,6 +1357,8 @@ download_group_has_live_member() {
             if ! { mapfile -d '' -n 1 process_stat <"${process_path}"; } 2>/dev/null \
                 || [[ ${process_stat[0]-} != *$'\n' ]]; then
                 [[ ! -d ${process_path%/stat} ]] || return 0
+                # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+                process_directory_is_absent "${process_path%/stat}" || return 0
                 continue
             fi
             process_fields=()
@@ -2074,7 +2076,21 @@ run_supervised_command() {
                     for process_path in /proc/[1-9]*/stat; do
                         if ! { mapfile -d "" -n 1 process_stat <"${process_path}"; } 2>/dev/null \
                             || [[ ${process_stat[0]-} != *"${stat_lf}" ]]; then
-                            if [[ -d ${process_path%/stat} ]]; then
+                            # This standalone session leader has no sourced helpers.
+                            # Like process_directory_is_absent, require a positive ENOENT.
+                            if [[ -d ${process_path%/stat} ]] ||
+                                ! absent=$(python3 -I -S -B -c "
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print(1)
+except OSError:
+    raise SystemExit(1) from None
+" "${process_path%/stat}" 2>/dev/null) ||
+                                [[ ${absent} != 1 ]]; then
                                 group_member_alive=true
                                 break
                             fi
