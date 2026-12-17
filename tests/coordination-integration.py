@@ -2044,6 +2044,82 @@ exit 91
 
 
 class WorkspaceCleanupTests(unittest.TestCase):
+    def test_publication_fallback_rechecks_parent_after_link_refusal(self):
+        """Neither fallback may move a file on stale directory evidence."""
+        engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(engine.endswith('main "$@"\n'))
+        actor = r'''
+MODE=video
+MACHINE_PROGRESS=false
+refused=false
+trap cleanup EXIT
+ln() {
+    [[ $# == 4 && $1 == -LT && $2 == -- && $3 == "$descriptor" && $4 == "$PWD/final" ]] || exit 81
+    refused=true
+    printf 'link refused\n'
+    return 1
+}
+stat() {
+    if [[ $refused == true && $# == 4 && $1 == -c && $3 == -- && $4 == "$PWD" ]]; then
+        if [[ $2 == %d:%i && $fault == changed ]]; then
+            printf 'changed\n' >>observed || exit 82
+            printf '0:0\n'
+            return 0
+        elif [[ $2 == "$fault" ]]; then
+            printf '%s\n' "$fault" >>observed || exit 82
+            return 1
+        fi
+    fi
+    command stat "$@"
+}
+mv() { exit 83; }
+if [[ $route == remux ]]; then
+    HLS_REMUX_TMP="$PWD/.yt-dlp-remux.candidate.mkv"
+    get_path_identity HLS_REMUX_TMP_IDENTITY "$HLS_REMUX_TMP" regular-file || exit 84
+    exec {HLS_REMUX_FD}<"$HLS_REMUX_TMP"
+    HLS_REMUX_FD_PATH=/proc/$BASHPID/fd/$HLS_REMUX_FD
+    descriptor=$HLS_REMUX_FD_PATH
+    get_path_identity initial source regular-file || exit 85
+    publish_hls_remux_result source "$PWD/final" "$initial"
+else
+    RESULT_FILE_PARENT=$PWD
+    RESULT_FILE="$PWD/final"
+    get_path_identity RESULT_FILE_PARENT_IDENTITY "$PWD" directory || exit 86
+    PATH_RECORD_TMP="$PWD/record"
+    open_private_path_record "$PATH_RECORD_TMP" || exit 87
+    descriptor=$PATH_RECORD_FD_PATH
+    validate_final_media_file() { [[ $1 == "$PWD/source" && $2 == video ]]; }
+    python3() { [[ $4 == share-media && $6 == "$PWD/source" ]]; }
+    PRIVATE_ARIA2_HELPER=fixture
+    RESOURCE_STATE_FILE=state
+    validate_and_publish_result
+fi
+exit 88
+'''
+        for route, fault in (('remux', '%u:%a'), ('record', '%u:%a'), ('record', '%d:%i'), ('record', 'changed')):
+            with self.subTest(route=route, fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'source').write_bytes(b'repaired')
+                (root / 'record').write_bytes(os.fsencode(root / 'source') + b'\n')
+                remux = root / '.yt-dlp-remux.candidate.mkv'
+                remux.write_bytes(b'verified')
+                verified = remux.lstat()
+                result = subprocess.run(['bash', '-s'], cwd=root, capture_output=True, timeout=5,
+                                        input=(engine.removesuffix('main "$@"\n') +
+                                               f'route={route} fault={fault}\n' + actor).encode())
+                self.assertEqual(result.returncode, 13, result.stderr)
+                self.assertEqual(result.stdout, b'link refused\n')
+                self.assertIn(fault.encode(), (root / 'observed').read_bytes().splitlines())
+                message = b'HLS remux directory' if route == 'remux' else b'result-file directory'
+                self.assertIn(message + b' changed before fallback publication', result.stderr)
+                self.assertNotIn('final', os.listdir(root))
+                self.assertEqual((root / 'source').read_bytes(), b'repaired')
+                if route == 'record':
+                    self.assertNotIn('record', os.listdir(root))
+                else:
+                    self.assertTrue(os.path.samestat(verified, remux.lstat()))
+                    self.assertEqual(remux.read_bytes(), b'verified')
+
     def test_remux_retention_handoff(self):
         """Preserve ambiguous allocations and complete keep pairs across shutdown."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

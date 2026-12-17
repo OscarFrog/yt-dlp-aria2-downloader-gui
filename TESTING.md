@@ -2623,7 +2623,10 @@ The automated suite checks, among other things:
 - rejection of non-sticky shared destination/result ancestors, safe fallback
   from hostile runtime/TMPDIR/XDG roots, acceptance of sticky shared parents,
   and descriptor-first HLS/result publication with no-clobber rename fallback
-  when the filesystem does not support hard links;
+  when the filesystem does not support hard links. The coordination suite
+  refuses the link, then makes the parent metadata read fail. Both paths
+  must refuse the rename and preserve the original media. The result
+  record also requires a fresh parent identity after the link refusal.
 - parallel independent writers in one canonical destination, and refusal of
   overlapping filename families; legacy exclusive-lock compatibility during
   supervised shutdown, without a guarantee after external SIGKILL removes the

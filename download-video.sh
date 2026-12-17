@@ -4812,7 +4812,7 @@ remove_owned_hls_remux_temp() {
 # This does not publish the final media or update the private result record.
 preserve_verified_hls_remux() {
     local retained_remux_path=${HLS_REMUX_TMP}
-    local retained_remux_dir=''
+    local retained_remux_dir=${HLS_REMUX_TMP%/*}
     local retained_remux_name=''
     local retained_remux_candidate=''
     local current_retained_identity=''
@@ -4825,12 +4825,12 @@ preserve_verified_hls_remux() {
     begin_signal_registration
     # shellcheck disable=SC2310 # A replacement must not be moved or removed.
     if ! hls_remux_temp_identity_matches \
+        || ! private_directory_chain_is_safe "${retained_remux_dir:-/}" \
         || [[ -L ${retained_remux_path} || ! -f ${retained_remux_path} ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
         engine_stderr "Warning: preserving a changed temporary HLS remux in place: ${retained_remux_path}"
     else
         retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
-        retained_remux_dir=${retained_remux_path%/*}
         retained_remux_name=${retained_remux_path##*/}
         if [[ ${retained_remux_name} == .yt-dlp-remux.*.mkv ]]; then
             retained_remux_name=${retained_remux_name/#.yt-dlp-remux./.yt-dlp-retained-remux.}
@@ -4872,6 +4872,7 @@ publish_hls_remux_result() {
     local source_path=$1
     local final_path=$2
     local source_identity=$3
+    local remux_parent=${final_path%/*}
     local current_remux_identity=''
     local current_source_identity=''
     local opened_remux_identity=''
@@ -4919,6 +4920,14 @@ publish_hls_remux_result() {
             fi
             emit_machine_postprocess error FFmpegVideoRemuxer
             error "the final MKV appeared during publication; refusing to overwrite it: ${final_path}"
+            preserve_verified_hls_remux
+            exit 13
+        fi
+        # A failed link can outlive the earlier directory admission.
+        # shellcheck disable=SC2310 # An unconfirmed parent forbids the fallback move.
+        if ! private_directory_chain_is_safe "${remux_parent:-/}"; then
+            emit_machine_postprocess error FFmpegVideoRemuxer
+            error 'the HLS remux directory changed before fallback publication.'
             preserve_verified_hls_remux
             exit 13
         fi
@@ -5401,6 +5410,13 @@ validate_and_publish_result() {
         if ! ln -LT -- "${PATH_RECORD_FD_PATH}" "${RESULT_FILE}"; then
             if [[ -e ${RESULT_FILE} || -L ${RESULT_FILE} ]]; then
                 error 'the result file appeared during publication; refusing to overwrite it.'
+                exit 13
+            fi
+            # shellcheck disable=SC2310 # Recheck the parent after the failed link.
+            if ! private_directory_chain_is_safe "${RESULT_FILE_PARENT}" \
+                || ! get_path_identity current_parent_identity "${RESULT_FILE_PARENT}" directory \
+                || [[ ${current_parent_identity} != "${RESULT_FILE_PARENT_IDENTITY}" ]]; then
+                error 'the result-file directory changed before fallback publication.'
                 exit 13
             fi
             # shellcheck disable=SC2310 # A changed pathname forbids fallback publication.
