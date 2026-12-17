@@ -1870,7 +1870,9 @@ wait_for_download_exit() {
             DOWNLOAD_WORKER_START_TIME=''
             return 0
         fi
-        sleep 0.1
+        # A failed pause must not spend the remaining grace attempts at once.
+        # Neither timer supplies evidence that the worker has exited.
+        sleep 0.1 || python3 -I -S -B -c "import time; time.sleep(0.1)" || :
     done
 
     return 1
@@ -2131,7 +2133,9 @@ except OSError:
                     previous_members=${members}
                 done
                 [[ ${group_member_alive} == true ]] || break
-                sleep 0.1
+                # This separate shell uses errexit. A timer fault must not
+                # retire the sentinel or replace the saved command status.
+                sleep 0.1 || python3 -I -S -B -c "import time; time.sleep(0.1)" || :
             done
             exit "${command_status}"
         ' bash "${DOWNLOAD_PGID_FILE}" "${worker_command[@]}" &

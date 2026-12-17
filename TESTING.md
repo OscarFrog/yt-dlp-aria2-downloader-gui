@@ -4511,6 +4511,9 @@ For the engine's direct KILL fallback, require the exact PID, start ticks
 and SID on a normal wrapper and one with a multiline name. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+After collecting the fixture command, fail the engine and sentinel polling
+pauses. Require the isolated timer fallback only after the late child vetoed
+retirement, with errexit active in the sentinel and the original status 23.
 For each shell inventory (engine, GUI and standalone sentinel), retain
 the second-enumeration fork witness and its single-pass counterexample.
 With no new child, require retirement despite a multiline name in a foreign

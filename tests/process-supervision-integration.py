@@ -5994,6 +5994,18 @@ readonly oracle_initial_wait_pid=$command_pid
 command_status=0
 wait "$command_pid" || command_status=$?
 builtin read -r -u "$ORACLE_ACK_FD" oracle_begin
+# Inject after the command status is collected. Observe the actual fallback
+# independently of the status and the inventory oracle.
+python3() {
+    if [[ $# == 5 && $4 == -c && $5 == *time.sleep* ]]; then
+        [[ $1 == -I && $2 == -S && $3 == -B ]] || exit 96
+        [[ $(<"$ORACLE_ROOT/timer") == failed ]] || exit 95
+        command python3 "$@" || exit 97
+        printf 'fallback' >"$ORACLE_ROOT/fallback" || exit 98
+    else
+        command python3 "$@"
+    fi
+}
 case $ORACLE_MODE in
     engine)
         REUSE_CURRENT_SESSION=true
@@ -6001,6 +6013,11 @@ case $ORACLE_MODE in
         DOWNLOAD_WORKER_PID=$command_pid
         DOWNLOAD_WORKER_START_TIME=''
         DOWNLOAD_WORKER_PGID=''
+        sleep() {
+            [[ $# == 1 && $1 == 0.1 ]] || exit 99
+            printf 'failed' >"$ORACLE_ROOT/timer" || exit 98
+            return 73
+        }
         status=0
         wait_for_download_exit 1 || status=$?
         printf 'verdict %s %s %s\\n' "$status" "$DOWNLOAD_SESSION_ID" "$DOWNLOAD_WORKER_PID" >&"$ORACLE_EVENTS_FD"
@@ -6019,8 +6036,11 @@ case $ORACLE_MODE in
             local oracle_ack=''
             printf 'verdict 1 %s\\n' "$$" >&"$ORACLE_EVENTS_FD"
             builtin read -r -u "$ORACLE_ACK_FD" oracle_ack
-            command sleep "$@"
+            [[ $# == 1 && $1 == 0.1 ]] || exit 99
+            printf 'failed' >"$ORACLE_ROOT/timer" || exit 98
+            return 73
         }
+        set -e
         trap 'printf "exit %s\\n" "$?" >&"$ORACLE_EVENTS_FD"' EXIT
         source "$ORACLE_ROOT/sentinel.sh"
         ;;
@@ -6122,6 +6142,12 @@ esac
                 process.communicate(timeout=5)
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
                 self.assertTrue(record(events_read) == b'', 'Bash emitted data after its terminal record')
+                receipt = root / 'fallback'
+                if second_inventory and mode != 'gui':
+                    self.assertEqual(receipt.read_bytes(), b'fallback')
+                else:
+                    self.assertFalse(os.path.lexists(root / 'timer'), 'unexpected sleep injection')
+                    self.assertFalse(os.path.lexists(receipt), 'timer fallback outside a retained inventory')
 
         engine = self.source_without_main('download-video.sh')
         gui = self.source_without_main('download-video-gui.sh')
