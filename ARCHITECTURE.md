@@ -684,6 +684,11 @@ cannot establish this. Acceptance does not prove which process exited from
 the signal. Quiescence and collection remain independent. A requested signal
 retains its first 128+signal status. No PID service, systemd or cgroups are required.
 
+A child can also exit with 124 or 137 before the deadline. A child killed
+by SIGKILL can produce 137. For the final FFprobe summary, `probe-timeout`
+groups these statuses for compatibility. It cannot establish elapsed time
+or who stopped the process. Validation still fails before publication.
+
 The engine's GUI-session liveness check excludes the engine itself, but retains
 all other live session members after a wrapper exits. Standalone commands retain
 their existing authenticated session sentinel until the complete session is

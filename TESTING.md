@@ -3574,6 +3574,9 @@ supplies stream types, attached-picture dispositions, `start_time` and
 video requires an explicit integer `attached_pic` of 0 (content) or 1
 (cover). Check both orders, audio without a disposition, missing or malformed
 flags including booleans and floats, and a bad entry after a valid pair.
+For immediate FFprobe exits 124 and 137, require status 65, no published
+result and the stable `probe-timeout` reason. The diagnostic must leave
+both a timeout and an early process exit possible.
 At the Bash boundary, exercise a read that assigns values but returns failure.
 Reject missing fields, another record and out-of-range or malformed times.
 Preserve explicit unknown times and bounded signed starts and nonnegative durations.

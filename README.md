@@ -382,6 +382,7 @@ Include the application version and diagnostic identifier when reporting a probl
 | `ENOSPC` / `EDQUOT` | Free space and quota on both the local workspace and destination. |
 | Access or mount error | Permissions, mount availability and credentials; keep private workspace permissions private. |
 | Existing file or reserved media | Preserve the file; wait for the other download to stop. Never delete locks to bypass a refusal. |
+| `probe-timeout` | FFprobe may have timed out or exited early. Check the retained media and storage availability before retrying. |
 | Validation or uncertain copy | Read the specific diagnostic and inspect preserved media before starting again. |
 
 For storage recovery, cancellation limits and diagnostic interpretation, see

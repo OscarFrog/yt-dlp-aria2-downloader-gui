@@ -407,6 +407,7 @@ lorsque vous signalez un problème.
 | `ENOSPC` / `EDQUOT` | Espace libre et quota sur l'espace local de travail et la destination. |
 | Erreur d'accès ou de montage | Permissions, disponibilité du montage et identifiants ; préservez les permissions privées de l'espace de travail. |
 | Fichier existant ou média réservé | Conservez le fichier ; attendez l'arrêt de l'autre téléchargement. Ne supprimez jamais les verrous pour contourner un refus. |
+| `probe-timeout` | FFprobe a pu dépasser le délai ou s’arrêter prématurément. Vérifiez le média conservé et la disponibilité du stockage avant de réessayer. |
 | Validation ou copie incertaine | Lisez le diagnostic précis et inspectez les médias conservés avant de recommencer. |
 
 Pour la récupération du stockage, les limites d'annulation et l'interprétation

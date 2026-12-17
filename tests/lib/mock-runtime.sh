@@ -256,38 +256,44 @@ PY_PLAN_REDACTION
 
     prepare_argument_log 'ffprobe-validation-timeout'
     timeout_probe_result="${TEST_ROOT}/timeout-probe-result.txt"
-    assert_status 65 'an FFprobe timeout has a distinct validation reason' \
+    assert_status 65 'FFprobe status 124 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=124 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${timeout_probe_result}" \
         -- 'https://example.com/watch?v=timeout-probe'
     assert_mock_result_absent "${timeout_probe_result}" \
-        'A result file was published after an FFprobe timeout.'
+        'A result file was published after FFprobe status 124.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
-        'FFprobe timeout bounded reason'
+        'FFprobe status 124 bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit.' \
-        'FFprobe timeout advice follows the verified reason'
+        '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible.' \
+        'status 124 keeps the timeout reason without claiming that the deadline expired'
+    assert_text_not_contains "${ASSERT_OUTPUT}" \
+        'exceeded its time limit' \
+        'an immediate FFprobe exit 124 must not establish a deadline overrun'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     prepare_argument_log 'ffprobe-validation-escalated-timeout'
     escalated_timeout_probe_result="${TEST_ROOT}/escalated-timeout-probe-result.txt"
-    assert_status 65 'an escalated FFprobe timeout keeps the timeout reason' \
+    assert_status 65 'FFprobe status 137 keeps the timeout reason' \
         env MOCK_FFPROBE_EXIT_STATUS=137 \
         "${PROJECT_DIR}/download-video.sh" \
         --output-dir "${OUTPUT_DIR}" --mode audio \
         --result-file "${escalated_timeout_probe_result}" \
         -- 'https://example.com/watch?v=escalated-timeout-probe'
     assert_mock_result_absent "${escalated_timeout_probe_result}" \
-        'A result file was published after an escalated FFprobe timeout.'
+        'A result file was published after FFprobe status 137.'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-timeout' \
-        'FFprobe escalated-timeout bounded reason'
+        'FFprobe status 137 bounded reason'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit.' \
-        'escalated FFprobe timeout retains the same explanation'
+        '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible.' \
+        'status 137 keeps the timeout reason without claiming that the deadline expired'
+    assert_text_not_contains "${ASSERT_OUTPUT}" \
+        'exceeded its time limit' \
+        'an immediate FFprobe exit 137 must not establish a deadline overrun'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
     # Exercise diagnostic boundaries without launching another media engine.
@@ -611,7 +617,7 @@ for reason, explanation in (
     ('missing-audio', 'no audio stream'),
     ('missing-content-video', 'no content video stream'),
     ('unexpected-content-video', 'audio validation found a content video stream'),
-    ('probe-timeout', 'exceeded its time limit'),
+    ('probe-timeout', 'A timeout or an early process exit is possible.'),
     ('probe-error', 'could not validate the media contents'),
     ('probe-tail-error', 'could not validate the media contents'),
     ('tail-inconsistent', 'could not confirm the declared end'),

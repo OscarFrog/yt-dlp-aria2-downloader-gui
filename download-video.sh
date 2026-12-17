@@ -2697,6 +2697,7 @@ probe_media_summary() {
         -show_entries "${probe_fields}" \
         -of json \
         "${media_path}" || probe_status=$?
+    # A child can return a timeout status before the supervisor's deadline.
     ((probe_status != 124 && probe_status != 137)) || return 124
     ((probe_status == 0)) || return 1
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
@@ -5248,7 +5249,7 @@ validate_and_publish_result() {
                 engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the retained media and selected audio format before retrying.'
                 ;;
             probe-timeout)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe validation exceeded its time limit. Inspect the retained media and storage availability before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the retained media and storage availability before retrying.'
                 ;;
             probe-error | probe-tail-error)
                 engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the retained media before retrying.'
