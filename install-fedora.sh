@@ -624,6 +624,26 @@ validate_rpm_fusion_release_identity() {
     fi
 }
 
+cleanup_rpm_fusion() {
+    local status=$?
+    local stage=$1 bootstrap=$2
+
+    trap '' HUP INT TERM
+    trap - EXIT
+    if [[ -n ${stage} ]]; then
+        # shellcheck disable=SC2310 # Keep an earlier transaction failure.
+        if ! remove_root_stage "${stage}"; then
+            error 'unable to remove root-owned RPM Fusion staging.'
+            ((status != 0)) || status=70
+        fi
+    fi
+    if [[ -n ${bootstrap} ]] && ! rm -rf -- "${bootstrap}"; then
+        error 'unable to remove the RPM Fusion verification directory.'
+        ((status != 0)) || status=70
+    fi
+    exit "${status}"
+}
+
 enable_rpm_fusion() {
     local fedora_version=$1
     local installed_id=''
@@ -657,7 +677,7 @@ enable_rpm_fusion() {
         local gpg_home=''
         local rpm_verify_keyring=''
 
-        trap 'trap "" HUP INT TERM; trap - EXIT; if [[ -n ${root_stage:-} ]]; then remove_root_stage "${root_stage}" || true; fi; if [[ -n ${bootstrap_root:-} ]]; then rm -rf -- "${bootstrap_root}"; fi' EXIT
+        trap 'cleanup_rpm_fusion "${root_stage:-}" "${bootstrap_root:-}"' EXIT
         trap 'request_shutdown 129' HUP
         trap 'request_shutdown 130' INT
         trap 'request_shutdown 143' TERM
@@ -720,8 +740,6 @@ enable_rpm_fusion() {
         printf 'Enabling authenticated RPM Fusion Free...\n'
         run_root dnf install --assumeyes \
             --setopt=localpkg_gpgcheck=True "${staged_rpm}"
-        remove_root_stage "${root_stage}"
-        root_stage=''
     )
 }
 
@@ -790,7 +808,7 @@ update_managed_runtimes() {
         exit 65
     }
 
-    printf 'Installing/updating verified yt-dlp stable and Deno stable runtimes for the current user...\n'
+    printf 'Installing/updating verified yt-dlp and Deno runtimes for the current user...\n'
     "${runtime_manager}" update
 
     managed_ytdlp=$("${runtime_manager}" path yt-dlp)

@@ -574,7 +574,48 @@ case_root=$2
 slot=$3
 phase=$4
 requested_signal=$5
+if [[ ${phase} == cleanup-error ]]; then
+    curl() { printf 'injected bootstrap network failure\n' >&2; return 22; }
+fi
+if [[ ${phase} == cleanup-error || ${phase} == root-cleanup-error ]]; then
+    rm() {
+        local LC_ALL=C identity=''
+        local -a receipt=()
+        mapfile -d '' -t receipt <"${case_root}/paths" || exit 98
+        [[ $# == 3 && $1 == -rf && $2 == -- && ${3%/*} == "${case_root}" &&
+            ${3##*/} =~ ^tmp\.[[:alnum:]]{10}$ && $3 == "${receipt[0]}" && -d $3 && ! -L $3 ]] || exit 98
+        identity=$(LC_ALL=C stat -c '%d:%i' -- "$3") || exit 98
+        [[ ${identity} == "${receipt[1]}" ]] || exit 98
+        if [[ ${phase} == cleanup-error ]]; then
+            printf 'injected bootstrap cleanup failure\n' >&2
+            return 42
+        fi
+        command rm "$@" || exit 98
+        printf '%s\0' local rm "$@" 0 >>"${case_root}/events" || exit 98
+    }
+fi
 run_root() {
+    if [[ ${phase} == root-cleanup-error ]]; then
+        # The signature and DNF mocks only need names. Leave the /tmp stage
+        # empty so the observer can recover its exact inode with rmdir.
+        case $1 in
+            install | mkdir) return 0 ;;
+            chmod)
+                if (($# == 5)); then return 0; fi
+                ;;
+            dnf)
+                local result=0
+                "$@" || result=$?
+                printf '%s\0' "$@" "${result}" >>"${case_root}/events" || exit 98
+                return "${result}"
+                ;;
+            rm)
+                printf '%s\0' root "$@" 42 >>"${case_root}/events" || exit 98
+                printf 'injected root cleanup failure\n' >&2
+                return 42
+                ;;
+        esac
+    fi
     if [[ $1 == mktemp && ${phase} == mktemp-error ]]; then
         return 1
     fi
@@ -651,7 +692,7 @@ exit 99
 '''
 
 
-def remaining_stages(case, slot, phase):
+def inspect_stages(case, slot, phase):
     """Only direct children of the case and the requested /tmp stage are eligible."""
     try:
         raw = (case/'paths').read_bytes()
@@ -677,23 +718,33 @@ def remaining_stages(case, slot, phase):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISDIR(info.st_mode) or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity:
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or f'{info.st_dev}:{info.st_ino}'.encode('ascii') != identity):
             raise RuntimeError('replaced staging directory')
         pending.append((path, info))
-    expected = ['bootstrap'] if slot == 'rpmfusion' or (slot == 'bootstrap' and phase == 'acquisition') else []
+    expected = ['bootstrap'] if slot == 'rpmfusion' or (
+        slot == 'bootstrap' and phase in ('acquisition', 'cleanup-error')) else []
     if slot != 'bootstrap' and phase not in ('mktemp-error', 'unsafe-path'):
         expected.append(slot)
     if roles != expected:
         raise RuntimeError(('staging acquisitions', roles, expected))
-    return pending
+    return dict(zip(roles, fields[0:-1:2], strict=True)), pending
+
+
+def remove_empty_stage(path, info):
+    if not os.path.samestat(info, path.lstat()):
+        raise RuntimeError('staging directory changed before recovery')
+    path.rmdir()
 
 
 for slot in ('application', 'rpmfusion', 'bootstrap'):
-    phases = ('acquisition', 'mktemp-error', 'empty') if slot == 'bootstrap' else (
+    phases = ('acquisition', 'mktemp-error', 'empty', 'cleanup-error') if slot == 'bootstrap' else (
         'acquisition', 'registered', 'repeat', 'chmod-error', 'mktemp-error', 'unsafe-path')
+    if slot == 'rpmfusion':
+        phases += ('root-cleanup-error',)
     for phase in phases:
         names = ('HUP', 'INT', 'TERM') if phase in ('acquisition', 'registered') else ('TERM',)
-        if slot == 'bootstrap' and phase != 'acquisition':
+        if (slot == 'bootstrap' and phase != 'acquisition') or phase == 'root-cleanup-error':
             names = ('none',)
         for name in names:
             case = root / f'stage-{slot}-{phase}-{name}'
@@ -707,10 +758,27 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
             try:
                 result = subprocess.run(['bash', '-c', body, 'bash', str(library), str(case), slot, phase, name],
                                         env=environment, capture_output=True, timeout=10, check=False)
-                expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path', 'empty') else 128 + getattr(signal, 'SIG'+name)
+                if phase == 'cleanup-error':
+                    expected = 69
+                    if result.stderr.splitlines() != [
+                        b'injected bootstrap network failure',
+                        b'Error: unable to download the RPM Fusion signing certificate.',
+                        b'injected bootstrap cleanup failure',
+                        b'Error: unable to remove the RPM Fusion verification directory.',
+                    ]:
+                        raise RuntimeError(('bootstrap double failure not observed', result.stderr))
+                elif phase == 'root-cleanup-error':
+                    expected = 70
+                    if result.stderr.splitlines() != [
+                        b'injected root cleanup failure',
+                        b'Error: unable to remove root-owned RPM Fusion staging.',
+                    ]:
+                        raise RuntimeError(('root cleanup failure not observed', result.stderr))
+                else:
+                    expected = 70 if phase in ('chmod-error', 'mktemp-error', 'unsafe-path', 'empty') else 128 + getattr(signal, 'SIG'+name)
                 if result.returncode != expected:
                     raise RuntimeError((slot, phase, name, result.returncode, expected, result.stderr))
-                if slot == 'bootstrap' and phase != 'acquisition':
+                if slot == 'bootstrap' and phase in ('mktemp-error', 'empty'):
                     marker = (b'injected bootstrap allocator failure\n' if phase == 'mktemp-error'
                               else b'injected empty bootstrap allocation\n')
                     if (result.stderr.count(marker) != 1
@@ -718,26 +786,70 @@ for slot in ('application', 'rpmfusion', 'bootstrap'):
                         raise RuntimeError(('bootstrap failure not observed', result.stderr))
                 if (foreign/'keep').read_text() != 'unowned input\n':
                     raise RuntimeError((slot, phase, 'foreign path was changed'))
-                if remaining_stages(case, slot, phase):
+                stages, pending = inspect_stages(case, slot, phase)
+                if phase == 'root-cleanup-error':
+                    stage = stages['rpmfusion']
+                    events = (
+                        b'dnf', b'install', b'--assumeyes', b'--setopt=localpkg_gpgcheck=True',
+                        stage + b'/rpmfusion-release.rpm', b'0',
+                        b'root', b'rm', b'-rf', b'--', stage, b'42',
+                        b'local', b'rm', b'-rf', b'--', stages['bootstrap'], b'0',
+                    )
+                    if (case/'events').read_bytes() != b'\0'.join(events) + b'\0':
+                        raise RuntimeError('expected DNF success, root cleanup failure, then local cleanup')
+                if phase in ('cleanup-error', 'root-cleanup-error'):
+                    if len(pending) != 1 or os.fsencode(pending[0][0]) != stages[slot]:
+                        raise RuntimeError('only the recorded failed removal may leave a directory')
+                    remove_empty_stage(*pending[0])
+                elif pending:
                     raise RuntimeError((slot, phase, name, 'orphan staging'))
             except BaseException as failure:
                 # The outer fixture owns the case. Never recursively remove a
                 # path derived from child output, even during timeout recovery.
                 try:
-                    for path, info in remaining_stages(case, slot, phase):
-                        if path.parent == Path('/tmp') and os.path.samestat(info, path.lstat()):
-                            path.rmdir()
+                    _, pending = inspect_stages(case, slot, phase)
+                    for path, info in pending:
+                        if path.parent == Path('/tmp'):
+                            remove_empty_stage(path, info)
                 except (OSError, RuntimeError) as secondary:
                     failure.add_note(f'Staging recovery failed: {secondary}')
                 raise
-print('Fedora staging acquisition, registration, repeated signals and chmod failures passed.')
+
+# Exercise the other two EXIT status combinations without allocating a stage.
+cleanup_probe = r'''
+source "$1"
+root_result=$2
+local_result=$3
+remove_root_stage() {
+    [[ $# == 1 && $1 == synthetic-root ]] || exit 98
+    printf 'root\n'
+    return "${root_result}"
+}
+rm() {
+    [[ $# == 3 && $1 == -rf && $2 == -- && $3 == synthetic-local ]] || exit 98
+    printf 'local\n'
+    return "${local_result}"
+}
+trap 'cleanup_rpm_fusion synthetic-root synthetic-local' EXIT
+exit "$4"
+'''
+for initial, privileged, local, expected, diagnostic in (
+    (0, 0, 42, 70, b'Error: unable to remove the RPM Fusion verification directory.\n'),
+    (73, 42, 0, 73, b'Error: unable to remove root-owned RPM Fusion staging.\n'),
+):
+    result = subprocess.run(['bash', '-c', cleanup_probe, 'bash', str(library.absolute()),
+                             str(privileged), str(local), str(initial)],
+                            cwd=root, capture_output=True, timeout=10, check=False)
+    if (result.returncode, result.stdout, result.stderr) != (expected, b'root\nlocal\n', diagnostic):
+        raise RuntimeError(('RPM Fusion cleanup priority', initial, result.returncode, result.stdout, result.stderr))
+print('Fedora staging acquisition, registration, repeated signals, chmod and cleanup failures passed.')
 PY_STAGING_SIGNALS
 }
 
 test_runtime_version_report() {
     local library_copy=$1
     local root="${TEST_ROOT}/version probes"
-    local mode='' expected=0 diagnostic=''
+    local mode='' expected=0 diagnostic='' reported_version='' expected_calls=''
 
     mkdir -- "${root}"
     # Redirect only the two installed paths in this copy. The runtime
@@ -748,8 +860,12 @@ test_runtime_version_report() {
         "${library_copy}" >"${root}/report.sh"
     cat >"${root}/runtime-manager.sh" <<'EOF_VERSION_MANAGER'
 #!/usr/bin/env bash
-[[ $# == 1 && $1 == update ]] && exit 0
+if [[ $# == 1 && $1 == update ]]; then
+    printf 'update %s\n' "${YTDLP_ARIA2_YTDLP_CHANNEL:?}" >&3 || exit 92
+    exit 0
+fi
 [[ $# == 2 && $1 == path ]] || exit 92
+printf 'path %s\n' "$2" >&3 || exit 92
 case $2 in
     yt-dlp) printf '%s\n' fixture_ytdlp ;;
     deno) printf '%s\n' fixture_deno ;;
@@ -757,10 +873,10 @@ case $2 in
 esac
 EOF_VERSION_MANAGER
     chmod 0700 -- "${root}/runtime-manager.sh"
-    for mode in success failed-ytdlp failed-deno empty-ytdlp empty-deno; do
+    for mode in success nightly failed-ytdlp failed-deno empty-ytdlp empty-deno; do
         diagnostic=''
         case ${mode} in
-            success) expected=0 ;;
+            success | nightly) expected=0 ;;
             failed-ytdlp | failed-deno) expected=23 ;;
             empty-ytdlp)
                 expected=65
@@ -778,6 +894,8 @@ EOF_VERSION_MANAGER
 source "$1"
 [[ ${PRIVATE_DIR} == "$2" ]] || exit 91
 mode=$3
+export YTDLP_ARIA2_YTDLP_CHANNEL=stable
+[[ ${mode} != nightly ]] || YTDLP_ARIA2_YTDLP_CHANNEL=nightly
 exec 3>"$2/calls"
 fixture_application() { printf 'fixture application\n'; }
 ffmpeg() { printf 'fixture ffmpeg\n'; }
@@ -787,7 +905,11 @@ fixture_ytdlp() {
     [[ ${LC_ALL:-} == C && ${YTDLP_NO_PLUGINS:-} == 1 && $# == 4 && $1 == --ignore-config &&
         $2 == --no-plugin-dirs && $3 == --no-update && $4 == --version ]] || return 93
     [[ ${mode} == empty-ytdlp ]] && return 0
-    printf '2026.01.01\n'
+    if [[ ${YTDLP_ARIA2_YTDLP_CHANNEL} == nightly ]]; then
+        printf '2026.01.01.215500\n'
+    else
+        printf '2026.01.01\n'
+    fi
     [[ ${mode} != failed-ytdlp ]] || return 23
 }
 fixture_deno() {
@@ -803,14 +925,18 @@ fixture_deno() {
 update_managed_runtimes ytdlp_version deno_version
 report_fedora_installation 'RPM Fusion' "${ytdlp_version}" "${deno_version}"
 EOF_VERSION_REPORT
-        if [[ ${mode} == *-ytdlp ]]; then
-            assert_equals yt-dlp "$(<"${root}/calls")" 'stop after the first runtime failure'
-        else
-            assert_equals $'yt-dlp\ndeno' "$(<"${root}/calls")" 'one invocation per runtime'
-        fi
-        if [[ ${mode} == success ]]; then
-            assert_text_contains "${ASSERT_STDOUT}" $'\n2026.01.01\ndeno 2.0.0\n' 'initial runtime versions'
-            assert_text_contains "${ASSERT_STDOUT}" $'yt-dlp      : 2026.01.01\nDeno        : deno 2.0.0' 'reported versions'
+        expected_calls='update stable'
+        [[ ${mode} != nightly ]] || expected_calls='update nightly'
+        expected_calls+=$'\npath yt-dlp\npath deno\nyt-dlp'
+        [[ ${mode} == *-ytdlp ]] || expected_calls+=$'\ndeno'
+        assert_equals "${expected_calls}" "$(<"${root}/calls")" "runtime update, path and probe order (${mode})"
+        if [[ ${mode} == success || ${mode} == nightly ]]; then
+            reported_version=2026.01.01
+            [[ ${mode} != nightly ]] || reported_version+=.215500
+            assert_equals 'Installing/updating verified yt-dlp and Deno runtimes for the current user...' \
+                "${ASSERT_STDOUT%%$'\n'*}" 'channel-neutral runtime announcement'
+            assert_text_contains "${ASSERT_STDOUT}" $'\n'"${reported_version}"$'\ndeno 2.0.0\n' 'initial runtime versions'
+            assert_text_contains "${ASSERT_STDOUT}" "yt-dlp      : ${reported_version}"$'\nDeno        : deno 2.0.0' 'reported versions'
             assert_text_not_contains "${ASSERT_STDOUT}" 'engine details' 'Deno version first line only'
         else
             assert_text_not_contains "${ASSERT_STDOUT}" 'Installation completed successfully.' 'no premature success'

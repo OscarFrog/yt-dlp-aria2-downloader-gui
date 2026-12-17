@@ -2794,7 +2794,9 @@ The automated suite checks, among other things:
   `--disable` first to curl. The ordered source check covers the same two
   downloads in media CI. Personal curl settings must not change either transfer.
 - the installer probes each managed runtime once after updating. The fixture
-  checks the arguments, first lines and both displays. A nonzero probe keeps
+  checks the channel passed to the mock update, the order of path requests
+  and probes, the arguments, the neutral announcement and both displays of
+  the first lines for stable and nightly yt-dlp. A nonzero probe keeps
   its status even after printing a version. An empty first line fails with 65.
   Neither case may print a success report.
 - root-owned Fedora staging mutation tests that replace the original
@@ -2809,6 +2811,13 @@ The automated suite checks, among other things:
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.
   Keep the HUP, INT and TERM checks for successful allocation separate;
+- combine an RPM Fusion download failure with a failed local removal and
+  require the original status 69. After successful mock DNF, fail the
+  privileged removal and check the ordered arguments, successful local
+  cleanup and status 70. Recover only the recorded empty directory after
+  checking its identity again. Also exercise the EXIT handler in isolation.
+  A local removal failure after success must return 70. A privileged
+  removal failure must preserve status 73 and still allow local cleanup.
 - a resolved target ending in `.rpm` followed by LF must not select the
   neighbouring `.rpm` file. A valid RPM below a parent ending in LF must
   still resolve to the requested inode;
