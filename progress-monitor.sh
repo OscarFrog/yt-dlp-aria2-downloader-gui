@@ -27,7 +27,33 @@ process_is_running() {
     local -a stat_record=()
     local process_state=''
 
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # This monitor also runs standalone. Only a confirmed missing entry
+        # permits the final drain after a failed presence probe.
+        local absent=''
+        if ! absent=$(
+            python3 -I -S -B - "/proc/${pid}" 2>/dev/null <<'PY_MONITOR_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print(1)
+except OSError:
+    raise SystemExit(1) from None
+else:
+    print(0)
+PY_MONITOR_ABSENCE
+        ); then
+            return 2
+        fi
+        case ${absent} in
+            0) return 0 ;;
+            1) return 1 ;;
+            *) return 2 ;;
+        esac
+    fi
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
@@ -1188,6 +1214,7 @@ drain_progress_log() {
 monitor_worker_progress() {
     local chunk=''
     local read_status=0
+    local observation_failed=false
 
     while true; do
         chunk=''
@@ -1207,9 +1234,10 @@ monitor_worker_progress() {
             message='Progress information is unavailable; the download continues...'
         fi
 
-        # process_is_running is deliberately used as a liveness predicate.
-        # shellcheck disable=SC2310
-        if ! process_is_running "${WORKER_PID}"; then
+        # shellcheck disable=SC2310 # Only confirmed exit permits a final drain.
+        if process_is_running "${WORKER_PID}"; then
+            observation_failed=false
+        elif (($? == 1)); then
             # The worker has stopped, but it may have appended bytes after the read
             # at the top of this iteration. Drain the regular file to its final EOF
             # before processing a last unterminated record.
@@ -1218,6 +1246,13 @@ monitor_worker_progress() {
             # shellcheck disable=SC2310
             render_tick || exit 0
             break
+        elif [[ ${observation_failed} == true ]]; then
+            monitor_stderr 'Error: unable to confirm download worker presence.'
+            exit 1
+        else
+            # One fresh observation on the next progress tick. A persistent
+            # reader failure must not hold the progress dialog open forever.
+            observation_failed=true
         fi
 
         # A closed Zenity pipe ends the monitor normally.

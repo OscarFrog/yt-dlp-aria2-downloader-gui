@@ -4534,7 +4534,12 @@ distinct from a missing result, which requires independent procfs proof of
 absence or a changed generation before tracking can be released without a child status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
-a successful simulated kill -0. Inject a failed field split with a
+a successful simulated kill -0. Refuse the probe for a visible worker, a
+looping entry and a missing PID. Only the missing PID permits the final
+drain. Simulate an absence reader that prints 1 then fails. Require one
+retry, a final drain only after recovery, and a technical failure without
+a drain on persistent faults. For the engine, forbid wait on the looping entry and require the
+worker to remain tracked. Inject a failed field split with a
 plausible prefix of the start ticks. Require a marker for each injection
 and refuse both assignment and identity confirmation from that prefix.
 Refusal diagnostics retain status 69 and expose only a bounded category/errno;

@@ -1180,6 +1180,8 @@ process_is_running() {
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
     # A refused probe can still leave a readable current or recycled PID.
     if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
+        process_directory_is_absent "/proc/${pid}" || return 0
         return 1
     fi
 

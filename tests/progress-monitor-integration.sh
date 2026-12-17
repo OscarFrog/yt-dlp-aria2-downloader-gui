@@ -12,6 +12,8 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly PROJECT_DIR
 # shellcheck disable=SC1090
 source "${PROJECT_DIR}/tests/lib/assert.sh"
+# shellcheck disable=SC1090 # Use the project-owned child absence check before wait.
+source "${PROJECT_DIR}/private-process-signals.sh"
 
 for required_command in awk bash cmp grep head mkdir mkfifo mktemp python3 rm sed sleep stat tail timeout tr wc; do
     require_test_command "${required_command}"
@@ -136,7 +138,11 @@ process_is_running() {
     local process_state=''
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        # shellcheck disable=SC2310 # Uncertainty must retain the worker.
+        process_directory_is_absent "/proc/${pid}" || return 0
+        return 1
+    fi
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
             || [[ ${stat_record[0]-} != *$'\n' ]]; then

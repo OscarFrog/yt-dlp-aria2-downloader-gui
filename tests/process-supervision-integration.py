@@ -4844,6 +4844,58 @@ for terminal in Z X; do
 done
 printf 'alive\n'
 '''
+        refused_monitor = monitor + r'''
+ln -s -- 900007 900007
+probes=0
+kill() {
+    [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$candidate" ]] || exit 122
+    probes=$((probes + 1))
+    return 1
+}
+for candidate in 900001 900007 900008; do
+    result=0
+    process_is_running "$candidate" || result=$?
+    if [[ $candidate == 900008 ]]; then
+        [[ $result == 1 ]] || exit 123
+    else
+        [[ $result == 0 ]] || exit 124
+    fi
+done
+[[ $probes == 3 ]] || exit 125
+'''
+        monitor_retry = refused_monitor + r'''
+: >progress.log
+WORKER_PID=900008 LOG_FILE=progress.log
+exec 3<progress.log
+python3() {
+    [[ $1 == -I && $2 == -S && $3 == -B && $4 == - && $5 == ./900008 ]] || exit 90
+    printf 'attempt\n' >>attempts
+    if [[ -s retry && $reader == transient ]]; then
+        command python3 "$@"
+        return $?
+    fi
+    printf '1\n'
+    return 71
+}
+drain_progress_log() { printf 'drained\n'; }
+render_tick() { printf 'render\n'; }
+sleep() {
+    [[ $1 == 0.4 && ! -s retry ]] || exit 98
+    printf 'tick\n' >retry
+}
+for reader in transient persistent; do
+    : >attempts
+    : >retry
+    status=0
+    (monitor_worker_progress) 2>diagnostic || status=$?
+    [[ $(<attempts) == $'attempt\nattempt' && $(<retry) == tick ]] || exit 91
+    if [[ $reader == transient ]]; then
+        [[ $status == 0 && ! -s diagnostic ]] || exit 92
+    else
+        [[ $status == 1 && $(<diagnostic) == 'Error: unable to confirm download worker presence.' ]] || exit 93
+    fi
+done
+'''
         common = monitor + r'''
 process_is_session_group_leader 900001 "$BASHPID" leader false
 process_is_direct_child_of 900001 "$BASHPID" child false
@@ -5061,7 +5113,7 @@ done
 ''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'
                  'wrapper changed\nwrapper changed\n'),
             ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
-                                            'private_paths_are_absent'), r'''
+                                            'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
 mkdir 900004
 { printf '900004 (pre) S %s 700000 700000' "$BASHPID"; printf ' 0%.0s' {1..15}; printf ' 12345\n'; } >900004/stat
@@ -5126,13 +5178,28 @@ wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 106
 DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344
 mv -- 900004 gone
+(
+    ln -s -- 900004 900004
+    probes=0 result=0
+    kill() {
+        [[ $# == 3 && $1 == -0 && $2 == -- && $3 == 900004 ]] || exit 126
+        probes=$((probes + 1))
+        return 1
+    }
+    wait() { exit 116; }
+    wait_for_download_exit 1 || result=$?
+    [[ $result == 1 && $probes == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 117
+)
+mv -- 900004 unsearchable
 wait_for_download_exit 1
 [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
 ''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
                  'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
-                 'wait unavailable\nheld\nwait unavailable\nwait unavailable\n'),
-            ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
-            ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
+                 'wait unavailable\nheld\nwait unavailable\nheld\nwait unavailable\n'),
+            ('progress-monitor.sh', ('process_is_running', 'monitor_worker_progress', 'monitor_stderr'),
+             monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'),
+            ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
+             refused_monitor, 'alive\n'),
             ('download-video.sh', direct + ('signal_download_session_members',), common + r'''
 REUSE_CURRENT_SESSION=false
 signal_owned_process() { local IFS=' '; printf 'send %s\n' "$*"; }
