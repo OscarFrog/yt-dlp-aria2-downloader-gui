@@ -2932,11 +2932,11 @@ initialize_gui_environment() {
     readonly DOWNLOAD_SCRIPT="${SCRIPT_DIR}/download-video.sh"
     readonly PROGRESS_MONITOR="${SCRIPT_DIR}/progress-monitor.sh"
 
-    if [[ ! -x ${DOWNLOAD_SCRIPT} ]]; then
+    if [[ ! -f ${DOWNLOAD_SCRIPT} || ! -x ${DOWNLOAD_SCRIPT} ]]; then
         show_error 'download-video.sh is missing or not executable.'
         exit 1
     fi
-    if [[ ! -r ${PROGRESS_MONITOR} ]]; then
+    if [[ ! -f ${PROGRESS_MONITOR} || ! -r ${PROGRESS_MONITOR} ]]; then
         show_error 'progress-monitor.sh is missing or not readable.'
         exit 1
     fi

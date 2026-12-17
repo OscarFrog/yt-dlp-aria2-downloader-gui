@@ -2961,6 +2961,9 @@ The automated suite checks, among other things:
   Exercise GUI configuration and state aliases with a trailing LF and a
   valid sibling. Verify the HOME fallback and the same control-character
   policy for private GUI roots under C and C.UTF-8, leaving LC_ALL intact.
+  Substitute a readable and searchable directory for the engine and then
+  for the monitor. Require the precise startup error and status 1 before
+  any URL prompt or retained session log.
   A failed, NUL-containing, truncated or multiline XDG reply must never
   preselect an existing sibling. Require the exact probe sequence and the
   fallback directory after each refusal. Check the YouTube menu under C,

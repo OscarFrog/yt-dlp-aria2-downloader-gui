@@ -1647,8 +1647,48 @@ test_mock_gui_state_initialization() {
     local unsafe_home_error_capture unsafe_home_parent unsafe_home_path
     local unsafe_tmp_dir unsafe_tmp_parent unsafe_xdg_config
     local unsafe_xdg_parent unsafe_xdg_state
+    local bundle peer requirement script_name
     # shellcheck disable=SC2034 # Read indirectly through nameref helpers.
     local -a mktemp_probe_arguments=()
+
+    # A searchable, readable directory satisfies both permission checks.
+    # An installation error must use the initial title and precede URL entry.
+    for script_name in download-video.sh progress-monitor.sh; do
+        if [[ ${script_name} == download-video.sh ]]; then
+            peer=progress-monitor.sh
+            requirement=executable
+        else
+            peer=download-video.sh
+            requirement=readable
+        fi
+        bundle=$(mktemp -d --tmpdir="${TEST_ROOT}" 'gui-admission.XXXXXXXX') \
+            || test_error 'Cannot isolate GUI startup files.'
+        install -m 0755 -- "${PROJECT_DIR}/download-video-gui.sh" \
+            "${PROJECT_DIR}/${peer}" "${bundle}/"
+        install -m 0644 -- "${PROJECT_DIR}/private-aria2-plan.py" \
+            "${PROJECT_DIR}/private-process-signals.sh" \
+            "${PROJECT_DIR}/private-process-supervisor.py" "${bundle}/"
+        mkdir -m 0700 -- "${bundle}/runtime" "${bundle}/config" \
+            "${bundle}/state" "${bundle}/dialogs"
+        mkdir -m 0755 -- "${bundle}/${script_name}"
+        [[ -d ${bundle}/${script_name} && -r ${bundle}/${script_name} && -x ${bundle}/${script_name} ]] \
+            || test_error "Cannot prepare the directory at ${script_name}."
+
+        prepare_argument_log "gui-directory-${script_name}"
+        assert_status 1 "GUI refuses a directory at ${script_name}" \
+            env MOCK_GUI_REAL="${bundle}/download-video-gui.sh" \
+            XDG_RUNTIME_DIR="${bundle}/runtime" XDG_CONFIG_HOME="${bundle}/config" \
+            XDG_STATE_HOME="${bundle}/state" MOCK_ERROR_CAPTURE="${bundle}/error" \
+            MOCK_ZENITY_BLOCK_MODE='' MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=0 \
+            MOCK_INVALID_URL_THEN_CANCEL=1 MOCK_ENTRY_ATTEMPT_MARKER="${bundle}/dialogs/entry" \
+            MOCK_QUESTION_ARGS_LOG="${bundle}/dialogs/question" \
+            MOCK_TEXT_INFO_ARGS_LOG="${bundle}/dialogs/viewer" "${GUI_UNDER_TEST}"
+        assert_mock_receipt "${bundle}/error" \
+            "--error --title=yt-dlp aria2 downloader --text=${script_name} is missing or not ${requirement}. --no-markup --ok-label=Close --width=520" \
+            "startup error for ${script_name}"
+        assert_directory_empty "${bundle}/dialogs" "${script_name} failure opened another dialog"
+        assert_directory_empty "${bundle}/state" "${script_name} failure created session logs"
+    done
 
     # Initialization failures must be visible when the GUI is launched without a terminal.
     home_error_capture="${TEST_ROOT}/home-init-error.txt"
