@@ -1620,6 +1620,8 @@ previous target or remove only its unusable pointer, never publish a dangling li
 If recovery retains the same target for both links, a verified rollback is
 idempotent. Its message describes the active version even when no switch occurs.
 Journal records split at the first `=` to preserve an exact target name.
+Replay requires three case-sensitive LF-terminated records and nonempty
+values. A NUL or a short read leaves both links and the journal untouched.
 The historical `old=-` and `previous=-` still mean an absent link. Only a
 literal dash in an existing link uses `old-literal=-` or `previous-literal=-`.
 Each spelling occupies the same field and duplicates are invalid. An older
@@ -1637,7 +1639,8 @@ never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the
 same inode before and after `flock`, and distinguishes ordinary contention from
 an operational locking failure. Runtime probe output is bounded before it is
-captured in the shell, and invalid-version diagnostics use the same truncation
+captured in the shell. The reader rejects NUL and incomplete data before
+interpreting versions or options. Invalid-version diagnostics use the same truncation
 limit as other probe failures. Environment timeout values are validated as whole
 decimal strings against fixed bounds before external operations.
 Mutating `ensure` and `update` operations repair an

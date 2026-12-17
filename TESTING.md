@@ -3115,7 +3115,8 @@ The automated suite checks, among other things:
   strict zero-network `require` mode, exact-tag stable/nightly/stable switching,
   isolation from personal curl/yt-dlp configuration and yt-dlp plugins, exact
   executable-version binding to the resolved yt-dlp and Deno release tags,
-  bounded runtime-probe output and invalid-version diagnostics, refusal of
+  bounded runtime-probe output and invalid-version diagnostics, including
+  a successful Deno probe with a NUL inside the installed version, refusal of
   each missing fragment or private media switch with status 69, the exact
   diagnostic and no attestation despite misleading help text, including
   wrapped examples that start with an exact option name. The external
@@ -3151,7 +3152,9 @@ The automated suite checks, among other things:
   (three cycles in ordinary validation and ten per dedicated stress run),
   interrupted-activation recovery with a regular journal retained on interruption
   and no journal entry (even a dangling symlink) after direct replay or public
-  recovery, explicit/automatic rollback, and
+  recovery. Reject empty, truncated, NUL-containing or miscapitalized records
+  without altering the journal or links. Check case-sensitive cleanup under
+  inherited glob options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial

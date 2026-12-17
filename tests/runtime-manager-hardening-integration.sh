@@ -182,6 +182,10 @@ for fd_path in /proc/\$\$/fd/*; do
     target=\$(readlink -- "\${fd_path}" 2>/dev/null || true)
     [[ \${target} != */yt-dlp-aria2-downloader/runtime/update.lock ]] || : >"\${MOCK_FD_LEAK_MARKER:?}"
 done
+if [[ \${MOCK_DENO_PROBE_NUL:-0} == 1 ]]; then
+    printf 'deno 2.8.\\x000\\n'
+    exit 0
+fi
 if [[ \${MOCK_DENO_PROBE_FAILURE:-0} == 1 ]]; then
     printf '%s\n' 'mock Deno probe failure' >&2
     printf '%*s\n' 300000 oversized-deno-diagnostic >&2
@@ -781,6 +785,12 @@ test_bounded_runtime_probes() {
     local scan_status=0
     local status=0
 
+    MOCK_DENO_PROBE_NUL=1 MOCK_NETWORK_FORBIDDEN=1 \
+        "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
+    assert_equals 69 "${status}" 'Deno version containing a NUL is rejected'
+    assert_file_contains "${diagnostic_file}" 'invalid NUL in Deno runtime probe output.' \
+        'invalid Deno version reached bounded capture'
+    status=0
     MOCK_YTDLP_OVERSIZED_HELP=1 MOCK_NETWORK_FORBIDDEN=1 \
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     [[ ${status} == 69 ]] \
@@ -1587,7 +1597,8 @@ test_missing_old_activation_journal() {
     ln -s 2.7.0 "${root}/previous"
     # The committed new target matches current even if a duplicate overrides
     # old. A missed rejection would therefore complete replay, not fail later.
-    for invalid in $'old=2.7.0\nold-literal=-\nprevious=-' \
+    for invalid in $'old=\nprevious=-' $'old=-\nprevious=' \
+        $'old=2.7.0\nold-literal=-\nprevious=-' \
         $'old=2.7.0\nprevious=-\nprevious-literal=-' \
         $'old-literal=2.7.0\nprevious=-' \
         $'old=2.7.0\nprevious-literal=2.8.0'; do
@@ -1601,6 +1612,30 @@ test_missing_old_activation_journal() {
         assert_link_target "${root}/current" 2.8.0 'invalid literal changed current'
         assert_link_target "${root}/previous" 2.7.0 'invalid literal changed previous'
     done
+    for invalid in 'old=2.7.\00000\nprevious=-\nnew=2.8.0\n' \
+        'old=-\nprevious=-\nnew=2.8.0\n\000' 'old=-\nprevious=-\nnew=2.8.0' \
+        'Old=-\nprevious=-\nnew=2.8.0\n'; do
+        printf '%b' "${invalid}" >"${root}/expected"
+        printf '%b' "${invalid}" >"${root}/.activation-journal"
+        status=0
+        bash -O nocasematch -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+            bash "${source_copy}" "${root}" || status=$?
+        assert_equals 1 "${status}" 'damaged activation record'
+        cmp -s -- "${root}/expected" "${root}/.activation-journal" \
+            || fail 'rejected activation record was not preserved byte for byte'
+        assert_link_target "${root}/current" 2.8.0 'damaged record changed current'
+        assert_link_target "${root}/previous" 2.7.0 'damaged record changed previous'
+    done
+    printf 'keep\n' >"${root}/.Current.1.new"
+    printf 'stale\n' >"${root}/.current.1.new"
+    printf 'old=-\nprevious=2.7.0\nnew=2.8.0\n' >"${root}/.activation-journal"
+    bash -O nocaseglob -O failglob -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}"
+    assert_activation_journal_cleared "${root}" 'valid recovery left the journal'
+    assert_file_text_lf "${root}/.Current.1.new" keep 'wrong-case file changed' 'missing wrong-case file'
+    [[ ! -e ${root}/.current.1.new && ! -L ${root}/.current.1.new ]] || fail 'stale activation file retained'
+    assert_link_target "${root}/current" 2.8.0 'valid recovery changed current'
+    assert_link_target "${root}/previous" 2.7.0 'valid recovery changed previous'
     root="${TEST_ROOT}/journal-occupied"
     mkdir -- "${root}"
     printf 'old=-\nprevious=-\nnew=2.9.5\n' >"${root}/.activation-journal"

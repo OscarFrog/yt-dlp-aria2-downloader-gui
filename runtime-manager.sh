@@ -11,6 +11,11 @@
 # which makes behavior depend on the caller. Every fallible operation below is
 # checked explicitly instead; nounset and pipefail remain enabled.
 set -uo pipefail
+# Match journal fields, link names and staging globs exactly even when
+# the caller exports interactive shell options.
+set +f
+unset GLOBIGNORE
+shopt -u nocasematch nocaseglob failglob dotglob
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'
@@ -558,6 +563,7 @@ capture_bounded_timed_output() {
     local capture_file=''
     local captured_output=''
     local capture_size=''
+    local LC_ALL=C read_status=0
     local producer_status=0
     local limiter_status=0
     local -a pipeline_status=()
@@ -584,19 +590,29 @@ capture_bounded_timed_output() {
         error "invalid bounded-output size from ${probe_name}."
         return 70
     fi
-    captured_output=$(run_child head -c "${RUNTIME_PROBE_MAX_BYTES}" \
-        -- "${capture_file}") || {
-        run_child rm -f -- "${capture_file}" || true
-        error "unable to read the bounded output from ${probe_name}."
-        return 70
-    }
+    # Read in bytes before any command substitution can join the two
+    # sides of a NUL into a different version or option name.
+    IFS= read -r -d '' -n "$((RUNTIME_PROBE_MAX_BYTES + 1))" captured_output \
+        <"${capture_file}" || read_status=$?
     run_child rm -f -- "${capture_file}" || {
         error "unable to remove the private capture for ${probe_name}."
         return 70
     }
+    if ((10#${capture_size} <= RUNTIME_PROBE_MAX_BYTES)); then
+        if ((read_status == 0)); then
+            error "invalid NUL in ${probe_name} output."
+            return 65
+        fi
+        if ((read_status != 1 || ${#captured_output} != 10#${capture_size})); then
+            error "unable to read the bounded output from ${probe_name}."
+            return 70
+        fi
+    fi
+    # Preserve the bounded text interface, including removal of trailing LF.
+    captured_output=$(printf '%s' "${captured_output:0:RUNTIME_PROBE_MAX_BYTES}") || return 70
     printf -v "${output_variable}" '%s' "${captured_output}" || return 70
 
-    if ((capture_size > RUNTIME_PROBE_MAX_BYTES)); then
+    if ((10#${capture_size} > RUNTIME_PROBE_MAX_BYTES)); then
         error "${probe_name} exceeded the ${RUNTIME_PROBE_MAX_BYTES}-byte output limit."
         return 65
     fi
@@ -786,6 +802,8 @@ recover_activation_transaction() {
     local seen_old=false
     local seen_previous=false
     local seen_new=false
+    local LC_ALL=C payload='' size='' status=0
+    local -a records=()
 
     [[ -e ${journal} || -L ${journal} ]] || {
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
@@ -797,9 +815,17 @@ recover_activation_transaction() {
         return 1
     fi
 
+    # Three single-component targets fit below 16 KiB even at Linux's
+    # pathname limit. A NUL, a short read or a missing final LF is damage,
+    # never permission to replace or remove a rollback link.
+    size=$(stat -c '%s' -- "${journal}") || return 1
+    IFS= read -r -d '' -n 16384 payload <"${journal}" || status=$?
+    [[ ${status} == 1 && ${#payload} == "${size}" && ${payload} == *$'\n' ]] || return 1
+    mapfile -t records <<<"${payload%$'\n'}" || return 1
     # Split once. IFS field splitting can drop a trailing '=' from a name.
-    while IFS= read -r record || [[ -n ${record} ]]; do
+    for record in "${records[@]}"; do
         case ${record} in
+            old= | previous=) return 1 ;;
             old=* | old-literal=-)
                 [[ ${seen_old} == false ]] || return 1
                 old_target=${record#*=}
@@ -819,7 +845,7 @@ recover_activation_transaction() {
                 ;;
             *) return 1 ;;
         esac
-    done <"${journal}"
+    done
 
     [[ ${seen_old} == true && ${seen_previous} == true && ${seen_new} == true ]] || {
         error "incomplete runtime activation journal: ${journal}"
