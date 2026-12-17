@@ -1681,7 +1681,11 @@ Both checks discard the verifier's standard output. Its exit status decides
 admission even if the diagnostic stream is closed or cannot accept a report.
 When fresh recovery activates a verified runtime and temporary cleanup
 then fails, the manager preserves the active link, reports the cleanup
-failure and returns 1 without a preparation receipt. The recovery status
+failure and returns 1 without a preparation receipt. If a registered
+temporary appears missing, only an explicit missing-entry result from
+`lstat` confirms absence. A lookup error leaves the object untouched and
+reports cleanup failure. Both paths release the descriptor and registration.
+The recovery status
 alone cannot establish whether the current runtime is invalid.
 Personal curl and yt-dlp configuration and yt-dlp plugins
 cannot alter these probes or downloads. A managed pair serves every profile.

@@ -3224,6 +3224,10 @@ The automated suite checks, among other things:
   validation and canonicalization, status 1 from reading `current`, inspecting
   `previous` and replaying the journal, and unchanged output variables.
   A searchable directory with no journal must still return success on replay.
+  For a registered temporary, compare confirmed absence after removal with
+  a looping parent. Require an explicit cleanup failure and preservation of
+  the original directory on uncertainty. Both paths must close the held
+  descriptor and retire the registration.
   Force ENAMETOOLONG only on the rollback target during replay. Confirm its
   identity relative to the open component directory, status 1 from the failed
   inspection and intact link identities, targets and journal bytes. An

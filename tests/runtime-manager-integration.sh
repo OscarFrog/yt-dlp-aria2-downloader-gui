@@ -489,6 +489,41 @@ printf '%s\0' "${chain_status}" "${home_status}" "${current_status}" \
     "${previous_status}" "${recovery_status}" "${resolved_home}" "${active_target}"
 '''
 
+    temporary_lookup = r'''source "$1" || exit 78
+register_runtime_temporary work "$PWD/parent/work" directory || exit 79
+fd=${RUNTIME_TEMP_FDS[work]}
+if [[ $2 == absent ]]; then
+    rmdir -- parent/work || exit 80
+else
+    mv -- parent saved && ln -s parent parent || exit 81
+fi
+status=0
+remove_runtime_temporary work || status=$?
+[[ ! -L /proc/$$/fd/$fd && -z ${RUNTIME_TEMP_PATHS[work]+x} &&
+    -z ${RUNTIME_TEMP_IDENTITIES[work]+x} && -z ${RUNTIME_TEMP_FDS[work]+x} &&
+    -z ${RUNTIME_TEMP_KINDS[work]+x} ]] || exit 82
+exit "$status"
+'''
+    for condition, code, fault in (('absent', 0, errno.ENOENT), ('loop', 1, errno.ELOOP)):
+        case = partial_case / ('temporary-' + condition)
+        work = case / 'parent' / 'work'
+        work.mkdir(parents=True, mode=0o700)
+        original = work.lstat()
+        result = subprocess.run(['bash', '-c', temporary_lookup, 'bash', str(source), condition],
+                                cwd=case, capture_output=True, timeout=5)
+        try:
+            work.lstat()
+        except OSError as error:
+            if error.errno != fault:
+                raise
+        else:
+            raise AssertionError('temporary lookup fault was not reached')
+        message = b'Warning: unable to confirm removal of a runtime temporary path.\n' if code else b''
+        if (result.returncode, result.stdout, result.stderr) != (code, b'', message):
+            raise AssertionError(('temporary cleanup verdict', condition, result.returncode, result.stderr))
+        if code and not os.path.samestat(original, (case / 'saved' / 'work').lstat()):
+            raise AssertionError('temporary lookup error changed the registered directory')
+
     def check_runtime_lookup(parent, expected_errno):
         for leaf in ('child', 'current', 'previous', '.activation-journal'):
             try:

@@ -100,6 +100,7 @@ remove_runtime_temporary() {
     local path=${RUNTIME_TEMP_PATHS[${slot}]:-}
     local temporary_fd=${RUNTIME_TEMP_FDS[${slot}]:-}
     local current_identity=''
+    local inspection=''
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
@@ -127,6 +128,28 @@ remove_runtime_temporary() {
             else
                 rm -f -- "${path}" || removal_status=1
             fi
+        fi
+    else
+        # Both tests can fail on a lookup error. Only ENOENT confirms that
+        # an earlier rename or removal consumed the registered name.
+        inspection=$(
+            run_child python3 -I -S -B - "${path}" 2>/dev/null <<'PY_TEMPORARY_ABSENCE'
+import os
+import sys
+
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError:
+    raise SystemExit(1) from None
+else:
+    raise SystemExit(1)
+PY_TEMPORARY_ABSENCE
+        ) || inspection=''
+        if [[ ${inspection} != absent ]]; then
+            warning 'unable to confirm removal of a runtime temporary path.'
+            removal_status=1
         fi
     fi
     if [[ -n ${temporary_fd} ]]; then
