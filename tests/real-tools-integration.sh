@@ -622,6 +622,7 @@ test_real_existing_assembled_output() {
     python3 -I -B - "${PROJECT_DIR}" "${TEST_ROOT}" "${MEDIA_ROOT}" "${PORT}" \
         "${SIMULATE_NETWORK}" "${SERVER_PID}" <<'PY_EXISTING_ASSEMBLED'
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -760,6 +761,31 @@ def final_snapshot(final):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
             info.st_ctime_ns,
             hashlib.sha256(final.read_bytes()).hexdigest())
+
+def check_hls_witness(path, reference):
+    assert not path.is_symlink(), "HLS witness replaced by a link"
+    current = final_snapshot(path)
+    fields = ("device", "inode", "size", "mtime", "ctime", "digest")
+    changed = [key for key, old, new in zip(fields, reference, current, strict=True) if old != new]
+    assert not changed, ("HLS witness changed", changed)
+
+def create_hls_witness(path, payload):
+    with path.open("xb") as stream:
+        written = stream.write(payload)
+        assert written == len(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        created = os.fstat(stream.fileno())
+    # A CIFS client can refresh the write timestamps on the first read.
+    # Reopen before freezing the baseline, never after starting the engine.
+    assert not path.is_symlink()
+    observed = path.read_bytes()
+    assert observed == payload
+    reference = final_snapshot(path)
+    assert reference[:3] == (created.st_dev, created.st_ino, len(payload))
+    assert reference[-1] == hashlib.sha256(payload).hexdigest()
+    check_hls_witness(path, reference)
+    return reference
 
 def two_http_streams():
     return [
@@ -994,7 +1020,8 @@ for extension, codecs in (("mp4", ["-c:v", "libx264", "-c:a", "aac"]),
                 "formats": [{"format_id": "av", "url": base + "/av.mp4", "ext": extension,
                              "protocol": "http", "vcodec": "h264", "acodec": "aac",
                              "http_headers": {"X-Fixture-Native": "1"}}]}
-    seed.write_text(json.dumps(metadata)); seed.chmod(0o600)
+    seed.write_text(json.dumps(metadata))
+    seed.chmod(0o600)
     before = len(media_requests())
     result, completed = run(scenario, "foreign-input", output)
     assert completed.returncode == 1, (completed.returncode, completed.stdout, completed.stderr)
@@ -1106,8 +1133,7 @@ for label, url, headers, status_only in (
     if sys.argv[5] == "true":
         output.chmod(0o777)
     witness = output / "unrelated-user-file.txt"
-    witness.write_bytes(b"Pre-existing user bytes must remain unchanged.\n")
-    initial = final_snapshot(witness)
+    initial = create_hls_witness(witness, b"Pre-existing user bytes must remain unchanged.\n")
     metadata = hls_metadata("live-" + label, url, headers, live=True)
     if status_only:
         metadata.pop("is_live")
@@ -1125,7 +1151,7 @@ for label, url, headers, status_only in (
     assert len(media_requests()) == before, "refused live HLS requested media"
     assert not result.exists(), "refused live HLS published a success record"
     assert sorted(output.iterdir()) == [witness], "refused live HLS left or removed destination files"
-    assert final_snapshot(witness) == initial, "refused live HLS changed a pre-existing user file"
+    check_hls_witness(witness, initial)
     assert not any(secret.encode() in completed.stdout + completed.stderr
                    for secret in (url_token, auth_token, cookie_token)), "live refusal disclosed a private diagnostic value"
 print("Real HLS selection exposes the controlled baseline; live refusal precedes FFmpeg, while private VOD stays native.")
@@ -1144,8 +1170,7 @@ output.mkdir(mode=0o700)
 if sys.argv[5] == "true":
     output.chmod(0o777)
 witness = output / "unrelated-user-file.txt"
-witness.write_bytes(b"unchanged user file\n")
-original_witness = final_snapshot(witness)
+original_witness = create_hls_witness(witness, b"unchanged user file\n")
 result = root / "missing-fragment.result"
 missing.rename(saved)
 try:
@@ -1163,7 +1188,7 @@ try:
     assert not list(output.glob("*.mkv")), "missing HLS fragment published final media"
     if local_hls_output:
         assert list(output.glob("*.part")) and list(output.glob("*.ytdl")), "resumable HLS state was not retained"
-    assert final_snapshot(witness) == original_witness
+    check_hls_witness(witness, original_witness)
 finally:
     saved.rename(missing)
 restart_before = len(media_requests())
@@ -1178,7 +1203,7 @@ assert "/hls/" + missing.name in restart_requests
 if local_hls_output:
     assert "/hls/" + segments[0].name not in restart_requests, "completed fragment was fetched again"
 assert Path(result.read_text().strip()).is_file()
-assert final_snapshot(witness) == original_witness
+check_hls_witness(witness, original_witness)
 print("Missing middle HLS fragment fails after retries; repaired source succeeds and preserves user data.")
 if local_hls_output:
     print("Local HLS retry resumes its previously acquired fragment.")
@@ -1224,7 +1249,6 @@ print("Missing terminal video and audio HLS fail; temporary audio loss succeeds 
 
 # Keep a real retry outstanding while observing its owned native consumer.
 # Subreaping belongs only to this sequential test controller, not the engine.
-import importlib.util
 witness_spec = importlib.util.spec_from_file_location(
     "hls_cancellation_witness", project / "tests/hls-cancellation-witness.py")
 witness_module = importlib.util.module_from_spec(witness_spec)

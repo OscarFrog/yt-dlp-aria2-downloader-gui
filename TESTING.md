@@ -5495,6 +5495,11 @@ return 77 with `CIFS qualification: NOT EXECUTED`; mixed
 write. Ordinary and simulated real-tool runs explicitly report real CIFS as
 not executed. A successful real-share verdict covers only the exercised media
 flows, not server outages, quotas or mount configurations left untested below.
+Before starting the engine, flush and reopen each HLS preservation witness.
+CIFS may refresh timestamps on the first read. Verify the created identity,
+size and bytes and require two matching snapshots after that read. Compare
+device, inode, size, mtime, ctime and digest against this same reference
+after refusal and retry. Never refresh the reference after an engine attempt.
 An operator may prepare a Fedora 45 mount with SMB Unix extensions disabled
 and fixed `file_mode=0755,dir_mode=0755` (or an equivalent test configuration).
 A media file must be writable while `chmod 600` leaves its visible mode
