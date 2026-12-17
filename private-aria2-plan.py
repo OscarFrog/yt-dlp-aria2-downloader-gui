@@ -1120,6 +1120,15 @@ def selected_download(plan: object) -> dict:
     return result
 
 
+def planned_final_name(destination: Path, root: dict, mode: str, hls: bool) -> str:
+    """Derive the same basename at reservation and again at native preflight."""
+    if root.get('arte_selection') is not None:
+        return destination.stem + '.tracks.mkv'
+    if hls and destination.suffix == '.mkv':
+        return destination.stem + '.remuxed.mkv'
+    return destination.with_suffix('.mkv').name if mode == 'video' else destination.name
+
+
 def resource_plan(args: argparse.Namespace) -> int:
     output = resolve_output_directory(args.output_dir)
     final = resolve_output_directory(args.final_output_dir)
@@ -1192,11 +1201,7 @@ def resource_plan(args: argparse.Namespace) -> int:
     if binding is not None and incarnation is not None:
         binding = hashlib.sha256(json.dumps({'legacy_binding': binding,
                                             'incarnation': incarnation}, sort_keys=True).encode()).hexdigest()
-    final_name = destination.with_suffix('.mkv').name if args.mode == 'video' else destination.name
-    if args.hls and destination.suffix == '.mkv':
-        final_name = destination.stem + '.remuxed.mkv'
-    if root.get('arte_selection') is not None:
-        final_name = destination.stem + '.tracks.mkv'
+    final_name = planned_final_name(destination, root, args.mode, args.hls)
     state = {'version': 2, 'family': family, 'binding': binding,
              'legacy_binding': legacy_binding, 'incarnation': incarnation,
              'transaction': secrets.token_hex(32),
@@ -1351,6 +1356,12 @@ def read_resource_record(path: Path, *, missing_ok: bool = True) -> dict:
             or not isinstance(record.get('family'), str) or not record['family']
             or not valid_resource_identity(record.get('identity'))):
         raise PlanError('invalid resource ownership checkpoint')
+    # Older records may omit this field. A malformed completion marker
+    # cannot be treated as permission to resume an unchanged file.
+    completed = record.get('completed', '')
+    if not isinstance(completed, str) or completed in ('.', '..') or '/' in completed:
+        raise PlanError('invalid resource ownership checkpoint')
+    reject_controls(completed, 'resource ownership checkpoint', reject_whitespace=False)
     return record
 
 
@@ -1575,6 +1586,21 @@ def native_final_template(args: argparse.Namespace) -> str:
     state = None
     if getattr(args, 'ownership', None):
         state = checked_resource_location(read_json(Path(args.ownership), 'resource admission'))
+    destination = resolve_destination(
+        root.get("filename") or root.get("_filename"),
+        output_dir,
+        "yt-dlp requested filename",
+    )
+    expected_identity = parse_identity(args.final_output_identity)
+    final_output = Path(args.final_output_dir)
+    final_name = planned_final_name(destination, root, args.mode, getattr(args, 'hls', False))
+    if state is not None and (
+        Path(state['output']) != output_dir or Path(state['final']) != final_output
+        or state['identity'] != list(expected_identity)
+        or state['family'] != normalized_resource_name(destination.stem)
+        or state['final_name'] != final_name
+    ):
+        raise PlanError('resource admission does not match the native destination')
     if state is not None and (root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None):
         # check_native_final revoked the binding before entering this preflight.
         if resource_snapshot(state) != state.get('owned'):
@@ -1584,11 +1610,6 @@ def native_final_template(args: argparse.Namespace) -> str:
                            'identity': list(directory_identity(Path(state['output'])))}
             if resource_snapshot(local_state):
                 raise DestinationExistsError('Local workspace contains an unowned resource; preserved')
-    destination = resolve_destination(
-        root.get("filename") or root.get("_filename"),
-        output_dir,
-        "yt-dlp requested filename",
-    )
     extension = destination.suffix[1:]
     if args.mode == "audio" and not extension_is_representable(extension):
         raise PlanError("native audio filename has an unsupported extension")
@@ -1598,17 +1619,11 @@ def native_final_template(args: argparse.Namespace) -> str:
     for candidate in inputs:
         if entry_present(candidate) and not owned_native_input(candidate, getattr(args, 'ownership', None)):
             raise DestinationExistsError('native input already exists without authorized ownership; preserved')
-    expected_identity = parse_identity(args.final_output_identity)
-    final_output = Path(args.final_output_dir)
     with directory_descriptor(final_output) as final_fd:
         metadata = os.fstat(final_fd)
         if (metadata.st_dev, metadata.st_ino) != expected_identity:
             raise PlanError("final media destination changed before transfer")
         try:
-            final_name = (destination.with_suffix(".mkv").name
-                          if args.mode == "video" else destination.name)
-            if state is not None:
-                final_name = state['final_name']
             os.stat(final_name, dir_fd=final_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
@@ -2173,9 +2188,12 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             root_mount = descriptor_mount_id(workspace_fd)
             if root_mount != descriptor_mount_id(parent_fd):
                 raise PlanError("workspace is a mount boundary; preserving contents")
-            for filename, identity in kept.items():
-                if not anchored_file_matches(workspace_fd, filename.name, identity):
-                    raise PlanError("retained media identity changed; preserving workspace")
+            def check_retained() -> None:
+                for filename, identity in kept.items():
+                    if not anchored_file_matches(workspace_fd, filename.name, identity):
+                        raise PlanError("retained media identity changed; preserving workspace")
+
+            check_retained()
             entries = 0
             snapshot: dict[tuple[str, ...], tuple[int, int, int, int, int, int]] = {}
 
@@ -2183,7 +2201,10 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
                 nonlocal entries
                 if len(parts) > 64:
                     raise PlanError("workspace nesting is excessive; preserving contents")
-                for name in os.listdir(descriptor):
+                names = os.listdir(descriptor)
+                if not parts:
+                    check_retained()
+                for name in names:
                     entries += 1
                     if entries > 100000:
                         raise PlanError("workspace contains too many entries")
@@ -2236,6 +2257,7 @@ def cleanup_workspace(args: argparse.Namespace) -> int:
             walk(workspace_fd, (), remove=False)
             entries = 0
             walk(workspace_fd, (), remove=True)
+            check_retained()
             visible = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             if (visible.st_dev, visible.st_ino) != expected:
                 raise PlanError("workspace changed during cleanup")
@@ -2384,7 +2406,9 @@ def commit_plan(args: argparse.Namespace) -> int:
     output_dir = resolve_output_directory(raw_output_dir)
     staging_dir = resolve_staging_directory(raw_staging_dir, output_dir)
     if (
-        manifest.get("output_identity") != list(directory_identity(output_dir))
+        not valid_resource_identity(manifest.get("output_identity"))
+        or not valid_resource_identity(manifest.get("staging_identity"))
+        or manifest["output_identity"] != list(directory_identity(output_dir))
         or manifest.get("staging_identity") != list(directory_identity(staging_dir))
     ):
         raise PlanError("download output or staging directory identity changed")
@@ -2582,6 +2606,7 @@ def create_parser() -> argparse.ArgumentParser:
     native.add_argument("--final-output-dir", required=True)
     native.add_argument("--final-output-identity", required=True)
     native.add_argument("--mode", choices=("video", "audio"), default="video")
+    native.add_argument("--hls", action="store_true")
     native.add_argument("--ownership")
     native.set_defaults(handler=check_native_final)
 

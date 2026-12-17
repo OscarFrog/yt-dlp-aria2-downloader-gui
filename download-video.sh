@@ -1041,12 +1041,14 @@ capture_aria2_reply() {
 
 read_native_output_template() {
     local output_variable=$1 frame=''
+    local -a profile_options=()
+    [[ ${YOUTUBE_HLS_FIREFOX} != true ]] || profile_options+=(--hls)
     # shellcheck disable=SC2310 # Preserve the helper status on refusal.
     capture_aria2_reply frame check-native-final \
         --plan "${PRIVATE_ARIA2_PLAN}" --output-dir "${OUTPUT_DIR}" \
         --final-output-dir "${FINAL_OUTPUT_DIR}" \
         --final-output-identity "${FINAL_OUTPUT_IDENTITY}" --mode "${MODE}" \
-        --ownership "${RESOURCE_STATE_FILE}" || return $?
+        --ownership "${RESOURCE_STATE_FILE}" "${profile_options[@]}" || return $?
     [[ ${frame} == /* ]] || return 65
     [[ ${frame} != */ && ${frame} != *$'\n'* && ${frame} != *$'\r'* ]] || return 65
     printf -v "${output_variable}" '%s' "${frame}"

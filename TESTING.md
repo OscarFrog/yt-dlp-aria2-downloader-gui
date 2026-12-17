@@ -3442,6 +3442,10 @@ Network-destination regressions preserve completed multitrack components
 and intermediates on validation refusal while cleaning private authentication
 metadata, and retain normal cleanup for incomplete transfers and successful
 publication. Replaced paths and independent cleanup refusals remain protected.
+Rename a retained file during either root listing. Require a refusal and
+preserve both its contents and the untouched scratch file. Exercise malformed
+completion markers across registries, an unrelated final name in the same
+reserved family, and integer-valued floats in both manifest identity pairs.
 A barrier after a real successful worker reap checks the cancellation handoff;
 an old successful planning status cannot preserve an interrupted new transfer.
 

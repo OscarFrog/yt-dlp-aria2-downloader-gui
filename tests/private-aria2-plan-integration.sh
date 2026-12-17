@@ -3008,6 +3008,27 @@ assert (workspace / "foreign-link").is_symlink() and media.exists()
 changed = workspace / "changed"
 changed.write_bytes(b"owned temporary")
 real_listdir = module.os.listdir
+for turn in (1, 2):
+    moved = workspace / 'relocated.mp4'
+    visits = []
+
+    def move_retained(descriptor):
+        visits.append(descriptor)
+        if len(visits) == turn:
+            media.rename(moved)
+        return real_listdir(descriptor)
+
+    with patch.object(module.os, "listdir", move_retained):
+        try:
+            module.cleanup_workspace(cleanup_args)
+        except module.PlanError as exc:
+            assert "retained media identity changed" in str(exc)
+        else:
+            raise AssertionError("a renamed retained file was treated as scratch")
+    assert len(visits) == turn and moved.read_bytes() == b"valid retained media"
+    assert changed.read_bytes() == b"owned temporary"
+    moved.rename(media)
+
 calls = 0
 
 
@@ -5076,6 +5097,15 @@ for name, foreign_name in (('late-native.mp4', 'late-native.mp4'),
     preflight = argparse.Namespace(plan=owner.plan, output_dir=str(output),
         final_output_dir=str(output), final_output_identity=owner.final_output_identity,
         mode='video', ownership=owner.state)
+    if foreign_name != name:
+        original_state = Path(owner.state).read_bytes()
+        altered = json.loads(original_state)
+        altered["final_name"] = "late-final.other.mkv"
+        Path(owner.state).write_text(json.dumps(altered))
+        rejected(module.PlanError, module.check_native_final, preflight, diagnostic_id="PLAN_INVALID")
+        assert json.loads(Path(owner.state).read_bytes())["binding"] is None
+        assert file_snapshot(foreign) == before
+        Path(owner.state).write_bytes(original_state)
     if foreign_name == name:
         # The native preflight must reject malformed resume authority while
         # retaining the foreign file and the transaction's revoked binding.
@@ -5590,6 +5620,11 @@ for number, restore_fault in ((0, False), (signal.SIGHUP, False), (signal.SIGINT
     if not number:
         original_manifest = manifest.read_text()
         invalid = [('version', 2.0, 'unsupported transfer manifest version')]
+        for field in ('output_identity', 'staging_identity'):
+            pair = json.loads(original_manifest)[field]
+            pair[0] = float(pair[0])
+            assert pair == json.loads(original_manifest)[field]
+            invalid.append((field, pair, 'download output or staging directory identity changed'))
         for field in ('output_dir', 'staging_dir'):
             for suffix in ('\x00', '\ud800'):
                 invalid.append((field, str(output) + '/PRIVATE_MARKER' + suffix,

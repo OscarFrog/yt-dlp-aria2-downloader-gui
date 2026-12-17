@@ -507,7 +507,10 @@ Under all reservations, admission reads the complete checkpoint inventories
 from both roots before deciding once. A conflicting active checkpoint remains
 a refusal (75); malformed or unreadable observations fail explicitly. A passive
 checkpoint in either historical root may prove an unchanged resume, but a
-completed-file veto in the other root still applies. Admission also checks
+completed-file veto in the other root still applies. A missing or empty
+completion marker is allowed. Other values must be valid basenames.
+Native preflight derives the final name from the plan and profile again,
+then checks it against the reservation and both directories. Admission also checks
 completed names across coexisting records in the same root when directory
 handle support changes. A record for a proven different generation under its
 own distinct name does not veto. A completed name read at the selected record
@@ -1115,8 +1118,8 @@ The manifest producer emits `version` (integer 2), `output_dir` and
 has `staging_name` (`item-NNN.download`, three decimal digits) and `destination`
 (contained absolute path). Names and destinations must be unique. There is no
 absent/unknown sentinel for these required values. The consumer compares the
-version and identity arrays to expected values and validates required shapes;
-it does not separately enforce every producer's JSON numeric type. It rejects
+version and identity arrays to expected values. The version and both
+directory identity pairs require JSON integers. The consumer rejects
 changed directory identities, unsafe paths, empty/nonregular/symbolic sources,
 remaining `.aria2` control files and existing destinations before publication.
 Only a missing control entry allows that component to proceed. A dangling

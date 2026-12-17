@@ -2627,6 +2627,9 @@ python3() {
         return 0
     fi
     if [[ $2 == check-native-final ]]; then
+        if [[ $CASE != arte-* ]]; then
+            [[ $# == 15 && ${13} == --ownership && ${14} == "$RESOURCE_STATE_FILE" && ${15} == --hls ]] || return 94
+        fi
         if [[ $TEMPLATE_CASE == "$template_phase"-* ]]; then
             printf '%s\n' "$TEMPLATE_CASE" >>"$PWD/template-receipt" || return 91
             case $TEMPLATE_CASE in
@@ -3293,6 +3296,18 @@ read() {
         records = self.checkpoints()
         self.assertEqual(len(records), 2)
         self.assertEqual({row['completed'] for row in records.values()}, {'', partial.name})
+        completed = next(path for path, row in records.items() if row['completed'])
+        original = completed.read_bytes()
+        for marker in ([partial.name], None, True, 'sub/path', '..'):
+            with self.subTest(completed=marker):
+                completed.write_text(json.dumps(dict(records[completed], completed=marker)))
+                unchanged = {path: path.read_bytes() for path in records}
+                refused = self.launch()
+                self.finish(refused, 65)
+                self.assertIn('invalid resource ownership checkpoint', refused['diagnostic'].read_text())
+                self.assertEqual({path: path.read_bytes() for path in records}, unchanged)
+                self.assertEqual(partial.read_bytes(), b'completed synthetic resource')
+        completed.write_bytes(original)
         before = {path: path.read_bytes() for path in records}
         rejected = self.launch()
         self.finish(rejected, 1)
