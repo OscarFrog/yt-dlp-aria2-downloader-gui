@@ -85,8 +85,10 @@ def process_quiescent(pid, start):
 
 def process_fields(pid):
     fields = process_stat(Path(f'/proc/{pid}/stat'))
-    if not fields[19].isdecimal():
-        raise OSError('invalid process start time')
+    # int() also accepts signs and digit separators. Only decimal procfs
+    # fields can establish parentage, session membership or generation.
+    if not (fields[1].isdecimal() and fields[3].isdecimal() and fields[19].isdecimal()):
+        raise OSError('invalid process identity')
     return fields
 
 
@@ -126,6 +128,8 @@ def other_session_members_quiescent(pid, session):
                 fields = process_stat(path)
             except FileNotFoundError:
                 continue
+            if not fields[3].isdecimal():
+                raise OSError('invalid process session')
             if int(fields[3]) == session:
                 if not process_quiescent(path.parent.name, fields[19]):
                     return False

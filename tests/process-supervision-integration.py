@@ -276,7 +276,7 @@ class ObservationFailureTests(unittest.TestCase):
         for mode in ('nominal', 'send-close', 'close', 'close-restore',
                      'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
                      'send-reap-close-restore', 'supervise-send-close',
-                     'send-kill-close-restore', 'kill', 'interrupt-restore',
+                     'send-kill-close-restore', 'kill', 'kill-reap', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
                      'child-complete', 'child-interrupted', 'early-exit'):
             with self.subTest(mode=mode), ExitStack() as patches:
@@ -332,7 +332,9 @@ class ObservationFailureTests(unittest.TestCase):
                                                       denied if 'fork' in mode else None),
                     pidfd_open=operation('open', (813,), 912),
                     kill=operation('kill', (813, signal.SIGKILL), error=kill_fault if 'kill' in mode else None),
-                    waitpid=operation('reap', (813, 0), (813, 0), reap_fault if 'reap' in mode else None),
+                    waitpid=operation('reap', (813, os.WNOHANG if 'kill' in mode else 0),
+                                      (0, 0) if mode == 'send-kill-close-restore' else (813, 0),
+                                      reap_fault if 'reap' in mode else None),
                     waitid=waitid,
                     close=operation('close', (912,), error=close_fault if 'close' in mode else None),
                     waitstatus_to_exitcode=os.waitstatus_to_exitcode,
@@ -390,10 +392,7 @@ class ObservationFailureTests(unittest.TestCase):
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
                                          f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
                                          'waitid'))
-                    expected.append('kill')
-                    if 'kill' not in mode:
-                        expected.append('reap')
-                    expected.append('close')
+                    expected.extend(('kill', 'reap', 'close'))
                 with self.subTest(observation='owned cleanup phases and injections'):
                     self.assertEqual(events, expected + ['restore'])
                 if 'interrupt' in mode:
@@ -419,6 +418,8 @@ class ObservationFailureTests(unittest.TestCase):
                         primary = restore_fault
                     self.assertIs(caught.exception, primary)
                     notes = []
+                    if mode == 'kill-reap':
+                        notes.append('capability probe nonblocking reap failed')
                     if ('reap' in mode or 'kill' in mode) and primary is not kill_fault:
                         notes.append('capability probe child retirement failed')
                     if 'send' in mode and 'close' in mode:
@@ -6156,15 +6157,17 @@ printf '%s\n' "$status"
     def test_signal_helpers_reject_partial_process_identities(self):
         source = self.loaded_signal_functions('download-video.sh')
         for scenario in ('complete', 'short-stat', 'short-child', 'foreign-parent', 'changed-parent',
-                         'bad-start', 'bad-task-start', 'bad-child-start'):
+                         'bad-start', 'bad-task-start', 'bad-child-start', 'bad-session', 'bad-child-parent',
+                         'bad-census-session'):
             for direct in (True, False):
-                if direct and scenario not in ('complete', 'short-stat', 'bad-start'):
+                if direct and scenario not in ('complete', 'short-stat', 'bad-start', 'bad-session'):
                     continue
                 marker = 'PY_SIGNAL_OWNED' if direct else 'PY_ESCALATE_OWNED'
                 opening = f"<<'{marker}'\n"
                 self.assertEqual(source.count(opening), 1)
                 program = source.split(opening)[1].split(f'\n{marker}\n', 1)[0]
-                argv = ['-', '900001', '17', '700001'] + (['TERM'] if direct else [])
+                session = '900001' if scenario == 'bad-census-session' else '700001'
+                argv = ['-', '900001', '17', session] + (['TERM'] if direct else [])
                 events = []
                 injected = []
                 bound = []
@@ -6176,6 +6179,8 @@ printf '%s\n' "$status"
                 def read(path, *args, **kwargs):
                     pid = int(path.parent.name)
                     if path.name == 'children':
+                        if scenario == 'bad-census-session':
+                            return ''
                         if pid != 900001 or (90000, signal.SIGKILL) in events:
                             return ''
                         if scenario == 'short-child':
@@ -6189,7 +6194,16 @@ printf '%s\n' "$status"
                         parent = 123
                         injected.append(scenario)
                     state = 'T' if (pid, signal.SIGSTOP) in events else 'S'
-                    row = f'{pid} (worker) {state} {parent} 700001 700001' + ' 0' * 15 + ' 17'
+                    row = f'{pid} (worker) {state} {parent} 700001 {session}' + ' 0' * 15 + ' 17'
+                    if scenario == 'bad-census-session' and pid == 90000:
+                        injected.append(scenario)
+                        return row.replace('700001 900001', '700001 7_00001') + '\n'
+                    if scenario == 'bad-session' and pid == 900001 and 'task' not in path.parts:
+                        injected.append(scenario)
+                        return row.replace('700001 700001', '700001 7_00001') + '\n'
+                    if scenario == 'bad-child-parent' and pid == 90000:
+                        injected.append(scenario)
+                        return row.replace(' 900001 ', ' 9_00001 ') + '\n'
                     if scenario == 'short-stat':
                         injected.append(scenario)
                         return row  # Missing suffix can truncate the actual start time.
@@ -6205,7 +6219,14 @@ printf '%s\n' "$status"
                 with self.subTest(scenario=scenario, helper=marker), ExitStack() as stack:
                     stack.enter_context(mock.patch.object(sys, 'argv', argv))
                     stack.enter_context(mock.patch.object(Path, 'read_text', read))
-                    stack.enter_context(mock.patch.object(Path, 'iterdir', lambda p: iter([p / p.parent.name])))
+                    def entries(path):
+                        if path == Path('/proc'):
+                            return iter([path / '900001', path / '90000'])
+                        return iter([path / path.parent.name])
+
+                    stack.enter_context(mock.patch.object(Path, 'iterdir', entries))
+                    if scenario == 'bad-census-session':
+                        stack.enter_context(mock.patch.object(os, 'getpid', return_value=900001))
                     stack.enter_context(mock.patch.object(os, 'pidfd_open', side_effect=pin))
                     stack.enter_context(mock.patch.object(signal, 'pidfd_send_signal',
                                                          side_effect=lambda fd, sig: events.append((fd, sig))))
@@ -6222,7 +6243,7 @@ printf '%s\n' "$status"
                         except SystemExit as refused:
                             status = refused.code
                         self.assertIn(scenario, injected)
-                        expected = [] if scenario in ('short-stat', 'bad-start') else [
+                        expected = [] if scenario in ('short-stat', 'bad-start', 'bad-session') else [
                             (900001, signal.SIGSTOP), (900001, signal.SIGCONT)]
                     self.assertEqual(events, expected)
                     if scenario != 'complete':

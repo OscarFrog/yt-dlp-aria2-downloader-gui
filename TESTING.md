@@ -4350,6 +4350,9 @@ An exit before the initial stop must wake the non-consuming probe wait,
 fail admission and still reach child retirement, close and mask restoration.
 Check session and start identities before and after opening a simulated
 pidfd. A malformed generation must not authorize delivery.
+If its final kill fails, the disposable probe must attempt a nonblocking
+wait on the owned PID. Keep that failure primary even if reaping also fails.
+A still-live child must not be reported as reaped.
 The disposable capability probe retires its child, attempts pidfd closure and
 restores the caller's signal mask even after a failed close. A cleanup OS error
 keeps an earlier failure primary. A Python interrupt delivered while restoring
@@ -4383,6 +4386,9 @@ a different start time. No modeled PID receives a kernel signal.
 The engine must route both TERM and forced escalation for the multiline
 member to the recording helpers with the expected PID, ticks and SID.
 Change the ticks after discovery and require that revalidation vetoes delivery.
+At escalation, reject a nondecimal parent or session even when integer
+conversion would recover the expected ID. Resume an already stopped parent
+on refusal and close every acquired pidfd.
 In both PGID recovery paths and the GUI's TERM fallback, model a procfs
 children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject

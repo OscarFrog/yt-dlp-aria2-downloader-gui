@@ -187,6 +187,14 @@ def check_capabilities() -> None:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except OSError as primary:
+                # The pidfd path may already have observed exit without
+                # reaping. A failed kill cannot justify a blocking wait.
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except OSError:
+                    primary.add_note('capability probe nonblocking reap failed')
+                raise
             os.waitpid(pid, 0)
 
         with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
