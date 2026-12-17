@@ -53,12 +53,14 @@ ZENITY_COMMAND=(zenity)
 ZENITY_STATUS=0
 ZENITY_ERROR=''
 ZENITY_PID=''
+ZENITY_START_TIME=''
 ZENITY_CAPTURE_DIR=''
 ZENITY_CAPTURE_IDENTITY=''
 ZENITY_DIAGNOSTIC_DIR=''
 ZENITY_DIAGNOSTIC_DIR_IDENTITY=''
 ZENITY_DIAGNOSTIC_FILE_IDENTITY=''
 PROGRESS_MONITOR_PID=''
+PROGRESS_MONITOR_START_TIME=''
 PROGRESS_PIPE=''
 PROGRESS_MONITOR_ERROR_FILE=''
 PROGRESS_DIALOG_ERROR_FILE=''
@@ -647,6 +649,8 @@ run_zenity_capture() {
     begin_signal_registration
     "${ZENITY_COMMAND[@]}" "$@" >"${output_file}" 2>"${error_file}" &
     ZENITY_PID=$!
+    # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
+    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     finish_signal_registration
 
     if [[ $- == *e* ]]; then
@@ -659,6 +663,7 @@ run_zenity_capture() {
         set -e
     fi
     ZENITY_PID=''
+    ZENITY_START_TIME=''
 
     if [[ -s ${error_file} ]]; then
         # Inspect the bounded snapshot, not a size read before a producer may
@@ -1219,7 +1224,9 @@ process_is_running() {
     return 0
 }
 
+# Optional outputs capture the launch generation or bind a later delivery.
 gui_child_is_running() {
+    (($# >= 1 && $# <= 3)) || return 2
     local pid=$1
     local -a stat_record=()
     local -a process_fields=()
@@ -1229,27 +1236,38 @@ gui_child_is_running() {
         return 1
     fi
     if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-        || [[ ${stat_record[0]-} != *$'\n' ]]; then
+        || [[ ${stat_record[0]-} != "${pid} ("*$'\n' ]]; then
         return 1
     fi
     IFS=' ' read -r -a process_fields <<<"${stat_record[0]##*) }" || return 1
     ((${#process_fields[@]} >= 20)) || return 1
     [[ ${process_fields[1]} == "${BASHPID}" &&
         ${process_fields[0]} != Z && ${process_fields[0]} != X &&
-        ${process_fields[19]} =~ ^[1-9][0-9]*$ ]]
+        ${process_fields[19]} =~ ^[1-9][0-9]*$ ]] || return 1
+
+    if (($# == 3)); then
+        [[ ${process_fields[3]} =~ ^[1-9][0-9]*$ ]] || return 1
+        printf -v "$3" '%s' "${process_fields[3]}" || return 1
+    fi
+    if (($# >= 2)); then
+        printf -v "$2" '%s' "${process_fields[19]}" || return 1
+    fi
 }
 
 signal_gui_children() {
-    local signal_name=$1
-    local child_pid=''
+    local signal_name=$1 slot
+    local current_start='' session_id=''
+    local -a pids=("${ZENITY_PID}" "${PROGRESS_MONITOR_PID}")
+    local -a starts=("${ZENITY_START_TIME}" "${PROGRESS_MONITOR_START_TIME}")
 
-    for child_pid in "${ZENITY_PID}" "${PROGRESS_MONITOR_PID}"; do
-        [[ -n ${child_pid} ]] || continue
-        # Only signal a still-running direct child. An exited/reaped PID must
-        # never be allowed to target an unrelated process after PID reuse.
-        # shellcheck disable=SC2310 # Predicate used to guard signal delivery.
-        if gui_child_is_running "${child_pid}"; then
-            kill "-${signal_name}" -- "${child_pid}" 2>/dev/null || true
+    for slot in 0 1; do
+        [[ -n ${pids[slot]} && -n ${starts[slot]} ]] || continue
+        # The pidfd helper rechecks start and session after opening the PID.
+        # A refusal leaves the shutdown veto intact without a numeric retry.
+        # shellcheck disable=SC2310 # Identity predicates may revoke delivery.
+        if gui_child_is_running "${pids[slot]}" current_start session_id \
+            && [[ ${current_start} == "${starts[slot]}" ]]; then
+            signal_owned_process "${pids[slot]}" "${current_start}" "${session_id}" "${signal_name}" || true
         fi
     done
 }
@@ -1291,7 +1309,9 @@ reap_gui_children() {
         set -e
     done
     ZENITY_PID=''
+    ZENITY_START_TIME=''
     PROGRESS_MONITOR_PID=''
+    PROGRESS_MONITOR_START_TIME=''
 }
 
 stop_gui_children() {
@@ -3268,6 +3288,8 @@ wait_for_arte_catalogue() {
         --percentage=0 --cancel-label='Cancel' --width=700 \
         <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
     ZENITY_PID=$!
+    # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
+    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     # Opening both ends avoids a blocking FIFO open if Zenity fails at startup.
     # Zenity was spawned first, so it cannot inherit this writer and prevent EOF.
     if ! exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; then
@@ -3307,6 +3329,7 @@ wait_for_arte_catalogue() {
     fi
     wait "${ZENITY_PID}" || status=$?
     ZENITY_PID=''
+    ZENITY_START_TIME=''
     if ((status == 1)); then
         exit 130
     elif ((status != 0)); then
@@ -3699,11 +3722,15 @@ run_progress_dialog() {
         --width="${PROGRESS_DIALOG_WIDTH}" \
         <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
     ZENITY_PID=$!
+    # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
+    gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     bash "${PROGRESS_MONITOR}" \
         "${LOG_FILE}" "${WORKER_PID}" "${RESULT_FILE}" \
         "${PROGRESS_PROFILE}" "${OUTPUT_DIR}" \
         >"${PROGRESS_PIPE}" 2>"${PROGRESS_MONITOR_ERROR_FILE}" &
     PROGRESS_MONITOR_PID=$!
+    # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
+    gui_child_is_running "${PROGRESS_MONITOR_PID}" PROGRESS_MONITOR_START_TIME || PROGRESS_MONITOR_START_TIME=''
     finish_signal_registration
 
     set +e
@@ -3711,6 +3738,7 @@ run_progress_dialog() {
     zenity_status=$?
     set -e
     ZENITY_PID=''
+    ZENITY_START_TIME=''
 
     if ((zenity_status != 0)); then
         # A canceled or failed dialog no longer consumes the FIFO. Stop and
@@ -3728,6 +3756,7 @@ run_progress_dialog() {
         monitor_status=$?
         set -e
         PROGRESS_MONITOR_PID=''
+        PROGRESS_MONITOR_START_TIME=''
     fi
 
     # Resolve the dialog result first: closing Zenity also closes the FIFO and

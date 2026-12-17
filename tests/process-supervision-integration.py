@@ -5243,7 +5243,35 @@ signal_download_session_members TERM 900010
              common + r'''
 process_is_session_group_leader 900001 '' unknown false && exit 83
 ZENITY_PID=900001
+PROGRESS_MONITOR_PID='' PROGRESS_MONITOR_START_TIME=''
+signal_owned_process() {
+    [[ $# == 4 && $3 == 700000 ]] || exit 117
+    [[ ( $1 == 900001 && $2 == 12345 ) || ( $1 == 900002 && $2 == 67890 ) ]] || exit 118
+    printf 'pinned %s %s\n' "$4" "$1"
+    return 1
+}
+# Distinct start times catch a mix-up between child slots. Keep the SID
+# different from both PIDs and their process group. Never retry by number.
+write_gui_child() {
+    {
+        printf '%s (gui) Z\nchild) S %s 700001 700000' "$1" "$2"
+        printf ' 0%.0s' {1..15}
+        printf ' %s\n' "$3"
+    } >"$1/stat"
+}
+write_gui_child 900001 "$BASHPID" 12345
+gui_child_is_running "$ZENITY_PID" ZENITY_START_TIME || exit 119
+signal_gui_children TERM
 PROGRESS_MONITOR_PID=900002
+write_gui_child 900002 "$BASHPID" 67890
+gui_child_is_running "$PROGRESS_MONITOR_PID" PROGRESS_MONITOR_START_TIME || exit 120
+signal_gui_children KILL
+write_gui_child 900001 "$BASHPID" 12346
+write_gui_child 900002 "$((BASHPID + 1))" 67890
+signal_gui_children TERM
+write_gui_child 900001 "$BASHPID" 12345
+write_gui_child 900002 "$BASHPID" 67890
+ZENITY_START_TIME='' PROGRESS_MONITOR_START_TIME=''
 signal_gui_children TERM
 # An unreadable identity grants neither signal authority nor a blocking wait.
 GUI_CHILD_TERM_ATTEMPTS=1
@@ -5377,7 +5405,8 @@ for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
         fi
     done
 done
-''', 'alive\ndirect\nfault\nfault\n-TERM -- 900001\nretained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
+''', 'alive\ndirect\nfault\nfault\npinned TERM 900001\npinned KILL 900001\npinned KILL 900002\n'
+                 'retained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
                  'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'),
             ('install-gui.sh', ('installer_helper_is_direct_child',), r'''
 installer_helper_is_direct_child 900001 child

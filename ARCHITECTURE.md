@@ -253,7 +253,11 @@ claiming post-return immutability.
    rename, inode reuse without a distinct birth time or in-place edits.
    On cancellation, HUP, INT, TERM, or failure, signal and
    reap Zenity and the monitor, and stop the worker's consumers before retiring
-   the engine. Before waiting for Zenity or the monitor during bounded shutdown,
+   the engine. Record each dialog and monitor start time before replaying
+   deferred signals. Require the same direct child and start ticks before
+   delivery, then recheck the ticks and session through the pidfd helper.
+   A missing identity or a refused send never permits a numeric fallback.
+   Before waiting for Zenity or the monitor during bounded shutdown,
    confirm process directory absence after a failed `kill -0`. For a terminal
    leader, require two matching inventories of terminal tasks.
    Graceful delivery covers authenticated worker groups. KILL
