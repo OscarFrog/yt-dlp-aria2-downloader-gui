@@ -1714,6 +1714,7 @@ signal_download_worker() {
                 # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
                 escalate_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" || true
             else
+                # shellcheck disable=SC2310 # One Python command. Failure never lifts the shutdown veto.
                 signal_owned_process "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}" "${fields[3]}" "${signal_name}" || true
             fi
         fi
