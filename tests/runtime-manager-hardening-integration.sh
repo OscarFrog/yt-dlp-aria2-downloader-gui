@@ -2111,8 +2111,8 @@ if supported:
 if not supported:
     print("Runtime collection: checking preservation only (local receipt prerequisites unavailable).")
 
-# Simulate only the kernel boot ID. All validation, locking and receipts
-# come from the manager, including the marks on versions later superseded.
+# Simulate boot changes and inject descriptor read faults only in private
+# copies. Validation, locking and receipts come from the manager.
 source = manager.read_bytes()
 probe = b'boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()'
 assert source.count(probe) == 1
@@ -2131,7 +2131,11 @@ def simulated_manager(epoch):
 
 
 def ensure(script):
-    subprocess.run([script, "ensure"], check=True, timeout=30)
+    result = subprocess.run([script, "ensure"], stderr=subprocess.PIPE, timeout=30)
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
+    result.check_returncode()
+    assert b"runtime retention could not be completed safely" not in result.stderr, "collection aborted"
     assert not (work / "network").exists(), "version collection requested a download"
 
 
@@ -2206,7 +2210,37 @@ ensure(manager)
 assert inventory() == retained, "repair authorized premature version collection"
 for directory, prefix, asset in components:
     check_mark(directory / (prefix + "5"), boot)
-    if supported:
+
+if supported:
+    # Preserve the real ID and change only the framing of each obsolete binary's
+    # descriptor evidence. Both paths must be visited before a healthy later boot.
+    ambiguous = "00000000-0000-4000-8000-000000000003"
+    assert ambiguous not in (boot, old_boot, next_boot)
+    script = simulated_manager(ambiguous)
+    targets = {retained[d / (prefix + "2") / asset][:2]: case
+               for (d, prefix, asset), case in zip(components, ("short", "duplicate"), strict=True)}
+    assert len(targets) == 2
+    for case in targets.values():
+        assert case not in os.listdir(root.parent)
+    anchor = b'    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:\n'
+    payload = script.read_bytes()
+    assert payload.count(anchor) == 1
+    injection = f"""
+        identity = os.fstat(fd)
+        case = {targets!r}.get((identity.st_dev, identity.st_ino))
+        if case:
+            record = next(row for row in info if row.startswith(b"mnt_id:"))
+            assert record.endswith(b"\\n")
+            info = (record[:-1],) if case == "short" else (record, record)
+            Path(path).parent.joinpath(case).touch()
+"""
+    script.write_bytes(payload.replace(anchor, anchor + injection.encode("ascii")))
+    ensure(script)
+    for case in targets.values():
+        assert (root.parent / case).is_file(), f"mount evidence fault not reached: {case}"
+    assert inventory() == retained, "ambiguous mount evidence permitted runtime collection"
+    for directory, prefix, asset in components:
+        check_mark(directory / (prefix + "5"), ambiguous)
         obsolete = directory / (prefix + "2")
         del retained[obsolete / asset], retained[obsolete]
 later = simulated_manager(next_boot)

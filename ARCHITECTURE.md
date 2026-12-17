@@ -1671,7 +1671,9 @@ Under the update lock, `ensure` and `update` mark validated active versions
 with a user extended attribute. The receipt binds the machine, boot, root,
 component, version, current link and file identities. Live device and mount
 checks are separate from persistent identity. Only a pair of unchanged links
-and matching receipts from the same earlier boot permits collection. Repair
+and matching receipts from the same earlier boot permits collection. Each
+descriptor must yield one decimal mount ID in a complete LF-terminated
+fdinfo stream. An incomplete read or a duplicate ID cannot prove a match. Repair
 or reactivation starts a new observation period. Refresh both receipts before
 removal. Never probe an orphan or collect from a pending recovery.
 

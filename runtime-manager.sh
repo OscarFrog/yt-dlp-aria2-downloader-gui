@@ -1940,8 +1940,20 @@ def digest(*fields):
 
 
 def mount_id(fd):
+    # A matching prefix cannot authorize collection without a complete record.
+    mount_id_bytes = None
     with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
-        return next(line.split()[1] for line in info if line.startswith(b"mnt_id:"))
+        for line in info:
+            if not line.endswith(b"\n") or b"\r" in line:
+                raise ValueError
+            if line.startswith(b"mnt_id:"):
+                field = re.fullmatch(rb"mnt_id:[ \t]*([0-9]+)\n", line)
+                if field is None or mount_id_bytes is not None:
+                    raise ValueError
+                mount_id_bytes = field[1]
+    if mount_id_bytes is None:
+        raise ValueError
+    return mount_id_bytes
 
 
 def directory(stack, name, parent=None):
