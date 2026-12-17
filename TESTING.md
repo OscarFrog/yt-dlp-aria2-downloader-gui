@@ -3508,7 +3508,13 @@ therefore checks a metadata-parseable truncated fixture at publication.
 Final publication still checks the expected content-video/audio streams and
 retains the HLS-specific duration guard. One bounded FFprobe JSON summary now
 supplies stream types, attached-picture dispositions, `start_time` and
-`duration`; attached cover art therefore remains distinct from content video.
+`duration`. In the ordinary summary, every stream must be an object. Each
+video requires an explicit integer `attached_pic` of 0 (content) or 1
+(cover). Check both orders, audio without a disposition, missing or malformed
+flags including booleans and floats, and a bad entry after a valid pair.
+Malformed evidence must produce `probe-error` and status 65 before the
+tail check or publication. Keep the retained file intact. The real-tool
+mutant changes only the decision on already validated integer flags.
 When finite timeline metadata is available, a second probe seeks near the
 declared end and requires the final required A/V timeline to reach within 2% of
 that timeline, with a one-second floor. Audio mode requires audio to reach that

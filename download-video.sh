@@ -2660,18 +2660,21 @@ audio_present = False
 video_present = False
 for stream in streams:
     if not isinstance(stream, dict):
-        continue
+        raise SystemExit(2)
     codec_type = stream.get("codec_type")
-    disposition = stream.get("disposition")
-    if not isinstance(disposition, dict):
-        disposition = {}
     if codec_type == "audio":
         audio_present = True
-    elif (
-        codec_type == "video"
-        and disposition.get("attached_pic", 0) != 1
-    ):
-        video_present = True
+    elif codec_type == "video":
+        # Only an explicit integer zero establishes content video. Check
+        # every video, including any stream after a valid A/V pair.
+        disposition = stream.get("disposition")
+        if not isinstance(disposition, dict):
+            raise SystemExit(2)
+        attached_pic = disposition.get("attached_pic")
+        if type(attached_pic) is not int or attached_pic not in (0, 1):
+            raise SystemExit(2)
+        if attached_pic == 0:
+            video_present = True
 
 format_info = payload.get("format") or {}
 if not isinstance(format_info, dict):

@@ -1367,8 +1367,8 @@ import sys
 
 path = Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
-old_guard = '        and disposition.get("attached_pic", 0) != 1\n'
-new_guard = '        and disposition.get("attached_pic", 0) >= 0\n'
+old_guard = '        if attached_pic == 0:\n'
+new_guard = '        if attached_pic >= 0:\n'
 if text.count(old_guard) != 1:
     raise SystemExit(
         "expected exactly one attached-picture summary guard; "

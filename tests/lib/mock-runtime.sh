@@ -350,7 +350,20 @@ if probe_media_summary summary unused; then status=0; else status=$?; fi
 printf '%s' "${summary}"
 exit "${status}"
 '''
+audio = {"codec_type": "audio"}
+video = {"codec_type": "video", "disposition": {"attached_pic": 0}}
+cover = {"codec_type": "video", "disposition": {"attached_pic": 1}}
 for payload, status, expected in (
+    ({"streams": [video, audio]}, 0, "true true - -"),
+    ({"streams": [cover, audio]}, 0, "false true - -"),
+    ({"streams": [video, cover, audio]}, 0, "true true - -"),
+    ({"streams": [cover, video, audio]}, 0, "true true - -"),
+    ({"streams": [video, audio, None]}, 1, "unchanged"),
+    ({"streams": [video, audio, {"codec_type": "video", "disposition": {}}]}, 1, "unchanged"),
+    ({"streams": [{"codec_type": "video"}, audio]}, 1, "unchanged"),
+    ({"streams": [{"codec_type": "video", "disposition": "invalid"}, audio]}, 1, "unchanged"),
+    *(({"streams": [{"codec_type": "video", "disposition": {"attached_pic": value}}, audio]}, 1, "unchanged")
+      for value in ("1", False, 1.0, 2, None)),
     ({"streams": [{"codec_type": "audio"}], "format": {"duration": "1.25"}},
      0, "false true - 1250000"),
     ({"format": {"start_time": "-1e1000000", "duration": "1e1000000"}}, 0, "false false - -"),
@@ -536,7 +549,22 @@ PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
 HLS_SOURCE_TO_CLEAN=''
-validate_final_media_file() { FINAL_MEDIA_VALIDATION_REASON=${fixture_reason}; return 1; }
+if [[ ${fixture_reason} == probe-error ]]; then
+    PROBE_OUTPUT_FILE=$1/invalid-cover.json
+    RESULT_FILE=$1/invalid-cover.result
+    probe_media=$1/retained.media
+    capture_media_probe() {
+        [[ $# == 7 && $1 == -v && $2 == error && $3 == -show_entries &&
+            $4 == format=start_time,duration:stream=codec_type:stream_disposition=attached_pic &&
+            $5 == -of && $6 == json && $7 == "${probe_media}" ]] || exit 81
+        [[ ! -e ${PROBE_OUTPUT_FILE} && ! -L ${PROBE_OUTPUT_FILE} ]] || exit 84
+        printf '%s\n' '{"streams":[{"codec_type":"video","disposition":{"attached_pic":"1"}},{"codec_type":"audio"}]}' \
+            >"${PROBE_OUTPUT_FILE}" || exit 82
+    }
+    validate_media_tail_consistency() { exit 83; }
+else
+    validate_final_media_file() { FINAL_MEDIA_VALIDATION_REASON=${fixture_reason}; return 1; }
+fi
 validate_and_publish_result
 '''
 for reason, explanation in (
@@ -551,6 +579,15 @@ for reason, explanation in (
     ('unknown', 'could not confirm a usable result'),
 ):
     result = run(validation, reason)
+    if reason == 'probe-error':
+        assert json.loads((root / 'invalid-cover.json').read_bytes()) == {
+            "streams": [{"codec_type": "video", "disposition": {"attached_pic": "1"}}, audio]}
+        try:
+            (root / 'invalid-cover.result').lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError('malformed video metadata produced a result entry')
     assert result.returncode == 65, 'validation diagnostic changed the refusal status'
     assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
                                         'YTDLP_POSTPROCESS|error|MediaValidation'], 'validation protocol changed'
