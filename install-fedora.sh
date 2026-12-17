@@ -644,6 +644,40 @@ cleanup_rpm_fusion() {
     exit "${status}"
 }
 
+# An empty RPM database is not evidence that an optional package is absent.
+# Query a known Fedora package in the same selection, in either output order.
+read_installed_rpm() {
+    local package=$1 output_variable=$2
+    local reply='' record='' found='' witness=false
+    local identity_pattern='^[A-Za-z0-9._+-]+:[0-9]+:[^:[:space:]]+:[A-Za-z0-9_]+$'
+
+    if ! reply=$(LC_ALL=C rpm -qa --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
+        name=rpm "name=${package}" 2>&1 && printf '.'); then
+        error "unable to query installed package ${package}."
+        exit 69
+    fi
+    while [[ ${reply} == *$'\n'* ]]; do
+        record=${reply%%$'\n'*}
+        [[ ${record} =~ ${identity_pattern} ]] || break
+        if builtin test "${record%%:*}" = rpm; then
+            [[ ${witness} == false ]] || break
+            witness=true
+        else
+            [[ -z ${found} ]] || break
+            if builtin test "${package}" = ffmpeg-free && ! builtin test "${record%%:*}" = ffmpeg-free; then
+                break
+            fi
+            found=${record}
+        fi
+        reply=${reply#*$'\n'}
+    done
+    if [[ ${reply} != . || ${witness} != true ]]; then
+        error "incomplete installed package query for ${package}."
+        exit 65
+    fi
+    printf -v "${output_variable}" '%s' "${found}"
+}
+
 enable_rpm_fusion() {
     local fedora_version=$1
     local installed_id=''
@@ -652,9 +686,8 @@ enable_rpm_fusion() {
         error "no authenticated RPM Fusion bootstrap is pinned for Fedora ${fedora_version}."
         exit 69
     }
-    if installed_id=$(LC_ALL=C rpm -q --qf \
-        '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' \
-        rpmfusion-free-release 2>/dev/null); then
+    read_installed_rpm rpmfusion-free-release installed_id
+    if [[ -n ${installed_id} ]]; then
         builtin test "${installed_id}" = "${RPM_FUSION_RELEASE_ID}" || {
             error "installed RPM Fusion release package is outside the qualified contract: ${installed_id:-missing}"
             exit 65
@@ -744,8 +777,11 @@ enable_rpm_fusion() {
 }
 
 install_media_dependencies() {
+    local free_id=''
+
+    read_installed_rpm ffmpeg-free free_id
     PACKAGE_TRANSACTION_STARTED=true
-    if rpm -q ffmpeg-free >/dev/null 2>&1; then
+    if [[ -n ${free_id} ]]; then
         printf 'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\n'
         run_root dnf swap --assumeyes --allowerasing ffmpeg-free ffmpeg
     else
@@ -770,11 +806,13 @@ install_application_rpm() {
 validate_installed_system() {
     local output_variable=$1
     local detected_ffmpeg_vendor=''
+    local free_id=''
     local command_name=''
 
     rpm -q "${PACKAGE_NAME}" >/dev/null
     rpm -q ffmpeg >/dev/null
-    if rpm -q ffmpeg-free >/dev/null 2>&1; then
+    read_installed_rpm ffmpeg-free free_id
+    if [[ -n ${free_id} ]]; then
         error 'ffmpeg-free is still installed.'
         exit 65
     fi

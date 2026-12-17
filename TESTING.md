@@ -2840,6 +2840,10 @@ The automated suite checks, among other things:
   application and RPM Fusion key/package inputs immediately after copying, then
   prove that isolated verification, system key import, and DNF all consume only
   the unchanged staged bytes;
+- exercise both orders of the installed-package query. Reject a failed query
+  even after a plausible record, as well as truncated, empty, missing or
+  duplicate records. Verify the exact pre- and post-transaction queries for
+  `ffmpeg-free`, the swap request and refusal if that package remains;
 - simulate failed RPM Fusion, dependency and application transactions (73)
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,

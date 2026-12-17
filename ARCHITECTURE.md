@@ -1879,6 +1879,13 @@ Only private staging belongs to the cleanup path. RPM Fusion cleanup reports
 each failed removal and preserves the first transaction error. A cleanup
 failure alone returns 70.
 
+Before bootstrapping RPM Fusion and before choosing or confirming the media
+transaction, query the optional package and the installed `rpm` package
+together. Only a successful query with complete records and one `rpm`
+record can establish absence. Recheck `ffmpeg-free` after the transaction.
+Reject a query failure with 69 and an ambiguous reply with 65. This observes
+the local database at each decision, without assuming that it remains unchanged.
+
 The Fedora 45 RPM Fusion Free URL follows packaging revisions. Both the
 installed query and the staged file must identify exactly one
 `rpmfusion-free-release:0:45:noarch` (name, numeric epoch, version and

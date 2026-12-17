@@ -129,21 +129,48 @@ if [[ ${1:-} == -E && ${2:-} == '%{_arch}' ]]; then
     printf '%s\n' "${MOCK_RPM_ARCH:-x86_64}"
     exit 0
 fi
-if [[ ${1:-} == -q ]]; then
+if [[ ${1:-} == -q && $# == 2 ]]; then
+    [[ $2 == yt-dlp-aria2-downloader-gui || $2 == ffmpeg ]] || exit 64
+    exit 0
+fi
+if [[ ${1:-} == -qa ]]; then
+    [[ $# == 5 && ${LC_ALL:-} == C && $2 == --qf &&
+        $3 == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' && $4 == name=rpm ]] || exit 64
     if [[ -n ${MOCK_FUSION_EVENTS:-} ]]; then
         printf '%s\0' query "$@" >>"${MOCK_FUSION_EVENTS}"
     fi
     if [[ -n ${MOCK_INSTALLED_QUERY_LOG:-} ]]; then
         printf '%s\0' "$@" >>"${MOCK_INSTALLED_QUERY_LOG}" || exit 74
-        [[ $# == 4 && $2 == --qf && $4 == rpmfusion-free-release ]] || exit 64
+        [[ $5 == name=rpmfusion-free-release ]] || exit 64
     fi
-    [[ ${3:-} == '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' ]] || exit 64
-    if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
-        printf '%s\n' \
-            "${MOCK_INSTALLED_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
-        exit 0
-    fi
-    exit 1
+    case ${MOCK_INSTALLED_RESULT:-normal} in
+        empty) exit 0 ;;
+        truncated) printf 'rpm:0:6.1.0:x86_64'; exit 0 ;;
+        missing-witness) printf '%s\n' 'rpmfusion-free-release:0:45:noarch'; exit 0 ;;
+        repeated)
+            printf '%s\n' 'rpmfusion-free-release:0:45:noarch' 'rpmfusion-free-release:0:45:noarch'
+            ;;
+        duplicate) printf '%s\n' 'rpm:0:6.1.0:x86_64' ;;
+        error) printf '%s\n' 'rpm:0:6.1.0:x86_64'; exit 1 ;;
+        normal) ;;
+        *) exit 64 ;;
+    esac
+    case $5 in
+        name=rpmfusion-free-release)
+            if [[ ${MOCK_RPM_FUSION_INSTALLED:-0} == 1 ]]; then
+                printf '%s\n' "${MOCK_INSTALLED_RPM_FUSION_ID:-rpmfusion-free-release:0:45:noarch}"
+            fi
+            printf '%s\n' 'rpm:0:6.1.0:x86_64'
+            ;;
+        name=ffmpeg-free)
+            printf '%s\n' 'rpm:0:6.1.0:x86_64'
+            if [[ ${MOCK_FREE_INSTALLED:-0} == 1 ]]; then
+                printf '%s\n' 'ffmpeg-free:0:8.1.3:x86_64'
+            fi
+            ;;
+        *) exit 64 ;;
+    esac
+    exit 0
 fi
 if [[ ${1:-} == -qp ]]; then
     query_format=''
@@ -367,7 +394,7 @@ assert_rpm_fusion_trace() {
     (($# == 1)) || test_error 'assert_rpm_fusion_trace requires one transaction phase.'
     local phase=$1 events="${TEST_ROOT}/fusion.events" comparison=0
     local package='' stage='' keyring='' signature=signed
-    local -a isolated=() expected_trace=(query -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release)
+    local -a isolated=() expected_trace=(query -qa --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' name=rpm name=rpmfusion-free-release)
     case ${phase} in
         curl) expected_trace+=(curl 22) ;;
         gpg) expected_trace+=(gpg 2) ;;
@@ -419,7 +446,7 @@ assert_installed_rpm_fusion_release() {
     local capture='' actual=0 comparison=0
     capture=$(mktemp -d -- "${TEST_ROOT}/installed-rpm-query.XXXXXXXX") \
         || test_error 'Cannot prepare the installed RPM Fusion query records.'
-    printf '%s\0' -q --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' rpmfusion-free-release >"${capture}/expected" \
+    printf '%s\0' -qa --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' name=rpm name=rpmfusion-free-release >"${capture}/expected" \
         || test_error 'Cannot prepare the installed RPM Fusion query reference.'
     : >"${capture}/query" || test_error 'Cannot prepare the installed RPM Fusion argument record.'
     {
@@ -949,6 +976,62 @@ EOF_VERSION_REPORT
     done
 }
 
+test_installed_package_queries() {
+    local library_copy=$1 mock_bin=$2 mode
+    local expected=0 reason=''
+    for mode in error empty truncated missing-witness duplicate repeated; do
+        expected=65
+        reason='incomplete installed package query for rpmfusion-free-release.'
+        if [[ ${mode} == error ]]; then
+            expected=69
+            reason='unable to query installed package rpmfusion-free-release.'
+        fi
+        assert_status_split "${expected}" "installed query refuses ${mode}" \
+            run_enable_rpm_fusion "${library_copy}" "${mock_bin}" "MOCK_INSTALLED_RESULT=${mode}"
+        assert_equals "Error: ${reason}" "${ASSERT_STDERR}" "installed query diagnostic (${mode})"
+        assert_rpm_fusion_trace none
+    done
+
+    # Test the pre-transaction decision and the independent post-install query.
+    # Refuse any attempt to run DNF after a failed query.
+    local trace="${TEST_ROOT}/free-query"
+    local phase='' comparison=0
+    for phase in install_media_dependencies validate_installed_system; do
+        : >"${trace}"
+        # shellcheck disable=SC2016 # The child receives the selected phase as $2.
+        assert_status_split 69 "failed ffmpeg-free query in ${phase}" \
+            env PATH="${mock_bin}:/usr/bin:/bin" MOCK_INSTALLED_RESULT=error MOCK_FUSION_EVENTS="${trace}" \
+            bash -c 'source "$1"; run_root() { exit 91; }; if [[ $2 == validate_installed_system ]]; then "$2" vendor; else "$2"; fi' \
+            bash "${library_copy}" "${phase}"
+        assert_equals 'Error: unable to query installed package ffmpeg-free.' "${ASSERT_STDERR}" \
+            "ffmpeg-free query diagnostic (${phase})"
+        printf '%s\0' query -qa --qf '%{NAME}:%{EPOCHNUM}:%{VERSION}:%{ARCH}\n' name=rpm name=ffmpeg-free \
+            >"${trace}.expected"
+        comparison=0
+        cmp -s -- "${trace}.expected" "${trace}" || comparison=$?
+        ((comparison < 2)) || test_error "Cannot read the ffmpeg-free query (${phase})."
+        ((comparison == 0)) || fail "expected one exact ffmpeg-free query (${phase})"
+    done
+    # shellcheck disable=SC2016 # Check the would-be DNF arguments without invoking DNF.
+    assert_status_split 0 'installed ffmpeg-free requires replacement' \
+        env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=1 \
+        bash -c 'source "$1"
+            run_root() {
+                [[ $# == 6 && $1 == dnf && $2 == swap && $3 == --assumeyes &&
+                    $4 == --allowerasing && $5 == ffmpeg-free && $6 == ffmpeg ]] || exit 92
+                printf "%s\n" swap-requested
+            }
+            install_media_dependencies' bash "${library_copy}"
+    assert_equals $'Replacing Fedora ffmpeg-free with RPM Fusion ffmpeg...\nswap-requested' "${ASSERT_STDOUT}" \
+        'installed ffmpeg-free swap action'
+    # shellcheck disable=SC2016 # Bind the result variable only in the fixture.
+    assert_status_split 65 'remaining ffmpeg-free prevents success' \
+        env PATH="${mock_bin}:/usr/bin:/bin" MOCK_FREE_INSTALLED=1 \
+        bash -c 'source "$1"; validate_installed_system vendor' bash "${library_copy}"
+    assert_equals 'Error: ffmpeg-free is still installed.' "${ASSERT_STDERR}" \
+        'post-transaction ffmpeg-free diagnostic'
+}
+
 test_installer_account() {
     local mock_bin=$1
     local expected=69 diagnostic='Error: installation requires Fedora 45 x86_64.'
@@ -1005,6 +1088,7 @@ main() {
     : >"${TEST_ROOT}/dnf.log"
     prepare_fixture "${library_copy}" "${mock_bin}"
     test_runtime_version_report "${library_copy}"
+    test_installed_package_queries "${library_copy}" "${mock_bin}"
     # A terminal LF in a symlink target must not select its RPM sibling.
     path_case=${TEST_ROOT}/$'path\n'
     mkdir -- "${path_case}"

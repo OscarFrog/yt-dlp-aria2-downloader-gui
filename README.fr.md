@@ -83,6 +83,8 @@ La révision du paquet de configuration RPM Fusion Free peut évoluer sous
 Fedora 45. L’installateur vérifie le nom, l’époque RPM, la version de Fedora
 et l’architecture. La signature du paquet téléchargé doit aussi être validée
 avec le certificat attendu.
+Si la base RPM locale ne permet pas de déterminer si RPM Fusion Free ou
+`ffmpeg-free` est installé, l’installateur s’arrête et indique le contrôle en échec.
 
 Avec le RPM, le lanceur et son icône sont installés automatiquement dans le menu des applications.
 **Ne lancez pas `install-gui.sh` après l’installation d’un paquet.**

@@ -4468,6 +4468,7 @@ test_static_packaging_signing_contracts() {
         ensure_rpm_fusion_bootstrap_tools \
         validate_rpm_fusion_certificate \
         validate_rpm_fusion_release_identity \
+        read_installed_rpm \
         enable_rpm_fusion \
         install_media_dependencies \
         install_application_rpm \
