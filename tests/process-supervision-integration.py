@@ -5044,7 +5044,8 @@ for group in 900006 700000; do
 done
 ''', '0 900006 12345\n-TERM -- -900006\n1 - -\n-TERM -- 900005\nfailed\n1 - -\nfailed\n-TERM -- 900005\n'
                  'wrapper changed\nwrapper changed\n'),
-            ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit'), r'''
+            ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
+                                            'private_paths_are_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
 mkdir 900004
 { printf '900004 (pre) S %s 700000 700000' "$BASHPID"; printf ' 0%.0s' {1..15}; printf ' 12345\n'; } >900004/stat
@@ -5059,10 +5060,61 @@ result=0
 wait_for_download_exit 1 || result=$?
 [[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 96
 DOWNLOAD_WORKER_START_TIME=12344
-wait() { [[ $1 == 900004 ]] || exit 97; printf 'collected\n'; return 23; }
+wait() {
+    [[ $# == 3 && $1 == -p && $3 == 900004 ]] || exit 97
+    printf 'wait %s\n' "$outcome"
+    case $outcome in
+        interrupted) unset -v "$2"; return 143 ;;
+        foreign) printf -v "$2" '%s' 900005; return 0 ;;
+        unavailable) unset -v "$2"; return 127 ;;
+        *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
+    esac
+}
+for outcome in interrupted foreign; do
+    result=0
+    wait_for_download_exit 1 || result=$?
+    [[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && $DOWNLOAD_WORKER_START_TIME == 12344 &&
+        $DOWNLOAD_WORKER_PGID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 98
+done
+for outcome in 23 143 127 0; do
+    DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+    wait_for_download_exit 1
+    [[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_START_TIME && -z $DOWNLOAD_WORKER_PGID &&
+        $DOWNLOAD_WAITED_STATUS == "$outcome" ]] || exit 99
+done
+# Retain the GUI-owned session across an interrupted wait.
+REUSE_CURRENT_SESSION=true DOWNLOAD_SESSION_ID=700000
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+outcome=interrupted result=0
+wait_for_download_exit 1 || result=$?
+[[ $result == 1 && $DOWNLOAD_SESSION_ID == 700000 && $DOWNLOAD_WORKER_PID == 900004 ]] || exit 102
+outcome=23
 wait_for_download_exit 1
-[[ -z $DOWNLOAD_WORKER_PID && $DOWNLOAD_WAITED_STATUS == 23 ]] || exit 98
-''', 'held\ncollected\n'),
+[[ -z $DOWNLOAD_SESSION_ID && -z $DOWNLOAD_WORKER_PID && $DOWNLOAD_WAITED_STATUS == 23 ]] || exit 103
+# Neither a reused PID nor an absent PID supplies a child result.
+REUSE_CURRENT_SESSION=false
+outcome=unavailable
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+wait_for_download_exit 1
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 104
+kill() { [[ $# == 3 && $1 == -0 && $3 == 900004 ]] || exit 100; return 1; }
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344 DOWNLOAD_WAITED_STATUS=''
+# A refused probe cannot prove absence. A live matching generation
+# vetoes wait, but a different holder must not retain this reservation.
+DOWNLOAD_WORKER_START_TIME=12345
+result=0
+wait_for_download_exit 1 || result=$?
+[[ $result == 1 && $DOWNLOAD_WORKER_PID == 900004 && -z $DOWNLOAD_WAITED_STATUS ]] || exit 105
+DOWNLOAD_WORKER_START_TIME=12344
+wait_for_download_exit 1
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 106
+DOWNLOAD_WORKER_PID=900004 DOWNLOAD_WORKER_START_TIME=12344
+mv -- 900004 gone
+wait_for_download_exit 1
+[[ -z $DOWNLOAD_WORKER_PID && -z $DOWNLOAD_WORKER_PGID && -z $DOWNLOAD_WAITED_STATUS ]] || exit 101
+''', 'held\nwait interrupted\nheld\nwait foreign\nheld\n'
+                 'wait 23\nwait 143\nwait 127\nwait 0\nwait interrupted\nheld\nwait 23\n'
+                 'wait unavailable\nheld\nwait unavailable\nwait unavailable\n'),
             ('progress-monitor.sh', ('process_is_running',), monitor, 'alive\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running',), monitor, 'alive\n'),
             ('download-video.sh', direct + ('signal_download_session_members',), common + r'''

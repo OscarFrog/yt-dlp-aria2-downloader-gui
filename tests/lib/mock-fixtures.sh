@@ -85,9 +85,9 @@ probes = (
     ("    local wait_status=0\n\n    for ((attempt = 0; attempt < attempts; attempt++)); do\n",
      "    local wait_status=0\n\n    mock_trace_pre_env wait-entry\n"
      "    for ((attempt = 0; attempt < attempts; attempt++)); do\n", 1),
-    ('            wait "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
+    ('            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n',
      '            mock_trace_pre_env before-child-wait\n'
-     '            wait "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
+     '            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?\n', 1),
 )
 for before, after, expected in probes:
     if source.count(before) != expected:

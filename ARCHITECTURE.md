@@ -834,7 +834,11 @@ command fails: this lets the caller handle failures under `set -e` without
 disabling error handling throughout supervision. The command/startup/requested
 signal outcome is in `DOWNLOAD_STATUS` (initially internal failure `125`), not
 `$?`; every caller must inspect it. `DOWNLOAD_WAITED_STATUS` records an observed
-wait result, while a requested signal can take precedence in `DOWNLOAD_STATUS`.
+wait result only when Bash `wait -p` identifies the registered child. An
+interruption retains the child and session for a fresh observation. Status 127
+without a PID requires independent confirmation of absence or a different
+process generation before releasing tracking. It supplies no child result, so the command
+keeps internal failure 125 unless a requested signal takes precedence.
 Neither value alone proves shutdown: retained PID/PGID state remains a separate
 cleanup veto. These names and the path-record aliases are retained to avoid a
 large cosmetic rewrite of their callers.

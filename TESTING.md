@@ -4495,6 +4495,10 @@ Exercise the GUI worker wait before PGID publication with missing ticks
 and an unreadable identity. The bounded attempt must retain the worker
 without entering wait. After a terminal state, exercise the independent
 group veto, collection of status 23 and preservation of an earlier 143.
+For the engine, distinguish an interrupted wait from an attributed child
+status 143. Reject a different returned PID. A child exit of 127 must remain
+distinct from a missing result, which requires independent procfs proof of
+absence or a changed generation before tracking can be released without a child status.
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Inject a failed field split with a

@@ -1157,13 +1157,18 @@ acquire_resource_reservations() {
     return "${status}"
 }
 
+# Status 2 distinguishes a verified change of generation. It can release
+# an old wait record but never gives authority to signal the new occupant.
 process_is_running() {
     local pid=$1
     local expected_start=${2-}
     local -a stat_record=() fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 -- "${pid}" 2>/dev/null || return 1
+    # A refused probe can still leave a readable current or recycled PID.
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
+        return 1
+    fi
 
     if [[ -r /proc/${pid}/stat ]]; then
         # Linux comm may contain LF. Read the entire NUL-free stat record before splitting.
@@ -1173,7 +1178,10 @@ process_is_running() {
         fi
         IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
         [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
-        [[ -z ${expected_start} || ${fields[19]} == "${expected_start}" ]] || return 1
+        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+            [[ ${expected_start} =~ ^[1-9][0-9]*$ && ${stat_record[0]} == "${pid} ("*") "* ]] || return 0
+            return 2
+        fi
         [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
         return 0
     fi
@@ -1759,6 +1767,8 @@ wait_for_download_exit() {
     local attempt
     local worker_alive=false
     local group_alive=false
+    local completed_pid
+    local worker_replaced=false
     local wait_status=0
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
@@ -1768,6 +1778,7 @@ wait_for_download_exit() {
             signal_download_worker KILL
         fi
         worker_alive=false
+        worker_replaced=false
         group_alive=false
 
         if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
@@ -1779,6 +1790,8 @@ wait_for_download_exit() {
             # shellcheck disable=SC2310 # A live worker vetoes collection independently.
             if process_is_running "${DOWNLOAD_WORKER_PID}" "${DOWNLOAD_WORKER_START_TIME}"; then
                 worker_alive=true
+            elif (($? == 2)); then
+                worker_replaced=true
             fi
         fi
 
@@ -1796,8 +1809,6 @@ wait_for_download_exit() {
             # shellcheck disable=SC2310 # Presence alone vetoes resource cleanup.
             if download_group_has_live_member; then
                 group_alive=true
-            else
-                DOWNLOAD_SESSION_ID=''
             fi
         fi
 
@@ -1809,27 +1820,37 @@ wait_for_download_exit() {
                 group_alive=true
             elif ! download_group_is_current && ! download_group_is_absent; then
                 group_alive=true
-            else
-                DOWNLOAD_WORKER_PGID=''
-                DOWNLOAD_WORKER_PGID_START_TIME=''
             fi
         fi
 
         if [[ ${worker_alive} != true && ${group_alive} != true &&
             -n ${DOWNLOAD_WORKER_PID} ]]; then
-            # `wait` can reap only this shell's registered child. Even if /proc
-            # disappeared before the identity probe, it cannot target a reused
-            # unrelated process.
+            # A trapped signal can interrupt wait with the same status as a
+            # terminated child. Keep the session for the next inventory too.
             wait_status=0
-            wait "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?
-            if [[ -z ${DOWNLOAD_WAITED_STATUS} ]]; then
-                DOWNLOAD_WAITED_STATUS=${wait_status}
+            wait -p completed_pid "${DOWNLOAD_WORKER_PID}" 2>/dev/null || wait_status=$?
+            if [[ ${completed_pid:-} == "${DOWNLOAD_WORKER_PID}" ]]; then
+                if [[ -z ${DOWNLOAD_WAITED_STATUS} ]]; then
+                    DOWNLOAD_WAITED_STATUS=${wait_status}
+                fi
+            elif [[ -v completed_pid ]] || ((wait_status != 127)); then
+                worker_alive=true
+            elif [[ ${worker_replaced} != true ]]; then
+                # Without a result or a proven replacement, confirm absence and
+                # leave the caller's internal failure or cancellation intact.
+                # shellcheck disable=SC2310 # Uncertain absence retains tracking.
+                if ! private_paths_are_absent "/proc/${DOWNLOAD_WORKER_PID}"; then
+                    worker_alive=true
+                fi
             fi
-            DOWNLOAD_WORKER_PID=''
-            DOWNLOAD_WORKER_START_TIME=''
         fi
 
         if [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+            DOWNLOAD_SESSION_ID=''
+            DOWNLOAD_WORKER_PGID=''
+            DOWNLOAD_WORKER_PGID_START_TIME=''
+            DOWNLOAD_WORKER_PID=''
+            DOWNLOAD_WORKER_START_TIME=''
             return 0
         fi
         sleep 0.1
