@@ -469,6 +469,10 @@ calculate_download_percent() {
     else
         keys=("${!ITEM_PERCENT[@]}")
     fi
+    # Without a plan, video counts a second item before its GID arrives.
+    if ((${#keys[@]} != item_count)); then
+        all_totals_known=false
+    fi
     for key in "${keys[@]}"; do
         sum_percent=$((sum_percent + ${ITEM_PERCENT[${key}]:-0}))
         value=${ITEM_TOTAL[${key}]:-0}

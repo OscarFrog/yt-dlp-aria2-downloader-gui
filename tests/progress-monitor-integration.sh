@@ -1461,7 +1461,8 @@ ESTIMATES
 
     # Keep one component at zero. The other can contribute at most its
     # own size, including after size revisions and counterless completion.
-    for variant in revised finished percent native-overrun aria-overrun; do
+    for variant in revised finished percent native-overrun aria-overrun \
+        aria-unplanned aria-partial aria-late-plan aria-unplanned-pair; do
         caption='# Downloading item 1/2 - 100%'
         case ${variant} in
             revised | finished | percent)
@@ -1492,6 +1493,27 @@ ESTIMATES
                 caption='# Downloading item 2/2 - 100% (aria2c)'
                 printf '%s\n' 'ARIA2_PLAN|2' '[#a 0B/90B(0%)]' '[#b 100B/10B(100%)]' >"${dir}/log"
                 ;;
+            aria-unplanned)
+                expected=50
+                caption+=' (aria2c)'
+                printf '%s\n' '[#a 10B/10B(100%)]' >"${dir}/log"
+                ;;
+            aria-partial)
+                # Round down the item average before mapping it to Zenity.
+                expected=49
+                caption='# Downloading item 1/2 - 99% (aria2c)'
+                printf '%s\n' '[#a 99B/100B(99%)]' >"${dir}/log"
+                ;;
+            aria-late-plan)
+                expected=80
+                caption+=' (aria2c)'
+                printf '%s\n' '[#a 99B/100B(99%)]' 'ARIA2_PLAN|2' '[#a 100B/100B(100%)]' >"${dir}/log"
+                ;;
+            aria-unplanned-pair)
+                expected=10
+                caption='# Downloading item 2/2 - 100% (aria2c)'
+                printf '%s\n' '[#a 0B/90B(0%)]' '[#b 10B/10B(100%)]' >"${dir}/log"
+                ;;
             *) test_error 'Unknown byte-weighting variant.' ;;
         esac
         timeout 4s bash "${MONITOR}" "${dir}/log" "${worker}" "${dir}/absent" video "${dir}" >"${dir}/out"
@@ -1503,7 +1525,7 @@ ESTIMATES
         fi
         ((weighted_cases += 1))
     done
-    assert_equals 5 "${weighted_cases}" 'all byte-weighting variants are exercised'
+    assert_equals 9 "${weighted_cases}" 'all byte-weighting variants are exercised'
     ((${#mismatches[@]} == 0)) || fail "byte weighting (actual/expected): ${mismatches[*]}"
 }
 

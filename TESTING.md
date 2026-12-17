@@ -2522,7 +2522,10 @@ The automated suite checks, among other things:
 - with one component still empty, check a reduced byte estimate, native
   completion without counters, a percentage without completion, and excess
   native and aria2 counters. Check the component label and the aggregate
-  gauge independently; no excess can count toward the other component;
+  gauge independently. No excess can count toward the other component.
+  Without an aria2 video plan, check the first component at 99% and 100%,
+  a late two-item plan and two unequal sizes without a plan. Exact byte
+  weighting needs a known total for each expected item.
 - late native, exact Unicode and count-only plans bind prior observations to
   component positions; mixed GIDs, byte totals, repeated and conflicting plans
   exercise stable numbering and weighting. With Bash `nocasematch` both on

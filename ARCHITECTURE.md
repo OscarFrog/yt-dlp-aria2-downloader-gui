@@ -1490,8 +1490,10 @@ and confirms output through the private result file rather than treating a
 progress percentage as proof of success. Complete-video plans with an explicit
 video-then-audio pair use an 80/20 fallback only while at least one byte total
 is unavailable; exact aggregate byte weighting takes priority as soon as every
-total is known, and the stable display prevents that transition from moving the
-Zenity bar backward. Each component contributes at most its own current total
+total is known. For an aria2 video transfer without a plan, the implicit
+second item counts toward the average before its first identifier arrives.
+The stable display prevents a later plan from moving the Zenity bar backward.
+Each component contributes at most its own current total
 to the byte sum, even when an estimate shrinks or a counter exceeds its size.
 A native `finished` event without a total or estimate completes the component
 against its last known size. A percentage alone cannot make up missing bytes.
