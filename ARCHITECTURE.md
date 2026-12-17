@@ -1676,6 +1676,9 @@ directory or executable still permits local recovery from a valid previous
 runtime before bootstrap. The three-field activation journal remains compatible:
 when the old target directory is gone, activation/recovery retain a real earlier
 previous target or remove only its unusable pointer, never publish a dangling link.
+A failed directory probe alone cannot discard a rollback target. Require a
+confirmed missing or non-directory entry without following the last link.
+An inspection error preserves the pointers and the journal for recovery.
 If recovery retains the same target for both links, a verified rollback is
 idempotent. Its message describes the active version even when no switch occurs.
 Recovery splits the verified journal buffer in memory at each LF and each

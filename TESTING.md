@@ -3213,6 +3213,10 @@ The automated suite checks, among other things:
   validation and canonicalization, status 1 from reading `current`, inspecting
   `previous` and replaying the journal, and unchanged output variables.
   A searchable directory with no journal must still return success on replay.
+  Force ENAMETOOLONG only on the rollback target during replay. Confirm its
+  identity relative to the open component directory, status 1 from the failed
+  inspection and intact link identities, targets and journal bytes. An
+  indirect old target must still allow recovery to a real earlier directory.
   The `runtime-compat` mock group exercises versioned paths containing spaces,
   Unicode and `=`. It requires status 69 and the parser diagnostic before
   planning or downloading on unsupported records, NUL, missing or extra LF,

@@ -532,6 +532,65 @@ printf '%s\0' "${chain_status}" "${home_status}" "${current_status}" \
             raise AssertionError('runtime lookup changed an activation link')
     if not os.path.samestat(original_journal, journal.lstat()) or journal.read_bytes() != payload:
         raise AssertionError('runtime lookup changed the activation journal')
+    # The component directory and the two links remain searchable. Only
+    # the complete path of the existing rollback target exceeds PATH_MAX.
+    deep = parent.parent / 'long'
+    deep.mkdir(mode=0o700)
+    remaining = os.pathconf(deep, 'PC_PATH_MAX') - 100 - len(os.fsencode(deep))
+    while remaining > 0:
+        step = min(180, remaining)
+        if remaining - step == 1:
+            step -= 1
+        deep /= 'd' * (step - 1)
+        deep.mkdir(mode=0o700)
+        remaining -= step
+    target = 'v' * 146
+    descriptor = os.open(deep, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.mkdir(target, 0o700, dir_fd=descriptor)
+        version = os.stat(target, dir_fd=descriptor, follow_symlinks=False)
+        try:
+            (deep / target).lstat()
+        except OSError as error:
+            if error.errno != errno.ENAMETOOLONG:
+                raise
+        else:
+            raise AssertionError('rollback target inspection fault was not reached')
+        (deep / 'active').mkdir(mode=0o700)
+        pointers = (deep / 'current', deep / 'previous')
+        for link, value in zip(pointers, ('active', target), strict=True):
+            link.symlink_to(value)
+        journal_path = deep / '.activation-journal'
+        records = f'old=-\nprevious={target}\nnew=active\n'.encode('ascii')
+        journal_path.write_bytes(records)
+        receipts = [path.lstat() for path in (*pointers, journal_path)]
+        probe = 'source "$1" || exit 78; recover_activation_transaction "$2"'
+        result = subprocess.run(['bash', '-c', probe, 'bash', source, deep], capture_output=True, timeout=5)
+        diagnostic = b'Error: unable to confirm that the previous runtime target is unusable.\n'
+        if result.returncode != 1 or result.stdout or result.stderr != diagnostic:
+            raise AssertionError('unexpected rollback inspection verdict')
+        for path, receipt in zip((*pointers, journal_path), receipts, strict=True):
+            if not os.path.samestat(receipt, path.lstat()):
+                raise AssertionError('rollback inspection replaced an activation entry')
+        if (journal_path.read_bytes() != records or tuple(map(os.readlink, pointers)) != ('active', target)
+                or not os.path.samestat(version, os.stat(target, dir_fd=descriptor, follow_symlinks=False))):
+            raise AssertionError('rollback inspection changed the recorded state')
+    finally:
+        os.close(descriptor)
+    # A symlink to a real directory is inspectable but never eligible.
+    fallback = parent.parent / 'fallback'
+    fallback.mkdir(mode=0o700)
+    for name in ('active', 'usable'):
+        (fallback / name).mkdir(mode=0o700)
+    (fallback / 'indirect').symlink_to('active')
+    (fallback / 'current').symlink_to('active')
+    (fallback / 'previous').symlink_to('indirect')
+    record = fallback / '.activation-journal'
+    record.write_bytes(b'old=indirect\nprevious=usable\nnew=active\n')
+    result = subprocess.run(['bash', '-c', probe, 'bash', source, fallback], capture_output=True, timeout=5)
+    if (result.returncode or result.stdout or result.stderr or os.path.lexists(record)
+            or os.readlink(fallback / 'previous') != 'usable' or os.readlink(fallback / 'current') != 'active'):
+        raise AssertionError('rollback recovery lost the eligible direct target')
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT

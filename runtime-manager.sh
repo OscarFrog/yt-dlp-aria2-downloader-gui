@@ -747,14 +747,39 @@ publish_activation_previous() {
     local old_target=$2
     local previous_before=$3
     local target=''
+    local inspection=''
 
     [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     for target in "${old_target}" "${previous_before}"; do
         [[ -n ${target} ]] || continue
         runtime_target_is_safe "${target}" || return 1
-        if [[ -d ${root}/${target} && ! -L ${root}/${target} ]]; then
+        if [[ ! -L ${root}/${target} && -d ${root}/${target} ]]; then
             publish_runtime_link "${root}" previous "${target}"
             return $?
+        fi
+        # A failed directory test can also mean the path could not be
+        # inspected. Keep the existing rollback link and journal on doubt.
+        inspection=$(
+            run_child python3 -I -S -B - "${root}/${target}" 2>/dev/null <<'PY_ROLLBACK_ENTRY'
+import os
+import stat
+import sys
+
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except FileNotFoundError:
+    pass
+except OSError:
+    raise SystemExit(1) from None
+else:
+    if stat.S_ISDIR(mode):
+        raise SystemExit(1)
+print("skip")
+PY_ROLLBACK_ENTRY
+        ) || inspection=''
+        if [[ ${inspection} != skip ]]; then
+            error 'unable to confirm that the previous runtime target is unusable.'
+            return 1
         fi
     done
     # Recovery can run long after the previous link was inspected. Never
