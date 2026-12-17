@@ -3544,12 +3544,14 @@ test_static_shell_interface_contracts() {
         "${SCRIPT_DIR}/download-video.sh" --version
 
     assert_status_split 0 'help stream separation' \
-        "${SCRIPT_DIR}/download-video.sh" --help
+        env -u HOME "${SCRIPT_DIR}/download-video.sh" --help
     assert_text_contains "${ASSERT_STDOUT}" 'Usage:' 'help is written to stdout'
+    assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Videos\"" 'video example retains the variable'
+    assert_text_contains "${ASSERT_STDOUT}" "\"\${HOME}/Music\"" 'audio example retains the variable'
     assert_equals '' "${ASSERT_STDERR}" 'help leaves stderr empty'
 
     assert_status_split 2 'error stream separation' \
-        "${SCRIPT_DIR}/download-video.sh"
+        env -u HOME "${SCRIPT_DIR}/download-video.sh"
     assert_equals '' "${ASSERT_STDOUT}" 'missing URL leaves stdout empty'
     assert_text_contains "${ASSERT_STDERR}" 'a video URL is required.' \
         'missing URL is written to stderr'
@@ -3571,6 +3573,16 @@ test_static_shell_interface_contracts() {
         'https://example.com/video'
     assert_text_contains "${ASSERT_OUTPUT}" 'unknown option: --audio-quality' \
         'audio-quality rejection reason'
+
+    local invalid_option
+    for invalid_option in '--url=https://fixture.invalid/synthetic' \
+        '-https://fixture.invalid/synthetic' $'--bad\nsynthetic'; do
+        assert_status_split 2 'malformed option is rejected' \
+            "${SCRIPT_DIR}/download-video.sh" "${invalid_option}"
+        assert_text_contains "${ASSERT_STDERR}" 'Error: unknown option' 'option refusal was reached'
+        assert_text_not_contains "${ASSERT_STDERR}" 'synthetic' 'option value is private'
+        [[ -z ${ASSERT_STDOUT} ]] || fail 'option refusal wrote to stdout'
+    done
 
     assert_status 2 'URL line breaks are rejected' \
         "${SCRIPT_DIR}/download-video.sh" $'https://example.com/a\nb'

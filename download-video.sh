@@ -9,7 +9,10 @@
 set -euo pipefail
 # Keep children in our group until setsid and expand /proc inventories even
 # when the caller exports monitor or noglob through SHELLOPTS.
-set +mf
+# An inherited export attribute survives assignment, even after set +a.
+# Keep the newly entered request local to this shell.
+set +amf
+export -n URL URL_HOST
 umask 077
 
 readonly VERSION="2.4.8"
@@ -405,8 +408,8 @@ Options:
 
 Examples:
   ${SCRIPT_NAME} 'https://example.com/video'
-  ${SCRIPT_NAME} --output-dir "${HOME}/Videos" 'https://example.com/video'
-  ${SCRIPT_NAME} --mode audio --output-dir "${HOME}/Music" 'https://example.com/video'
+  ${SCRIPT_NAME} --output-dir "\${HOME}/Videos" 'https://example.com/video'
+  ${SCRIPT_NAME} --mode audio --output-dir "\${HOME}/Music" 'https://example.com/video'
 EOF_USAGE
 }
 
@@ -3190,7 +3193,13 @@ parse_arguments() {
                 break
                 ;;
             -*)
-                exit_usage_error "unknown option: $1"
+                # An unsupported spelling may contain a request URL or
+                # arbitrary text. Only echo a conventional option name.
+                local option_name=${1%%=*}
+                if [[ ${option_name} =~ ^--?[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]+$ ]]; then
+                    exit_usage_error "unknown option: ${option_name}"
+                fi
+                exit_usage_error 'unknown option'
                 ;;
             *)
                 POSITIONAL_ARGUMENTS+=("$1")

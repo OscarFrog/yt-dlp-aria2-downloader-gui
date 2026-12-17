@@ -2905,6 +2905,9 @@ def fail_staging_open(
     missing_ok: bool = False,
 ) -> int | None:
     if name.startswith(".install."):
+        expected = data_home / module.APP_ID / name
+        if display_path != str(expected) or not expected.is_dir():
+            raise AssertionError("incorrect launcher staging diagnostic path")
         raise module.LauncherError("injected staging-open failure")
     return original_open_child(
         parent_fd,

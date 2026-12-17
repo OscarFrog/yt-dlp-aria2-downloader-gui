@@ -5521,6 +5521,39 @@ os._exit(0)
         with self.assertRaisesRegex(self.failureException, 'unreadable foreign stat was accepted as an absent session'):
             require_conservative_refusal(mutant, 2)
 
+    def test_admitted_request_stays_local_under_inherited_export(self):
+        request = self.root / 'request'
+        request.write_bytes(b'https://fixture.invalid/synthetic\n')
+        request.chmod(0o600)
+        entries = {
+            'download-video.sh': 'parse_arguments --url-file "$1"\nresolve_requested_url\n[[ $URL_HOST == fixture.invalid ]] || exit 87',
+            'download-video-gui.sh': '''
+run_zenity_capture() { ZENITY_STATUS=0; printf -v "$1" '%s' 'https://fixture.invalid/synthetic'; }
+select_url URL''',
+        }
+        observe = r'''
+[[ $URL == https://fixture.invalid/synthetic ]] || exit 89
+printf 'admitted\n'
+exec bash -c '[[ -z ${URL+x} && -z ${URL_HOST+x} ]]'
+'''
+        for name, admit in entries.items():
+            exported = dict(URL='unused')
+            before = '[[ ${URL-} == unused ]]'
+            if name == 'download-video.sh':
+                exported['URL_HOST'] = 'unused.invalid'
+                before = '[[ ${URL-} == unused && ${URL_HOST-} == unused.invalid ]]'
+            for inherited, precondition in (
+                (exported, before),
+                (dict(SHELLOPTS='allexport'), '[[ $- == *a* ]]'),
+            ):
+                with self.subTest(entry=name, inherited=list(inherited)):
+                    script = precondition + ' || exit 88\n' + self.source_without_main(name) + '\n' + admit + observe
+                    result = subprocess.run(['bash', '-s', '--', request], input=script.encode(),
+                                            env=dict(PATH=os.defpath, HOME=str(self.root), **inherited),
+                                            timeout=5, capture_output=True)
+                    self.assertEqual(result.stdout, b'admitted\n')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_procfs_inventory_survives_inherited_noglob(self):
         # Both the entry point and the separate sentinel shell must see self.
         inventory = '''for task in /proc/[0-9]*/stat; do

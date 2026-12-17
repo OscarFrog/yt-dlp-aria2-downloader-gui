@@ -1260,6 +1260,9 @@ drainage, descendant-held stderr, filter failure with and without inherited
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
 The process suite also injects `noglob` through `SHELLOPTS` and requires both
 entry points and a fresh child shell to find their own procfs stat records.
+For each entry point, admit a synthetic request with an inherited exported
+`URL` and separately under `allexport`. Require the exact value in the parent
+and check that the child receives neither the request nor its parsed host.
 The real-tool suite requires the loopback Unsupported URL, Generic identifier
 and HTTP reason witnesses for its selected yt-dlp binary, including each pinned
 CI matrix version. Raw witness output is inspected in memory only; regression

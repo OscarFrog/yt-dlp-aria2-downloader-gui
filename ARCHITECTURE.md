@@ -216,8 +216,9 @@ claiming post-return immutability.
 4. With shell job control explicitly disabled, start `download-video.sh` as the
    directly supervised leader of a dedicated session using no-fork
    `setsid --wait`; the registered PID, PGID, and SID are therefore identical.
-   The URL is passed through `--url-file`, not through the engine argument
-   vector.
+   The GUI passes the URL through `--url-file`. Both entry points disable
+   automatic export and strip inherited export attributes from request
+   variables before assignment to keep the address out of child environments.
 5. Feed the private live log to a separately supervised
    `progress-monitor.sh`, which emits Zenity's numeric/text protocol through a
    private mode-`0600` FIFO. The monitor receives no dedicated URL argument,

@@ -9,7 +9,10 @@
 set -euo pipefail
 # Keep children in our group until setsid and expand /proc inventories even
 # when the caller exports monitor or noglob through SHELLOPTS.
-set +mf
+# An inherited export attribute survives assignment, even after set +a.
+# Keep the newly entered request local to this shell.
+set +amf
+export -n URL
 umask 077
 
 readonly APP_NAME='yt-dlp aria2 downloader'

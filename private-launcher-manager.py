@@ -1399,7 +1399,7 @@ def install_launcher(
                 launcher_temporary_fd = open_child_directory(
                     launcher_fd,
                     launcher_temporary,
-                    child_display_path(data_home, launcher_temporary),
+                    child_display_path(child_display_path(data_home, APP_ID), launcher_temporary),
                     create=False,
                 )
                 if launcher_temporary_fd is None:
