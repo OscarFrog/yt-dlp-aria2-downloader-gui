@@ -2094,6 +2094,15 @@ supplies test-only token predicates to runner cancellation fixtures; production
 supervision does not import this test module. A never-observed orphan that has
 removed its token remains outside this attribution guarantee.
 
+The bounded mock shutdown assertion pins its roots and admitted generations
+in one observer. Sample up to 50 times, waiting 100 ms only between live
+polls. After a nonempty result, confirm the first empty census immediately
+even at the bound, since retirement can free a PID for a new descendant.
+Recheck detached blockers on each pass. Never repeat a refused observation.
+Keep the last positive sample separately for fresh authentication during
+rescue if a later check fails. Verify this handoff, replacement children,
+refused registration, quiescence and confirmation in the runner fixture.
+
 The live worker and orphan checks each require exactly one matching PID
 line. Preserve duplicate lines when comparing results because rescue visits
 each published identity. Foreign and reaped witnesses must yield no lines.
@@ -5114,7 +5123,10 @@ can establish an engine match. A missed required read on authenticated
 exit increments `argv_exit_gaps`. A read error remains a refusal even
 after a successful early observation. Positive URL detections from either
 read persist. An error before stat carries no sampled state or flags.
-The environment-marker lookup retains its own admission path.
+The environment-marker lookup retains its own admission path. A bound exit
+between a live stat and marker open gives no admission. Cover both unreaped
+and reaped exits. A failed marker open or read stays fatal even if the group
+has terminated by the time the failure is handled.
 
 A successful cmdline open can be followed by ESRCH on the first read or after
 a prefix. The native qualification observer retains positive URL detections

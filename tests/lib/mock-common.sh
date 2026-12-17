@@ -668,35 +668,42 @@ proc_children_fallback_is_observable() {
 
 find_test_processes() {
     local -x YTDLP_ARIA2_MOCK_PROCESS_TOKEN="${YTDLP_ARIA2_MOCK_PROCESS_TOKEN:?mock process token is absent}"
-    local observations=''
+    local observations='' mode=once scan_status=0
     local pid start_time
     local -a next_pids=() next_identities=()
-    local -a previous_identities=("${TEST_PROCESS_IDENTITIES[@]:-}")
+    local -a previous_identities=("${TEST_PROCESS_IDENTITIES[@]:-}" "${TEST_RESCUE_IDENTITIES[@]:-}")
 
-    if ! observations=$(
+    if (($#)); then
+        [[ $# == 1 && $1 == --settle ]] || return 70
+        mode=settle
+    fi
+    observations=$(
         python3 -I -B - \
             "${PROJECT_DIR}/tests/process-observer.py" \
-            "${TEST_OWNER_BASHPID:-$$}" "${BASHPID}" \
+            "${TEST_OWNER_BASHPID:-$$}" "${BASHPID}" "${mode}" \
             "${previous_identities[@]}" -- "${TEST_ANNOUNCED_CONSUMERS[@]:-}" <<'PY_MOCK_OBSERVATION'
 import importlib.util
 import json
 import os
 import sys
+import time
 
-helper, owner, caller, *previous = sys.argv[1:]
+helper, owner, caller, mode, *previous = sys.argv[1:]
 token = os.environ['YTDLP_ARIA2_MOCK_PROCESS_TOKEN']
 spec = importlib.util.spec_from_file_location('mock_process_observer', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 observed = module.Observer(token, marker_name='YTDLP_ARIA2_MOCK_PROCESS_TOKEN', allow_external=False)
 stage = 'owner'
+rescue = {}
 try:
-    excluded = {int(owner), int(caller), os.getpid()}
-    for pid in excluded:
+    excluded = {}
+    for pid in {int(owner), int(caller), os.getpid()}:
         row = observed.stat(pid)
         if row is None or not observed.register_root(pid, row['start']):
             raise ValueError('Unable to authenticate fixture owner')
-    detached = {}
+        excluded[pid] = row['start']
+    detached = set()
     stage = 'announced'
     divider = previous.index('--')
     for value in filter(None, previous[divider + 1:]):
@@ -705,20 +712,42 @@ try:
         if row:
             observed.register(pid, row['start'])
     stage = 'retained'
-    for identity in filter(None, previous[:divider]):
+    for identity in dict.fromkeys(filter(None, previous[:divider])):
         pid, start = map(int, identity.split(':'))
         if not observed.register(pid, start):
             # A previous, still-live identity with no fresh attribution remains
             # a cleanup blocker. Its numerical PID grants no signal authority.
+            detached.add((pid, start))
+    # Keep admitted groups pinned across successful samples. Reopening their
+    # marker while they exit adds no authority and can lose the observation.
+    remaining = 50 if mode == 'settle' else 1
+    pending = {}
+    while True:
+        stage = 'sample'
+        live = {int(pid): row['start'] for pid, row in observed.sample()['live'].items()
+                if excluded.get(int(pid)) != row['start']}
+        if live:
+            rescue = live
+        stage = 'retained'
+        for pid, start in sorted(detached):
             row = observed.stat(pid)
-            if row and row['start'] == start and not observed.quiescent(pid, start):
-                detached[pid] = start
-    stage = 'sample'
-    live = {int(pid): row['start'] for pid, row in observed.sample()['live'].items()}
+            if not row or row['start'] != start or observed.quiescent(pid, start):
+                detached.remove((pid, start))
+        previous_live = pending
+        pending = dict(sorted(detached)) | live
+        remaining -= 1
+        if not pending:
+            if previous_live:
+                # The last census may have retired a pidfd after discovery.
+                # Check once more for descendants with a reused number.
+                continue
+            break
+        if remaining <= 0:
+            break
+        time.sleep(0.1)
     stage = 'publication'
-    for pid, start in (detached | live).items():
-        if pid not in excluded:
-            print(pid, start)
+    for pid, start in pending.items():
+        print(pid, start)
 except (OSError, ValueError, IndexError) as error:
     # Never print exception text, process coordinates or marker data. A
     # refused sample cannot be replaced by a subsequent successful census.
@@ -736,6 +765,9 @@ except (OSError, ValueError, IndexError) as error:
                     report['diagnostic'] = public
     print(json.dumps({'mock_scan_failure': report}, separators=(',', ':')), file=sys.stderr)
     print('FAIL: mock process observation is incomplete.', file=sys.stderr)
+    if mode == 'settle' and stage != 'publication':
+        for pid, start in rescue.items():
+            print(pid, start)
     sys.exit(70)
 finally:
     failed = sys.exception() is not None
@@ -747,15 +779,22 @@ finally:
         if not failed:
             sys.exit(70)
 PY_MOCK_OBSERVATION
-    ); then
-        return 70
-    fi
+    ) || scan_status=$?
     while read -r pid start_time; do
         [[ -n ${pid} ]] || continue
         [[ ${pid} =~ ^[1-9][0-9]*$ && ${start_time} =~ ^[1-9][0-9]*$ ]] || return 70
         next_pids+=("${pid}")
         next_identities+=("${pid}:${start_time}")
     done <<<"${observations}"
+    if ((scan_status != 0)); then
+        # A later refusal may follow a complete positive census. Retain its
+        # candidates only for separate authentication during EXIT cleanup.
+        if [[ ${mode} == settle ]] && ((${#next_identities[@]} > 0)); then
+            TEST_RESCUE_IDENTITIES=("${next_identities[@]}")
+        fi
+        return 70
+    fi
+    TEST_RESCUE_IDENTITIES=()
     # A refused transcript cannot retire a previously known live generation.
     TEST_PROCESS_PIDS=("${next_pids[@]}")
     TEST_PROCESS_IDENTITIES=("${next_identities[@]}")
@@ -825,13 +864,8 @@ PY_MOCK_SIGNAL
 
 assert_no_test_processes() {
     local label=$1
-    local attempt
-
-    for ((attempt = 0; attempt < 50; attempt++)); do
-        find_test_processes || fail "${label}: process observation is incomplete"
-        ((${#TEST_PROCESS_PIDS[@]} == 0)) && return 0
-        sleep 0.1
-    done
+    find_test_processes --settle || fail "${label}: process observation is incomplete"
+    ((${#TEST_PROCESS_PIDS[@]} == 0)) && return 0
 
     # Isolate a failing diagnostic, including SIGPIPE, from the shell that owns cleanup.
     (printf 'FAIL: %s\n' "${label}" >&2) || :
@@ -982,6 +1016,8 @@ initialize_mock_integration() {
     trap cleanup_test_root EXIT
 
     TEST_PROCESS_PIDS=()
+    TEST_PROCESS_IDENTITIES=()
+    TEST_RESCUE_IDENTITIES=()
 
     export HOME="${HOME_DIR}"
     export XDG_CONFIG_HOME="${HOME_DIR}/.config"

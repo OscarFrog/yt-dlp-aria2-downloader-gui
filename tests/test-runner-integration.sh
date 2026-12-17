@@ -3330,10 +3330,51 @@ class Observer:
         self.samples = 0
         self.refusal = None
         self.fault = os.environ['MOCK_OBSERVATION_FAULT']
-    def stat(self, pid): return {'start': 1}
+    def stat(self, pid):
+        return {'start': 1 if self.fault in ('detached', 'veto') and pid == 41 else 777}
     def register_root(self, pid, start): return True
+    def register(self, pid, start):
+        if self.fault == 'retained' and (pid, start) == (41, 1):
+            self.refusal = observer.ObservationError(13, dict(schema=3, complete=True, errno=13,
+                operation='environ_open', phase='attribution', source='registered'), origin='native')
+            raise self.refusal
+        if self.fault in ('detached', 'veto') and (pid, start) == (41, 1):
+            return False
+        if self.fault == 'rescue' and (pid, start) == (42, 2):
+            self.reauthenticated = True
+            return True
+        raise AssertionError('unexpected marker re-admission')
+    def quiescent(self, pid, start):
+        if self.fault == 'veto' and (pid, start) == (41, 1):
+            self.refusal = PermissionError(13, 'private retained failure')
+            raise self.refusal
+        if self.fault != 'detached' or (pid, start) != (41, 1):
+            raise AssertionError('unexpected quiescence request')
+        return self.samples >= 2
     def sample(self):
         self.samples += 1
+        if self.fault == 'rescue':
+            if not self.reauthenticated:
+                raise AssertionError('rescue did not reauthenticate')
+            return {'live': {'42': {'start': 2}}}
+        if self.fault == 'veto':
+            return {'live': {'42': {'start': 2}}}
+        if self.fault in ('new-child', 'confirmation'):
+            if self.samples == 1:
+                return {'live': {'41': {'start': 1}}}
+            if self.samples == 3:
+                if self.fault == 'confirmation':
+                    self.refusal = PermissionError(13, 'private confirmation failure')
+                    raise self.refusal
+                return {'live': {'42': {'start': 2}}}
+            return {'live': {}}
+        if self.fault in ('settle', 'second', 'detached'):
+            if self.fault == 'second' and self.samples == 2:
+                self.refusal = OSError(5, 'private second sample')
+                raise self.refusal
+            if self.fault == 'detached' or self.samples > 2:
+                return {'live': {}}
+            return {'live': {str(40 + self.samples): {'start': self.samples}}}
         if self.fault in ('native', 'malformed'):
             detail = dict(schema=3, complete=True, errno=3, operation='inventory',
                           phase='attribution', source='registered', pid=9876, tid=9876,
@@ -3349,7 +3390,9 @@ class Observer:
         active = sys.exception()
         caught = active.__context__ if isinstance(active, SystemExit) and active.code == 70 else None
         with open(__file__ + '.samples', 'a', encoding='ascii') as proof:
-            if isinstance(caught, OSError) and caught is self.refusal:
+            if active is None and self.fault in ('settle', 'detached', 'rescue', 'new-child'):
+                print(self.samples, 'closed', file=proof)
+            elif isinstance(caught, OSError) and caught is self.refusal:
                 print(self.samples, type(caught).__name__, caught.errno, file=proof)
             else:
                 print('unrelated refusal', file=proof)
@@ -3375,6 +3418,48 @@ class Observer:
         expected_samples.append(f'1 {name} {number}')
         if not receipt.is_file() or receipt.read_text(encoding='ascii').splitlines() != expected_samples:
             raise AssertionError("scanner did not handle the requested sample exception exactly once")
+
+    # A new descendant can replace the first. A refused later sample must
+    # keep the last positive identities for rescue, never for a verdict.
+    settle = "set -euo pipefail\n" + function + '''
+PROJECT_DIR=$1
+TEST_PROCESS_PIDS=()
+TEST_PROCESS_IDENTITIES=()
+TEST_RESCUE_IDENTITIES=()
+if [[ $2 == retained || $2 == detached || $2 == veto ]]; then
+    TEST_PROCESS_PIDS=(41)
+    TEST_PROCESS_IDENTITIES=(41:1)
+fi
+status=0
+if [[ $2 == rescue ]]; then
+    TEST_RESCUE_IDENTITIES=(42:2)
+    find_test_processes || status=$?
+else
+    find_test_processes --settle || status=$?
+fi
+printf '%s\\n' "$status" "${TEST_PROCESS_PIDS[*]}" "${TEST_PROCESS_IDENTITIES[*]}" "${TEST_RESCUE_IDENTITIES[*]}"
+'''
+    for mode, proof, rows, failure in (
+            ('settle', '4 closed', ['0', '', '', ''], None),
+            ('detached', '3 closed', ['0', '', '', ''], None),
+            ('new-child', '5 closed', ['0', '', '', ''], None),
+            ('veto', '1 PermissionError 13', ['70', '41', '41:1', '42:2'], {'stage': 'retained', 'errno': 13}),
+            ('rescue', '1 closed', ['0', '42', '42:2', ''], None),
+            ('confirmation', '3 PermissionError 13', ['70', '', '', '41:1'], {'stage': 'sample', 'errno': 13}),
+            ('second', '2 OSError 5', ['70', '', '', '41:1'], {'stage': 'sample', 'errno': 5}),
+            ('retained', '0 ObservationError 13', ['70', '41', '41:1', ''],
+             dict(stage='retained', errno=13, diagnostic=dict(schema=3, complete=True, errno=13,
+                  operation='environ_open', phase='attribution', source='registered')))):
+        result = subprocess.run(["bash", "-c", settle, "settle", str(fake_project), mode],
+                                env=dict(os.environ, MOCK_OBSERVATION_FAULT=mode, YTDLP_ARIA2_MOCK_PROCESS_TOKEN=token),
+                                capture_output=True, text=True, timeout=5, check=True)
+        expected_samples.append(proof)
+        diagnostic = '' if failure is None else (
+            json.dumps({'mock_scan_failure': failure}, separators=(',', ':')) +
+            '\nFAIL: mock process observation is incomplete.\n')
+        if (result.stdout.splitlines() != rows or result.stderr != diagnostic
+                or receipt.read_text(encoding='ascii').splitlines() != expected_samples):
+            raise AssertionError(f"incorrect bounded observation or rescue for {mode}")
 
     # Substitute only the observer's stdout protocol. A malformed record
     # anywhere in that stream must leave both prior identity arrays intact.

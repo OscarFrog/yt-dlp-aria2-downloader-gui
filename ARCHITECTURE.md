@@ -2110,7 +2110,11 @@ and then be closed and reaped by its fixture. Each observer finalizes its own
 result and terminal evidence before rescue or the next launch. Global validation
 reads those records. A nonempty leaf or incomplete required observation fails.
 
-The group pidfd measures group exit. A live sibling behind a zombie leader
+The group pidfd measures group exit. Before opening a live leader's marker
+or arguments after stat, the observer checks that same handle again. A
+confirmed exit grants no marker attribution. A failed marker read or open
+remains an error even if the group subsequently exits.
+A live sibling behind a zombie leader
 can still hold files. Owner waits provide the collected status. The Rust
 observer reads argument vectors at checkpoints and exports only URL findings.
 Command-construction tests exercise private arguments and inputs directly.
