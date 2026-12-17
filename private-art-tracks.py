@@ -1096,10 +1096,7 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
         ordered = sorted(items, key=lambda item: (not item.get("original", False), item["language"], item["role"], item["id"]))
         public_tracks[kind] = [public_track(item) for item in ordered]
     public = {"version": 1, "policy": POLICY, **public_tracks}
-    public["id"] = canonical_digest({"catalogue_policy": CATALOGUE_POLICY,
-                                     "media": {key: plan.get(key) for key in ("id", "extractor", "extractor_key")},
-                                     "tracks": public,
-                                     "sources": {kind: {key: value["source_identity"] for key, value in rows.items()} for kind, rows in private_tracks.items()}})
+    public["id"] = catalogue_identity(plan, public, private_tracks)
     public["_private"] = {**private_tracks, "excluded": excluded, "quarantined": quarantined,
                           "catalogue_policy": CATALOGUE_POLICY, "raw_plan_digest": canonical_digest(plan)}
     return public
@@ -1108,6 +1105,28 @@ def build_catalogue(plan: dict, fetch=None, *, audio_only: bool = False) -> dict
 def public_track(item: Mapping[str, object]) -> dict[str, object]:
     return {field: item[field] for field in ("id", "label", "language", "language_reliable",
             "role", "original", "forced", "default") if field in item}
+
+
+def catalogue_identity(plan: dict, catalogue: dict, private: dict) -> str:
+    """Bind each displayed choice to its private row before resolving aliases."""
+    public = {key: catalogue[key] for key in ("version", "policy", "audio", "subtitles")}
+    sources = {}
+    for kind in ("audio", "subtitles"):
+        entries = private.get(kind)
+        if not isinstance(entries, dict) or len(entries) != len(public[kind]):
+            raise ArteError("Selected private track is invalid")
+        identities = {}
+        for item in public[kind]:
+            key = item["id"]
+            entry = entries.get(key)
+            if (not isinstance(entry, dict) or not isinstance(entry.get("source_identity"), str)
+                    or canonical_digest(public_track(entry)) != canonical_digest(item)):
+                raise ArteError("Selected private track is invalid")
+            identities[key] = entry["source_identity"]
+        sources[kind] = identities
+    return canonical_digest({"catalogue_policy": CATALOGUE_POLICY,
+                             "media": {key: plan.get(key) for key in ("id", "extractor", "extractor_key")},
+                             "tracks": public, "sources": sources})
 
 
 def public_catalogue(catalogue: dict) -> dict:
@@ -1327,14 +1346,13 @@ def apply_selection(plan: dict, catalogue: dict, selection: dict, fetch=None) ->
         raise ArteError("The source plan changed after discovery; analyse and select again")
     if private.get("catalogue_policy") != CATALOGUE_POLICY:
         raise ArteError("Catalogue admission policy is obsolete; analyse and select again")
+    if catalogue_identity(plan, catalogue, private) != catalogue["id"]:
+        raise ArteError("Track inventory changed; analyse and select the tracks again")
     requested_selection = copy.deepcopy(selection)
     private = copy.deepcopy(private)
     for kind in ("audio", "subtitles"):
-        entries = private.get(kind)
         for key in selection[kind]:
-            entry = entries.get(key) if isinstance(entries, dict) else None
-            if not isinstance(entry, dict):
-                raise ArteError("Selected private track is invalid")
+            entry = private[kind][key]
             if kind == "subtitles" and subtitle_language_issue(entry):
                 raise ArteError("Subtitle language is not reliably identified; analyse and select again")
             role, _original = checked_role(entry, "audio" if kind == "audio" else "subtitle")
@@ -1519,8 +1537,10 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             or selected.get("automatic_captions") != {} or plan.get("automatic_captions") != {}):
         raise ArteError("The frozen component inventory changed")
     video_source = sources.get("video")
-    if (not isinstance(video_source, dict) or
-            source_identity(formats[0], video_source.get("evidence")) != video.get("source_identity")):
+    if (not isinstance(video_source, dict) or not isinstance(video_source.get("source"), dict)
+            or not isinstance(formats[0], dict) or video.get("format_id") != formats[0].get("format_id")
+            or source_identity(video_source["source"], video_source.get("evidence")) != video.get("source_identity")
+            or source_identity(formats[0], video_source.get("evidence")) != video.get("source_identity")):
         raise ArteError("Video provenance changed")
     subtitles = selected.get("requested_subtitles", {})
     catalogue_subtitles = selected.get("subtitles", {})
@@ -1559,7 +1579,10 @@ def validate_plan_provenance(plan: dict, expected: dict) -> None:
             # The subtitle reader uses the protocol to choose fragment or direct validation.
             if kind == "subtitles" and source.get("protocol") != entry["source"].get("protocol"):
                 raise ArteError("Subtitle transfer protocol changed")
-            if source_identity(source, entry["evidence"]) != target.get("source_identity"):
+            if (entry["id"] != target["id"] or entry.get("source_identity") != target.get("source_identity")
+                    or (kind == "audio" and target.get("format_id") != source.get("format_id"))
+                    or source_identity(entry["source"], entry["evidence"]) != target.get("source_identity")
+                    or source_identity(source, entry["evidence"]) != target.get("source_identity")):
                 raise ArteError("Requested track provenance changed")
 
 

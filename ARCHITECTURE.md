@@ -1333,6 +1333,14 @@ the target. This also applies when all request headers are public.
 
 The catalogue binds inherited HTTP headers to the originating resource and preserves an explicit empty header table. A native subtitle request can follow redirects through several backends. Initial selection and resumed plans require an explicit subtitle header table containing only the replayable header names allowed for cross-origin catalogue requests. These names are User-Agent, Accept, Accept-Language and Sec-Fetch-Mode. This policy assumes their values are ordinary request metadata. The catalogue rejects conflicting master scopes and cannot infer a private header’s origin when its parent has no identified URL. Cached selections made before origin binding require fresh analysis.
 
+Before requesting subtitle bodies, recompute the discovery identity from
+the ordered public choices and the private source identities keyed by track ID.
+Each private row must project to its matching public choice. During replay,
+compare each retained row's ID and source identity with the corresponding
+expectation and the delivered source. Check the video source and the expected
+video and audio format IDs against the selected formats. This checks consistency across files,
+without authenticating a coordinated rewrite of all inputs.
+
 The private catalogue retains source/provenance data. A separate public-field
 catalogue contains only bounded labels, track IDs and roles, published
 atomically into the GUI's private session. The engine waits up to 30 minutes

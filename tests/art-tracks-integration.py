@@ -19,6 +19,7 @@ import fcntl
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import runpy
@@ -1033,12 +1034,14 @@ class CatalogueTests(unittest.TestCase):
                     else:
                         fr["source"]["http_headers"] = table
                     fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+                    catalogue["id"] = ARTE.catalogue_identity(self.plan, catalogue, catalogue["_private"])
                     selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
                     with self.assertRaisesRegex(ARTE.ArteError, reason):
                         self.apply(catalogue, selection)
                     self.assertEqual(self.fetch.calls, [MASTER])
         fr["source"]["http_headers"] = {"Accept": "text/vtt"}
         fr["source_identity"] = ARTE.source_identity(fr["source"], fr["evidence"])
+        catalogue["id"] = ARTE.catalogue_identity(self.plan, catalogue, catalogue["_private"])
         selection = ARTE.choose(catalogue, audio_mode="auto", subtitle_mode="custom", subtitles=["fr"])
         plan, expected, _ = self.apply(catalogue, selection)
         self.assertEqual(plan["requested_subtitles"]["fr"]["http_headers"], {"Accept": "text/vtt"})
@@ -1370,12 +1373,31 @@ class CatalogueTests(unittest.TestCase):
     def test_apply_refuses_malformed_private_tracks_before_fetch(self):
         catalogue = self.catalogue()
         selection = ARTE.choose(catalogue, "all")
-        for kind in ("audio", "subtitles"):
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as work:
+        cases = ("null", "missing-id", "swap", "relabel", "source", "both-labels")
+        for kind, case in itertools.product(("audio", "subtitles"), cases):
+            first, last = selection[kind][0], selection[kind][-1]
+            self.assertNotEqual(first, last)
+            with self.subTest(kind=kind, case=case), tempfile.TemporaryDirectory() as work:
                 self.fetch.calls.clear()
                 root = Path(work)
                 changed = copy.deepcopy(catalogue)
-                changed["_private"][kind][selection[kind][-1]] = None
+                entries = changed["_private"][kind]
+                message = "Selected private track is invalid"
+                if case == "null":
+                    entries[last] = None
+                elif case == "missing-id":
+                    del entries[last]["id"]
+                elif case == "swap":
+                    entries[first], entries[last] = entries[last], entries[first]
+                elif case == "source":
+                    for field in ("source", "source_identity", "evidence"):
+                        entries[last][field] = entries[first][field]
+                    message = "Track inventory changed; analyse and select the tracks again"
+                else:
+                    entries[last]["label"] = "Changed label"
+                    if case == "both-labels":
+                        next(item for item in changed[kind] if item["id"] == last)["label"] = "Changed label"
+                        message = "Track inventory changed; analyse and select the tracks again"
                 for key, document in (("plan", self.plan), ("catalogue", changed), ("selection", selection)):
                     ARTE.write_json(root / key, document)
                 argv = ["private-art-tracks.py", "apply"]
@@ -1390,7 +1412,7 @@ class CatalogueTests(unittest.TestCase):
                 finally:
                     os.umask(previous)
                 self.assertEqual(output.getvalue(), "")
-                self.assertEqual(diagnostic.getvalue(), "[TRACK_SELECTION] Selected private track is invalid\n")
+                self.assertEqual(diagnostic.getvalue(), f"[TRACK_SELECTION] {message}\n")
                 self.assertEqual(self.fetch.calls, [])
                 self.assertEqual({p.name for p in root.iterdir()}, {"plan", "catalogue", "selection"})
 
@@ -2107,6 +2129,32 @@ select_arte_tracks
         with self.assertRaisesRegex(ARTE.ArteError, "source plan changed"):
             self.apply(catalogue, ARTE.choose(catalogue, "all"))
 
+    def test_replay_checks_video_source_and_expected_format_ids(self):
+        catalogue = self.catalogue()
+        selected, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        for case in ("missing", "exchanged", "format-id"):
+            with self.subTest(case=case):
+                saved = json.loads(json.dumps(selected))
+                updated = copy.deepcopy(expected)
+                sources = saved["_arte_sources"]
+                if case == "missing":
+                    del sources["video"]["source"]
+                elif case == "exchanged":
+                    sources["video"]["source"] = sources["audio"][0]["source"]
+                else:
+                    updated["video"]["format_id"] = "another-video"
+                updated["plan_digest"] = ARTE.canonical_digest(saved)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Video provenance changed$"):
+                    ARTE.validate_plan_provenance(saved, updated)
+
+        self.assertGreater(len(expected["audio"]), 1)
+        for index in range(len(expected["audio"])):
+            with self.subTest(audio=index):
+                altered = copy.deepcopy(expected)
+                altered["audio"][index]["format_id"] = "another-audio"
+                with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
+                    ARTE.validate_plan_provenance(selected, altered)
+
     def test_final_provenance_is_bound_to_exact_plan(self):
         catalogue = self.catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -2126,6 +2174,20 @@ select_arte_tracks
                     self.assertEqual(altered["plan_digest"], expected["plan_digest"])
                     with self.assertRaisesRegex(ARTE.ArteError, "labels differ from frozen source"):
                         ARTE.validate_plan_provenance(selected, altered)
+
+    def test_replay_binds_frozen_rows_to_ordered_track_ids(self):
+        catalogue = self.catalogue()
+        selected, expected, _ = self.apply(catalogue, ARTE.choose(catalogue, "all"))
+        ARTE.validate_plan_provenance(selected, expected)
+        for kind, field in itertools.product(("audio", "subtitles"), ("id", "source", "source_identity")):
+            with self.subTest(kind=kind, field=field):
+                changed = copy.deepcopy(selected)
+                rows = changed["_arte_sources"][kind]
+                self.assertNotEqual(rows[0][field], rows[-1][field])
+                rows[0][field], rows[-1][field] = rows[-1][field], rows[0][field]
+                updated = dict(expected, plan_digest=ARTE.canonical_digest(changed))
+                with self.assertRaisesRegex(ARTE.ArteError, "^Requested track provenance changed$"):
+                    ARTE.validate_plan_provenance(changed, updated)
 
     def test_consistent_digest_cannot_hide_missing_selected_subtitle(self):
         catalogue = self.catalogue()

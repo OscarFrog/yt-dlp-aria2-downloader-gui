@@ -3442,8 +3442,13 @@ representations, quarantine conflicting primary languages and reject an
 excluded alias in either order. Reject private v5 through v8 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
-Replace the last selected private audio or subtitle entry with null. Require
-a controlled refusal before any fetch or output. On replay, remove or change
+Exercise null rows, missing IDs, exchanged private rows, changed labels and
+replacement sources under the original catalogue ID for audio and subtitles.
+Require status 65 before any fetch or output, including when both copies of a
+label change. On replay, exchange only the frozen IDs, sources or identities
+and recompute the plan digest. Require the exact provenance refusal.
+Also reject a missing or exchanged private video source and a different
+expected video or audio format ID. On replay, remove or change
 the delivered HLS protocol across the selected tables and recompute the plan
 digest. Require refusal even if the recorded original is changed too.
 Also change only the private catalogue protocol before selection and verify
