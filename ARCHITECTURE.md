@@ -1668,7 +1668,8 @@ when the old target directory is gone, activation/recovery retain a real earlier
 previous target or remove only its unusable pointer, never publish a dangling link.
 If recovery retains the same target for both links, a verified rollback is
 idempotent. Its message describes the active version even when no switch occurs.
-Journal records split at the first `=` to preserve an exact target name.
+Recovery splits the verified journal buffer in memory at each LF and each
+record at its first `=` to preserve the complete target name.
 Replay requires three case-sensitive LF-terminated records and nonempty
 values. A NUL or a short read leaves both links and the journal untouched.
 The historical `old=-` and `previous=-` still mean an absent link. Only a

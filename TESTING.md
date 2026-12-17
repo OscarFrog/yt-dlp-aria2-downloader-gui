@@ -3216,8 +3216,10 @@ The automated suite checks, among other things:
   interrupted-activation recovery with a regular journal retained on interruption
   and no journal entry (even a dangling symlink) after direct replay or public
   recovery. Reject empty, truncated, NUL-containing or miscapitalized records
-  without altering the journal or links. Check case-sensitive cleanup under
-  inherited glob options, explicit/automatic rollback, and
+  without altering the journal or links. Preserve both links and the journal
+  when the active name is only a prefix of the recorded new target and the
+  old link was absent. Check case-sensitive cleanup under inherited glob
+  options, explicit/automatic rollback, and
   x86_64 asset names and refusal before provisioning on unsupported platforms.
 - runtime bootstrap cleanup on HUP/INT/TERM, including creation/registration
   windows, preservation of the first signal status and replaced inodes, partial

@@ -803,7 +803,6 @@ recover_activation_transaction() {
     local seen_previous=false
     local seen_new=false
     local LC_ALL=C payload='' size='' status=0
-    local -a records=()
 
     [[ -e ${journal} || -L ${journal} ]] || {
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
@@ -821,9 +820,11 @@ recover_activation_transaction() {
     size=$(stat -c '%s' -- "${journal}") || return 1
     IFS= read -r -d '' -n 16384 payload <"${journal}" || status=$?
     [[ ${status} == 1 && ${#payload} == "${size}" && ${payload} == *$'\n' ]] || return 1
-    mapfile -t records <<<"${payload%$'\n'}" || return 1
-    # Split once. IFS field splitting can drop a trailing '=' from a name.
-    for record in "${records[@]}"; do
+    # Split the checked bytes in memory. A second read could shorten the
+    # final target. Keep every '=' after the first one in each record.
+    while [[ -n ${payload} ]]; do
+        record=${payload%%$'\n'*}
+        payload=${payload#*$'\n'}
         case ${record} in
             old= | previous=) return 1 ;;
             old=* | old-literal=-)

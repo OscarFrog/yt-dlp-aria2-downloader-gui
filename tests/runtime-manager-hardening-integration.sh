@@ -1655,6 +1655,22 @@ test_missing_old_activation_journal() {
     mkdir -p -- "${root}/2.7.0" "${root}/2.8.0"
     ln -s 2.8.0 "${root}/current"
     ln -s 2.7.0 "${root}/previous"
+    # The active name is a proper prefix of the recorded destination.
+    # Losing the last digit would authorize removal of the rollback link.
+    mkdir -- "${root}/2.8.01"
+    printf 'old=-\nprevious=-\nnew=2.8.01\n' >"${root}/.activation-journal"
+    status=0
+    bash -c 'source "$1" || exit 89; recover_activation_transaction "$2"' \
+        bash "${source_copy}" "${root}" 2>"${root}/conflict.log" || status=$?
+    assert_equals 1 "${status}" 'activation target prefix matched current'
+    assert_file_text_lf "${root}/conflict.log" \
+        "Error: runtime activation journal does not match current state below ${root}." \
+        'missing activation conflict diagnostic' 'cannot inspect activation conflict diagnostic'
+    assert_file_text_lf "${root}/.activation-journal" $'old=-\nprevious=-\nnew=2.8.01' \
+        'activation conflict changed the journal' 'cannot inspect the conflicting journal'
+    assert_link_target "${root}/current" 2.8.0 'activation conflict changed current'
+    assert_link_target "${root}/previous" 2.7.0 'activation conflict changed previous'
+
     # The committed new target matches current even if a duplicate overrides
     # old. A missed rejection would therefore complete replay, not fail later.
     for invalid in $'old=\nprevious=-' $'old=-\nprevious=' \
