@@ -3950,11 +3950,11 @@ test_static_release_contracts() {
         'existing HLS MKV files are protected'
     # shellcheck disable=SC2016 # The static assertion searches literal source.
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        'wait "${PROGRESS_MONITOR_PID}"' \
-        'the supervised progress monitor is explicitly waited'
+        'wait "${PROGRESS_MONITOR_PID}" || monitor_failure="The progress monitor failed with status $?."' \
+        'the monitor wait preserves its exact nonzero status'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        'monitor_status=$?' \
-        'technical progress-monitor status is preserved'
+        "monitor_failure='Could not confirm progress monitor exit after the dialog closed.'" \
+        'unconfirmed monitor exit remains distinct from a collected status'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'final media file could not be confirmed inside the selected destination folder' \
         'GUI result path is constrained to the selected destination'
