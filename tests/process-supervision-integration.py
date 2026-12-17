@@ -5111,6 +5111,11 @@ signal_download_worker TERM
     worker_group_is_current() { return 1; }
     process_has_worker_group_identity() { return 1; }
     signal_owned_process() {
+        if [[ $# == 5 ]]; then
+            [[ $1 == 900006 && $2 == 12345 && $3 == 900006 && $4 == TERM && $5 == group ]] || exit 126
+            printf 'child group\n'
+            return 0
+        fi
         [[ $# == 4 && $3 == 700000 && $4 == TERM ]] || exit 121
         if [[ $1 == 900006 && $2 == 23456 ]]; then
             printf 'child %s\n' "$outcome"
@@ -5151,8 +5156,52 @@ printf '%s\n' "${wrapper/700000 700000/700002 700000}" >900005/stat
 for outcome in sent refused; do
     signal_worker_tree TERM || exit 123
 done
-''', '0 900006 12345\n-TERM -- -900006\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
-                 'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'),
+# The wrapper exposes the same leader in its child list. A marked member
+# may already have received TERM when the leader itself lacks the token.
+printf '%s\n' "$child" >900006/stat
+signal_owned_process() {
+    [[ $2 == 12345 && $4 == TERM ]] || exit 108
+    if [[ $# == 5 ]]; then
+        [[ $1 == 900006 && $3 == 900006 && $5 == group ]] || exit 109
+        printf 'new %s\n' "$outcome"
+        return "$outcome"
+    fi
+    [[ $# == 4 && ($1:$3 == 900006:900006 || $1:$3 == 900005:700000) ]] || exit 110
+    printf 'direct %s\n' "$1"
+}
+for outcome in 75 1; do
+    signal_worker_tree TERM || exit 111
+done
+mkdir 900004
+printf '%s\n' "${child/#900006/900004}" >900004/stat
+WORKER_PGID=900006 WORKER_PGID_START_TIME=12345
+worker_group_is_current() { return 0; }
+worker_group_has_live_member() { return 0; }
+process_has_worker_group_identity() {
+    [[ $1 == 900004 ]] || return 1
+    if [[ $# == 3 ]]; then
+        printf -v "$3" '%s' 12345
+    else
+        [[ $2 == 12345 ]] || exit 103
+    fi
+}
+signal_owned_process() {
+    [[ $2 == 12345 && $3 == 900006 && $4 == TERM ]] || exit 104
+    if [[ $# == 5 ]]; then
+        [[ $1 == 900006 && $5 == group ]] || exit 105
+        printf 'session %s\n' "$outcome"
+        return "$outcome"
+    fi
+    (($# == 4)) || exit 106
+    printf 'fallback %s\n' "$1"
+}
+for outcome in 0 75 1; do
+    signal_worker_tree TERM || exit 107
+done
+''', '0 900006 12345\nchild group\n1 - -\nwrapper refused\nfailed\n1 - -\nfailed\nwrapper refused\n'
+                 'wrapper changed\nwrapper changed\nchild sent\nchild refused\nwrapper refused\n'
+                 'new 75\ndirect 900006\nnew 1\ndirect 900005\n'
+                 'session 0\nsession 75\nfallback 900004\nfallback 900006\nsession 1\n'),
             ('download-video.sh', direct + ('download_worker_is_current', 'wait_for_download_exit',
                                             'private_paths_are_absent', 'process_directory_is_absent'), r'''
 DOWNLOAD_FORCE_STOP=false REUSE_CURRENT_SESSION=false DOWNLOAD_SESSION_ID=''
@@ -5241,18 +5290,20 @@ wait_for_download_exit 1
              monitor_retry, 'alive\nrender\ndrained\nrender\nrender\n'),
             ('tests/progress-monitor-integration.sh', ('process_is_running', 'process_directory_is_absent'),
              refused_monitor, 'alive\n'),
-            ('download-video.sh', direct + ('signal_download_session_members',), common + r'''
+            ('download-video.sh', direct + ('signal_download_session_members', 'signal_download_worker'), common + r'''
 REUSE_CURRENT_SESSION=false
+DOWNLOAD_WORKER_PGID=900010 DOWNLOAD_WORKER_PGID_START_TIME=12345
+download_group_is_current() { [[ ${anchor:-current} == current ]]; }
 signal_owned_process() { local IFS=' '; printf 'send %s\n' "$*"; }
 escalate_owned_process() { local IFS=' '; printf 'force %s\n' "$*"; }
 process_threads_are_quiescent() { exit 95; }
 mkdir 900004
 write_member() {
     {
-        printf '900004 (ui) Z\nchild) S %s 900004 900010' "$BASHPID"
+        printf '%s (ui) Z\nchild) S %s %s 900010' "${2:-900004}" "$BASHPID" "${3:-900004}"
         printf ' 0%.0s' {1..15}
         printf ' %s\n' "$1"
-    } >900004/stat
+    } >"${2:-900004}/stat"
 }
 write_member 12345
 signal_download_session_members TERM 900010
@@ -5275,8 +5326,34 @@ signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
 write_member 12345
 signal_download_session_members TERM 900010
+unset -f read
+write_member 12345
+# One scan always includes the secondary group. Only a definite
+# refusal also permits individual delivery to the primary group.
+mkdir 900005
+write_member 12345 900005 900010
+download_group_has_live_member() { return 0; }
+download_worker_is_current() { exit 107; }
+signal_owned_process() {
+    local IFS=' '
+    [[ $2 == 12345 && $3 == 900010 && $4 == TERM ]] || exit 108
+    if [[ $# == 5 ]]; then
+        [[ $1 == 900010 && $5 == group ]] || exit 109
+        printf 'group %s\n' "$outcome"
+        return "$outcome"
+    fi
+    [[ $# == 4 && ($1 == 900004 || $1 == 900005) ]] || exit 110
+    printf 'member %s\n' "$1"
+}
+for outcome in 0 75 1; do
+    signal_download_worker TERM
+done
+anchor=retired
+signal_download_session_members TERM 900010
+signal_download_session_members KILL 900010
 ''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
-                 'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'),
+                 'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'
+                 'group 0\nmember 900004\ngroup 75\nmember 900004\nmember 900005\ngroup 1\nmember 900004\n'),
             ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
                                                 'gui_child_is_running', 'signal_gui_children',
                                                 'process_threads_are_quiescent', 'process_directory_is_absent',
@@ -6720,6 +6797,53 @@ printf '%s\n' "$status"
             with self.subTest(target=filename):
                 self.assertIn("<<'PY_ESCALATE_OWNED'", self.loaded_signal_functions(filename))
                 self.loaded_signal_functions(filename, omit=True)
+
+    def test_group_signal_requires_the_original_session_leader(self):
+        source = self.loaded_signal_functions('download-video.sh')
+        marker = 'PY_SIGNAL_OWNED'
+        helper = source.split(f"<<'{marker}'\n")[1].split(f'\n{marker}\n', 1)[0]
+        program = compile(helper, marker, 'exec')
+        leader = '900001 (leader) S 1 900001 900001' + ' 0' * 15 + ' 17\n'
+        for case, status in (('accepted', 0), ('unsupported', 75), ('retired', 75),
+                             ('different-group', 75), ('different-session', 75),
+                             ('forced', 1), ('unknown', 1), ('close', 1)):
+            with self.subTest(case=case), ExitStack() as stack:
+                row = {'retired': leader.replace(' 17\n', ' 18\n'),
+                       'different-group': leader.replace(' 1 900001', ' 1 900002'),
+                       'different-session': leader.replace('900001 900001', '900001 900002')}.get(case, leader)
+                argv = ['-', '900001', '17', '900001', 'KILL' if case == 'forced' else 'TERM',
+                        'invalid' if case == 'unknown' else 'group']
+                stack.enter_context(mock.patch.object(sys, 'argv', argv))
+                opened = stack.enter_context(mock.patch.object(os, 'pidfd_open', return_value=91))
+                read = stack.enter_context(mock.patch.object(Path, 'read_text', return_value=row))
+                sent = stack.enter_context(mock.patch.object(signal, 'pidfd_send_signal'))
+                closed = stack.enter_context(mock.patch.object(os, 'close'))
+                sequence = mock.Mock()
+                for operation, method in ((opened, 'open'), (read, 'read'), (sent, 'send'), (closed, 'close')):
+                    sequence.attach_mock(operation, method)
+                if case == 'unsupported':
+                    sent.side_effect = OSError(errno.EINVAL, 'group mode')
+                if case == 'close':
+                    closed.side_effect = OSError(errno.EIO, 'closing')
+                if status:
+                    with self.assertRaises(SystemExit) as caught:
+                        exec(program, {})
+                    self.assertEqual(caught.exception.code, status)
+                else:
+                    exec(program, {})
+                if case in ('forced', 'unknown'):
+                    opened.assert_not_called()
+                    read.assert_not_called()
+                    closed.assert_not_called()
+                else:
+                    opened.assert_called_once_with(900001)
+                    read.assert_called_once()
+                    closed.assert_called_once_with(91)
+                if case in ('accepted', 'unsupported', 'close'):
+                    sent.assert_called_once_with(91, signal.SIGTERM, None, 4)
+                    self.assertEqual([row[0] for row in sequence.mock_calls], ['open', 'read', 'send', 'close'])
+                else:
+                    sent.assert_not_called()
 
     def test_signal_helpers_preserve_failure_when_pidfd_close_fails(self):
         source = self.loaded_signal_functions('download-video.sh')

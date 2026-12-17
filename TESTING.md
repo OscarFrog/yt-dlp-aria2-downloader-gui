@@ -4557,8 +4557,13 @@ children file with a trailing space and no newline. Remove just the final
 space so the truncated PID still names an otherwise eligible child. Reject
 that token and an injected failed read that left an array populated.
 Require direct TERM fallback to the authenticated wrapper in both refusals.
-Require a pinned individual GUI child delivery, fallback to its authenticated
-wrapper only on refusal, and no numeric individual retry. Check the SID
+Require pidfd delivery to the verified leader's group. Check the order of
+open, identity read, signal with the group flag and close. Reject a changed
+generation, PGID or SID, unexpected scope and group KILL. Simulate group
+refusal and a close failure after sending. Check exact transcripts for the
+CLI primary group and subgroup, GUI member, known and newly discovered
+leaders and wrapper. Only a definite refusal permits individual fallback
+to a group member. Never retry by numeric PID or PGID. Check the SID
 independently of the PID and group. For the engine's direct TERM and KILL
 fallbacks, require the exact PID, start ticks and SID. Include a multiline
 wrapper for KILL. A failed SID

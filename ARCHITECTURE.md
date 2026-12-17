@@ -264,7 +264,8 @@ claiming post-return immutability.
    100 ms pauses and a final observation before bounded shutdown. Collect
    its natural status only after confirmed termination. Failure to confirm
    exit or to pause is a technical error even if cleanup later succeeds.
-   Graceful delivery covers authenticated worker groups. KILL
+   Graceful delivery targets the authenticated session leader's group
+   through its pidfd, with independent checks for other members. KILL
    escalation is delegated with CONT to the authenticated engine launched with
    `WORKER_ENGINE_SUPERVISION`. The engine alone freezes targets and checks all
    their threads twice before leaf KILL or parent CONT, never worker-group KILL.
@@ -707,7 +708,19 @@ the helper's responsibility, with the live helper connecting their lifetime to
 outer supervision. Graceful fallback to a single wrapper or child uses
 its observed start ticks and SID, which can still be the launching session
 before setsid. A failed pidfd send never retries that PID by number or
-establishes quiescence. Group delivery remains a separate operation.
+establishes quiescence.
+
+For HUP, INT and TERM, the shared helper opens the leader's pidfd and
+rechecks that the PID, PGID and SID coincide and the start ticks still
+match. The Linux PIDFD_SIGNAL_PROCESS_GROUP flag selects that group.
+Status 75 means the group request was refused before delivery or by the
+kernel. It permits individual delivery only with separate authority.
+A close failure after delivery does not permit a second signal.
+The CLI checks its standalone anchor after observing each candidate.
+The GUI rechecks marked survivors, including the primary group after refusal,
+and binds direct children to their launcher. Neither retries by numeric PGID.
+A single census cannot guarantee exactly one delivery to a process changing
+groups concurrently. Session liveness and escalation remain independent.
 For forced escalation the engine opens a Linux pidfd for an
 authenticated PID, checks its start identity and SID, sends STOP through the
 pidfd and verifies a stopped state (`T`/`t`) with unchanged identity. While the
@@ -802,8 +815,8 @@ and cleanup removes only state owned by the current invocation after worker
 shutdown is confirmed. If bounded termination cannot confirm shutdown, cleanup
 warns and preserves active temporary files and the original requested exit
 status. An admitted engine continues waiting with its reservation FDs; the GUI
-may report unconfirmed closure and preserve its session. Before using a PID or
-negative process-group target, the supervisor revalidates its direct
+may report unconfirmed closure and preserve its session. Before requesting individual or group
+delivery, the supervisor revalidates the target's direct
 parent where applicable and its Linux PID, PGID, SID, and start-time identity.
 Discovery binds the direct session leader to the launch ticks captured at
 registration. For a forked session the child has its own ticks. The parent

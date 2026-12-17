@@ -29,6 +29,8 @@ PY_PROCESS_ABSENCE
     [[ ${absent} == 1 ]]
 }
 
+# Group requests return 75 only before delivery or on a refused send.
+# Other failures (including close after delivery) must not trigger a retry.
 signal_owned_process() {
     python3 -I -B - "$@" <<'PY_SIGNAL_OWNED'
 import os
@@ -36,19 +38,31 @@ from pathlib import Path
 import signal
 import sys
 
-pid, start, session, name = sys.argv[1:]
+if len(sys.argv) not in (5, 6):
+    sys.exit(1)
+pid, start, session, name, *scope = sys.argv[1:]
+if scope and (scope != ['group'] or name not in ('HUP', 'INT', 'TERM') or pid != session):
+    sys.exit(1)
+refused = 75 if scope else 1
 descriptor = None
 try:
     descriptor = os.pidfd_open(int(pid))
     record = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='surrogateescape', newline='')
     if not record.startswith(f'{pid} (') or not record.endswith('\n'):
-        sys.exit(1)
+        sys.exit(refused)
     fields = record.rsplit(') ', 1)[1].split()
     if fields[19] != start or fields[3] != session:
-        sys.exit(1)
-    signal.pidfd_send_signal(descriptor, getattr(signal, 'SIG' + name))
+        sys.exit(refused)
+    signum = getattr(signal, 'SIG' + name)
+    if scope:
+        if fields[2] != pid:
+            sys.exit(refused)
+        # Linux UAPI <linux/pidfd.h> PIDFD_SIGNAL_PROCESS_GROUP.
+        signal.pidfd_send_signal(descriptor, signum, None, 1 << 2)
+    else:
+        signal.pidfd_send_signal(descriptor, signum)
 except (AttributeError, OSError, ValueError, IndexError):
-    sys.exit(1)
+    sys.exit(refused)
 finally:
     if descriptor is not None:
         primary = sys.exception()

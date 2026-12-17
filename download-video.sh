@@ -1617,7 +1617,7 @@ recover_download_pgid() {
 }
 
 signal_download_session_members() {
-    local signal_name=$1 session_id=$2
+    local signal_name=$1 session_id=$2 group_status=${3:-75}
     local process_path process_pid start_time
     local -a stat_record=() fields=() current=()
 
@@ -1637,9 +1637,9 @@ signal_download_session_members() {
             && process_threads_are_quiescent "${process_pid}" "${fields[19]}"; then
             continue
         fi
-        # Graceful signals may use the ordinary standalone group. KILL is
-        # individual: a supervising helper must retain its pinned children.
-        [[ ${signal_name} == KILL || ${REUSE_CURRENT_SESSION} == true || ${fields[2]} != "${session_id}" ]] || continue
+        # A refused group send permits an individual pass over the whole
+        # session. Otherwise skip the primary group, even after a close fault.
+        [[ ${group_status} == 75 || ${fields[2]} != "${session_id}" ]] || continue
         start_time=${fields[19]}
         if ! { mapfile -d '' -n 1 stat_record <"${process_path}"; } 2>/dev/null \
             || [[ ${stat_record[0]-} != *$'\n' ]]; then
@@ -1647,6 +1647,14 @@ signal_download_session_members() {
         fi
         IFS=' ' read -r -a current <<<"${stat_record[0]##*) }" || continue
         [[ ${current[19]:-} == "${start_time}" && ${current[3]:-} == "${session_id}" ]] || continue
+        [[ ${group_status} == 75 || ${current[2]} != "${session_id}" ]] || continue
+        # Check the session anchor after observing each candidate, so a
+        # later inventory cannot take authority from an obsolete SID.
+        if [[ ${REUSE_CURRENT_SESSION} != true ]]; then
+            [[ ${session_id} == "${DOWNLOAD_WORKER_PGID}" ]] || return 0
+            # shellcheck disable=SC2310 # Loss of authority stops the scan.
+            download_group_is_current || return 0
+        fi
         if [[ ${signal_name} == KILL ]]; then
             # shellcheck disable=SC2310 # Failed force delivery retains the quiescence veto.
             escalate_owned_process "${process_pid}" "${start_time}" "${session_id}" || true
@@ -1660,7 +1668,7 @@ signal_download_session_members() {
 signal_download_worker() {
     local signal_name=$1
     local candidate_start_time=''
-    local group_signaled=false
+    local group_status=75
     [[ ${signal_name} != KILL ]] || DOWNLOAD_FORCE_STOP=true
 
     if [[ ${REUSE_CURRENT_SESSION} == true ]]; then
@@ -1693,26 +1701,26 @@ signal_download_worker() {
     fi
 
     if [[ -n ${DOWNLOAD_WORKER_PGID} ]]; then
-        # Holding the authenticated sentinel leader alive across graceful
-        # signals prevents its numeric process-group identity from being recycled.
+        # The sentinel can retire during the inventory. Pin the leader
+        # again at delivery and never signal a remembered PGID by number.
         # shellcheck disable=SC2310 # Either predicate may safely revoke authority.
         if download_group_is_current && download_group_has_live_member; then
-            # Escalate subgroups while the retained leader still authenticates
-            # this session; main-group KILL can destroy that authority first.
-            signal_download_session_members "${signal_name}" "${DOWNLOAD_WORKER_PGID}"
-            if [[ ${signal_name} == KILL ]]; then
-                group_signaled=true
-            elif kill "-${signal_name}" -- "-${DOWNLOAD_WORKER_PGID}" 2>/dev/null; then
-                group_signaled=true
+            if [[ ${signal_name} != KILL ]]; then
+                group_status=0
+                # shellcheck disable=SC2310 # Only a definite refusal permits individual fallback.
+                signal_owned_process "${DOWNLOAD_WORKER_PGID}" "${DOWNLOAD_WORKER_PGID_START_TIME}" \
+                    "${DOWNLOAD_WORKER_PGID}" "${signal_name}" group || group_status=$?
             fi
+            # One scan covers subgroups and any primary fallback. Force
+            # remains individual with a separate veto on leader retirement.
+            signal_download_session_members "${signal_name}" "${DOWNLOAD_WORKER_PGID}" "${group_status}"
+            return 0
         fi
         # Failed authority or delivery is not proof of quiescence. Retain the
         # observed group so wait/cleanup can still veto resource removal.
     fi
 
-    [[ ${signal_name} != KILL || ${group_signaled} != true ]] || return 0
-    if [[ ${signal_name} == KILL || ${group_signaled} == false ]] \
-        && [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
+    if [[ -n ${DOWNLOAD_WORKER_PID} ]]; then
         # shellcheck disable=SC2310 # Direct fallback requires the original child.
         if ! download_worker_is_current false; then
             return 0
