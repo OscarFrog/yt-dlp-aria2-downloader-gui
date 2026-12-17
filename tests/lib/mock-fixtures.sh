@@ -2204,8 +2204,12 @@ digest = hashlib.sha256()
 ${before}${anchor}${witness}${after}"
     fi
     if [[ ${MOCK_YTDLP_DIAGNOSTIC_DROP:-0} == 1 ]]; then
-        [[ ${program} == *'sys.stdout.buffer.write(message)'* ]] || exit 98
-        program=${program//sys.stdout.buffer.write(message)/pass}
+        # Simulate a successful write so the silent GUI control still drains to EOF.
+        anchor='sys.stdout.buffer.write(message)'
+        before=${program%%"${anchor}"*}
+        after=${program#*"${anchor}"}
+        [[ ${before} != "${program}" && ${after} != *"${anchor}"* ]] || exit 98
+        program="${before}len(message)${after}"
     fi
     if [[ ${program} != "$5" ]]; then
         exec /usr/bin/python3 -I -S -u -c "${program}"

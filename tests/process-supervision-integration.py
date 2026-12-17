@@ -8345,6 +8345,39 @@ os.write(1, b"complete")
                     self.assertIn(b'[YTDLP_DIAGNOSTIC_FILTER_FAILED]', result.stderr)
                     self.assertNotIn(b'Traceback', result.stderr)
 
+    def test_incomplete_filter_write_is_fatal(self):
+        original = self.wrapper.read_text()
+        site = 'sys.stdout.buffer.write(message)'
+        anchor = '    def emit(message):'
+        self.assertEqual(original.count(site), 1)
+        self.assertEqual(original.count(anchor), 1)
+        diagnostic = b'[YTDLP_DIAGNOSTIC] yt-dlp reported an external diagnostic; details withheld for privacy.\n'
+        failure = b'[YTDLP_DIAGNOSTIC_FILTER_FAILED] Cannot safely process yt-dlp diagnostics.\n'
+        wrapper = self.root / 'write.sh'
+        # Record the actual return before the filter sees it. A short write
+        # can lose only the newline, leaving a plausible diagnostic prefix.
+        for count in (None, 0, len(diagnostic) - 1, len(diagnostic)):
+            for producer in (0, 23):
+                with self.subTest(written=count, producer=producer):
+                    receipt = self.root / f'write-{count}-{producer}'
+                    hook = f'''    def observed_write(record):
+        if record != {diagnostic!r}:
+            os._exit(96)
+        count = {count!r}
+        written = None if count is None else sys.stdout.buffer.write(record[:count])
+        with open({str(receipt)!r}, "xb") as proof:
+            proof.write(str(written).encode("ascii"))
+        return written
+
+'''
+                    wrapper.write_text(original.replace(site, 'observed_write(message)').replace(anchor, hook + anchor))
+                    result = self.run_pipeline(b'PRIVATE_INPUT\n', producer, wrapper)
+                    self.assertEqual(receipt.read_bytes(), str(count).encode('ascii'))
+                    complete = count == len(diagnostic)
+                    expected = diagnostic[:count or 0] + (b'' if complete else failure)
+                    self.assertTrue(result.stderr == expected, 'unexpected filter output after observed write')
+                    self.assert_private_result(result, producer if complete else 70)
+
     def test_descendant_holding_stderr_delays_completion_until_eof(self):
         # Removing the hold also releases a late descendant during fixture cleanup.
         hold = self.root / 'hold'

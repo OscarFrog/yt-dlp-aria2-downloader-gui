@@ -964,7 +964,10 @@ lines are discarded through their newline. The filter continues consuming throug
 after its emission limit. Producer stdout bypasses the filter byte-for-byte,
 preserving JSON, results and progress. The pipeline captures `PIPESTATUS`
 immediately, prioritizes filter failure and otherwise preserves the producer's
-status. Both diagnostic pipeline shells disable inherited `errexit` so they can
+status. The unbuffered writer requires the full diagnostic byte count before
+flushing and accounting for a message. A short or missing count fails the
+filter even if the producer succeeded. Both diagnostic pipeline shells
+disable inherited `errexit` so they can
 inspect every status. The GUI and engine enable pathname expansion for procfs
 inventories, including the sentinel launched with exported `SHELLOPTS`.
 Local phase/status diagnostics and GUI log viewing remain available.

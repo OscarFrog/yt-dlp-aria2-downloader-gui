@@ -2208,7 +2208,9 @@ try:
         if emitted >= message_limit - 1 or output_size + len(message) + len(limit_message) > output_limit:
             message = limit_message
             limited = True
-        sys.stdout.buffer.write(message)
+        # Python -u exposes raw writes. A flush cannot recover an omitted suffix.
+        if sys.stdout.buffer.write(message) != len(message):
+            raise OSError("incomplete diagnostic write")
         sys.stdout.buffer.flush()
         emitted += 1
         output_size += len(message)

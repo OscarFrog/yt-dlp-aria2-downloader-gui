@@ -1256,7 +1256,10 @@ python3 -B tests/process-supervision-integration.py YtdlpDiagnosticTests YtdlpRe
 
 The synthetic checks cover bounded lines/output under a memory ceiling, continued
 drainage, descendant-held stderr, filter failure with and without inherited
-`errexit`, exact producer status/stdout,
+`errexit`, exact producer status/stdout, and diagnostic writes returning
+no count, zero, all but the last byte, or the complete count. Verify the
+write receipt, exact emitted bytes and filter status with producers exiting
+0 and 23. Also cover
 Unicode and control bytes, and HUP/INT/TERM through the engine supervisor.
 The process suite also injects `noglob` through `SHELLOPTS` and requires both
 entry points and a fresh child shell to find their own procfs stat records.
