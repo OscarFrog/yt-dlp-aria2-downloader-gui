@@ -1690,8 +1690,10 @@ The selected XDG data root is resolved once to a canonical physical path before
 use. Preserve a final newline in a symlink target until the line-safe path
 check rejects it. The optional registry uses the same resolution rule.
 Failure to split the path into components stops admission with status 73.
-Every existing component of that resolved path must be owned by root or
-the current user and must not be replaceable by another user; later operations
+Every existing component of that resolved path must be searchable by the caller,
+owned by root or the current user, and protected against replacement by other
+users. Link reads and recovery require a searchable component directory before
+interpreting an absent link or journal. Later operations
 never follow the original XDG spelling again. Lock acquisition
 revalidates that the opened descriptor and the named mode-`0600` lock are the
 same inode before and after `flock`, and distinguishes ordinary contention from

@@ -3206,6 +3206,13 @@ The automated suite checks, among other things:
   exact single-line registry markers without symlinks, offline preparation
   with unchanged empty curl logs and a five-record stdout attestation even
   when an unsafe optional registry triggers a warning on stderr.
+  Compare absent directory, link and journal entries with lookup failures
+  confirmed by `lstat`. Exercise a looping parent even as root. Where mode
+  0600 denies traversal, preserve both link identities and targets and the
+  journal inode and bytes. For these lookup failures require status 73 from path
+  validation and canonicalization, status 1 from reading `current`, inspecting
+  `previous` and replaying the journal, and unchanged output variables.
+  A searchable directory with no journal must still return success on replay.
   The `runtime-compat` mock group exercises versioned paths containing spaces,
   Unicode and `=`. It requires status 69 and the parser diagnostic before
   planning or downloading on unsupported records, NUL, missing or extra LF,

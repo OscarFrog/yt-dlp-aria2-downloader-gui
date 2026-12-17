@@ -277,6 +277,7 @@ test_runtime_signal_cleanup() {
     # its files. DEBUG injection covers the smaller allocation/identity window.
     python3 -I -B - "${RUNTIME_MANAGER}" "${TEST_ROOT}" <<'EOF_RUNTIME_SIGNAL_TEST'
 from pathlib import Path
+import errno
 import fcntl
 import os
 import shutil
@@ -475,6 +476,62 @@ exit 7
     loop.symlink_to('loop')
     entries = (occupied, directory, dangling, linked, fifo, loop)
     identities = [path.lstat() for path in entries]
+    lookup = r'''source "$1" || exit 78
+resolved_home=untouched active_target=untouched
+chain_status=0 home_status=0 current_status=0 previous_status=0 recovery_status=0
+validate_runtime_path_chain "$2/child" || chain_status=$?
+canonicalize_runtime_data_home "$2/child" resolved_home || home_status=$?
+read_runtime_link "$2" current active_target || current_status=$?
+# Inspect previous itself without an earlier failure on a candidate directory.
+publish_activation_previous "$2" '' '' || previous_status=$?
+recover_activation_transaction "$2" || recovery_status=$?
+printf '%s\0' "${chain_status}" "${home_status}" "${current_status}" \
+    "${previous_status}" "${recovery_status}" "${resolved_home}" "${active_target}"
+'''
+
+    def check_runtime_lookup(parent, expected_errno):
+        for leaf in ('child', 'current', 'previous', '.activation-journal'):
+            try:
+                (parent / leaf).lstat()
+            except OSError as error:
+                if error.errno != expected_errno:
+                    raise
+            else:
+                raise AssertionError('runtime lookup fault was not reached')
+        if expected_errno == errno.ENOENT:
+            expected = ('0', '0', '0', '0', '0', str(parent / 'child'), '')
+        else:
+            expected = ('73', '73', '1', '1', '1', 'untouched', 'untouched')
+        result = subprocess.run(['bash', '-c', lookup, 'bash', str(source), str(parent)],
+                                capture_output=True, timeout=5)
+        if result.returncode or result.stdout != b''.join(os.fsencode(value) + b'\0' for value in expected):
+            raise AssertionError(f'unexpected runtime lookup result for {errno.errorcode[expected_errno]}')
+
+    parent = partial_case.resolve(strict=True) / 'lookup'
+    parent.mkdir(mode=0o700)
+    check_runtime_lookup(parent, errno.ENOENT)
+    # A looping parent forces a lookup error even with permission to bypass mode bits.
+    check_runtime_lookup(parent.parent / 'loop', errno.ELOOP)
+    (parent / 'child').mkdir(mode=0o700)
+    links = (parent / 'current', parent / 'previous')
+    for link in links:
+        link.symlink_to('child')
+    saved = [link.lstat() for link in links]
+    journal = parent / '.activation-journal'
+    payload = b'old=-\nprevious=child\nnew=child\n'
+    journal.write_bytes(payload)
+    original_journal = journal.lstat()
+    parent.chmod(0o600)
+    try:
+        if os.geteuid() != 0 or not os.access(parent, os.X_OK):
+            check_runtime_lookup(parent, errno.EACCES)
+    finally:
+        parent.chmod(0o700)
+    for link, before in zip(links, saved, strict=True):
+        if not os.path.samestat(before, link.lstat()) or os.readlink(link) != 'child':
+            raise AssertionError('runtime lookup changed an activation link')
+    if not os.path.samestat(original_journal, journal.lstat()) or journal.read_bytes() != payload:
+        raise AssertionError('runtime lookup changed the activation journal')
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT

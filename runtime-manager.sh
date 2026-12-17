@@ -258,7 +258,7 @@ validate_runtime_path_chain() {
         [[ -n ${component} ]] || continue
         current_path+="/${component}"
         [[ -e ${current_path} || -L ${current_path} ]] || continue
-        if [[ -L ${current_path} || ! -d ${current_path} ]]; then
+        if [[ -L ${current_path} || ! -d ${current_path} || ! -x ${current_path} ]]; then
             error "managed-runtime path component is not a safe directory: ${current_path}"
             return 73
         fi
@@ -689,6 +689,8 @@ runtime_target_is_safe() {
         ${target} != *$'\n'* && ${target} != *$'\r'* ]]
 }
 
+# A failed search of the component root can hide an existing link or journal.
+# Only the entries below that root may legitimately be missing.
 read_runtime_link() {
     local root=$1
     local name=$2
@@ -696,6 +698,7 @@ read_runtime_link() {
     local target=''
     local path="${root}/${name}"
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     if [[ -L ${path} ]]; then
         # The sentinel preserves trailing newlines through command substitution.
         target=$(readlink -n -- "${path}" && printf '.') || {
@@ -745,6 +748,7 @@ publish_activation_previous() {
     local previous_before=$3
     local target=''
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     for target in "${old_target}" "${previous_before}"; do
         [[ -n ${target} ]] || continue
         runtime_target_is_safe "${target}" || return 1
@@ -804,6 +808,7 @@ recover_activation_transaction() {
     local seen_new=false
     local LC_ALL=C payload='' size='' status=0
 
+    [[ -d ${root} && ! -L ${root} && -x ${root} ]] || return 1
     [[ -e ${journal} || -L ${journal} ]] || {
         rm -f -- "${root}"/.current.*.new "${root}"/.previous.*.new \
             "${root}"/.activation-journal.*.new 2>/dev/null || true
