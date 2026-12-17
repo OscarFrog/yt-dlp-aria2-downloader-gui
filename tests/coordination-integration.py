@@ -1856,7 +1856,7 @@ exit 91
 
 class WorkspaceCleanupTests(unittest.TestCase):
     def test_remux_retention_handoff(self):
-        """A deferred shutdown must see complete keep pairs, even after mv."""
+        """Preserve ambiguous allocations and complete keep pairs across shutdown."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(engine.endswith('main "$@"\n'))
         actor = r'''source ../definitions
@@ -1905,6 +1905,26 @@ mv() {
         kill -TERM "$BASHPID"
     fi
 }
+if [[ $mode == alloc-* ]]; then
+    neighbor=$3
+    if [[ $mode == alloc-case ]]; then shopt -s nocasematch; fi
+    mktemp() {
+        [[ $# == 3 && $1 == "--tmpdir=$PWD" && $2 == --suffix=.mkv &&
+            $3 == .yt-dlp-remux.XXXXXXXX ]] || exit 92
+        printf '%s' "$mode" >../injected || exit 93
+        case $mode in
+            alloc-nul) printf '%s\0\n' "$neighbor" ;;
+            alloc-no-lf) printf '%s' "$neighbor" ;;
+            alloc-two-lf) printf '%s\n\n' "$neighbor" ;;
+            *) printf '%s\n' "$neighbor" ;;
+        esac || exit 94
+        if [[ $mode == alloc-term ]]; then kill -TERM "$$" || exit 95; fi
+        if [[ $mode == alloc-error ]]; then return 17; fi
+    }
+    # Even chmod of an already private file would touch the wrong inode.
+    chmod() { exit 96; }
+    run_supervised_command() { exit 97; }
+fi
 if [[ $mode == source || $mode == pair ]]; then
     count=1
     if [[ $mode == pair ]]; then count=2; fi
@@ -1918,8 +1938,11 @@ fi
 remux_hls_result
 exit 91
 '''
-        for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision'):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as name:
+        allocations = ('alloc-short', 'alloc-parent', 'alloc-no-lf', 'alloc-nul', 'alloc-error',
+                       'alloc-data', 'alloc-mode', 'alloc-link', 'alloc-symlink', 'alloc-term',
+                       'alloc-seven', 'alloc-two-lf', 'alloc-case')
+        for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision', *allocations):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as name, ExitStack() as held:
                 root = Path(name)
                 work = root / 'media'
                 work.mkdir(mode=0o700)
@@ -1928,17 +1951,53 @@ exit 91
                 source.write_bytes(b'repaired')
                 original = source.lstat()
                 (root / 'record').write_text(f'{source}\n', encoding='utf-8')
+                neighbor = work / '.yt-dlp-remux.Abc123XY.mkv'
+                if mode in allocations:
+                    if mode == 'alloc-short':
+                        neighbor = neighbor.with_suffix('')
+                    elif mode == 'alloc-seven':
+                        neighbor = work / '.yt-dlp-remux.Abc123X.mkv'
+                    elif mode == 'alloc-case':
+                        neighbor = work / '.yt-dlp-remux.Abc123XY.MKV'
+                    elif mode == 'alloc-parent':
+                        neighbor = root / neighbor.name
+                    payload = b'preserve' if mode in ('alloc-data', 'alloc-term') else b''
+                    target = root / 'target' if mode == 'alloc-symlink' else neighbor
+                    target.write_bytes(payload)
+                    target.chmod(0o640 if mode == 'alloc-mode' else 0o600)
+                    if mode == 'alloc-symlink':
+                        neighbor.symlink_to(target)
+                    elif mode == 'alloc-link':
+                        os.link(target, root / 'second-name')
+                    guard = held.enter_context(target.open('rb'))
+                    before = os.fstat(guard.fileno())
+                    entry = neighbor.lstat()
+                    (work / 'scratch').write_bytes(b'preserve the workspace')
                 result = subprocess.run(
-                    ['bash', '-c', actor, 'actor', mode, str(HELPER)], cwd=work, timeout=8,
+                    ['bash', '-c', actor, 'actor', mode, str(HELPER), str(neighbor)], cwd=work, timeout=8,
                     stdin=subprocess.DEVNULL, capture_output=True, check=False,
                 )
                 self.assertEqual((root / 'injected').read_bytes(), mode.encode('ascii'), result.stderr)
-                self.assertEqual(result.returncode, 13 if mode == 'unverified' else 143, result.stderr)
+                allocation_failure = mode in allocations and mode != 'alloc-term'
+                self.assertEqual(result.returncode, 13 if mode == 'unverified' or allocation_failure else 143,
+                                 result.stderr)
                 self.assertNotIn(b'unbound variable', result.stderr)
                 self.assertNotIn(b'workspace cleanup was incomplete', result.stderr)
                 self.assertTrue(os.path.samestat(original, source.lstat()))
                 self.assertEqual(source.read_bytes(), b'repaired')
                 self.assertEqual((root / 'record').read_bytes(), os.fsencode(source) + b'\n')
+                if mode in allocations:
+                    self.assertEqual(result.stdout, b'')
+                    diagnostic = b'Error: unable to create the temporary MKV file.\n'
+                    self.assertEqual(result.stderr, diagnostic if allocation_failure else b'')
+                    self.assertTrue(os.path.samestat(entry, neighbor.lstat()))
+                    self.assertTrue(os.path.samestat(before, neighbor.stat()))
+                    self.assertEqual(neighbor.stat().st_mode, before.st_mode)
+                    self.assertEqual(neighbor.stat().st_nlink, before.st_nlink)
+                    self.assertEqual(neighbor.read_bytes(), payload)
+                    self.assertEqual((work / 'scratch').read_bytes(), b'preserve the workspace')
+                    self.assertFalse(os.path.lexists(work / 'clip.mkv'))
+                    continue
                 if mode == 'source':
                     self.assertFalse((root / 'anchor').exists())
                     continue

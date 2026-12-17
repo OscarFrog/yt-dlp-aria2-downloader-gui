@@ -2476,8 +2476,11 @@ The automated suite checks, among other things:
   repeated signals and preservation of a replaced record inode;
 - HUP/INT/TERM during staging/remux allocation, permissions, identity, descriptor
   and marker registration, with authenticated cleanup before transport starts
-  and conservative preservation after acquisition failures or replacement;
-  directory replacement between descriptor open and path-identity capture must
+  and conservative preservation after acquisition failures or replacement.
+  Reject failed or malformed remux allocations and unsafe neighboring files before
+  chmod or FFmpeg. Preserve their bytes, identities and the workspace on
+  refusal, including a deferred TERM during allocation.
+  Directory replacement between descriptor open and path-identity capture must
   not grant deletion authority for metadata, media workspaces or aria2 staging.
   Require the specific identity error and status, a non-symlink directory
   at the original-directory path, exactly one matching replacement under

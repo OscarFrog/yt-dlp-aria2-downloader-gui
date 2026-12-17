@@ -4953,6 +4953,24 @@ read_arte_remux_options() {
     destination=("${fields[@]}")
 }
 
+# Validate the complete mktemp reply before command substitution can discard
+# NUL or trailing newlines. The caller also checks the producer via pipefail.
+read_hls_remux_name() {
+    local LC_ALL=C
+    local parent=$1 record=''
+
+    if IFS= read -r -d '' -n 65536 record; then
+        return 1
+    elif (($? != 1)) || [[ ${record} != *$'\n' ]]; then
+        return 1
+    fi
+    record=${record%$'\n'}
+    [[ ${record##*/} =~ ^[.]yt-dlp-remux[.]([A-Za-z0-9]{8})[.]mkv$ ]] || return 1
+    # Keep both the directory and fixed name byte-exact under nocasematch.
+    test "${record}" = "${parent%/}/.yt-dlp-remux.${BASH_REMATCH[1]}.mkv" || return 1
+    printf '%s' "${record}"
+}
+
 # Remux an authenticated HLS intermediate. ARTE additionally validates every
 # selected track before publishing the distinct multitrack result name.
 remux_hls_result() {
@@ -4964,6 +4982,7 @@ remux_hls_result() {
     local hls_source_identity=''
     local hls_source_duration_us=''
     local hls_final_duration_us=''
+    local pending_remux='' remux_attributes=''
     local ffmpeg_status
     local remux_arguments="${PRIVATE_ARIA2_METADATA}/arte-remux-arguments"
     local -a remux_options=(-map 0 -dn -ignore_unknown -c copy)
@@ -5041,15 +5060,24 @@ remux_hls_result() {
     # Keep the temporary pathname, identity and open descriptor one registered
     # resource before a deferred signal can invoke cleanup.
     begin_signal_registration
-    if ! HLS_REMUX_TMP=$(mktemp \
-        --tmpdir="${hls_source_dir}" \
+    # A failed or truncated reply cannot identify a file for
+    # chmod, FFmpeg -y or cleanup. A default ACL may restrict owner access
+    # further than 0600, so restore those owner bits only after admission.
+    # shellcheck disable=SC2310 # The reader checks the complete record explicitly.
+    if ! pending_remux=$(mktemp \
+        --tmpdir="${hls_source_dir:-/}" \
         --suffix='.mkv' \
-        '.yt-dlp-remux.XXXXXXXX'); then
+        '.yt-dlp-remux.XXXXXXXX' | read_hls_remux_name "${hls_source_dir:-/}") \
+        || [[ -L ${pending_remux} || ! -f ${pending_remux} ]] \
+        || ! remux_attributes=$(LC_ALL=C stat -c '%u:%a:%h:%s' -- "${pending_remux}" 2>/dev/null) \
+        || [[ ! ${remux_attributes} =~ ^${EUID}:(0|[246]00):1:0$ ]]; then
+        MEDIA_WORKSPACE_CLEANUP_SAFE=false
         finish_signal_registration
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to create the temporary MKV file.'
         exit 13
     fi
+    HLS_REMUX_TMP=${pending_remux}
     # shellcheck disable=SC2310 # Failure rejects an unbound temporary inode.
     if ! chmod 600 -- "${HLS_REMUX_TMP}" \
         || ! get_path_identity \

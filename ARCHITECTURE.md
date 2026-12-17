@@ -382,8 +382,12 @@ to the current single native-audio profile.
    database copies also stay private. Catchable signals are deferred while
    workspace/path-record descriptors and identities are registered. The media
    staging acquisition also registers its complete ownership marker before
-   replaying a signal; the HLS remux acquisition registers and cross-checks its
-   pathname, inode and open descriptor before replay or FFmpeg launch. Failed
+   replaying a signal. For HLS remux, require successful allocation and one
+   complete name in the source directory before changing permissions. The file
+   must be empty, regular, owned by the caller, single-linked and no more
+   permissive than 0600. An ambiguous reply vetoes workspace cleanup before
+   deferred signals resume. Cross-check the registered pathname, inode and
+   open descriptor before signal replay or FFmpeg launch. Failed
    directory descriptor/path bindings discard the observed pathname identity
    before cleanup: an inode seen after replacement is not deletion authority.
    Acquisition failures preserve ambiguous resources rather than weakening
