@@ -3229,13 +3229,20 @@ normalize_url_host() {
     URL_HOST=${URL_HOST,,}
 }
 
+# File admission needs Python before the complete runtime preflight.
+require_engine_command() {
+    local command_name=$1
+    if ! command -v "${command_name}" >/dev/null 2>&1; then
+        error "required command \"${command_name}\" was not found."
+        engine_stderr '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.'
+        exit 127
+    fi
+}
+
 # Resolve the single URL from argv or its private file and classify its host.
 resolve_requested_url() {
     local url_control_pattern=$'[\001-\037\177]'
-    local url_file_mode=''
-    local url_file_owner=''
-    local url_line=''
-    local url_line_count=0
+    local request_status=0
     local url_authority=''
 
     if [[ -n ${URL_FILE} ]]; then
@@ -3247,42 +3254,60 @@ resolve_requested_url() {
             error 'the URL file must be a readable regular file and not a symbolic link.'
             exit 2
         fi
-        url_file_owner=''
-        if ! url_file_owner=$(stat -c '%u' -- "${URL_FILE}" 2>/dev/null); then
-            error 'unable to determine the URL file owner.'
-            exit 2
-        fi
-        if [[ ${url_file_owner} != "${EUID}" ]]; then
-            error 'the URL file must be owned by the current user.'
-            exit 2
-        fi
-        if ! url_file_mode=$(stat -c '%a' -- "${URL_FILE}" 2>/dev/null) \
-            || [[ ! ${url_file_mode} =~ ^[0-7]{3,4}$ ]]; then
-            error 'unable to determine the URL file permissions.'
-            exit 2
-        fi
-        if ((8#${url_file_mode} & 077)); then
-            error 'the URL file must not be accessible by group or other users.'
-            exit 2
-        fi
-        # Ordinary Bash read silently discards NUL bytes. Detect that delimiter
-        # first, in bounded chunks, before decoding the URL as newline text.
-        while IFS= read -r -d '' -n 65536 url_line; do
-            if ((${#url_line} < 65536)); then
-                error 'the URL must not contain control characters.'
-                exit 2
-            fi
-        done <"${URL_FILE}"
-        URL=''
-        url_line_count=0
-        while IFS= read -r url_line || [[ -n ${url_line} ]]; do
-            ((url_line_count += 1))
-            if ((url_line_count == 1)); then
-                URL=${url_line}
-            fi
-        done <"${URL_FILE}"
-        if ((url_line_count != 1)); then
-            error 'the URL file must contain exactly one line.'
+        require_engine_command python3
+        # Bind admission and the complete read to one open file. A Bash read
+        # alone cannot distinguish a final unterminated line from a read error.
+        URL=$(
+            python3 -I -S -B - "${URL_FILE}" <<'PY_PRIVATE_REQUEST'
+import os
+import stat
+import sys
+
+
+def open_request(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+
+
+try:
+    with open(sys.argv[1], "rb", opener=open_request) as request:
+        info = os.fstat(request.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(1)
+        if info.st_uid != os.geteuid():
+            raise SystemExit(3)
+        if info.st_mode & 0o077:
+            raise SystemExit(4)
+        line = request.readline()
+        if b"\x00" in line or b"\x1f" in line:
+            raise SystemExit(5)
+        if not line or request.read(1):
+            raise SystemExit(6)
+        if len(line) != info.st_size:
+            raise SystemExit(1)
+    # The suffix survives command substitution and detects a missing tail.
+    record = line.removesuffix(b"\n") + b"\x1f"
+    if sys.stdout.buffer.write(record) != len(record):
+        raise SystemExit(1)
+    sys.stdout.buffer.flush()
+except OSError:
+    raise SystemExit(1) from None
+PY_PRIVATE_REQUEST
+        ) || request_status=$?
+        case ${request_status} in
+            0)
+                if [[ ${URL} != *$'\037' ]]; then
+                    error 'unable to read the complete URL file.'
+                    exit 2
+                fi
+                URL=${URL%$'\037'}
+                ;;
+            3) error 'the URL file must be owned by the current user.' ;;
+            4) error 'the URL file must not be accessible by group or other users.' ;;
+            5) error 'the URL must not contain control characters.' ;;
+            6) error 'the URL file must contain exactly one line.' ;;
+            *) error 'unable to read the complete URL file.' ;;
+        esac
+        if ((request_status != 0)); then
             exit 2
         fi
     else
@@ -3424,11 +3449,7 @@ initialize_runtime_dependencies() {
     fi
 
     for command_name in aria2c env ffmpeg ffprobe python3 sed stdbuf tr realpath grep ln mktemp mv rm rmdir chmod flock mkdir sha256sum stat setsid sleep timeout find; do
-        if ! command -v "${command_name}" >/dev/null 2>&1; then
-            error "required command \"${command_name}\" was not found."
-            engine_stderr '[DEPENDENCY_MISSING] Dependency check failed. Install the package providing the command named above, then retry.'
-            exit 127
-        fi
+        require_engine_command "${command_name}"
     done
     check_env_capabilities
     check_setsid_capabilities

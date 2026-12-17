@@ -5593,6 +5593,73 @@ os._exit(0)
         with self.assertRaisesRegex(self.failureException, 'unreadable foreign stat was accepted as an absent session'):
             require_conservative_refusal(mutant, 2)
 
+    def test_private_request_binds_admission_and_complete_read(self):
+        source = self.source_without_main('download-video.sh')
+        read_site = '        line = request.readline()\n'
+        self.assertEqual(source.count(read_site), 1)
+        request = self.root / 'request'
+        replacement = self.root / 'replacement'
+        proof = self.root / 'reached'
+        url = b'https://fixture.invalid/original'
+        suffix = '\nparse_arguments --url-file request\nresolve_requested_url\nprintf "%s" "$URL"\n'
+        switch = '''        os.replace("replacement", "request")
+        with open("reached", "wb") as receipt:
+            receipt.write(b"switched")
+'''
+        interrupted = '''        prefix = request.read(24)
+        with open("reached", "wb") as receipt:
+            receipt.write(prefix)
+        raise OSError("private-read-error")
+'''
+        shortened = '''        os.truncate("request", 24)
+        with open("reached", "wb") as receipt:
+            receipt.write(b"short")
+'''
+        for name, payload, hook, expected, marker in (
+            ('unterminated', url, '', url, None),
+            ('switched', url + b'\n', switch, url, b'switched'),
+            ('read failure', url + b'\n', interrupted, None, url[:24]),
+            ('short', url + b'\n', shortened, None, b'short'),
+            ('two lines', url + b'\n\n', '', None, None),
+        ):
+            with self.subTest(case=name):
+                proof.unlink(missing_ok=True)
+                request.write_bytes(payload)
+                request.chmod(0o600)
+                replacement.write_bytes(b'https://fixture.invalid/replacement\n')
+                replacement.chmod(0o644)
+                script = source.replace(read_site, hook + read_site) + suffix
+                result = subprocess.run(['bash', '-s'], input=script.encode(), cwd=self.root,
+                                        env=dict(PATH=os.defpath, HOME=str(self.root)), capture_output=True, timeout=10)
+                if marker is not None:
+                    self.assertEqual(proof.read_bytes(), marker)
+                if name == 'switched':
+                    self.assertFalse(replacement.exists())
+                    self.assertTrue(request.read_bytes().endswith(b'/replacement\n'))
+                if name == 'short':
+                    self.assertEqual(request.read_bytes(), url[:24])
+                if expected is not None:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, b''))
+                else:
+                    reason = (b'unable to read the complete URL file.' if hook
+                              else b'the URL file must contain exactly one line.')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b'', b'Error: ' + reason + b'\n'))
+
+        request.write_bytes(url)
+        for label, probe, code, message in (
+            ('missing dependency', 'command() { [[ $1 != -v || $2 != python3 ]] && builtin command "$@"; }',
+             127, b'[DEPENDENCY_MISSING]'),
+            ('missing terminator', 'python3() { printf "%s" "https://fixture.invalid/missing"; }',
+             2, b'unable to read the complete URL file.'),
+        ):
+            with self.subTest(case=label):
+                result = subprocess.run(['bash', '-s'], input=(source + '\n' + probe + suffix).encode(),
+                                        cwd=self.root, env=dict(PATH=os.defpath, HOME=str(self.root)),
+                                        capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout), (code, b''))
+                self.assertIn(message, result.stderr)
+                self.assertNotIn(b'fixture.invalid', result.stderr)
+
     def test_admitted_request_stays_local_under_inherited_export(self):
         request = self.root / 'request'
         request.write_bytes(b'https://fixture.invalid/synthetic\n')

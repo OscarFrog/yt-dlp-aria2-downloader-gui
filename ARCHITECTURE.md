@@ -334,7 +334,10 @@ to the current single native-audio profile.
    raw control characters, line breaks, non-HTTP(S) schemes, and URL user
    information while preserving Unicode and percent-encoded URL data.
    Match the URL syntax in C.UTF-8 regardless of the inherited locale.
-   Neither engine input route trims surrounding spaces.
+   Neither engine input route trims surrounding spaces. File input binds
+   ownership, permissions and the complete read to one regular file descriptor.
+   A final newline is optional. Read errors, an extra line and a missing
+   record terminator are fatal before runtime preparation.
 2. Ask `runtime-manager.sh prepare update` for an attested yt-dlp/Deno pair, or
    `prepare require` when automatic managed-runtime updates are disabled. This
    command is supervised as a signal-aware child and writes its output through
