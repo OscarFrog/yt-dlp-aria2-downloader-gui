@@ -2732,6 +2732,12 @@ The automated suite checks, among other things:
   The bounded validator fixture combines capture, group inspection and wait
   faults with a real child. It checks the first exception by identity, the
   injection order, reaping and pipe closure before fixture cleanup.
+  For each descendant case, wait for the real child marker and match the
+  inherited directory before injecting TERM or advancing the validator
+  clock. Only the timeout case advances that clock, after a real poll on
+  the open pipe. Require the exact timeout diagnostic, the requested
+  signal status or a natural success after pipe closure. The independent
+  wall-clock bound and the real termination and reaping checks still apply.
   Simulate a cut SID, a missing start tick, a mismatched PID and malformed
   ticks alongside intact foreign and local members with a multiline name.
   A short record must never establish that the group is empty. ESRCH and

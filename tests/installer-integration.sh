@@ -2162,6 +2162,7 @@ from pathlib import Path
 import signal
 import sys
 import time
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("launcher_descendants", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -2192,7 +2193,6 @@ time.sleep(30)
 ''')
 validator.chmod(0o700)
 module.shutil.which = lambda _name: str(validator)
-module.VALIDATOR_TIMEOUT_SECONDS = 0.3
 real_select = module.select.select
 application_fd = os.open(applications, os.O_RDONLY | os.O_DIRECTORY)
 
@@ -2212,35 +2212,56 @@ try:
         child = 0
         descendant_reaped = False
         interrupted = False
-        descriptor_observed = False
+        deadline_advanced = False
 
         def observe_child(*args):
-            global child, interrupted, descriptor_observed
-            if marker.exists():
+            global child, interrupted, deadline_advanced
+            if not child:
+                # Admission is a separate, bounded condition. A cold Python
+                # start must not consume the simulated timeout or skip TERM.
+                while time.monotonic() - started < 2:
+                    if marker.exists():
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError(f"validator {mode} missed the admission deadline")
                 child = int(marker.read_text())
-                descriptor_observed = Path(f"/proc/{child}/fd/{application_fd}").is_dir()
-                if mode == "signal" and not interrupted:
+                inherited = os.stat(f"/proc/{child}/fd/{application_fd}")
+                if not os.path.samestat(inherited, os.fstat(application_fd)):
+                    raise AssertionError(f"validator {mode} inherited the wrong directory")
+                if mode == "signal":
                     interrupted = True
                     os.kill(os.getpid(), signal.SIGTERM)
-            return real_select(*args)
+            result = real_select(*args)
+            if mode == "timeout" and not deadline_advanced:
+                if result[0]:
+                    raise AssertionError("validator timeout fixture did not hold the pipe open")
+                deadline_advanced = True
+                module.time = SimpleNamespace(
+                    monotonic=lambda: time.monotonic() + module.VALIDATOR_TIMEOUT_SECONDS,
+                    sleep=time.sleep,
+                )
+            return result
 
         module.select.select = observe_child
         started = time.monotonic()
         try:
             try:
                 module.validate_desktop_file(application_fd, "candidate.desktop")
-            except module.TemporaryLauncherError:
-                if mode != "timeout":
+            except module.TemporaryLauncherError as error:
+                if (mode != "timeout" or not deadline_advanced
+                        or str(error) != "desktop-file-validate exceeded the ten-second safety limit"):
                     raise
             except module.LauncherInterruptedError as error:
-                if mode != "signal" or error.exit_status != 143:
+                if mode != "signal" or not interrupted or error.exit_status != 143:
                     raise
             else:
                 if mode != "closed-output":
                     raise AssertionError("validator did not report its bounded interruption")
             if time.monotonic() - started > 3:
                 raise AssertionError("validator descendant cleanup exceeded its bound")
-            child = int(marker.read_text())
+            if not child or child != int(marker.read_text()):
+                raise AssertionError(f"validator {mode} child was not observed before cleanup")
             if live(child):
                 raise AssertionError(f"validator {mode} left its descendant alive with inherited directory FD")
             # A stopped adopted child can retain a procfs entry whose FD view
@@ -2259,9 +2280,8 @@ try:
                 pass
             else:
                 raise AssertionError("stopped validator descendant retained its directory FD")
-            if mode != "closed-output" and not descriptor_observed:
-                raise AssertionError("validator fixture never observed the inherited directory FD")
         finally:
+            module.time = time
             module.select.select = real_select
             if marker.exists() and not descendant_reaped:
                 child = int(marker.read_text())
