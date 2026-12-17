@@ -407,7 +407,10 @@ to the current single native-audio profile.
    Codec/container postprocessing remains yt-dlp's job. Every destination
    template escapes literal percent and dollar characters before yt-dlp receives
    it. The HLS/Firefox profile keeps its separate remux path.
-8. Validate the produced media with FFprobe. The repaired YouTube HLS profile
+8. Validate the produced media with FFprobe. The ordinary probe returns one
+   record with two stream flags, start and duration in microseconds. Only
+   an explicit `-` marks an unavailable time. Reject an incomplete read or
+   a malformed record before the tail check. The repaired YouTube HLS profile
    additionally checks duration/tail consistency and remuxes to a temporary MKV
    with FFmpeg before no-overwrite publication. The temporary inode is held by
    an authenticated open descriptor from before FFmpeg starts, preventing
@@ -2316,7 +2319,7 @@ current happy path is not proof that a compatibility consumer is dead.
 | Compatibility | Original purpose / current production | Current consumer and retention decision |
 | --- | --- | --- |
 | Legacy audio profile values | Older selectable MP3/M4A/Opus profiles; current settings writer emits `audio` instead | GUI maps `audio-mp3`, `audio-m4a`, `audio-opus` to `audio`; retain migration of existing settings |
-| Older `download-*.log` names | Retained diagnostics predating the current naming/footer contract; old files persist | GUI pruning still validates ownership, mode and identity. Cleanup eligibility does not make an old log eligible for the current safe-view interface |
+| Older `download-*.log` names | Retained diagnostics predating the current naming/footer contract; old files persist | GUI pruning requires complete metadata reads for both directory and file before checking ownership, mode and identity. Cleanup eligibility does not make an old log eligible for the current safe-view interface |
 | Historical desktop schemas | Direct FR/EN/bilingual launchers and an older stable-link desktop using the generic icon; not emitted by current installer | RPM install/upgrade migration recognizes exact old schemas; retain so user entries do not mask the system launcher. Modified/custom entries remain preserved |
 | Historical launcher temporaries | Old eight-alphanumeric tokens; current stages/backups use 24 hex characters | Launcher cleanup recognizes both narrow namespaces; interrupted old installations remain possible inputs |
 | Partial launcher installations | Failed/interrupted transactions, including current ones | Optional branches remain `None`; rollback must never reinterpret them as the current directory. Preserve backups when restoration fails |
@@ -2337,7 +2340,7 @@ The following repeated checks intentionally retain independent implementations:
 | Boundary | Shared contract / intentional difference |
 | --- | --- |
 | Engine / GUI YouTube classification | Remove the port, normalize host case and one terminal dot; recognize `youtube.com`, `youtu.be`, `youtube-nocookie.com` and their subdomains, not suffix lookalikes. GUI selects the experience; engine remains authoritative and revalidates profile eligibility |
-| Engine / GUI private directory chains | Root/current-user ownership; group/other writable ancestors require sticky protection; canonical physical paths. Shared policy does not require a sourced shell library |
+| Engine / GUI private directory chains | Require one complete owner and mode record per component. Root/current-user ownership; group/other writable ancestors require sticky protection; canonical physical paths. Shared policy does not require a sourced shell library |
 | Engine / GUI / runtime process handling | Numeric PID/PGID/SID, process name or UID alone is not signaling authority. GUI delegates force to its authenticated engine; pidfd STOP plus stable all-thread inventories keep parents frozen while their authenticated same-session children stop. Different-session pinned children veto parent retirement, and session leaders require complete quiescence before KILL; missing support or uncertain observations fail closed. GUI uses the same freeze only for orphan/generic-worker fallback. Timed helpers pin a private SID, repeat deadline KILL and require two unchanged complete quiescent inventories before reaping. Admission probes required APIs, pidfd operations, WNOWAIT and procfs on a private child and refuses with 69 before media work when unavailable. Zombie leaders with live threads remain consumers. The original runtime manager owns lock release and temporary cleanup |
 | GUI / monitor result checks | Both require a contained canonical regular file from the last nonempty result line; monitor gates display, GUI gates the user-visible outcome/cancellation race, engine owns media validation |
 | yt-dlp / Deno installation | Shared staging/activation primitives already exist; keep component-specific authentication, version and capability policies independent |

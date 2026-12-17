@@ -3044,7 +3044,8 @@ validate_final_media_file() {
     local audio_present=false
     local start_microseconds='-'
     local duration_microseconds='-'
-    local unexpected_summary_field=''
+    # Match the probe's bound before the tail check uses Bash arithmetic.
+    local magnitude='([123456789][0123456789]{0,17}|[12345678][0123456789]{18}|9000000000000000000)'
     local media_summary_status=0
     local tail_status=0
 
@@ -3071,13 +3072,12 @@ validate_final_media_file() {
         fi
         return 1
     fi
-    read -r \
-        video_present audio_present \
-        start_microseconds duration_microseconds unexpected_summary_field \
-        <<<"${media_summary}"
-    if [[ ${video_present} != true && ${video_present} != false ]] \
+    if ! IFS=' ' read -r video_present audio_present start_microseconds duration_microseconds <<<"${media_summary}" \
+        || [[ ${media_summary} != "${video_present} ${audio_present} ${start_microseconds} ${duration_microseconds}" ]] \
+        || [[ ${video_present} != true && ${video_present} != false ]] \
         || [[ ${audio_present} != true && ${audio_present} != false ]] \
-        || [[ -n ${unexpected_summary_field} ]]; then
+        || [[ ! ${start_microseconds} =~ ^(-|0|-?${magnitude})$ ]] \
+        || [[ ! ${duration_microseconds} =~ ^(-|0|${magnitude})$ ]]; then
         FINAL_MEDIA_VALIDATION_REASON='probe-error'
         return 1
     fi
@@ -3645,7 +3645,6 @@ private_directory_chain_is_safe() {
     local owner=''
     local remainder=${candidate#/}
     local root_owner=''
-    local unexpected=''
 
     [[ ${candidate} == /* && -d ${candidate} ]] || return 1
     root_owner=$(stat -c '%u' -- / 2>/dev/null) || return 1
@@ -3655,9 +3654,10 @@ private_directory_chain_is_safe() {
         [[ -d ${current_path} && ! -L ${current_path} ]] || return 1
         metadata=$(stat -c '%u:%a' -- "${current_path}" 2>/dev/null) \
             || return 1
-        IFS=: read -r owner mode unexpected <<<"${metadata}"
-        [[ -z ${unexpected} && ${owner} =~ ^[0-9]+$ &&
-            ${mode} =~ ^[0-7]{3,4}$ ]] || return 1
+        # A failed read can leave the preceding component's values intact.
+        IFS=: read -r owner mode <<<"${metadata}" || return 1
+        [[ ${metadata} == "${owner}:${mode}" && ${owner} =~ ^[0123456789]+$ &&
+            ${mode} =~ ^[01234567]{3,4}$ ]] || return 1
         [[ ${owner} == 0 || ${owner} == "${root_owner}" ||
             ${owner} == "${EUID}" ]] || return 1
         mode_value=$((8#${mode}))

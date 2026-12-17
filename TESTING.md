@@ -2914,6 +2914,9 @@ The automated suite checks, among other things:
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed
   stderr, `/dev/full` and a pipe without readers. Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
+  Fail the state or expired log metadata read after assigning all fields.
+  Require the log to survive, a warning and continued startup. Verify normal
+  removal of the same expired fixture without the injected failure.
   Fail each preference write separately after a partial write and require
   the old inode and contents to survive without a staging file. Check both
   records and mode 0600 on success.
@@ -2976,6 +2979,9 @@ The automated suite checks, among other things:
   A symlink in place of the media file or a multiline resolved path must
   not authorize a remux, success dialog or 100% progress. Include a valid
   directory alias and require an unchanged receipt on rejection.
+  For both private directory checks, lose the second metadata read after a
+  successful first component. Require refusal on that loss or an extra line
+  and admission on a complete chain.
   Exercise GUI configuration and state aliases with a trailing LF and a
   valid sibling. Verify the HOME fallback and the same control-character
   policy for private GUI roots under C and C.UTF-8, leaving LC_ALL intact.
@@ -3568,6 +3574,9 @@ supplies stream types, attached-picture dispositions, `start_time` and
 video requires an explicit integer `attached_pic` of 0 (content) or 1
 (cover). Check both orders, audio without a disposition, missing or malformed
 flags including booleans and floats, and a bad entry after a valid pair.
+At the Bash boundary, exercise a read that assigns values but returns failure.
+Reject missing fields, another record and out-of-range or malformed times.
+Preserve explicit unknown times and bounded signed starts and nonnegative durations.
 Malformed evidence must produce `probe-error` and status 65 before the
 tail check or publication. Keep the retained file intact. The real-tool
 mutant changes only the decision on already validated integer flags.

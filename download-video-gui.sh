@@ -92,7 +92,6 @@ private_directory_chain_is_safe() {
     local owner=''
     local remainder=${candidate#/}
     local root_owner=''
-    local unexpected=''
 
     [[ ${candidate} == /* && -d ${candidate} ]] || return 1
     root_owner=$(stat -c '%u' -- / 2>/dev/null) || return 1
@@ -102,9 +101,10 @@ private_directory_chain_is_safe() {
         [[ -d ${current_path} && ! -L ${current_path} ]] || return 1
         metadata=$(stat -c '%u:%a' -- "${current_path}" 2>/dev/null) \
             || return 1
-        IFS=: read -r owner mode unexpected <<<"${metadata}"
-        [[ -z ${unexpected} && ${owner} =~ ^[0-9]+$ &&
-            ${mode} =~ ^[0-7]{3,4}$ ]] || return 1
+        # A failed read can leave the preceding component's values intact.
+        IFS=: read -r owner mode <<<"${metadata}" || return 1
+        [[ ${metadata} == "${owner}:${mode}" && ${owner} =~ ^[0123456789]+$ &&
+            ${mode} =~ ^[01234567]{3,4}$ ]] || return 1
         [[ ${owner} == 0 || ${owner} == "${root_owner}" ||
             ${owner} == "${EUID}" ]] || return 1
         mode_value=$((8#${mode}))
@@ -1662,8 +1662,9 @@ validate_private_state_directory() {
     state_metadata=$(stat -c '%d:%i:%u:%a' \
         -- "${STATE_DIR}" 2>/dev/null) || return 1
     IFS=: read -r state_device state_inode state_owner state_mode \
-        <<<"${state_metadata}"
-    [[ -n ${state_device} && -n ${state_inode} ]] || return 1
+        <<<"${state_metadata}" || return 1
+    [[ ${state_metadata} == "${state_device}:${state_inode}:${state_owner}:${state_mode}" &&
+        ${state_device} =~ ^[0-9]+$ && ${state_inode} =~ ^[0-9]+$ ]] || return 1
     [[ ${state_owner} == "${EUID}" && ${state_mode} == 700 ]] || return 1
     canonical_state=$(realpath -e -- "${STATE_DIR}" 2>/dev/null) || return 1
     [[ ${canonical_state} == /* && ! ${canonical_state} =~ [[:cntrl:]] &&
@@ -2530,7 +2531,6 @@ prune_old_logs_impl() {
     local resolved_state=''
     local state_identity=''
     local state_identity_after=''
-    local unexpected=''
 
     # shellcheck disable=SC2310 # Failure preserves all existing state.
     if ! validate_private_state_directory resolved_state; then
@@ -2573,10 +2573,10 @@ prune_old_logs_impl() {
 
         file_metadata=$(stat -c '%d:%i:%u:%a:%Y' -- "${log_file}" 2>/dev/null) \
             || file_metadata=''
-        IFS=: read -r file_device file_inode file_owner file_mode modified_time unexpected \
-            <<<"${file_metadata}"
-        if [[ ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
-            ${file_owner} != "${EUID}" || ${file_mode} != 600 || -n ${unexpected} ]]; then
+        if ! IFS=: read -r file_device file_inode file_owner file_mode modified_time <<<"${file_metadata}" \
+            || [[ ${file_metadata} != "${file_device}:${file_inode}:${file_owner}:${file_mode}:${modified_time}" ||
+                ! ${file_device} =~ ^[0-9]+$ || ! ${file_inode} =~ ^[0-9]+$ ||
+                ${file_owner} != "${EUID}" || ${file_mode} != 600 ]]; then
             # Legacy basenames can contain private text and line breaks.
             gui_cleanup_warning 'preserving an ambiguous retained log.'
             continue

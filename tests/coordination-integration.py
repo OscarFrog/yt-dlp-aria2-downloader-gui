@@ -808,6 +808,129 @@ printf 'continued\n'
                 b'Warning: invalid timestamp for retained log.\n'
             ))
 
+    def test_private_directory_checks_require_each_metadata_read(self):
+        actor = r'''
+stat() {
+    case $2 in
+        %u) printf '0\n' ;;
+        %u:%a)
+            if [[ $scenario == extra && $reads == 1 ]]; then
+                printf '0:755\nextra\n'
+            else
+                printf '0:755\n'
+            fi
+            ;;
+        *) exit 82 ;;
+    esac
+}
+read() {
+    ((reads += 1))
+    if [[ $scenario == lost && $reads == 2 ]]; then
+        printf 'lost\n'
+        return 1
+    fi
+    builtin read "$@"
+}
+for scenario in normal lost extra; do
+    reads=0
+    status=0
+    private_directory_chain_is_safe "$PWD" || status=$?
+    printf '%s %s %s\n' "$scenario" "$status" "$reads"
+done
+'''
+        with tempfile.TemporaryDirectory() as work:
+            depth = len(Path(work).resolve().parts)
+            for name in ('download-video.sh', 'download-video-gui.sh'):
+                with self.subTest(script=name):
+                    source = (PROJECT / name).read_text(encoding='utf-8')
+                    self.assertTrue(source.endswith('main "$@"\n'))
+                    result = subprocess.run(['bash', '-s'], cwd=work, text=True, capture_output=True,
+                                            input=source.removesuffix('main "$@"\n') + actor, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, f'normal 0 {depth}\nlost\nlost 1 2\nextra 1 2\n', ''))
+
+    def test_final_probe_consumes_a_complete_summary_only(self):
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+probe_media_summary() { printf -v "$1" '%s' "$payload"; }
+read() {
+    builtin read "$@" || exit 81
+    if [[ $scenario == failed ]]; then
+        printf 'failed\n'
+        return 1
+    fi
+}
+validate_media_tail_consistency() { printf 'tail %s %s\n' "$3" "$4"; }
+for scenario in known unknown zero limit failed short extra broken overflow early negative; do
+    case $scenario in
+        known|failed) payload='true true -250000 4000000' ;;
+        unknown) payload='true true - -' ;;
+        zero) payload='true true 0 0' ;;
+        early) payload='true true -9000000000000000001 0' ;;
+        negative) payload='true true 0 -1' ;;
+        limit) payload='true true -9000000000000000000 9000000000000000000' ;;
+        overflow) payload='true true 0 9000000000000000001' ;;
+        broken) payload='true true 0 09' ;;
+        short) payload='true true' ;;
+        extra) payload=$'true true 0 4000000\nunexpected' ;;
+    esac
+    set +e
+    validate_final_media_file sample video
+    status=$?
+    set -e
+    printf '%s %s %s\n' "$scenario" "$status" "$FINAL_MEDIA_VALIDATION_REASON"
+done
+'''
+        with tempfile.TemporaryDirectory() as work:
+            sample = Path(work) / 'sample'
+            sample.write_bytes(b'media')
+            result = subprocess.run(['bash', '-s'], input=actor, text=True, capture_output=True, cwd=work, timeout=5)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, (
+                'tail -250000 4000000\nknown 0 ok\ntail - -\nunknown 0 ok\ntail 0 0\nzero 0 ok\n'
+                'tail -9000000000000000000 9000000000000000000\nlimit 0 ok\nfailed\n'
+                'failed 1 probe-error\nshort 1 probe-error\nextra 1 probe-error\n'
+                'broken 1 probe-error\noverflow 1 probe-error\nearly 1 probe-error\nnegative 1 probe-error\n'
+            ), ''))
+            self.assertEqual(sample.read_bytes(), b'media')
+
+    def test_log_pruning_preserves_uncertain_metadata(self):
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+STATE_DIR=$PWD
+target=$1
+injected=false
+read() {
+    builtin read "$@" || exit 81
+    if [[ $2 == "$target" && $injected == false ]]; then
+        injected=true
+        printf 'injected\n'
+        return 1
+    fi
+}
+prune_old_logs
+printf 'continued\n'
+'''
+        for field in ('state_device', 'file_device', 'normal'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as work:
+                log = Path(work) / 'download-old.log'
+                log.write_bytes(b'old log')
+                log.chmod(0o600)
+                os.utime(log, (1, 1))
+                result = subprocess.run(['bash', '-s', '--', field], input=actor, text=True, capture_output=True,
+                                        cwd=work, timeout=5)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                if field == 'normal':
+                    self.assertEqual((result.stdout, result.stderr), ('continued\n', ''))
+                    self.assertFalse(log.exists())
+                else:
+                    self.assertEqual(result.stdout, 'injected\ncontinued\n')
+                    self.assertTrue(log.is_file())
+                    self.assertEqual(log.read_bytes(), b'old log')
+                    reason = 'untrusted state directory' if field == 'state_device' else 'ambiguous retained log'
+                    self.assertIn(reason, result.stderr)
+
     def test_gui_private_roots_do_not_select_a_sibling(self):
         source = (PROJECT / 'download-video-gui.sh').read_bytes()
         self.assertTrue(source.endswith(b'main "$@"\n'))
