@@ -785,6 +785,66 @@ test_bounded_runtime_probes() {
     local scan_status=0
     local status=0
 
+    # Reuse the same complete fixture for both readers. A final option farther
+    # left invalidates every earlier heading. A failed read must veto the prefix.
+    "${runtime_env[@]}" YTDLP_NO_PLUGINS=1 python3 -I -B - \
+        "${PROJECT_DIR}" "${ytdlp_root}/2026.06.09/${YTDLP_ASSET}" <<'PY_CAPABILITY_READ'
+from pathlib import Path
+import subprocess
+import sys
+
+project, asset = map(Path, sys.argv[1:])
+reply = subprocess.check_output([asset, '--ignore-config', '--no-plugin-dirs', '--no-update', '--help'],
+                                timeout=5)
+prefix = b''.join(b'    ' + line for line in reply.splitlines(keepends=True))
+actor = br'''
+reader=$1 mode=$2 listing=$3
+shift 3
+YTDLP_BIN=fixture_help JS_RUNTIME_AVAILABLE=true ARTE_ENABLED=true
+fixture_help() {
+    [[ $# == 4 && $1 == --ignore-config && $2 == --no-plugin-dirs && $3 == --no-update && $4 == --help ]] || return 92
+    printf '%s' "$listing"
+}
+run_ytdlp_probe() {
+    if [[ $2 == --help ]]; then
+        fixture_help --ignore-config --no-plugin-dirs --no-update "$2"
+    else
+        "$1" --ignore-config --no-plugin-dirs --no-update "$2"
+    fi
+}
+read() {
+    builtin read "$@" || return $?
+    if [[ $mode == late && ${FUNCNAME[1]} == "$reader" && $# == 2 &&
+        $1 == -r && $2 == line && -z $IFS && $line == --version ]]; then
+        printf 'injected %s\n' "$line" || exit 81
+        return 1
+    fi
+    return 0
+}
+"$reader" "$@"
+'''
+failures = []
+for name, reader, args, missing, incomplete in (
+        ('download-video.sh', 'check_ytdlp_capabilities', [],
+         b'Error: this yt-dlp build does not support --cookies-from-browser.\n',
+         b'Error: incomplete yt-dlp capability listing.\n'),
+        ('runtime-manager.sh', 'validate_ytdlp', [asset],
+         b'Error: yt-dlp runtime validation failed: required option is absent: --batch-file\n',
+         b'Error: yt-dlp runtime validation failed: incomplete capability listing.\n')):
+    source = (project / name).read_bytes()
+    if not source.endswith(b'main "$@"\n'):
+        raise AssertionError(name)
+    for mode, status, marker, diagnostic in (('good', 0, b'', b''), ('invalid', 1, b'', missing),
+                                             ('late', 1, b'injected --version\n', incomplete)):
+        listing = prefix + (b'    --version\n' if mode == 'good' else b'--version\n')
+        result = subprocess.run(['bash', '-s', '--', reader, mode, listing, *args], timeout=5,
+                                input=source.removesuffix(b'main "$@"\n') + actor, capture_output=True)
+        if (result.returncode, result.stdout, result.stderr) != (status, marker, diagnostic):
+            failures.append((reader, mode, result.returncode, result.stdout, result.stderr))
+if failures:
+    raise AssertionError(failures)
+PY_CAPABILITY_READ
+
     MOCK_DENO_PROBE_NUL=1 MOCK_NETWORK_FORBIDDEN=1 \
         "${runtime_env[@]}" "${RUNTIME_MANAGER}" require >"${diagnostic_file}" 2>&1 || status=$?
     assert_equals 69 "${status}" 'Deno version containing a NUL is rejected'

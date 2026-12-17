@@ -1639,6 +1639,8 @@ including fragment failure handling, multiple audio streams and the separate
 subtitle stage. Both the manager and the standalone engine recognize only
 the leftmost option column of the C-locale help. Optional short aliases
 are accepted. Longer names and indented examples do not declare options.
+Both readers count the bytes consumed, including the final LF supplied by
+Bash, before accepting the option column. A short scan invalidates the list.
 The standalone engine still checks optional profiles only when enabled.
 Probe output failures propagate unless the probe already failed. Version and
 attestation writers stop at the first failed field. Readers must still check

@@ -601,7 +601,7 @@ check_deno_runtime() {
 check_ytdlp_capabilities() {
     local LC_ALL=C
     local required_option line
-    local column=-1
+    local column=-1 help_bytes=0
     local -A available=()
     local yt_dlp_help
 
@@ -613,6 +613,7 @@ check_ytdlp_capabilities() {
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
     while IFS= read -r line; do
+        help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
                 column=${#BASH_REMATCH[1]}
@@ -623,6 +624,12 @@ check_ytdlp_capabilities() {
             fi
         fi
     done <<<"${yt_dlp_help}" || return 1
+    # The here-string appends one LF. A short scan can hide a later option
+    # column and make indented examples look like supported switches.
+    if ((help_bytes != ${#yt_dlp_help} + 1)); then
+        error 'incomplete yt-dlp capability listing.'
+        return 1
+    fi
     for required_option in \
         --cookies-from-browser \
         --extractor-args \

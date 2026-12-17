@@ -3174,6 +3174,8 @@ The automated suite checks, among other things:
   diagnostic and no attestation despite misleading help text, including
   wrapped examples that start with an exact option name. The external
   engine must also refuse those examples before planning or transfer.
+  Interrupt each help reader on the last, leftmost option. Require the
+  incomplete-list diagnostic even if the earlier examples cover all switches.
   Run the manager with a private PATH missing only `chmod` and require exit
   127 before storage or registry creation. Without GNU `timeout`, require
   the ordinary empty-store refusal and a complete five-line attestation

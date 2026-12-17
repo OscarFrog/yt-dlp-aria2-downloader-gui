@@ -966,7 +966,7 @@ validate_ytdlp() {
     local client='[[:alpha:]][[:alnum:]_.-]*-[0-9][[:alnum:]_.-]*'
     local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
     local option line
-    local column=-1
+    local column=-1 help_bytes=0
     local -A available=()
     local version_output=''
 
@@ -999,6 +999,7 @@ validate_ytdlp() {
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
     while IFS= read -r line; do
+        help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
                 column=${#BASH_REMATCH[1]}
@@ -1009,6 +1010,12 @@ validate_ytdlp() {
             fi
         fi
     done <<<"${help}" || return 1
+    # The here-string appends one LF. A short scan can hide a later option
+    # column and make indented examples look like supported switches.
+    if ((help_bytes != ${#help} + 1)); then
+        error 'yt-dlp runtime validation failed: incomplete capability listing.'
+        return 1
+    fi
 
     # A managed pair is shared by every profile. Include the fragment
     # refusal and private subtitle stages without a second executable probe.
