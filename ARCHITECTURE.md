@@ -1207,8 +1207,14 @@ replay, so a saved duplicate cannot re-enter through an old selection.
 Group exact subtitle aliases only after accessibility filtering. Compare
 all keys for one request and representation before choosing a reliable
 language. Conflicting reliable primary languages require quarantine.
-Cross-host subtitle aliases require content identity, not equal paths
-alone. Entries whose language remains unknown or contradictory are retained
+Cross-host subtitle aliases require content identity. The HLS proof binds
+each segment's bytes, length, order and preceding clock discontinuity.
+The proof and cue readers share the same playlist parser. Both refuse
+encryption, initialization maps, byte ranges and gaps before relying on
+the segment list. Malformed quotes in master `#EXT-X-MEDIA` attributes
+fail discovery. Replay checks the saved proof format, agreement and plan
+provenance without fetching the remote bytes again.
+Entries whose language remains unknown or contradictory are retained
 in private quarantine with a bounded diagnostic, outside every selectable
 inventory. They are never automatic fallbacks or payload requests. Distinct
 resources with reliable language metadata remain selectable; any subsequent
@@ -1385,7 +1391,9 @@ cover a signal after successful worker reap but before that flag is armed;
 an older planning status cannot authorize media retention.
 
 Before publication, validation checks the frozen plan's provenance and the
-remuxed file's exact tracks, metadata and dispositions. Default flags and
+remuxed file's exact tracks, metadata and dispositions. Each copied audio
+or video stream must match a non-placeholder source codec name. Two missing or
+placeholder values cannot establish identity. Default flags and
 audio/subtitle forced flags must match the expected integer bits. The
 single-packet subtitle probe records presence as an integer bit. Boolean
 and floating-point JSON values cannot stand in for these integers.

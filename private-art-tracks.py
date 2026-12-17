@@ -38,7 +38,7 @@ from typing import NotRequired, TypedDict
 
 
 POLICY = "ordinary-tracks-v2"
-CATALOGUE_POLICY = "track-local-accessibility-v7"
+CATALOGUE_POLICY = "track-local-accessibility-v8"
 MAX_JSON = 16 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_SUBTITLE = 8 * 1024 * 1024
@@ -48,8 +48,8 @@ KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,95}$")
 FORMAT_RE = re.compile(r"^[\w.:-]{1,128}$")
 NATIVE_MEDIA_FLAGS = ("--audio-multistreams", "--no-write-auto-subs", "--no-write-subs", "--no-embed-subs")
 WEBVTT_HEADER = re.compile(r"WEBVTT(?:[ \t][^\r\n]*)?(?=[\r\n]|\Z)")
-WEBVTT_PROOF_PREFIX = "webvtt-v1:"
-ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)(?:,|$)')
+WEBVTT_PROOF_PREFIX = "webvtt-v2:"
+ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,"]*)(?:,|$)')
 # Keep existing single subtags. Two subtags must be a four-letter script
 # followed by an alphabetic or numeric region, never two regions or a role.
 REGIONAL_TAG = r"[a-z]{2,3}(?:[-_][a-z]{4})?[-_](?:[a-z]{2}|[0-9]{3})"
@@ -517,7 +517,8 @@ def attributes(line: str) -> dict:
         match = ATTR_RE.match(line, position)
         if match is None or match[1] in result:
             raise ArteError("Rendition attributes are malformed")
-        result[match[1]] = match[2].strip('"')
+        value = match[2]
+        result[match[1]] = value[1:-1] if value.startswith('"') else value
         position = match.end()
     return result
 
@@ -756,6 +757,22 @@ def subtitle_playlist_lines(manifest: str) -> list[str]:
     return lines
 
 
+def subtitle_segments(manifest: str) -> list[tuple[str, bool]]:
+    """Keep alias proofs and cue normalization on the same segment timeline."""
+    unsupported = ("#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-GAP")
+    segments = []
+    discontinuity = False
+    for line in subtitle_playlist_lines(manifest):
+        if line.partition(":")[0] in unsupported:
+            raise ArteError("Subtitle playlist uses an unsupported encrypted, mapped, ranged or missing segment")
+        if line == "#EXT-X-DISCONTINUITY":
+            discontinuity = True
+        elif line and not line.startswith("#"):
+            segments.append((line, discontinuity))
+            discontinuity = False
+    return segments
+
+
 def check_native_subtitle_headers(source: dict) -> None:
     """Native backends may redirect; admit only the explicitly replayable header names."""
     table = source.get("http_headers")
@@ -784,21 +801,19 @@ def subtitle_content(source: dict, fetch) -> str:
             raise ArteError("Subtitle alias identity is not a WebVTT resource")
         return hashlib.sha256(payload).hexdigest()
     manifest = hls_text(payload)
-    lines = subtitle_playlist_lines(manifest)
-    if any(line.partition(":")[0] == "#EXT-X-KEY" for line in lines):
-        raise ArteError("Subtitle alias requires a finite unencrypted rendition")
-    segments = [line for line in lines if line and not line.startswith("#")]
+    segments = subtitle_segments(manifest)
     if not 1 <= len(segments) <= 128:
         raise ArteError("Subtitle alias has an unsupported segment count")
     digest = hashlib.sha256()
     size = 0
-    for segment in segments:
+    for segment, discontinuity in segments:
         target = source_url(urllib.parse.urljoin(url, segment))
         check_header_origin(url, target, request_headers)
         payload = fetch(target, request_headers, MAX_SUBTITLE)
         size += len(payload)
         if size > MAX_SUBTITLE or not webvtt_resource(payload):
             raise ArteError("Subtitle alias identity cannot be established")
+        digest.update(b"\x01" if discontinuity else b"\x00")
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
     return digest.hexdigest()

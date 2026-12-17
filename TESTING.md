@@ -3321,7 +3321,7 @@ headers before fetching, including an upper-case scheme. A different query
 still requires its own request. Exercise both orders of unknown and known
 keys for one request, including repeated DASH representations. Keep separate
 representations, quarantine conflicting primary languages and reject an
-excluded alias in either order. Reject private v5 and v6 catalogues and replays.
+excluded alias in either order. Reject private v5 through v7 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
 Unknown or contradictory subtitle languages are retained
@@ -3329,8 +3329,13 @@ in private quarantine, never selected or fetched. Consistent distinct resources
 remain available, with selected alias content compared after confirmation.
 For content-based aliases, exercise direct WebVTT resources and HLS segments
 with a valid signature, an invalid signature and invalid UTF-8. Compare
-the original bytes. Resuming a plan that removed an alias must verify a
-content proof issued under this admission rule.
+the original bytes. Preserve distinct timelines across clock changes,
+reject unsupported directives in each alias candidate before requesting
+its segments, and check that malformed rendition quotes stop discovery.
+Resuming a plan
+that removed an alias must verify a proof that binds the segment timeline.
+For copy-only media comparisons, reject matching missing or placeholder
+codec names even when packet timestamps match.
 The none mode must make no subtitle resource requests. Regression coverage
 includes obsolete/forged provenance attempting to restore a quarantined track.
 The GUI mock requires exactly two checklists, Cancel/Continue only, and No

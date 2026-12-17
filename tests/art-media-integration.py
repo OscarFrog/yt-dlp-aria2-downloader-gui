@@ -815,7 +815,7 @@ class MediaValidationTests(unittest.TestCase):
         final = probe_fixture()
         for probe in (self.probe, final):
             for index in (0, 1):
-                probe["streams"][index]["time_base"] = "1/1000"
+                probe["streams"][index].update(time_base="1/1000", codec_name=("h264", "aac")[index])
                 probe["packet_evidence"][str(index)].update(
                     first_pts_time="0", terminal_packet={"pts": "19.98", "dts": "19.98"},
                     head_timestamps=[{"pts": "0", "dts": "0"}])
@@ -1047,6 +1047,17 @@ class MediaValidationTests(unittest.TestCase):
                            "terminal_packet": {"pts": "9.031", "dts": "9.031"},
                            "head_timestamps": [{"pts": "5.020", "dts": "5.020"}]}}
         MEDIA.compare_clocks([stream], evidence, [stream], copy.deepcopy(evidence))
+        for codec in (..., None, "", " ", "unknown", "NONE", True, 1, []):
+            with self.subTest(codec=codec):
+                incomplete = stream.copy()
+                if codec is ...:
+                    del incomplete["codec_name"]
+                else:
+                    incomplete["codec_name"] = codec
+                with self.assertRaisesRegex(MEDIA.MediaError, "Source codec identity is unavailable"):
+                    MEDIA.compare_clocks([incomplete], evidence, [incomplete.copy()], copy.deepcopy(evidence))
+        with self.assertRaisesRegex(MEDIA.MediaError, "Codec changed"):
+            MEDIA.compare_clocks([dict(stream, codec_name="opus")], evidence, [stream], copy.deepcopy(evidence))
         for key in ("first_pts_time", "end"):
             altered = copy.deepcopy(evidence)
             altered["0"][key] = str(MEDIA.Decimal(altered["0"][key]) - MEDIA.Decimal("0.020"))

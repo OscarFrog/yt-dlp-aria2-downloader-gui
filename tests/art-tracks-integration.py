@@ -118,6 +118,19 @@ class CatalogueTests(unittest.TestCase):
                     ARTE.build_catalogue(self.plan, fetch)
                 self.assertEqual(fetch.calls, [MASTER])
 
+    def test_master_rejects_malformed_quoted_uris(self):
+        master = self.resources[MASTER]
+        self.assertEqual(ARTE.attributes('URI="a,b",TYPE=AUDIO'), {"URI": "a,b", "TYPE": "AUDIO"})
+        ordinary = b'URI="audio-fr.m3u8"'
+        self.assertEqual(master.count(ordinary), 1)
+        for malformed in (b'""audio-fr.m3u8""', b'"audio-fr.m3u8', b'audio-fr.m3u8"', b'"a"b"'):
+            with self.subTest(malformed=malformed):
+                self.resources[MASTER] = master.replace(ordinary, b'URI=' + malformed)
+                fetch = FakeFetch(self.resources)
+                with self.assertRaisesRegex(ARTE.ArteError, "^Rendition attributes are malformed$"):
+                    ARTE.build_catalogue(self.plan, fetch)
+                self.assertEqual(fetch.calls, [MASTER])
+
     def test_master_comments_remain_on_their_hls_line(self):
         master = self.resources[MASTER]
         for terminator in (b"\n", b"\r\n"):
@@ -765,6 +778,28 @@ class CatalogueTests(unittest.TestCase):
         self.assertTrue(expected["subtitles"][0]["default"])
         ARTE.validate_plan_provenance(selected, expected)
 
+    def test_alias_requires_compatible_segment_timeline(self):
+        playlist = self.plan["subtitles"]["ja"][0]["url"]
+        original = self.resources[playlist]
+        self.assertEqual(original.count(b"text.vtt\n"), 1)
+        catalogue = self.coherent_alias_catalogue()
+        selection = ARTE.choose(catalogue, "all")
+        for directive in (b"#EXT-X-GAP", b"#EXT-X-BYTERANGE:1@0", b'#EXT-X-MAP:URI="init.vtt"'):
+            with self.subTest(directive=directive):
+                self.resources[playlist] = original.replace(b"text.vtt\n", directive + b"\ntext.vtt\n")
+                self.fetch.calls.clear()
+                with self.assertRaisesRegex(ARTE.ArteError, "^Subtitle playlist uses an unsupported"):
+                    self.apply(catalogue, selection)
+                self.assertIn(playlist, self.fetch.calls)
+                self.assertNotIn(OTHER + "text.vtt", self.fetch.calls)
+        self.resources[playlist] = original.replace(b"text.vtt\n", b"#EXT-X-DISCONTINUITY\ntext.vtt\n")
+        self.fetch.calls.clear()
+        selected, expected, _options = self.apply(catalogue, selection)
+        self.assertIn(OTHER + "text.vtt", self.fetch.calls)
+        self.assertEqual(selected["arte_selection"]["subtitle_aliases"], {})
+        self.assertCountEqual([row["id"] for row in expected["subtitles"]], selection["subtitles"])
+        ARTE.validate_plan_provenance(selected, expected)
+
     def test_alias_proof_and_original_intent_are_bound(self):
         catalogue = self.coherent_alias_catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
@@ -796,12 +831,20 @@ class CatalogueTests(unittest.TestCase):
     def test_resume_refuses_aliases_proved_with_an_obsolete_header_check(self):
         catalogue = self.coherent_alias_catalogue()
         selected, expected, _options = self.apply(catalogue, ARTE.choose(catalogue, "all"))
-        for row in [*selected["_arte_sources"]["subtitles"], *selected["_arte_sources"]["subtitle_aliases"]]:
-            if "content_identity" in row:
-                row["content_identity"] = row["content_identity"].rsplit(":", 1)[-1]
-        expected["plan_digest"] = ARTE.canonical_digest(selected)
-        with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
-            ARTE.validate_plan_provenance(selected, expected)
+        self.assertEqual(len(selected["_arte_sources"]["subtitle_aliases"]), 1)
+        entries = selected["_arte_sources"]
+        alias = entries["subtitle_aliases"][0]
+        self.assertRegex(alias["content_identity"], "^webvtt-v2:[0-9a-f]{64}$")
+        self.assertEqual([row["id"] for row in entries["subtitles"]
+                          if row.get("content_identity") == alias["content_identity"]], ["fr"])
+        for prefix in ("", "webvtt-v1:"):
+            with self.subTest(prefix=prefix):
+                for row in [*entries["subtitles"], *entries["subtitle_aliases"]]:
+                    if "content_identity" in row:
+                        row["content_identity"] = prefix + row["content_identity"].rsplit(":", 1)[-1]
+                expected["plan_digest"] = ARTE.canonical_digest(selected)
+                with self.assertRaisesRegex(ARTE.ArteError, "identity proof changed"):
+                    ARTE.validate_plan_provenance(selected, expected)
 
     def test_requested_subtitle_cannot_be_removed_without_alias_proof(self):
         catalogue = self.coherent_alias_catalogue()
@@ -825,7 +868,8 @@ class CatalogueTests(unittest.TestCase):
         selection = ARTE.choose(catalogue)
         selected, expected, _options = self.apply(catalogue, selection)
         for previous in (None, "track-local-accessibility-v3", "track-local-accessibility-v4",
-                         "track-local-accessibility-v5", "track-local-accessibility-v6"):
+                         "track-local-accessibility-v5", "track-local-accessibility-v6",
+                         "track-local-accessibility-v7"):
             with self.subTest(previous=previous):
                 for record in (catalogue["_private"], selected["arte_selection"]):
                     if previous is None:
@@ -1656,7 +1700,8 @@ class CatalogueTests(unittest.TestCase):
         replay = {k: v for k, v in selected.items() if k not in ("webpage_url", "original_url")}
         replay["formats"] = [{k: v for k, v in replay.items() if k not in ("formats", "requested_downloads")}]
         ARTE.check_audio_replay(selected, replay)
-        for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5", "track-local-accessibility-v6"):
+        for previous in ("track-local-accessibility-v4", "track-local-accessibility-v5",
+                         "track-local-accessibility-v6", "track-local-accessibility-v7"):
             with self.subTest(previous=previous):
                 outdated, old_replay = copy.deepcopy((selected, replay))
                 # Both views agree. Only the admission policy is obsolete.

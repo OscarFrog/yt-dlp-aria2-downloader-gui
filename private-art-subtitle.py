@@ -272,24 +272,13 @@ def serialize_srt(cues: list[dict]) -> bytes:
 def playlist_structure(manifest: str) -> dict:
     if len(manifest.encode()) > TRACKS.MAX_MANIFEST:
         raise SubtitleError("Subtitle requires a frozen finite HLS playlist")
-    unsupported = ("#EXT-X-KEY", "#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-GAP")
     try:
-        lines = TRACKS.subtitle_playlist_lines(manifest)
+        segments = TRACKS.subtitle_segments(manifest)
     except TRACKS.ArteError as error:
         raise SubtitleError(str(error)) from error
-    if any(line.partition(":")[0] in unsupported for line in lines):
-        raise SubtitleError("Subtitle playlist uses an unsupported encrypted, mapped, ranged or missing segment")
-    segments, discontinuities, discontinuity = [], [], False
-    for line in lines:
-        if line == "#EXT-X-DISCONTINUITY":
-            discontinuity = True
-        elif line and not line.startswith("#"):
-            segments.append(line)
-            discontinuities.append(discontinuity)
-            discontinuity = False
     if not 1 <= len(segments) <= MAX_FRAGMENTS:
         raise SubtitleError("Subtitle fragment count is unsupported")
-    return {"count": len(segments), "discontinuities": discontinuities}
+    return {"count": len(segments), "discontinuities": [flag for _, flag in segments]}
 
 
 def normalize_fragments(fragments: list[dict], discontinuities=None) -> tuple[list[dict], dict]:

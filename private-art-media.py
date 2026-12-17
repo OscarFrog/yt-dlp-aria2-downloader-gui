@@ -1040,7 +1040,11 @@ def pair_initial_packet_clocks(old, new, allowance):
 
 def compare_clocks(streams: list[dict], evidence: dict, originals: list[dict], source_evidence: dict) -> None:
     for stream, previous in zip(streams, originals):
-        if stream.get("codec_name") != previous.get("codec_name"):
+        codec = previous.get("codec_name")
+        if (not isinstance(codec, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", codec)
+                or codec.lower() in {"unknown", "none"}):
+            raise MediaError("Source codec identity is unavailable for copy-only assembly")
+        if stream.get("codec_name") != codec:
             raise MediaError("Codec changed during the copy-only assembly")
         before = source_evidence.get(str(previous["index"]), {})
         after = evidence.get(str(stream["index"]), {})
