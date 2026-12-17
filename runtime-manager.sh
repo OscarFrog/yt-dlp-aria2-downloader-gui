@@ -1194,14 +1194,49 @@ validate_deno() {
 
 # A failed executable probe does not prove that installed bytes are damaged.
 # Compare against the authenticated, validated candidate before replacing a
-# version path that an earlier engine may still hold. Status 1 permits repair
-# of absent/different bytes; comparison or permission errors must preserve it.
+# version path that an earlier engine may still hold. Only status 1 permits
+# staging a replacement. A failed lookup must never count as absence.
 retain_identical_runtime_file() {
     local candidate=$1
     local installed=$2
+    local inspection=''
     local comparison_status=0
 
-    [[ -f ${installed} && ! -L ${installed} ]] || return 1
+    # Inspect the final name without opening a FIFO or following a link.
+    # Require an explicit verdict and a successful child before proceeding.
+    inspection=$(
+        run_child python3 -I -S -B - "${installed}" 2>/dev/null <<'PY_RUNTIME_ENTRY'
+import os
+import stat
+import sys
+
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except FileNotFoundError:
+    print("replace")
+except OSError:
+    raise SystemExit(1) from None
+else:
+    if stat.S_ISREG(mode):
+        print("compare")
+    elif stat.S_ISLNK(mode) or stat.S_ISFIFO(mode):
+        print("replace")
+    else:
+        print("unsupported")
+PY_RUNTIME_ENTRY
+    ) || inspection=''
+    case ${inspection} in
+        compare) ;;
+        replace) return 1 ;;
+        unsupported)
+            error 'refusing to replace an unsupported installed runtime entry.'
+            return 2
+            ;;
+        *)
+            error 'unable to inspect the installed runtime entry.'
+            return 2
+            ;;
+    esac
     if cmp -s -- "${candidate}" "${installed}"; then
         if ! chmod 0755 -- "${installed}"; then
             error 'unable to restore installed runtime executable permissions.'

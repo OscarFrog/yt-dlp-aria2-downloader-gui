@@ -1603,8 +1603,11 @@ Each component has version directories and a `current` activation link.
 Activation preserves installed binaries, including when a failed probe leads
 to downloading an identical verified candidate: identical bytes retain their
 existing inode. Repair may atomically replace a damaged copy whose bytes differ
-from the verified candidate. An engine can retain an attested path across
-several activations in one boot. Activation never removes an older version.
+from the verified candidate. At the final executable name, a verified install
+may also replace a link or FIFO by rename or fill a confirmed absence. Inspect
+that name without following links. Other non-regular entries and lookup errors
+block repair. An engine can retain an attested path across several activations
+in one boot. Activation never removes an older version.
 
 Under the update lock, `ensure` and `update` mark validated active versions
 with a user extended attribute. The receipt binds the machine, boot, root,

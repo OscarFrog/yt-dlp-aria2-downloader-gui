@@ -467,7 +467,14 @@ exit 7
     directory.mkdir()
     dangling = partial_case/'.dangling.new'
     dangling.symlink_to('absent')
-    identities = [path.lstat() for path in (occupied, directory, dangling)]
+    linked = partial_case/'linked'
+    linked.symlink_to('candidate')
+    fifo = partial_case/'fifo'
+    os.mkfifo(fifo, 0o600)
+    loop = partial_case/'loop'
+    loop.symlink_to('loop')
+    entries = (occupied, directory, dangling, linked, fifo, loop)
+    identities = [path.lstat() for path in entries]
     partial_install = r'''source "${1}"
 RUNTIME_ROOT=${2}
 trap cleanup_runtime_manager EXIT
@@ -531,6 +538,20 @@ install() {
     ((install_calls != 1))
 }
 printf 'candidate bytes\n' >"${RUNTIME_ROOT}/candidate" || exit 80
+# A loop in a parent component forces a real lookup error even as root.
+# A link at the final name, including one to identical bytes, is replaceable.
+# Fail immediately if a regression would let cmp block on the FIFO.
+cmp() { exit 106; }
+for entry in absent linked .dangling.new fifo loop/asset .directory.new; do
+    status=0
+    retain_identical_runtime_file "${RUNTIME_ROOT}/candidate" \
+        "${RUNTIME_ROOT}/${entry}" || status=$?
+    case ${entry} in
+        loop/asset | .directory.new) [[ ${status} == 2 ]] || exit 103 ;;
+        *) [[ ${status} == 1 ]] || exit 104 ;;
+    esac
+done 2>"${RUNTIME_ROOT}/inspection-errors" || exit 105
+unset -f cmp
 for entry in .occupied.new .directory.new .dangling.new; do
     status=0
     install_runtime_staged_file "${RUNTIME_ROOT}/candidate" \
@@ -555,9 +576,13 @@ printf 'staging cleanup complete\n' || exit 100
         raise AssertionError(('staging admission and cleanup',completed.returncode,completed.stderr))
     if completed.stdout != 'staging cleanup complete\n':
         raise AssertionError('missing or invalid final staging cleanup marker')
-    for path, before in zip((occupied, directory, dangling), identities, strict=True):
+    if (partial_case/'inspection-errors').read_bytes() != (
+            b'Error: unable to inspect the installed runtime entry.\n'
+            b'Error: refusing to replace an unsupported installed runtime entry.\n'):
+        raise AssertionError('unexpected runtime inspection diagnostics')
+    for path, before in zip(entries, identities, strict=True):
         if not os.path.samestat(before, path.lstat()):
-            raise AssertionError('staging entry was replaced')
+            raise AssertionError('existing runtime entry was replaced')
     if occupied.read_bytes() != b'old staged file\n' or list(directory.iterdir()) or os.readlink(dangling) != 'absent':
         raise AssertionError('staging collision changed an existing entry')
     print(f'{len(cases)} runtime temporary-lifecycle cases and partial-install cleanup passed')

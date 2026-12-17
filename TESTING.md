@@ -3227,6 +3227,9 @@ The automated suite checks, among other things:
   an existing file, directory or dangling link. Verify identities and contents
   after EXIT and exercise both a partial and a successful install on fresh names.
   Inject the first failure only after verifying the installed file and bytes.
+  At the final executable name, require retention status 1 for absence, a
+  live or dangling link and a FIFO. A directory or a loop in a parent component
+  must return 2 with distinct diagnostics that omit the path.
   Under a UTF-8 caller locale, require the C locale for runtime identity
   probes. Refuse an unreadable component list with status 73 between two
   successful checks of the same path. Reject stat calls that return an
