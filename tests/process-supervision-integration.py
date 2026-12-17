@@ -3199,6 +3199,7 @@ class ProcessTests(unittest.TestCase):
             self.processes = []
             self.first_refusal_reported = False
             self.adoptees = set()
+            self.escalation_anchor = None
         except BaseException as initial:
             # unittest skips tearDown when setUp raises. No child has been started.
             try:
@@ -3243,6 +3244,20 @@ class ProcessTests(unittest.TestCase):
             failures.append(error)
             rows = {}
         for pid, row in rows.items():
+            # CLI escalation can orphan short-lived helpers between samples.
+            # Only collect terminal children of the authenticated outer group.
+            # The anchor alone never authorizes a signal or a consuming wait.
+            if self.escalation_anchor is not None:
+                leader, start = self.escalation_anchor
+                if row['session'] == row['group'] == leader and row['start'] >= start:
+                    try:
+                        ended = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                        if ended is None:
+                            failures.append(observer.ObservationError(errno.EBUSY))
+                        else:
+                            self.adoptees.add((pid, row['start']))
+                    except OSError as error:
+                        failures.append(error)
             try:
                 entries = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
                 marked = self.observer.marker in entries and b'YTDLP_QUALIFICATION_EXTERNAL=1' not in entries
@@ -8451,7 +8466,13 @@ finally:
         sentinel = os.getsid(supervisor)
         self.assertNotEqual(sentinel, os.getsid(consumer))
         self.assertNotEqual(sentinel, os.getsid(p.pid))
-        self.sample_consumers()
+        live = self.sample_consumers()['live']
+        leader = live[str(sentinel)]
+        helper = live[str(supervisor)]
+        self.assertEqual(live[str(consumer)]['parent'], supervisor)
+        self.assertEqual((helper['parent'], helper['session']), (sentinel, sentinel))
+        self.assertEqual((leader['parent'], leader['group'], leader['session']), (p.pid, sentinel, sentinel))
+        self.escalation_anchor = sentinel, leader['start']
         p.send_signal(signal.SIGTERM)
         self.wait_file('term', p)
         p.send_signal(signal.SIGUSR1)
