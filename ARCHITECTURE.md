@@ -651,8 +651,11 @@ while it still has children, including the pinned zombie leader; it must reap
 them first. After the deadline or force request, KILL delivery repeats while
 the helper remains alive, so newly observed private-session members are included.
 If KILL cannot stop a consumer, the helper keeps waiting. Expiration
-returns 124 (137 after KILL); a requested signal retains its first 128+signal
-status. No PID service, systemd or cgroups are required.
+returns 124 unless the kernel accepted at least one KILL through a pinned
+descriptor, in which case it returns 137. A failed inventory or send alone
+cannot establish this. Acceptance does not prove which process exited from
+the signal. Quiescence and collection remain independent. A requested signal
+retains its first 128+signal status. No PID service, systemd or cgroups are required.
 
 The engine's GUI-session liveness check excludes the engine itself, but retains
 all other live session members after a wrapper exits. Standalone commands retain

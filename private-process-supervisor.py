@@ -78,12 +78,13 @@ def session_alive(session: int) -> bool:
     return False
 
 
-def signal_session(session: int, number: int, *, skip_leader: bool = False) -> None:
-    """The unreaped direct child pins this private SID, including subgroups."""
+def signal_session(session: int, number: int, *, skip_leader: bool = False) -> bool:
+    """Report any accepted send to this pinned SID, without inferring exit."""
     try:
         paths = process_paths()
     except OSError:
-        return
+        return False
+    sent = False
     sid = str(session)
     for path in paths:
         if skip_leader and path.parent.name == sid:
@@ -100,12 +101,19 @@ def signal_session(session: int, number: int, *, skip_leader: bool = False) -> N
             # Both fields must still match the validated decimal strings.
             if current[19] == fields[19] and current[3] == sid:
                 signal.pidfd_send_signal(descriptor, number)
+                sent = True
         except (AttributeError, OSError, ValueError, IndexError):
             # Failure grants neither disappearance nor cleanup permission.
             continue
         finally:
             if descriptor is not None:
-                os.close(descriptor)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    # A late close failure cannot undo an accepted signal or
+                    # cancel delivery to other members. Never retry this fd.
+                    pass
+    return sent
 
 
 @contextmanager
@@ -308,7 +316,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
     timed_out = False
     sent_count = 0
     queued = None
-    killed = False
+    kill_sent = False
     while True:
         # WNOWAIT pins the direct child's PID even after early leader exit.
         # A pinned session leader authenticates signaling its private session;
@@ -349,7 +357,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                 report_capability_error(mask_failure)
                 return 69
             if timed_out:
-                return 137 if killed else 124
+                return 137 if kill_sent else 124
             result = os.waitstatus_to_exitcode(status)
             return result if result >= 0 else 128 - result
         now = time.monotonic()
@@ -382,14 +390,16 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                     try:
                         signal.pidfd_send_signal(descriptor, delivery)
                         queued = delivery
+                        if delivery == signal.SIGKILL:
+                            kill_sent = True
                     finally:
                         os.close(descriptor)
                 else:
-                    signal_session(session, delivery, skip_leader=skip_leader)
+                    sent = signal_session(session, delivery, skip_leader=skip_leader)
+                    if sent and delivery == signal.SIGKILL:
+                        kill_sent = True
             except OSError:
                 pass
-            if delivery == signal.SIGKILL and (not starting or queued == delivery):
-                killed = True
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
         time.sleep(0.02)

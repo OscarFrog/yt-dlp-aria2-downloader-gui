@@ -489,7 +489,7 @@ class ObservationFailureTests(unittest.TestCase):
                   mock.patch.object(module, 'process_stat', side_effect=[before, after]) as observe,
                   mock.patch.object(module, 'os', calls), mock.patch.object(module, 'signal', calls)):
                 calls.attach_mock(observe, 'identity')
-                module.signal_session(101, signal.SIGTERM)
+                self.assertIs(module.signal_session(101, signal.SIGTERM), sent)
                 expected = [mock.call.identity(other)]
                 if opened:
                     expected.extend((mock.call.pidfd_open(102), mock.call.identity(other)))
@@ -4458,11 +4458,72 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 mock.patch.object(os, 'close') as close, \
                 mock.patch.object(signal, 'pidfd_send_signal', side_effect=pidfd_send) as send, \
                 mock.patch.object(os, 'kill', numeric_send):
-            module.signal_session(42000, signal.SIGKILL)
+            self.assertIs(module.signal_session(42000, signal.SIGKILL), False)
             opened.assert_called_once_with(42001)
             send.assert_called_once_with(900001, signal.SIGKILL)
             self.assertFalse(state['replacement_signaled'], 'signaled an unrelated recycled PID')
             close.assert_called_once_with(900001)
+
+    def test_timeout_distinguishes_accepted_kill_from_attempt(self):
+        module = self.supervisor_module()
+        member = Path('/proc/42001/stat')
+        other = Path('/proc/42002/stat')
+        fields = ['S', '12', '42000', '42000'] + ['0'] * 15 + ['777']
+        term, kill = signal.SIGTERM, signal.SIGKILL
+        # A pinned, terminated leader has a live descendant at the deadline.
+        # Final quiescence and the leader's wait status are identical in all cases.
+        for case, retries, outcomes, closes, expected in (
+                ('within grace', [], [], [], 124),
+                ('no inventory', [OSError(errno.EIO, 'inventory')], [], [], 124),
+                ('gone', [[member]], [ProcessLookupError()], [None], 124),
+                ('sent', [[member]], [None], [None], 137),
+                ('sent then gone', [[member], [member]], [None, ProcessLookupError()], [None, None], 137),
+                ('late close', [[member, other]], [None, ProcessLookupError()], [OSError(), None], 137),
+                ('second only', [[member, other]], [ProcessLookupError(), None], [None, None], 137),
+                ('starting sent', [], [None], [OSError()], 137),
+                ('starting gone', [], [ProcessLookupError()], [None], 124)):
+            starting = case.startswith('starting')
+            # Before setsid, signal only the pinned child. Once handed off,
+            # an unavailable inventory gives no new evidence of KILL.
+            if starting:
+                scans = [OSError(errno.EIO, 'handoff')]
+                targets = [42000, 42000]
+                wait = [None, None, object(), object()]
+                identity = [*fields[:2], '7', '7', *fields[4:]]
+            else:
+                scans = [[member], *retries]
+                targets = [int(path.parent.name) for paths in scans if isinstance(paths, list) for path in paths]
+                wait = [object()] * (len(scans) + 1)
+                identity = fields
+            self.assertEqual((len(outcomes), len(closes)), (len(targets) - 1,) * 2, case)
+            handles = list(range(901, 901 + len(targets)))
+            with (self.subTest(case=case),
+                  mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=42000),
+                  mock.patch.object(os, 'waitid', side_effect=wait) as observe,
+                  mock.patch.object(os, 'waitpid', return_value=(42000, 0)) as reap,
+                  mock.patch.object(time, 'monotonic', side_effect=range(len(wait))),
+                  mock.patch.object(time, 'sleep'),
+                  mock.patch.object(module, 'session_alive', side_effect=[True] * len(scans) + [False]) as alive,
+                  mock.patch.object(module, 'process_paths', side_effect=scans) as inventory,
+                  mock.patch.object(module, 'process_stat', return_value=identity),
+                  mock.patch.object(os, 'pidfd_open', side_effect=handles) as opened,
+                  mock.patch.object(os, 'close', side_effect=[None, *closes]) as closed,
+                  mock.patch.object(signal, 'pidfd_send_signal', side_effect=[None, *outcomes]) as send):
+                events = mock.Mock()
+                events.attach_mock(alive, 'alive')
+                events.attach_mock(reap, 'reap')
+                result = module.supervise(['unused-command'], 1, 1)
+                observation = mock.call(os.P_PID, 42000, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                self.assertEqual(observe.call_args_list, [observation] * len(wait))
+                self.assertEqual(events.mock_calls, [mock.call.alive(42000)] * (len(scans) + 1)
+                                 + [mock.call.reap(42000, 0)])
+                self.assertEqual(inventory.call_count, len(scans))
+                self.assertEqual(opened.call_args_list, [mock.call(pid) for pid in targets])
+                self.assertEqual(send.call_args_list, [mock.call(901, term), *[mock.call(fd, kill) for fd in handles[1:]]])
+                self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
+                self.assertEqual(result, expected)
 
     def test_capability_refusal_precedes_consumer_launch(self):
         module = self.supervisor_module()
