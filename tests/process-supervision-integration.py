@@ -3522,9 +3522,9 @@ fi
                         notices += unknown
                     self.assertEqual(run.stderr, notices)
 
-    def wait_file(self, name, process):
+    def wait_file(self, name, process, *, timeout=5):
         path = self.root / name
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             # Check the marker after poll so publication just before exit wins.
             status = process.poll()
@@ -8557,6 +8557,7 @@ printf ready >"$FIXTURE_ROOT/gui-term-ready"
 wait "$WORKER_PID"
 ''')
             arguments = ['bash', str(wrapper), str(source), str(self.root), *arguments]
+        launched_ns = time.monotonic_ns()
         p = self.launch(arguments)
         consumer = int(self.wait_file('ready', p))
         if gui:
@@ -8582,10 +8583,43 @@ wait "$WORKER_PID"
                          'FFprobe did not retire normally with status 23')
         self.assertFalse(self.timeout_pidfd_terminal(descriptor))
         self.sample_consumers()
+        # TERM must arrive within five seconds. Only the CLI also waits
+        # through the supervisor's two-second grace before KILL. Neither
+        # path may count the probe's own 15-second timeout as cancellation.
+        term = self.root / 'term'
+        with self.assertRaises(FileNotFoundError):
+            term.lstat()
+        budget = 5 if gui else 7
+        requested_ns = time.monotonic_ns()
         p.send_signal(signal.SIGTERM)
-        self.wait_file('probe-stopped', p)
-        self.assertTrue(self.timeout_pidfd_terminal(descriptor),
-                        'probe cleanup preceded consumer exit')
+        try:
+            stopped = self.wait_file('probe-stopped', p, timeout=budget)
+            observed_ns = time.monotonic_ns()
+            self.assertTrue(self.timeout_pidfd_terminal(descriptor),
+                            'probe cleanup preceded consumer exit')
+            self.assertTrue(stopped == 'stopped', 'invalid probe stop receipt')
+            timing = term.read_bytes()
+            self.assertTrue(timing.isdigit() and len(timing) <= 20, 'invalid TERM receipt')
+            self.assertTrue(requested_ns <= int(timing) <= min(requested_ns + 5_000_000_000, observed_ns),
+                            'TERM receipt outside cancellation window')
+            self.assertLess(observed_ns, min(requested_ns + budget * 1_000_000_000,
+                                             launched_ns + 15_000_000_000),
+                            'probe stop outside cancellation window')
+        except (AssertionError, OSError) as failure:
+            try:
+                try:
+                    term.lstat()
+                except FileNotFoundError:
+                    term_present = False
+                else:
+                    term_present = True
+                failure.add_note(f'elapsed_ms={(time.monotonic_ns() - requested_ns) // 1_000_000} '
+                                 f'term_present={term_present} '
+                                 f'consumer_terminal={self.timeout_pidfd_terminal(descriptor)} '
+                                 f'launcher_status={p.poll()}')
+            except (AssertionError, OSError, ValueError) as secondary:
+                failure.add_note(f'probe observation failed: {type(secondary).__name__}')
+            raise
         try:
             retained = capture.lstat()
         except FileNotFoundError:
@@ -8594,7 +8628,7 @@ wait "$WORKER_PID"
         (self.root / 'allow-removal').touch(exist_ok=False)
         p.communicate(timeout=8)
         self.assertEqual(p.returncode, 143)
-        self.assertTrue((self.root / 'term').exists())
+        self.assertTrue(term.read_bytes() == timing, 'TERM receipt changed during cleanup')
         self.assertFalse(self.sample_consumers()['live'],
                          'timed FFprobe survived announced closure')
         with self.assertRaises(FileNotFoundError):
