@@ -972,11 +972,12 @@ Arguments with the same static type can still have different units or owners.
 Use behavioral tests for process identity, exceptions, timeouts and cleanup.
 The Fedora checkout jobs run the complete suite with four workers on the native
 interpreters. The Git-free archive exercises the packaged source separately.
-Both checkout jobs have a ten-minute cap. Each allows eight minutes for FULL
-and ten seconds for termination, leaving 110 seconds for the other steps,
-including setup, additional checks and cleanup. Individual tests keep
-their own deadlines. The native
-runner events retain each suite's start, completion, status and monotonic time
+The root checkout job allows eight minutes for FULL within ten minutes.
+The non-root job includes the ordinary-user observer and signal regressions
+and allows ten minutes for FULL within twelve minutes. Each reserves ten
+seconds for termination and 110 seconds for setup, other checks and cleanup.
+Individual tests keep their own deadlines. The native runner events retain
+each suite's start, completion, status and monotonic time
 in the Actions log without additional instrumentation. Integration log bodies
 are emitted after the phase completes; an interrupted suite without a completion
 event remains unqualified even when other suites have succeeded. The existing
@@ -997,7 +998,7 @@ including timeout 124, is preserved; missing diagnostic evidence must not turn
 into a successful qualification. Compare monotonic observations within their
 actual run and keep earlier failures distinct from later successful executions.
 The diagnostic's tests run in the canonical CI-validation integration suite.
-Its reader has a separate finite 510-second, 511-sample ceiling, allowing
+Its reader has a separate finite 630-second, 631-sample ceiling, allowing
 20 seconds after the command and its termination grace period.
 
 Absolute and PATH-based interpreter lookups must reach the native Fedora RPMs. The non-root job runs the full observer and signal regressions under a separate ordinary UID.

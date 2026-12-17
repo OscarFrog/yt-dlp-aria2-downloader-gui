@@ -1847,8 +1847,10 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
                 self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_fedora_suite_budget_preserves_workers_and_validation_status(self):
-        job = self.jobs(self.workflow("shell.yml"))["validate-fedora"]
+        jobs = self.jobs(self.workflow("shell.yml"))
+        job = jobs["validate-fedora"]
         self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["10"])
+        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", jobs["validate-nonroot"]), ["12"])
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
             "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4",
@@ -3769,13 +3771,13 @@ class PassiveDiagnosticsTests(unittest.TestCase):
             # The observer must outlive FULL and its KILL grace, even when
             # the last suite never produces a completion event.
             output = io.StringIO()
-            with patch.object(helper.time, "monotonic", side_effect=[0, 490, 490, 509, 509, 510]), \
+            with patch.object(helper.time, "monotonic", side_effect=[0, 610, 610, 629, 629, 630]), \
                     patch.object(helper.time, "sleep"), contextlib.redirect_stdout(output):
                 self.assertEqual(helper.observe(str(diagnostics)), 70)
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual([(row["elapsed_seconds"], row["expired"]) for row in rows],
-                             [(490, False), (509, False), (510, True)])
-            self.assertEqual(helper.MAX_SAMPLES, 511)
+                             [(610, False), (629, False), (630, True)])
+            self.assertEqual(helper.MAX_SAMPLES, 631)
             with patch.object(helper.os, "open", side_effect=PermissionError(13, "secret-token")):
                 self.assertEqual(helper.counter("/proc/stat"), {"error": "PermissionError", "errno": 13})
 
@@ -3897,7 +3899,7 @@ run_integration_suites() { run_static_validation; }
 
     def test_real_workflow_step_preserves_statuses_and_observer_failure(self):
         script = VersionBoundaryTests.step("shell.yml", "Run validation", job="validate-nonroot")
-        command = "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4"
+        command = "timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4"
         self.assertIn(command, script)
         self.assertEqual(script.count("./tests/run-all.sh"), 1)
         fixture = r'''
@@ -3915,7 +3917,7 @@ python3() {
     command python3 "$@"
 }
 timeout() {
-    [[ "$*" == '--signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4' ]] || return 98
+    [[ "$*" == '--signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4' ]] || return 98
     # Exercise the EXIT path before normal collection or log handoff.
     if [[ ${CHECK_COMMAND_STATUS} == 27 ]]; then exit 27; fi
     shift 3
