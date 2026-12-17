@@ -639,7 +639,9 @@ shim.write_text(
     "#!/usr/bin/python3\nimport os, sys\n"
     "args = sys.argv[1:]\n"
     "if '--batch-file' in args:\n"
-    "    index = args.index('--batch-file'); del args[index:index + 2]\n"
+    "    index = args.index('--batch-file')\n"
+    "    if '$' in args[index + 1]: raise SystemExit('expandable batch path')\n"
+    "    del args[index:index + 2]\n"
     "    seed_key = 'ASSEMBLED_SEED' if '--dump-single-json' in args else 'ASSEMBLED_NATIVE_SEED'\n"
     "    args += ['--load-info-json', os.environ.get(seed_key, os.environ['ASSEMBLED_SEED'])]\n"
     "os.execv(os.environ['ASSEMBLED_REAL_YTDLP'], [os.environ['ASSEMBLED_REAL_YTDLP'], *args])\n",
@@ -944,6 +946,10 @@ for extension, codec, resource in (("m4a", "aac", "audio.m4a"),
 # The destination is literal data, not an environment-variable/template input.
 environment["A2_DEFINED"] = "EXPANDED_DESTINATION_MUST_NOT_EXIST"
 environment.pop("A2_UNDEFINED", None)
+literal_runtime = root / "runtime-${A2_DEFINED}"
+literal_runtime.mkdir(mode=0o700)
+previous_environment = environment
+environment = dict(previous_environment, XDG_RUNTIME_DIR=str(literal_runtime))
 for index, literal in enumerate(("$HOME", "${A2_DEFINED}", "$A2_DEFINED",
                                  "${A2_UNDEFINED}", "$A2_UNDEFINED", "100%",
                                  "%(title)s-${A2_DEFINED}-$A2_UNDEFINED-100%")):
@@ -967,6 +973,9 @@ for index, literal in enumerate(("$HOME", "${A2_DEFINED}", "$A2_DEFINED",
         final = Path(result.read_text().strip())
         assert final.is_file() and final.parent == output.resolve(), (literal, final)
         assert sorted(output.parent.iterdir()) == [output], "download created an expanded destination"
+environment = previous_environment
+assert not os.path.lexists(literal_runtime / f"yt-dlp-aria2-downloader-{os.geteuid()}"), "metadata under expandable root"
+assert not (root / f"runtime-{environment['A2_DEFINED']}").exists(), "unexpected metadata expansion"
 print("Real native/direct downloads preserve literal dollar/percent destinations.")
 # Native-video negative controls contain a different valid medium, with the
 # MKV absent. Neither a completed input nor a lone .part conveys ownership.

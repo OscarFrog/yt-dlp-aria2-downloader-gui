@@ -5327,6 +5327,9 @@ repetition and metadata changes must preserve hashes, inodes and
 timestamps without new GET requests; a changed native input extension must be
 refused before GET or postprocessing. Literal dollar/percent destinations cover
 both native and direct transport with defined and undefined environment names.
+The runtime directory also contains a literal environment reference. Keep
+transfer metadata outside that directory, check the batch path before replacing
+the extraction input and exercise the real cookie and plan paths.
 The real-tool runner requires one complete LF-terminated result path, a
 nonempty source codec for codec comparisons and an intact invocation log
 when proving that HLS or DASH bypassed aria2. Simulated staging must report

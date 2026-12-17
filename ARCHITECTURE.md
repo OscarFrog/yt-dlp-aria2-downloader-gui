@@ -370,7 +370,10 @@ to the current single native-audio profile.
    by LF, independent of Python's stdout encoding. All coordination roots
    must pass admission before the first record is emitted. Callers discard
    the entire response if the helper fails.
-   `XDG_RUNTIME_DIR`, `/tmp`, `/var/tmp` are metadata candidates; disk workspaces
+   `XDG_RUNTIME_DIR`, `/tmp` and `/var/tmp` are metadata candidates. If the
+   runtime path contains a dollar sign, choose the transfer metadata root from
+   the latter two. This avoids environment expansion in yt-dlp's batch, cookie
+   and JSON paths while retaining all historical coordination roots. Disk workspaces
    use existing XDG/default cache directories, then `/var/tmp`, excluding tmpfs.
    Export the private session as yt-dlp's TMPDIR/TMP/TEMP so Firefox temporary
    database copies also stay private. Catchable signals are deferred while

@@ -929,9 +929,15 @@ acquire_output_lock() {
     local lock_key
     local destination_lock_root=''
     local lock_file lock_fd status=0 opened_identity visible_identity
+    local prefer_runtime_metadata=true
 
+    # yt-dlp expands environment names in batch, cookie and JSON paths.
+    # Keep these raw paths literal without changing any coordination root.
+    if [[ ${XDG_RUNTIME_DIR-} == *'$'* ]]; then
+        prefer_runtime_metadata=false
+    fi
     # shellcheck disable=SC2310 # Failure is converted to a lock setup status.
-    if ! resolve_lock_root OUTPUT_LOCK_ROOT true || [[ -z ${OUTPUT_LOCK_ROOT} ]]; then
+    if ! resolve_lock_root OUTPUT_LOCK_ROOT "${prefer_runtime_metadata}" || [[ -z ${OUTPUT_LOCK_ROOT} ]]; then
         error 'unable to resolve the download-lock directory.'
         return 73
     fi
