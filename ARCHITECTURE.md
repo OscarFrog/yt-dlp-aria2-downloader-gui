@@ -1797,7 +1797,8 @@ an operational locking failure. Runtime probe output is bounded before it is
 captured in the shell. The reader rejects NUL and incomplete data before
 interpreting versions or options. Invalid-version diagnostics use the same truncation
 limit as other probe failures. Environment timeout values are validated as whole
-decimal strings against fixed bounds before external operations.
+decimal strings against fixed bounds after local path resolution and before
+platform probes, lock acquisition or transfer.
 Mutating `ensure` and `update` operations repair an
 invalid active runtime through a verified bootstrap when no valid rollback is
 available, while `require` remains strictly offline. Automatic updates refuse
@@ -1810,7 +1811,9 @@ rollback and yt-dlp channel changes remain available. The versions command
 reports the channel of the validated active version. A different configured
 update channel takes effect when the corresponding build is activated.
 
-The manager records an ownership sentinel for custom XDG data roots. Its
+The manager records an ownership sentinel for custom XDG data roots.
+The home field omits one trailing slash to match the package cleanup
+worker. The worker still requires an exact match for all four fields. The
 secondary registry under HOME is resolved and checked independently, including
 after directory creation, before writing a location marker. Package cleanup
 uses that evidence to avoid deleting unrelated user data. Before admitting a

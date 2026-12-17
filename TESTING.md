@@ -3313,6 +3313,8 @@ The automated suite checks, among other things:
 - package-cleanup integration coverage for a custom `XDG_DATA_HOME`, exact
   legacy `-gui` paths, preservation of unrelated similarly named files, and
   preservation of a portable ZIP/Git launcher;
+- the runtime registry test passes `HOME` with a trailing slash and requires
+  the complete ownership record with the same home spelling used by cleanup;
 - automatic launcher migration skips disabled-login and maintenance shells
   while retaining root, low-UID users, custom homes, and empty or unknown login
   shells. Final erase still considers accounts with disabled logins. In both

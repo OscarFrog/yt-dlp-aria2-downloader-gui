@@ -227,6 +227,7 @@ test_runtime_registry_path_safety() {
     local unsafe_registry="${TEST_ROOT}/unsafe-registry"
     local unsafe_registry_root="${unsafe_registry}/yt-dlp-aria2-downloader"
     local registry_marker='.package-runtime-data-home-v1'
+    local owner_mode='' owner_record="${DATA_HOME}/yt-dlp-aria2-downloader/.package-runtime-owner-v1"
     local curl_reference='' status=0
     local registry_mode=''
 
@@ -236,12 +237,22 @@ test_runtime_registry_path_safety() {
     ln -s -- "${safe_registry}" "${physical_home}/.local/share"
     : >"${CURL_LOG}"
     curl_reference=$(capture_empty_mock_logs "${CURL_LOG}")
-    "${runtime_env[@]}" HOME="${registry_home}" "${RUNTIME_MANAGER}" prepare require \
+    "${runtime_env[@]}" HOME="${registry_home}/" "${RUNTIME_MANAGER}" prepare require \
         >"${TEST_ROOT}/safe-registry.stdout" || status=$?
     ((status == 0)) || fail "Safe registry preparation failed (status=${status})."
     assert_runtime_attestation "${TEST_ROOT}/safe-registry.stdout" 'safe registry preparation'
     assert_mock_receipt "${safe_registry}/yt-dlp-aria2-downloader/${registry_marker}" \
         "${DATA_HOME}" 'safe registry marker'
+    [[ -f ${owner_record} && ! -L ${owner_record} && -O ${owner_record} ]] \
+        || fail 'runtime ownership record is not an owned regular file'
+    owner_mode=$(LC_ALL=C stat -c '%a' -- "${owner_record}") || fail 'cannot stat runtime ownership record'
+    [[ ${owner_mode} == 600 ]] \
+        || fail 'runtime ownership record is not private'
+    assert_file_text_lf "${owner_record}" \
+        "app=yt-dlp-aria2-downloader
+uid=${EUID}
+home=${registry_home}
+data=${DATA_HOME}" 'registry ownership records differ' 'cannot read registry ownership records'
     assert_mock_logs_stayed_empty "${curl_reference}" 'safe registry validation invoked the network' "${CURL_LOG}"
 
     # A custom runtime root must not authorize writes through an independently

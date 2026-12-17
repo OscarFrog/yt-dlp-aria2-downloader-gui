@@ -397,7 +397,7 @@ uid=%s
 home=%s
 data=%s
 ' \
-        "${APP_ID}" "${EUID}" "${HOME}" "${data_home}" \
+        "${APP_ID}" "${EUID}" "${HOME%/}" "${data_home}" \
         >"${sentinel_temporary}"; then
         rm -f -- "${sentinel_temporary}" || true
         warning 'unable to write runtime ownership sentinel.'
