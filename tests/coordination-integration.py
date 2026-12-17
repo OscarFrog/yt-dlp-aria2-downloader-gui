@@ -1182,6 +1182,72 @@ handle_worker_result
                                      (int(code != 0), f'resolution {code}\n'.encode('ascii') + action, b''))
                     self.assertEqual((media.read_bytes(), prefix.read_bytes()), (b'media', b'other'))
 
+    def test_completed_dialog_requires_monitor_exit(self):
+        """FIFO EOF does not prove that the producer exited or report its status."""
+        source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+source "$1"
+outcome=$2
+ZENITY_COMMAND=(consume)
+PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
+PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
+LOG_FILE=$PWD/log OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
+consume() {
+    local line=''
+    IFS= read -r line && [[ $line == 100 ]] || exit 81
+    if IFS= read -r line || [[ -n $line ]]; then exit 82; fi
+    printf 'dialog\n' >dialog || exit 83
+}
+sleep() {
+    # Release healthy producers only after the dialog has been collected
+    # and the first post-dialog probe has observed the live monitor.
+    if [[ $outcome != stalled && ! -e released ]]; then
+        [[ -z $ZENITY_PID && -n $PROGRESS_MONITOR_PID && -f dialog ]] || exit 84
+        printf '%s\n' "$outcome" 1<>gate || exit 88
+        printf 'released\n' >released || exit 89
+    fi
+    command sleep "$@"
+}
+stop_worker() { printf 'stop\n'; }
+wait_for_worker_exit() { [[ $1 == 100 ]] || exit 85; WAITED_WORKER_STATUS=0; }
+append_session_diagnostic() {
+    [[ $1 == "$PROGRESS_MONITOR_ERROR_FILE" && $2 == 'Progress monitor diagnostic:' ]] || exit 86
+}
+show_error_with_log() { [[ $1 == 'Download failed' ]] || exit 87; printf '%s\n' "$2"; }
+run_progress_dialog
+printf 'result %s\n' "$WORKER_STATUS"
+'''
+        monitor = r'''
+trap 'printf "term\n" >receipt; exit 0' TERM
+exec 4<>gate
+printf '100\n'
+exec 1>&-
+if ! IFS= read -r -t 7 code <&4; then printf 'fallback\n' >receipt; exit 47; fi
+printf '%s\n' "$code" >receipt
+exit "$code"
+'''
+        for outcome, receipt, status, stdout in (
+            ('0', '0', 0, 'result 0\n'),
+            ('42', '42', 1, 'stop\nThe progress monitor failed with status 42.\n'),
+            ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed.\n'),
+        ):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                os.mkfifo(root / 'progress')
+                os.mkfifo(root / 'gate')
+                (root / 'monitor').write_text(monitor, encoding='utf-8')
+                completed = subprocess.run(
+                    ['bash', '-s', '--', str(PROJECT / 'private-process-signals.sh'), outcome],
+                    cwd=root, input=actor.encode(), capture_output=True, timeout=14, check=False,
+                )
+                self.assertEqual((root / 'dialog').read_bytes(), b'dialog\n')
+                self.assertEqual((root / 'receipt').read_bytes(), (receipt + '\n').encode())
+                self.assertEqual((root / 'released').exists(), outcome != 'stalled')
+                self.assertEqual((completed.returncode, completed.stdout, completed.stderr), (status, stdout.encode(), b''))
+                self.assertEqual((root / 'monitor.err').read_bytes(), b'')
+                self.assertEqual((root / 'dialog.err').read_bytes(), b'')
+
     def test_late_cancel_preserves_collected_worker_errors(self):
         """A readable receipt cannot convert a publication error into success."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')

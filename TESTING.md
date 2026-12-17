@@ -2282,6 +2282,11 @@ private receipts. Each must contain exactly one line. The GUI must return
 130 for explicit cancellation and 0 with fresh, nonempty media for a late
 cancel. The simulated monitor status does not establish signal delivery.
 
+In the coordination suite, close the progress FIFO after 100 and make the
+dialog acknowledge EOF. Release the producer for natural statuses 0 and 42,
+then withhold release and require observed TERM and a technical failure.
+The fixture's fallback exit must never stand in for observed shutdown.
+
 In the runtime dependency scenarios, use a private destination and verify
 each refusal diagnostic. For unavailable and unsupported Deno cases,
 also require one exact version-probe receipt with the exit status and

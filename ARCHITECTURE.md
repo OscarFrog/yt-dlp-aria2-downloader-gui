@@ -260,6 +260,10 @@ claiming post-return immutability.
    Before waiting for Zenity or the monitor during bounded shutdown,
    confirm process directory absence after a failed `kill -0`. For a terminal
    leader, require two matching inventories of terminal tasks.
+   After normal progress-dialog closure, allow the monitor up to twenty
+   100 ms pauses and a final observation before bounded shutdown. Collect
+   its natural status only after confirmed termination. Failure to confirm
+   exit or to pause is a technical error even if cleanup later succeeds.
    Graceful delivery covers authenticated worker groups. KILL
    escalation is delegated with CONT to the authenticated engine launched with
    `WORKER_ENGINE_SUPERVISION`. The engine alone freezes targets and checks all

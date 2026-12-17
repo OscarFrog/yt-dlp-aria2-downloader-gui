@@ -3717,7 +3717,8 @@ run_progress_dialog() {
     # shellcheck disable=SC2034 # Populated through resolve_confirmed_final_path's output parameter.
     local confirmed_result=''
     local ignored_output=''
-    local monitor_status=0
+    local attempt=0
+    local monitor_failure=''
     local zenity_status=0
     local worker_status=''
     local shutdown_confirmed=true
@@ -3752,21 +3753,28 @@ run_progress_dialog() {
     ZENITY_PID=''
     ZENITY_START_TIME=''
 
-    if ((zenity_status != 0)); then
-        # A canceled or failed dialog no longer consumes the FIFO. Stop and
-        # reap the producer with the existing bounded GUI-child policy instead
-        # of waiting indefinitely for a defective monitor.
+    if ((zenity_status == 0)); then
+        # Closing the FIFO does not establish that its producer has exited.
+        # Keep a natural status available until shutdown becomes necessary.
+        # shellcheck disable=SC2310 # Uncertainty vetoes a blocking wait.
+        while gui_children_are_running; do
+            if ((attempt >= 20)) || ! sleep 0.1; then
+                monitor_failure='Could not confirm progress monitor exit after the dialog closed.'
+                break
+            fi
+            ((attempt += 1))
+        done
+    fi
+
+    if ((zenity_status != 0)) || [[ -n ${monitor_failure} ]]; then
+        # Leave an unconfirmed monitor registered for EXIT cleanup.
         # shellcheck disable=SC2310
         if ! stop_gui_children; then
             shutdown_confirmed=false
             gui_cleanup_warning 'the progress monitor did not terminate after SIGKILL.'
         fi
-        monitor_status=0
     else
-        set +e
-        wait "${PROGRESS_MONITOR_PID}"
-        monitor_status=$?
-        set -e
+        wait "${PROGRESS_MONITOR_PID}" || monitor_failure="The progress monitor failed with status $?."
         PROGRESS_MONITOR_PID=''
         PROGRESS_MONITOR_START_TIME=''
     fi
@@ -3802,7 +3810,6 @@ run_progress_dialog() {
                 worker_status=0
             fi
             zenity_status=0
-            monitor_status=0
         elif ((zenity_status == 1)); then
             run_zenity_capture ignored_output --info \
                 --title="${APP_DIALOG_TITLE}" \
@@ -3831,8 +3838,7 @@ run_progress_dialog() {
         fi
     fi
 
-    # A nonzero monitor status is technical only when Zenity ended normally.
-    if ((monitor_status != 0)); then
+    if [[ -n ${monitor_failure} ]]; then
         # shellcheck disable=SC2310
         if ! stop_worker; then
             gui_cleanup_warning 'the worker could not be reaped after a monitor failure.'
@@ -3842,7 +3848,7 @@ run_progress_dialog() {
             'Progress monitor diagnostic:'
         show_error_with_log \
             'Download failed' \
-            "The progress monitor failed with status ${monitor_status}."
+            "${monitor_failure}"
         exit 1
     fi
 
