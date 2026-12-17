@@ -506,9 +506,10 @@ Every root's exact historical canonical-path lock remains shared throughout
 the transaction, excluding an old instance's exclusive lock in either root
 and either launch order. Fine family locks are acquired in both roots before
 admission; independent families still run concurrently.
-For each registry the engine requires the end marker it appended after
-the planner emitted a nonempty, newline-terminated list. A failed key
-read aborts before any checkpoint becomes active.
+For family locks, the planner itself appends a final dot after the
+newline-terminated keys when the engine requests file identities.
+The engine checks this marker and the nonempty list once, then uses the
+same keys in every registry. A failed key read aborts before activation.
 The runtime update lock is unrelated and never spans the media transfer.
 
 Ownership checkpoints additionally bind the destination's incarnation to an

@@ -2542,14 +2542,15 @@ class CheckpointVersionTests(unittest.TestCase):
         spec.loader.exec_module(plan)
         token = {'provider': 'linux-file-handle', 'schema': 1, 'type': 1, 'handle': '01'}
         snapshot = {'film.webm.part': [7, 9, 1, 20, 21]}
+        family_key = 'a' * 64
         state = dict(final='/fixture/media', output='/fixture/media', final_name='film.webm',
-                     family='film', identity=[7, 8], incarnation=token, key='a' * 64,
+                     family='film', identity=[7, 8], incarnation=token, key=family_key,
                      transaction='b' * 64, binding='c' * 64, legacy_binding='d' * 64, owned={})
         roots = [Path('/fixture/first'), Path('/fixture/second')]
         state_path = Path('/fixture/plan')
         args = SimpleNamespace(state=str(state_path), registry=list(map(str, roots)), action='admit')
         name = plan.resource_record_name(state)
-        legacy_name = state['key'] + '.resume.json'
+        legacy_name = family_key + '.resume.json'
         common = dict(active=False, family='film', identity=[7, 8], owned=snapshot)
         current = dict(common, incarnation=token, binding=state['binding'], version=2)
         legacy = dict(common, binding=state['legacy_binding'], version=1)
@@ -2596,11 +2597,15 @@ class CheckpointVersionTests(unittest.TestCase):
             for version in accepted:
                 with self.subTest(key=key, version=version):
                     examine({roots[0] / key: dict(model, version=version)}, 'admit')
-        for shape, fields in (('current incarnation', {'incarnation': token}),
-                              ('different owner', {'identity': [7, 18]}),
+        with self.subTest(version=1, shape='current incarnation'):
+            examine({roots[0] / name: dict(current, version=1)}, 'ambiguous')
+        # Change one field of the accepted legacy record at a time. A wrong
+        # digest would mask a missing directory or family check.
+        for shape, fields in (('different owner', {'identity': [7, 18]}),
+                              ('current binding', {'binding': state['binding']}),
                               ('different family', {'family': 'other'})):
             with self.subTest(version=1, shape=shape):
-                examine({roots[0] / name: dict(legacy, binding=state['binding'], **fields)}, 'ambiguous')
+                examine({roots[0] / legacy_name: dict(legacy, **fields)}, 'ambiguous')
         # A digest alone cannot establish that the fields beside it agree.
         for shape, fields in (('identity', {'identity': [7, 18]}),
                               ('family', {'family': 'other'}),
@@ -2623,9 +2628,8 @@ class CheckpointVersionTests(unittest.TestCase):
         with mock.patch.dict(state):
             del state['legacy_binding']
             examine({roots[0] / legacy_name: dict(legacy, version=2, binding=state['binding'])}, 'ambiguous')
-            state['incarnation'] = None
-            state['binding'] = legacy['binding']
-            examine({roots[0] / legacy_name: legacy}, 'admit', target=legacy_name, provider=None)
+            with mock.patch.dict(state, incarnation=None, binding=legacy['binding']):
+                examine({roots[0] / legacy_name: legacy}, 'admit', target=legacy_name, provider=None)
         for kind, fields in (('active', {'active': True}), ('completed', {'completed': 'film.webm.part'})):
             with self.subTest(veto=kind):
                 examine({roots[0] / name: current, roots[1] / name: dict(current, version=3, **fields)}, kind)
@@ -3417,10 +3421,13 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stream, start_new_session=True)
             # Own the child before closing the diagnostic file. unittest runs
             # every registered cleanup even if a different actor or pipe fails.
-            self.addCleanup(process.stdout.close)
-            self.addCleanup(process.stdin.close)
+            for pipe in (process.stdout, process.stdin):
+                if pipe is not None:
+                    self.addCleanup(pipe.close)
             self.addCleanup(process.wait, timeout=5)
             self.addCleanup(self.stop_actor_group, process)
+            self.assertIsNotNone(process.stdout)
+            self.assertIsNotNone(process.stdin)
         actor = {'process': process, 'diagnostic': diagnostic, 'lines': []}
         self.actors.append(actor)
         return actor
@@ -3503,6 +3510,8 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                         due = timeout * (1.25 if case == 'late' else .75)
                     if remaining or case == 'unterminated':
                         return [True]
+                    if due is None:
+                        self.fail('missing delivery time for the barrier suffix')
                     if now + timeout < due:
                         now += timeout
                         return []
@@ -3517,6 +3526,8 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                     del remaining[:1]
                     consumed.append(result)
                     if result == b'\n' and case == 'late-read':
+                        if first_budget is None:
+                            self.fail('read before the first selector wait')
                         now += first_budget / 2
                     return result
 
@@ -3524,6 +3535,8 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                     nonlocal now
                     # One unbounded call waits for the late LF or returns an
                     # unterminated prefix on EOF, exactly like BufferedReader.
+                    if first_budget is None or due is None:
+                        self.fail('buffered read without a scheduled delivery')
                     now = first_budget * 1.25 if case == 'late-read' else due
                     return prefix + (b'' if case == 'unterminated' else b'\n')
 
@@ -3550,6 +3563,8 @@ printf '%s\0' "${RESOURCE_LOCK_ROOTS[@]}" -- "$RESOURCE_LOCK_ROOT" "${RESOURCE_R
                 selector.register.assert_called_once_with(reader, selectors.EVENT_READ)
                 if case == 'late':
                     self.assertTrue(consumed, 'late suffix was not preceded by a real prefix')
+                    if due is None:
+                        self.fail('late suffix was not scheduled')
                     self.assertLess(now, due, 'the timeout consumed the late LF')
                 if case == 'late-read':
                     self.assertEqual(consumed[-1:], [b'\n'], 'late LF was not inspected')

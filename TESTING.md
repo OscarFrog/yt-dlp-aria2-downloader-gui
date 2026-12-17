@@ -4889,7 +4889,10 @@ old records, alias convergence and refusal when handle identity is unavailable.
 A bounded real inode-reuse experiment complements the deterministic checkpoint
 oracle; failure to obtain reuse is inconclusive, not a successful witness.
 Keep the media digest fixed and vary the checkpoint's directory, family,
-incarnation and schema type independently. For current and legacy records,
+incarnation and schema type independently. For version 1, keep the accepted
+legacy filename and binding when varying directory identity or family.
+Test a current binding on its own and a version 1 record carrying the
+current incarnation separately. For current and legacy records,
 substitute JSON `true` and `1.0` for a one-byte size. Require the precise
 ambiguity refusal before any write, with valid positive controls and vetoes
 from the other registry still exercised. Reject invalid stat types at both
