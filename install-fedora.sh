@@ -7,6 +7,8 @@
 # ==============================================================================
 
 set -Eeuo pipefail
+# GnuPG primary and aggregate capabilities (s and S) are distinct tokens.
+shopt -u nocasematch
 umask 022
 
 readonly PACKAGE_NAME='yt-dlp-aria2-downloader-gui'

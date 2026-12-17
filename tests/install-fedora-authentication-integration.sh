@@ -506,8 +506,16 @@ run_project_key_validation() {
     local library_copy=$1
     local listing=$2
 
-    bash -c 'source "$1"; listing=$(<"$2"); validate_rpm_signing_certificate "$listing"' \
-        bash "${library_copy}" "${listing}"
+    local case_option=${3:-+O}
+
+    bash "${case_option}" nocasematch -c '
+        if [[ $3 == -O ]]; then
+            shopt -q nocasematch || exit 70
+        fi
+        source "$1"
+        listing=$(<"$2")
+        validate_rpm_signing_certificate "$listing"
+    ' bash "${library_copy}" "${listing}" "${case_option}"
 }
 
 # Status 65 has several causes. Drain both streams and keep the child status
@@ -1258,6 +1266,13 @@ main() {
         - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
     assert_status 0 'project RPM certificate policy accepts the pinned key' \
         run_project_key_validation "${library_copy}" "${project_key_listing}"
+
+    # Uppercase S describes the usable signing subkey, not a signing primary.
+    write_project_key_listing "${project_key_listing}" - cSC \
+        7B54065FE061E78ED2C96252E3BE996196ABEA7F \
+        - s 1F5B769CE48A08AAC0A7D9DDECC9894B41830245
+    assert_status 0 'aggregate signing capability under inherited nocasematch' \
+        run_project_key_validation "${library_copy}" "${project_key_listing}" -O
 
     write_project_key_listing "${project_key_listing}" - c \
         0000000000000000000000000000000000000000 \

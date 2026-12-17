@@ -2820,7 +2820,9 @@ The automated suite checks, among other things:
 - release-RPM verification against an isolated OscarFrog trust domain,
   with the consumer bootstrap using a private RPM 6 filesystem keyring and
   independently pinning the full primary and dedicated signing-subkey
-  fingerprints through GnuPG;
+  fingerprints through GnuPG. With Bash `nocasematch` initially enabled,
+  accept the aggregate signing capability `S` in `cSC`. Continue rejecting
+  a primary with its own lowercase signing capability `s`;
 - a package-CI negative test that imports a different ephemeral signer into
   the host RPM database, signs the unsigned PR RPM with that key, and proves
   the production bootstrap still rejects it before merge. Require both the
