@@ -8741,7 +8741,8 @@ while True:
 TEMP_DIR=$2
 OUTPUT_LOCK_ROOT=$2
 REUSE_CURRENT_SESSION=false
-shift 2
+source "$3/private-process-signals.sh" || exit 66
+shift 3
 trap cleanup EXIT
 trap 'request_shutdown HUP 129' HUP
 trap 'request_shutdown INT 130' INT
@@ -8754,7 +8755,7 @@ exit "$DOWNLOAD_STATUS"
                 for name in ('ready', 'handled'):
                     (self.root / name).unlink(missing_ok=True)
                 p = subprocess.Popen(['bash', str(supervised), str(engine_source), str(self.root),
-                                      sys.executable, str(producer)], stdout=subprocess.PIPE,
+                                      str(PROJECT), sys.executable, str(producer)], stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, start_new_session=True)
                 try:
                     deadline = time.monotonic() + 5

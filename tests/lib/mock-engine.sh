@@ -2588,6 +2588,8 @@ root.mkdir(mode=0o700)
 program = r'''
 fixture_root=$1
 fixture_case=$2
+# The source-only engine skips the normal signal library initialization.
+source "$3/private-process-signals.sh" || exit 66
 PRIVATE_ARIA2_HELPER=$3/private-aria2-plan.py
 ARTE_TRACKS_HELPER=fixture-tracks
 ARTE_MEDIA_HELPER=fixture-media
@@ -2764,7 +2766,12 @@ for name, status in cases.items():
             deadline = time.monotonic() + 5
             while not (case / 'reaped').exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert (case / 'reaped').read_bytes() == b'reaped\n', 'native child did not reach the post-reap signal barrier'
+            marker = case / 'reaped'
+            if not marker.exists():
+                outcome = process.poll()
+                reason = 'timed out' if outcome is None else f'exited with status {outcome}'
+                raise AssertionError(f'native child {reason} before the post-reap signal barrier')
+            assert marker.read_bytes() == b'reaped\n', 'malformed native post-reap signal barrier'
             process.terminate()
             stdout, stderr = process.communicate(timeout=10)
             result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)

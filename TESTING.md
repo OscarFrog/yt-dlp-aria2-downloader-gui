@@ -3094,6 +3094,10 @@ The automated suite checks, among other things:
   reply, the remux diagnostic and status 65 before the existing MKV can
   cause status 13. The complete reply must still reach the collision.
   Verify preserved media, private metadata removal and no publication.
+  Load the real signal library in the source-only recovery and diagnostic
+  fixtures. A vanished process must allow both inventories to finish.
+  Distinguish an early exit from a timeout before the post-reap marker,
+  without logging the captured streams.
 - a private media handoff requiring the ordered selector, a separate summary
   and exactly six NUL-terminated arguments. Reject the old subtitle embedding
   vector, a changed selector or a substituted flag without emitting a prefix;
