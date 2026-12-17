@@ -3157,7 +3157,13 @@ The automated suite checks, among other things:
   must return 13 without publishing or claiming verification. Also inject
   TERM during that failed lookup and during the late collision diagnostic.
   Require 143 and preservation under the unverified and retained names,
-  respectively;
+  respectively. Check the original collision inode and its contents too.
+  Interrupt the completed native HLS transfer before returning to the caller.
+  Refuse an invalid record before remux, lose the record or fail the first
+  source lookup and interrupt that lookup with and without remux. Replace
+  the final name just after linking, with and without TERM, then separately
+  between remux and validation. Require the exact status, injection marker,
+  preserved source and substitute inodes, and no validation of a replacement;
 - hermetic real-tool direct HTTP, AAC/M4A, Opus/WebM, combined-source audio,
   attached-cover audio, HLS and DASH transfers using generated media and loopback HTTP servers, with
   transparent shims proving that real aria2c is used for direct transfers and

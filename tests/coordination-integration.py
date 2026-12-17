@@ -2010,7 +2010,10 @@ run_supervised_command() {
         }
     else
         printf 'owned scratch' >scratch
-        printf 'occupied' >clip.mkv
+        if [[ $mode != published-* ]]; then
+            printf 'occupied' >clip.mkv
+            ln -- clip.mkv ../occupied
+        fi
         if [[ $mode == collision ]]; then
             error() {
                 [[ $1 == 'the final MKV appeared during publication;'* ]] || exit 85
@@ -2028,6 +2031,51 @@ mv() {
         kill -TERM "$BASHPID"
     fi
 }
+if [[ $mode == record-invalid || $mode == transfer-term ]]; then
+    MODE=video
+    OUTPUT_DIR=$PWD
+    YOUTUBE_HLS_FIREFOX=true
+    PRIVATE_TRANSPORT=native
+    YTDLP_BIN=yt-dlp
+    YT_DLP_OPTIONS=()
+    read_native_output_template() { printf -v "$1" '%s' "$PWD/clip.mp4"; }
+    run_supervised_ytdlp() {
+        DOWNLOAD_STATUS=0
+        printf '%s' "$mode" >../injected
+        if [[ $mode == transfer-term ]]; then
+            DOWNLOAD_WAITED_STATUS=0
+            kill -TERM "$BASHPID"
+            exit 87
+        fi
+        printf '%s\0\n' "$PWD/clip.mp4" >../record
+    }
+    remove_owned_url_batch() { return 0; }
+    execute_selected_transport
+    finalize_download
+    exit 90
+elif [[ $mode == record-missing ]]; then
+    PATH_RECORD_FD_PATH=../missing
+    printf '%s' "$mode" >../injected
+elif [[ $mode == source-lookup* || $mode == ordinary-term ]]; then
+    stat() {
+        if [[ ${!#} == "$PWD/clip.mp4" && ! -e ../injected ]]; then
+            printf '%s' "$mode" >../injected || exit 98
+            if [[ $mode == *-term ]]; then kill -TERM "$$" || exit 99; fi
+            return 1
+        fi
+        command stat "$@"
+    }
+    if [[ $mode == ordinary-term ]]; then validate_and_publish_result; exit 90; fi
+elif [[ $mode == published-* && $mode != published-late ]]; then
+    ln() {
+        command ln "$@" || return 1
+        if [[ $1 == -LT && $4 == "$PWD/clip.mkv" ]]; then
+            command mv -T -- ../substitute "$4" || exit 98
+            printf '%s' "$mode" >../injected || exit 99
+            if [[ $mode == published-term ]]; then kill -TERM "$BASHPID"; fi
+        fi
+    }
+fi
 if [[ $mode == alloc-* ]]; then
     neighbor=$3
     if [[ $mode == alloc-case ]]; then shopt -s nocasematch; fi
@@ -2059,12 +2107,24 @@ if [[ $mode == source || $mode == pair ]]; then
           fi' DEBUG
 fi
 remux_hls_result
+if [[ $mode == published-late ]]; then
+    [[ clip.mkv -ef ../anchor ]] || exit 98
+    command mv -T -- ../substitute clip.mkv || exit 99
+    printf '%s' "$mode" >../injected
+    MODE=video
+    validate_final_media_file() { exit 89; }
+    validate_and_publish_result
+fi
 exit 91
 '''
         allocations = ('alloc-short', 'alloc-parent', 'alloc-no-lf', 'alloc-nul', 'alloc-error',
                        'alloc-data', 'alloc-mode', 'alloc-link', 'alloc-symlink', 'alloc-term',
                        'alloc-seven', 'alloc-two-lf', 'alloc-case')
-        for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision', *allocations):
+        early = ('record-missing', 'record-invalid', 'source-lookup', 'source-lookup-term',
+                 'ordinary-term', 'transfer-term')
+        published = ('published-change', 'published-term', 'published-late')
+        for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision',
+                     *early, *published, *allocations):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as name, ExitStack() as held:
                 root = Path(name)
                 work = root / 'media'
@@ -2075,6 +2135,10 @@ exit 91
                 original = source.lstat()
                 (root / 'record').write_text(f'{source}\n', encoding='utf-8')
                 neighbor = work / '.yt-dlp-remux.Abc123XY.mkv'
+                if mode in published:
+                    substitute = root / 'substitute'
+                    substitute.write_bytes(b'other media')
+                    substitute_stat = substitute.lstat()
                 if mode in allocations:
                     if mode == 'alloc-short':
                         neighbor = neighbor.with_suffix('')
@@ -2102,13 +2166,27 @@ exit 91
                 )
                 self.assertEqual((root / 'injected').read_bytes(), mode.encode('ascii'), result.stderr)
                 allocation_failure = mode in allocations and mode != 'alloc-term'
-                self.assertEqual(result.returncode, 13 if mode == 'unverified' or allocation_failure else 143,
-                                 result.stderr)
+                refused = mode in ('unverified', 'record-missing', 'source-lookup', 'published-change')
+                expected = {'record-invalid': 1, 'published-late': 73}.get(
+                    mode, 13 if refused or allocation_failure else 143)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if mode == 'record-invalid':
+                    self.assertIn(b'yt-dlp did not report a valid final media path', result.stderr)
+                if mode == 'published-late':
+                    self.assertIn(b'the remuxed media changed before validation.', result.stderr)
+                if mode == 'source-lookup':
+                    self.assertIn(b'the repaired HLS source is missing or unsafe.', result.stderr)
+                if mode == 'record-missing':
+                    self.assertIn(b'unable to read the repaired HLS file path.', result.stderr)
+                if mode == 'published-change':
+                    self.assertIn(b'the final MKV identity changed during publication.', result.stderr)
                 self.assertNotIn(b'unbound variable', result.stderr)
                 self.assertNotIn(b'workspace cleanup was incomplete', result.stderr)
                 self.assertTrue(os.path.samestat(original, source.lstat()))
                 self.assertEqual(source.read_bytes(), b'repaired')
-                self.assertEqual((root / 'record').read_bytes(), os.fsencode(source) + b'\n')
+                recorded = work / 'clip.mkv' if mode == 'published-late' else source
+                suffix = b'\0\n' if mode == 'record-invalid' else b'\n'
+                self.assertEqual((root / 'record').read_bytes(), os.fsencode(recorded) + suffix)
                 if mode in allocations:
                     self.assertEqual(result.stdout, b'')
                     diagnostic = b'Error: unable to create the temporary MKV file.\n'
@@ -2121,6 +2199,10 @@ exit 91
                     self.assertEqual((work / 'scratch').read_bytes(), b'preserve the workspace')
                     self.assertFalse(os.path.lexists(work / 'clip.mkv'))
                     continue
+                if mode in early:
+                    self.assertFalse(os.path.lexists(root / 'anchor'))
+                    self.assertFalse(os.path.lexists(work / 'clip.mkv'))
+                    continue
                 if mode == 'source':
                     self.assertFalse((root / 'anchor').exists())
                     continue
@@ -2130,8 +2212,19 @@ exit 91
                     self.assertNotIn(b'verified remuxed MKV', result.stderr)
                     self.assertFalse(os.path.lexists(work / 'clip.mkv'))
                     pattern = '.yt-dlp-remux.*.mkv'
+                elif mode in published:
+                    final = work / 'clip.mkv'
+                    self.assertTrue(os.path.samestat(substitute_stat, final.lstat()))
+                    self.assertEqual(final.read_bytes(), b'other media')
+                    self.assertEqual((work / 'scratch').read_bytes(), b'owned scratch')
+                    if mode == 'published-late':
+                        self.assertEqual((root / 'anchor').read_bytes(), b'remux')
+                        continue
+                    pattern = '.yt-dlp-retained-remux.*.mkv'
                 else:
                     self.assertFalse(os.path.lexists(work / 'scratch'))
+                    self.assertTrue(os.path.samestat((root / 'occupied').lstat(), (work / 'clip.mkv').lstat()))
+                    self.assertEqual((work / 'clip.mkv').read_bytes(), b'occupied')
                     pattern = '.yt-dlp-retained-remux.*.mkv'
                 files = list(work.glob(pattern))
                 self.assertEqual(len(files), 1, result.stderr)

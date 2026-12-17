@@ -1134,6 +1134,11 @@ in [the Linux proc documentation](https://docs.kernel.org/filesystems/proc.html)
 An ambiguous component stage, path record, HLS temporary or repaired source
 also prevents recursive cleanup of its parent workspace. These preservation
 decisions survive finalization even after a component clears its path variables.
+While a completed HLS source or a new MKV name is awaiting identification,
+the EXIT handler leaves the local media workspace intact. After a collision,
+a positively identified regular file can be kept alongside the repaired
+source and verified remux while unrelated scratch files are removed. A
+workspace remux must still match its recorded name and inode at validation.
 
 Native yt-dlp `.ytdl` state currently contains fragment position/count and opaque
 extra state; HLS WebVTT may add timing/deduplication state. aria2 HTTP control

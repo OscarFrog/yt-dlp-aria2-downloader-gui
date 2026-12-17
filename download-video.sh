@@ -50,6 +50,7 @@ HLS_REMUX_TMP_IDENTITY=''
 HLS_REMUX_FD=''
 HLS_REMUX_FD_PATH=''
 HLS_REMUX_PUBLICATION_PENDING=false
+MEDIA_WORKSPACE_HANDOFF_PENDING=false
 HLS_SOURCE_TO_CLEAN=''
 HLS_SOURCE_TO_CLEAN_IDENTITY=''
 YTDLP_BATCH_FILE_TMP=''
@@ -66,6 +67,7 @@ ARTE_SUBTITLE_REFERENCE=''
 ARTE_COMPONENT_RECORDS=''
 ARTE_MEDIA_VALIDATION_PENDING=false
 ARTE_AV_TRANSFER_ACTIVE=false
+HLS_TRANSFER_ACTIVE=false
 PRIVATE_ARIA2_METADATA=''
 PRIVATE_ARIA2_METADATA_IDENTITY=''
 PRIVATE_ARIA2_METADATA_FD=''
@@ -174,6 +176,8 @@ cleanup() {
     if [[ -n ${MEDIA_WORKSPACE} && ${ARTE_AV_TRANSFER_ACTIVE} == true &&
         ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
         ARTE_MEDIA_VALIDATION_PENDING=true
+    elif [[ ${HLS_TRANSFER_ACTIVE} == true && ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
+        MEDIA_WORKSPACE_HANDOFF_PENDING=true
     fi
     if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
         if ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" resource-state --action save \
@@ -272,7 +276,7 @@ cleanup() {
             "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
             'These files are not a validated final result and will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
-        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
+        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true && ${MEDIA_WORKSPACE_HANDOFF_PENDING} != true ]]; then
         local -a retained_options=()
         local keep_index
         for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
@@ -4619,6 +4623,9 @@ execute_selected_transport() {
             # transfer's completion witness, including the startup signal gap.
             DOWNLOAD_WAITED_STATUS=''
             ARTE_AV_TRANSFER_ACTIVE=true
+        elif [[ ${YOUTUBE_HLS_FIREFOX} == true && -n ${MEDIA_WORKSPACE} ]]; then
+            DOWNLOAD_WAITED_STATUS=''
+            HLS_TRANSFER_ACTIVE=true
         fi
         run_supervised_ytdlp \
             "${YTDLP_BIN}" \
@@ -4630,6 +4637,14 @@ execute_selected_transport() {
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # Native download or direct replay may still consume this private URL.
         return 0
+    fi
+    # A completed HLS source needs protection before URL cleanup and path
+    # normalization, while its precise name and identity are still unknown.
+    if [[ ${HLS_TRANSFER_ACTIVE} == true ]]; then
+        if ((DOWNLOAD_STATUS == 0)) || [[ ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
+            MEDIA_WORKSPACE_HANDOFF_PENDING=true
+        fi
+        HLS_TRANSFER_ACTIVE=false
     fi
     if [[ ${ARTE_ENABLED} == true ]] && ((DOWNLOAD_STATUS == 0)); then
         # Completed native sources are evidence for every later validation.
@@ -4871,8 +4886,18 @@ publish_hls_remux_result() {
     # after the last check cannot become the published media inode. Filesystems
     # without hard links retain the compatible no-clobber rename path only
     # after the safe directory chain and source identity are revalidated.
+    # A final name can appear before ln or mv returns. Keep the workspace
+    # until that name is accounted for, independently of temporary cleanup.
+    MEDIA_WORKSPACE_HANDOFF_PENDING=true
     if ! ln -LT -- "${HLS_REMUX_FD_PATH}" "${final_path}"; then
         if [[ -e ${final_path} || -L ${final_path} ]]; then
+            # A known collision can be spared while removing unrelated scratch.
+            # shellcheck disable=SC2310 # An uncertain entry keeps the whole workspace.
+            if [[ -n ${MEDIA_WORKSPACE} ]] \
+                && get_path_identity MEDIA_RETAINED_IDENTITY "${final_path}" regular-file; then
+                MEDIA_RETAINED_PATH=${final_path}
+                MEDIA_WORKSPACE_HANDOFF_PENDING=false
+            fi
             emit_machine_postprocess error FFmpegVideoRemuxer
             error "the final MKV appeared during publication; refusing to overwrite it: ${final_path}"
             preserve_verified_hls_remux
@@ -4901,6 +4926,11 @@ publish_hls_remux_result() {
         error 'the final MKV identity changed during publication.'
         preserve_verified_hls_remux
         exit 13
+    fi
+    if [[ -n ${MEDIA_WORKSPACE} ]]; then
+        MEDIA_RETAINED_PATH=${final_path}
+        MEDIA_RETAINED_IDENTITY=${opened_remux_identity}
+        MEDIA_WORKSPACE_HANDOFF_PENDING=false
     fi
     # The final name now anchors the verified inode. Remove only an unchanged
     # temporary name; an injected replacement remains external state.
@@ -5006,6 +5036,9 @@ remux_hls_result() {
     local -a remux_options=(-map 0 -dn -ignore_unknown -c copy)
     local -a reference_options=()
 
+    # Until both fields are registered, EXIT cannot distinguish the repaired
+    # source from disposable workspace files, even on a signal during stat.
+    MEDIA_WORKSPACE_HANDOFF_PENDING=true
     hls_source_path=$(<"${PATH_RECORD_FD_PATH}") || {
         error 'unable to read the repaired HLS file path.'
         exit 13
@@ -5036,6 +5069,7 @@ remux_hls_result() {
         begin_signal_registration
         MEDIA_RETAINED_PATHS+=("${hls_source_path}")
         MEDIA_RETAINED_IDENTITIES+=("${hls_source_identity}")
+        MEDIA_WORKSPACE_HANDOFF_PENDING=false
         finish_signal_registration
     fi
     if [[ ${ARTE_ENABLED} == true ]]; then
@@ -5059,6 +5093,7 @@ remux_hls_result() {
     fi
 
     if [[ -e ${hls_final_path} || -L ${hls_final_path} ]]; then
+        MEDIA_WORKSPACE_CLEANUP_SAFE=false
         error "the final MKV already exists; refusing to overwrite it: ${hls_final_path}"
         exit 13
     fi
@@ -5210,12 +5245,23 @@ validate_and_publish_result() {
     fi
 
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
-        MEDIA_RETAINED_PATH=${final_media_path}
+        MEDIA_WORKSPACE_HANDOFF_PENDING=true
+        # A remux already bound its final name. Validation must not adopt a
+        # replacement between that publication and reading the path record.
         # shellcheck disable=SC2310 # Retain only the validated path's original inode.
-        if ! get_path_identity MEDIA_RETAINED_IDENTITY "${final_media_path}" regular-file; then
+        if ! get_path_identity current_source_identity "${final_media_path}" regular-file; then
             error 'the final local media identity is unavailable.'
             exit 73
         fi
+        if [[ -n ${MEDIA_RETAINED_PATH} ]] \
+            && { ! test "${MEDIA_RETAINED_PATH}" = "${final_media_path}" \
+                || [[ ${MEDIA_RETAINED_IDENTITY} != "${current_source_identity}" ]]; }; then
+            error 'the remuxed media changed before validation.'
+            exit 73
+        fi
+        MEDIA_RETAINED_PATH=${final_media_path}
+        MEDIA_RETAINED_IDENTITY=${current_source_identity}
+        MEDIA_WORKSPACE_HANDOFF_PENDING=false
     else
         # shellcheck disable=SC2310 # Preserve validation's reason when the file is absent.
         if ! get_path_identity current_source_identity "${final_media_path}" regular-file; then
