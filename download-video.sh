@@ -1299,6 +1299,7 @@ process_threads_are_quiescent() {
             fi
             IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
+            [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
         done
@@ -1340,7 +1341,9 @@ download_group_has_live_member() {
             process_fields=()
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
+            [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
             [[ ${process_fields[3]} == "${session_id}" ]] || continue
+            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             # shellcheck disable=SC2310 # Any live task or uncertain read vetoes cleanup.
             process_threads_are_quiescent "${process_stat[0]%% *}" "${process_fields[19]}" || return 0
@@ -1587,6 +1590,7 @@ signal_download_session_members() {
         IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || continue
         ((${#fields[@]} > 19)) || continue
         [[ ${fields[3]} == "${session_id}" ]] || continue
+        [[ ${fields[19]} =~ ^[0123456789]+$ ]] || continue
         process_pid=${stat_record[0]%% *}
         # shellcheck disable=SC2310 # A zombie main thread can still own running tasks.
         if [[ ${fields[0]} == Z || ${fields[0]} == X ]] \
@@ -2007,6 +2011,7 @@ run_supervised_command() {
                         fi
                         IFS=" " read -r -a fields <<<"${task_stat[0]##*) }" || return 1
                         ((${#fields[@]} > 19)) || return 1
+                        [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
                         [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
                         tasks+="${task_path}:${fields[19]} "
                     done
@@ -2048,12 +2053,14 @@ run_supervised_command() {
                         fi
                         process_fields=()
                         if ! IFS=" " read -r -a process_fields <<<"${process_stat[0]##*) }" \
-                            || ((${#process_fields[@]} <= 19)); then
+                            || ((${#process_fields[@]} <= 19)) \
+                            || [[ ! ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
                             group_member_alive=true
                             break
                         fi
                         [[ ${process_fields[3]} == "$$" ]] || continue
-                        if [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
+                        if [[ ! ${process_fields[19]} =~ ^[0123456789]+$ ]] \
+                            || [[ ${process_fields[0]} != Z && ${process_fields[0]} != X ]]; then
                             group_member_alive=true
                             break
                         fi

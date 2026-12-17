@@ -1015,6 +1015,7 @@ process_threads_are_quiescent() {
             fi
             IFS=' ' read -r -a fields <<<"${task_stat[0]##*) }" || return 1
             ((${#fields[@]} > 19)) || return 1
+            [[ ${fields[19]} =~ ^[0123456789]+$ ]] || return 1
             [[ ${fields[0]} == Z || ${fields[0]} == X ]] || return 1
             tasks+="${task_path}:${fields[19]} "
         done
@@ -1055,7 +1056,9 @@ worker_group_has_live_member() {
             fi
             IFS=' ' read -r -a process_fields <<<"${process_stat[0]##*) }" || return 0
             ((${#process_fields[@]} > 19)) || return 0
+            [[ ${process_fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]] || return 0
             [[ ${process_fields[3]} == "${WORKER_PGID}" ]] || continue
+            [[ ${process_fields[19]} =~ ^[0123456789]+$ ]] || return 0
             [[ ${process_fields[0]} == Z || ${process_fields[0]} == X ]] || return 0
             # shellcheck disable=SC2310 # A zombie main thread can have living siblings.
             process_threads_are_quiescent "${process_dir##*/}" "${process_fields[19]}" || return 0
@@ -1447,7 +1450,9 @@ signal_worker_consumers_kill() {
             [[ ! -d ${process_dir} ]] || consumers_alive=true
             continue
         fi
-        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" || ((${#fields[@]} < 20)); then
+        if ! IFS=' ' read -r -a fields <<<"${process_stat[0]##*) }" \
+            || ((${#fields[@]} < 20)) \
+            || [[ ! ${fields[3]} =~ ^(0|[123456789][0123456789]*)$ ]]; then
             consumers_alive=true
         elif [[ ${fields[3]} == "${WORKER_PGID}" ]]; then
             # A terminal thread-group leader can still share open files

@@ -5005,16 +5005,26 @@ write_member() {
 write_member 12345
 signal_download_session_members TERM 900010
 signal_download_session_members KILL 900010
-# Replace the start ticks between discovery and the second stat read.
+# Reject a stable malformed generation before testing a change between reads.
 read() {
     builtin read "$@" || exit 96
     if [[ $# == 3 && $3 == fields && ${fields[3]-} == 900010 ]]; then
+        if [[ ${fields[19]} == 1_7 ]]; then
+            printf 'invalid ticks %s\n' "$signal_name"
+            return 0
+        fi
+        [[ ${fields[19]} == 12345 ]] || exit 97
         printf 'changed\n'
         write_member 12346
     fi
 }
+write_member 1_7
 signal_download_session_members TERM 900010
-''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\nchanged\n'),
+signal_download_session_members KILL 900010
+write_member 12345
+signal_download_session_members TERM 900010
+''', 'alive\ndirect\nfault\nfault\nsend 900004 12345 900010 TERM\nforce 900004 12345 900010\n'
+                 'invalid ticks TERM\ninvalid ticks KILL\nchanged\n'),
             ('download-video-gui.sh', direct + ('worker_pid_is_current', 'wait_for_worker_exit',
                                                 'gui_child_is_running', 'signal_gui_children',
                                                 'gui_children_are_running', 'reap_gui_children', 'stop_gui_children'),
@@ -5817,10 +5827,16 @@ fi
 token=fixture
 [[ $scenario != unmarked ]] || token=other
 printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
-if [[ $scenario == veto ]]; then
-    # A live consumer without a token cannot be signaled but still bars leader retirement.
+if [[ $scenario == veto || $scenario == *_sid ]]; then
+    # A live unmarked consumer bars retirement unless its SID excludes membership.
     mkdir 900002
-    { printf '900002 (user) S 1 900002 900001'; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
+    case $scenario in
+        veto) fixture_sid=900001 ;;
+        veto_bad_sid) fixture_sid=1_7 ;;
+        veto_padded_sid) fixture_sid=0900001 ;;
+        retired_zero_sid) fixture_sid=0 ;;
+    esac
+    { printf '900002 (user) S 1 900002 %s' "$fixture_sid"; printf ' 0%.0s' {1..15}; printf ' 67890\n'; } >900002/stat
 elif [[ $scenario == veto_short ]]; then
     mkdir 900002
     printf '900002 (user) S 1 900002 90000\n' >900002/stat
@@ -5854,7 +5870,10 @@ read() {
         printf 'wrapper split failed\n'
         return 1
     elif [[ ${*: -1} == fields && ${FUNCNAME[1]} == signal_worker_consumers_kill ]]; then
-        if [[ $scenario == veto_short ]]; then
+        if [[ $scenario == *_sid ]]; then
+            [[ ${fields[0]} == S && ${fields[19]} == 67890 ]] || exit 92
+            printf 'consumer SID %s\n' "${fields[3]}"
+        elif [[ $scenario == veto_short ]]; then
             [[ ${#fields[@]} == 4 && ${fields[3]} == 90000 ]] || exit 89
             printf 'short veto\n'
         elif [[ $scenario == veto_thread || $scenario == retired ]]; then
@@ -5869,7 +5888,7 @@ mapfile() {
         [[ ${process_stat[0]} == *$' 12345\n' ]] || exit 91
         process_stat[0]=${process_stat[0]%12345*}$'67890\n'
         printf 'wrapper generation changed\n'
-    elif [[ ${*: -1} == process_stat && $scenario != unmarked && $scenario != veto* && $scenario != retired ]] && ((++reads == 2)); then
+    elif [[ ${*: -1} == process_stat && $scenario != unmarked && $scenario != veto* && $scenario != retired* ]] && ((++reads == 2)); then
         printf 'observed %s\n' "$scenario"
         case $scenario in
             short) printf '900001 (short) S 1 515152 515151\n' >900001/stat ;;
@@ -5899,7 +5918,8 @@ exit 143
             if action == 'TERM':
                 scenarios.append('subgroup')
             elif role == 'leader':
-                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'retired'))
+                scenarios.extend(('veto', 'veto_short', 'veto_thread', 'retired',
+                                  'veto_bad_sid', 'veto_padded_sid', 'retired_zero_sid'))
             elif role == 'wrapper':
                 scenarios = ['stable', 'multiline', 'wrapper', 'wrapper_replaced']
             for scenario in scenarios:
@@ -5917,6 +5937,12 @@ exit 143
                         observed = 'partial session\n'
                     elif scenario == 'veto_short':
                         observed = 'short veto\n'
+                    elif scenario == 'veto_bad_sid':
+                        observed = 'consumer SID 1_7\n'
+                    elif scenario == 'veto_padded_sid':
+                        observed = 'consumer SID 0900001\n'
+                    elif scenario == 'retired_zero_sid':
+                        observed = 'consumer SID 0\ntoken read\n'
                     elif scenario in ('veto_thread', 'retired'):
                         observed = 'consumer checked\n' + ('token read\n' if scenario == 'retired' else '')
                     elif scenario != 'unmarked':
@@ -5924,7 +5950,7 @@ exit 143
                         if scenario in ('recheck', 'subgroup'):
                             observed += 'split failed\n'
                     # A token-only group leader still needs an unambiguous name.
-                    deliver = scenario in ('stable', 'multiline', 'retired') or (
+                    deliver = scenario in ('stable', 'multiline', 'retired', 'retired_zero_sid') or (
                         scenario == 'renamed' and role == 'member')
                     delivery = call if deliver else ''
                     self.assertEqual(result.stdout, f'{observed}{delivery}completed\n')
@@ -5952,17 +5978,21 @@ mkdir -p "$FIXTURE_ROOT/900000001"
 fixture_session=515151
 [[ $2 != sentinel ]] || fixture_session=$$
 write_state() {
+    local row
     mkdir -p "$FIXTURE_ROOT/$1/task/$1"
-    printf '%s (%s) %s 0 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345\n' \
-        "$1" "${3-fixture}" "$2" "${4-$fixture_session}" "${4-$fixture_session}" >"$FIXTURE_ROOT/$1/stat"
-    cp "$FIXTURE_ROOT/$1/stat" "$FIXTURE_ROOT/$1/task/$1/stat"
+    printf -v row '%s (%s) %s 0 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0' \
+        "$1" "${3-fixture}" "$2" "${4-$fixture_session}" "${4-$fixture_session}"
+    # Keep both observations and the final leader read stable. Only the
+    # targeted generation field can veto these otherwise identical scans.
+    printf '%s %s\n' "$row" "${5-12345}" >"$FIXTURE_ROOT/$1/stat"
+    printf '%s %s\n' "$row" "${6-12345}" >"$FIXTURE_ROOT/$1/task/$1/stat"
 }
 write_state "$$" S
 write_state 900000001 S
 # An unrelated session with a valid multiline comm cannot supply the veto.
 scenario=$3
 task_reads=0
-if [[ $scenario == foreign ]]; then
+if [[ $scenario == foreign* ]]; then
     write_state 900000003 S $'other)\nname' 900000003
 fi
 mapfile() {
@@ -5975,7 +6005,11 @@ mapfile() {
         fi
         comm=fixture
         [[ $scenario != zombie ]] || comm=$'a) Z\nthread'
-        write_state 900000001 Z "$comm"
+        case $scenario in
+            member-ticks) write_state 900000001 Z "$comm" "$fixture_session" 1_7 ;;
+            task-ticks) write_state 900000001 Z "$comm" "$fixture_session" 12345 1_7 ;;
+            *) write_state 900000001 Z "$comm" ;;
+        esac
         printf '%s' "$scenario" >"$FIXTURE_ROOT/changed"
     fi
     builtin mapfile "$@" || return 1
@@ -5991,6 +6025,33 @@ read() {
     if [[ ${*: -1} == fields ]]; then
         # A single zombie task is read twice, then the leader is revalidated.
         ((task_reads += 1))
+        if [[ $scenario == task-ticks && $task_reads == 1 ]]; then
+            [[ ${fields[19]} == 1_7 ]] || exit 82
+            printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+        fi
+    elif [[ ${*: -1} == process_fields &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]]; then
+        case $scenario in
+            member-ticks | bad-sid | padded-sid | double-zero-sid)
+                [[ ${process_fields[3]} == "$fixture_session" && ${process_fields[0]} == Z ]] || exit 83
+                case $scenario in
+                    member-ticks) [[ ${process_fields[19]} == 1_7 ]] || exit 84 ;;
+                    bad-sid) process_fields[3]=1_7 ;;
+                    padded-sid) process_fields[3]=0$fixture_session ;;
+                    double-zero-sid) process_fields[3]=00 ;;
+                esac
+                printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
+                ;;
+        esac
+    elif [[ ${*: -1} == process_fields &&
+        ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000003/stat" ]]; then
+        [[ ${process_fields[3]} == 900000003 && ${process_fields[19]} == 12345 ]] || exit 85
+        case $scenario in
+            foreign-zero) process_fields[3]=0 ;;
+            foreign-ticks) process_fields[19]=1_7 ;;
+            foreign-zero-ticks) process_fields[3]=0; process_fields[19]=1_7 ;;
+        esac
+        printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
     fi
     if [[ $scenario == split && ! -e $FIXTURE_ROOT/injected && ${*: -1} == process_fields &&
         ${process_path:-${process_dir:-}/stat} == "$FIXTURE_ROOT/900000001/stat" ]] ||
@@ -6022,8 +6083,10 @@ printf '%s\n' "$status"
         }
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
-            faults = ('split', 'task-split', 'leader-split', 'short')
-            for scenario in ('fork', 'one-pass', 'foreign', 'zombie', 'empty-ifs', *faults):
+            faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
+                      'bad-sid', 'padded-sid', 'double-zero-sid')
+            foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
+            for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults):
                 with self.subTest(target=label, scenario=scenario):
                     code = probe if scenario != 'one-pass' else probe.replace(
                         'for observation in 1 2; do', 'for observation in 1; do', 1)
@@ -6042,7 +6105,7 @@ printf '%s\n' "$status"
                         capture_output=True, text=True, timeout=5)
                     self.assertEqual(completed.stderr, '')
                     self.assertEqual((directory / 'changed').read_bytes(), scenario.encode('ascii'))
-                    if scenario in faults:
+                    if scenario in faults or scenario in foreign:
                         self.assertEqual((directory / 'injected').read_bytes(), scenario.encode('ascii'))
                     veto = scenario == 'fork' or scenario in faults
                     wanted_status = 64 if label == 'sentinel' and veto else 0
