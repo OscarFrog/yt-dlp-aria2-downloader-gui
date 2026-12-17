@@ -77,6 +77,8 @@ run_root() {
 }
 
 root_stage_path_is_safe() {
+    # Match the allocator's ASCII alphabet regardless of the caller's locale.
+    local LC_ALL=C
     local stage_path=${1:-}
 
     [[ ${stage_path} =~ ^/tmp/yt-dlp-aria2-downloader-(application|rpmfusion)\.[[:alnum:]]{8}$ ]]

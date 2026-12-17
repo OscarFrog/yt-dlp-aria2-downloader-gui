@@ -2866,6 +2866,9 @@ The automated suite checks, among other things:
   and a failed system application key import (74). Check the isolated signature
   verification, exact operation order, failure marker, stage-specific warnings,
   original status and staging cleanup without changing any system package;
+- check both root staging prefixes under `C` and `C.UTF-8`. Accept mixed
+  ASCII letters and digits, reject an accented suffix with status 1 and
+  check the caller's character width again after each pair of probes;
 - RPM Fusion staging tests that emit an unowned directory on an allocator
   failure or return success without a name. Require the exact injection,
   diagnostic and status 70, no acquisition and an intact unrelated file.

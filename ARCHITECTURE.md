@@ -1927,7 +1927,9 @@ application key import runs immediately before the signed DNF transaction,
 after media dependencies. An installation failure reports possible persistent
 changes according to the stages attempted, preserving the original status.
 Shared keys, repositories and packages have no exclusive installer ownership.
-Only private staging belongs to the cleanup path. RPM Fusion cleanup reports
+Only private staging belongs to the cleanup path. The root staging name
+check requires the allocator's eight ASCII letters or digits under any
+caller locale. RPM Fusion cleanup reports
 each failed removal and preserves the first transaction error. A cleanup
 failure alone returns 70.
 

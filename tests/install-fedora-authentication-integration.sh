@@ -603,6 +603,26 @@ import subprocess
 import sys
 
 library, mock_bin, root = map(Path, sys.argv[1:])
+stage_names = r'''
+source "$1"
+letter=é
+[[ ${#letter} == "$2" ]] || exit 80
+for slot in application rpmfusion; do
+    prefix="/tmp/yt-dlp-aria2-downloader-${slot}."
+    root_stage_path_is_safe "${prefix}aB3dE6gH" || exit 81
+    status=0
+    root_stage_path_is_safe "${prefix}aB3dE6g${letter}" || status=$?
+    [[ ${status} == 1 ]] || exit 82
+    [[ ${#letter} == "$2" ]] || exit 83
+done
+'''
+for locale_name, length in (('C', '2'), ('C.UTF-8', '1')):
+    probe = subprocess.run(['bash', '-c', stage_names, 'bash', str(library), length],
+                           env=dict(os.environ, LC_ALL=locale_name), capture_output=True,
+                           timeout=10, check=False)
+    if probe.returncode or probe.stdout or probe.stderr:
+        raise RuntimeError(('staging suffix', locale_name, probe.returncode, probe.stderr))
+
 body = r'''
 source "$1"
 case_root=$2
