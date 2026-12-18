@@ -452,6 +452,7 @@ assert_no_historical_comment_labels() {
 
 assert_repository_skill_files_are_valid() {
     local skill_root="${SCRIPT_DIR}/.agents/skills"
+    local inventory_pid='' read_status=0 producer_status=0
     local skill_dir=''
     local skill_file=''
     local relative_path=''
@@ -470,12 +471,24 @@ assert_repository_skill_files_are_valid() {
         return 65
     fi
 
-    # Skill validation is order-independent, and mapfile consumes the complete
-    # process substitution before the entries are inspected.
-    # shellcheck disable=SC2312
+    # mapfile can succeed on a partial stream. Collect the producer even on
+    # read failure and require its final empty record after the last path.
+    # shellcheck disable=SC2312 # The wait below checks this producer separately.
     mapfile -d '' -t skill_dirs < <(
-        find "${skill_root}" -mindepth 1 -maxdepth 1 -print0
-    )
+        find "${skill_root}" -mindepth 1 -maxdepth 1 -print0 && printf '\0'
+    ) || read_status=$?
+    inventory_pid=$!
+    wait "${inventory_pid}" || producer_status=$?
+    if ((read_status != 0 || producer_status != 0)); then
+        printf 'FAIL: skill inventory failed (mapfile status %d, producer status %d).\n' \
+            "${read_status}" "${producer_status}" >&2
+        return 65
+    fi
+    if ((${#skill_dirs[@]} == 0)) || [[ -n ${skill_dirs[-1]} ]]; then
+        printf 'FAIL: incomplete skill inventory.\n' >&2
+        return 65
+    fi
+    unset 'skill_dirs[-1]'
     if ((${#skill_dirs[@]} == 0)); then
         printf 'FAIL: repository skill inventory is empty.\n' >&2
         return 65
@@ -1223,6 +1236,7 @@ source = (project / "test-static.sh").read_text(encoding="utf-8")
 functions = {}
 for name in (
     "assert_forbidden_source_name_absent",
+    "assert_repository_skill_files_are_valid",
     "cleanup_static_test",
     "assert_repository_file_inventory_is_canonical",
     "assert_standard_python_header",
@@ -1462,6 +1476,24 @@ with tempfile.TemporaryDirectory(prefix="static-harness-") as temporary:
         if message not in result.stderr:
             raise AssertionError(f"source scan accepted or misattributed {fault}")
     print("Source scan: clean and matched files, failed reads and incomplete inventories distinguished.")
+
+    skill = root / ".agents/skills/fixture"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: fixture\ndescription: Check enumeration\n---\nBody\n")
+    validator = "assert_repository_skill_files_are_valid"
+    validate(root, validator, 0)
+    partial = 'find() { printf "%s\\0" "$1/fixture"; return 8; }\n'
+    failed_reader = 'mapfile() { builtin mapfile "$@" || exit 81; return 7; }\n'
+    for overrides, message in (
+        ({"find": partial}, "mapfile status 0, producer status 8"),
+        ({"find": 'find() { printf "%s" "$1/fixture"; }\n'}, "incomplete skill inventory"),
+        ({"find": "find() { return 0; }\n"}, "skill inventory is empty"),
+        ({"mapfile": failed_reader}, "mapfile status 7, producer status 0"),
+        ({"mapfile": failed_reader, "find": partial}, "mapfile status 7, producer status 8"),
+    ):
+        result = validate(root, validator, 65, overrides=overrides)
+        if message not in result.stderr:
+            raise AssertionError(f"skill enumeration did not report {message!r}")
 
     validate_static_dispatch(root)
     validate_application_dispatch(root)

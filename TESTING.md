@@ -1790,6 +1790,9 @@ sourced-shell inventories, so syntax, headers, formatting, ShellCheck and
 unchanged caller-state checks apply in Git checkouts and Git-free archives.
 The static harness runs the actual entrypoint with unrelated families inert
 to reject a missing module, definition, load or call, and a duplicated call.
+Skill discovery checks both the reader and the producer before inspecting
+any entry. The harness injects a failed producer after one valid path, a
+missing terminator, an empty inventory and a failed reader.
 Existing standalone/source-only replay and security negative controls remain
 separate. This organization adds no task, process supervisor or runtime package
 dependency.
