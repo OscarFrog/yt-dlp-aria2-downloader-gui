@@ -4131,6 +4131,78 @@ if [[ $2 == cancel ]]; then
 fi
 exit 7
 '''
+        # Refuse each checklist output in turn. Keep the actual selector,
+        # dialog capture, worker supervision and EXIT cleanup. The handoff
+        # stays outside the session so its removal cannot hide publication.
+        tracks = r'''
+source ./gui-functions.sh
+TEMP_DIR=$1 fault=$2 SCRIPT_DIR=$3 RUNTIME_TMPDIR=$PWD
+source "$SCRIPT_DIR/private-process-signals.sh"
+ARTE_CATALOG_FILE=$TEMP_DIR/catalogue.json ARTE_SELECTION_FILE=$TEMP_DIR.handoff
+LOG_FILE=$TEMP_DIR/live.log PGID_FILE=$TEMP_DIR/pgid WORKER_IDENTITY_TOKEN=$TEMP_DIR/identity
+exec 3>&1
+block_output() {
+    local path=$1 kind
+    case $path in
+        "$TEMP_DIR"/.track-choice.*) kind=choice ;;
+        "$TEMP_DIR/arte-rows") kind=rows ;;
+        *) exit 80 ;;
+    esac
+    if [[ $fault != initial ]]; then
+        [[ -f $path && ! -L $path ]] && command mv -- "$path" "$TEMP_DIR/previous" || exit 81
+    fi
+    mkdir -- "$path" || exit 82
+    printf 'blocked %s\n' "$kind" >&3
+}
+mv() {
+    local stage=initial
+    [[ ! -f $4 ]] || stage=refresh
+    command mv "$@" || return 83
+    if [[ $4 == "$TEMP_DIR/arte-selection-confirmation.json" ]]; then
+        printf '%s\n' "$stage" >&3
+        if [[ $fault == "$stage" ]]; then block_output "$TEMP_DIR/arte-rows"; fi
+    fi
+}
+exec_zenity() {
+    local stage answer
+    if [[ $1 == --error && $3 == '--text=Unable to '* ]]; then
+        printf 'error\n' >&3
+        return 0
+    fi
+    [[ $1 == --list && $2 == --checklist ]] || exit 84
+    case $4 in
+        '--text=Audio tracks:'*) stage=audio answer=ja ;;
+        '--text=Subtitles:'*) stage=subtitles answer=fr ;;
+        *) exit 85 ;;
+    esac
+    printf '%s\n' "$answer"
+    printf '%s\n' "$stage" >&3
+    case $fault in
+        "$stage-choice") block_output "$choice_file" ;;
+        "$stage-rows") block_output "$TEMP_DIR/arte-rows" ;;
+    esac
+}
+retain_sanitized_log() {
+    [[ -z $WORKER_PID && -z $WORKER_PGID && $WAITED_WORKER_STATUS == 143 ]] || exit 86
+    printf 'reaped\n' >&3
+}
+# The worker also exits on loss of its parent if a regression prevents EXIT.
+mkfifo -m 600 "$TEMP_DIR/ready"
+exec {gate}<>"$TEMP_DIR/ready"
+COMMAND=(python3 -I -B -c 'import os, select, sys
+parent = os.pidfd_open(int(sys.argv[1]))
+os.write(int(sys.argv[2]), b"ready\n")
+select.select([parent], [], [], 10)' "$BASHPID" "$gate")
+wait_for_arte_catalogue() {
+    local event
+    IFS= read -r -t 5 -u "$gate" event && [[ $event == ready ]] || exit 87
+    exec {gate}>&-
+}
+trap cleanup EXIT
+start_download_worker
+select_arte_tracks
+exit 88
+'''
         worker = b'Warning: worker shutdown could not be confirmed.\n'
         preserved = b'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.\n'
         with ExitStack() as stack:
@@ -4150,6 +4222,35 @@ exit 7
             )
             self.assertEqual((failure.returncode, failure.stdout), (73, b'log-open\nTERM\n'))
             self.assertNotIn(session, self.root.iterdir())
+            catalogue = {
+                'version': 1, 'policy': 'ordinary-tracks-v2', 'id': 'a' * 64,
+                'audio': [dict(id='ja', language='ja', label='Japanese', role='main', original=True)],
+                'subtitles': [dict(id='fr', language='fr', label='French', role='full', forced=False)],
+            }
+            for fault, events in (
+                ('initial', b'initial\n'),
+                ('audio-choice', b'initial\naudio\n'),
+                ('audio-rows', b'initial\naudio\n'),
+                ('refresh', b'initial\naudio\nrefresh\n'),
+                ('subtitles-choice', b'initial\naudio\nrefresh\nsubtitles\n'),
+                ('subtitles-rows', b'initial\naudio\nrefresh\nsubtitles\n'),
+            ):
+                with self.subTest(fault=fault):
+                    session = self.root / fault
+                    session.mkdir(mode=0o700)
+                    (session / 'url.txt').write_bytes(b'private fixture\n')
+                    path = session / 'catalogue.json'
+                    path.touch(mode=0o600)
+                    path.write_text(json.dumps(catalogue), encoding='utf-8')
+                    result = subprocess.run(
+                        ['bash', '-c', tracks, 'track-open', session, fault, PROJECT],
+                        cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=writer, timeout=15, check=False,
+                    )
+                    blocked = b'blocked choice\n' if fault.endswith('-choice') else b'blocked rows\n'
+                    self.assertEqual((result.returncode, result.stdout), (73, events + blocked + b'error\nreaped\n'))
+                    self.assertFalse(os.path.lexists(session.with_suffix('.handoff')))
+                    self.assertNotIn(session, self.root.iterdir())
             for mode, status, events, warnings in (
                 ('stopped', 7, b'TERM\nsnapshot\n', b'Warning: unable to create a private diagnostic snapshot.\n'),
                 ('active', 7, b'TERM\nworker\ngui\n',

@@ -1426,8 +1426,11 @@ Only a valid second Continue publishes the selection to the waiting engine.
 The selector's refusal (65) is distinct from failure to open its private
 log or to move the draft into place (73). An open failure prevents the
 selector from running. The shell opens the log in a child so a broken
-diagnostic pipe cannot terminate the GUI during that open. A failed move
-never releases a previous choice.
+diagnostic pipe cannot terminate the GUI during that open. The same
+isolation applies to both checklist writes and all four reply opens.
+Storage failure at those boundaries returns 73. A refused or incomplete
+reply remains a validation error (65). A failed move never releases a
+previous choice.
 The version 2 JSON selection records automatic versus explicit intent,
 catalogue identity, selected IDs and defaults; final GUI subtitle choices are
 always explicit custom or none. A new URL starts a new selection. Reliable track-local

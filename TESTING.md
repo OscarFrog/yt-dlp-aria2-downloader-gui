@@ -3124,7 +3124,10 @@ The automated suite checks, among other things:
   notification and status 130. Check event order and normal warnings separately.
   An unconfirmed shutdown cannot establish signal delivery or child survival.
   With no reader on stderr and a failed selection log open, require
-  the error dialog, status 73 and private URL cleanup without selector or move;
+  the error dialog, status 73 and private URL cleanup without selector or move.
+  Refuse each checklist write and each catalogue reply open separately
+  under the same broken stderr. Check the reached dialogs and output,
+  status 73, actual worker collection (143), no handoff and session removal;
 - in that GUI case, fail the private diagnostic unlink after a successful
   append, both input read failures, missing, malformed or excessive
   snapshot sizes and a failed trim. Check the log is intact on refusal.

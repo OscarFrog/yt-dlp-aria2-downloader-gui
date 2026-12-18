@@ -3549,7 +3549,7 @@ read_arte_gui_result() {
     local -a records=()
     local count
 
-    mapfile -d '' -t -n 263 records <"$2" || return 1
+    mapfile -d '' -t -n 263 records 2>/dev/null <"$2" || return 1
     count=$((${#records[@]} - 1))
     ((count >= 2 && count <= 261)) || return 1
     [[ ${records[count]} == $'\xff' ]] || return 1
@@ -3559,6 +3559,34 @@ read_arte_gui_result() {
         *) return 2 ;;
     esac
     output=("${records[@]:0:count}")
+}
+
+# Keep a failed open or write out of the parent shell. A broken stderr
+# must not turn a storage error into SIGPIPE before worker retirement.
+save_arte_checklist() {
+    local path=$1 answer=$2
+
+    if ! (printf '%s' "${answer}" >"${path}") 2>/dev/null; then
+        show_error 'Unable to save the private checklist response.'
+        exit 73
+    fi
+}
+
+load_arte_gui_result() {
+    local reply_file=$1 status=0
+    shift
+
+    # The helper validates the catalogue and emits either rows or a choice.
+    # Preserve the distinction between its refusal and the shell open.
+    # shellcheck disable=SC2310
+    ({ arte_gui_catalogue "$@" || exit 65; } >"${reply_file}") 2>/dev/null || status=$?
+    if ((status == 65)); then
+        return 1
+    elif ((status != 0)); then
+        show_error 'Unable to prepare the private track response.'
+        exit 73
+    fi
+    read_arte_gui_result "$1" "${reply_file}"
 }
 
 require_arte_dialog_success() {
@@ -3635,9 +3663,8 @@ select_arte_tracks() {
     # recalculates subtitles once, before their first display; the final choice
     # is explicit and is never replaced by another automatic recommendation.
     update_arte_choice "${state}" "${draft}" auto auto '' ''
-    # shellcheck disable=SC2310 # One Python command validates the private state.
-    if ! arte_gui_catalogue rows "${state}" >"${rows_file}" \
-        || ! read_arte_gui_result rows "${rows_file}"; then
+    # shellcheck disable=SC2310 # The loader checks both emission and parsing.
+    if ! load_arte_gui_result "${rows_file}" rows "${state}"; then
         show_error 'The track catalogue is invalid. Analyze the programme again.'
         exit 65
     fi
@@ -3665,18 +3692,16 @@ select_arte_tracks() {
         show_error 'Select at least one audio track.'
         exit 65
     fi
-    printf '%s' "${selected_audio}" >"${choice_file}"
+    save_arte_checklist "${choice_file}" "${selected_audio}"
     # shellcheck disable=SC2310 # Reject malformed/duplicate IDs before shell splitting.
-    if ! arte_gui_catalogue choice "${state}" audio "${choice_file}" >"${rows_file}" \
-        || ! read_arte_gui_result choice "${rows_file}"; then
+    if ! load_arte_gui_result "${rows_file}" choice "${state}" audio "${choice_file}"; then
         show_error 'Choose available audio tracks without duplicate entries.'
         exit 65
     fi
     selected_audio=${choice[1]}
     update_arte_choice "${state}" "${draft}" custom auto "${selected_audio}" '' "${default_audio}"
     # shellcheck disable=SC2310 # The helper alone computes language/default policy.
-    if ! arte_gui_catalogue rows "${state}" >"${rows_file}" \
-        || ! read_arte_gui_result rows "${rows_file}"; then
+    if ! load_arte_gui_result "${rows_file}" rows "${state}"; then
         show_error 'The track selection is invalid. Analyze the programme again.'
         exit 65
     fi
@@ -3719,10 +3744,9 @@ select_arte_tracks() {
             --separator='|' --ok-label='Continue' --cancel-label='Cancel' \
             --width=820 --height=520 "${subtitle_rows[@]}"
         require_arte_dialog_success
-        printf '%s' "${selected_subtitles}" >"${choice_file}"
+        save_arte_checklist "${choice_file}" "${selected_subtitles}"
         # shellcheck disable=SC2310 # Validate every ID before interpreting No subtitles.
-        if ! arte_gui_catalogue choice "${state}" subtitles "${choice_file}" >"${rows_file}" \
-            || ! read_arte_gui_result choice "${rows_file}"; then
+        if ! load_arte_gui_result "${rows_file}" choice "${state}" subtitles "${choice_file}"; then
             show_error 'Choose available subtitle tracks without duplicate entries.'
             exit 65
         fi
