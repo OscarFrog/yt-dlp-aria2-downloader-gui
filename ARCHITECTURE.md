@@ -702,8 +702,14 @@ membership is revalidated and the signal is delivered through that descriptor.
 Observed live members or unreadable/malformed process state veto return. The
 helper requires two complete inventories with unchanged private-session member
 identities and no live member before reaping its direct child and returning.
-This catches a fork after the first enumeration. It is not a daemon or production
-subreaper.
+This catches a fork after the first enumeration. The supervisor is not a
+daemon or production subreaper.
+
+If the final `waitpid` fails while the child is still owned, one consuming
+`waitid(WEXITED)` can recover its exit or signal status. ECHILD ends that
+ownership immediately. A missing status is a supervision failure (69),
+subject to the existing precedence of cancellation, mask failure and expiry.
+No signal or new session lookup follows a collection failure.
 
 Monotonic TERM/KILL deadlines govern timed commands. Duplicate ordinary graceful
 signals retain the first requested status and do not shorten the initial grace

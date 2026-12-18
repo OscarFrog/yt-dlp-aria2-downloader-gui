@@ -4486,9 +4486,10 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         fields = ['S', '12', '42000', '42000'] + ['0'] * 15 + ['777']
         term, kill = signal.SIGTERM, signal.SIGKILL
         # A pinned, terminated leader has a live descendant at the deadline.
-        # Final quiescence and the leader's wait status are identical in all cases.
+        # All cases reach final quiescence. Expiry still wins if the status is lost.
         for case, retries, outcomes, closes, expected in (
                 ('within grace', [], [], [], 124),
+                ('lost status', [], [], [], 124),
                 ('no inventory', [OSError(errno.EIO, 'inventory')], [], [], 124),
                 ('gone', [[member]], [ProcessLookupError()], [None], 124),
                 ('sent', [[member]], [None], [None], 137),
@@ -4529,7 +4530,14 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 events = mock.Mock()
                 events.attach_mock(alive, 'alive')
                 events.attach_mock(reap, 'reap')
-                result = module.supervise(['unused-command'], 1, 1)
+                if case == 'lost status':
+                    reap.side_effect = ChildProcessError(errno.ECHILD, 'private child detail')
+                with redirect_stderr(io.StringIO()) as errors:
+                    result = module.supervise(['unused-command'], 1, 1)
+                if case == 'lost status':
+                    self.assertIn(f'cause=OSError errno={errno.ECHILD}', errors.getvalue())
+                else:
+                    self.assertEqual(errors.getvalue(), '')
                 observation = mock.call(os.P_PID, 42000, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 self.assertEqual(observe.call_args_list, [observation] * len(wait))
                 self.assertEqual(events.mock_calls, [mock.call.alive(42000)] * (len(scans) + 1)
@@ -4539,6 +4547,59 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 self.assertEqual(send.call_args_list, [mock.call(901, term), *[mock.call(fd, kill) for fd in handles[1:]]])
                 self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in handles])
                 self.assertEqual(result, expected)
+
+    def test_final_collection_respects_child_identity_and_cancellation(self):
+        module = self.supervisor_module()
+        pid = 42000
+        exited = SimpleNamespace(si_pid=pid, si_code=os.CLD_EXITED, si_status=37)
+        killed = SimpleNamespace(si_pid=pid, si_code=os.CLD_KILLED, si_status=signal.SIGKILL)
+        dumped = SimpleNamespace(si_pid=pid, si_code=os.CLD_DUMPED, si_status=signal.SIGABRT)
+        other = SimpleNamespace(si_pid=pid + 1, si_code=os.CLD_EXITED, si_status=0)
+        for case, recovery, expected in (
+                ('exit', exited, 37), ('signal', killed, 137), ('dumped', dumped, 134),
+                ('wrong child', other, 69),
+                ('missing', None, 69), ('secondary', PermissionError(errno.EACCES, 'secondary'), 69),
+                ('cancel', exited, 143), ('cancel missing', None, 143)):
+            handlers = {}
+            missing = recovery is None
+
+            def refuse(number, options):
+                self.assertEqual((number, options), (pid, 0))
+                if case.startswith('cancel'):
+                    handlers[signal.SIGTERM](signal.SIGTERM, None)
+                    handlers[signal.SIGINT](signal.SIGINT, None)
+                if missing:
+                    raise ChildProcessError(errno.ECHILD, 'private child detail')
+                raise OSError(errno.EIO, 'private wait detail')
+
+            with (self.subTest(case=case), mock.patch.object(module, 'check_capabilities'),
+                  mock.patch.object(signal, 'signal', side_effect=handlers.__setitem__),
+                  mock.patch.object(signal, 'pthread_sigmask', return_value=set()),
+                  mock.patch.object(os, 'fork', return_value=pid),
+                  mock.patch.object(module, 'session_alive', return_value=False) as active,
+                  mock.patch.object(os, 'waitid', side_effect=[object(), recovery]) as observe,
+                  mock.patch.object(os, 'waitpid', side_effect=refuse) as collect,
+                  mock.patch.object(module, 'signal_session') as send,
+                  redirect_stderr(io.StringIO()) as errors):
+                events = mock.Mock()
+                events.attach_mock(observe, 'waitid')
+                events.attach_mock(active, 'active')
+                events.attach_mock(collect, 'waitpid')
+                result = module.supervise(['unused-command'], 10, 1)
+                calls = [mock.call.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT),
+                         mock.call.active(pid), mock.call.waitpid(pid, 0)]
+                if not missing:
+                    calls.append(mock.call.waitid(os.P_PID, pid, os.WEXITED))
+                self.assertEqual(events.mock_calls, calls)
+                send.assert_not_called()
+                self.assertEqual(result, expected)
+                diagnostic = errors.getvalue()
+                if missing or expected == 69:
+                    self.assertIn(f'cause=OSError errno={errno.ECHILD if missing else errno.EIO}', diagnostic)
+                    self.assertNotIn('private', diagnostic)
+                    self.assertNotIn('secondary', diagnostic)
+                else:
+                    self.assertEqual(diagnostic, '')
 
     def test_capability_refusal_precedes_consumer_launch(self):
         module = self.supervisor_module()

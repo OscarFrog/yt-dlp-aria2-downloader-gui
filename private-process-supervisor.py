@@ -247,6 +247,30 @@ def report_capability_error(error: Exception) -> None:
         return
 
 
+def collect_exit_status(pid: int) -> int:
+    """Reap the quiescent session leader. A missing child has no status."""
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        # No owned child remains. Never try another lookup after ECHILD.
+        raise
+    except OSError as primary:
+        # The earlier WNOWAIT observations did not consume this child.
+        # Try one consuming wait for this PID only, never another signal.
+        try:
+            event = os.waitid(os.P_PID, pid, os.WEXITED)
+        except (AttributeError, OSError):
+            raise primary from None
+        if event is not None and event.si_pid == pid:
+            if event.si_code == os.CLD_EXITED:
+                return event.si_status
+            if event.si_code in (os.CLD_KILLED, os.CLD_DUMPED):
+                return 128 + event.si_status
+        raise
+    result = os.waitstatus_to_exitcode(status)
+    return result if result >= 0 else 128 - result
+
+
 def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float) -> int:
     try:
         check_capabilities()
@@ -350,7 +374,12 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
             except (OSError, ValueError, IndexError):
                 alive = True
         if not alive:
-            _, status = os.waitpid(pid, 0)
+            try:
+                result = collect_exit_status(pid)
+            except OSError as error:
+                if mask_failure is None:
+                    report_capability_error(error)
+                result = 69
             if requested:
                 return 128 + requested
             if mask_failure is not None:
@@ -358,8 +387,7 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                 return 69
             if timed_out:
                 return 137 if kill_sent else 124
-            result = os.waitstatus_to_exitcode(status)
-            return result if result >= 0 else 128 - result
+            return result
         now = time.monotonic()
         delivery = None
         skip_leader = False
