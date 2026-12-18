@@ -362,7 +362,10 @@ La configuration personnelle et les plugins yt-dlp sont désactivés.
   isolées supprime les partiels ; la demande suivante recommence à zéro.
 - Une destination réseau peut nécessiter un **espace disque local privé**, capable
   de contenir les pistes et les médias assemblés/remuxés, en plus de l'espace de
-  destination. Un stockage non pris en charge est refusé. Si la copie échoue ou
+  destination. Un stockage non pris en charge est refusé. Si le transfert final
+  réussit mais que le moteur ne peut pas identifier le fichier, consultez
+  l'espace de travail indiqué dans le journal. Son contenu reste à valider
+  et ne sera pas publié automatiquement. Si la copie échoue ou
   reste incertaine, inspectez la source conservée signalée et la destination avant
   de réessayer. Ne supprimez pas les temporaires ou verrous incertains.
   Si le partage crée le lien physique final mais ne parvient pas à supprimer le lien

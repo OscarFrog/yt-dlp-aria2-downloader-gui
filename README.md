@@ -344,6 +344,9 @@ and plugins are disabled.
   sessions discard partial state after confirmed shutdown; the next run starts afresh.
 - Network shares may need a private **local disk workspace**, with space for streams
   and merged/remuxed media as well as destination space. Unsupported storage is refused.
+  If the final transfer succeeds but the engine cannot identify the file, check
+  the workspace reported in the log. Its contents are unvalidated and will
+  not be published automatically.
   If copying fails or its outcome is uncertain, inspect the reported retained source
   and destination before retrying. Do not remove uncertain temporary files or locks.
   If a share creates the final hard link but fails to remove the temporary link,

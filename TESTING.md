@@ -3041,6 +3041,9 @@ The automated suite checks, among other things:
   to the real commit helper after it moves a component. Require the signal
   marker, `PUB_INTERRUPTED`, rollback, metadata cleanup and engine status
   129, 130 or 143 respectively. Refuse any attempt to run replay.
+  After a successful commit, interrupt the simulated yt-dlp replay at
+  startup and after success. Both must return 143 and remove the private
+  metadata. Only the latter may retain and report the local media.
   Occupy both build names in turn, then replace each after the real
   builder returns and before registration. With modes 0600 and 0640
   require no transfer, no chmod and no removal of the replacement.
@@ -3293,7 +3296,10 @@ The automated suite checks, among other things:
   TERM during that failed lookup and during the late collision diagnostic.
   Require 143 and preservation under the unverified and retained names,
   respectively. Check the original collision inode and its contents too.
-  Interrupt the completed native HLS transfer before returning to the caller.
+  Interrupt both ordinary and HLS native transfers after simulated success
+  but before returning to the caller. Reject a NUL in either path record.
+  Require retention in each case and cleanup on interruption at ordinary
+  startup with a stale successful planning status.
   Refuse an invalid record before remux, lose the record or fail the first
   source lookup and interrupt that lookup with and without remux. Replace
   the final name just after linking, with and without TERM, then separately

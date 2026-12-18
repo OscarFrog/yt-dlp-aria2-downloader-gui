@@ -2702,22 +2702,32 @@ mv() {
         kill -TERM "$BASHPID"
     fi
 }
-if [[ $mode == record-invalid || $mode == transfer-term ]]; then
+if [[ $mode == *record-invalid || $mode == *transfer-term || $mode == ordinary-start ]]; then
     MODE=video
     OUTPUT_DIR=$PWD
     YOUTUBE_HLS_FIREFOX=true
+    if [[ $mode == ordinary-* ]]; then YOUTUBE_HLS_FIREFOX=false; fi
     PRIVATE_TRANSPORT=native
     YTDLP_BIN=yt-dlp
-    YT_DLP_OPTIONS=()
+    YT_DLP_OPTIONS=(--format 'video selection')
+    DOWNLOAD_WAITED_STATUS=0 # Earlier metadata success does not belong to this transfer.
     read_native_output_template() { printf -v "$1" '%s' "$PWD/clip.mp4"; }
     run_supervised_ytdlp() {
-        DOWNLOAD_STATUS=0
+        [[ $# == 7 && $1 == yt-dlp && $2 == --format && $3 == 'video selection' &&
+           $4 == --output && $5 == "$PWD/clip.mp4" && $6 == --load-info-json &&
+           $7 == "$PRIVATE_ARIA2_METADATA/transfer-plan.json" ]] || exit 85
         printf '%s' "$mode" >../injected
-        if [[ $mode == transfer-term ]]; then
-            DOWNLOAD_WAITED_STATUS=0
+        if [[ $mode == ordinary-start ]]; then
+            kill -TERM "$BASHPID"
+            exit 86
+        fi
+        DOWNLOAD_WAITED_STATUS=0
+        if [[ $mode == *transfer-term ]]; then
+            DOWNLOAD_STATUS=125 # The caller has not copied the child's status yet.
             kill -TERM "$BASHPID"
             exit 87
         fi
+        DOWNLOAD_STATUS=0
         printf '%s\0\n' "$PWD/clip.mp4" >../record
     }
     remove_owned_url_batch() { return 0; }
@@ -2792,7 +2802,8 @@ exit 91
                        'alloc-data', 'alloc-mode', 'alloc-link', 'alloc-symlink', 'alloc-term',
                        'alloc-seven', 'alloc-two-lf', 'alloc-case')
         early = ('record-missing', 'record-invalid', 'source-lookup', 'source-lookup-term',
-                 'ordinary-term', 'transfer-term')
+                 'ordinary-term', 'transfer-term', 'ordinary-record-invalid',
+                 'ordinary-transfer-term', 'ordinary-start')
         published = ('published-change', 'published-term', 'published-late')
         for mode in ('source', 'moved', 'pair', 'unverified', 'lookup-term', 'collision',
                      *early, *published, *allocations):
@@ -2838,10 +2849,14 @@ exit 91
                 self.assertEqual((root / 'injected').read_bytes(), mode.encode('ascii'), result.stderr)
                 allocation_failure = mode in allocations and mode != 'alloc-term'
                 refused = mode in ('unverified', 'record-missing', 'source-lookup', 'published-change')
-                expected = {'record-invalid': 1, 'published-late': 73}.get(
-                    mode, 13 if refused or allocation_failure else 143)
+                invalid_record = mode in ('record-invalid', 'ordinary-record-invalid')
+                expected = 13 if refused or allocation_failure else 143
+                if invalid_record:
+                    expected = 1
+                elif mode == 'published-late':
+                    expected = 73
                 self.assertEqual(result.returncode, expected, result.stderr)
-                if mode == 'record-invalid':
+                if invalid_record:
                     self.assertIn(b'yt-dlp did not report a valid final media path', result.stderr)
                 if mode == 'published-late':
                     self.assertIn(b'the remuxed media changed before validation.', result.stderr)
@@ -2853,10 +2868,17 @@ exit 91
                     self.assertIn(b'the final MKV identity changed during publication.', result.stderr)
                 self.assertNotIn(b'unbound variable', result.stderr)
                 self.assertNotIn(b'workspace cleanup was incomplete', result.stderr)
+                if mode == 'ordinary-start':
+                    self.assertFalse(os.path.lexists(work), result.stderr)
+                    self.assertNotIn(b'preserving local media', result.stderr)
+                    continue
+                if invalid_record or mode in ('transfer-term', 'ordinary-transfer-term'):
+                    self.assertIn(b'preserving local media for inspection: ' + os.fsencode(work), result.stderr)
+                self.assertTrue(source.is_file(), result.stderr)
                 self.assertTrue(os.path.samestat(original, source.lstat()))
                 self.assertEqual(source.read_bytes(), b'repaired')
                 recorded = work / 'clip.mkv' if mode == 'published-late' else source
-                suffix = b'\0\n' if mode == 'record-invalid' else b'\n'
+                suffix = b'\0\n' if invalid_record else b'\n'
                 self.assertEqual((root / 'record').read_bytes(), os.fsencode(recorded) + suffix)
                 if mode in allocations:
                     self.assertEqual(result.stdout, b'')
@@ -3422,6 +3444,11 @@ PRIVATE_TRANSPORT=direct
 MODE=audio
 MACHINE_PROGRESS=false
 ARIA2_DIRECT_OPTIONS=()
+if [[ $PHASE == replay-* ]]; then
+    trap 'request_shutdown TERM 143' TERM
+    MEDIA_WORKSPACE=$OUTPUT_DIR
+    get_path_identity MEDIA_WORKSPACE_IDENTITY "$OUTPUT_DIR" directory || exit 80
+fi
 printf '%s\n' "$FIXTURE_PLAN" >"$PRIVATE_ARIA2_PLAN"
 exec 3>&1
 replace() {
@@ -3452,10 +3479,11 @@ python3() {
 run_supervised_command() {
     [[ $1 == bash && $5 == aria2c &&
        $6 == "--input-file=$PRIVATE_ARIA2_INPUT" ]] || exit 83
-    if [[ $PHASE == commit ]]; then
+    if [[ $PHASE == commit || $PHASE == replay-* ]]; then
         printf 'component' >"$PRIVATE_ARIA2_STAGING/item-000.download" || exit 87
         printf '%s\n' "$PRIVATE_ARIA2_METADATA" >&3
         DOWNLOAD_STATUS=0
+        DOWNLOAD_WAITED_STATUS=0
         return
     fi
     [[ $PHASE == transfer ]] || exit 83
@@ -3464,12 +3492,24 @@ run_supervised_command() {
 }
 YTDLP_BIN=fixture
 YT_DLP_OPTIONS=()
-run_supervised_ytdlp() { exit 88; }
+run_supervised_ytdlp() {
+    [[ $PHASE == replay-* && $# == 3 && $1 == fixture && $2 == --load-info-json &&
+       $3 == "$PRIVATE_ARIA2_METADATA/transfer-plan.json" && -f $OUTPUT_DIR/audio.m4a ]] || exit 88
+    if [[ $PHASE == replay-done ]]; then
+        printf 'final' >"$OUTPUT_DIR/audio.m4a" || exit 89
+        DOWNLOAD_WAITED_STATUS=0
+        DOWNLOAD_STATUS=125 # Distinguish the reaped worker from its caller.
+    fi
+    printf '%s\n' "$PHASE" >&2
+    kill -TERM "$BASHPID"
+    exit 90
+}
 execute_selected_transport
 finalize_download
 exit 85
 '''
         cases = [('transfer', 'aria2.input', status) for status in (0, 29, 143)]
+        cases.extend((phase, 'audio.m4a', 143) for phase in ('replay-start', 'replay-done'))
         cases.extend(('commit', 'manifest.json', int(sig)) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
         cases.extend((phase, 'aria2.input', 0) for phase in ('short', 'output'))
         cases.extend((phase, name, 0) for phase in ('collision', 'registration', 'registration-private')
@@ -3495,6 +3535,19 @@ exit 85
                                             env=env, capture_output=True, timeout=12)
                     self.assertEqual(len(result.stdout.splitlines()), 1, result.stderr)
                     path = Path(os.fsdecode(result.stdout.splitlines()[0]))
+                    if phase.startswith('replay-'):
+                        self.assertEqual(result.returncode, status, result.stderr)
+                        self.assertIn(phase.encode(), result.stderr.splitlines())
+                        self.assertEqual(path.parent, root / 'runtime')
+                        self.assertFalse(os.path.lexists(path))
+                        if phase == 'replay-done':
+                            self.assertIn(b'preserving local media for inspection: ' + os.fsencode(root / 'output'),
+                                          result.stderr)
+                            self.assertEqual((root / 'output' / name).read_bytes(), b'final')
+                        else:
+                            self.assertNotIn(b'preserving local media', result.stderr)
+                            self.assertFalse(os.path.lexists(root / 'output'), result.stderr)
+                        continue
                     if phase == 'commit':
                         self.assertEqual(path.parent, root / 'runtime')
                         self.assertEqual(result.stderr.count(f'HELPER_SIGNAL={status}\n'.encode()), 1)

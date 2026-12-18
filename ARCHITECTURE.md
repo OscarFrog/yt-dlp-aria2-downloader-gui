@@ -1253,8 +1253,13 @@ in [the Linux proc documentation](https://docs.kernel.org/filesystems/proc.html)
 An ambiguous component stage, path record, HLS temporary or repaired source
 also prevents recursive cleanup of its parent workspace. These preservation
 decisions survive finalization even after a component clears its path variables.
-While a completed HLS source or a new MKV name is awaiting identification,
-the EXIT handler leaves the local media workspace intact. After a collision,
+The final native transfer and the yt-dlp replay after aria2 both clear the
+previous wait status before launch. A successful worker reap protects the
+local media workspace even if a signal arrives before the caller returns.
+Until validation or remux binds the file name and inode, EXIT reports and
+preserves the workspace without claiming a valid result. This also covers
+an unreadable path record or a new MKV awaiting identification. An earlier
+planning or aria2 success alone cannot protect partial files. After a collision,
 a positively identified regular file can be kept alongside the repaired
 source and verified remux while unrelated scratch files are removed. A
 workspace remux must still match its recorded name and inode at validation.

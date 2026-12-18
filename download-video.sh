@@ -67,7 +67,7 @@ ARTE_SUBTITLE_REFERENCE=''
 ARTE_COMPONENT_RECORDS=''
 ARTE_MEDIA_VALIDATION_PENDING=false
 ARTE_AV_TRANSFER_ACTIVE=false
-HLS_TRANSFER_ACTIVE=false
+SINGLE_MEDIA_TRANSFER_ACTIVE=false
 PRIVATE_ARIA2_METADATA=''
 PRIVATE_ARIA2_METADATA_IDENTITY=''
 PRIVATE_ARIA2_METADATA_FD=''
@@ -173,13 +173,12 @@ cleanup() {
             exit "${status}"
         fi
     fi
-    # The native child may have been reaped just before a signal interrupted
-    # the caller's retention handoff. Its observed success belongs only to the
-    # armed AV transfer; planning/subtitle statuses cannot grant preservation.
+    # A signal can interrupt the handoff immediately after the final worker
+    # was reaped. Only that worker's observed success can protect its output.
     if [[ -n ${MEDIA_WORKSPACE} && ${ARTE_AV_TRANSFER_ACTIVE} == true &&
         ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
         ARTE_MEDIA_VALIDATION_PENDING=true
-    elif [[ ${HLS_TRANSFER_ACTIVE} == true && ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
+    elif [[ ${SINGLE_MEDIA_TRANSFER_ACTIVE} == true && ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
         MEDIA_WORKSPACE_HANDOFF_PENDING=true
     fi
     if [[ ${RESOURCE_STATE_ACTIVE} == true ]]; then
@@ -274,12 +273,13 @@ cleanup() {
             engine_stderr "Warning: preserving ambiguous active private aria2 staging directory: ${PRIVATE_ARIA2_STAGING##*/}"
         fi
     fi
-    if [[ -n ${MEDIA_WORKSPACE} && ${ARTE_MEDIA_VALIDATION_PENDING} == true ]]; then
+    if [[ -n ${MEDIA_WORKSPACE} && (${ARTE_MEDIA_VALIDATION_PENDING} == true ||
+        ${MEDIA_WORKSPACE_HANDOFF_PENDING} == true) ]]; then
         engine_stderr \
             "Warning: Media validation or publication did not finish; preserving local media for inspection: ${MEDIA_WORKSPACE}" \
             'These files are not a validated final result and will not be resumed or published automatically.'
     elif [[ -n ${MEDIA_WORKSPACE} && ${active_media_staging_safe} == true &&
-        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true && ${MEDIA_WORKSPACE_HANDOFF_PENDING} != true ]]; then
+        ${MEDIA_WORKSPACE_CLEANUP_SAFE} == true ]]; then
         local -a retained_options=()
         local keep_index
         for keep_index in "${!MEDIA_RETAINED_PATHS[@]}"; do
@@ -4523,6 +4523,22 @@ configure_download_reporting() {
     fi
 }
 
+# Only the final native transfer or post-aria2 replay produces a result.
+# Discard any planning or aria2 status before a startup signal can see it.
+# Native output options, if present, precede the fixed replay plan.
+run_final_ytdlp_transfer() {
+    if [[ -n ${MEDIA_WORKSPACE} ]]; then
+        DOWNLOAD_WAITED_STATUS=''
+        if [[ ${ARTE_ENABLED} == true ]]; then
+            ARTE_AV_TRANSFER_ACTIVE=true
+        else
+            SINGLE_MEDIA_TRANSFER_ACTIVE=true
+        fi
+    fi
+    run_supervised_ytdlp "${YTDLP_BIN}" "${YT_DLP_OPTIONS[@]}" "$@" \
+        --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
+}
+
 # Execute either the private aria2 direct path or yt-dlp's native transport.
 execute_selected_transport() {
     local aria2_status
@@ -4686,9 +4702,7 @@ execute_selected_transport() {
             PRIVATE_ARIA2_MANIFEST=''
             PRIVATE_ARIA2_MANIFEST_IDENTITY=''
 
-            run_supervised_ytdlp "${YTDLP_BIN}" \
-                "${YT_DLP_OPTIONS[@]}" \
-                --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
+            run_final_ytdlp_transfer
         else
             DOWNLOAD_STATUS=${aria2_status}
         fi
@@ -4724,33 +4738,20 @@ execute_selected_transport() {
             # proves that the merger preserved the common source clock.
             native_output_options+=(--keep-video)
         fi
-        if [[ ${ARTE_ENABLED} == true && -n ${MEDIA_WORKSPACE} ]]; then
-            # Clear any earlier successful metadata command before arming this
-            # transfer's completion witness, including the startup signal gap.
-            DOWNLOAD_WAITED_STATUS=''
-            ARTE_AV_TRANSFER_ACTIVE=true
-        elif [[ ${YOUTUBE_HLS_FIREFOX} == true && -n ${MEDIA_WORKSPACE} ]]; then
-            DOWNLOAD_WAITED_STATUS=''
-            HLS_TRANSFER_ACTIVE=true
-        fi
-        run_supervised_ytdlp \
-            "${YTDLP_BIN}" \
-            "${YT_DLP_OPTIONS[@]}" \
-            "${native_output_options[@]}" \
-            --load-info-json "${PRIVATE_ARIA2_METADATA}/transfer-plan.json"
+        run_final_ytdlp_transfer "${native_output_options[@]}"
     fi
 
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         # Native download or direct replay may still consume this private URL.
         return 0
     fi
-    # A completed HLS source needs protection before URL cleanup and path
-    # normalization, while its precise name and identity are still unknown.
-    if [[ ${HLS_TRANSFER_ACTIVE} == true ]]; then
+    # Protect the completed result through URL cleanup and path normalization,
+    # until validation or remux binds its name and identity.
+    if [[ ${SINGLE_MEDIA_TRANSFER_ACTIVE} == true ]]; then
         if ((DOWNLOAD_STATUS == 0)) || [[ ${DOWNLOAD_WAITED_STATUS} == 0 ]]; then
             MEDIA_WORKSPACE_HANDOFF_PENDING=true
         fi
-        HLS_TRANSFER_ACTIVE=false
+        SINGLE_MEDIA_TRANSFER_ACTIVE=false
     fi
     if [[ ${ARTE_ENABLED} == true ]] && ((DOWNLOAD_STATUS == 0)); then
         # Completed native sources are evidence for every later validation.
