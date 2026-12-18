@@ -661,6 +661,11 @@ A zombie thread leader remains active while
 any sibling thread can still use resources.
 
 The engine and GUI load `private-process-signals.sh` beside the physical entry point. It defines the identity-bound signal and escalation functions. Each caller owns its traps, grace periods and cleanup decisions.
+The engine, GUI and owning runtime manager save the incoming exit status
+and ignore HUP, INT and TERM before disarming EXIT. A later request at
+that boundary cannot skip worker retirement or lock release. During
+interrupted catalogue analysis, the GUI also closes its FIFO writer before
+waiting for workers and dialogs. EOF does not replace a child status.
 The engine, GUI and launcher installer split the fields after the command
 name in a complete LF-terminated procfs stat record on explicit spaces.
 A signal handler can inherit the temporary IFS of an interrupted read.

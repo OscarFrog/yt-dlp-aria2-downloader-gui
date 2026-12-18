@@ -172,8 +172,9 @@ cleanup_runtime_manager() {
     # Command substitutions inherit shell state, but cannot release the parent
     # manager's lock or remove its bootstrap files when their own probe exits.
     [[ ${BASHPID} == "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 0
-    trap - EXIT
+    # A late request must not interrupt temporary retirement or lock release.
     trap '' HUP INT TERM
+    trap - EXIT
     remove_runtime_temporary staged || true
     remove_runtime_temporary gpg || true
     remove_runtime_temporary work || true

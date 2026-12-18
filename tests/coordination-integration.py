@@ -158,6 +158,67 @@ IFS= read -r action
 
 
 class DiagnosticStatusTests(unittest.TestCase):
+    def test_exit_ignores_late_signal_before_retirement(self):
+        """Inject just after disarming EXIT, before the first cleanup action."""
+        closing = r'''
+trap() {
+    builtin trap "$@" || exit 80
+    if [[ $1 == - && $2 == EXIT ]]; then
+        printf 'delivering %s\n' "$late"
+        builtin kill -s "$late" "$BASHPID" || exit 81
+        printf 'returned\n'
+    fi
+}
+late=$1
+case $2 in
+    engine)
+        DOWNLOAD_WORKER_PID=synthetic
+        stop_download_worker() { printf 'retire worker\n'; }
+        ;;
+    gui)
+        WORKER_PID=synthetic
+        mkfifo -m 600 channel || exit 83
+        exec {ARTE_PROGRESS_FD}<>channel || exit 83
+        exec {reader}<channel || exit 83
+        guard=$ARTE_PROGRESS_FD
+        signal_gui_children() { [[ $1 == TERM ]] || exit 82; printf 'dialog signal\n'; }
+        stop_worker() {
+            local event='' observed=0
+            [[ -z $ARTE_PROGRESS_FD && ! -e /proc/$BASHPID/fd/$guard ]] || exit 84
+            IFS= read -r -t 1 -u "$reader" event || observed=$?
+            [[ $observed == 1 && -z $event ]] || exit 85
+            exec {reader}<&- || exit 86
+            printf 'channel eof\n'
+            printf 'retire worker\n'
+        }
+        retain_sanitized_log() { printf 'log\n'; }
+        ;;
+    runtime)
+        remove_runtime_temporary() { printf 'remove %s\n' "$1"; }
+        release_runtime_lock() { printf 'unlock\n'; }
+        ;;
+esac
+exit 7
+'''
+        for name, role, retired in (
+            ('download-video.sh', 'engine', b'retire worker\n'),
+            ('download-video-gui.sh', 'gui', b'dialog signal\nchannel eof\nretire worker\nlog\n'),
+            ('runtime-manager.sh', 'runtime', b'remove staged\nremove gpg\nremove work\nunlock\n'),
+        ):
+            source = (PROJECT / name).read_text(encoding='utf-8')
+            self.assertTrue(source.endswith('main "$@"\n'))
+            main = source[source.rindex('\nmain() {'):]
+            traps = [line for line in main.splitlines() if line.startswith('    trap ')]
+            self.assertTrue({'EXIT', 'HUP', 'INT', 'TERM'} <= {line.split()[-1] for line in traps})
+            actor = source.removesuffix('main "$@"\n') + '\n'.join(traps) + '\n' + closing
+            for late in ('HUP', 'INT', 'TERM'):
+                with self.subTest(script=name, late=late), tempfile.TemporaryDirectory() as work:
+                    result = subprocess.run(
+                        ['bash', '-s', '--', late, role], input=actor.encode(), cwd=work, capture_output=True, timeout=4,
+                    )
+                    events = f'delivering {late}\nreturned\n'.encode('ascii') + retired
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (7, events, b''))
+
     def test_engine_protocol_tokens_ignore_inherited_case_matching(self):
         """A valid receipt must reach identity checks even in a case-folding parent."""
         engine = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')

@@ -139,12 +139,15 @@ engine_stderr() {
 
 cleanup() {
     local status=$?
+
+    # Keep the original result and the worker registration protected
+    # while disarming EXIT. Never restore default termination in between.
+    trap '' HUP INT TERM
+    trap - EXIT
+
     local active_staging_metadata_safe=true
     local active_media_staging_safe=true
     local current_staging_identity=''
-
-    trap - EXIT HUP INT TERM
-    trap '' HUP INT TERM
 
     if [[ -n ${DOWNLOAD_WORKER_PID} || -n ${DOWNLOAD_WORKER_PGID} ]]; then
         if declare -F stop_download_worker >/dev/null 2>&1; then

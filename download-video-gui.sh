@@ -2386,12 +2386,11 @@ remove_temporary_zenity_diagnostic() {
 
 cleanup() {
     local status=$?
-    local shutdown_confirmed=true
 
-    # Cleanup is a short critical section. Ignore additional termination
-    # signals so a second signal cannot interrupt worker shutdown midway.
-    trap - EXIT
+    # Ignore termination before disarming EXIT, while we still own children.
     trap '' HUP INT TERM
+    trap - EXIT
+    local shutdown_confirmed=true
 
     if [[ ${CLEANUP_DONE} == true ]]; then
         exit "${status}"
@@ -2401,6 +2400,16 @@ cleanup() {
     # Close every registered dialog and progress producer first so no GUI child
     # can delay worker cancellation or keep a private capture file open.
     signal_gui_children TERM
+
+    # An interrupted analysis may still hold the writer. Let the reader
+    # see EOF even if signal delivery is unavailable during shutdown.
+    if [[ -n ${ARTE_PROGRESS_FD} ]]; then
+        if { exec {ARTE_PROGRESS_FD}>&-; } 2>/dev/null; then
+            ARTE_PROGRESS_FD=''
+        else
+            gui_cleanup_warning 'unable to close the track analysis progress channel.'
+        fi
+    fi
 
     if [[ -n ${WORKER_PID} || -n ${WORKER_PGID} ]]; then
         # stop_worker reaps the session leader and retains control of a

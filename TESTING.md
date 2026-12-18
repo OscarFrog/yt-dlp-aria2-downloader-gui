@@ -3092,6 +3092,11 @@ The automated suite checks, among other things:
   and preserve status 66. Require the exact normal diagnostic on each path.
   The separate progress-reader tests still require a normal exit on a closed
   Zenity pipe;
+- `DiagnosticStatusTests.test_exit_ignores_late_signal_before_retirement`
+  injects HUP, INT and TERM separately into each test shell immediately
+  after it disarms EXIT. Require both sides of the injection, the original
+  status and all expected shutdown actions, including GUI writer closure,
+  EOF on the analysis FIFO and runtime lock release.
 - `CoordinationTests` exercises the engine EXIT trap with normal stderr,
   `/dev/full` and a pipe without readers. The engine runs its shutdown
   routine with signal, identity and wait doubles. Check their call order,
