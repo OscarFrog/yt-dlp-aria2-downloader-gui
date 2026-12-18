@@ -191,13 +191,13 @@ case $2 in
     gui)
         WORKER_PID=synthetic
         mkfifo -m 600 channel || exit 83
-        exec {ARTE_PROGRESS_FD}<>channel || exit 83
+        exec {PROGRESS_CHANNEL_FD}<>channel || exit 83
         exec {reader}<channel || exit 83
-        guard=$ARTE_PROGRESS_FD
+        guard=$PROGRESS_CHANNEL_FD
         signal_gui_children() { [[ $1 == TERM ]] || exit 82; printf 'dialog signal\n'; }
         stop_worker() {
             local event='' observed=0
-            [[ -z $ARTE_PROGRESS_FD && ! -e /proc/$BASHPID/fd/$guard ]] || exit 84
+            [[ -z $PROGRESS_CHANNEL_FD && ! -e /proc/$BASHPID/fd/$guard ]] || exit 84
             IFS= read -r -t 1 -u "$reader" event || observed=$?
             [[ $observed == 1 && -z $event ]] || exit 85
             exec {reader}<&- || exit 86
@@ -1470,6 +1470,74 @@ esac
                         expected = (0 if stage == 'capture' else 1, b'refused\n' + failed, b'')
                     self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
 
+    def test_progress_channel_refusal_precedes_launch(self):
+        """A missing writer must never strand a reader opening the progress FIFO."""
+        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(gui.endswith('main "$@"\n'))
+        actor = gui.removesuffix('main "$@"\n') + r'''
+PROGRESS_PIPE=$PWD/$1 PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
+LOG_FILE=$PWD/log RESULT_FILE=$PWD/result OUTPUT_DIR=$PWD WORKER_PID=synthetic
+exec_zenity() { return 81; }
+stop_worker() {
+    [[ $SIGNAL_REGISTRATION_ACTIVE == false && $WORKER_PID == synthetic ]] || exit 86
+    printf 'stop\n'
+    if [[ $PROGRESS_PIPE == "$PWD/regular" ]]; then
+        trap '[[ $WORKER_PID == synthetic && -z $WAITED_WORKER_STATUS ]] || exit 87; printf "retained\n"' EXIT
+        return 1
+    fi
+    WORKER_PID=''
+    WAITED_WORKER_STATUS=143
+}
+show_error() {
+    [[ $# == 1 && -z ${!-} && -z $ZENITY_PID && -z $PROGRESS_MONITOR_PID && -z $PROGRESS_CHANNEL_FD &&
+        $SIGNAL_REGISTRATION_ACTIVE == false && -z $WORKER_PID && $WAITED_WORKER_STATUS == 143 ]] || exit 82
+    printf '%s\n' "$1"
+}
+wait() {
+    # Rescue the old blocking wait. Collect the refused writer before
+    # allowing the fixture's reader to open, then collect that child too.
+    local writer=0 reader=0
+    builtin wait "$PROGRESS_MONITOR_PID" || writer=$?
+    if [[ -p $PROGRESS_PIPE ]]; then
+        chmod 600 -- "$PROGRESS_PIPE" && exec {rescue}<>"$PROGRESS_PIPE" || exit 83
+    fi
+    builtin wait "$ZENITY_PID" || reader=$?
+    printf 'unexpected wait (writer %s, reader %s)\n' "$writer" "$reader"
+    exit 84
+}
+run_progress_dialog
+exit 85
+'''
+        channels = ['absent/channel', 'absent', 'regular', 'link']
+        if os.geteuid() != 0:
+            channels.append('readonly')
+        for channel in channels:
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as work:
+                path = Path(work) / channel
+                if channel == 'regular':
+                    path.write_bytes(b'preserve')
+                if channel == 'link':
+                    os.mkfifo(path.with_name('fifo'), 0o600)
+                    path.symlink_to('fifo')
+                if channel == 'readonly':
+                    os.mkfifo(path, 0o400)
+                    os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                    with self.assertRaises(PermissionError):
+                        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+                result = subprocess.run(['bash', '-s', '--', channel], cwd=work, input=actor.encode(),
+                                        capture_output=True, timeout=10, check=False)
+                if channel == 'regular':
+                    self.assertEqual(path.read_bytes(), b'preserve')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (1, b'stop\nretained\n',
+                                      b'Error: unable to open the progress channel. Worker shutdown is unconfirmed.\n'))
+                else:
+                    if channel.startswith('absent'):
+                        self.assertFalse(os.path.lexists(path))
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (1, b'stop\nUnable to open the progress channel.\n', b''))
+
     def test_completed_dialog_requires_monitor_exit(self):
         """FIFO EOF does not prove that the producer exited or report its status."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
@@ -1549,7 +1617,7 @@ exit "$code"
         actor = source.removesuffix('main "$@"\n') + r'''
 OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
 ZENITY_COMMAND=(false)
-PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+PROGRESS_PIPE=$PWD/channel PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
 requested=$1
 if [[ $requested != missing ]]; then
@@ -1588,6 +1656,7 @@ handle_worker_result
 '''
         with tempfile.TemporaryDirectory() as work:
             root = Path(work).resolve()
+            os.mkfifo(root / 'channel', 0o600)
             media = root / 'video.mkv'
             media.write_bytes(b'media')
             record = root / 'result'
@@ -4320,7 +4389,8 @@ if [[ $2 == log-open ]]; then
 fi
 if [[ $2 == cancel ]]; then
     ZENITY_COMMAND=(false)
-    PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+    PROGRESS_PIPE=$TEMP_DIR/channel PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
+    mkfifo -m 600 "$PROGRESS_PIPE" || exit 81
     PROGRESS_DIALOG_ERROR_FILE=/dev/null PROGRESS_MONITOR_ERROR_FILE=/dev/null
     WORKER_PID=synthetic RESULT_FILE=$TEMP_DIR/result OUTPUT_DIR=$PWD
     stop_gui_children() {

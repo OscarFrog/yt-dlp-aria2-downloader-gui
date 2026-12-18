@@ -2283,7 +2283,12 @@ private receipts. Each must contain exactly one line. The GUI must return
 130 for explicit cancellation and 0 with fresh, nonempty media for a late
 cancel. The simulated monitor status does not establish signal delivery.
 
-In the coordination suite, close the progress FIFO after 100 and make the
+In the coordination suite, refuse an unavailable progress channel before
+launching either child. Also deny the write end of a readable FIFO under
+an unprivileged account. Reject missing paths, regular files and links.
+Require shutdown before the channel diagnostic and no pending registration.
+An uncertain stop must retain the worker for EXIT instead of opening a
+dialog. For an admitted FIFO, close it after 100 and make the
 dialog acknowledge EOF. Release the producer for natural statuses 0 and 42,
 then withhold release and require observed TERM and a technical failure.
 The fixture's fallback exit must never stand in for observed shutdown.

@@ -243,7 +243,15 @@ claiming post-return immutability.
    variables before assignment to keep the address out of child environments.
 5. Feed the private live log to a separately supervised
    `progress-monitor.sh`, which emits Zenity's numeric/text protocol through a
-   private mode-`0600` FIFO. The monitor receives no dedicated URL argument,
+   private mode-`0600` FIFO. Before launching either child the GUI opens
+   both directions on one descriptor. Each child reopens its own direction
+   through `/proc/self/fd` and closes the inherited descriptor. The parent
+   closes its copy after registering both PIDs, before replaying signals.
+   Neither open depends on the other child surviving to its first redirection.
+   Initial refusal requests worker shutdown before any error dialog. An
+   unconfirmed stop goes directly to EXIT cleanup with the worker registered.
+   EOF still requires the last writer to close.
+   The monitor receives no dedicated URL argument,
    but can read URLs present in the raw log; it belongs to the same private
    session trust domain. It renders parsed progress fields, not arbitrary log
    lines. Only separately sanitized snapshots are offered for viewing or

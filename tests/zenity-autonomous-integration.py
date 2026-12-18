@@ -3548,7 +3548,10 @@ class LocaleProtocolTests(unittest.TestCase):
             root = Path(temporary)
             binary = root / 'bin'
             binary.mkdir(mode=0o700)
-            (root / 'input').write_bytes(b'')
+            if target == 'progress':
+                os.mkfifo(root / 'input', 0o600)
+            else:
+                (root / 'input').write_bytes(b'')
             # Construct filesystem bytes explicitly even under native ASCII Python.
             initial = os.fsencode(root) + '/préselection 日本語'.encode('utf-8')
             destination = os.fsencode(root) + '/destination été 日本語'.encode('utf-8')

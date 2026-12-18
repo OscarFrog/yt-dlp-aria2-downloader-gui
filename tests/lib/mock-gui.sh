@@ -2481,7 +2481,7 @@ gui_child_is_running() { [[ $1 == "$!" && $identity == known ]]; }
 probes=0
 kill() {
     [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$!" && $ZENITY_PID == "$!" &&
-        -z $PROGRESS_MONITOR_PID && -z $ARTE_PROGRESS_FD ]] || exit 94
+        -z $PROGRESS_MONITOR_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 94
     # The registered child is still alive even when its probe is refused.
     builtin kill -0 -- "$3" || exit 95
     ((probes += 1))
@@ -2496,7 +2496,7 @@ stop_gui_children() {
     return 1
 }
 show_error() {
-    [[ -z $ZENITY_PID && -z $ARTE_PROGRESS_FD && $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 97
+    [[ -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD && $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 97
     printf 'message %s\n' "$1"
 }
 release_dialog() {
@@ -2577,7 +2577,7 @@ exec_zenity() {
 released=false
 gui_children_are_running() {
     if [[ $released == false ]]; then
-        [[ -z $ARTE_PROGRESS_FD ]] || exit 93
+        [[ -z $PROGRESS_CHANNEL_FD ]] || exit 93
         released=true
         printf 'closed\n' >&"$gate" || exit 94
     fi
@@ -2586,7 +2586,7 @@ gui_children_are_running() {
 show_error() { printf '%s\n' "$1" >&2; }
 ''' + delayed + r'''
 wait_for_arte_catalogue
-[[ $released == true && -z $ZENITY_PID && -z $ARTE_PROGRESS_FD ]] || exit 95
+[[ $released == true && -z $ZENITY_PID && -z $PROGRESS_CHANNEL_FD ]] || exit 95
 '''
     presence = source.index('gui_children_are_running() {')
     early = source[presence:source.index('\n}', presence) + 2].replace(

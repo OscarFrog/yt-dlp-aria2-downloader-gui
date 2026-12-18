@@ -78,7 +78,7 @@ LOG_TIMESTAMP=''
 ARTE_VIDEO=false
 ARTE_CATALOG_FILE=''
 ARTE_SELECTION_FILE=''
-ARTE_PROGRESS_FD=''
+PROGRESS_CHANNEL_FD=''
 
 # Accept shared physical ancestors only when sticky-bit ownership rules keep a
 # different UID from replacing private application paths below them.
@@ -2417,13 +2417,13 @@ cleanup() {
     # can delay worker cancellation or keep a private capture file open.
     signal_gui_children TERM
 
-    # An interrupted analysis may still hold the writer. Let the reader
+    # An interrupted launch may still hold the writer. Let the reader
     # see EOF even if signal delivery is unavailable during shutdown.
-    if [[ -n ${ARTE_PROGRESS_FD} ]]; then
-        if { exec {ARTE_PROGRESS_FD}>&-; } 2>/dev/null; then
-            ARTE_PROGRESS_FD=''
+    if [[ -n ${PROGRESS_CHANNEL_FD} ]]; then
+        if { exec {PROGRESS_CHANNEL_FD}>&-; } 2>/dev/null; then
+            PROGRESS_CHANNEL_FD=''
         else
-            gui_cleanup_warning 'unable to close the track analysis progress channel.'
+            gui_cleanup_warning 'unable to close the progress channel.'
         fi
     fi
 
@@ -3377,14 +3377,14 @@ wait_for_arte_catalogue() {
     # Keep both ends open across fork. Even a ready catalogue can finish
     # before the child opens stdin. Close its inherited writer only after
     # that redirection, so the reader retains the records and can see EOF.
-    if ! { exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+    if ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
         finish_signal_registration
         show_error 'Unable to open the track analysis progress channel.'
         exit 1
     fi
     (
         exec 2>/dev/null || exit 70
-        exec <"${PROGRESS_PIPE}" {ARTE_PROGRESS_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        exec <"${PROGRESS_PIPE}" {PROGRESS_CHANNEL_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress --pulsate --auto-close \
             --title="${APP_DIALOG_TITLE}" \
             --text='Analyzing the available audio and subtitle tracks...' \
@@ -3394,7 +3394,7 @@ wait_for_arte_catalogue() {
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
     finish_signal_registration
-    printf '0\n' >&"${ARTE_PROGRESS_FD}"
+    printf '0\n' >&"${PROGRESS_CHANNEL_FD}"
     for ((attempt = 0; attempt < 9000; attempt++)); do
         # shellcheck disable=SC2310 # Child liveness is observed, never signaling authority.
         if ! gui_child_is_running "${ZENITY_PID}"; then
@@ -3402,7 +3402,7 @@ wait_for_arte_catalogue() {
         fi
         if [[ -f ${ARTE_CATALOG_FILE} && ! -L ${ARTE_CATALOG_FILE} ]]; then
             catalogue_ready=true
-            printf '100\n' >&"${ARTE_PROGRESS_FD}"
+            printf '100\n' >&"${PROGRESS_CHANNEL_FD}"
             break
         fi
         # shellcheck disable=SC2310 # The normal error path handles an exited engine.
@@ -3411,8 +3411,8 @@ wait_for_arte_catalogue() {
         fi
         sleep 0.2
     done
-    exec {ARTE_PROGRESS_FD}>&-
-    ARTE_PROGRESS_FD=''
+    exec {PROGRESS_CHANNEL_FD}>&-
+    PROGRESS_CHANNEL_FD=''
     # Only Zenity is registered until selection finishes. Its main thread can
     # exit while a sibling still holds the progress channel.
     for ((attempt = 0; attempt < 20; attempt++)); do
@@ -3849,9 +3849,25 @@ run_progress_dialog() {
     local timeout_text='The progress dialog timed out; the download was stopped.'
 
     begin_signal_registration
+    # On Linux an O_RDWR guard lets each child open its own direction
+    # even if its peer exits before opening the FIFO. Reopen the pinned
+    # object and drop the guard before running either consumer.
+    if [[ ! -p ${PROGRESS_PIPE} || -L ${PROGRESS_PIPE} ]] \
+        || ! { exec {PROGRESS_CHANNEL_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+        finish_signal_registration
+        # Do not let the worker continue while an error dialog is open.
+        # shellcheck disable=SC2310 # EXIT retries an unconfirmed shutdown.
+        if ! stop_worker; then
+            gui_stderr 'Error: unable to open the progress channel. Worker shutdown is unconfirmed.'
+            exit 1
+        fi
+        show_error 'Unable to open the progress channel.'
+        exit 1
+    fi
     (
         exec 2>/dev/null || exit 70
-        exec <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        exec <"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
+            2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
         exec_zenity --progress \
             --title="${APP_DIALOG_TITLE}" \
             --text='Initializing...' \
@@ -3867,10 +3883,17 @@ run_progress_dialog() {
         "${LOG_FILE}" "${WORKER_PID}" "${RESULT_FILE}" \
         "${PROGRESS_PROFILE}" "${OUTPUT_DIR}" \
         ${WORKER_PID_START_TIME:+"${WORKER_PID_START_TIME}"} \
-        >"${PROGRESS_PIPE}" 2>"${PROGRESS_MONITOR_ERROR_FILE}" &
+        >"/proc/self/fd/${PROGRESS_CHANNEL_FD}" {PROGRESS_CHANNEL_FD}>&- \
+        2>"${PROGRESS_MONITOR_ERROR_FILE}" &
     PROGRESS_MONITOR_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${PROGRESS_MONITOR_PID}" PROGRESS_MONITOR_START_TIME || PROGRESS_MONITOR_START_TIME=''
+    if ! { exec {PROGRESS_CHANNEL_FD}>&-; } 2>/dev/null; then
+        finish_signal_registration
+        gui_stderr 'Error: unable to close the progress channel after launch.'
+        exit 1
+    fi
+    PROGRESS_CHANNEL_FD=''
     finish_signal_registration
 
     set +e
