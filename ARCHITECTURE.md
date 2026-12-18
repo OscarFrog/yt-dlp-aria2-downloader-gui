@@ -1216,9 +1216,12 @@ later path-based cleanup after its final check.
 If an otherwise owned staging directory must be preserved because it contains
 an unknown artifact, validated private authentication metadata is still removed
 before the directory is left for diagnosis.
-Flat transfer-staging cleanup acquires one NUL-delimited inventory and explicitly
-waits for its producer's successful exit, then validates every entry before any
-deletion. Removal uses only that inventory; an incomplete enumeration or unknown
+Flat transfer-staging cleanup acquires one NUL-delimited inventory. If pipe
+creation leaves the background PID unset or unchanged, cleanup preserves the
+staging and the original exit status without waiting on a previous job.
+A newly registered producer is reaped even if the reader's redirection fails.
+Both sides must succeed before validation of every entry and any deletion.
+Removal uses only that inventory; an incomplete enumeration or unknown
 entry preserves the staging, and a later added entry is never swept by a second
 scan. Sensitive metadata lives in the separate authenticated metadata directory.
 

@@ -2677,6 +2677,11 @@ The automated suite checks, among other things:
 - complete staging-inventory admission, including empty/error, partial/error,
   unknown files and a file introduced after acquisition; the last file must
   survive because deletion never rescans for new entries;
+- `DiagnosticStatusTests.test_inventory_wait_requires_a_new_producer` limits
+  descriptors only at EXIT inventory acquisition. With and without an earlier
+  child, require no wait after pipe allocation failure and exactly one new
+  child reaped after reader redirection failure. Both preserve the media and
+  status 42. A working pipe must permit normal cleanup with the same status;
 - active staging replacement with a structurally eligible file so that the
   directory identity check determines preservation. For metadata mutations,
   require one complete PLAN receipt and matching NUL-framed PLAN and aria2

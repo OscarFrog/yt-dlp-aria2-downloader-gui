@@ -2274,6 +2274,76 @@ esac
                             self.assertEqual(result.stdout, b'92\n# Copying the validated media to the destination...\n'
                                              b'92\n# Download ended before the final file was confirmed.\n')
 
+    def test_inventory_wait_requires_a_new_producer(self):
+        """Constrain only the EXIT inventory, after validating its directory."""
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        anchor = "    mapfile -d '' -t inventory < <("
+        self.assertEqual(source.count(anchor), 1)
+        inject = r'''
+    [[ ${!:-} == "$prior" ]] || exit 80
+    ulimit -Sn "$limit" || exit 81
+    printf 'limit %s\n' "$limit"
+'''
+        actor = source.removesuffix('main "$@"\n').replace(anchor, inject + anchor) + r'''
+OUTPUT_DIR=$PWD
+PRIVATE_ARIA2_STAGING=$PWD/.yt-dlp-aria2.ABCDef12
+get_path_identity PRIVATE_ARIA2_STAGING_IDENTITY "$PRIVATE_ARIA2_STAGING" directory
+limit=$1
+prior=''
+if [[ $2 == previous ]]; then
+    ( exit 27 ) &
+    prior=$!
+    rc=0
+    builtin wait "$prior" || rc=$?
+    [[ $rc == 27 ]] || exit 82
+fi
+mapfile() {
+    printf 'reader\n'
+    builtin mapfile "$@"
+}
+wait() {
+    local rc=0
+    [[ $# == 1 && $1 =~ ^[1-9][0-9]*$ && $1 != "$prior" ]] || exit 83
+    builtin wait "$1" || rc=$?
+    ((rc != 127)) || exit 84
+    printf 'collected\n'
+    return "$rc"
+}
+trap cleanup EXIT
+exit 42
+'''
+        # With only stdin/out/err open, four slots cannot hold the pipe.
+        # Five allow a producer but not Bash's additional redirection copy.
+        for limit in (4, 5, 64):
+            for prior in ('none', 'previous'):
+                with self.subTest(limit=limit, prior=prior), tempfile.TemporaryDirectory() as work:
+                    staging = Path(work) / '.yt-dlp-aria2.ABCDef12'
+                    staging.mkdir(mode=0o700)
+                    marker = staging / '.yt-dlp-aria2-owner-v1'
+                    marker.write_bytes(b'yt-dlp-aria2-private-staging-v1\n')
+                    marker.chmod(0o600)
+                    media = staging / 'item-000.download'
+                    media.write_bytes(b'preserve')
+                    media.chmod(0o600)
+                    before = media.stat()
+                    result = subprocess.run(
+                        ['bash', '-s', '--', str(limit), prior], input=actor.encode(), cwd=work,
+                        capture_output=True, timeout=5, env={**os.environ, 'LC_ALL': 'C'},
+                    )
+                    events = {4: b'', 5: b'collected\n', 64: b'reader\ncollected\n'}
+                    expected = f'limit {limit}\n'.encode('ascii') + events[limit]
+                    self.assertEqual((result.returncode, result.stdout), (42, expected), result.stderr)
+                    if limit == 64:
+                        self.assertEqual(result.stderr, b'')
+                        self.assertFalse(staging.exists())
+                    else:
+                        self.assertIn(b'Too many open files', result.stderr)
+                        self.assertIn(b'preserving ambiguous active private aria2 staging directory', result.stderr)
+                        self.assertTrue(os.path.samestat(before, media.stat()))
+                        self.assertEqual(media.read_bytes(), b'preserve')
+                        self.assertEqual(marker.read_bytes(), b'yt-dlp-aria2-private-staging-v1\n')
+
     def test_capture_open_failure_precedes_worker_admission(self):
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))

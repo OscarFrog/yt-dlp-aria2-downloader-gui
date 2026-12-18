@@ -2642,6 +2642,7 @@ private_aria2_staging_candidate_is_safe() {
     local marker_value=''
     local marker_size=''
     local marker_seen=false
+    local previous_pid=''
     local inventory_pid=''
     local inventory_status=0
     local -a inventory=()
@@ -2661,11 +2662,15 @@ private_aria2_staging_candidate_is_safe() {
     # A process substitution does not propagate find's status to its consumer.
     # Acquire one complete inventory, wait for its producer, then validate every
     # entry before granting any deletion authority. Never rescan for deletion.
+    # A failed pipe allocation can leave $! unset or pointing at an old job.
+    previous_pid=${!:-}
     # shellcheck disable=SC2312 # The producer's $! is explicitly waited below, separately from mapfile.
     mapfile -d '' -t inventory < <(
         find "${candidate}" -mindepth 1 -maxdepth 1 -print0 2>/dev/null && printf '\0'
     ) || inventory_status=$?
-    inventory_pid=$!
+    inventory_pid=${!:-}
+    [[ -n ${inventory_pid} && ${inventory_pid} != "${previous_pid}" ]] || return 1
+    # Redirection can fail after launch. Still reap the new producer.
     wait "${inventory_pid}" || inventory_status=$?
     ((inventory_status == 0 && ${#inventory[@]} > 0)) || return 1
     # The producer appends an empty record after find succeeds. A partial
