@@ -4726,7 +4726,11 @@ before group publication and retain a same-generation zombie without a wait
 result until the process directory is confirmed absent.
 Simulate an absence reader that prints 1 then fails. Require one
 retry, a final drain only after recovery, and a technical failure without
-a drain on persistent faults. For the engine, forbid wait on the looping entry and require the
+a drain on persistent faults. Exercise a progress event split across
+worker exit without a final newline. The complete event must render.
+A distinct read error during polling or final drain must drop the pending
+prefix and report unavailable progress without skipping result verification.
+For the engine, forbid wait on the looping entry and require the
 worker to remain tracked. Inject a failed field split with a
 plausible prefix of the start ticks. Require a marker for each injection
 and refuse both assignment and identity confirmation from that prefix.

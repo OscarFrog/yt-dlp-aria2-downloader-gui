@@ -1665,6 +1665,13 @@ private live log. `progress-monitor.sh` tails that log and maintains a monotonic
 display model for yt-dlp native downloads, aria2 direct transfers, yt-dlp
 post-processing, and FFmpeg remux progress.
 
+The monitor treats Bash read status 1 on the regular log as the current
+end of file. A distinct read error invalidates both the chunk and any
+pending prefix. While polling, parsing resumes after the next delimiter.
+During the final drain, the error ends parsing without accepting the
+prefix as an unterminated event. A complete repeated event can restore
+the display after resynchronization. Result verification remains independent.
+
 In quiet mode, yt-dlp's postprocessor progress templates use stderr and are
 intentionally replaced by the closed diagnostic filter. Machine-progress
 invocations that already use `before_dl` printing also use yt-dlp's actual

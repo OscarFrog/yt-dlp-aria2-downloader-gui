@@ -1060,12 +1060,12 @@ consume_log_data() {
     # complete >1 MiB string is unnecessarily expensive. pending_data therefore
     # contains only a bounded unterminated prefix.
     while [[ -n ${chunk} ]]; do
-        if [[ ${discarding_oversized_record} == true ]]; then
+        if [[ ${discarding_record} == true ]]; then
             if [[ ${chunk} != *$'\n'* ]]; then
                 return 0
             fi
             chunk=${chunk#*$'\n'}
-            discarding_oversized_record=false
+            discarding_record=false
             continue
         fi
 
@@ -1087,7 +1087,7 @@ consume_log_data() {
 
         if ((${#pending_data} + ${#chunk} > MAX_PENDING_CHARS)); then
             pending_data=''
-            discarding_oversized_record=true
+            discarding_record=true
             message='Progress information contained an oversized record; the download continues...'
             return 0
         fi
@@ -1189,7 +1189,7 @@ initialize_progress_state() {
     RESOLVED_KEY=''
     SANITIZED_IDENTIFIER=''
     pending_data=''
-    discarding_oversized_record=false
+    discarding_record=false
     video_audio_fallback_plan=false
     plan_kind=none
 }
@@ -1207,12 +1207,27 @@ open_progress_log() {
     fi
 }
 
+# Never join fragments across a failed read. Resume at the next delimiter
+# if the worker is still writing. Completion depends on its separate receipt.
+discard_damaged_progress_record() {
+    pending_data=''
+    # A repeated valid event must be able to replace the error message.
+    last_line=''
+    discarding_record=true
+    message='Progress information is unavailable; the download continues...'
+}
+
 drain_progress_log() {
-    local chunk=''
+    local chunk='' read_status
 
     while true; do
         chunk=''
-        IFS= read -r -N 65536 chunk <&3 || true
+        read_status=0
+        IFS= read -r -N 65536 chunk <&3 || read_status=$?
+        if ((read_status != 0 && read_status != 1)); then
+            discard_damaged_progress_record
+            return 0
+        fi
         [[ -n ${chunk} ]] || break
         consume_log_data "${chunk}"
     done
@@ -1231,17 +1246,17 @@ monitor_worker_progress() {
         chunk=''
         read_status=0
         IFS= read -r -N 65536 chunk <&3 || read_status=$?
-        if [[ -n ${chunk} ]]; then
-            consume_log_data "${chunk}"
-        fi
-
         # A regular file reports status 1 at its current EOF. That is expected
         # while the worker is still appending; poll at a bounded rate rather than
         # spinning. Any other read failure is surfaced but does not abort the
         # download worker.
         if ((read_status != 0 && read_status != 1)); then
-            message='Progress information is unavailable; the download continues...'
-        elif [[ ! -r ${LOG_FILE} ]]; then
+            discard_damaged_progress_record
+            chunk=''
+        elif [[ -n ${chunk} ]]; then
+            consume_log_data "${chunk}"
+        fi
+        if [[ ! -r ${LOG_FILE} ]]; then
             message='Progress information is unavailable; the download continues...'
         fi
 
