@@ -200,6 +200,47 @@ sys.exit(72)
                 self.assertEqual(response, payload if case in ("complete", "end-fails") else b"")
                 self.assertEqual((self.base / "active").read_bytes(), b"0\n")
 
+    def test_aria2_control_poll_failure_still_waits_for_its_client(self):
+        source = (SOURCE_ROOT / "tests/aria2-real-behavior-integration.sh").read_text(encoding="utf-8")
+        functions = []
+        for name in ("wait_for_server_quiescence", "test_aria2_server_quiescence"):
+            marker = name + "() {\n"
+            self.assertEqual(source.count(marker), 1)
+            body, end, _ = source.split(marker)[1].partition("\n}\n")
+            self.assertTrue(end)
+            functions.append(marker + body + end)
+        # A finite child and a real wait. The signal double records intent only.
+        driver = r"""
+QUIESCENCE_RUNS=1 WAIT_SECONDS=5 PORT=1 SERVER_LOG=/dev/null checks=0
+python3() { printf '%s\n' "$BASHPID" >"$READY"; }
+kill() { [[ $# == 3 && $1 == -TERM && $2 == -- ]] && printf 'stop %s\n' "$3" >>"$OBSERVED_ROOT"; }
+wait() { [[ $# == 1 ]] && builtin wait "$1" && printf 'wait %s\n' "$1" >>"$OBSERVED_ROOT"; }
+server_is_active() { (( ++checks == 2 || checks == 3 )); }
+sleep() {
+    printf 'pause %s\n' "$1" >>"$OBSERVED_ROOT"
+    [[ $1 != "$FAULT" ]]
+}
+test_aria2_server_quiescence
+"""
+        for fault in ("none", "0.01", "0.05"):
+            with self.subTest(fault=fault):
+                ready_path = self.base / "ready"
+                ready_path.unlink(missing_ok=True)
+                self.observed.unlink(missing_ok=True)
+                result = self.shell("".join(functions) + driver, env={"FAULT": fault})
+                events = self.observed.read_text(encoding="ascii").splitlines()
+                if fault != "none":
+                    self.assertIn("pause " + fault, events)
+                self.assertEqual(result.returncode, 0 if fault == "none" else 70, (events, result.stderr))
+                child = ready_path.read_text(encoding="ascii").strip()
+                self.assertRegex(child, r"^[1-9][0-9]*$")
+                expected = ["pause 0.01"]
+                if fault != "0.01":
+                    expected.append("pause 0.05")
+                if fault != "none":
+                    expected.append("stop " + child)
+                self.assertEqual(events, expected + ["wait " + child])
+
     def test_numeric_admissions_reject_non_ascii_digits_before_the_test_action(self):
         binary = self.base / 'numeric-bin'
         binary.mkdir()

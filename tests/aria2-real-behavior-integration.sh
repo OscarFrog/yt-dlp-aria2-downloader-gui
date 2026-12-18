@@ -391,7 +391,9 @@ wait_for_server_quiescence() {
         # The reader returns explicit statuses for active, idle, and failed observations.
         # shellcheck disable=SC2310
         if server_is_active; then
-            sleep 0.05
+            # Callers capture this function under set +e. A failed poll
+            # must not turn into success on a later idle observation.
+            sleep 0.05 || return 70
         else
             status=$?
             ((status == 1)) && return 0
@@ -888,7 +890,12 @@ PY_QUIESCENCE_CLIENT
             if ((activity_status != 1)); then
                 break
             fi
-            sleep 0.01
+            # Route a failed poll through the same client teardown as a
+            # failed observation. Status 1 is reserved for observed idle.
+            sleep 0.01 || {
+                activity_status=70
+                break
+            }
         done
         if [[ ${activity_seen} != true ]]; then
             (printf 'FAIL: silent-active control never became observable.\n' >&2) || :

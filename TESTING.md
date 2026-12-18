@@ -4064,7 +4064,12 @@ both A06 trees. A successful wheel qualification applies to the wheel.
 The controlled
 aria2 behavior suite repeats
 Range/no-Range/redirect/error three times, the silent-active quiescence
-negative control ten times, and interrupted resume ten times. A separate weekly
+negative control ten times, and interrupted resume ten times. A failed
+polling sleep while waiting for the silent response to become active
+or for the server to become idle is an observation error (70).
+The silent-response control must still stop and wait for its client.
+The fixture suite injects both failures and checks the requested signal
+and actual wait against the launched child. A separate weekly
 scheduled job resolves and logs the current stable yt-dlp
 version and runs the same qualification, including shared-destination GUI/CLI
 cycles, without changing PR pins. A manual `workflow_dispatch` also runs this
