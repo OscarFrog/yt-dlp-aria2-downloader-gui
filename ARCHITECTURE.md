@@ -125,9 +125,10 @@ opens a Linux pidfd and rechecks the target's direct parent and start ticks.
 Only that descriptor can receive TERM. A changed identity or unavailable
 pidfd operation never triggers a numeric PID fallback.
 During registration the first signal is deferred. Once the helper starts,
-only Bash's `wait -p` result confirms collection. The wrapper resumes an
-interrupted wait even if procfs was unreadable. Persistent observation
-failure can prevent cancellation, so the helper may finish normally while
+only Bash's `wait -f -p` result confirms collection. With inherited job
+control, a stopped helper still owns its transaction until it terminates.
+The wrapper resumes an interrupted wait even if procfs was unreadable.
+Persistent observation failure can prevent cancellation, so the helper may finish normally while
 the wrapper preserves the requested signal status.
 The Python handler records the first request without
 raising at an arbitrary bytecode; explicit checkpoints convert it into a

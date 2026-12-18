@@ -2481,6 +2481,102 @@ test_installer_signal_supervision() {
     local -a signal_names=(HUP INT TERM)
     local -a signal_statuses=(129 130 143)
 
+    # A stopped job reports a status and PID to a plain wait under job
+    # control. Require the resumed helper's own success and collection.
+    python3 -I -B - "${COPIED_PROJECT}/install-gui.sh" "${TEST_ROOT}" <<'PY_STOPPED_HELPER'
+from contextlib import suppress
+from pathlib import Path
+import os
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# The helper cannot exit successfully until the controller resumes it.
+helper = """
+import os, signal, sys
+if sys.argv[1:] != ['uninstall', '--data-home', os.getcwd()]:
+    sys.exit(80)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
+print(os.getpid(), flush=True)
+if signal.sigtimedwait({signal.SIGCONT}, 8) is None:
+    sys.exit(81)
+print('resumed', flush=True)
+"""
+actor = r'''
+[[ $- == *m* ]] || exit 82
+wait() {
+    local rc=0
+    printf 'waiting %s\n' "${!#}"
+    builtin wait "$@" || rc=$?
+    printf 'wait %s %s\n' "${completed_pid:-missing}" "$rc"
+    # The fixture still owns a stopped job if the wrapper returns early.
+    if ((rc != 0)); then builtin wait -f "$INSTALLER_HELPER_PID" || :; fi
+    # If the controller resumes us before Bash handles STOP, also check
+    # the termination-only mode required with inherited job control.
+    if [[ $- == *m* && $1 != -f ]]; then exit 83; fi
+    return "$rc"
+}
+source ./install-gui.sh uninstall
+'''
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as work:
+    root = Path(work).resolve(strict=True)
+    (root / "install-gui.sh").write_bytes(Path(sys.argv[1]).read_bytes())
+    (root / "private-launcher-manager.py").write_text(helper, encoding="utf-8")
+    env = dict(os.environ, SHELLOPTS="monitor", XDG_DATA_HOME=str(root))
+    with subprocess.Popen(["bash", "-c", actor], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True) as wrapper:
+        try:
+            ready = []
+            for _ in range(2):
+                if not select.select([wrapper.stdout], [], [], 5)[0]:
+                    raise RuntimeError("helper or wait readiness missing")
+                ready.append(wrapper.stdout.readline())
+            line, wait_line = sorted(ready)
+            pid = int(line)
+            if wait_line != f"waiting {pid}\n".encode("ascii"):
+                raise RuntimeError("helper PID mismatch")
+            stat = Path(f"/proc/{pid}/stat")
+            descriptor = os.pidfd_open(pid)
+            try:
+                if int(stat.read_bytes().rsplit(b") ", 1)[1].split()[1]) != wrapper.pid:
+                    raise RuntimeError("unexpected launcher parent")
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+                try:
+                    deadline = time.monotonic() + 3
+                    while stat.read_bytes().rsplit(b") ", 1)[1].split()[0] != b"T":
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("helper never stopped")
+                        time.sleep(0.005)
+                    early = bool(select.select([wrapper.stdout], [], [], 0.25)[0])
+                finally:
+                    try:
+                        signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                    except OSError:
+                        # A stopped helper cannot run its own timeout.
+                        with suppress(OSError):
+                            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                        raise
+            finally:
+                os.close(descriptor)
+            output, errors = wrapper.communicate(timeout=5)
+            if early or wrapper.returncode or output != f"resumed\nwait {pid} 0\n".encode("ascii") or stat.exists():
+                raise RuntimeError(("launcher did not collect the resumed helper", early, output, errors, wrapper.returncode))
+        finally:
+            if wrapper.poll() is None:
+                # Let the wrapper retire its own helper even if observation
+                # failed before its pidfd was available. The helper also
+                # bounds its own wait for CONT to eight seconds.
+                wrapper.terminate()
+                try:
+                    wrapper.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    wrapper.kill()
+                    wrapper.wait()
+PY_STOPPED_HELPER
+
     # A PID retained across a completed wait must never authorize signaling a
     # same-UID process that is not a direct child of the installer wrapper.
     installer_source_copy="${TEST_ROOT}/install-gui-source-only.sh"

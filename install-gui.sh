@@ -240,9 +240,10 @@ run_private_launcher_helper() {
 
     while true; do
         helper_status=0
-        # Bash sets the PID only when it obtains the child's status. A
-        # trapped signal can interrupt wait with the same code as a child.
-        wait -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
+        # With inherited job control a stopped child can also set the PID.
+        # Require termination, then distinguish a collected status from a
+        # trapped signal that interrupted the wait with the same code.
+        wait -f -p completed_pid "${INSTALLER_HELPER_PID}" || helper_status=$?
         if [[ -v completed_pid ]]; then
             break
         fi
