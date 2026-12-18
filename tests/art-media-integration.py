@@ -768,6 +768,7 @@ class MediaValidationTests(unittest.TestCase):
         for index, field, bit, reason in (
                 (0, "default", 1, "Output video default disposition is invalid"),
                 (1, "default", 1, "Output default track disposition differs from the selection"),
+                (1, "forced", 0, "Output forced audio disposition differs from the selection"),
                 (2, "forced", 0, "Output forced subtitle disposition differs from the selection")):
             for value in (bool(bit), float(bit)):
                 with self.subTest(index=index, field=field, value=value):
@@ -782,6 +783,8 @@ class MediaValidationTests(unittest.TestCase):
         self.probe["streams"][2]["disposition"]["forced"] = 1
         MEDIA.validate_media(self.probe, self.expected, {})
         self.probe["streams"][1]["disposition"]["forced"] = 1
+        with self.assertRaisesRegex(MEDIA.MediaError, r"^Output forced audio disposition differs from the selection\Z"):
+            MEDIA.validate_media(self.probe, self.expected, {})
         for value in (True, "1"):
             self.expected["audio"][0]["forced"] = value
             with self.subTest(audio_forced=value), self.assertRaisesRegex(MEDIA.MediaError, "^Forced audio disposition is invalid$"):

@@ -242,7 +242,7 @@ PY_PLAN_REDACTION
     assert_mock_result_absent "${invalid_probe_result}" \
         'A result file was published after FFprobe validation failed.'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'FFprobe failure diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: probe-error' \
@@ -250,7 +250,7 @@ PY_PLAN_REDACTION
     assert_text_contains "${ASSERT_OUTPUT}" \
         '[MEDIA_VALIDATION] FFprobe could not validate the media contents.' \
         'FFprobe failure advice follows the verified reason'
-    assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the retained media before retrying.' \
+    assert_text_contains "${ASSERT_OUTPUT}" 'Inspect the reported media location before retrying.' \
         'FFprobe failure preserves the need for inspection'
     rm -f -- "${OUTPUT_DIR}/Mock media [abc123].webm"
 
@@ -638,8 +638,7 @@ for reason, explanation in (
                                         'YTDLP_POSTPROCESS|error|MediaValidation'], 'validation protocol changed'
     assert f'Media validation reason: {reason}\n' in result.stderr
     assert '[MEDIA_VALIDATION]' in result.stderr and explanation in result.stderr
-    inspection = 'Inspect the reported media location' if reason == 'missing-or-empty-file' else 'Inspect the retained media'
-    assert inspection in result.stderr, 'missing media inspection advice'
+    assert 'Inspect the reported media location' in result.stderr, 'missing media inspection advice'
     assert media.read_bytes() == b'unchanged retained fixture', 'diagnostic changed retained media'
 
 snapshot_code = '''
@@ -664,6 +663,11 @@ missing = root / 'absent.media'
 (root / 'path-record').write_text(str(missing) + '\n')
 before_missing = snapshot(root)
 missing_validation = r'''
+probe_marker=$1/unexpected-probe
+capture_media_probe() {
+    : >"${probe_marker}"
+    exit 94
+}
 PATH_RECORD_FD_PATH=$1/path-record
 MODE=video
 MACHINE_PROGRESS=true
@@ -671,10 +675,13 @@ HLS_SOURCE_TO_CLEAN=''
 validate_and_publish_result
 '''
 result = run(missing_validation)
+assert not (root / 'unexpected-probe').exists(), 'missing file reached FFprobe admission'
 assert result.returncode == 65, 'missing-file diagnostic changed the refusal status'
 assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|MediaValidation',
                                     'YTDLP_POSTPROCESS|error|MediaValidation'], 'missing-file protocol changed'
 assert 'Media validation reason: missing-or-empty-file\n' in result.stderr
+assert f'Error: the final media file failed validation: {missing}\n' in result.stderr
+assert 'failed FFprobe validation' not in result.stderr, 'missing file reported as an FFprobe failure'
 assert 'Inspect the reported media location' in result.stderr
 assert 'The media file was retained' not in result.stderr, 'missing file was advertised as retained'
 assert 'Inspect the media location and any remaining files' in result.stderr
@@ -833,7 +840,7 @@ test_mock_runtime_media_validation() {
     assert_mock_result_absent "${truncated_tail_result}" \
         'Tail-truncated media published a result file.'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'tail-truncation validation diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: tail-inconsistent' \

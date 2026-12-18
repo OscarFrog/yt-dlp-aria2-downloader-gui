@@ -873,7 +873,7 @@ def validate_media(probe: dict, expected: dict, plan: dict, *, source: bool = Fa
                     raise MediaError("Output default track disposition differs from the selection")
                 forced = disposition.get("forced", 0)
                 if type(forced) is not int or forced != int(track["role"] == "forced"):
-                    raise MediaError("Output forced subtitle disposition differs from the selection")
+                    raise MediaError(f"Output forced {kind} disposition differs from the selection")
         prepared = read_subtitle_reference(reference, expected)
         cues = probe.get("subtitle_cues", {})
         if not isinstance(cues, dict) or set(cues) != {track["id"] for track in prepared["tracks"]}:

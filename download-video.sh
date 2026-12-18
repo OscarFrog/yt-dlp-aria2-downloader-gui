@@ -228,7 +228,7 @@ cleanup() {
             fi
         else
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            engine_stderr "Warning: preserving an unverified temporary HLS remux: ${HLS_REMUX_TMP}"
+            engine_stderr "Warning: preserving an unverified temporary MKV remux: ${HLS_REMUX_TMP}"
         fi
     fi
     if [[ -n ${HLS_REMUX_FD} ]]; then
@@ -4743,10 +4743,10 @@ validate_hls_duration_parity() {
     fi
 
     emit_machine_postprocess error FFmpegVideoRemuxer
-    error 'the remuxed MKV is substantially shorter than the repaired HLS source.'
+    error 'the remuxed MKV is substantially shorter than its source.'
     engine_stderr \
         "Source duration: ${source_duration_us} us; remuxed duration: ${final_duration_us} us; allowed loss: ${hls_duration_tolerance_us} us." \
-        "The repaired HLS intermediate was retained at: ${source_path}"
+        "Last known remux source path (verify before use): ${source_path}"
     exit 65
 }
 
@@ -4769,7 +4769,7 @@ hls_remux_temp_identity_matches() {
 close_hls_remux_fd() {
     if [[ -n ${HLS_REMUX_FD} ]]; then
         if ! { exec {HLS_REMUX_FD}>&-; } 2>/dev/null; then
-            engine_stderr 'Warning: unable to close the authenticated HLS remux descriptor.'
+            engine_stderr 'Warning: unable to close the authenticated MKV remux descriptor.'
         fi
     fi
     HLS_REMUX_FD=''
@@ -4793,7 +4793,7 @@ remove_owned_hls_remux_temp() {
     # shellcheck disable=SC2310 # Failure preserves an identity-changed path.
     if ! hls_remux_temp_identity_matches; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: preserving a changed temporary HLS remux: ${HLS_REMUX_TMP}"
+        engine_stderr "Warning: preserving a changed temporary MKV remux: ${HLS_REMUX_TMP}"
         HLS_REMUX_TMP=''
         HLS_REMUX_TMP_IDENTITY=''
         close_hls_remux_fd
@@ -4828,7 +4828,7 @@ preserve_verified_hls_remux() {
         || ! private_directory_chain_is_safe "${retained_remux_dir:-/}" \
         || [[ -L ${retained_remux_path} || ! -f ${retained_remux_path} ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: preserving a changed temporary HLS remux in place: ${retained_remux_path}"
+        engine_stderr "Warning: preserving a changed temporary MKV remux in place: ${retained_remux_path}"
     else
         retained_remux_identity=${HLS_REMUX_TMP_IDENTITY}
         retained_remux_name=${retained_remux_path##*/}
@@ -4851,7 +4851,7 @@ preserve_verified_hls_remux() {
             current_retained_identity "${retained_remux_path}" regular-file \
             || [[ ${current_retained_identity} != "${retained_remux_identity}" ]]; then
             MEDIA_WORKSPACE_CLEANUP_SAFE=false
-            engine_stderr "Warning: preserving an identity-changed retained HLS remux: ${retained_remux_path}"
+            engine_stderr "Warning: preserving an identity-changed retained MKV remux: ${retained_remux_path}"
         else
             if [[ -n ${MEDIA_WORKSPACE} ]]; then
                 MEDIA_RETAINED_PATHS+=("${retained_remux_path}")
@@ -4882,14 +4882,14 @@ publish_hls_remux_result() {
         current_source_identity "${source_path}" regular-file \
         || [[ ${current_source_identity} != "${source_identity}" ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the repaired HLS source changed during remux; refusing publication.'
+        error 'the source changed during remuxing; refusing publication.'
         preserve_verified_hls_remux
         exit 13
     fi
     # shellcheck disable=SC2310 # A changed temporary inode forbids publication.
     if ! hls_remux_temp_identity_matches; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary HLS remux changed before publication.'
+        error 'the temporary MKV remux changed before publication.'
         preserve_verified_hls_remux
         exit 13
     fi
@@ -4898,7 +4898,7 @@ publish_hls_remux_result() {
         || [[ ! ${opened_remux_identity} =~ ^[0123456789]+:[0123456789]+$ ]] \
         || [[ ${opened_remux_identity} != "${HLS_REMUX_TMP_IDENTITY}" ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary HLS remux changed while it was opened for publication.'
+        error 'the temporary MKV remux changed while it was opened for publication.'
         preserve_verified_hls_remux
         exit 13
     fi
@@ -4927,14 +4927,14 @@ publish_hls_remux_result() {
         # shellcheck disable=SC2310 # An unconfirmed parent forbids the fallback move.
         if ! private_directory_chain_is_safe "${remux_parent:-/}"; then
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'the HLS remux directory changed before fallback publication.'
+            error 'the MKV remux directory changed before fallback publication.'
             preserve_verified_hls_remux
             exit 13
         fi
         # shellcheck disable=SC2310 # A changed pathname forbids the fallback move.
         if ! hls_remux_temp_identity_matches; then
             emit_machine_postprocess error FFmpegVideoRemuxer
-            error 'the temporary HLS remux changed during publication.'
+            error 'the temporary MKV remux changed during publication.'
             preserve_verified_hls_remux
             exit 13
         fi
@@ -4965,11 +4965,11 @@ publish_hls_remux_result() {
     HLS_REMUX_PUBLICATION_PENDING=false
     # shellcheck disable=SC2310 # A changed path is deliberately preserved.
     if ! remove_owned_hls_remux_temp && [[ -n ${HLS_REMUX_TMP} ]]; then
-        engine_stderr "Warning: unable to remove the published HLS remux temporary name: ${HLS_REMUX_TMP}"
+        engine_stderr "Warning: unable to remove the published MKV remux temporary name: ${HLS_REMUX_TMP}"
     fi
     if ! printf '%s\n' "${final_path}" >"${PATH_RECORD_FD_PATH}"; then
         error 'unable to record the final MKV path.'
-        engine_stderr "The repaired HLS intermediate was retained at: ${source_path}"
+        engine_stderr "Last known remux source path (verify before use): ${source_path}"
         exit 13
     fi
     emit_machine_postprocess finished FFmpegVideoRemuxer
@@ -4986,10 +4986,10 @@ remove_repaired_hls_source() {
         current_source_identity "${HLS_SOURCE_TO_CLEAN}" regular-file \
         || [[ ${current_source_identity} != "${HLS_SOURCE_TO_CLEAN_IDENTITY}" ]]; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: preserving a changed repaired HLS source: ${HLS_SOURCE_TO_CLEAN}"
+        engine_stderr "Warning: preserving a changed remux source: ${HLS_SOURCE_TO_CLEAN}"
     elif ! rm -f -- "${HLS_SOURCE_TO_CLEAN}"; then
         MEDIA_WORKSPACE_CLEANUP_SAFE=false
-        engine_stderr "Warning: unable to remove the repaired HLS intermediate: ${HLS_SOURCE_TO_CLEAN}"
+        engine_stderr "Warning: unable to remove the intermediate file: ${HLS_SOURCE_TO_CLEAN}"
     fi
     HLS_SOURCE_TO_CLEAN=''
     HLS_SOURCE_TO_CLEAN_IDENTITY=''
@@ -5047,7 +5047,7 @@ read_media_temp_name() {
     printf '%s' "${record}"
 }
 
-# Remux an authenticated HLS intermediate. ARTE additionally validates every
+# Remux an authenticated intermediate. ARTE additionally validates every
 # selected track before publishing the distinct multitrack result name.
 remux_hls_result() {
     local hls_source_path
@@ -5064,11 +5064,11 @@ remux_hls_result() {
     local -a remux_options=(-map 0 -dn -ignore_unknown -c copy)
     local -a reference_options=()
 
-    # Until both fields are registered, EXIT cannot distinguish the repaired
+    # Until both fields are registered, EXIT cannot distinguish the completed
     # source from disposable workspace files, even on a signal during stat.
     MEDIA_WORKSPACE_HANDOFF_PENDING=true
     hls_source_path=$(<"${PATH_RECORD_FD_PATH}") || {
-        error 'unable to read the repaired HLS file path.'
+        error 'unable to read the intermediate file path.'
         exit 13
     }
 
@@ -5087,10 +5087,10 @@ remux_hls_result() {
     fi
     # Authenticate and retain the intermediate before a track validator can
     # refuse it. A refused result remains useful for inspection, not publication.
-    # shellcheck disable=SC2310 # Failure rejects an unsafe repaired source.
+    # shellcheck disable=SC2310 # Failure rejects an unsafe remux source.
     if ! get_path_identity \
         hls_source_identity "${hls_source_path}" regular-file; then
-        error 'the repaired HLS source is missing or unsafe.'
+        error 'the remux source is missing or unsafe.'
         exit 13
     fi
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
@@ -5131,8 +5131,8 @@ remux_hls_result() {
         hls_source_duration_us "${hls_source_path}" 2>/dev/null
     if [[ ! ${hls_source_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'unable to determine the repaired HLS source duration; refusing an unverifiable remux.'
-        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
+        error 'unable to determine the remux source duration; refusing an unverifiable remux.'
+        engine_stderr "Last known remux source path (verify before use): ${hls_source_path}"
         exit 65
     fi
     if [[ ${MACHINE_PROGRESS} == true ]]; then
@@ -5199,8 +5199,8 @@ remux_hls_result() {
     ffmpeg_status=${DOWNLOAD_STATUS}
     if ((ffmpeg_status != 0)); then
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error "unable to remux the repaired HLS file into MKV (FFmpeg status ${ffmpeg_status})."
-        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
+        error "unable to remux the intermediate file into MKV (FFmpeg status ${ffmpeg_status})."
+        engine_stderr "Last known remux source path (verify before use): ${hls_source_path}"
         exit "${ffmpeg_status}"
     fi
     # Register any cleanup veto before replaying a signal from the probe.
@@ -5215,7 +5215,7 @@ remux_hls_result() {
         close_hls_remux_fd
         finish_signal_registration
         emit_machine_postprocess error FFmpegVideoRemuxer
-        error 'the temporary HLS remux changed while FFmpeg was running.'
+        error 'the temporary MKV remux changed while FFmpeg was running.'
         exit 13
     fi
     finish_signal_registration
@@ -5225,7 +5225,7 @@ remux_hls_result() {
     if [[ ! ${hls_final_duration_us} =~ ^[1-9][0-9]*$ ]]; then
         emit_machine_postprocess error FFmpegVideoRemuxer
         error 'unable to determine the remuxed MKV duration; refusing to publish an unverifiable result.'
-        engine_stderr "The repaired HLS intermediate was retained at: ${hls_source_path}"
+        engine_stderr "Last known remux source path (verify before use): ${hls_source_path}"
         exit 65
     fi
     validate_hls_duration_parity \
@@ -5307,37 +5307,37 @@ validate_and_publish_result() {
 
     if ((validation_status != 0)); then
         emit_machine_postprocess error MediaValidation
-        error "the final media file failed FFprobe validation: ${final_media_path}"
+        error "the final media file failed validation: ${final_media_path}"
         engine_stderr "Media validation reason: ${FINAL_MEDIA_VALIDATION_REASON:-unknown}"
         case ${FINAL_MEDIA_VALIDATION_REASON:-unknown} in
             missing-or-empty-file)
                 engine_stderr '[MEDIA_VALIDATION] Final media validation failed: the file is missing or empty. Inspect the reported media location before retrying.'
                 ;;
             missing-audio)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the retained media and selected format before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] Final media validation found no audio stream. Inspect the reported media location and selected format before retrying.'
                 ;;
             missing-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the retained media and selected video format before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] Final media validation found no content video stream. Inspect the reported media location and selected video format before retrying.'
                 ;;
             unexpected-content-video)
-                engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the retained media and selected audio format before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] Final audio validation found a content video stream. Inspect the reported media location and selected audio format before retrying.'
                 ;;
             probe-timeout)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the retained media and storage availability before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] FFprobe validation stopped. A timeout or an early process exit is possible. Inspect the reported media location and storage availability before retrying.'
                 ;;
             probe-error | probe-tail-error)
-                engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the retained media before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] FFprobe could not validate the media contents. Inspect the reported media location before retrying.'
                 ;;
             tail-inconsistent)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the retained media before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm the declared end of the media. Inspect the reported media location before retrying.'
                 ;;
             *)
-                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the retained media and diagnostic output before retrying.'
+                engine_stderr '[MEDIA_VALIDATION] Final media validation could not confirm a usable result. Inspect the reported media location and diagnostic output before retrying.'
                 ;;
         esac
         engine_stderr 'Validation did not confirm a usable media result. Inspect the media location and any remaining files; no successful result was published.'
         if [[ -n ${HLS_SOURCE_TO_CLEAN} ]]; then
-            engine_stderr "The repaired HLS intermediate was retained at: ${HLS_SOURCE_TO_CLEAN}"
+            engine_stderr "Last known remux source path (verify before use): ${HLS_SOURCE_TO_CLEAN}"
         fi
         exit 65
     fi

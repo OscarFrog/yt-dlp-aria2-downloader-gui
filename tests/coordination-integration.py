@@ -1905,8 +1905,8 @@ require_install_tree_commands"""
             ('download-video.sh', 'MACHINE_PROGRESS=false\nvalidate_hls_duration_parity 4000000 3000000 foreign', 65,
              b'Source duration: 4000000 us; remuxed duration: 3000000 us; allowed loss: 500000 us.\n'),
             ('download-video.sh', validation, 65, b'Media validation reason: missing-audio\n'),
-            ('download-video.sh', changed, 13, b'Warning: preserving a changed temporary HLS remux in place: foreign\n'),
-            ('download-video.sh', source_changed, 0, b'Warning: preserving a changed repaired HLS source: foreign\n'),
+            ('download-video.sh', changed, 13, b'Warning: preserving a changed temporary MKV remux in place: foreign\n'),
+            ('download-video.sh', source_changed, 0, b'Warning: preserving a changed remux source: foreign\n'),
             ('download-video.sh', 'parse_arguments --mode', 2, b'Error: option --mode requires a value.\n'),
             ('download-video.sh', 'parse_arguments --unknown', 2, b'Error: unknown option: --unknown\n'),
             ('download-video.sh', 'parse_arguments; resolve_requested_url', 2, b'Error: a video URL is required.\n'),
@@ -2110,7 +2110,7 @@ exit 88
                 self.assertEqual(result.returncode, 13, result.stderr)
                 self.assertEqual(result.stdout, b'link refused\n')
                 self.assertIn(fault.encode(), (root / 'observed').read_bytes().splitlines())
-                message = b'HLS remux directory' if route == 'remux' else b'result-file directory'
+                message = b'MKV remux directory' if route == 'remux' else b'result-file directory'
                 self.assertIn(message + b' changed before fallback publication', result.stderr)
                 self.assertNotIn('final', os.listdir(root))
                 self.assertEqual((root / 'source').read_bytes(), b'repaired')
@@ -2317,9 +2317,9 @@ exit 91
                 if mode == 'published-late':
                     self.assertIn(b'the remuxed media changed before validation.', result.stderr)
                 if mode == 'source-lookup':
-                    self.assertIn(b'the repaired HLS source is missing or unsafe.', result.stderr)
+                    self.assertIn(b'the remux source is missing or unsafe.', result.stderr)
                 if mode == 'record-missing':
-                    self.assertIn(b'unable to read the repaired HLS file path.', result.stderr)
+                    self.assertIn(b'unable to read the intermediate file path.', result.stderr)
                 if mode == 'published-change':
                     self.assertIn(b'the final MKV identity changed during publication.', result.stderr)
                 self.assertNotIn(b'unbound variable', result.stderr)
@@ -3858,8 +3858,8 @@ exit "$2"
                 ('resource-state', 75, b'Warning: resource ownership checkpoint failed; '
                                        b'ambiguous media will not be resumed.\n'),
                 ('cleanup-workspace', 73, b'Warning: local media workspace cleanup was incomplete: media\n'),
-                ('remux', 74, b'Warning: preserving a changed temporary HLS remux: output/foreign\n'),
-                ('descriptor', 76, b'Warning: unable to close the authenticated HLS remux descriptor.\n'),
+                ('remux', 74, b'Warning: preserving a changed temporary MKV remux: output/foreign\n'),
+                ('descriptor', 76, b'Warning: unable to close the authenticated MKV remux descriptor.\n'),
             ):
                 expected = b'resource-state\n'
                 if fault != 'remux':

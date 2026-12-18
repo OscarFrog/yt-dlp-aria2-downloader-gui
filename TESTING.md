@@ -3134,6 +3134,10 @@ The automated suite checks, among other things:
   an empty field or a complete prefix missing one argument. Require the exact helper invocation, evidence of the
   reply, the remux diagnostic and status 65 before the existing MKV can
   cause status 13. The complete reply must still reach the collision.
+  With an admissible source, inject FFmpeg status 9 after checking the
+  duration probe and remux arguments. Require the exact machine events,
+  the original status and a profile-neutral recovery hint. A missing file
+  must not be attributed to FFprobe before the probe runs.
   Verify preserved media, private metadata removal and no publication.
   Load the real signal library in the source-only recovery and diagnostic
   fixtures. A vanished process must allow both inventories to finish.
@@ -5491,7 +5495,7 @@ Both local and simulated cases check for destination staging, path and
 publication residues. The simulation does not reproduce
 SMB caching, reconnects, Unix-extension behavior or kernel-blocked syscalls.
 For negative media cases, require status 65, no published result entry,
-the FFprobe validation diagnostic and exactly one matching validation reason.
+the final media validation diagnostic and exactly one matching validation reason.
 Truncation expects `tail-inconsistent`, a video without audio expects
 `missing-audio`, and the cover and unextracted audio mutations expect
 `unexpected-content-video`. An earlier refusal cannot qualify the case.

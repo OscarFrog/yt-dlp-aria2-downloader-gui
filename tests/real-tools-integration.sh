@@ -310,7 +310,7 @@ import sys
 
 log = Path(sys.argv[1])
 expected = sys.argv[2].encode("ascii")
-prefix = b"Error: the final media file failed FFprobe validation: "
+prefix = b"Error: the final media file failed validation: "
 matches = 0
 previous = b""
 with log.open("rb") as stream:

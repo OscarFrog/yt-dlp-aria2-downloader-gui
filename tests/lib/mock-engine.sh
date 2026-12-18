@@ -363,7 +363,7 @@ test_mock_engine_audio_downloads() {
         'Audio mode published a result-file while content video remained.'
     assert_path_mode "${OUTPUT_DIR}/Mock media [abc123].webm" 600 'rejected audio stays private'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'the final media file failed FFprobe validation:' \
+        'the final media file failed validation:' \
         'audio content-video rejection diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: unexpected-content-video' \
@@ -602,7 +602,7 @@ test_mock_engine_video_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video-without-audio'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'missing-audio validation diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         'Media validation reason: missing-audio' \
@@ -619,7 +619,7 @@ test_mock_engine_video_downloads() {
         --output-dir "${OUTPUT_DIR}" --mode video \
         -- 'https://example.com/watch?v=video-cover-art-only'
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'final media file failed FFprobe validation' \
+        'final media file failed validation' \
         'cover-art-only validation diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" \
         '[MEDIA_VALIDATION] Final media validation found no content video stream.' \
@@ -1063,7 +1063,7 @@ test_mock_engine_youtube_hls() {
         --result-file "${hls_temp_replacement_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-temp-replacement' {hls_output_fd}<&-
     assert_text_contains "${ASSERT_OUTPUT}" \
-        'temporary HLS remux changed while FFmpeg was running' \
+        'temporary MKV remux changed while FFmpeg was running' \
         'temporary HLS remux identity diagnostic'
     shopt -s nullglob
     hls_temp_replacement_temps=("${OUTPUT_DIR}"/.yt-dlp-remux.*.mkv)
@@ -1141,7 +1141,7 @@ test_mock_engine_youtube_hls() {
             --result-file "${oversized_duration_result}" \
             -- 'https://www.youtube.com/watch?v=youtube-hls-duration-overflow' {hls_output_fd}<&-
         assert_text_contains "${ASSERT_OUTPUT}" \
-            'unable to determine the repaired HLS source duration' \
+            'unable to determine the remux source duration' \
             'oversized HLS duration diagnostic'
         assert_hls_duration_reply "${duration_capture}" source "${oversized_hls_duration}"
         assert_mock_result_absent "${oversized_duration_result}" \
@@ -1165,7 +1165,7 @@ test_mock_engine_youtube_hls() {
         --youtube-hls-firefox --machine-progress --result-file "${youtube_hls_source_duration_result}" \
         -- 'https://www.youtube.com/watch?v=youtube-hls-source-duration' {hls_output_fd}<&-
     assert_hls_duration_reply "${duration_capture}" source
-    assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the repaired HLS source duration' 'unknown HLS source duration diagnostic'
+    assert_text_contains "${ASSERT_OUTPUT}" 'unable to determine the remux source duration' 'unknown HLS source duration diagnostic'
     assert_text_contains "${ASSERT_OUTPUT}" 'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer' 'unknown HLS source duration machine error'
     assert_mock_result_absent "${youtube_hls_source_duration_result}" \
         'Unknown HLS source duration published a result file.'
@@ -2601,6 +2601,7 @@ PROCESS_SUPERVISOR=fixture-supervisor
 ARTE_ENABLED=true
 MODE=video
 MACHINE_PROGRESS=false
+if [[ ${fixture_case} == remux-ffmpeg ]]; then MACHINE_PROGRESS=true; fi
 YOUTUBE_HLS_FIREFOX=false
 REUSE_CURRENT_SESSION=false
 PRIVATE_TRANSPORT=native
@@ -2703,6 +2704,23 @@ run_supervised_command() {
                 REQUESTED_EXIT_STATUS=143
             fi
             ;;
+        *' ffprobe '*)
+            [[ ${fixture_case} == remux-ffmpeg && $# == 17 && $1 == python3 &&
+                $2 == -I && $3 == -B && $4 == fixture-supervisor &&
+                $5 == --timeout && $6 == 15 && $7 == --grace && $8 == 2 && $9 == -- &&
+                ${10} == ffprobe && ${11} == -v && ${12} == error &&
+                ${13} == -show_entries && ${14} == format=duration && ${15} == -of &&
+                ${16} == default=noprint_wrappers=1:nokey=1 && ${17} == "${MEDIA_WORKSPACE}/Ring.mkv" ]] || exit 91
+            printf '4.000000\n'
+            ;;
+        *' ffmpeg '*)
+            [[ ${fixture_case} == remux-ffmpeg && $# == 16 && $1 == ffmpeg &&
+                ${11} == -i && ${12} == "${MEDIA_WORKSPACE}/Ring.mkv" &&
+                ${13} == -c && ${14} == copy && ${15} == -y &&
+                -n ${HLS_REMUX_TMP} && ${16} == "${HLS_REMUX_TMP}" && -f ${16} ]] || exit 90
+            printf 'injected remux failure\n' >&2
+            DOWNLOAD_STATUS=9
+            ;;
         *) exit 96 ;;
     esac
 }
@@ -2736,7 +2754,7 @@ def snapshot(directory):
 
 cases = {'components': 65, 'source': 65, 'components-cancel': 130, 'source-cancel': 143,
          'collision': 13, 'symlink': 13, 'remux-partial': 65, 'remux-empty': 65, 'remux-prefix': 65,
-         'reaped-signal': 143, 'stale-planning-status': 143,
+         'reaped-signal': 143, 'stale-planning-status': 143, 'remux-ffmpeg': 9,
          'partial-cancel': 130, 'success': 0, 'cleanup-refused': 0}
 for name, status in cases.items():
     case = root / name
@@ -2789,6 +2807,16 @@ for name, status in cases.items():
     if name in ('collision', 'remux-partial', 'remux-empty', 'remux-prefix'):
         assert result.stderr.splitlines().count('remux reply ' + name) == 1, name
         assert result.stderr.splitlines().count('Error: invalid remux arguments.') == int(name != 'collision'), name
+    if name == 'remux-ffmpeg':
+        assert result.stderr.splitlines().count('injected remux failure') == 1, name
+        assert result.stdout.splitlines() == ['YTDLP_POSTPROCESS|started|FFmpegVideoRemuxer',
+                                             'FFMPEG_PROGRESS_DURATION|4000000',
+                                             'YTDLP_POSTPROCESS|error|FFmpegVideoRemuxer'], name
+        assert 'Error: unable to remux the intermediate file into MKV (FFmpeg status 9).' in result.stderr, name
+        assert f'Last known remux source path (verify before use): {media}/Ring.mkv\n' in result.stderr
+    if name == 'symlink':
+        assert 'Error: the remux source is missing or unsafe.' in result.stderr, name
+    assert not any(' HLS ' in line.split(': /', 1)[0] for line in result.stderr.splitlines()), name
     assert not metadata.exists(), (name, 'private extraction metadata survived cleanup', result.stderr)
     assert external.read_bytes() == b'foreign target remains unchanged', name
     assert 'PRIVATE_RECOVERY_SENTINEL' not in result.stdout + result.stderr, name
