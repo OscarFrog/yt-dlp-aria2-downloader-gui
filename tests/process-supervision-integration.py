@@ -6428,7 +6428,15 @@ if [[ $scenario == multiline ]]; then
 fi
 token=fixture
 [[ $scenario != unmarked ]] || token=other
+if [[ $scenario == folded* ]]; then
+    shopt -s nocasematch failglob
+    [[ $scenario != folded_mismatch ]] || token=Fixture
+fi
 printf 'YTDLP_ARIA2_GUI_WORKER_TOKEN=%s\0' "$token" >900001/environ
+if [[ $scenario == folded_thread ]]; then
+    mkdir -p 900001/task/900003
+    mv 900001/environ 900001/task/900003/environ
+fi
 if [[ $scenario == veto || $scenario == *_sid || $scenario == *_lookup ]]; then
     # A live unmarked consumer bars retirement unless its SID excludes membership.
     mkdir 900002
@@ -6456,6 +6464,10 @@ injected=false
 read() {
     builtin read "$@" || return 1
     if [[ ${*: -1} == environment_entry ]]; then
+        if [[ $scenario == folded* ]]; then
+            shopt -q nocasematch failglob && test "$environment_entry" = "YTDLP_ARIA2_GUI_WORKER_TOKEN=$token" || exit 97
+            printf 'case %s\n' "$token"
+        fi
         printf 'token read\n'
     elif [[ ${*: -1} == process_fields && $injected == false ]] &&
         { [[ $scenario == recheck && $reads == 2 ]] || [[ $scenario == subgroup && $reads == 3 ]]; }; then
@@ -6530,6 +6542,8 @@ exit 143
         lookups = ('veto_lookup', 'retired_lookup')
         for action, role, call in cases:
             scenarios = ['stable', 'short', 'no_lf', 'renamed', 'replaced', 'unmarked', 'recheck']
+            if role in ('member', 'leader'):
+                scenarios.extend(('folded_exact', 'folded_thread', 'folded_mismatch'))
             if role == 'member':
                 scenarios.append('multiline')
             if action == 'TERM':
@@ -6582,12 +6596,19 @@ exit 143
                         observed = 'consumer SID 0\ntoken read\n'
                     elif scenario in ('veto_thread', 'retired'):
                         observed = 'consumer checked\n' + ('token read\n' if scenario == 'retired' else '')
+                    elif scenario == 'folded_mismatch':
+                        observed = 'case Fixture\ntoken read\n'
+                        # KILL also checks presence independently of the marker.
+                        if action == 'KILL' and role == 'member':
+                            observed += 'observed folded_mismatch\n'
                     elif scenario != 'unmarked':
+                        if scenario in ('folded_exact', 'folded_thread'):
+                            observed = 'case fixture\n' + observed
                         observed += f'observed {scenario}\n'
                         if scenario in ('recheck', 'subgroup'):
                             observed += 'split failed\n'
                     # A token-only group leader still needs an unambiguous name.
-                    deliver = scenario in ('stable', 'multiline', 'retired', 'retired_zero_sid',
+                    deliver = scenario in ('stable', 'folded_exact', 'folded_thread', 'multiline', 'retired', 'retired_zero_sid',
                                            'retired_lookup') or (scenario == 'renamed' and role == 'member')
                     delivery = call if deliver else ''
                     self.assertEqual(result.stdout, f'{observed}{delivery}completed\n')
@@ -6675,6 +6696,12 @@ mapfile() {
         [[ $scenario != zombie ]] || comm=$'a) Z\nthread'
         case $scenario in
             member-ticks) write_state 900000001 Z "$comm" "$fixture_session" 1_7 ;;
+            missing-tasks)
+                write_state 900000001 Z "$comm"
+                shopt -s failglob
+                mv 900000001/task departed-tasks || exit 93
+                printf '%s' "$scenario" >injected || exit 94
+                ;;
             task-ticks) write_state 900000001 Z "$comm" "$fixture_session" 12345 1_7 ;;
             *) write_state 900000001 Z "$comm" ;;
         esac
@@ -6693,6 +6720,11 @@ read() {
     if [[ ${*: -1} == fields ]]; then
         # A single zombie task is read twice, then the leader is revalidated.
         ((task_reads += 1))
+        if [[ $scenario == lost-tasks && $task_reads == 1 ]]; then
+            shopt -s failglob
+            mv 900000001/task departed-tasks || exit 95
+            printf '%s' "$scenario" >injected || exit 96
+        fi
         if [[ $scenario == task-ticks && $task_reads == 1 ]]; then
             [[ ${fields[19]} == 1_7 ]] || exit 82
             printf '%s' "$scenario" >"$FIXTURE_ROOT/injected"
@@ -6752,7 +6784,7 @@ printf '%s\n' "$status"
         for label, (probe, suffix, retained, released) in cases.items():
             self.assertEqual(probe.count('for observation in 1 2; do'), 1)
             faults = ('split', 'task-split', 'leader-split', 'short', 'member-ticks', 'task-ticks',
-                      'bad-sid', 'padded-sid', 'double-zero-sid')
+                      'bad-sid', 'padded-sid', 'double-zero-sid', 'missing-tasks', 'lost-tasks')
             foreign = ('foreign', 'foreign-zero', 'foreign-ticks', 'foreign-zero-ticks')
             lookups = ('open-loop', 'open-gone', 'read-loop', 'read-gone')
             for scenario in ('fork', 'one-pass', *foreign, 'zombie', 'empty-ifs', *faults, *lookups):

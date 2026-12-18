@@ -713,7 +713,12 @@ quiescent. On a failed member stat read, only a confirmed missing process
 directory permits skipping the member. Lookup errors keep the engine, GUI
 or sentinel supervising the session. The GUI observes the whole outer worker SID, including additional
 process groups; it authenticates individual targets through the inherited
-worker token and revalidated start identity. Private timed-command SIDs remain
+worker token and revalidated start identity. The complete marker must match
+byte for byte even if Bash inherited case-insensitive pattern matching.
+A missing task list does not suppress the process's own marker check.
+The engine, its sentinel and the GUI require a positive task inventory
+to establish thread quiescence. Missing tasks veto cleanup without
+interrupting the supervisor under `failglob`. Private timed-command SIDs remain
 the helper's responsibility, with the live helper connecting their lifetime to
 outer supervision. Graceful fallback to a single wrapper or child uses
 its observed start ticks and SID, which can still be the launching session

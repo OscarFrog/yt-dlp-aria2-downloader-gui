@@ -936,10 +936,13 @@ process_has_worker_identity_token() {
     [[ ${pid} =~ ^[1-9][0-9]*$ && -n ${WORKER_IDENTITY_TOKEN} ]] || return 1
     # A terminated main thread can leave siblings with the inherited marker.
     # Only threads of this already observed TGID are eligible for this proof.
-    for environment_path in "/proc/${pid}/environ" /proc/"${pid}"/task/[0-9]*/environ; do
+    # A missing task listing must not abort the independent leader read.
+    local -a task_environments=()
+    compgen -V task_environments -G "/proc/${pid}/task/[0-9]*/environ" || task_environments=()
+    for environment_path in "/proc/${pid}/environ" "${task_environments[@]}"; do
         [[ -r ${environment_path} ]] || continue
         while IFS= read -r -d '' environment_entry; do
-            if [[ ${environment_entry} == "${expected_entry}" ]]; then
+            if test "${environment_entry}" = "${expected_entry}"; then
                 return 0
             fi
         done 2>/dev/null <"${environment_path}"
@@ -1021,11 +1024,14 @@ worker_group_has_identity_token() {
 process_threads_are_quiescent() {
     local pid=$1 expected_start=$2 task_path task_observation
     local tasks="" previous_tasks=""
-    local -a fields=() task_stat=()
+    local -a fields=() task_stat=() task_paths=()
 
     for task_observation in 1 2; do
         tasks=""
-        for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
+        # A disappearing task list must veto cleanup even under failglob.
+        compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
+        for task_path in "${task_paths[@]}"; do
+            task_path+=/stat
             if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
                 || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1

@@ -2700,6 +2700,10 @@ The automated suite checks, among other things:
   embedded predicates with a controlled signal-zero probe. Confirm a stable
   witness by group or session alone, then reject short rows, signed, padded
   or separated IDs and a witness that changes membership at the last read.
+  With `failglob` set, remove the task list before either scan. Require the engine,
+  sentinel and GUI to retain ownership. With `nocasematch` also set, verify
+  the exact GUI marker in the leader and in a sibling separately. Reject a
+  case-only change after witnessing its read, with no simulated delivery.
   Require each injected row to be consumed. Live members, changed inventories
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling;

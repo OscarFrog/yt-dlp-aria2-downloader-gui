@@ -1326,11 +1326,14 @@ download_group_is_current() {
 process_threads_are_quiescent() {
     local pid=$1 expected_start=$2 task_path task_observation
     local tasks="" previous_tasks=""
-    local -a fields=() task_stat=()
+    local -a fields=() task_stat=() task_paths=()
 
     for task_observation in 1 2; do
         tasks=""
-        for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
+        # A disappearing task list must veto cleanup even under failglob.
+        compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
+        for task_path in "${task_paths[@]}"; do
+            task_path+=/stat
             if ! { mapfile -d '' -n 1 task_stat <"${task_path}"; } 2>/dev/null \
                 || [[ ${task_stat[0]-} != *$'\n' ]]; then
                 return 1
@@ -2079,11 +2082,14 @@ run_supervised_command() {
             process_threads_are_quiescent() {
                 local pid=$1 expected_start=$2 task_path task_observation
                 local tasks="" previous_tasks=""
-                local -a fields=() task_stat=()
+                local -a fields=() task_stat=() task_paths=()
 
                 for task_observation in 1 2; do
                     tasks=""
-                    for task_path in /proc/"${pid}"/task/[0-9]*/stat; do
+                    # A disappearing task list must veto cleanup even under failglob.
+                    compgen -V task_paths -G "/proc/${pid}/task/[0-9]*" || return 1
+                    for task_path in "${task_paths[@]}"; do
+                        task_path+=/stat
                         if ! { mapfile -d "" -n 1 task_stat <"${task_path}"; } 2>/dev/null \
                             || [[ ${task_stat[0]-} != *"${stat_lf}" ]]; then
                             return 1
