@@ -3216,7 +3216,10 @@ The automated suite checks, among other things:
   without logging the captured streams.
 - a private media handoff requiring the ordered selector, a separate summary
   and exactly six NUL-terminated arguments. Reject the old subtitle embedding
-  vector, a changed selector or a substituted flag without emitting a prefix;
+  vector, a changed selector or a substituted flag without emitting a prefix.
+  Inject a terminal read failure after all six fields, the five runtime
+  records and the valid transport pair. Also fail while assigning a duplicate
+  transport. No failed read may authorize the next operation;
 - an in-memory subtitle catalogue and resume check covering explicit empty header tables, origin-bound inheritance, conflicting master scopes and refusal before native transfer of a subtitle requiring private headers;
 - source and redirect admission with public headers, including an empty
   user field, invalid ports, preserved IPv6 targets, no opener or cache
@@ -3305,6 +3308,8 @@ The automated suite checks, among other things:
   engine must also refuse those examples before planning or transfer.
   Interrupt each help reader on the last, leftmost option. Require the
   incomplete-list diagnostic even if the earlier examples cover all switches.
+  Require it again when the last option was read successfully but the
+  following read reports a distinct error instead of end of input.
   Run the manager with a private PATH missing only `chmod` and require exit
   127 before storage or registry creation. Without GNU `timeout`, require
   the ordinary empty-store refusal and a complete five-line attestation

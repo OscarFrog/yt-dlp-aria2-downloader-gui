@@ -1860,6 +1860,9 @@ the leftmost option column of the C-locale help. Optional short aliases
 are accepted. Longer names and indented examples do not declare options.
 Both readers count the bytes consumed, including the final LF supplied by
 Bash, before accepting the option column. A short scan invalidates the list.
+As with the runtime attestation, transfer options and transport reply,
+a terminal Bash read status other than 1 invalidates even a complete
+record count. Status 1 itself cannot distinguish all I/O failures from EOF.
 The standalone engine still checks optional profiles only when enabled.
 Probe output failures propagate unless the probe already failed. Version and
 attestation writers stop at the first failed field. Readers must still check

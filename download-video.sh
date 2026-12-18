@@ -609,6 +609,7 @@ check_ytdlp_capabilities() {
     local LC_ALL=C
     local required_option line
     local column=-1 help_bytes=0
+    local help_status=0
     local -A available=()
     local yt_dlp_help
 
@@ -619,7 +620,11 @@ check_ytdlp_capabilities() {
     fi
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
-    while IFS= read -r line; do
+    while :; do
+        IFS= read -r line || {
+            help_status=$?
+            break
+        }
         help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
@@ -633,7 +638,7 @@ check_ytdlp_capabilities() {
     done <<<"${yt_dlp_help}" || return 1
     # The here-string appends one LF. A short scan can hide a later option
     # column and make indented examples look like supported switches.
-    if ((help_bytes != ${#yt_dlp_help} + 1)); then
+    if ((help_status != 1 || help_bytes != ${#yt_dlp_help} + 1)); then
         error 'incomplete yt-dlp capability listing.'
         return 1
     fi
@@ -843,6 +848,7 @@ check_runtime_compatibility() {
 parse_managed_runtime_attestation() {
     local LC_ALL=C
     local capture=$1 size='' line='' bytes=0
+    local read_status=0
     local yt_path yt_version deno_version root
     local -a fields=()
 
@@ -851,7 +857,11 @@ parse_managed_runtime_attestation() {
             # Measure the same open capture that supplies the records.
             if size=$(stat -Lc '%s' -- /proc/self/fd/0) \
                 && [[ ${size} =~ ^[0-9]{1,5}$ ]] && ((size < 65536)); then
-                while IFS= read -r line; do
+                while :; do
+                    IFS= read -r line || {
+                        read_status=$?
+                        break
+                    }
                     fields+=("${line}")
                     bytes=$((bytes + ${#line} + 1))
                     if ((${#fields[@]} > 5)); then
@@ -861,7 +871,7 @@ parse_managed_runtime_attestation() {
             fi
         } 2>/dev/null <"${capture}" || return 1
     fi
-    if ((${#fields[@]} != 5)) || ! test "${bytes}" = "${size}"; then
+    if ((read_status != 1 || ${#fields[@]} != 5)) || ! test "${bytes}" = "${size}"; then
         error 'the managed runtime attestation is malformed or unsupported.'
         return 1
     fi
@@ -4167,6 +4177,7 @@ prepare_arte_selection() {
     local arguments="${PRIVATE_ARIA2_METADATA}/arte-arguments"
     local deadline=$((SECONDS + 1800))
     local argument=''
+    local read_status=0
     local -a arte_options=()
     local -a selection_options=()
 
@@ -4218,14 +4229,18 @@ prepare_arte_selection() {
     python3 -I -B "${ARTE_TRACKS_HELPER}" verified-summary --plan "${selected_plan}" \
         --expectation "${ARTE_EXPECTATION}" --options "${options}" >"${arguments}"
     # mapfile also accepts a final field missing its NUL terminator.
-    while IFS= LC_ALL=C read -r -d '' argument; do
+    while :; do
+        IFS= LC_ALL=C read -r -d '' argument || {
+            read_status=$?
+            break
+        }
         if [[ -z ${argument} ]] || ((${#arte_options[@]} >= 6)); then
             arte_options=()
             break
         fi
         arte_options+=("${argument}")
-    done <"${arguments}"
-    if ((${#arte_options[@]} != 6)) || [[ -n ${argument} ]] || ! test "${arte_options[5]}" = --no-embed-subs; then
+    done <"${arguments}" || read_status=0
+    if ((read_status != 1 || ${#arte_options[@]} != 6)) || [[ -n ${argument} ]] || ! test "${arte_options[5]}" = --no-embed-subs; then
         error 'invalid transfer options.'
         exit 65
     fi
@@ -4353,6 +4368,8 @@ plan_selected_transport() {
     local plan_status
     local classification_output=''
     local classification_line
+    local classification_error=''
+    local read_status=0 consumed=0
     local -a classifier_security_options=()
     local -a plan_options=(
         "${YT_DLP_OPTIONS[@]}"
@@ -4406,40 +4423,55 @@ plan_selected_transport() {
 
     PRIVATE_TRANSPORT=''
     PRIVATE_TRANSFER_COUNT=''
-    while IFS= read -r classification_line; do
+    # Read the complete reply before freezing either decision. A later
+    # record can contradict a valid-looking pair of fields.
+    while :; do
+        IFS= read -r classification_line || {
+            read_status=$?
+            break
+        }
+        consumed=$((consumed + ${#classification_line} + 1))
         case ${classification_line} in
             transport=*)
                 if [[ -n ${PRIVATE_TRANSPORT} ]]; then
-                    error 'the private transfer classifier returned duplicate transports.'
-                    exit 65
+                    classification_error='the private transfer classifier returned duplicate transports.'
+                    break
                 fi
                 PRIVATE_TRANSPORT=${classification_line#transport=}
                 case ${PRIVATE_TRANSPORT} in
                     direct | native) ;;
                     *)
-                        error 'the private transfer classifier returned an invalid transport.'
-                        exit 65
+                        classification_error='the private transfer classifier returned an invalid transport.'
+                        break
                         ;;
                 esac
                 ;;
             transfer_count=*)
                 if [[ -n ${PRIVATE_TRANSFER_COUNT} ]]; then
-                    error 'the private transfer classifier returned duplicate transfer counts.'
-                    exit 65
+                    classification_error='the private transfer classifier returned duplicate transfer counts.'
+                    break
                 fi
                 PRIVATE_TRANSFER_COUNT=${classification_line#transfer_count=}
                 if [[ ! ${PRIVATE_TRANSFER_COUNT} =~ ^([1-9]|1[0-6])$ ]]; then
-                    error 'the private transfer classifier returned an invalid transfer count.'
-                    exit 65
+                    classification_error='the private transfer classifier returned an invalid transfer count.'
+                    break
                 fi
                 ;;
             *)
-                error 'the private transfer classifier returned unexpected output.'
-                exit 65
+                classification_error='the private transfer classifier returned unexpected output.'
+                break
                 ;;
         esac
-    done <<<"${classification_output}"
+    done <<<"${classification_output}" || read_status=0
 
+    if [[ -n ${classification_error} ]]; then
+        error "${classification_error}"
+        exit 65
+    fi
+    if ((read_status != 1 || consumed != ${#classification_output} + 1)); then
+        error 'unable to classify the selected download transport.'
+        exit 65
+    fi
     if [[ -z ${PRIVATE_TRANSPORT} ]]; then
         error 'the private transfer classifier did not return a transport.'
         exit 65

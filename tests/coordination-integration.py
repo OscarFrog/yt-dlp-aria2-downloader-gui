@@ -252,6 +252,29 @@ python3() {
 get_path_identity() { return 1; }
 parse_arguments() {
     phase=$1 payload=$2
+    if [[ $payload == '<READ-EOF>' || $payload == '<READ-EXTRA>' || $payload == '<SHORT-EXTRA>' ]]; then
+        fault=$payload
+        payload=$'transport=native\ntransfer_count=1\n'
+        if [[ $fault != '<READ-EOF>' ]]; then payload+=$'transport=direct\n'; fi
+        exec 3>&2
+        read() {
+            local code=0
+            builtin read "$@" || code=$?
+            # Leave the initial bounded capture intact. Only fail the second
+            # scan, at EOF or while returning the duplicate transport.
+            if [[ ${!#} == classification_line &&
+                ( ( $fault == '<READ-EOF>' && $code == 1 ) ||
+                  ( $fault != '<READ-EOF>' && $code == 0 && $classification_line == transport=direct ) ) ]]; then
+                if [[ $fault == '<SHORT-EXTRA>' ]]; then
+                    printf 'classification read 1\n' >&3 || exit 96
+                    return 1
+                fi
+                printf 'classification read 74\n' >&3 || exit 96
+                return 74
+            fi
+            return "$code"
+        }
+    fi
     if [[ $payload == '<END-ERROR>' ]]; then
         payload=$'owned 1:2 3:4\n.'
         printf() {
@@ -299,6 +322,11 @@ main "$@"
             ('classify', 'transport=DIRECT\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=\ntransport=direct\ntransfer_count=1\n', 65, 'an invalid transport'),
             ('classify', 'transport=native\ntransfer_count=1\ntransport=direct\n', 65, 'duplicate transports'),
+            ('classify', '<READ-EOF>', 65, 'unable to classify the selected download transport.'),
+            ('classify', '<READ-EXTRA>', 65, 'unable to classify the selected download transport.'),
+            ('classify', '<SHORT-EXTRA>', 65, 'unable to classify the selected download transport.'),
+            ('classify', 'transfer_count=1\ntransfer_count=2\n', 65, 'duplicate transfer counts'),
+            ('classify', 'transfer_count=17\n', 65, 'invalid transfer count'),
             ('classify', 'transfer_count=1\n', 65, 'did not return a transport'),
             ('classify', 'TRANSPORT=native\ntransfer_count=1\n', 65, 'unexpected output'),
             ('classify', 'transport=native\nTRANSFER_COUNT=1\n', 65, 'unexpected output'),
@@ -313,6 +341,12 @@ main "$@"
                 marker = f'injected {command}\n'
                 self.assertEqual(result.stderr.count(marker), 1)
                 self.assertEqual(result.stderr.count('end failed\n'), int(payload == '<END-ERROR>'))
+                failed_read = payload in ('<READ-EOF>', '<READ-EXTRA>')
+                self.assertEqual(result.stderr.count('classification read 74\n'), int(failed_read))
+                self.assertEqual(result.stderr.count('classification read 1\n'), int(payload == '<SHORT-EXTRA>'))
+                if failed_read or payload == '<SHORT-EXTRA>':
+                    code = 74 if failed_read else 1
+                    self.assertEqual(result.stderr, marker + f'classification read {code}\nError: {diagnostic}\n')
                 self.assertEqual(result.returncode, status, result.stderr)
                 expected = 'native 16\n' if payload.startswith('transfer_count=16') else 'direct 1\n'
                 self.assertEqual(result.stdout, expected if command == 'classify' and status == 0 else '')
@@ -3451,6 +3485,50 @@ exit 85
                         self.assertIn(b'unable to authenticate the private aria2 transfer files.', result.stderr)
                         self.assertEqual(result.returncode, 13)
 
+    def test_attestation_requires_clean_eof(self):
+        """Five valid lines cannot override a terminal read error."""
+        actor = r'''
+source "$COORDINATION_FIXTURE/engine-functions.sh"
+YTDLP_BIN=original DENO_BIN=original
+mode=$1
+exec 3>&1
+read() {
+    local code=0
+    builtin read "$@" || code=$?
+    if [[ $mode == fault && $code == 1 && /dev/stdin -ef "$PWD/receipt" ]]; then
+        printf 'attestation read 74\n' >&3 || exit 81
+        return 74
+    fi
+    return "$code"
+}
+if parse_managed_runtime_attestation "$PWD/receipt"; then
+    [[ $MANAGED_RUNTIME_ATTESTED == true && $MANAGED_YTDLP_VERSION == 2026.06.09 &&
+        $MANAGED_DENO_VERSION == 2.3.0 && $YTDLP_BIN == /runtime/yt-dlp/2026.06.09/yt-dlp_linux &&
+        $DENO_BIN == /runtime/deno/2.3.0/deno ]] || exit 82
+    printf 'accepted\n'
+else
+    status=$?
+    [[ $MANAGED_RUNTIME_ATTESTED == false && -z $MANAGED_YTDLP_VERSION && -z $MANAGED_DENO_VERSION &&
+        $YTDLP_BIN == original && $DENO_BIN == original ]] || exit 83
+    exit "$status"
+fi
+'''
+        receipt = self.root / 'receipt'
+        payload = (b'runtime-contract=1\nyt-dlp-path=/runtime/yt-dlp/2026.06.09/yt-dlp_linux\n'
+                   b'yt-dlp-version=2026.06.09\ndeno-path=/runtime/deno/2.3.0/deno\ndeno-version=2.3.0\n')
+        receipt.write_bytes(payload)
+        for mode, status, output, error in (
+            ('valid', 0, b'accepted\n', b''),
+            ('fault', 1, b'attestation read 74\n',
+             b'Error: the managed runtime attestation is malformed or unsupported.\n'),
+        ):
+            with self.subTest(mode=mode):
+                result = subprocess.run(['bash', '-s', '--', mode], input=actor.encode(), cwd=self.root,
+                                        env=self.env, capture_output=True, timeout=5)
+                self.assertEqual(result.stdout.count(b'attestation read 74\n'), int(mode == 'fault'))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, output, error))
+                self.assertEqual(receipt.read_bytes(), payload)
+
     def test_batch_cleanup_requires_an_owned_file(self):
         actor = r'''
 source "$COORDINATION_FIXTURE/engine-functions.sh"
@@ -3569,7 +3647,20 @@ if [[ $CASE == arte-* ]]; then
         esac
         DOWNLOAD_STATUS=0
     }
+    if [[ $CASE == arte-read ]]; then
+        read() {
+            local code=0
+            builtin read "$@" || code=$?
+            if [[ $code == 1 && /dev/stdin -ef "$PRIVATE_ARIA2_METADATA/arte-arguments" ]]; then
+                [[ -z $argument && ${#arte_options[@]} == 6 ]] || exit 95
+                printf 'options read 74\n' >&3 || exit 96
+                return 74
+            fi
+            return "$code"
+        }
+    fi
     prepare_arte_selection >&2
+    [[ $CASE != arte-read ]] || exit 97
     [[ $PRIVATE_ARIA2_PLAN == "$PRIVATE_ARIA2_METADATA/arte-plan.json" &&
         $(<"$PRIVATE_ARIA2_PLAN") == 'selected plan' ]] || exit 89
 fi
@@ -3624,7 +3715,7 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
         invalid_templates = ('first-relative', 'first-truncated', 'last-empty',
                              'last-split', 'last-nul', 'last-failure', 'last-nul-failure')
         for case in ('failed', 'cleanup', 'normal', 'replaced', 'transfer', 'cancel', *replacements,
-                     'cancel-owned', 'cancel-replaced', 'arte-truncated', *invalid_templates):
+                     'cancel-owned', 'cancel-replaced', 'arte-truncated', 'arte-read', *invalid_templates):
             replace, payload = replacements.get(case, ('', b''))
             transfer = {'transfer': 23, 'cancel': 143}.get(case, 0)
             interrupted = case.startswith('cancel-')
@@ -3642,10 +3733,14 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                     result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root, env=env,
                                             capture_output=True, timeout=10)
                     lines = result.stdout.splitlines()
+                    self.assertEqual(lines.count(b'options read 74'), int(case == 'arte-read'))
                     if case == 'arte-truncated':
                         self.assertEqual(lines, [b'missing-nul'])
                         self.assertEqual(result.returncode, 65)
                         self.assertIn(b'invalid transfer options.', result.stderr)
+                    elif case == 'arte-read':
+                        self.assertEqual((result.returncode, lines), (65, [b'options read 74']))
+                        self.assertEqual(result.stderr.splitlines().count(b'Error: invalid transfer options.'), 1)
                     elif invalid:
                         self.assertEqual((root / 'template-receipt').read_bytes(), (case + '\n').encode())
                         expected_status = 70 if case in ('last-failure', 'last-nul-failure') else 65
@@ -3693,10 +3788,10 @@ if ((DOWNLOAD_STATUS != 0)); then finalize_download; fi
                             if name == replace:
                                 continue
                             self.assertFalse(os.path.lexists(neighbour.parent / name), name)
-                    before_reservation = case in ('failed', 'arte-refused', 'arte-truncated')
+                    before_reservation = case in ('failed', 'arte-refused', 'arte-truncated', 'arte-read')
                     expected_locks = [] if before_reservation else ['resource-' + '0' * 64 + '.lock']
                     self.assertEqual([p.name for p in (root / 'registry').iterdir()], expected_locks)
-                    if case in ('failed', 'arte-truncated') or owned or invalid:
+                    if case in ('failed', 'arte-truncated', 'arte-read') or owned or invalid:
                         self.assertEqual(list((root / 'runtime').iterdir()), [])
                     elif case == 'cleanup' or replace:
                         self.assertEqual(result.returncode, 65 if case == 'arte-refused' else 42)

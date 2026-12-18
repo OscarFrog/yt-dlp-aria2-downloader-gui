@@ -814,14 +814,23 @@ run_ytdlp_probe() {
     fi
     printf -v "$1" '%s' "$response"
 }
+last_option=false
 read() {
-    builtin read "$@" || return $?
-    if [[ $mode == late && ${FUNCNAME[1]} == "$reader" && $# == 2 &&
-        $1 == -r && $2 == line && -z $IFS && $line == --version ]]; then
-        printf 'injected %s\n' "$line" || exit 81
-        return 1
+    local code=0
+    builtin read "$@" || code=$?
+    if [[ ${FUNCNAME[1]} == "$reader" && $# == 2 && $1 == -r && $2 == line && -z $IFS ]]; then
+        if [[ $mode == late && $code == 0 && $line == --version ]]; then
+            printf 'injected %s\n' "$line" || exit 81
+            return 1
+        fi
+        if [[ $mode == terminal && $last_option == true && $code == 1 && -z $line ]]; then
+            printf 'terminal fault\n' || exit 82
+            return 74
+        fi
+        last_option=false
+        if [[ $code == 0 && $line == '    --version' ]]; then last_option=true; fi
     fi
-    return 0
+    return "$code"
 }
 "$reader" "$@"
 '''
@@ -837,8 +846,9 @@ for name, reader, args, missing, incomplete in (
     if not source.endswith(b'main "$@"\n'):
         raise AssertionError(name)
     for mode, status, marker, diagnostic in (('good', 0, b'', b''), ('invalid', 1, b'', missing),
+                                             ('terminal', 1, b'terminal fault\n', incomplete),
                                              ('late', 1, b'injected --version\n', incomplete)):
-        listing = prefix + (b'    --version\n' if mode == 'good' else b'--version\n')
+        listing = prefix + (b'    --version\n' if mode in ('good', 'terminal') else b'--version\n')
         result = subprocess.run(['bash', '-s', '--', reader, mode, listing, *args], timeout=5,
                                 input=source.removesuffix(b'main "$@"\n') + actor, capture_output=True)
         if (result.returncode, result.stdout, result.stderr) != (status, marker, diagnostic):

@@ -1054,6 +1054,7 @@ validate_ytdlp() {
     local platform='(-|[[:alnum:]][[:alnum:]_.-]*)'
     local option line
     local column=-1 help_bytes=0
+    local help_status=0
     local -A available=()
     local version_output=''
 
@@ -1085,7 +1086,11 @@ validate_ytdlp() {
 
     # Only the leftmost option column declares switches. Wrapped examples
     # can begin with an exact option name much farther to the right.
-    while IFS= read -r line; do
+    while :; do
+        IFS= read -r line || {
+            help_status=$?
+            break
+        }
         help_bytes=$((help_bytes + ${#line} + 1))
         if [[ ${line} == *--* && ${line} =~ ^([[:blank:]]*)(-[^,[:space:]]+,[[:blank:]]+)?(--[a-z0-9-]+)([=[:space:]]|$) ]]; then
             if ((column < 0 || ${#BASH_REMATCH[1]} < column)); then
@@ -1099,7 +1104,7 @@ validate_ytdlp() {
     done <<<"${help}" || return 1
     # The here-string appends one LF. A short scan can hide a later option
     # column and make indented examples look like supported switches.
-    if ((help_bytes != ${#help} + 1)); then
+    if ((help_status != 1 || help_bytes != ${#help} + 1)); then
         error 'yt-dlp runtime validation failed: incomplete capability listing.'
         return 1
     fi
