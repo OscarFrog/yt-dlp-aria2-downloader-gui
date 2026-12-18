@@ -3580,8 +3580,12 @@ load_arte_gui_result() {
 
     # The helper validates the catalogue and emits either rows or a choice.
     # Preserve the distinction between its refusal and the shell open.
+    # Silence only the open. Keep the validator's fixed diagnostic on stderr.
     # shellcheck disable=SC2310
-    ({ arte_gui_catalogue "$@" || exit 65; } >"${reply_file}") 2>/dev/null || status=$?
+    (
+        { exec >"${reply_file}"; } 2>/dev/null || exit 73
+        arte_gui_catalogue "$@" || exit 65
+    ) || status=$?
     if ((status == 65)); then
         return 1
     elif ((status != 0)); then

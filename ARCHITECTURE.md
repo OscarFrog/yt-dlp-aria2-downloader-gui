@@ -1431,6 +1431,8 @@ log or to move the draft into place (73). An open failure prevents the
 selector from running. The shell opens the log in a child so a broken
 diagnostic pipe cannot terminate the GUI during that open. The same
 isolation applies to both checklist writes and all four reply opens.
+Only the reply open suppresses shell diagnostics. After a successful
+open the validator retains its own stderr for a fixed refusal message.
 Storage failure at those boundaries returns 73. A refused or incomplete
 reply remains a validation error (65). A failed move never releases a
 previous choice.
