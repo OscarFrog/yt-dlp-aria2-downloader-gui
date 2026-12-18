@@ -959,6 +959,14 @@ registration ends. If removal fails it retains the path for another attempt
 after shutdown and on exit. A new command cannot replace a pending record.
 An uncatchable signal can strand a record whose removal failed.
 
+The engine opens private stdout captures before starting the supervised
+runtime preparation, format plan or destination copy. An open failure stops
+that stage with 70, 13 or 73 respectively, regardless of earlier worker
+status. A failed publication setup retains the validated local source and
+reports its recovery location. Supervision runs with the capture on stdout
+and the extra descriptor closed. Bash restores that descriptor on return.
+The engine closes it and preserves any earlier worker failure.
+
 ### Session state and ownership
 
 These globals represent resources spanning acquisition, external commands,

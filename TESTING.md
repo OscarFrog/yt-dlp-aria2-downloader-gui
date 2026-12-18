@@ -2998,6 +2998,10 @@ The automated suite checks, among other things:
   Reject malformed private and coordination root replies with 73. Fail the
   shell's end marker after a successful build and require 65. Only the
   helper's actual collision may report an existing destination and exit 1.
+  Refuse each private capture before worker launch by substituting a
+  directory. Require 70 for runtime attestation, 13 for planning and 73
+  for publication even with a stale worker status. Check the publication
+  error event, recovery advice and the original local file.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed

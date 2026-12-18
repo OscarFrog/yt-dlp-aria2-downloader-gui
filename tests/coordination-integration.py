@@ -2274,6 +2274,69 @@ esac
                             self.assertEqual(result.stdout, b'92\n# Copying the validated media to the destination...\n'
                                              b'92\n# Download ended before the final file was confirmed.\n')
 
+    def test_capture_open_failure_precedes_worker_admission(self):
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = r'''
+source ./engine
+DOWNLOAD_STATUS=39
+run_supervised_ytdlp() { exit 81; }
+run_supervised_command() { exit 82; }
+case $1 in
+    runtime)
+        project=$2
+        YTDLP_ARIA2_SKIP_RUNTIME_UPDATE=0
+        YTDLP_ARIA2_MANAGED_RUNTIME_UPDATE=0
+        # Optional in the test environment. Only command lookup may run.
+        ffmpeg() { exit 87; }
+        ffprobe() { exit 88; }
+        realpath() { [[ $3 == ./engine ]] || exit 83; printf '%s/download-video.sh\n' "$project"; }
+        resolve_lock_root() { printf -v "$1" '%s' "$PWD"; }
+        finish_signal_registration() {
+            [[ -f $RUNTIME_ATTESTATION_TMP ]] || exit 84
+            mv -- "$RUNTIME_ATTESTATION_TMP" held
+            mkdir -- "$RUNTIME_ATTESTATION_TMP"
+            printf 'admitted\n'
+        }
+        initialize_runtime_dependencies ;;
+    plan)
+        YTDLP_BIN=fixture YTDLP_BATCH_FILE_TMP=batch PRIVATE_ARIA2_PLAN=$PWD
+        YT_DLP_OPTIONS=()
+        plan_selected_transport ;;
+    publish)
+        PRIVATE_ARIA2_METADATA=$PWD PRIVATE_ARIA2_HELPER=fixture
+        MEDIA_WORKSPACE=$PWD PATH_RECORD_FD_PATH=record MACHINE_PROGRESS=true MODE=video
+        printf '%s\n' "$PWD/clip.mkv" >record
+        mkdir published-path
+        validate_final_media_file() { [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85; }
+        validate_and_publish_result ;;
+esac
+exit 86
+'''
+        for stage, status, message, output in (
+            ('runtime', 70, b'unable to open the private runtime attestation file.', b'admitted\n'),
+            ('plan', 13, b'unable to open the private transfer plan.', b''),
+            ('publish', 73, b'unable to open the private media publication record.',
+             b'YTDLP_POSTPROCESS|started|MediaValidation\nYTDLP_POSTPROCESS|finished|MediaValidation\n'
+             b'YTDLP_POSTPROCESS|started|MediaPublication\nYTDLP_POSTPROCESS|error|MediaPublication\n'),
+        ):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                (root / 'engine').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
+                media = root / 'clip.mkv'
+                media.write_bytes(b'preserve')
+                original = media.stat()
+                result = subprocess.run(['bash', '-c', actor, 'fixture', stage, str(PROJECT)], cwd=root,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, output)
+                self.assertIn(b'Error: ' + message + b'\n', result.stderr)
+                if stage == 'publish':
+                    self.assertIn(b'local recovery location before use: ' + os.fsencode(media), result.stderr)
+                    self.assertTrue((root / 'published-path').is_dir())
+                    self.assertTrue(os.path.samestat(original, media.stat()))
+                    self.assertEqual(media.read_bytes(), b'preserve')
+
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
         # action or package transaction is needed for these refusals.

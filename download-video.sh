@@ -2292,6 +2292,20 @@ except OSError:
     return 0
 }
 
+# Each supervised capture opens its target before admission. Redirecting
+# the call in a conditional would disable errexit throughout supervision.
+# Bash restores the extra FD after the call, so the parent still owns it.
+close_supervised_capture() {
+    local capture_fd=$1
+
+    if ! { exec {capture_fd}>&-; } 2>/dev/null; then
+        engine_stderr 'Warning: unable to close the private command output.'
+        if ((DOWNLOAD_STATUS == 0)); then
+            DOWNLOAD_STATUS=74
+        fi
+    fi
+}
+
 # Preserve stdout byte-for-byte; only constant categories may cross the external
 # stderr boundary. Categories describe yt-dlp reports, not authenticated causes.
 run_supervised_ytdlp() {
@@ -3585,6 +3599,7 @@ initialize_runtime_dependencies() {
     local runtime_manager
     local runtime_action
     local pending_attestation='' attestation_attributes=''
+    local attestation_fd
     local runtime_status=0
 
     # shellcheck disable=SC2310 # Both managed and external runtimes require this platform.
@@ -3681,9 +3696,14 @@ initialize_runtime_dependencies() {
         fi
         RUNTIME_ATTESTATION_TMP=${pending_attestation}
         finish_signal_registration
+        if ! { exec {attestation_fd}>"${RUNTIME_ATTESTATION_TMP}"; } 2>/dev/null; then
+            error 'unable to open the private runtime attestation file.'
+            exit 70
+        fi
         run_supervised_command \
             "${runtime_manager}" prepare "${runtime_action}" \
-            >"${RUNTIME_ATTESTATION_TMP}"
+            1>&"${attestation_fd}" {attestation_fd}>&-
+        close_supervised_capture "${attestation_fd}"
         runtime_status=${DOWNLOAD_STATUS}
         if ((runtime_status != 0)); then
             if [[ ${SHUTDOWN_REQUESTED} == true ]]; then
@@ -4365,7 +4385,7 @@ prepare_arte_subtitles() {
 
 # Run the metadata-only PLAN pass and validate the transport classifier output.
 plan_selected_transport() {
-    local plan_status
+    local plan_status plan_fd
     local classification_output=''
     local classification_line
     local classification_error=''
@@ -4378,11 +4398,16 @@ plan_selected_transport() {
         --dump-single-json
     )
 
+    if ! { exec {plan_fd}>"${PRIVATE_ARIA2_PLAN}"; } 2>/dev/null; then
+        error 'unable to open the private transfer plan.'
+        exit 13
+    fi
     run_supervised_ytdlp \
         "${YTDLP_BIN}" \
         "${plan_options[@]}" \
         --batch-file "${YTDLP_BATCH_FILE_TMP}" \
-        >"${PRIVATE_ARIA2_PLAN}"
+        1>&"${plan_fd}" {plan_fd}>&-
+    close_supervised_capture "${plan_fd}"
 
     plan_status=${DOWNLOAD_STATUS}
     if ((plan_status != 0)); then
@@ -5438,6 +5463,7 @@ validate_and_publish_result() {
 
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
         local publication_record="${PRIVATE_ARIA2_METADATA}/published-path"
+        local publication_fd
         # Preserve the validated local source on failed/ambiguous network publication.
         MEDIA_RETAINED_PATH=${final_media_path}
         # shellcheck disable=SC2310 # A swapped source cannot be published or deleted.
@@ -5447,10 +5473,17 @@ validate_and_publish_result() {
             exit 73
         fi
         emit_machine_postprocess started MediaPublication
+        if ! { exec {publication_fd}>"${publication_record}"; } 2>/dev/null; then
+            emit_machine_postprocess error MediaPublication
+            error 'unable to open the private media publication record.'
+            engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
+            exit 73
+        fi
         run_supervised_command python3 -I -B "${PRIVATE_ARIA2_HELPER}" publish-media \
             --source "${final_media_path}" --source-identity "${MEDIA_RETAINED_IDENTITY}" \
             --output-dir "${FINAL_OUTPUT_DIR}" \
-            --output-identity "${FINAL_OUTPUT_IDENTITY}" >"${publication_record}"
+            --output-identity "${FINAL_OUTPUT_IDENTITY}" 1>&"${publication_fd}" {publication_fd}>&-
+        close_supervised_capture "${publication_fd}"
         if ((DOWNLOAD_STATUS != 0)); then
             emit_machine_postprocess error MediaPublication
             error "unable to publish the final media safely (status ${DOWNLOAD_STATUS})."
