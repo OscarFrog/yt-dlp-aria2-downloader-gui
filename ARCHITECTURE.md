@@ -331,8 +331,12 @@ shutdown remains unconfirmed, cleanup preserves the session and live log, so
 later producer writes remain accessible by the same path. Only confirmed
 shutdown permits normal session removal; the snapshot is not automatically
 refreshed and does not claim to contain later writes.
-If the track analysis channel fails to open or the dialog stalls, the GUI
-confirms dialog shutdown before opening an error window. Otherwise it reports
+The GUI opens the track analysis FIFO for reading and writing before
+launching Zenity. The child opens its input before closing the inherited
+writer. A ready catalogue can therefore finish before the reader runs,
+without losing progress or holding the channel open after the last write.
+A channel open failure launches no analysis dialog. If a dialog stalls,
+the GUI confirms shutdown before opening an error window. Otherwise it reports
 the fixed message on stderr and keeps the original PID for EXIT cleanup.
 The bounded GUI shutdown and analysis-dialog waits distinguish liveness
 from permission to send a signal. If a registered PID is reachable but its

@@ -2496,9 +2496,17 @@ stop_gui_children() {
     printf 'refused %s %s\n' "$pauses" "$probes"
     return 1
 }
-show_error() { printf 'replacement\n'; }
+show_error() {
+    [[ -z $ZENITY_PID && -z $ARTE_PROGRESS_FD && $SIGNAL_REGISTRATION_ACTIVE == false ]] || exit 97
+    printf 'message %s\n' "$1"
+}
 release_dialog() {
     local status=0
+    if [[ -z $ZENITY_PID ]]; then
+        [[ -z ${!-} ]] || exit 98
+        printf 'no child\n'
+        return
+    fi
     printf 'release\n' >&"$release_fd" || exit 96
     builtin wait "$!" || status=$?
     [[ $ZENITY_PID == "$!" ]] && printf 'retained %s\n' "$status"
@@ -2510,18 +2518,87 @@ wait_for_arte_catalogue
         ('/dev/null', 'known', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'unknown', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'denied', 0, 'The track analysis dialog did not close.'),
-        (str(root / 'absent' / 'fifo'), 'known', 1, 'Unable to open the track analysis progress channel.'),
+        (str(root / 'absent' / 'fifo'), 'known', None, 'Unable to open the track analysis progress channel.'),
     ):
         result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity, str(gate)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False)
-        # A failed FIFO open can also write a shell diagnostic from the
-        # child, on either side of the parent's fixed message.
-        pauses, probes = (20, 21) if channel == '/dev/null' else (0, 0)
-        expected = f'refused {pauses} {probes}\nretained {child_status}\n'.encode('ascii')
+        if child_status is None:
+            expected = f'message {reason}\nno child\n'.encode('ascii')
+            if result.returncode != 1 or result.stdout != expected or result.stderr:
+                raise AssertionError(f'analysis dialog launched without a channel: {result.returncode} {result.stdout!r}')
+            reader, writer = os.pipe()
+            os.close(reader)
+            try:
+                broken = subprocess.run(result.args, stdout=subprocess.PIPE, stderr=writer, timeout=5, check=False)
+            finally:
+                os.close(writer)
+            if broken.returncode != 1 or broken.stdout != expected:
+                raise AssertionError(f'analysis channel error lost: {broken.returncode} {broken.stdout!r}')
+            continue
+        expected = f'refused 20 21\nretained {child_status}\n'.encode('ascii')
         if (result.returncode != 1 or result.stdout != expected
-                or (channel == '/dev/null' and len(result.stderr.splitlines()) != 1)
+                or len(result.stderr.splitlines()) != 1
                 or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
             raise AssertionError(f'analysis shutdown lost ownership: {identity} {reason} {result.returncode} {result.stdout!r}')
+    # Delay only the child's stdin redirection until the parent has sent
+    # both records and closed its end. Check for the initial event and EOF.
+    opening = '<"${PROGRESS_PIPE}"'
+    start_dialog = source.index('wait_for_arte_catalogue() {')
+    finish_dialog = source.index('\n}', start_dialog)
+    dialog = source[start_dialog:finish_dialog + 2]
+    if dialog.count(opening) != 1:
+        raise AssertionError('unexpected analysis reader')
+    delayed = dialog.replace(opening, '<"$(reader_path)"')
+    early = r'''
+source "$1"
+exec {gate}<>"$2"
+PROGRESS_PIPE="$3"
+PROGRESS_DIALOG_ERROR_FILE="$4"
+ARTE_CATALOG_FILE="$1"
+reader_path() {
+    local event=''
+    if ! IFS= read -r -t 3 -u "$gate" event || [[ $event != closed ]]; then
+        printf /dev/null
+        return
+    fi
+    printf 'delayed\n' >&2
+    printf '%s' "$PROGRESS_PIPE"
+}
+consume() {
+    local line='' status=0
+    for _ in 1 2; do
+        IFS= read -r -t 3 line || exit 91
+        printf '%s\n' "$line"
+    done
+    IFS= read -r -t 3 line || status=$?
+    [[ $status == 1 && -z $line ]] || exit 92
+    printf 'eof\n'
+}
+ZENITY_COMMAND=(consume)
+released=false
+gui_children_are_running() {
+    if [[ $released == false ]]; then
+        [[ -z $ARTE_PROGRESS_FD ]] || exit 93
+        released=true
+        printf 'closed\n' >&"$gate" || exit 94
+    fi
+    original_presence
+}
+show_error() { printf '%s\n' "$1" >&2; }
+''' + delayed + r'''
+wait_for_arte_catalogue
+[[ $released == true && -z $ZENITY_PID && -z $ARTE_PROGRESS_FD ]] || exit 95
+'''
+    presence = source.index('gui_children_are_running() {')
+    early = source[presence:source.index('\n}', presence) + 2].replace(
+        'gui_children_are_running()', 'original_presence()', 1) + '\n' + early
+    channel = root / 'fast-catalogue'
+    os.mkfifo(channel, 0o600)
+    result = subprocess.run(['bash', '-c', early, 'bash', str(functions), str(gate),
+                             str(channel), str(root / 'early.err')], capture_output=True, timeout=12, check=False)
+    if (result.returncode != 0 or result.stdout != b'0\n100\neof\n' or result.stderr != b'delayed\n'
+            or (root / 'early.err').read_bytes() != b''):
+        raise AssertionError(f'analysis late open: {result.returncode} {result.stdout!r} {result.stderr!r}')
     analysis_fixture = r'''
 source "$1"
 TEMP_DIR="$2/session"

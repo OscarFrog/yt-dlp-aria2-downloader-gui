@@ -3347,20 +3347,22 @@ wait_for_arte_catalogue() {
     local catalogue_ready=false
 
     begin_signal_registration
+    # Keep both ends open across fork. Even a ready catalogue can finish
+    # before the child opens stdin. Close its inherited writer only after
+    # that redirection, so the reader retains the records and can see EOF.
+    if ! { exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; } 2>/dev/null; then
+        finish_signal_registration
+        show_error 'Unable to open the track analysis progress channel.'
+        exit 1
+    fi
     "${ZENITY_COMMAND[@]}" --progress --pulsate --auto-close \
         --title="${APP_DIALOG_TITLE}" \
         --text='Analyzing the available audio and subtitle tracks...' \
         --percentage=0 --cancel-label='Cancel' --width=700 \
-        <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
+        <"${PROGRESS_PIPE}" {ARTE_PROGRESS_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
-    # Opening both ends avoids a blocking FIFO open if Zenity fails at startup.
-    # Zenity was spawned first, so it cannot inherit this writer and prevent EOF.
-    if ! exec {ARTE_PROGRESS_FD}<>"${PROGRESS_PIPE}"; then
-        finish_signal_registration
-        fail_arte_analysis_dialog 'Unable to open the track analysis progress channel.'
-    fi
     finish_signal_registration
     printf '0\n' >&"${ARTE_PROGRESS_FD}"
     for ((attempt = 0; attempt < 9000; attempt++)); do

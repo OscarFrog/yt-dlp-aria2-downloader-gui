@@ -3433,10 +3433,13 @@ Check that a rejected component record leaves both files intact. Distinguish
 an omitted source tag from null and keep final omissions specific to audio
 selected as `und`.
 
-The GUI selection fixture models unconfirmed shutdown during a channel
-open failure and a stalled analysis dialog. Both paths must report the
-specific error, retain the dialog PID through EXIT and avoid a replacement
-window. The fixture reaps its own child and checks the raw wait status.
+The GUI selection fixture delays the reader until the parent has sent
+both progress records and closed the FIFO. Require 0, 100 and EOF in order.
+A failed channel open must report the specific error before any dialog
+child is registered, even if stderr is a pipe without readers.
+For a stalled analysis dialog, require the specific
+error, retain the dialog PID through EXIT and avoid a replacement window.
+The fixture reaps its own child and checks the raw wait status.
 Exercise the stalled dialog with both known and unavailable identity.
 While a registered PID still responds to a liveness probe, failed stat
 reads must prevent both signal delivery and an unbounded wait. Check the
