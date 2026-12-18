@@ -355,6 +355,54 @@ class ShfmtBootstrapTests(unittest.TestCase):
         self.finish(self.start(), before_replay_marker=marker)
         self.assertEqual(self.download_count(), 2)
 
+        # Fail after emitting the matching digest. A first miss exercises the
+        # locked recheck. The download itself still gets a successful probe.
+        marker.unlink()
+        before = self.binary.stat()
+        receipt = self.version_dir / "digest-probes"
+        probe = self.bin / "sha256sum"
+        probe.write_text("#!" + sys.executable + "\n" + textwrap.dedent('''
+            import hashlib
+            import os
+            from pathlib import Path
+            import sys
+
+            _, flag, name = sys.argv
+            if flag != "--":
+                raise SystemExit(70)
+            path = Path(name)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.name != "shfmt":
+                print(digest, name, sep="  ")
+                raise SystemExit(0)
+            receipt = path.with_name("digest-probes")
+            miss = os.environ["BOOTSTRAP_TEST_STAGE"] == "recheck" and not receipt.stat().st_size
+            output = "0" * 64 if miss else digest
+            print(output, name, sep="  ", flush=True)
+            with receipt.open("a", encoding="ascii") as stream:
+                print(output, file=stream)
+            raise SystemExit(0 if miss else 74)
+        '''), encoding="utf-8")
+        probe.chmod(0o700)
+        for stage in ("warm", "recheck", "installed"):
+            with self.subTest(stage=stage):
+                receipt.write_bytes(b"")
+                if stage == "installed":
+                    self.binary.unlink()
+                child = self.start({"BOOTSTRAP_TEST_STAGE": stage})
+                if stage == "installed":
+                    self.finish(child, 65, refusal="Error: downloaded shfmt failed post-install verification")
+                    self.assertIsNone(self.observed_entry(self.binary))
+                    self.assertEqual(self.download_count(), 3)
+                else:
+                    self.finish(child, 69, refusal="Error: unable to compute cached shfmt SHA-256")
+                    self.assertTrue(os.path.samestat(before, self.binary.lstat()))
+                    self.assertEqual(self.binary.read_bytes(), self.asset.read_bytes())
+                    self.assertEqual(self.download_count(), 2)
+                expected = ["0" * 64, digest] if stage == "recheck" else [digest]
+                self.assertEqual(receipt.read_text(encoding="ascii").splitlines(), expected)
+                self.assertIsNone(self.observed_entry(marker), "failed digest probe allowed execution")
+
     def test_interrupted_download_releases_lock_and_cleans_temporary(self):
         ready_read, ready_write = self.pipe()
         release_read, release_write = self.pipe()

@@ -2402,6 +2402,10 @@ pinned upstream binary is absent from the local managed tool directory, the
 bootstrap downloads the exact GitHub release asset and verifies its SHA-256
 before execution.
 
+The bootstrap test makes `sha256sum` print the pinned digest and exit 74.
+Both cache probes must refuse execution and preserve the entry without a
+download. Post-install verification must remove the new entry before use.
+
 The scheduled `.github/workflows/shfmt-update.yml` workflow detects a newer
 stable upstream release, preserves the source version while
 executing the candidate formatter, updates the pin/checksums, reformats all
