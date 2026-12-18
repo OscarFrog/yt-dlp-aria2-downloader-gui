@@ -1920,6 +1920,11 @@ class CatalogueTests(unittest.TestCase):
             del changed[kind][0]["language"]
             with self.subTest(kind=kind, missing=True), self.assertRaises(ARTE.ArteError):
                 ARTE.validate_catalogue(changed)
+            with self.subTest(kind=kind, label="empty"):
+                changed = copy.deepcopy(catalogue)
+                changed[kind][0]["label"] = ""
+                with self.assertRaisesRegex(ARTE.ArteError, "^Catalogue track label is empty$"):
+                    ARTE.choose(changed, "all")
 
     def test_cli_refuses_null_audio_language_before_publication(self):
         catalogue = ARTE.public_catalogue(self.catalogue())
@@ -2312,6 +2317,45 @@ select_arte_tracks
         replay["formats"][1]["url"] = BASE + "forbidden-comfort-audio.m3u8"
         with self.assertRaisesRegex(ARTE.ArteError, "inventory differs"):
             ARTE.check_replay(plan, replay, expected)
+
+    def test_resource_replay_preserves_bounded_unicode(self):
+        # Exercise the actual resource writer with a scaled byte budget.
+        # A compact selection fits. Escaping every supplementary character
+        # can overflow the reader before provenance checks even start.
+        for mode in ("video", "audio"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(ARTE, "MAX_JSON", 64 * 1024):
+                root = Path(tmp)
+                original, resources = raw_fixture()
+                fetch = FakeFetch(resources)
+                original["title"] = "\U0001F3AC" * 5200
+                original["requested_downloads"][0]["filename"] = str(root / "media.mkv")
+                if mode == "audio":
+                    selected = ARTE.audio_plan(original, fetch)
+                else:
+                    inventory = ARTE.build_catalogue(original, fetch)
+                    selected, wanted, _ = ARTE.apply_selection(original, inventory, ARTE.choose(inventory, "all"), fetch=fetch)
+                ARTE.write_json(root / "plan", selected)
+                request = root / "request"
+                request.touch(mode=0o600)
+                request.write_bytes(b"https://example.invalid/fixture")
+                info = root.stat()
+                result = subprocess.run(
+                    [sys.executable, "-IB", str(ROOT / "private-aria2-plan.py"), "resource-plan",
+                     "--plan", root / "plan", "--state", root / "state", "--url-file", request,
+                     "--output-dir", root, "--final-output-dir", root,
+                     "--final-output-identity", f"{info.st_dev}:{info.st_ino}", "--mode", mode],
+                    capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+                self.assertIn(b"exclusive ", result.stdout)
+                frozen = root / "transfer-plan.json"
+                self.assertLessEqual(frozen.stat().st_size, ARTE.MAX_JSON)
+                replay = ARTE.read_json(frozen)
+                self.assertEqual(replay["title"], original["title"])
+                if mode == "audio":
+                    ARTE.check_audio_replay(selected, replay)
+                else:
+                    ARTE.check_replay(selected, replay, wanted)
 
     def test_replay_rejects_malformed_selected_components(self):
         catalogue = self.catalogue()

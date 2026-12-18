@@ -1159,7 +1159,8 @@ def validate_catalogue(catalogue: dict) -> None:
             lang = item.get("language")
             if lang != language(lang):
                 raise ArteError("Catalogue track language is missing or not normalized")
-            text_value(item.get("label"), limit=256)
+            if not text_value(item.get("label"), limit=256):
+                raise ArteError("Catalogue track label is empty")
             if any(field in item for field in ("language_uncertain", "possible_alias", "alias_group", "quarantined", "quarantine_reason")):
                 raise ArteError("Catalogue contains obsolete or unreliable subtitle choices; analyse again")
             if kind == "subtitles" and subtitle_language_issue(item):

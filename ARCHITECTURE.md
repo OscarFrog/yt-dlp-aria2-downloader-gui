@@ -596,6 +596,9 @@ view supplies planning, classification, disk-space estimation and the resume
 binding. Replay uses selected formats in a private frozen plan without yt-dlp's webpage re-extraction fallback;
 its literal output template remains bound to the planned name for direct and
 native replay, including live titles that yt-dlp would otherwise timestamp again.
+For selected tracks and audio-only plans, the resource writer keeps the
+compact UTF-8 representation used at selection. The 16 MiB input limit
+still applies to each document, including the complete replay.
 
 Normal cleanup checkpoints passive owned media only after consumers stop and
 closes reservation descriptors only after cleanup. It never calls `LOCK_UN`:
@@ -1354,7 +1357,7 @@ video and audio format IDs against the selected formats. This checks consistency
 without authenticating a coordinated rewrite of all inputs.
 
 The private catalogue retains source/provenance data. A separate public-field
-catalogue contains only bounded labels, track IDs and roles, published
+catalogue contains only bounded nonempty labels, track IDs and roles, published
 atomically into the GUI's private session. The engine waits up to 30 minutes
 for confirmation, remaining cancellable through its existing supervision.
 Before rendering rows or accepting a checklist answer, the GUI reads the

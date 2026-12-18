@@ -3478,6 +3478,10 @@ representations, quarantine conflicting primary languages and reject an
 excluded alias in either order. Reject private v5 through v8 catalogues and replays.
 Reject the preceding private catalogue policy at apply and during video and
 audio-only replay, including otherwise consistent saved metadata.
+Reject empty audio and subtitle labels before selection. Pass Unicode
+titles through the resource writer in both modes with a scaled 64 KiB
+reader limit. Check the replay size, exact title and source provenance
+without changing the 16 MiB production limit.
 Exercise null rows, missing IDs, exchanged private rows, changed labels and
 replacement sources under the original catalogue ID for audio and subtitles.
 Require status 65 before any fetch or output, including when both copies of a

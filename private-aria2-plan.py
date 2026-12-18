@@ -1225,9 +1225,15 @@ def resource_plan(args: argparse.Namespace) -> int:
     # are delivered. The engine must not adopt a later occupant of either name.
     state_path = Path(args.state)
     replay_path = state_path.with_name('transfer-plan.json')
+    # The track reader enforces a byte limit. Keep the compact UTF-8 form
+    # used by the selection writer, including for the audio-only replay.
+    if root.get('arte_selection') is not None or root.get('arte_audio_selection') is not None:
+        replay_payload = json.dumps(replay, ensure_ascii=False, separators=(",", ":"))
+    else:
+        replay_payload = json.dumps(replay)
     # Release the signed replay last so a late state close failure unwinds it.
     with (
-        private_output(replay_path, json.dumps(replay), hold_identity=True) as owned_replay,
+        private_output(replay_path, replay_payload, hold_identity=True) as owned_replay,
         private_output(state_path, json.dumps(state), hold_identity=True) as owned_state,
     ):
         records = sorted(keys, key=lambda item: item[1])
