@@ -276,6 +276,8 @@ class ObservationFailureTests(unittest.TestCase):
         for mode in ('nominal', 'send-close', 'close', 'close-restore',
                      'send-close-restore', 'fork-restore', 'cli-send-close', 'restore',
                      'send-reap-close-restore', 'supervise-send-close',
+                     'reap-io', 'reap-io-denied', 'reap-io-pending', 'reap-io-mismatch',
+                     'send-reap-io-close-restore', 'send-reap-io-pending-close-restore',
                      'send-kill-close-restore', 'kill', 'kill-reap', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
                      'child-complete', 'child-interrupted', 'early-exit'):
@@ -284,7 +286,8 @@ class ObservationFailureTests(unittest.TestCase):
                 denied = PermissionError(errno.EACCES, 'private probe marker')
                 close_fault = OSError(errno.EIO, 'private close marker')
                 restore_fault = OSError(errno.EINVAL, 'private mask marker')
-                reap_fault = OSError(errno.ECHILD, 'private reap marker')
+                recover = 'reap-io' in mode
+                reap_fault = OSError(errno.EIO if recover else errno.ECHILD, 'private reap marker')
                 kill_fault = OSError(errno.EPERM, 'private kill marker')
                 interrupt = KeyboardInterrupt()
                 child = mode.startswith('child-')
@@ -314,6 +317,14 @@ class ObservationFailureTests(unittest.TestCase):
 
                 def waitid(kind, pid, options):
                     self.assertEqual((kind, pid), (os.P_PID, 813))
+                    if options == os.WEXITED | os.WNOHANG:
+                        self.assertTrue(recover)
+                        events.append('collect')
+                        if mode == 'reap-io-denied':
+                            raise denied
+                        if 'reap-io-pending' in mode:
+                            return None
+                        return SimpleNamespace(si_pid=814 if mode == 'reap-io-mismatch' else 813)
                     first = os.WSTOPPED | os.WEXITED | os.WNOWAIT
                     if mode == 'early-exit':
                         self.assertEqual(options, first)
@@ -392,7 +403,10 @@ class ObservationFailureTests(unittest.TestCase):
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
                                          f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
                                          'waitid'))
-                    expected.extend(('kill', 'reap', 'close'))
+                    expected.extend(('kill', 'reap'))
+                    if recover:
+                        expected.append('collect')
+                    expected.append('close')
                 with self.subTest(observation='owned cleanup phases and injections'):
                     self.assertEqual(events, expected + ['restore'])
                 if 'interrupt' in mode:
@@ -412,6 +426,8 @@ class ObservationFailureTests(unittest.TestCase):
                         primary = denied
                     elif 'kill' in mode:
                         primary = kill_fault
+                    elif recover:
+                        primary = reap_fault
                     elif 'close' in mode:
                         primary = close_fault
                     else:
@@ -420,7 +436,13 @@ class ObservationFailureTests(unittest.TestCase):
                     notes = []
                     if mode == 'kill-reap':
                         notes.append('capability probe nonblocking reap failed')
-                    if ('reap' in mode or 'kill' in mode) and primary is not kill_fault:
+                    if recover:
+                        confirmed = mode in ('reap-io', 'send-reap-io-close-restore')
+                        observed = [] if confirmed else ['capability probe collection unconfirmed']
+                        self.assertEqual(getattr(reap_fault, '__notes__', []), observed)
+                        if primary is reap_fault:
+                            notes.extend(observed)
+                    if ('reap' in mode or 'kill' in mode) and primary not in (kill_fault, reap_fault):
                         notes.append('capability probe child retirement failed')
                     if 'send' in mode and 'close' in mode:
                         notes.append('capability probe pidfd close failed')

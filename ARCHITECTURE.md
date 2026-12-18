@@ -677,7 +677,10 @@ the transfer's cancellation status, even when removal fails.
 GUI, engine and runtime entry points verify usable pidfd, WNOWAIT and procfs
 operations on a disposable private child before admitting media work. The check
 actually stops, continues, kills and reaps that child; API names alone are not
-sufficient. Unavailable capabilities cause status 69. The supervisor's
+sufficient. If the probe's blocking wait fails, ECHILD ends ownership.
+For other OS errors the parent makes one nonblocking consuming waitid
+attempt for that same child. Recovering a pending exit cannot admit the
+command. Unavailable capabilities cause status 69. The supervisor's
 bounded diagnostic is best effort on stderr only. An absent, closed or
 broken diagnostic stream must preserve that status and leave stdout alone.
 Failure after admission

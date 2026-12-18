@@ -4693,6 +4693,14 @@ pidfd. A malformed generation must not authorize delivery.
 If its final kill fails, the disposable probe must attempt a nonblocking
 wait on the owned PID. Keep that failure primary even if reaping also fails.
 A still-live child must not be reported as reaped.
+If the blocking waitpid fails after the probe's retained exit, inject EIO
+and check one consuming waitid on the same PID with WEXITED and WNOHANG.
+Keep the original error even on successful collection. A refusal, no event
+or a different PID leaves collection unconfirmed. ECHILD forbids another
+lookup. Verify pidfd closure and mask restoration in each case. Combine
+the failed wait with an earlier send failure and later cleanup errors.
+Check the collection note on the wait error separately from the original
+send error and its cleanup notes.
 The disposable capability probe retires its child, attempts pidfd closure and
 restores the caller's signal mask even after a failed close. A cleanup OS error
 keeps an earlier failure primary. A Python interrupt delivered while restoring

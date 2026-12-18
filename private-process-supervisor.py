@@ -204,7 +204,21 @@ def check_capabilities() -> None:
                 except OSError:
                     primary.add_note('capability probe nonblocking reap failed')
                 raise
-            os.waitpid(pid, 0)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                # ECHILD ends our ownership. Never look up that PID again.
+                raise
+            except OSError as primary:
+                # WNOWAIT may have left an exit available. Make one consuming
+                # attempt without blocking or turning failed admission into success.
+                try:
+                    event = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
+                except OSError:
+                    event = None
+                if event is None or event.si_pid != pid:
+                    primary.add_note('capability probe collection unconfirmed')
+                raise
 
         with probe_cleanup('pidfd close', close_descriptor), probe_cleanup('child retirement', retire_child):
             descriptor = os.pidfd_open(pid)
