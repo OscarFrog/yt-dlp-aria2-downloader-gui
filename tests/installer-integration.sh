@@ -2316,19 +2316,37 @@ applications.mkdir(mode=0o700)
 (applications / "candidate.desktop").write_text("[Desktop Entry]\nType=Application\nName=Fixture\nExec=true\n")
 validator = root / "desktop-file-validate"
 validator.write_text('''#!/usr/bin/python3
-import os, sys, time
+import ctypes, os, threading, time
+from pathlib import Path
 child = os.fork()
 if child:
     while not os.path.exists(os.environ["VALIDATOR_CHILD_MARKER"]):
         time.sleep(0.01)
     os._exit(0)
-if os.environ["VALIDATOR_CHILD_MODE"] == "closed-output":
+mode = os.environ["VALIDATOR_CHILD_MODE"]
+if mode in ("new-group", "thread"):
+    os.setpgid(0, 0)
+if mode in ("closed-output", "new-group", "thread"):
     os.close(1)
     os.close(2)
-with open(os.environ["VALIDATOR_CHILD_MARKER"] + ".tmp", "w") as marker:
-    marker.write(str(os.getpid()))
-os.rename(os.environ["VALIDATOR_CHILD_MARKER"] + ".tmp", os.environ["VALIDATOR_CHILD_MARKER"])
-time.sleep(30)
+def hold_directory():
+    marker = Path(os.environ["VALIDATOR_CHILD_MARKER"])
+    if mode == "thread":
+        deadline = time.monotonic() + 2
+        while Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[0] != "Z":
+            if time.monotonic() >= deadline:
+                os._exit(90)
+            time.sleep(0.001)
+        marker.with_suffix(".tid").write_text(str(threading.get_native_id()))
+    temporary = marker.with_suffix(".tmp")
+    temporary.write_text(str(os.getpid()))
+    temporary.replace(marker)
+    time.sleep(30)
+if mode == "thread":
+    threading.Thread(target=hold_directory).start()
+    ctypes.CDLL(None).pthread_exit(None)
+else:
+    hold_directory()
 ''')
 validator.chmod(0o700)
 module.shutil.which = lambda _name: str(validator)
@@ -2343,7 +2361,7 @@ def live(pid):
     return fields[0] not in {"Z", "X"}
 
 try:
-    for mode in ("timeout", "signal", "closed-output"):
+    for mode in ("timeout", "signal", "closed-output", "new-group", "thread"):
         marker = root / (mode + ".pid")
         os.environ["VALIDATOR_CHILD_MARKER"] = str(marker)
         os.environ["VALIDATOR_CHILD_MODE"] = mode
@@ -2365,9 +2383,17 @@ try:
                 else:
                     raise AssertionError(f"validator {mode} missed the admission deadline")
                 child = int(marker.read_text())
-                inherited = os.stat(f"/proc/{child}/fd/{application_fd}")
+                owner = child
+                if mode == "thread":
+                    owner = int(marker.with_suffix(".tid").read_text())
+                    if owner == child or live(child) or not live(owner):
+                        raise AssertionError("validator sibling was not alive after leader exit")
+                    os.stat(f"/proc/{child}/task/{owner}")
+                inherited = os.stat(f"/proc/{owner}/fd/{application_fd}")
                 if not os.path.samestat(inherited, os.fstat(application_fd)):
                     raise AssertionError(f"validator {mode} inherited the wrong directory")
+                if mode in ("new-group", "thread") and (os.getpgid(child) != child or os.getsid(child) == child):
+                    raise AssertionError("validator child did not change groups inside the session")
                 if mode == "signal":
                     interrupted = True
                     os.kill(os.getpid(), signal.SIGTERM)
@@ -2395,13 +2421,13 @@ try:
                 if mode != "signal" or not interrupted or error.exit_status != 143:
                     raise
             else:
-                if mode != "closed-output":
+                if mode not in ("closed-output", "new-group", "thread"):
                     raise AssertionError("validator did not report its bounded interruption")
             if time.monotonic() - started > 3:
                 raise AssertionError("validator descendant cleanup exceeded its bound")
             if not child or child != int(marker.read_text()):
                 raise AssertionError(f"validator {mode} child was not observed before cleanup")
-            if live(child):
+            if live(child) or (mode == "thread" and live(int(marker.with_suffix(".tid").read_text()))):
                 raise AssertionError(f"validator {mode} left its descendant alive with inherited directory FD")
             # A stopped adopted child can retain a procfs entry whose FD view
             # returns EACCES until reaping. Authenticate its wait ownership
@@ -2409,10 +2435,12 @@ try:
             observation = os.waitid(os.P_PID, child, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             if observation is None or observation.si_pid != child:
                 raise AssertionError("stopped validator descendant is not an exited owned child")
-            reaped_pid, _wait_status = os.waitpid(child, os.WNOHANG)
+            reaped_pid, wait_status = os.waitpid(child, os.WNOHANG)
             if reaped_pid != child:
                 raise AssertionError("stopped validator descendant was not reaped")
             descendant_reaped = True
+            if not os.WIFSIGNALED(wait_status) or os.WTERMSIG(wait_status) != signal.SIGKILL:
+                raise AssertionError(f"validator {mode} ended without the expected group cleanup")
             try:
                 os.stat(f"/proc/{child}/fd/{application_fd}")
             except FileNotFoundError:
@@ -3271,7 +3299,7 @@ for label, samples, expected_member in (
     with mock.patch.object(module.os, "scandir", return_value=contextlib.nullcontext([entry])) as census, \
             mock.patch.object(module, "open", create=True, side_effect=replies) as opened:
         try:
-            member = module.validator_group_has_live_member(101)
+            member = module.retire_validator_members(101)
         except module.LauncherError as error:
             if expected_member is not None or str(error) != "unable to inspect desktop-file-validate group":
                 raise
@@ -3282,6 +3310,36 @@ for label, samples, expected_member in (
         if ([call.args for call in opened.call_args_list] != [("/proc/314/stat",)] * len(samples)
                 or any(not x.closed for x in replies if isinstance(x, io.StringIO))):
             raise AssertionError(f"incomplete validator observation or cleanup for {label}")
+
+# Only the anchored session, followed by a matching pidfd reread, authorizes
+# a send outside the validator's initial group. Never signal a numeric PID.
+entry = pathlib.Path("/proc/314")
+member_fields = ["S", "1", "314", "101"] + ["0"] * 15 + ["42"]
+for label, current, expected in (
+    ("stable", member_fields, True),
+    ("gone", None, False),
+    ("new-ticks", [*member_fields[:-1], "43"], False),
+    ("other-session", [*member_fields[:3], "102", *member_fields[4:]], False),
+):
+    with (mock.patch.object(module.os, "scandir", return_value=contextlib.nullcontext([entry])),
+          mock.patch.object(module, "validator_process_fields", side_effect=[member_fields, current]) as read,
+          mock.patch.object(module.os, "pidfd_open", return_value=901) as pin,
+          mock.patch.object(module.signal, "pidfd_send_signal") as send,
+          mock.patch.object(module.os, "kill") as direct,
+          mock.patch.object(module.os, "killpg") as group,
+          mock.patch.object(module.os, "close") as close):
+        order = mock.Mock()
+        for action, name in ((read, "read"), (pin, "pin"), (send, "send"), (close, "close")):
+            order.attach_mock(action, name)
+        if not module.retire_validator_members(101):
+            raise AssertionError(f"validator {label} skipped the post-delivery census")
+        calls = [mock.call.read("314"), mock.call.pin(314), mock.call.read("314")]
+        if expected:
+            calls.append(mock.call.send(901, module.signal.SIGKILL))
+        direct.assert_not_called()
+        group.assert_not_called()
+        if order.mock_calls != calls + [mock.call.close(901)]:
+            raise AssertionError(f"unexpected validator subgroup handling for {label}: {order.mock_calls}")
 
 reaped_events: list[str] = []
 
@@ -3419,7 +3477,7 @@ if ("validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) 
 # Use the actual validator child and wait for it before simulating a late
 # wait error. Inspect its pipe before closing anything on the fixture's behalf.
 real_wait = original_popen.wait
-real_members = module.validator_group_has_live_member
+real_members = module.retire_validator_members
 for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
     capture_fault = OSError(errno.EMFILE, "injected capture failure")
     group_fault = module.LauncherError("injected group observation failure")
@@ -3444,7 +3502,8 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         events.append("group")
         if failure in ("capture", "group", "timeout-group"):
             raise group_fault
-        return False
+        # A late member invalidates the first idle scan. Require two fresh ones.
+        return failure == "wait" and events.count("group") == 2
 
     def wait_then_fail(child, *, timeout):
         if child is not children[0]:
@@ -3465,7 +3524,7 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
             if deadline:
                 patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
             patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))
-            patches.enter_context(mock.patch.object(module, "validator_group_has_live_member", inspect_group))
+            patches.enter_context(mock.patch.object(module, "retire_validator_members", inspect_group))
             patches.enter_context(mock.patch.object(original_popen, "wait", wait_then_fail))
             try:
                 module.validate_desktop_file(applications_fd, temporary_name)
@@ -3477,7 +3536,10 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
                     raise AssertionError(f"validator lost its first failure: {failure}") from error
             else:
                 raise AssertionError("validator accepted a failed wait")
-        if events != (["capture"] if failure == "capture" else []) + ["group", "wait"]:
+        scans = 1 if failure in ("capture", "group", "timeout-group") else 2
+        if failure == "wait":
+            scans = 4
+        if events != (["capture"] if failure == "capture" else []) + ["group"] * scans + ["wait"]:
             raise AssertionError(f"validator injections not reached in order: {events}")
         child, = children
         if child.returncode is None or not child.stdout.closed:

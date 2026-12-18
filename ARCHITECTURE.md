@@ -137,8 +137,13 @@ uses a poll-based selector for the nonblocking pipe, including descriptors
 above 1023. Readability and hangup both require a read. Only an empty read
 establishes EOF. Validator cleanup
 observes child exit with `waitid(WNOWAIT)` without releasing the leader's PID.
-It sends KILL only while that unreaped child still anchors the session group,
-checks group quiescence, and then reaps the leader and closes captured output.
+It sends KILL only while that unreaped child still anchors the private session.
+After the original group signal, even if the group disappeared, it inspects
+the entire SID. A member in a different group receives KILL through a pidfd
+only after a second SID and start-time check. A terminal leader with other
+threads still counts as busy. Two successive scans must find no live member
+before normal collection and pipe closure. A failure to confirm this within
+the cleanup deadline still requires an attempt to collect the direct child.
 Group inspection requires a PID-prefixed, LF-terminated stat record with
 decimal group, session and start fields. A truncated SID cannot exclude a
 member from the group. ESRCH or the kernel's transient reap tuple allows a
@@ -146,7 +151,8 @@ single fresh read. Only a missing path establishes disappearance.
 Capture, exit observation and deadline failures retain priority over later
 group and wait errors. A failed wait still closes the capture pipe. Neither
 closing it nor reporting a warning establishes successful child reaping.
-A descendant retaining stdout or the directory FD cannot hide behind leader exit.
+This covers descendants retaining stdout or the directory FD in the validator
+session. A process that creates a separate session is outside this contract.
 Once all mutation,
 cleanup, and diagnostic work is finished, the helper atomically enables
 immediate delivery and its process entrypoint covers the final function-return

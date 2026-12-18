@@ -800,23 +800,42 @@ def validator_process_fields(pid: str) -> list[str] | None:
     raise LauncherError(message)
 
 
-def validator_group_has_live_member(group_id: int) -> bool:
-    """Observe same-session processes while the unreaped leader anchors PGID."""
+def stop_validator_subgroup_member(pid: str, session: str, start: str) -> None:
+    """Pin one observed member and recheck its generation before delivery."""
+    try:
+        descriptor = os.pidfd_open(int(pid))
+    except ProcessLookupError:
+        return
+    with owned_descriptor(descriptor):
+        current = validator_process_fields(pid)
+        if current is None or current[3] != session or current[19] != start:
+            return
+        with suppress(ProcessLookupError):
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
 
+
+def retire_validator_members(session_id: int) -> bool:
+    """Return whether a member still needs observation under the pinned SID."""
+
+    session = str(session_id)
+    busy = False
     with os.scandir("/proc") as entries:
         for entry in entries:
             if not entry.name.isdigit():
                 continue
             fields = validator_process_fields(entry.name)
-            if fields is None:
+            if fields is None or fields[3] != session:
                 continue
-            if (
-                fields[0] not in {"Z", "X"}
-                and fields[2] == str(group_id)
-                and fields[3] == str(group_id)
-            ):
-                return True
-    return False
+            # A terminal leader can still have a thread using the directory.
+            # Field 20 counts the entire thread group, including the leader.
+            if fields[0] in {"Z", "X"} and fields[17] == "1":
+                continue
+            busy = True
+            # A descendant can leave the initial process group without
+            # leaving this session. Its new PGID is never a signal target.
+            if fields[2] != session:
+                stop_validator_subgroup_member(entry.name, session, fields[19])
+    return busy
 
 
 def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
@@ -928,16 +947,23 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
                         # reaping an exited leader. Its PID/PGID cannot be
                         # recycled before the collective termination below.
                         validator_child_has_exited(process)
-                        os.killpg(process.pid, signal.SIGKILL)
+                        # Even an absent original group cannot exclude a
+                        # descendant in another group of this private SID.
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
                         stop_deadline = time.monotonic() + 2
-                        while validator_group_has_live_member(process.pid):
+                        empty_scans = 0
+                        while empty_scans < 2:
+                            if retire_validator_members(process.pid):
+                                empty_scans = 0
+                            else:
+                                empty_scans += 1
+                                continue
                             if time.monotonic() >= stop_deadline:
                                 raise TemporaryLauncherError(
                                     "desktop-file-validate group did not stop after termination"
                                 )
                             time.sleep(0.01)
-                    except ProcessLookupError:
-                        pass
                     except (LauncherError, OSError) as exc:
                         # A capture exception may still be unwinding through
                         # this finally block. The timeout is reported below.

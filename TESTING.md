@@ -2808,6 +2808,12 @@ The automated suite checks, among other things:
   the open pipe. Require the exact timeout diagnostic, the requested
   signal status or a natural success after pipe closure. The independent
   wall-clock bound and the real termination and reaping checks still apply.
+  Include a descendant in a second process group and one with a terminal
+  thread-group leader but a live sibling. Observe the directory FD on the
+  surviving task before cleanup. Check KILL and adoption before fixture
+  reaping. Verify two idle scans on success and the order of pidfd acquisition,
+  identity recheck, delivery and closure. A missing member, changed start time
+  or changed session must prevent delivery without any numeric fallback.
   Simulate a cut SID, a missing start tick, a mismatched PID and malformed
   ticks alongside intact foreign and local members with a multiline name.
   A short record must never establish that the group is empty. ESRCH and
