@@ -590,6 +590,13 @@ read_zenity_output() {
     printf -v "$1" '%s' "${record}"
 }
 
+# Only enter from a registered child. Replace it so the PID observed by
+# the parent belongs to the dialog for its entire lifetime.
+exec_zenity() {
+    ((BASH_SUBSHELL > 0)) || return 70
+    exec "${ZENITY_COMMAND[@]}" "$@"
+}
+
 run_zenity_capture() {
     local output_variable=$1
     shift
@@ -647,7 +654,13 @@ run_zenity_capture() {
     fi
 
     begin_signal_registration
-    "${ZENITY_COMMAND[@]}" "$@" >"${output_file}" 2>"${error_file}" &
+    # Bash can return 1 for a redirection failure before Zenity runs.
+    # Reserve 1 for the dialog and keep private open diagnostics local.
+    (
+        exec 2>/dev/null || exit 70
+        exec >"${output_file}" 2>"${error_file}" || exit 70
+        exec_zenity "$@"
+    ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
@@ -3364,11 +3377,14 @@ wait_for_arte_catalogue() {
         show_error 'Unable to open the track analysis progress channel.'
         exit 1
     fi
-    "${ZENITY_COMMAND[@]}" --progress --pulsate --auto-close \
-        --title="${APP_DIALOG_TITLE}" \
-        --text='Analyzing the available audio and subtitle tracks...' \
-        --percentage=0 --cancel-label='Cancel' --width=700 \
-        <"${PROGRESS_PIPE}" {ARTE_PROGRESS_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
+    (
+        exec 2>/dev/null || exit 70
+        exec <"${PROGRESS_PIPE}" {ARTE_PROGRESS_FD}>&- 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        exec_zenity --progress --pulsate --auto-close \
+            --title="${APP_DIALOG_TITLE}" \
+            --text='Analyzing the available audio and subtitle tracks...' \
+            --percentage=0 --cancel-label='Cancel' --width=700
+    ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''
@@ -3800,14 +3816,17 @@ run_progress_dialog() {
     local timeout_text='The progress dialog timed out; the download was stopped.'
 
     begin_signal_registration
-    "${ZENITY_COMMAND[@]}" --progress \
-        --title="${APP_DIALOG_TITLE}" \
-        --text='Initializing...' \
-        --percentage=0 \
-        --auto-close \
-        --cancel-label='Cancel' \
-        --width="${PROGRESS_DIALOG_WIDTH}" \
-        <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" &
+    (
+        exec 2>/dev/null || exit 70
+        exec <"${PROGRESS_PIPE}" 2>"${PROGRESS_DIALOG_ERROR_FILE}" || exit 70
+        exec_zenity --progress \
+            --title="${APP_DIALOG_TITLE}" \
+            --text='Initializing...' \
+            --percentage=0 \
+            --auto-close \
+            --cancel-label='Cancel' \
+            --width="${PROGRESS_DIALOG_WIDTH}"
+    ) &
     ZENITY_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
     gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME || ZENITY_START_TIME=''

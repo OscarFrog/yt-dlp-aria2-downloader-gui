@@ -1617,7 +1617,7 @@ for name, (payload, expect_redaction) in cases.items():
 RUNTIME_TMPDIR=$1
 raw_diagnostic=$2
 diagnostic_copy=$3
-zenity() { cat -- "${raw_diagnostic}" >&2; return 42; }
+exec_zenity() { cat -- "${raw_diagnostic}" >&2; return 42; }
 show_diagnostic_dialog() { cp -- "$5" "${diagnostic_copy}"; }
 run_zenity_capture captured --entry
 [[ ${ZENITY_STATUS} == 70 && -z ${captured} ]] || exit 72
@@ -2468,11 +2468,10 @@ while True:
     refusal = r'''
 source "$1"
 exec {release_fd}<>"$4"
-analysis_dialog() {
+exec_zenity() {
     local message=''
     IFS= read -r -t 4 -u "$release_fd" message && [[ $message == release ]] || exit 91
 }
-ZENITY_COMMAND=(analysis_dialog)
 PROGRESS_PIPE="$2"
 PROGRESS_DIALOG_ERROR_FILE=/dev/null
 ARTE_CATALOG_FILE="$1"
@@ -2552,6 +2551,7 @@ wait_for_arte_catalogue
     early = r'''
 source "$1"
 exec {gate}<>"$2"
+exec 3>&2
 PROGRESS_PIPE="$3"
 PROGRESS_DIALOG_ERROR_FILE="$4"
 ARTE_CATALOG_FILE="$1"
@@ -2561,10 +2561,10 @@ reader_path() {
         printf /dev/null
         return
     fi
-    printf 'delayed\n' >&2
+    printf 'delayed\n' >&3
     printf '%s' "$PROGRESS_PIPE"
 }
-consume() {
+exec_zenity() {
     local line='' status=0
     for _ in 1 2; do
         IFS= read -r -t 3 line || exit 91
@@ -2574,7 +2574,6 @@ consume() {
     [[ $status == 1 && -z $line ]] || exit 92
     printf 'eof\n'
 }
-ZENITY_COMMAND=(consume)
 released=false
 gui_children_are_running() {
     if [[ $released == false ]]; then

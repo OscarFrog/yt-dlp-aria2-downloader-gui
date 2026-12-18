@@ -248,6 +248,10 @@ claiming post-return immutability.
    and at most one for URL entry so validation can see extra line breaks.
    Other text loses all terminal LFs. A capture error sets dialog status 70
    so callers can report their own failure and preserve its exit status.
+   For captured dialogs and both progress readers, set up the streams in
+   the child before replacing it with Zenity. A failed redirection exits
+   with 70. This keeps the original child PID and prevents an open error
+   from being interpreted as Cancel (1).
    If removal fails, keep that registration for the next
    dialog or EXIT. Refuse a new capture or re-exec while ownership or removal
    is uncertain. This check detects a replaced directory at inspection time

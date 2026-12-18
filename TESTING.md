@@ -3092,6 +3092,10 @@ The automated suite checks, among other things:
   and preserve status 66. Require the exact normal diagnostic on each path.
   The separate progress-reader tests still require a normal exit on a closed
   Zenity pipe;
+- For captured dialogs, track analysis and download progress, compare a
+  child that actually starts and cancels with a failed diagnostic open.
+  Bind the launched dialog to the registered PID. A setup failure must
+  produce a technical error without a dialog launch or a cancellation.
 - `DiagnosticStatusTests.test_exit_ignores_late_signal_before_retirement`
   injects HUP, INT and TERM separately into each test shell immediately
   after it disarms EXIT. Require both sides of the injection, the original

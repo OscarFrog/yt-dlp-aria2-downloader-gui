@@ -319,7 +319,7 @@ RUNTIME_TMPDIR=$PWD
 original=$LC_ALL
 shopt -s nocasematch
 exec 3>&1
-zenity() {
+exec_zenity() {
     test "$1" = --entry && test "$LC_ALL" = "$original" || exit 81
     printf '%s\n' "$payload" || exit 88
     printf 'entered\n' >&3
@@ -470,7 +470,7 @@ RUNTIME_TMPDIR=$PWD
 fault=$1
 exec 3>&1
 trap cleanup EXIT
-zenity() {
+exec_zenity() {
     printf 'called %s\n' "$1" >&3
     case $fault in
         empty) ;;
@@ -553,7 +553,7 @@ RUNTIME_TMPDIR=$PWD
 answer=unchanged
 choice=$1
 exec 3>&1
-zenity() {
+exec_zenity() {
     [[ $1 == --file-selection && $2 == --directory && $4 == "--filename=$PWD/" ]] || exit 81
     printf 'selected\n' >&3
     printf '%s\n' "$PWD/$choice"
@@ -1243,6 +1243,85 @@ handle_worker_result
                                      (int(code != 0), f'resolution {code}\n'.encode('ascii') + action, b''))
                     self.assertEqual((media.read_bytes(), prefix.read_bytes()), (b'media', b'other'))
 
+    def test_dialog_setup_failure_is_not_cancel(self):
+        """Only an executed dialog may supply Cancel, even after file admission."""
+        gui = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
+        self.assertTrue(gui.endswith('main "$@"\n'))
+        signals = (PROJECT / 'private-process-signals.sh').read_text(encoding='utf-8')
+        actor = gui.removesuffix('main "$@"\n') + signals + r'''
+RUNTIME_TMPDIR=$PWD
+stage=$1
+mode=$2
+PROGRESS_PIPE=$PWD/channel PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
+PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
+OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result ARTE_CATALOG_FILE=$PWD/catalogue
+ZENITY_COMMAND=(bash -c 'printf "%s\n" "$BASHPID" >opened || exit 81; exit 1' mock)
+if [[ $mode == refused ]]; then
+    if [[ $stage == capture ]]; then
+        begin_signal_registration() {
+            SIGNAL_REGISTRATION_ACTIVE=true
+            if [[ -f $ZENITY_CAPTURE_DIR/stderr ]]; then
+                mv "$ZENITY_CAPTURE_DIR/stderr" "$ZENITY_CAPTURE_DIR/initial" || exit 82
+                mkdir "$ZENITY_CAPTURE_DIR/stderr" || exit 83
+                printf 'refused\n'
+            fi
+        }
+    else
+        mkdir "$PROGRESS_DIALOG_ERROR_FILE" || exit 84
+        printf 'refused\n'
+    fi
+fi
+wait() {
+    local code=0
+    builtin wait "$@" || code=$?
+    if [[ -n $ZENITY_PID && $1 == "$ZENITY_PID" ]]; then
+        printf '%s %s\n' "$1" "$code" >>collected || exit 85
+    fi
+    return "$code"
+}
+wait_for_worker_exit() { return 0; }
+stop_worker() { return 0; }
+append_session_diagnostic() { :; }
+show_error_with_log() { printf 'failure %s\n' "$2"; }
+case $stage in
+    capture)
+        run_zenity_capture answer --entry
+        [[ -z $answer && -z $ZENITY_CAPTURE_DIR ]] || exit 86
+        printf 'capture %s\n' "$ZENITY_STATUS"
+        ;;
+    analysis) wait_for_arte_catalogue ;;
+    progress)
+        run_zenity_capture() { printf 'info\n'; }
+        run_progress_dialog
+        ;;
+esac
+'''
+        for stage, cancelled, failed in (
+            ('capture', b'capture 1\n', b'capture 70\n'),
+            ('analysis', b'', b'failure The track analysis dialog failed.\n'),
+            ('progress', b'info\n', b'failure The progress dialog exited with status 70.\n'),
+        ):
+            for mode in ('cancel', 'refused'):
+                with self.subTest(stage=stage, mode=mode), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    (root / 'catalogue').touch()
+                    (root / 'monitor').write_bytes(b'exit 0\n')
+                    os.mkfifo(root / 'channel', 0o600)
+                    result = subprocess.run(['bash', '-s', '--', stage, mode], input=actor.encode(),
+                                            cwd=work, capture_output=True, timeout=10)
+                    pid, code = (root / 'collected').read_bytes().split()
+                    self.assertRegex(pid, rb'^[1-9][0-9]*$')
+                    opened = root / 'opened'
+                    if mode == 'cancel':
+                        self.assertEqual(opened.read_bytes(), pid + b'\n')
+                        self.assertEqual(code, b'1')
+                        expected = (0 if stage == 'capture' else 130, cancelled, b'')
+                    else:
+                        self.assertFalse(os.path.lexists(opened))
+                        self.assertEqual(code, b'70')
+                        expected = (0 if stage == 'capture' else 1, b'refused\n' + failed, b'')
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
+
     def test_completed_dialog_requires_monitor_exit(self):
         """FIFO EOF does not prove that the producer exited or report its status."""
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
@@ -1251,11 +1330,10 @@ handle_worker_result
 source "$1"
 outcome=$2
 WORKER_PID=900001 WORKER_PID_START_TIME=12345
-ZENITY_COMMAND=(consume)
 PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
 LOG_FILE=$PWD/log OUTPUT_DIR=$PWD RESULT_FILE=$PWD/result
-consume() {
+exec_zenity() {
     local line=''
     IFS= read -r line && [[ $line == 100 ]] || exit 81
     if IFS= read -r line || [[ -n $line ]]; then exit 82; fi
@@ -1395,7 +1473,7 @@ exec 3>&1
 xdg-open() { [[ $# == 1 && $1 == "$OUTPUT_DIR" ]] || printf 'wrong target\n' >&3; printf 'open\n' >&3; }
 reply=$1
 code=$2
-zenity() {
+exec_zenity() {
     [[ $1 == --question ]] || return 81
     if [[ -e answered ]]; then
         printf 'close\n' >&3
@@ -1452,7 +1530,7 @@ mode=$1
 exec 3>&1
 trap cleanup EXIT
 trap 'handle_gui_signal 143' TERM
-zenity() {
+exec_zenity() {
     printf 'dialog %s\n' "$1" >&3
     printf 'PRIVATE_FIXTURE\n'
     return 1
@@ -1762,7 +1840,7 @@ exit 42
 RUNTIME_TMPDIR=$PWD
 trap cleanup EXIT
 mktemp() { printf '%s/zenity-capture.abcdefgh\n' "$PWD"; }
-zenity() { exit 83; }
+exec_zenity() { exit 83; }
 rm() { exit 84; }
 if [[ $1 == denied ]]; then
     stat() { printf 'refused\n' >>stat-calls; return 1; }
