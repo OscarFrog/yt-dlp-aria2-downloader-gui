@@ -717,7 +717,10 @@ ownership immediately. A missing status is a supervision failure (69),
 subject to the existing precedence of cancellation, mask failure and expiry.
 No signal or new session lookup follows a collection failure.
 
-Monotonic TERM/KILL deadlines govern timed commands. Duplicate ordinary graceful
+Monotonic TERM/KILL deadlines govern timed commands. A failed polling sleep
+falls back to a delay without descriptors. If both delays fail, the helper
+continues observing the session with the same deadlines and wait ownership.
+Duplicate ordinary graceful
 signals retain the first requested status and do not shorten the initial grace
 period. Outer KILL escalation instead sends CONT to a non-leaf supervisor: the
 helper treats CONT as a force request only after a graceful signal has already

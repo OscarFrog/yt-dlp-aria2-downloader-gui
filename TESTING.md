@@ -4620,6 +4620,10 @@ identity in the first case. In the second, require the injection marker,
 the child's actual KILL wait result before the original timeout, status 69,
 an allowlisted diagnostic and no surviving consumer. With SIGINT already
 recorded before blocking, require the same collection followed by 130.
+During timed command retirement, refuse the polling sleep after TERM and
+after KILL. Interrupt the first fallback delay. Require both fallback calls,
+the original escalation deadline, one final collection and status 137 for
+the accepted KILL even when the child status is zero.
 A named-thread witness covers ASCII, valid UTF-8 and kernel truncation inside a
 multibyte name. Readiness precedes the real stat read; an independent byte oracle
 checks SID/start while admission, presence and quiescence ignore name encoding,

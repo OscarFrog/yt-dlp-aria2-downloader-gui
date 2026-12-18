@@ -4490,6 +4490,7 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
         for case, retries, outcomes, closes, expected in (
                 ('within grace', [], [], [], 124),
                 ('lost status', [], [], [], 124),
+                ('delay refused', [[member]], [None], [None], 137),
                 ('no inventory', [OSError(errno.EIO, 'inventory')], [], [], 124),
                 ('gone', [[member]], [ProcessLookupError()], [None], 124),
                 ('sent', [[member]], [None], [None], 137),
@@ -4520,7 +4521,8 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                   mock.patch.object(os, 'waitid', side_effect=wait) as observe,
                   mock.patch.object(os, 'waitpid', return_value=(42000, 0)) as reap,
                   mock.patch.object(time, 'monotonic', side_effect=range(len(wait))),
-                  mock.patch.object(time, 'sleep'),
+                  mock.patch.object(time, 'sleep') as delay,
+                  mock.patch.object(select, 'select') as fallback,
                   mock.patch.object(module, 'session_alive', side_effect=[True] * len(scans) + [False]) as alive,
                   mock.patch.object(module, 'process_paths', side_effect=scans) as inventory,
                   mock.patch.object(module, 'process_stat', return_value=identity),
@@ -4532,8 +4534,17 @@ assert_no_residual_processes "${FIXTURE_EVIDENCE}" "${FIXTURE_STOP}"
                 events.attach_mock(reap, 'reap')
                 if case == 'lost status':
                     reap.side_effect = ChildProcessError(errno.ECHILD, 'private child detail')
+                if case == 'delay refused':
+                    # The child is still owned after TERM and after KILL.
+                    delay.side_effect = OSError(errno.EIO, 'injected supervision delay')
+                    fallback.side_effect = [OSError(errno.EINTR, 'secondary delay'), ([], [], [])]
                 with redirect_stderr(io.StringIO()) as errors:
                     result = module.supervise(['unused-command'], 1, 1)
+                if case == 'delay refused':
+                    self.assertEqual(delay.call_args_list, [mock.call(0.02)] * 2)
+                    self.assertEqual(fallback.call_args_list, [mock.call([], [], [], 0.02)] * 2)
+                else:
+                    fallback.assert_not_called()
                 if case == 'lost status':
                     self.assertIn(f'cause=OSError errno={errno.ECHILD}', errors.getvalue())
                 else:

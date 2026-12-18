@@ -6,9 +6,10 @@ The caller supervises this process in its own session; no daemon or subreaper.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import select
 import signal
 import sys
 import time
@@ -430,7 +431,13 @@ def supervise(command: list[str] | tuple[str, ...], seconds: float, grace: float
                 pass
         # If KILL cannot stop an uninterruptible consumer, stay alive and keep
         # inherited resource reservations. Returning would authorize cleanup.
-        time.sleep(0.02)
+        try:
+            time.sleep(0.02)
+        except OSError:
+            # A delay is only pacing. Keep the child and monotonic deadlines
+            # even if both kernel waits fail. Never sleep on a borrowed fd.
+            with suppress(OSError):
+                select.select([], [], [], 0.02)
 
 
 def main() -> int:
