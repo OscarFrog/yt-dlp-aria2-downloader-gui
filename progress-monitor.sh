@@ -158,8 +158,25 @@ emit_progress() {
     local percent=$1
     local message=$2
 
-    printf '%d\n' "${percent}" 2>/dev/null || return 1
-    printf '# %s\n' "${message}" 2>/dev/null || return 1
+    if printf '%d\n' "${percent}" 2>/dev/null \
+        && printf '# %s\n' "${message}" 2>/dev/null; then
+        return 0
+    fi
+
+    # Bash cannot trap PIPE if its parent ignored it. Only a pipe with
+    # no reader may end the monitor normally after a failed write.
+    if [[ -p /proc/self/fd/1 ]] && python3 -I -S -B - 2>/dev/null <<'PY_PROGRESS_READER'
+import select
+
+poller = select.poll()
+poller.register(1, 0)
+raise SystemExit(0 if poller.poll(0) == [(1, select.POLLERR)] else 1)
+PY_PROGRESS_READER
+    then
+        exit 0
+    fi
+    monitor_stderr 'Error: unable to write progress output.'
+    exit 74
 }
 
 postprocess_message() {
@@ -1273,9 +1290,7 @@ monitor_worker_progress() {
             # at the top of this iteration. Drain the regular file to its final EOF
             # before processing a last unterminated record.
             drain_progress_log
-            # A closed Zenity pipe ends the monitor normally.
-            # shellcheck disable=SC2310
-            render_tick || exit 0
+            render_tick
             break
         elif [[ ${observation_failed} == true ]]; then
             monitor_stderr 'Error: unable to confirm download worker presence.'
@@ -1286,9 +1301,7 @@ monitor_worker_progress() {
             observation_failed=true
         fi
 
-        # A closed Zenity pipe ends the monitor normally.
-        # shellcheck disable=SC2310
-        render_tick || exit 0
+        render_tick
         if [[ -z ${chunk} ]]; then
             sleep 0.4
         fi
@@ -1302,10 +1315,10 @@ report_progress_completion() {
     if result_file_confirms_output; then
         phase='verifying'
         message='Verifying the final media file...'
-        emit_progress "${VERIFY_PERCENT}" "${message}" || exit 0
-        emit_progress 100 'Download complete.' || exit 0
+        emit_progress "${VERIFY_PERCENT}" "${message}"
+        emit_progress 100 'Download complete.'
     else
-        emit_progress "${display_percent}" 'Download ended before the final file was confirmed.' || exit 0
+        emit_progress "${display_percent}" 'Download ended before the final file was confirmed.'
     fi
 }
 

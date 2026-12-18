@@ -2586,7 +2586,11 @@ The automated suite checks, among other things:
   byte counts on either side of publication before stopping its worker. A
   completion record between those counts has indeterminate order. The terminal
   oracle rejects incomplete lines, invalid percentages, regressions and a
-  completion percentage or success message from an incomplete download;
+  completion percentage or success message from an incomplete download.
+  Run the monitor with normal and inherited ignored SIGPIPE. Check the
+  exact capture, a closed reader (0), and both `/dev/full` and a saturated
+  nonblocking pipe with its reader still open (74). Confirm saturation
+  before launch and require the specific output diagnostic on failure;
 - deletion of successful-download logs and retention of failure logs, with
   shared View log/Close actions for every interactive failure that has a safely
   sanitized diagnostic and fail-closed refusal to open the raw live log;

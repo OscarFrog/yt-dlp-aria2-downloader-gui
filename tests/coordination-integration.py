@@ -2242,6 +2242,38 @@ esac
                     self.assertEqual((result.returncode, result.stderr), (0, b''))
                     self.assertEqual(result.stdout, f'yt-dlp {version} ({channel})\nDeno 2.9.5\n'.encode('ascii'))
 
+    def test_monitor_distinguishes_reader_departure_from_output_failure(self):
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            log = Path(work) / 'log'
+            log.write_bytes(b'YTDLP_POSTPROCESS|started|MediaPublication\n')
+            full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
+            reader, writer = os.pipe2(os.O_NONBLOCK)
+            stack.callback(os.close, writer)
+            reader_stream = stack.enter_context(os.fdopen(reader, 'rb'))
+            capacity = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
+            self.assertEqual(os.write(writer, b'x' * capacity), capacity)
+            with self.assertRaises(BlockingIOError):
+                os.write(writer, b'x')
+
+            # A different start time drains the log without waiting for this parent.
+            start = int(Path('/proc/self/stat').read_bytes().rsplit(b') ', 1)[1].split()[19])
+            command = ['bash', str(PROJECT / 'progress-monitor.sh'), str(log), str(os.getpid()),
+                       'result', 'video', work, str(start + 1)]
+            for sink, output, status in (('capture', subprocess.PIPE, 0), ('full', full, 74),
+                                         ('backpressure', writer, 74), ('gone', writer, 0)):
+                if sink == 'gone':
+                    reader_stream.close()
+                for ignored in (False, True):
+                    with self.subTest(sink=sink, ignored=ignored):
+                        prefix = ['bash', '-c', 'trap "" PIPE; exec "$@"', 'parent'] if ignored else []
+                        result = subprocess.run(prefix + command, cwd=work, stdin=subprocess.DEVNULL,
+                                                stdout=output, stderr=subprocess.PIPE, timeout=5)
+                        self.assertEqual(result.returncode, status, result.stderr)
+                        self.assertEqual(result.stderr, b'Error: unable to write progress output.\n' if status else b'')
+                        if sink == 'capture':
+                            self.assertEqual(result.stdout, b'92\n# Copying the validated media to the destination...\n'
+                                             b'92\n# Download ended before the final file was confirmed.\n')
+
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical
         # action or package transaction is needed for these refusals.

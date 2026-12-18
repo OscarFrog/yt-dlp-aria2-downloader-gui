@@ -58,8 +58,11 @@ must preserve that decision. Isolate the stderr writer from SIGPIPE without
 changing signal handling in the parent or its workers. The same rule applies
 to fallback dialog messages, transfer failures, recovery notices and EXIT
 warnings. Record an HLS cleanup veto before reporting the mismatch.
-The monitor reserves normal termination on a broken progress pipe for
-the Zenity reader. A broken diagnostic sink during startup preserves
+Closing the Zenity reader ends the monitor normally on SIGPIPE. If the
+parent ignored SIGPIPE, the monitor checks the pipe for reader loss after
+a failed write. Other progress output failures return 74, including a full
+capture or a full nonblocking pipe with a live reader. The monitor never
+sets the download worker's status. A broken diagnostic sink during startup preserves
 status 2 for invalid inputs or 66 for an unavailable log, including a
 failed open after a successful readability check.
 Requested help on stdout
