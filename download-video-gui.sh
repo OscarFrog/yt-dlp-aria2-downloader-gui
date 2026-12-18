@@ -2322,30 +2322,29 @@ append_session_diagnostic() {
     local label=$2
     local append_failed=false
     local diagnostic_snapshot=''
-    local source_size=''
+    local snapshot_size=''
 
     [[ -n ${LOG_FILE} && -f ${LOG_FILE} && ! -L ${LOG_FILE} ]] || return 0
     [[ -f ${source_file} && ! -L ${source_file} && -s ${source_file} ]] \
         || return 0
 
-    source_size=$(stat -c '%s' -- "${source_file}" 2>/dev/null) || return 0
-    [[ ${source_size} =~ ^[0-9]+$ ]] || return 0
     diagnostic_snapshot=$(mktemp \
         --tmpdir="${TEMP_DIR}" session-diagnostic.XXXXXXXX) || return 0
-    if ((source_size > ZENITY_CAPTURE_MAX_BYTES)); then
-        # A retained tail can start inside a line. Discard that partial line
-        # before it joins the live log and passes through URL sanitization.
-        if ! tail -c "$((ZENITY_CAPTURE_MAX_BYTES + 1))" \
-            -- "${source_file}" \
-            | sed '1d' >"${diagnostic_snapshot}"; then
-            rm -f -- "${diagnostic_snapshot}" || true
-            gui_cleanup_warning 'unable to bound a private session diagnostic.'
-            return 0
-        fi
-    elif ! tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
+    # A producer may still append after an unconfirmed stop. Only the copy
+    # can tell us whether the tail could start inside a line.
+    if ! tail -c "$((ZENITY_CAPTURE_MAX_BYTES + 1))" \
         -- "${source_file}" >"${diagnostic_snapshot}"; then
         rm -f -- "${diagnostic_snapshot}" || true
         gui_cleanup_warning 'unable to copy a private session diagnostic.'
+        return 0
+    fi
+    if ! snapshot_size=$(stat -c '%s' -- "${diagnostic_snapshot}" 2>/dev/null) \
+        || [[ ! ${snapshot_size} =~ ^[0-9]{1,16}$ ]] \
+        || ((10#${snapshot_size} > ZENITY_CAPTURE_MAX_BYTES + 1)) \
+        || { ((10#${snapshot_size} > ZENITY_CAPTURE_MAX_BYTES)) \
+            && ! LC_ALL=C sed -i '1d' -- "${diagnostic_snapshot}"; }; then
+        rm -f -- "${diagnostic_snapshot}" || true
+        gui_cleanup_warning 'unable to bound a private session diagnostic.'
         return 0
     fi
 

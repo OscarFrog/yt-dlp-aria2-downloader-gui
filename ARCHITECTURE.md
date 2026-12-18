@@ -246,6 +246,10 @@ claiming post-return immutability.
    lines. Only separately sanitized snapshots are offered for viewing or
    published in the persistent log directory; an unconfirmed shutdown can
    separately require preservation of the private live session.
+   When appending a child diagnostic, measure the private tail snapshot
+   including one extra byte. Drop its first line above 64 KiB even if the
+   producer crossed the limit after the initial file check. Discard a copy
+   whose bound cannot be established.
 6. Run captured Zenity dialogs as registered children with 64 KiB in-memory
    ingestion bounds. Record the private capture directory's device and inode
    before writing. Read stdout under a byte limit even after measuring it.

@@ -3122,7 +3122,10 @@ The automated suite checks, among other things:
   With no reader on stderr and a failed selection log open, require
   the error dialog, status 73 and private URL cleanup without selector or move;
 - in that GUI case, fail the private diagnostic unlink after a successful
-  append and after both input read failures. Require the exact live log bytes,
+  append, both input read failures, missing, malformed or excessive
+  snapshot sizes and a failed trim. Check the log is intact on refusal.
+  Keep all 64 KiB at the limit. Grow the input during capture and require
+  only complete tail lines after the cut. Require the exact live log bytes,
   continuation to the dialog boundary, status 7 and eventual session removal.
   Exchange the staging or published inode before writing, after assembly,
   before rename and during successful or failed final validation. Require the

@@ -4163,9 +4163,30 @@ rm() {
     fi
     command rm "$@"
 }
+stat() {
+    if [[ ${!#} == "$TEMP_DIR"/session-diagnostic.* ]]; then
+        case $fault in
+            measure) printf 'measure\n' >&3; return 74 ;;
+            malformed) printf 'malformed\n' >&3; printf 'unknown\n'; return ;;
+            oversize) printf 'oversize\n' >&3; printf '65538\n'; return ;;
+        esac
+    fi
+    command stat "$@"
+}
+sed() {
+    if [[ $fault == trim && ${!#} == "$TEMP_DIR"/session-diagnostic.* ]]; then
+        printf 'trim\n' >&3
+        return 74
+    fi
+    command sed "$@"
+}
 tail() {
     local path=$4
-    if [[ $path == "$STATE_DIR/input" && $fault != append ]]; then
+    if [[ $path == "$STATE_DIR/input" && $fault == late ]]; then
+        # The producer crosses the limit after the caller inspected input.
+        printf '%065536d\nKEPT\n' 0 >>"$path" || exit 93
+        printf 'late\n' >&3
+    elif [[ $path == "$STATE_DIR/input" && ( $fault == copy || $fault == bound ) ]]; then
         printf 'read\n' >&3
         return 74
     fi
@@ -4209,7 +4230,7 @@ case $fault in
         rc=0
         printf '\170\150\141\155\163\164\145\162' || rc=$?
         [[ $rc == 23 ]] || exit 92 ;;
-    append | copy | bound)
+    append | copy | bound | late | measure | malformed | oversize | trim | exact)
         append_session_diagnostic "$STATE_DIR/input" 'Monitor diagnostic:'
         printf 'dialog\n'
         cp -- "$LOG_FILE" "$STATE_DIR/observed"
@@ -4232,7 +4253,8 @@ exit 7
             'final-failure': b'the published diagnostic log failed final validation.',
         }
         sizes = {'prefix': 'open', 'extra': 'assembled', 'grown': 'final'}
-        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', *sizes, *warnings):
+        bounds = ('measure', 'malformed', 'oversize', 'trim')
+        for fault in ('normal', 'pattern', 'append', 'copy', 'bound', 'late', 'exact', *bounds, *sizes, *warnings):
             with self.subTest(fault=fault):
                 state = self.root / fault
                 session = state / 'session'
@@ -4242,7 +4264,8 @@ exit 7
                 if fault == 'pattern':
                     (session / 'url.txt').write_bytes(b'private fixture\n')
                     (session / 'live.log').write_bytes(b'diagnostic \170\150\141\155\163\164\145\162\n')
-                (state / 'input').write_bytes(b'x' * (65537 if fault == 'bound' else 10))
+                length = 65537 if fault in ('bound', 'trim') else 65536 if fault == 'exact' else 10
+                (state / 'input').write_bytes(b'x' * length)
                 foreign = state / 'foreign'
                 foreign.write_bytes(b'preserve this content\n')
                 original = foreign.lstat()
@@ -4260,13 +4283,19 @@ exit 7
                     self.assertTrue(payload.startswith(prefix))
                     self.assertNotIn(b'\170\150\141\155\163\164\145\162', payload.lower())
                     self.assertFalse(list(state.glob('.download-*.log.part')))
-                elif fault in ('append', 'copy', 'bound'):
-                    prefix = b'' if fault == 'append' else b'read\n'
+                elif fault == 'late':
+                    self.assertEqual((result.stdout, result.stderr), (b'late\nunlink\ndialog\n', b''))
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\nKEPT\n\n')
+                elif fault in ('append', 'exact'):
+                    self.assertEqual((result.stdout, result.stderr), (b'unlink\ndialog\n', b''))
+                    data = b'x' * (65536 if fault == 'exact' else 10)
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n\nMonitor diagnostic:\n' + data + b'\n')
+                elif fault in ('copy', 'bound', *bounds):
+                    action = 'bound' if fault in bounds else 'copy'
+                    prefix = f'{fault}\n'.encode() if fault in bounds else b'read\n'
                     self.assertEqual(result.stdout, prefix + b'unlink\ndialog\n')
-                    extra = b'\nMonitor diagnostic:\nxxxxxxxxxx\n' if fault == 'append' else b''
-                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n' + extra)
-                    warning = f'Warning: unable to {fault} a private session diagnostic.\n'.encode()
-                    self.assertEqual(result.stderr, warning if prefix else b'')
+                    self.assertEqual((state / 'observed').read_bytes(), b'diagnostic\n')
+                    self.assertEqual(result.stderr, f'Warning: unable to {action} a private session diagnostic.\n'.encode())
                 elif fault in sizes:
                     self.assertEqual(result.stdout, f'{fault}\n'.encode())
                     self.assertEqual(result.stderr, b'Warning: ' + warnings[sizes[fault]] + b'\n')
