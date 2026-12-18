@@ -1222,33 +1222,33 @@ worker_group_may_be_alive() {
 
 process_is_running() {
     local pid=$1
-    local -a stat_record=()
-    local process_state=''
+    local expected_start=${2-}
+    local -a stat_record=() fields=()
 
     [[ ${pid} =~ ^[1-9][0-9]*$ ]] || return 1
-    if ! kill -0 -- "${pid}" 2>/dev/null; then
+    if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
         # A refused probe can precede setsid while the child is still live.
         # Only confirmed absence permits the caller to consider waiting.
         # shellcheck disable=SC2310 # Uncertainty must retain the worker.
-        if [[ ! -d /proc/${pid} ]] && process_directory_is_absent "/proc/${pid}"; then
-            return 1
-        fi
-        return 0
+        process_directory_is_absent "/proc/${pid}" || return 0
+        return 1
     fi
 
-    # kill -0 also succeeds for a zombie. A zombie has already terminated and
-    # must not keep the progress producer alive while Bash is waiting to reap it.
+    # Do not let an unrelated replacement keep the GUI waiting. A different
+    # direct child could own this number in Bash too, so never wait for it.
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
+            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
             return 0
         fi
-        process_state=${stat_record[0]##*) }
-        process_state=${process_state%% *}
-        if [[ ${process_state} != Z && ${process_state} != X ]]; then
-            return 0
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+            [[ ${expected_start} =~ ^[1-9][0-9]*$ &&
+                ${fields[1]} =~ ^(0|[1-9][0-9]*)$ && ${fields[1]} != "${BASHPID}" ]] || return 0
+            return 2
         fi
-        return 1
+        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
     fi
 
     return 0
@@ -1580,12 +1580,15 @@ wait_for_worker_exit() {
     local attempts=$1
     local attempt
     local status=0
+    local completed_pid=''
+    local replaced=false
     local worker_alive=false
     local group_alive=false
 
     for ((attempt = 0; attempt < attempts; attempt++)); do
         worker_alive=false
         group_alive=false
+        replaced=false
 
         # Group presence remains a cleanup veto after signaling authority is
         # lost. A readable token can restore authority, but its absence cannot
@@ -1601,23 +1604,36 @@ wait_for_worker_exit() {
             # A missing start time or unreadable stat revokes signal authority,
             # but a live child can still block wait. Only probe liveness here.
             # shellcheck disable=SC2310 # Lack of group presence alone is insufficient.
-            if process_is_running "${WORKER_PID}"; then
+            if process_is_running "${WORKER_PID}" "${WORKER_PID_START_TIME}"; then
                 worker_alive=true
-            elif [[ -z ${WORKER_PGID} ]] \
+            elif (($? == 2)); then
+                replaced=true
+            fi
+            # shellcheck disable=SC2310 # Check the possible session even after PID reuse.
+            if [[ ${worker_alive} == false && -z ${WORKER_PGID} ]] \
                 && WORKER_PGID=${WORKER_PID} WORKER_PGID_START_TIME='' worker_group_may_be_alive; then
                 # The no-fork leader can exit before publishing its PGID.
                 # Its possible session vetoes cleanup only for this probe.
                 group_alive=true
-            elif [[ ${group_alive} == false ]]; then
-                set +e
-                wait "${WORKER_PID}" 2>/dev/null
-                status=$?
-                set -e
-                if [[ -z ${WAITED_WORKER_STATUS} ]]; then
-                    WAITED_WORKER_STATUS=${status}
+            elif [[ ${worker_alive} == false && ${group_alive} == false ]]; then
+                status=0
+                wait -p completed_pid "${WORKER_PID}" 2>/dev/null || status=$?
+                if [[ ${completed_pid:-} == "${WORKER_PID}" ]]; then
+                    if [[ -z ${WAITED_WORKER_STATUS} ]]; then
+                        WAITED_WORKER_STATUS=${status}
+                    fi
+                elif [[ -v completed_pid ]] || ((status != 127)); then
+                    worker_alive=true
+                elif [[ ${replaced} == false ]]; then
+                    # A missing result is not an exit code. Keep the PID
+                    # unless the original worker is independently gone.
+                    # shellcheck disable=SC2310 # An uncertain lookup vetoes cleanup.
+                    process_directory_is_absent "/proc/${WORKER_PID}" || worker_alive=true
                 fi
-                WORKER_PID=''
-                WORKER_PID_START_TIME=''
+                if [[ ${worker_alive} == false ]]; then
+                    WORKER_PID=''
+                    WORKER_PID_START_TIME=''
+                fi
             fi
         fi
 
@@ -2933,18 +2949,19 @@ wait_for_worker_pgid() {
             return 0
         fi
 
-        # process_is_running is deliberately used as a probe.
-        # shellcheck disable=SC2310
-        if ! process_is_running "${worker_pid}"; then
+        # shellcheck disable=SC2310 # A replaced PID cannot publish this worker's group.
+        if process_is_running "${worker_pid}" "${WORKER_PID_START_TIME}"; then
+            sleep 0.1 || return 4
+        elif (($? == 2)); then
+            return 3
+        else
             return 1
         fi
-
-        sleep 0.1 || return 4
     done
 
     # Status 1 means the worker exited before its process group was published;
     # status 2 is the bounded publication timeout while the worker stayed live.
-    # Status 3 rejects an identity change during marker authentication.
+    # Status 3 rejects an identity change during startup.
     # Status 4 reports a failed polling delay.
     return 2
 }
@@ -3786,6 +3803,7 @@ run_progress_dialog() {
     bash "${PROGRESS_MONITOR}" \
         "${LOG_FILE}" "${WORKER_PID}" "${RESULT_FILE}" \
         "${PROGRESS_PROFILE}" "${OUTPUT_DIR}" \
+        ${WORKER_PID_START_TIME:+"${WORKER_PID_START_TIME}"} \
         >"${PROGRESS_PIPE}" 2>"${PROGRESS_MONITOR_ERROR_FILE}" &
     PROGRESS_MONITOR_PID=$!
     # shellcheck disable=SC2310 # Missing launch identity revokes delivery only.
@@ -3914,6 +3932,10 @@ run_progress_dialog() {
         fi
     fi
 
+    if [[ -z ${worker_status} ]]; then
+        show_error_with_log 'Download failed' 'The download worker exit status is unavailable.'
+        exit 1
+    fi
     WORKER_STATUS=${worker_status}
 }
 

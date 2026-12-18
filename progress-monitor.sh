@@ -19,13 +19,13 @@ monitor_stderr() {
 }
 
 usage() {
-    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR"
+    monitor_stderr "Usage: ${0##*/} LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]"
 }
 
 process_is_running() {
     local pid=$1
-    local -a stat_record=()
-    local process_state=''
+    local expected_start=${2-}
+    local -a stat_record=() fields=()
 
     if ! kill -0 -- "${pid}" 2>/dev/null && [[ ! -d /proc/${pid} ]]; then
         # This monitor also runs standalone. Only a confirmed missing entry
@@ -56,12 +56,18 @@ PY_MONITOR_ABSENCE
     fi
     if [[ -r /proc/${pid}/stat ]]; then
         if ! { mapfile -d '' -n 1 stat_record <"/proc/${pid}/stat"; } 2>/dev/null \
-            || [[ ${stat_record[0]-} != *$'\n' ]]; then
+            || [[ ${stat_record[0]-} != "${pid} ("*") "*$'\n' ]]; then
             return 0
         fi
-        process_state=${stat_record[0]##*) }
-        process_state=${process_state%% *}
-        [[ ${process_state} != Z && ${process_state} != X ]] || return 1
+        IFS=' ' read -r -a fields <<<"${stat_record[0]##*) }" || return 0
+        [[ ${fields[19]-} =~ ^[1-9][0-9]*$ ]] || return 0
+        # A sibling cannot wait for the worker. A different generation
+        # permits the final drain, never a successful worker verdict.
+        if [[ -n ${expected_start} && ${fields[19]} != "${expected_start}" ]]; then
+            [[ ${expected_start} =~ ^[1-9][0-9]*$ ]] || return 0
+            return 1
+        fi
+        [[ ${fields[0]} != Z && ${fields[0]} != X ]] || return 1
         return 0
     fi
     return 0
@@ -1112,7 +1118,7 @@ initialize_progress_inputs() {
     readonly ARIA_SPEED_PATTERN='^[0-9]{1,10}([.][0-9]{1,2})?(B|[KMG]iB?)$'
     readonly ARIA_ETA_PATTERN='^([0-9]{1,6}h)?([1-5]?[0-9]m)?([1-5]?[0-9]s)?$'
 
-    if (($# != 5)); then
+    if (($# != 5 && $# != 6)); then
         usage
         exit 2
     fi
@@ -1134,6 +1140,10 @@ initialize_progress_inputs() {
         monitor_stderr "Error: invalid worker PID: ${worker_pid}"
         exit 2
     fi
+    if (($# == 6)) && [[ ! ${6} =~ ^[1-9][0-9]*$ ]]; then
+        monitor_stderr 'Error: invalid worker start time.'
+        exit 2
+    fi
     case ${profile} in
         video | audio) ;;
         *)
@@ -1148,6 +1158,7 @@ initialize_progress_inputs() {
 
     readonly LOG_FILE=${log_file}
     readonly WORKER_PID=${worker_pid}
+    readonly WORKER_START_TIME=${6-}
     readonly RESULT_FILE=${result_file}
     readonly PROFILE=${profile}
     readonly OUTPUT_DIR=${output_dir}
@@ -1235,7 +1246,7 @@ monitor_worker_progress() {
         fi
 
         # shellcheck disable=SC2310 # Only confirmed exit permits a final drain.
-        if process_is_running "${WORKER_PID}"; then
+        if process_is_running "${WORKER_PID}" "${WORKER_START_TIME-}"; then
             observation_failed=false
         elif (($? == 1)); then
             # The worker has stopped, but it may have appended bytes after the read

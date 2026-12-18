@@ -4665,8 +4665,16 @@ absence or a changed generation before tracking can be released without a child 
 The monitor and its fixture must continue observing a live worker even when
 its name looks like a zombie state, and stop on real Z or X states despite
 a successful simulated kill -0. Refuse the probe for a visible worker, a
-looping entry and a missing PID. Only the missing PID permits the final
-drain. Simulate an absence reader that prints 1 then fails. Require one
+looping entry and a missing PID. Without a recorded generation, only
+the missing PID permits a final drain in those cases. Exercise a stale
+generation on the live test parent and require the complete last record
+without a success verdict. Check the GUI passes the registered ticks and
+preserves the independent session veto. Separate an attributed 127 or 143
+from an unavailable, interrupted or foreign wait. A different direct
+child must never be collected as the original worker. Exercise replacement
+before group publication and retain a same-generation zombie without a wait
+result until the process directory is confirmed absent.
+Simulate an absence reader that prints 1 then fails. Require one
 retry, a final drain only after recovery, and a technical failure without
 a drain on persistent faults. For the engine, forbid wait on the looping entry and require the
 worker to remain tracked. Inject a failed field split with a

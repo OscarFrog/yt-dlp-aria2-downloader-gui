@@ -4864,6 +4864,12 @@ done
 [[ $probes == 3 ]] || exit 125
 '''
         monitor_retry = refused_monitor + r'''
+# A refused presence probe must not hide a positive change of generation.
+candidate=900001
+process_is_running "$candidate" 12345 || exit 94
+process_is_running "$candidate" 12344 && exit 95
+[[ $? == 1 && $probes == 5 ]] || exit 96
+candidate=900008
 : >progress.log
 WORKER_PID=900008 LOG_FILE=progress.log
 exec 3<progress.log
@@ -5035,7 +5041,12 @@ sleep() {
 status=0
 wait_for_worker_pgid missing "$WORKER_PID" || status=$?
 printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
-''', 'delay failed\n4||\n'),
+# An unrelated replacement is detectable before the first polling delay.
+{ printf '900005 (other) S 1 800000 800000'; printf ' 0%.0s' {1..15}; printf ' 12346\n'; } >900005/stat
+status=0
+wait_for_worker_pgid missing "$WORKER_PID" || status=$?
+printf '%s|%s|%s\n' "$status" "$WORKER_PGID" "$WORKER_PGID_START_TIME"
+''', 'delay failed\n4||\n3||\n'),
             ('download-video.sh', direct + ('recover_download_pgid', 'download_worker_is_current',
                                             'signal_download_worker'), children + r'''
     DOWNLOAD_WORKER_START_TIME=12345
@@ -5430,7 +5441,8 @@ unset -f mapfile
         WORKER_PID=$candidate WORKER_PID_START_TIME='' WAITED_WORKER_STATUS=''
         result=0 probes=0 pauses=0
         wait() {
-            [[ $candidate == 900008 && $# == 1 && $1 == "$candidate" ]] || exit 118
+            [[ $candidate == 900008 && $# == 3 && $1 == -p && $3 == "$candidate" ]] || exit 118
+            printf -v "$2" '%s' "$3" || exit 119
             return 17
         }
         wait_for_worker_exit 1 || result=$?
@@ -5457,13 +5469,82 @@ wait_for_worker_exit 1 || result=$?
 [[ $result == 1 && $WORKER_PID == 900003 && $WORKER_PGID == 900003 &&
     $WORKER_PGID_START_TIME == 12345 && -z $WAITED_WORKER_STATUS ]] || exit 108
 worker_group_may_be_alive() { return 1; }
-wait() { [[ $# == 1 && $1 == 900003 ]] || exit 105; printf 'collected\n'; return 23; }
+wait() {
+    [[ $# == 3 && $1 == -p && $3 == 900003 ]] || exit 105
+    printf -v "$2" '%s' "$3" || exit 109
+    printf 'collected\n'
+    return 23
+}
 for saved in '' 143; do
     WORKER_PID=900003 WORKER_PID_START_TIME=12345 WAITED_WORKER_STATUS=$saved
     wait_for_worker_exit 1 || exit 106
     [[ -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME &&
         $WAITED_WORKER_STATUS == "${saved:-23}" ]] || exit 107
 done
+# An unrelated live process may hold the number of the former worker.
+# Only Bash can supply the original result. A different direct child or
+# surviving session must veto wait even if the worker generation changed.
+(
+    kill() { [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$expected_pid" ]] || exit 81; return 1; }
+    wait() {
+        [[ $# == 3 && $1 == -p && $3 == "$expected_pid" ]] || exit 82
+        ((calls += 1))
+        # Unsetting the caller's local before printf -v would create a
+        # global result in this mock, unlike the builtin wait.
+        case $outcome in
+            interrupted) unset -v "$2"; return 143 ;;
+            foreign) printf -v "$2" '%s' 900099; return 0 ;;
+            lost|zombie) unset -v "$2"; return 127 ;;
+            *) printf -v "$2" '%s' "$3"; return "$outcome" ;;
+        esac
+    }
+    worker_group_may_be_alive() {
+        [[ $outcome == group || ( $outcome == early && $WORKER_PGID == 900001 && -z $WORKER_PGID_START_TIME ) ]]
+    }
+    expected_pid=900001
+    for outcome in direct group malformed interrupted foreign lost 127 143 0 early zombie; do
+        WORKER_PGID=900003 WORKER_PGID_START_TIME=777
+        WORKER_PID=$expected_pid WORKER_PID_START_TIME=12344 WAITED_WORKER_STATUS=''
+        parent=1 ticks=12345 calls=0 pauses=0 result=0
+        if [[ $outcome == direct ]]; then parent=$BASHPID; fi
+        if [[ $outcome == malformed ]]; then ticks='12_345'; fi
+        write_gui_child 900001 "$parent" "$ticks"
+        case $outcome in
+            early) WORKER_PGID='' WORKER_PGID_START_TIME='' ;;
+            zombie)
+                terminal=$(<900003/stat)
+                terminal=${terminal/ X / Z }
+                printf '%s\n' "${terminal//900003/900001}" >900001/stat
+                WORKER_PID_START_TIME=12345
+                ;;
+        esac
+        wait_for_worker_exit 1 || result=$?
+        case $outcome in
+            direct|group|malformed|early) [[ $calls == 0 && $result == 1 ]] || exit 83 ;;
+            interrupted|foreign|zombie) [[ $calls == 1 && $result == 1 ]] || exit 84 ;;
+            lost) [[ $calls == 1 && $result == 0 && -z $WAITED_WORKER_STATUS ]] || exit 85 ;;
+            *) [[ $calls == 1 && $result == 0 && $WAITED_WORKER_STATUS == "$outcome" ]] || exit 86 ;;
+        esac
+        if [[ $result == 1 ]]; then
+            [[ $WORKER_PID == 900001 && -z $WAITED_WORKER_STATUS && $pauses == 1 ]] || exit 87
+            if [[ $outcome == early ]]; then
+                [[ -z $WORKER_PGID && -z $WORKER_PGID_START_TIME ]] || exit 89
+            else
+                [[ $WORKER_PGID == 900003 && $WORKER_PGID_START_TIME == 777 ]] || exit 90
+            fi
+        else
+            [[ -z $WORKER_PID && -z $WORKER_PGID && $pauses == 0 ]] || exit 88
+        fi
+    done
+    # Repeat the same unattributed wait after this zombie disappears.
+    [[ $outcome == zombie && $WORKER_PID_START_TIME == 12345 ]] || exit 95
+    mv 900001 gone
+    wait_for_worker_exit 1 || exit 96
+    mv gone 900001
+    [[ $calls == 2 && $pauses == 1 && -z $WAITED_WORKER_STATUS &&
+        -z $WORKER_PID && -z $WORKER_PID_START_TIME && -z $WORKER_PGID && -z $WORKER_PGID_START_TIME ]] || exit 97
+    printf 'worker generation\n'
+)
 # A zombie GUI leader can still have a live sibling. Only a terminal
 # inventory or confirmed absence allows a blocking wait in either slot.
 mkdir -p 900003/task/900003 900003/task/900004
@@ -5525,7 +5606,8 @@ for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
 done
 ''', 'alive\ndirect\nfault\nfault\npinned TERM 900001\npinned KILL 900001\npinned KILL 900002\n'
                  'retained ZENITY_PID\nretained PROGRESS_MONITOR_PID\n'
-                 'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'),
+                 'retained worker unknown\nretained worker 12345\nearly veto\ngroup veto\ncollected\ncollected\n'
+                 'worker generation\n'),
             ('install-gui.sh', ('installer_helper_is_direct_child',), r'''
 installer_helper_is_direct_child 900001 child
 [[ $child == 12345 ]]
@@ -5587,6 +5669,24 @@ done
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stderr, '')
                         self.assertEqual(result.stdout, expected_output)
+
+        # Model a recycled number with the still-live test parent. A changed
+        # generation must drain the last unterminated record without a wait
+        # or a claim that the media was published.
+        with tempfile.TemporaryDirectory() as work:
+            log = Path(work) / 'log'
+            log.write_bytes(b'YTDLP_PLAN|media|18|18|\nYTDLP_POSTPROCESS|started|FFmpegMetadata')
+            start = int(Path('/proc/self/stat').read_bytes().rsplit(b') ', 1)[1].split()[19])
+            self.assertGreater(start, 1)
+            drained = subprocess.run(
+                ['bash', str(PROJECT / 'progress-monitor.sh'), str(log), str(os.getpid()),
+                 str(Path(work) / 'absent'), 'video', work, str(start - 1)],
+                capture_output=True, timeout=4, check=False,
+            )
+            self.assertEqual((drained.returncode, drained.stderr), (0, b''))
+            self.assertEqual(drained.stdout.splitlines(), [
+                b'92', b'# Writing media metadata...', b'92', b'# Download ended before the final file was confirmed.',
+            ])
 
         module = self.supervisor_module()
         predicates = []

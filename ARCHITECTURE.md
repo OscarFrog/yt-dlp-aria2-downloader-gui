@@ -337,11 +337,15 @@ the fixed message on stderr and keeps the original PID for EXIT cleanup.
 The bounded GUI shutdown and analysis-dialog waits distinguish liveness
 from permission to send a signal. If a registered PID is reachable but its
 identity cannot be read, it holds up cleanup without authorizing delivery.
-A reused PID can therefore delay retirement or leave the session preserved.
-The same rule applies before the GUI waits for the worker itself, even
-when no start time or group was published. A surviving group independently
-prevents collection. Once both checks allow it, the first collected status
-remains authoritative.
+A reused dialog or monitor PID can therefore delay retirement or leave
+the session preserved. The GUI passes the worker's start ticks, when known,
+as the monitor's optional sixth argument. A different generation permits
+a final log drain, never a worker verdict. For collection the GUI also
+requires the replacement to be outside its direct children. An unreadable
+identity or a surviving session still vetoes a blocking wait.
+Only a wait attributed to the worker supplies its status. A missing result
+is different from exit 127 and cannot confirm success, even with a valid
+media receipt. The first collected status remains authoritative.
 
 The GUI recognizes legacy audio-profile values solely to migrate old settings
 to the current single native-audio profile.

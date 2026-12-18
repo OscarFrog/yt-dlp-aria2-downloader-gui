@@ -1189,6 +1189,7 @@ handle_worker_result
         actor = source.removesuffix('main "$@"\n') + r'''
 source "$1"
 outcome=$2
+WORKER_PID=900001 WORKER_PID_START_TIME=12345
 ZENITY_COMMAND=(consume)
 PROGRESS_PIPE=$PWD/progress PROGRESS_MONITOR=$PWD/monitor PROGRESS_PROFILE=video
 PROGRESS_DIALOG_ERROR_FILE=$PWD/dialog.err PROGRESS_MONITOR_ERROR_FILE=$PWD/monitor.err
@@ -1210,7 +1211,10 @@ sleep() {
     command sleep "$@"
 }
 stop_worker() { printf 'stop\n'; }
-wait_for_worker_exit() { [[ $1 == 100 ]] || exit 85; WAITED_WORKER_STATUS=0; }
+wait_for_worker_exit() {
+    [[ $1 == 100 ]] || exit 85
+    if [[ $outcome != missing ]]; then WAITED_WORKER_STATUS=0; fi
+}
 append_session_diagnostic() {
     [[ $1 == "$PROGRESS_MONITOR_ERROR_FILE" && $2 == 'Progress monitor diagnostic:' ]] || exit 86
 }
@@ -1220,15 +1224,18 @@ printf 'result %s\n' "$WORKER_STATUS"
 '''
         monitor = r'''
 trap 'printf "term\n" >receipt; exit 0' TERM
+[[ $# == 6 && $2 == 900001 && $6 == 12345 ]] || exit 89
 exec 4<>gate
 printf '100\n'
 exec 1>&-
 if ! IFS= read -r -t 7 code <&4; then printf 'fallback\n' >receipt; exit 47; fi
 printf '%s\n' "$code" >receipt
+if [[ $code == missing ]]; then exit 0; fi
 exit "$code"
 '''
         for outcome, receipt, status, stdout in (
             ('0', '0', 0, 'result 0\n'),
+            ('missing', 'missing', 1, 'The download worker exit status is unavailable.\n'),
             ('42', '42', 1, 'stop\nThe progress monitor failed with status 42.\n'),
             ('stalled', 'term', 1, 'stop\nCould not confirm progress monitor exit after the dialog closed.\n'),
         ):
@@ -1893,7 +1900,9 @@ command() {
 }
 require_install_tree_commands"""
         cases = (
-            ('progress-monitor.sh', 'main', 2, b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR\n'),
+            ('progress-monitor.sh', 'main', 2,
+             b'Usage: actor LOG_FILE WORKER_PID RESULT_FILE PROFILE OUTPUT_DIR [WORKER_START_TIME]\n'),
+            ('progress-monitor.sh', 'main input 1 result video . 1_2', 2, b'Error: invalid worker start time.\n'),
             ('packaging/install-tree.sh', 'main', 2, b'Usage: actor DESTDIR VERSION PRIVATE_DIR\n'),
             ('packaging/install-tree.sh', 'main / 1.0.0 /usr/lib/app', 2,
              b'Error: DESTDIR must be an absolute canonical staging path.\n'),
