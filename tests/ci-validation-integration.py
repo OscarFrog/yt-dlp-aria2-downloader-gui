@@ -2901,6 +2901,7 @@ verify_media
                 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
                 fixture = r'''
     curl() {
+        printf '%s\0' "$@" >>"$RUNNER_TEMP/curl-argv"
         while (($#)); do
             if [[ $1 == --output ]]; then cp -- "${CHECK_ARCHIVE}" "$2"; return; fi
             shift
@@ -2924,6 +2925,11 @@ verify_media
                         result = subprocess.run(["bash", "-c", fixture + current], env=env,
                                                 capture_output=True, timeout=10, check=False)
                         self.assertEqual(result.returncode, expected, result.stderr)
+                        arguments = (run / "curl-argv").read_bytes().split(b"\0")
+                        self.assertEqual(arguments.count(b"--output"), 1)
+                        self.assertEqual(arguments.count(b"--retry"), 1)
+                        self.assertEqual(arguments[arguments.index(b"--retry") + 1], b"3")
+                        self.assertEqual(arguments.count(b"--retry-connrefused"), 1)
                         self.assertEqual((run / "extract").exists(), valid_digest)
                         self.assertEqual((run / "execute").exists(), valid_digest)
                         self.assertEqual((run / "path").exists(), expected == 0)

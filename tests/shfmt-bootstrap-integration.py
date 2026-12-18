@@ -114,6 +114,9 @@ class ShfmtBootstrapTests(unittest.TestCase):
                 os.execv(os.environ["BOOTSTRAP_TEST_MKDIR"], ["mkdir", *args])
             with open(os.environ["BOOTSTRAP_TEST_CALLS"], "ab") as output:
                 output.write(b"download\\n")
+            if os.environ.get("BOOTSTRAP_TEST_RECORD_ARGV") == "1":
+                receipt = Path(os.environ["BOOTSTRAP_TEST_CALLS"]).with_name("curl-argv")
+                receipt.write_bytes(b"\\0".join(map(os.fsencode, args)))
             if "BOOTSTRAP_TEST_DOWNLOAD_READY_FD" in os.environ:
                 os.write(int(os.environ["BOOTSTRAP_TEST_DOWNLOAD_READY_FD"]), b"R")
                 if os.read(int(os.environ["BOOTSTRAP_TEST_DOWNLOAD_RELEASE_FD"]), 1) != b"G":
@@ -282,7 +285,12 @@ class ShfmtBootstrapTests(unittest.TestCase):
         return pair
 
     def test_warm_cache_keeps_verified_inode_without_download(self):
-        self.finish(self.start())
+        receipt = self.base / "curl-argv"
+        self.finish(self.start({"BOOTSTRAP_TEST_RECORD_ARGV": "1"}))
+        arguments = receipt.read_bytes().split(b"\0")
+        self.assertEqual(arguments.count(b"--retry"), 1)
+        self.assertEqual(arguments[arguments.index(b"--retry") + 1], b"3")
+        self.assertEqual(arguments.count(b"--retry-connrefused"), 1)
         before = self.binary.stat()
         self.finish(self.start())
         self.assertEqual(self.binary.stat().st_ino, before.st_ino)

@@ -263,6 +263,7 @@ download_shfmt_asset() {
         --connect-timeout 15 \
         --max-time 120 \
         --retry 3 \
+        --retry-connrefused \
         --retry-delay 1 \
         --retry-max-time 180 \
         --silent \
