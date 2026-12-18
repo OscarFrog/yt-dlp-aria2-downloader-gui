@@ -3852,9 +3852,22 @@ test_static_release_contracts() {
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         'readonly ZENITY_CAPTURE_MAX_BYTES=65536' \
         'captured Zenity output memory bound'
-    assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
-        "\"\${ZENITY_COMMAND[@]}\" \"\$@\" >\"\${output_file}\" 2>\"\${error_file}\" &" \
-        'captured Zenity dialogs run as supervised children'
+    # shellcheck disable=SC2016 # Ordered fragments are literal shell source.
+    assert_file_fragments_ordered "${SCRIPT_DIR}/download-video-gui.sh" \
+        'captured Zenity dialogs run as supervised children' \
+        'exec_zenity() {' \
+        'exec "${ZENITY_COMMAND[@]}" "$@"' \
+        'run_zenity_capture() {' \
+        'error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"' \
+        'begin_signal_registration' \
+        'exec 2>/dev/null || exit 70' \
+        'exec >"${output_file}" 2>"${error_file}" || exit 70' \
+        'exec_zenity "$@"' \
+        $') &\n    ZENITY_PID=$!\n' \
+        'gui_child_is_running "${ZENITY_PID}" ZENITY_START_TIME' \
+        'finish_signal_registration' \
+        $'wait "${ZENITY_PID}"\n    status=$?\n' \
+        'resolve_script_dir() {'
     assert_file_contains "${SCRIPT_DIR}/download-video-gui.sh" \
         "mkfifo -m 600 -- \"\${PROGRESS_PIPE}\"" \
         'GUI progress uses a private owner-only pipe'
