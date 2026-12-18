@@ -49,6 +49,7 @@ categories = {
     'family-lock': b'media resources are currently reserved by another download',
     'active-checkpoint': b'media resources remain reserved after an unconfirmed shutdown',
     'foreign-input': b'media destination already exists or contains an ambiguous input',
+    'legacy-roots': b'unable to authenticate every historical coordination directory',
 }
 observed = set()
 logs_read = 0
@@ -1990,6 +1991,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -2173,6 +2175,29 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         lines = []
         if exit_code == 1:
             lines = ['The track selection dialog failed.']
+        elif exit_code == 73:
+            draft = directory / 'arte-selection-draft.json'
+            failed, diagnostic = {
+                'log-open': ('live.log', 'Unable to open the private track selection log.'),
+                'draft-move': ('arte-selection-confirmation.json', 'Unable to save the private track selection.'),
+            }[case_id]
+            # The shell and mv may localize their diagnostics. Identify the
+            # operation by the actual path and verify the selector's output.
+            detail, _, stderr = stderr.partition('\n')
+            path = directory / failed
+            if not path.is_dir() or not re.search(re.escape(str(path)) + r'(?![\w./-])', detail):
+                raise AssertionError(case_id + ': missing filesystem refusal')
+            if case_id == 'draft-move':
+                proposal = json.loads(draft.read_bytes())
+                if proposal != {
+                    'version': 2, 'catalogue_id': catalogue['id'], 'messages': [],
+                    'audio_mode': 'auto', 'audio': ['ja'], 'default_audio': 'ja',
+                    'subtitle_mode': 'auto', 'subtitles': ['fr'], 'default_subtitle': 'fr',
+                }:
+                    raise AssertionError(case_id + ': missing valid recommendation')
+            else:
+                verify_handoff(case_id, draft, exit_code)
+            lines = [diagnostic]
         elif exit_code == 65:
             if case_id == 'empty-audio':
                 lines = ['Select at least one audio track.']
@@ -2187,8 +2212,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
                 if (directory / 'live.log').read_bytes() != diagnostic:
                     raise AssertionError(case_id + ': wrong private catalogue refusal')
                 lines = ['Track selection failed',
-                         'A requested track is unavailable or the selection is no longer '
-                         'valid. Analyze the programme again and choose available tracks.']
+                         'Unable to prepare the track selection. Check available tracks '
+                         'and private storage, then analyze the programme again.']
             else:
                 kind = 'audio' if case_id.startswith('invalid-audio-') else 'subtitle'
                 digest = hashlib.sha256(choice.encode('utf-8')).hexdigest()
@@ -2217,6 +2242,10 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
         case.mkdir(mode=0o700)
         session = case / 'session'
         session.mkdir(mode=0o700)
+        if name == 'draft-move':
+            (session / 'arte-selection-confirmation.json').mkdir(mode=0o700)
+        elif name == 'log-open':
+            (session / 'live.log').mkdir(mode=0o700)
         payload = session / 'catalogue.json'
         payload.write_text(json.dumps(data if data is not None else catalogue), encoding='utf-8')
         payload.chmod(0o600)
@@ -2241,6 +2270,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             stderr=subprocess.PIPE, timeout=20, check=False)
         if result.returncode != expected:
             raise AssertionError(f'{name}: expected {expected}, got {result.returncode}')
+        if expected == 73 and result.stdout:
+            raise AssertionError(name + ': unexpected output on storage failure')
         confirmed = session / ('second-selection.json' if second_data is not None else 'selection.json')
         verify_handoff(name, confirmed, expected)
         dialogs = [json.loads(x) for x in dialogs_path.read_bytes().splitlines()]
@@ -2267,6 +2298,8 @@ with tempfile.TemporaryDirectory(prefix='arte-gui-', dir=sys.argv[2]) as tempora
             assert selected['audio_mode'] == 'custom' and selected['subtitle_mode'] in ('none', 'custom'), name
         return selected, dialogs, states
 
+    run('draft-move', {}, 73, count=0)
+    run('log-open', {}, 73, count=0)
     selected, dialogs, states = run('initial-vo-french', {}, 0)
     assert states[0]['selection']['audio_mode'] == 'auto'
     assert states[0]['selection']['audio'] == ['ja'] and states[0]['selection']['subtitles'] == ['fr']
@@ -2921,8 +2954,8 @@ EOF_GUI_CLEANUP_QUIESCENCE
         [[ ! -e ${session}/retention && ! -L ${session}/retention ]] \
             || fail 'GUI read a live producer log after unconfirmed shutdown.'
         case ${case_name} in
-            worker) reason='worker shutdown could not be confirmed after SIGKILL.' ;;
-            gui) reason='a GUI child did not terminate after SIGKILL.' ;;
+            worker) reason='worker shutdown could not be confirmed.' ;;
+            gui) reason='GUI child shutdown could not be confirmed.' ;;
             *) test_error 'Unknown mock GUI cleanup case.' ;;
         esac
         assert_text_contains "${ASSERT_OUTPUT}" "${reason}" "unconfirmed ${case_name} shutdown reason"

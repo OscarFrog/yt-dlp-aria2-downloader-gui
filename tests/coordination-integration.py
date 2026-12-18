@@ -3908,6 +3908,20 @@ mktemp() {
 }
 if [[ $2 == active ]]; then WORKER_PID=synthetic; ZENITY_PID=synthetic; fi
 trap cleanup EXIT
+if [[ $2 == log-open ]]; then
+    SCRIPT_DIR=$PWD
+    ARTE_CATALOG_FILE=$TEMP_DIR/catalogue
+    LOG_FILE=$TEMP_DIR
+    python3() { printf 'unexpected selector\n' >&3; return 77; }
+    mv() { printf 'unexpected move\n' >&3; return 42; }
+    run_zenity_capture() {
+        [[ $2 == --error && $4 == '--text=Unable to open the private track selection log.' ]] || exit 85
+        printf 'log-open\n' >&3
+        ZENITY_STATUS=1
+    }
+    update_arte_choice "$TEMP_DIR/state" "$TEMP_DIR/draft" auto auto '' ''
+    exit 86
+fi
 if [[ $2 == cancel ]]; then
     ZENITY_COMMAND=(false)
     PROGRESS_PIPE=/dev/null PROGRESS_MONITOR=/dev/null PROGRESS_PROFILE=video
@@ -3924,19 +3938,32 @@ if [[ $2 == cancel ]]; then
 fi
 exit 7
 '''
-        worker = b'Warning: worker shutdown could not be confirmed after SIGKILL.\n'
+        worker = b'Warning: worker shutdown could not be confirmed.\n'
         preserved = b'Warning: preserving active private GUI temporary files because shutdown remains unconfirmed.\n'
         with ExitStack() as stack:
             full = stack.enter_context(open('/dev/full', 'wb', buffering=0))
             reader, writer = os.pipe()
             stack.callback(os.close, writer)
             os.close(reader)
+            # A failed log open writes a Bash diagnostic before the selector
+            # runs. A broken stderr must still allow the dialog and EXIT.
+            session = self.root / 'log-open-broken-pipe'
+            session.mkdir(mode=0o700)
+            (session / 'url.txt').write_bytes(b'private fixture\n')
+            failure = subprocess.run(
+                ['bash', '-c', actor, 'gui-cleanup', str(session), 'log-open', 'broken-pipe'],
+                cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=writer, timeout=10, check=False,
+            )
+            self.assertEqual((failure.returncode, failure.stdout), (73, b'log-open\nTERM\n'))
+            self.assertNotIn(session, self.root.iterdir())
             for mode, status, events, warnings in (
                 ('stopped', 7, b'TERM\nsnapshot\n', b'Warning: unable to create a private diagnostic snapshot.\n'),
                 ('active', 7, b'TERM\nworker\ngui\n',
-                 worker + b'Warning: a GUI child did not terminate after SIGKILL.\n' + preserved),
+                 worker + b'Warning: GUI child shutdown could not be confirmed.\n' + preserved),
                 ('cancel', 130, b'monitor\nworker\nnotice\nTERM\nworker\n',
-                 b'Warning: the canceled worker did not terminate after SIGKILL.\n' + worker + preserved),
+                 b'Warning: worker shutdown could not be confirmed after the progress dialog closed.\n'
+                 + worker + preserved),
             ):
                 for sink, target in (('normal', subprocess.PIPE), ('closed', subprocess.PIPE),
                                      ('full', full), ('broken-pipe', writer)):

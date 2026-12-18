@@ -2374,15 +2374,15 @@ cleanup() {
         # shellcheck disable=SC2310
         if ! stop_worker; then
             shutdown_confirmed=false
-            gui_cleanup_warning 'worker shutdown could not be confirmed after SIGKILL.'
+            gui_cleanup_warning 'worker shutdown could not be confirmed.'
         fi
     fi
 
     if [[ -n ${ZENITY_PID} || -n ${PROGRESS_MONITOR_PID} ]]; then
-        # shellcheck disable=SC2310 # Failure is reported after bounded KILL.
+        # shellcheck disable=SC2310 # Unconfirmed children retain private state.
         if ! stop_gui_children; then
             shutdown_confirmed=false
-            gui_cleanup_warning 'a GUI child did not terminate after SIGKILL.'
+            gui_cleanup_warning 'GUI child shutdown could not be confirmed.'
         fi
     fi
 
@@ -3515,6 +3515,7 @@ require_arte_dialog_success() {
 # Only the confirmed state is moved to the engine's selection handoff path.
 update_arte_choice() {
     local state=$1 draft=$2 audio_mode=$3 subtitle_mode=$4
+    local selector_status=0
     local selected_audio=$5 selected_subtitles=$6 id
     local default_audio=${7-} default_subtitle=${8-}
     local -a audio_ids=() subtitle_ids=()
@@ -3537,10 +3538,19 @@ update_arte_choice() {
         "|${selected_subtitles}|" == *"|${default_subtitle}|"* ]]; then
         selection_command+=(--default-subtitle "${default_subtitle}")
     fi
-    if ! "${selection_command[@]}" >>"${LOG_FILE}" 2>&1 \
-        || ! mv -T -- "${draft}" "${state}"; then
-        show_error_with_log 'Track selection failed' 'A requested track is unavailable or the selection is no longer valid. Analyze the programme again and choose available tracks.'
+    # Keep Bash's open diagnostic in a child. A broken stderr must not
+    # interrupt the GUI before it can report the failure and clean up.
+    ({ "${selection_command[@]}" || exit 65; } >>"${LOG_FILE}" 2>&1) || selector_status=$?
+    if ((selector_status == 65)); then
+        show_error_with_log 'Track selection failed' 'Unable to prepare the track selection. Check available tracks and private storage, then analyze the programme again.'
         exit 65
+    elif ((selector_status != 0)); then
+        show_error 'Unable to open the private track selection log.'
+        exit 73
+    fi
+    if ! mv -T -- "${draft}" "${state}"; then
+        show_error 'Unable to save the private track selection.'
+        exit 73
     fi
 }
 
@@ -3710,7 +3720,7 @@ start_download_worker() {
     if ((pgid_status != 0)); then
         # shellcheck disable=SC2310
         if ! stop_worker; then
-            gui_cleanup_warning 'the failed worker could not be reaped after SIGKILL.'
+            gui_cleanup_warning 'worker shutdown could not be confirmed after startup failed.'
         fi
         if ((pgid_status == 1)) \
             && [[ ${WAITED_WORKER_STATUS} =~ ^[0-9]+$ ]]; then
@@ -3789,7 +3799,7 @@ run_progress_dialog() {
         # shellcheck disable=SC2310
         if ! stop_gui_children; then
             shutdown_confirmed=false
-            gui_cleanup_warning 'the progress monitor did not terminate after SIGKILL.'
+            gui_cleanup_warning 'progress monitor shutdown could not be confirmed.'
         fi
     else
         wait "${PROGRESS_MONITOR_PID}" || monitor_failure="The progress monitor failed with status $?."
@@ -3811,7 +3821,7 @@ run_progress_dialog() {
             worker_status=${WAITED_WORKER_STATUS}
         else
             shutdown_confirmed=false
-            gui_cleanup_warning 'the canceled worker did not terminate after SIGKILL.'
+            gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
         fi
         if [[ ${shutdown_confirmed} != true ]]; then
             cancellation_text='Cancellation was requested, but process shutdown could not be confirmed. Active private temporary files will be preserved until shutdown is confirmed.'
@@ -3859,7 +3869,7 @@ run_progress_dialog() {
     if [[ -n ${monitor_failure} ]]; then
         # shellcheck disable=SC2310
         if ! stop_worker; then
-            gui_cleanup_warning 'the worker could not be reaped after a monitor failure.'
+            gui_cleanup_warning 'worker shutdown could not be confirmed after a monitor failure.'
         fi
         append_session_diagnostic \
             "${PROGRESS_MONITOR_ERROR_FILE}" \
@@ -3877,11 +3887,11 @@ run_progress_dialog() {
         else
             # shellcheck disable=SC2310
             if ! stop_worker; then
-                gui_cleanup_warning 'the worker did not terminate after the progress dialog closed.'
+                gui_cleanup_warning 'worker shutdown could not be confirmed after the progress dialog closed.'
             fi
             show_error_with_log \
                 'Download failed' \
-                'The worker did not terminate cleanly.'
+                'Worker shutdown could not be confirmed within the time limit.'
             exit 1
         fi
     fi

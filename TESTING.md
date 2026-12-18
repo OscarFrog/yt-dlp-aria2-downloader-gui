@@ -3081,7 +3081,10 @@ The automated suite checks, among other things:
   shutdown. With two simulated active children, require both stop attempts
   and preserve the original URL inode and bytes if shutdown is uncertain.
   Simulate dialog cancellation with an unconfirmed worker and require the
-  notification and status 130. Check event order and normal warnings separately;
+  notification and status 130. Check event order and normal warnings separately.
+  An unconfirmed shutdown cannot establish signal delivery or child survival.
+  With no reader on stderr and a failed selection log open, require
+  the error dialog, status 73 and private URL cleanup without selector or move;
 - in that GUI case, fail the private diagnostic unlink after a successful
   append and after both input read failures. Require the exact live log bytes,
   continuation to the dialog boundary, status 7 and eventual session removal.
@@ -3505,6 +3508,9 @@ For malformed choices it checks a digest of the response actually read by
 the validator, then checks the specific refusal. Public catalogue failures
 must carry the helper's expected reason. A failed or canceled
 selection must leave no handoff entry, even a dangling symbolic link.
+Block the initial draft move and the log open separately. Require the full
+fixture path in the filesystem diagnostic, status 73, empty stdout and no checklist.
+Only the failed move may leave a valid recommendation in the draft.
 Public-document
 assertions in `test-static.sh` check the equivalent generic English/French
 guidance without restricting technical fixtures or historical release records.

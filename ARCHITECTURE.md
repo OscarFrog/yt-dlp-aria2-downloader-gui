@@ -1371,6 +1371,11 @@ An empty subtitle checklist means none. Checking No subtitles together with
 tracks refuses confirmation and redisplays the same checklist with an inline
 error and the checked values preserved. The GUI never arbitrates that conflict.
 Only a valid second Continue publishes the selection to the waiting engine.
+The selector's refusal (65) is distinct from failure to open its private
+log or to move the draft into place (73). An open failure prevents the
+selector from running. The shell opens the log in a child so a broken
+diagnostic pipe cannot terminate the GUI during that open. A failed move
+never releases a previous choice.
 The version 2 JSON selection records automatic versus explicit intent,
 catalogue identity, selected IDs and defaults; final GUI subtitle choices are
 always explicit custom or none. A new URL starts a new selection. Reliable track-local
