@@ -28,25 +28,25 @@ remove_test_root() {
 
     [[ -n ${TEST_ROOT} ]] || return 0
     if [[ -z ${TEST_ROOT_IDENTITY} ]]; then
-        printf '%s\n' 'Error: run-all signal fixture cleanup lacks an admitted directory identity.' >&2
+        (printf '%s\n' 'Error: run-all signal fixture cleanup lacks an admitted directory identity.' >&2) || :
         return 70
     fi
     # shellcheck disable=SC2310 # The probe returns Python's status. An unobservable directory cannot be removed.
     state=$(_test_runner_log_state "${TEST_ROOT}" "${TEST_ROOT_IDENTITY}") || return 70
     [[ ${state} != absent ]] || return 0
     if [[ ${state} != "${TEST_ROOT_IDENTITY}" ]]; then
-        printf '%s\n' 'Error: unable to confirm run-all signal fixture identity before removal.' >&2
+        (printf '%s\n' 'Error: unable to confirm run-all signal fixture identity before removal.' >&2) || :
         return 70
     fi
     rm -rf -- "${TEST_ROOT}" 2>/dev/null || removal_status=$?
     if ((removal_status != 0)); then
-        printf 'Error: unable to remove run-all signal fixture (rm status %d).\n' "${removal_status}" >&2
+        (printf 'Error: unable to remove run-all signal fixture (rm status %d).\n' "${removal_status}" >&2) || :
         return 70
     fi
     # shellcheck disable=SC2310 # The probe's explicit status distinguishes failed observation from absence.
     state=$(_test_runner_log_state "${TEST_ROOT}" "${TEST_ROOT_IDENTITY}") || return 70
     if [[ ${state} != absent ]]; then
-        printf '%s\n' 'Error: run-all signal fixture removal was not confirmed.' >&2
+        (printf '%s\n' 'Error: run-all signal fixture removal was not confirmed.' >&2) || :
         return 70
     fi
 }

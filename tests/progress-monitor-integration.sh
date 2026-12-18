@@ -184,8 +184,8 @@ poll_child_exit() {
             esac
         fi
         if ((interval_status != 0)); then
-            printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
-                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: progress-monitor polling interval failed with status %d (%s wait status %s).\n' \
+                "${interval_status}" "${role}" "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
             return 2
         fi
         [[ -z ${WAITED_PROCESS_STATUS} ]] || return 0
@@ -234,12 +234,12 @@ stop_process_bounded() {
     # shellcheck disable=SC2310
     poll_child_exit "${pid}" 20 || after_kill=$?
     if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
-        printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2
+        (printf 'FAIL: process %s could not be collected after SIGKILL\n' "${pid}" >&2) || :
     fi
     if ((after_term == 2)); then
         if ((after_kill != 2)); then
-            printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
-                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: child wait status after the polling error and SIGKILL attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
         fi
         return 2
     fi
@@ -262,15 +262,15 @@ stop_active_processes() {
         fi
         if [[ -z ${WAITED_PROCESS_STATUS} ]]; then
             if ((observation == 1)); then
-                printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2
+                (printf '%s\n' 'TEST ERROR: progress monitor exit was unobserved within the polling limit.' >&2) || :
             fi
             # shellcheck disable=SC2310 # Retain this child's status independently of the first observation.
             stop_process_bounded "${ACTIVE_MONITOR}" || cleanup_status=2
-            printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
-                "${WAITED_PROCESS_STATUS:-unobserved}" >&2
+            (printf 'TEST ERROR: progress monitor child status after rescue attempt was %s.\n' \
+                "${WAITED_PROCESS_STATUS:-unobserved}" >&2) || :
             cleanup_status=2
         elif ((observation == 0 && WAITED_PROCESS_STATUS != 0)); then
-            printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2
+            (printf 'TEST ERROR: progress monitor exited with status %d during cleanup.\n' "${WAITED_PROCESS_STATUS}" >&2) || :
             cleanup_status=2
         fi
     fi
@@ -285,10 +285,10 @@ cleanup_progress_test() {
     # shellcheck disable=SC2310 # Preserve the initial failure and finish fixture cleanup.
     stop_active_processes || cleanup_status=$?
     if [[ -n ${ACTIVE_WORKER} || -n ${ACTIVE_MONITOR} ]]; then
-        printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2
+        (printf '%s\n' 'TEST ERROR: retaining the progress-monitor test directory for an unreaped child.' >&2) || :
         cleanup_status=2
     elif ! rm -rf -- "${TEST_ROOT}"; then
-        printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2
+        (printf '%s\n' 'TEST ERROR: could not remove the progress-monitor test directory.' >&2) || :
         cleanup_status=2
     fi
     if ((primary != 0)); then

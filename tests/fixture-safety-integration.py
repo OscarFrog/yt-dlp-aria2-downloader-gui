@@ -1318,6 +1318,57 @@ assert_directory_empty "${TARGET}" probe
         os.close(reader)
         return writer
 
+    def test_signal_fixture_cleanup_survives_a_lost_diagnostic_reader(self):
+        writer = self.broken_pipe_writer()
+        for script, start, end, fault, message, setup in (
+            ("run-all-signal", "remove_test_root", "main", 70,
+             "Error: unable to confirm run-all signal fixture identity before removal.\n", r"""
+TEST_ROOT_IDENTITY=original
+exec 3>&1
+_test_runner_log_state() {
+    [[ $# == 2 && $1 == "$TEST_ROOT" && $2 == original ]] || return 96
+    printf 'probe\n' >&3
+    printf 'different\n'
+}
+trap cleanup EXIT
+"""),
+            ("progress-monitor", "poll_child_exit", "wait_for_text", 2,
+             "TEST ERROR: progress monitor exited with status 17 during cleanup.\n", r"""
+ACTIVE_WORKER=""
+process_is_running() { return 1; }
+wait() {
+    local status=0
+    [[ $# == 1 && $1 == "$ACTIVE_MONITOR" ]] || return 96
+    builtin wait "$1" || status=$?
+    printf 'wait %s\n' "$status"
+    return "$status"
+}
+(exit 17) &
+ACTIVE_MONITOR=$!
+trap 'cleanup_progress_test "$?"' EXIT
+"""),
+        ):
+            source = (SOURCE_ROOT / f"tests/{script}-integration.sh").read_text(encoding="utf-8")
+            begin = source.index("\n" + start + "() {")
+            funcs = source[begin:source.index("\n" + end + "() {", begin)]
+            for primary in (0, 23):
+                for broken in (False, True):
+                    with (self.subTest(script=script, primary=primary, broken=broken),
+                          tempfile.TemporaryDirectory(dir=self.tmp) as sandbox):
+                        owned = Path(sandbox) / "owned"
+                        owned.mkdir()
+                        result = subprocess.run(
+                            ["bash", "-c", "set -Eeuo pipefail\n" + funcs + setup + '\nexit "$1"',
+                             "cleanup", str(primary)], cwd=self.checkout,
+                            env=dict(self.environment, TEST_ROOT=str(owned)), timeout=5,
+                            stdout=subprocess.PIPE, stderr=writer if broken else subprocess.PIPE, text=True,
+                        )
+                        self.assertEqual(result.returncode, primary or fault, result.stderr)
+                        retained = script == "run-all-signal"
+                        self.assertEqual(result.stdout, "probe\n" if retained else "wait 17\n")
+                        self.assertEqual(result.stderr, None if broken else message)
+                        self.assertEqual(list(Path(sandbox).iterdir()), [owned] if retained else [])
+
     def test_runner_rejections_survive_diagnostic_failure(self):
         """A missing diagnostic sink must not change CLI or startup refusals."""
         writer = self.broken_pipe_writer()

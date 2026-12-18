@@ -1874,7 +1874,11 @@ The run-all signal integration shell fixture checks its private directory
 and parent identities before removal. It verifies absence under that same
 parent afterwards. Its EXIT trap preserves an earlier controller status and
 returns infrastructure status 70 when removal or observation fails after a
-successful run.
+successful run. A lost diagnostic reader must preserve that status and any
+earlier error. The progress-monitor fixture must still collect the monitor,
+remove its scratch directory after collection and report cleanup status 2
+if no earlier failure takes precedence. Exercise both EXIT handlers with a
+reader and a broken pipe, checking the identity probe and child wait directly.
 The GUI progress mock similarly retains
 only allowlisted failure categories before removing its private logs; it does
 not expose raw requests or replace the original exit status.
