@@ -10,7 +10,7 @@
 # their existing readonly/export/array attributes, including function sourcing.
 declare -g \
     TEST_ROOT PROGRESS_CAPTURE GUI_UNDER_TEST \
-    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_POST_CALL_LOG \
+    XDG_STATE_HOME OUTPUT_DIR MOCK_ARG_LOG MOCK_PLAN_CALL_LOG MOCK_POST_CALL_LOG \
     MOCK_ARIA2_ARG_LOG PROJECT_DIR LIST_ARGS_LOG \
     YTDLP_PROGRESS_CAPTURE XDG_CONFIG_HOME RUNTIME_DIR \
     ASSERT_OUTPUT MOCK_GROUP
@@ -508,12 +508,52 @@ assert_gui_config_choice() {
         "${scenario}: cannot compare saved settings"
 }
 
+# Bound the path through load_settings to the first dialog. Reuse the
+# cancellation branch by priming its private marker before the first entry.
+# The separate complete download retains the normal GUI scenario deadline.
+assert_special_config_recovery() {
+    (($# == 2)) || test_error 'Expected configuration path and scenario.'
+    local config_file=$1 scenario=$2 activity
+    local entry="${TEST_ROOT}/${scenario}.entry"
+    local media="${OUTPUT_DIR}/Mock media [abc123].webm"
+
+    prepare_argument_log "${scenario}"
+    activity=$(capture_empty_mock_logs "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}") \
+        || test_error 'Cannot retain the GUI activity logs.'
+    : >"${entry}"
+    assert_status 0 "${scenario}: configuration must not block URL entry" \
+        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS=10 MOCK_USE_DEFAULT_PROFILE=1 \
+        MOCK_NEW_DOWNLOAD_ONCE_MARKER="${entry}" MOCK_CANCEL_ENTRY_AFTER_NEW_DOWNLOAD=1 \
+        "${GUI_UNDER_TEST}"
+    assert_mock_receipt "${entry}" cancelled-second-entry "${scenario} URL entry"
+    assert_mock_logs_stayed_empty "${activity}" "${scenario}: unexpected PLAN or POST activity during URL cancellation." \
+        "${MOCK_PLAN_CALL_LOG}" "${MOCK_POST_CALL_LOG}"
+    case ${scenario} in
+        config-fifo-fallback)
+            [[ -p ${config_file} && ! -L ${config_file} ]] \
+                || fail 'Cancelling URL entry changed the configuration FIFO.'
+            ;;
+        config-device-symlink-fallback)
+            assert_link_target "${config_file}" /dev/zero 'configuration link after cancellation'
+            ;;
+        *) test_error 'Unknown special configuration fixture.' ;;
+    esac
+
+    assert_status 0 "${scenario}: complete download after fallback" \
+        env MOCK_USE_DEFAULT_PROFILE=1 "${GUI_UNDER_TEST}"
+    [[ -f ${config_file} && ! -L ${config_file} ]] \
+        || fail "${scenario}: settings were not replaced safely."
+    assert_file_text_lf "${config_file}" "output_dir=${OUTPUT_DIR}"$'\n''profile=video' \
+        "${scenario}: expected the default video profile." "${scenario}: cannot check settings"
+    assert_mock_receipt "${MOCK_POST_CALL_LOG}" call "${scenario} post-processing"
+    assert_mock_receipt "${media}" 'mock media payload' "${scenario} publication"
+}
+
 test_mock_gui_config_recovery() {
     local config_file config_line_count config_padding_bytes config_prefix_bytes
     local config_profile_suffix=$'\nprofile=audio\n'
     local config_size line_number
     local remembered_dir="${TEST_ROOT}/remembered folder %"
-    local special_file_timeout_seconds=10
 
     # Scenario group: legacy and malformed configuration recovery.
     config_file="${XDG_CONFIG_HOME}/yt-dlp-aria2-downloader/gui.conf"
@@ -549,29 +589,11 @@ EOF_BAD_CONFIG
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     mkfifo -- "${config_file}"
-    prepare_argument_log 'config-fifo-fallback'
-    # Keep the read non-blocking contract bounded while leaving enough startup
-    # headroom for the four-way full-suite and CI stress profiles.
-    assert_status 0 'configuration FIFO is ignored without blocking the GUI' \
-        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="${special_file_timeout_seconds}" \
-        MOCK_USE_DEFAULT_PROFILE=1 \
-        "${GUI_UNDER_TEST}"
-    [[ -f ${config_file} && ! -L ${config_file} ]] \
-        || fail 'The saved GUI configuration did not replace the FIFO safely.'
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'configuration FIFO falls back to the default profile'
+    assert_special_config_recovery "${config_file}" 'config-fifo-fallback'
 
     rm -f -- "${config_file}" "${OUTPUT_DIR}/Mock media [abc123].webm"
     ln -s -- /dev/zero "${config_file}"
-    prepare_argument_log 'config-device-symlink-fallback'
-    assert_status 0 'configuration device symlink is ignored without blocking the GUI' \
-        env MOCK_GUI_SCENARIO_TIMEOUT_SECONDS="${special_file_timeout_seconds}" \
-        MOCK_USE_DEFAULT_PROFILE=1 \
-        "${GUI_UNDER_TEST}"
-    [[ -f ${config_file} && ! -L ${config_file} ]] \
-        || fail 'The saved GUI configuration did not replace the device symlink safely.'
-    assert_file_has_line "${config_file}" 'profile=video' \
-        'configuration device symlink falls back to the default profile'
+    assert_special_config_recovery "${config_file}" 'config-device-symlink-fallback'
 
     printf 'output_dir=%s\npadding=' "${remembered_dir}" >"${config_file}"
     config_prefix_bytes=$(stat -c '%s' -- "${config_file}")

@@ -3242,7 +3242,11 @@ The automated suite checks, among other things:
   private live diagnostics kept under the runtime temporary directory;
 - GUI configuration acceptance at the exact 64 KiB and 128-line limits,
   atomic fallback above either limit, and non-blocking replacement of FIFO or
-  symbolic-link configuration paths. Round-trip a Unicode folder ending in
+  symbolic-link configuration paths. For both special files, require a
+  recorded first URL dialog and clean cancellation within ten seconds
+  with the fixture intact and no planning or POST calls. Then use the usual GUI deadline for
+  the complete request, including settings replacement, one POST call
+  and the exact published media bytes. Round-trip a Unicode folder ending in
   `=` beside its shorter sibling. Check CRLF, legacy profiles, an absent
   final LF, trailing empty lines, case-sensitive keys and values, embedded
   NULs, a changed byte count and an oversized decimal size response;
