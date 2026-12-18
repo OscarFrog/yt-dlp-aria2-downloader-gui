@@ -2710,6 +2710,16 @@ report_abandoned_private_aria2_staging() {
     done
 }
 
+# The engine and the validator can receive different signals. The engine's
+# own request takes precedence. Preserve child interruption statuses before
+# ordinary probe failures are translated into media-validation reasons.
+preserve_validation_interrupt() {
+    case $1 in
+        129 | 130 | 143) exit "$1" ;;
+        *) return 0 ;;
+    esac
+}
+
 capture_media_probe() {
     local capture_file="${PRIVATE_ARIA2_METADATA}/probe.json"
     local capture_status=0
@@ -2745,7 +2755,10 @@ probe_media_summary() {
     ((probe_status != 124 && probe_status != 137)) || return 124
     ((probe_status == 0)) || return 1
     if [[ ${ARTE_AUDIO_ONLY} == true ]]; then
-        python3 -I -B "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || return 1
+        python3 -I -B "${ARTE_MEDIA_HELPER}" check-audio --probe "${PROBE_OUTPUT_FILE}" || {
+            preserve_validation_interrupt "$?"
+            return 1
+        }
     fi
     summary_value=$(python3 -I -B -c '
 import json
@@ -3073,11 +3086,15 @@ validate_arte_media_file() {
         exit "${REQUESTED_EXIT_STATUS:-143}"
     fi
     if ((DOWNLOAD_STATUS != 0)); then
+        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
         return 1
     fi
     python3 -I -B "${ARTE_MEDIA_HELPER}" validate --expected "${ARTE_EXPECTATION}" \
         --plan "${PRIVATE_ARIA2_PLAN}" --probe "${probe_file}" \
-        "${validation_options[@]}" || return 1
+        "${validation_options[@]}" || {
+        preserve_validation_interrupt "$?"
+        return 1
+    }
     FINAL_MEDIA_VALIDATION_REASON=ok
 }
 

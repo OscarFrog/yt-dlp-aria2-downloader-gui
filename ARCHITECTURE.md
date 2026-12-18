@@ -748,6 +748,13 @@ by SIGKILL can produce 137. For the final FFprobe summary, `probe-timeout`
 groups these statuses for compatibility. It cannot establish elapsed time
 or who stopped the process. Validation still fails before publication.
 
+When a track validation helper alone returns 129, 130 or 143, the
+engine preserves that interruption status before translating other
+failures to a media refusal. This applies to the supervised track probe,
+the source, remux and final validators, and the audio-only check.
+An engine shutdown request takes precedence. A numeric status alone
+cannot identify the sender or prove which signal was delivered.
+
 The engine's GUI-session liveness check excludes the engine itself, but retains
 all other live session members after a wrapper exits. Standalone commands retain
 their existing authenticated session sentinel until the complete session is

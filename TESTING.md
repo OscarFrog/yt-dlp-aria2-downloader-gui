@@ -3714,6 +3714,12 @@ flags including booleans and floats, and a bad entry after a valid pair.
 For immediate FFprobe exits 124 and 137, require status 65, no published
 result and the stable `probe-timeout` reason. The diagnostic must leave
 both a timeout and an early process exit possible.
+For track validation, interrupt the helper alone with HUP, INT and
+TERM in the source, remux, final and audio-only paths. Require the
+injection marker, child status, unchanged input, no publication and
+engine status 129, 130 or 143 respectively. A separate refusal at 23
+must still yield 65. The coordination test substitutes the supervisor
+and FFmpeg and exercises the actual engine consumers.
 At the Bash boundary, exercise a read that assigns values but returns failure.
 Reject missing fields, another record and out-of-range or malformed times.
 Preserve explicit unknown times and bounded signed starts and nonnegative durations.

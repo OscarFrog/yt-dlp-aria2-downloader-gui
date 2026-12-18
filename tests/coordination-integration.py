@@ -985,6 +985,105 @@ done
             ), ''))
             self.assertEqual(sample.read_bytes(), b'media')
 
+    def test_arte_validation_preserves_child_only_interruptions(self):
+        """A child can be the sole signal recipient while the engine is still running."""
+        source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        actor = source.removesuffix('main "$@"\n') + r'''
+stage=$1 target=$2 number=$3
+PRIVATE_ARIA2_METADATA=$PWD
+PRIVATE_ARIA2_HELPER=publication
+PROCESS_SUPERVISOR=supervisor
+ARTE_MEDIA_HELPER=media
+MACHINE_PROGRESS=false MODE=video PATH_RECORD_FD_PATH=record
+trap 'exit 81' HUP INT TERM
+trap cleanup EXIT
+printf '%s\n' "$PWD/clip.mp4" >record
+probe_duration_microseconds() { printf -v "$1" '%s' 1000000; }
+capture_media_probe() { PROBE_OUTPUT_FILE=audio-probe; }
+publish_hls_remux_result() { exit 82; }
+run_supervised_command() {
+    DOWNLOAD_STATUS=0
+    if [[ $1 == ffmpeg ]]; then
+        [[ $stage == remux && ${!#} == "$HLS_REMUX_TMP" ]] || exit 83
+        printf 'remux' >"$HLS_REMUX_TMP"
+        return
+    fi
+    # Keep the supervisor's status channel separate from its own return value.
+    [[ $1 == python3 && $4 == supervisor && $9 == -- && ${10} == python3 && ${14} == probe ]] || exit 84
+    shift 9
+    "$@" || DOWNLOAD_STATUS=$?
+    return 0
+}
+python3() {
+    local status=0
+    # This also rejects any attempt to share or publish the refused result.
+    [[ $1 == -I && $2 == -B && $3 == media ]] || exit 85
+    case $4 in
+        probe | validate)
+            if [[ $stage == remux && ${10} == "$PWD/arte-probe-source.json" ]]; then
+                return 0
+            fi
+            [[ ${10} == "$PWD/arte-probe-$stage.json" ]] || exit 86
+            if [[ $target == validate && $4 == probe ]]; then return 0; fi
+            ;;
+        remux-arguments)
+            [[ $stage == remux ]] || exit 87
+            printf 'argc=1\0-map\0'
+            return
+            ;;
+        check-audio) [[ $5 == --probe && $6 == audio-probe ]] || exit 88 ;;
+        *) exit 89 ;;
+    esac
+    [[ $4 == "$target" ]] || exit 90
+    command python3 -I -B -c '
+import signal
+import sys
+number = int(sys.argv[1])
+print("inject", number, flush=True)
+if not number:
+    raise SystemExit(23)
+signal.signal(number, signal.SIG_DFL)
+signal.raise_signal(number)
+raise SystemExit(91)
+' "$number" || status=$?
+    [[ $SHUTDOWN_REQUESTED == false && -z $REQUESTED_EXIT_STATUS ]] || exit 92
+    printf '%s %s\n' "$4" "$status"
+    return "$status"
+}
+if [[ $stage == audio ]]; then
+    ARTE_AUDIO_ONLY=true MODE=audio
+else
+    ARTE_ENABLED=true
+fi
+case $stage in
+    source | remux) remux_hls_result ;;
+    final | audio) validate_and_publish_result ;;
+esac
+exit 93
+'''
+        actor_bytes = actor.encode('utf-8')
+        for stage in ('source', 'remux', 'final', 'audio'):
+            for target in (('check-audio',) if stage == 'audio' else ('probe', 'validate')):
+                for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, 0):
+                    with self.subTest(stage=stage, target=target, number=number), tempfile.TemporaryDirectory() as work:
+                        root = Path(work)
+                        clip = root / 'clip.mp4'
+                        clip.write_bytes(b'original')
+                        result = subprocess.run(
+                            ['bash', '-s', '--', stage, target, str(int(number))],
+                            cwd=root, input=actor_bytes, capture_output=True, timeout=5,
+                        )
+                        child = 128 + number if number else 23
+                        marker = f'inject {int(number)}\n{target} {child}\n'.encode('ascii')
+                        self.assertEqual(result.stdout, marker, result.stderr)
+                        self.assertEqual(result.returncode, child if number else 65, result.stderr)
+                        self.assertEqual(clip.read_bytes(), b'original')
+                        retained = {'clip.mp4', 'record'}
+                        if stage == 'remux':
+                            retained.add('arte-remux-arguments')
+                        self.assertEqual(set(os.listdir(root)), retained)
+
     def test_log_pruning_preserves_uncertain_metadata(self):
         source = (PROJECT / 'download-video-gui.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
