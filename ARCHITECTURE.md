@@ -2098,7 +2098,13 @@ that tree:
   migration skips accounts whose login shell ends in `/nologin`, `/false`,
   `/sync`, `/shutdown`, or `/halt`, without imposing UID or HOME-location
   restrictions on other accounts. This filter does not apply to final-erase
-  enumeration or explicitly requested single-home operations. In both
+  enumeration or explicitly requested single-home operations. Discard a
+  partial record on detected read failure and stop only that source. For
+  status 1 with data, accept only an unterminated local record with exact
+  byte coverage of the open regular file. NSS input always ends in LF.
+  An empty read at status 1 is indistinguishable from EOF. Require
+  all six separators and a successful field split even for an empty shell.
+  Keep earlier complete records and the independent source. In both
   automatic passes the dispatcher silently skips missing homes and directories
   owned by another UID before launching a worker. It warns on owner lookup
   failure or a path inspection error. An empty local and NSS account list

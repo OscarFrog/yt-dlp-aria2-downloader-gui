@@ -3411,7 +3411,12 @@ The automated suite checks, among other things:
   automatic passes, missing and foreign-owned homes must not invoke a worker
   or warn. Verify one dispatch for a matching UID, distinct diagnostics on
   timeout, a symlink loop and owner lookup failure, and an explicit missing-home
-  warning. Neither worker may enter its action after observing a missing home
+  warning. Fail a read after the HOME field of a service record in each
+  source (status 74 or apparent EOF) and a split after valid assignments.
+  Keep earlier complete records and the other source, including an empty
+  shell. Check a complete local last line without LF. No failed record
+  or later line from the interrupted source may reach a worker.
+  Neither worker may enter its action after observing a missing home
   or uncertain owner. Empty passwd and NSS sources must produce a warning;
 - adversarial cleanup coverage for forged, multi-line, NUL-containing and oversized
   custom-XDG metadata, symlinked ownership sentinels, missing homes, terminal
