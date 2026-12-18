@@ -4703,9 +4703,12 @@ without changing the supervisor's status.
 Fail the 10 ms startup pause in both engine registration modes. Require
 two isolated timer recoveries before the fixture announces readiness.
 If both timers fail, reject even a marker written during the failed pause.
-After collecting the fixture command, fail the engine and sentinel polling
+After collecting the fixture command, fail the engine, GUI and sentinel polling
 pauses. Require the isolated timer fallback only after the late child vetoed
 retirement, with errexit active in the sentinel and the original status 23.
+With unreadable GUI child and worker identities, fail each polling pause
+and check both a successful and a refused fallback. Neither permits a
+blocking wait, a fabricated status or removal of the PID.
 For each shell inventory (engine, GUI and standalone sentinel), retain
 the second-enumeration fork witness and its single-pass counterexample.
 With no new child, require retirement despite a multiline name in a foreign

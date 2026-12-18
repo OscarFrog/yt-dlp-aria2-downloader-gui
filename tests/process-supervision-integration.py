@@ -5479,26 +5479,44 @@ GUI_CHILD_TERM_ATTEMPTS=1
 GUI_CHILD_KILL_ATTEMPTS=1
 mapfile() { ((faults += 1)); return 1; }
 wait() { exit 92; }
-sleep() { [[ $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
+sleep() {
+    [[ $# == 1 && $1 == 0.1 ]] || exit 93
+    [[ $pauses == "$recoveries" ]] || exit 97
+    ((pauses += 1))
+    return 73
+}
+python3() {
+    [[ $# == 5 && $1 == -I && $2 == -S && $3 == -B && $4 == -c &&
+        $5 == 'import time; time.sleep(0.1)' ]] || exit 95
+    ((pauses == recoveries + 1)) || exit 96
+    ((recoveries += 1))
+    return "$timer_status"
+}
 for slot in ZENITY_PID PROGRESS_MONITOR_PID; do
     ZENITY_PID=''
     PROGRESS_MONITOR_PID=''
     printf -v "$slot" '%s' 900001
-    faults=0 pauses=0 result=0
-    stop_gui_children || result=$?
-    [[ $result == 1 && ${!slot} == 900001 && $faults -ge 2 && $pauses == 2 ]] || exit 94
+    for timer_status in 0 74; do
+        faults=0 pauses=0 recoveries=0 result=0
+        stop_gui_children || result=$?
+        [[ $result == 1 && ${!slot} == 900001 && $faults -ge 2 &&
+            $pauses == 2 && $recoveries == 2 ]] || exit 94
+    done
     printf 'retained %s\n' "$slot"
 done
 WORKER_PGID='' WORKER_PGID_START_TIME='' WAITED_WORKER_STATUS=''
 for generation in '' 12345; do
-    WORKER_PID=900001 WORKER_PID_START_TIME=$generation
-    faults=0 pauses=0 result=0
-    wait_for_worker_exit 1 || result=$?
-    [[ $result == 1 && $WORKER_PID == 900001 && $WORKER_PID_START_TIME == "$generation" &&
-        -z $WAITED_WORKER_STATUS && $pauses == 1 && $faults -ge 1 ]] || exit 104
+    for timer_status in 0 74; do
+        WORKER_PID=900001 WORKER_PID_START_TIME=$generation
+        faults=0 pauses=0 recoveries=0 result=0
+        wait_for_worker_exit 1 || result=$?
+        [[ $result == 1 && $WORKER_PID == 900001 && $WORKER_PID_START_TIME == "$generation" &&
+            -z $WAITED_WORKER_STATUS && $pauses == 1 && $recoveries == 1 && $faults -ge 1 ]] || exit 104
+    done
     printf 'retained worker %s\n' "${generation:-unknown}"
 done
-unset -f mapfile
+unset -f mapfile python3
+sleep() { [[ $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
 # Signal-zero can be refused before the real worker publishes its session.
 # Use the actual absence helper against a directory, a dangling link and ENOENT.
 (
@@ -6383,6 +6401,11 @@ python3() {
         command python3 "$@"
     fi
 }
+sleep() {
+    [[ $# == 1 && $1 == 0.1 ]] || exit 99
+    printf 'failed' >"$ORACLE_ROOT/timer" || exit 98
+    return 73
+}
 case $ORACLE_MODE in
     engine)
         REUSE_CURRENT_SESSION=true
@@ -6390,11 +6413,6 @@ case $ORACLE_MODE in
         DOWNLOAD_WORKER_PID=$command_pid
         DOWNLOAD_WORKER_START_TIME=''
         DOWNLOAD_WORKER_PGID=''
-        sleep() {
-            [[ $# == 1 && $1 == 0.1 ]] || exit 99
-            printf 'failed' >"$ORACLE_ROOT/timer" || exit 98
-            return 73
-        }
         status=0
         wait_for_download_exit 1 || status=$?
         printf 'verdict %s %s %s\\n' "$status" "$DOWNLOAD_SESSION_ID" "$DOWNLOAD_WORKER_PID" >&"$ORACLE_EVENTS_FD"
@@ -6520,7 +6538,9 @@ esac
                 self.assertEqual(process.returncode, 23 if mode == 'sentinel' else 0)
                 self.assertTrue(record(events_read) == b'', 'Bash emitted data after its terminal record')
                 receipt = root / 'fallback'
-                if second_inventory and mode != 'gui':
+                if second_inventory:
+                    self.assertEqual((root / 'timer').read_bytes(), b'failed')
+                    self.assertTrue(receipt.is_file(), 'polling pause failed without a timer fallback')
                     self.assertEqual(receipt.read_bytes(), b'fallback')
                 else:
                     self.assertFalse(os.path.lexists(root / 'timer'), 'unexpected sleep injection')

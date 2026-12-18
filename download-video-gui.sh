@@ -1362,6 +1362,8 @@ reap_gui_children() {
 stop_gui_children() {
     local attempt
 
+    # Keep both grace periods when sleep fails inside a conditional caller.
+    # Only the liveness checks can authorize a wait, even if both timers fail.
     signal_gui_children TERM
     for ((attempt = 0; attempt < GUI_CHILD_TERM_ATTEMPTS; attempt++)); do
         # shellcheck disable=SC2310 # This is the bounded shutdown predicate.
@@ -1369,7 +1371,7 @@ stop_gui_children() {
             reap_gui_children
             return 0
         fi
-        sleep 0.1
+        sleep 0.1 || python3 -I -S -B -c "import time; time.sleep(0.1)" || :
     done
 
     signal_gui_children KILL
@@ -1379,7 +1381,7 @@ stop_gui_children() {
             reap_gui_children
             return 0
         fi
-        sleep 0.1
+        sleep 0.1 || python3 -I -S -B -c "import time; time.sleep(0.1)" || :
     done
 
     return 1
@@ -1657,7 +1659,7 @@ wait_for_worker_exit() {
             WORKER_PGID_START_TIME=''
             return 0
         fi
-        sleep 0.1
+        sleep 0.1 || python3 -I -S -B -c "import time; time.sleep(0.1)" || :
     done
 
     return 1

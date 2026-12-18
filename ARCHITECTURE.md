@@ -844,8 +844,9 @@ A second failure ends monitoring with a technical error, without a final drain.
 During engine startup, both PGID and readiness polling retry a failed
 10 ms pause with isolated Python. Failure of both timers refuses registration
 and enters supervised shutdown. Neither timer can establish readiness.
-During shutdown, the engine and standalone sentinel retry a failed polling pause with the
-required Python interpreter in isolated mode. Neither timer can authorize
+During shutdown, the engine, GUI and standalone sentinel retry a failed
+polling pause with the required Python interpreter in isolated mode.
+This covers both GUI child slots and the worker tree. Neither timer can authorize
 retirement or replace the command result. If both are unavailable, the
 inventory continues without a guaranteed pause. Repeated double failures
 can shorten the grace period and increase polling load.
