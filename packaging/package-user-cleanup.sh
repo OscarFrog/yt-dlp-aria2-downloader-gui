@@ -141,7 +141,9 @@ read_metadata_records() {
     local index
     local bytes=0
 
-    mapfile -n "$((expected + 1))" records <"${path}" || return 1
+    # A failed open must reach the caller's bounded warning even if the
+    # package manager no longer reads its diagnostics.
+    mapfile -n "$((expected + 1))" records 2>/dev/null <"${path}" || return 1
     ((${#records[@]} == expected)) || return 1
     for index in "${!records[@]}"; do
         bytes=$((bytes + ${#records[index]}))

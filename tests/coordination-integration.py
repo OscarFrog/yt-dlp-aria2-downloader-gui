@@ -2131,6 +2131,49 @@ exit $?"""
 RUNTIME_TEMP_IDENTITIES[work]=0:0
 trap cleanup_runtime_manager EXIT
 exit 75"""
+        lock_open = """LOCK_FILE=foreign/update.lock
+acquire_runtime_lock
+exit $?"""
+        # Move the checked file after stat so that the open fails even
+        # when this test runs as root. No permission assumptions or sleeps.
+        vanish = r"""exec 3>&1
+stat() {
+    command stat "$@" || return 81
+    if [[ ${!#} == "$displaced" ]]; then
+        command mv -- "$displaced" moved || exit 82
+        printf 'moved\n' >&3
+    fi
+}
+"""
+        journal_open = vanish + r"""YTDLP_ROOT=$PWD DENO_ROOT=$PWD
+displaced=$PWD/.activation-journal
+printf 'old=-\nprevious=-\nnew=1\n' >"$displaced" || exit 83
+acquire_runtime_lock_or_use_active() { printf -v "$1" true; }
+component_path() { exit 84; }
+update_runtime
+exit $?"""
+        marker_open = vanish + r"""base=$PWD/marker-data
+displaced=$base/$APP_ID/$MARKER_NAME
+mkdir -p -- "$base/$APP_ID" || exit 85
+printf '/unused\n' >"$displaced" || exit 86
+discover_cleanup_data_homes "$PWD" "$base" found
+[[ ${#found[@]} == 1 && ${found[0]} == "$base" ]] || exit 87
+printf 'continued\n'
+exit 0"""
+        staged_unsigned = r"""create_root_stage() { ROOT_APPLICATION_STAGE=synthetic; }
+stage_root_file() { printf -v "$4" '%s' "$3"; }
+validate_rpm_identity() { [[ $1 == application.rpm ]] || exit 88; }
+run_root() {
+    [[ $1 == rpm && $2 == -qp && ${!#} == application.rpm ]] || exit 89
+    printf 'inspected\n' >&3
+    printf 'unsigned\n'
+}
+remove_root_stage() { [[ $1 == synthetic ]] || exit 90; printf 'stage checked\n'; }
+exec 3>&1
+trap cleanup EXIT
+"""
+        changed_signature = staged_unsigned + 'prepare_application_rpm fixture key signed true'
+        unsigned = staged_unsigned + 'prepare_application_rpm fixture key unsigned true\nexit 0'
         installer_exit = """remove_root_stage() { [[ $1 == synthetic ]] || exit 81; printf 'stage checked\\n'; return 1; }
 ROOT_APPLICATION_STAGE=synthetic
 trap cleanup EXIT
@@ -2224,6 +2267,14 @@ require_install_tree_commands"""
              b'Error: prepare requires exactly one action: update or require.\n'),
             ('runtime-manager.sh', 'dispatch_runtime_command unknown', 2, b'Usage: actor '),
             ('runtime-manager.sh', probe, 69, b'probe detail\n'),
+            ('runtime-manager.sh', lock_open, 73, b'Error: unable to open the runtime update lock.\n'),
+            ('runtime-manager.sh', journal_open, 1, b'Error: unable to recover an interrupted runtime activation.\n'),
+            ('packaging/package-user-cleanup.sh', marker_open, 0,
+             b'Warning: ignoring invalid or multi-line runtime location marker: '),
+            ('install-fedora.sh', changed_signature, 65,
+             b'Error: RPM signature state changed while entering root-owned staging.\n'),
+            ('install-fedora.sh', unsigned, 0, b'Warning: installing an explicitly allowed unsigned development RPM; '
+                                               b'OpenPGP verification is disabled for this transaction.\n'),
             ('runtime-manager.sh', runtime_exit, 75, b'Warning: preserving an identity-changed runtime temporary path: foreign\n'),
             ('install-fedora.sh', 'initialize_fedora_paths missing.rpm ignored', 66, b'Error: RPM not found: missing.rpm\n'),
             ('install-fedora.sh', 'parse_fedora_arguments allow rpm', 2, b'Usage:\n'),
@@ -2257,7 +2308,10 @@ require_install_tree_commands"""
                 self.assertTrue(source.endswith('main "$@"\n'))
                 (Path(root) / 'definitions').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
                 for sink, target in sinks:
-                    with self.subTest(script=filename, path=code.splitlines()[0], sink=sink):
+                    label = code.splitlines()[0]
+                    if code in (changed_signature, unsigned):
+                        label = 'signature mismatch' if code == changed_signature else 'unsigned development'
+                    with self.subTest(script=filename, path=label, sink=sink):
                         actor = 'source ./definitions\nprintf "ready\\n"\n'
                         if sink == 'closed':
                             actor += 'exec 2>&-\n'
@@ -2276,6 +2330,16 @@ require_install_tree_commands"""
                             markers += b'pruning refused\ncontinued\n'
                         elif code == installer_exit:
                             markers += b'stage checked\n'
+                        elif code in (changed_signature, unsigned):
+                            markers += b'inspected\nstage checked\n'
+                        elif code in (journal_open, marker_open):
+                            markers += b'moved\n'
+                            if code == marker_open:
+                                markers += b'continued\n'
+                            moved = Path(root) / 'moved'
+                            data = b'/unused\n' if code == marker_open else b'old=-\nprevious=-\nnew=1\n'
+                            self.assertEqual(moved.read_bytes(), data)
+                            moved.unlink()
                         elif code == probe:
                             markers += b'probe reached\n'
                         elif code == staging_platform:
@@ -2284,10 +2348,13 @@ require_install_tree_commands"""
                             markers += b'install probe\n'
                         self.assertEqual(result.stdout, markers)
                         if sink == 'normal':
-                            if filename in ('progress-monitor.sh', 'packaging/install-tree.sh'):
+                            if filename in ('progress-monitor.sh', 'packaging/install-tree.sh') or code in (
+                                    changed_signature, unsigned):
                                 self.assertEqual(result.stderr, message)
                             elif message.startswith(b'Usage:'):
                                 self.assertTrue(result.stderr.startswith(message), result.stderr)
+                            elif code == marker_open:
+                                self.assertIn(message, result.stderr)
                             else:
                                 # realpath can print its own localized diagnostic first.
                                 self.assertIn(message, result.stderr.splitlines(keepends=True))
@@ -2303,7 +2370,8 @@ require_install_tree_commands"""
                                 self.assertIn(b'Usage:\n', result.stderr.splitlines(keepends=True))
                             if expected == 127 and code != staging_tool:
                                 self.assertIn(b'[DEPENDENCY_MISSING]', result.stderr)
-                        self.assertEqual(result.returncode, expected)
+                        status = 74 if code == unsigned and sink != 'normal' else expected
+                        self.assertEqual(result.returncode, status)
                         self.assertTrue(os.path.samestat(original, foreign.lstat()))
                         self.assertEqual(foreign.read_bytes(), b'preserve')
 

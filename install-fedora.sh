@@ -269,7 +269,6 @@ inspect_rpm_signature() {
     local allow_unsigned_dev=$2
     local output_variable=$3
     local execution_context=${4:-user}
-    local emit_warning=${5:-true}
     local detected_state=''
     local -a command_prefix=()
 
@@ -292,9 +291,6 @@ inspect_rpm_signature() {
                 error 'RPM has no OpenPGP signature; refusing release-style installation.'
                 error 'Use only an official signed release RPM, or pass --allow-unsigned-dev explicitly for a local development build.'
                 exit 65
-            fi
-            if [[ ${emit_warning} == true ]]; then
-                printf '%s\n' 'Warning: installing an explicitly allowed unsigned development RPM; OpenPGP verification is disabled for this transaction.' >&2
             fi
             ;;
         *)
@@ -536,7 +532,7 @@ prepare_application_rpm() {
     validate_rpm_identity "${STAGED_APPLICATION_RPM}"
     inspect_rpm_signature \
         "${STAGED_APPLICATION_RPM}" "${allow_unsigned_dev}" \
-        staged_signature_state root true
+        staged_signature_state root
     if [[ ${staged_signature_state} != "${expected_signature_state}" ]]; then
         error 'RPM signature state changed while entering root-owned staging.'
         exit 65
@@ -546,6 +542,10 @@ prepare_application_rpm() {
             "${STAGED_APPLICATION_RPM}" \
             "${STAGED_APPLICATION_KEY}" \
             "${ROOT_APPLICATION_STAGE}"
+    else
+        # Check for a staging mismatch first. A development installation
+        # still requires a successful warning before any transaction.
+        (printf '%s\n' 'Warning: installing an explicitly allowed unsigned development RPM; OpenPGP verification is disabled for this transaction.' >&2) || exit 74
     fi
 }
 
@@ -762,7 +762,7 @@ enable_rpm_fusion() {
             "${staged_key}" "${gpg_home}" gpg_output
         validate_rpm_fusion_certificate "${gpg_output}"
         # Inspect the staged RPM independently of the application developer policy.
-        inspect_rpm_signature "${staged_rpm}" true signature_state root false
+        inspect_rpm_signature "${staged_rpm}" true signature_state root
         if [[ ${signature_state} != signed ]]; then
             error 'RPM Fusion bootstrap package has no OpenPGP signature.'
             exit 65
@@ -929,7 +929,7 @@ install_fedora() {
     require_fedora_installer_commands
     initialize_fedora_paths "${rpm_argument}" rpm_path
     inspect_rpm_signature \
-        "${rpm_path}" "${allow_unsigned_dev}" signature_state user false
+        "${rpm_path}" "${allow_unsigned_dev}" signature_state user
     resolve_rpm_signing_key "${signature_state}" key_path
     prepare_application_rpm \
         "${rpm_path}" "${key_path}" "${signature_state}" "${allow_unsigned_dev}"

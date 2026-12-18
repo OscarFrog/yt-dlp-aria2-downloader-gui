@@ -2966,7 +2966,13 @@ The automated suite checks, among other things:
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed
-  stderr, `/dev/full` and a pipe without readers. Require the GUI to continue
+  stderr, `/dev/full` and a pipe without readers. Refuse an unavailable
+  runtime lock, move the activation journal or cleanup marker after stat,
+  and change the staged signature state. Require the original failures or
+  continued best-effort cleanup and the exact staging cleanup trace.
+  For matching unsigned development inputs, require the warning or
+  status 74 before the transaction.
+  Require the GUI to continue
   after a settings write refusal or a log pruning veto in each case.
   Fail the state or expired log metadata read after assigning all fields.
   Require the log to survive, a warning and continued startup. Verify normal

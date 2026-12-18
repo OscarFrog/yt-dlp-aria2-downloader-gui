@@ -503,7 +503,9 @@ acquire_runtime_lock() {
         error 'the runtime update lock exists but is not a safe regular file.'
         return 73
     fi
-    if ! exec {LOCK_FD}>>"${LOCK_FILE}"; then
+    # Keep open diagnostics off the caller's possibly broken stderr. Only
+    # the lock descriptor, not the diagnostic redirection, must persist.
+    if ! { exec {LOCK_FD}>>"${LOCK_FILE}"; } 2>/dev/null; then
         error 'unable to open the runtime update lock.'
         LOCK_FD=''
         return 73
@@ -902,7 +904,7 @@ recover_activation_transaction() {
     # pathname limit. A NUL, a short read or a missing final LF is damage,
     # never permission to replace or remove a rollback link.
     size=$(stat -c '%s' -- "${journal}") || return 1
-    IFS= read -r -d '' -n 16384 payload <"${journal}" || status=$?
+    IFS= read -r -d '' -n 16384 payload 2>/dev/null <"${journal}" || status=$?
     [[ ${status} == 1 && ${#payload} == "${size}" && ${payload} == *$'\n' ]] || return 1
     # Split the checked bytes in memory. A second read could shorten the
     # final target. Keep every '=' after the first one in each record.
