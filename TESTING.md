@@ -1830,7 +1830,12 @@ signals that have yet to enter a handler.
 The runner integration suite qualifies this transition, pending fatal signals,
 status/output preservation and rejection of provisional group identity. It
 also sends real terminal Ctrl-C during scheduler polling, incomplete identity
-handoff and handoff-file removal. It verifies the worker's received INT,
+handoff and handoff-file removal. In the four-slot terminal poll cases,
+hold the other three mock commands under their real supervisors. An
+already finished neighbour would cause collection and another launch
+before the first poll. Verify the three distinct sibling sessions before
+the terminal interrupt and their disappearance afterwards. The version
+probe stays outside that barrier. The test verifies the worker's received INT,
 descendant shutdown and cleanup after a second Ctrl-C, including an explicitly
 handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on

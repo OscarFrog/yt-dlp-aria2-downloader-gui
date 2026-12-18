@@ -2171,15 +2171,32 @@ finally:
 ''', encoding="ascii")
         terminal_bin = root / "terminal-bin"
         terminal_bin.mkdir()
+        # A finished neighbour is collected before the scheduler polls. Hold
+        # the other three mock commands under their real supervisors until INT
+        # so reaching the poll cannot require launching the entire manifest.
+        terminal_peer = terminal_bin / "hold-peer"
+        terminal_peer.write_text('''#!/bin/bash
+[[ $TERMINAL_STAGE == poll ]] || exit 0
+printf '%s' "$$" >"$TERMINAL_CASE/peer-$1"
+exec /usr/bin/sleep 15
+''', encoding="ascii")
+        terminal_check = terminal_bin / "shellcheck"
+        terminal_check.write_text('''#!/bin/bash
+[[ $# == 1 && $1 == --version ]] && exit 0
+[[ $1 == -x && $2 == -o && $3 == all && $4 == -- ]] || exit 91
+exec hold-peer shellcheck
+''', encoding="ascii")
         terminal_bash = terminal_bin / "bash"
         terminal_bash.write_text('''#!/bin/bash
 if [[ ${2:-} == ./scripts/check-shell-format.sh ]]; then
     exec /usr/bin/python3 "$TERMINAL_FIXTURE" "$TERMINAL_CASE"
 fi
+if [[ ${2:-} == ./test-static.sh ]]; then exec hold-peer static; fi
 exit 0
 ''', encoding="ascii")
         terminal_python = terminal_bin / "python3"
         terminal_python.write_text('''#!/bin/bash
+if [[ ${1:-} == -B && ${2:-} == ./tests/ci-validation-integration.py ]]; then exec hold-peer ci; fi
 if [[ ${1:-} == -B && ${2:-} == ./tests/*-integration.py ]]; then exit 0; fi
 exec /usr/bin/python3 "$@"
 ''', encoding="ascii")
@@ -2214,7 +2231,7 @@ exec /usr/bin/rm "$@"
     fi
 }
 ''', encoding="ascii")
-        for executable in (terminal_bash, terminal_python, terminal_sleep, terminal_rm):
+        for executable in (terminal_bash, terminal_python, terminal_sleep, terminal_rm, terminal_peer, terminal_check):
             executable.chmod(0o700)
 
         for entrypoint in ("run-all.sh", "repeat-qualification.sh"):
@@ -2265,7 +2282,15 @@ exec /usr/bin/rm "$@"
                         raise AssertionError("terminal fixture lacks a private supervised session")
                     poll_pid = int(wait_marker(case / "foreground", process)[0])
                     deadline = time.monotonic() + 3
+                    peers = [case / f"peer-{name}" for name in ("static", "shellcheck", "ci")] \
+                        if entrypoint == "run-all.sh" and stage == "poll" else []
+                    pending_peers = peers
                     while time.monotonic() < deadline:
+                        pending_peers = [path for path in pending_peers
+                                         if not path.is_file() or not path.stat().st_size]
+                        if pending_peers:
+                            time.sleep(0.001)
+                            continue
                         foreground = os.tcgetpgrp(master)
                         record = identity(foreground)
                         try:
@@ -2277,11 +2302,23 @@ exec /usr/bin/rm "$@"
                         if (record and record[3] == process.pid and
                                 foreground == poll_pid and
                                 argv[:2] == [b"/usr/bin/sleep", b"5"]):
+                            groups = {pgid}
+                            for path in peers:
+                                peer = identity(int(path.read_text(encoding="ascii")))
+                                leader = identity(peer[3]) if peer else None
+                                if (not peer or not leader or peer[2] in ("X", "Z") or
+                                        leader[3] != process.pid or leader[0] in groups or
+                                        peer[4:] != (leader[0], leader[0]) or leader[4:] != peer[4:]):
+                                    raise AssertionError(f"unconfirmed terminal peer {path.name}")
+                                groups.add(leader[0])
+                                records.extend((leader, peer))
                             events.append((time.monotonic_ns(), "terminal-int", foreground))
                             os.write(master, b"\x03")
                             break
                         time.sleep(0.001)
                     else:
+                        if pending_peers:
+                            raise AssertionError(f"terminal peer marker missing: {pending_peers[0].name}")
                         raise AssertionError("terminal runner never exposed a foreground scheduler poll")
                     wait_marker(case / "finally", process)
                     events.append((time.monotonic_ns(), "fixture-finally-ready"))
