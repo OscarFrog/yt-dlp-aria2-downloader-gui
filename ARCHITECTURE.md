@@ -132,7 +132,10 @@ transaction exception only after the affected resource is registered. Later
 catchable requests leave that first flag unchanged and return without mutating
 signal dispositions until bounded validator termination, rollback,
 temporary-artifact cleanup, and descriptor cleanup complete, so interruption
-cannot publish only a subset of the three managed leaves. Validator cleanup
+cannot publish only a subset of the three managed leaves. The validator
+uses a poll-based selector for the nonblocking pipe, including descriptors
+above 1023. Readability and hangup both require a read. Only an empty read
+establishes EOF. Validator cleanup
 observes child exit with `waitid(WNOWAIT)` without releasing the leader's PID.
 It sends KILL only while that unreaped child still anchors the session group,
 checks group quiescence, and then reaps the leader and closes captured output.

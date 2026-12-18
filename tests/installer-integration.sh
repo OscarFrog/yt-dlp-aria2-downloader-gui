@@ -1666,7 +1666,8 @@ validator_finally_line = next(
 )
 validator_processes = []
 validator_finally_hit = False
-original_select = module.select.select
+original_select = module.PollSelector.select
+validator_read_fault = False
 
 
 def capture_validator(*args: object, **kwargs: object) -> object:
@@ -1676,6 +1677,8 @@ def capture_validator(*args: object, **kwargs: object) -> object:
 
 
 def force_validator_finally(*_args: object, **_kwargs: object) -> object:
+    global validator_read_fault
+    validator_read_fault = True
     raise RuntimeError("injected validator read failure")
 
 
@@ -1698,7 +1701,7 @@ def signal_at_validator_finally(
 
 
 module.subprocess.Popen = capture_validator
-module.select.select = force_validator_finally
+module.PollSelector.select = force_validator_finally
 data_home = test_root / "signal-validator-finally"
 sys.settrace(signal_at_validator_finally)
 try:
@@ -1711,10 +1714,10 @@ try:
     )
 finally:
     sys.settrace(None)
-    module.select.select = original_select
+    module.PollSelector.select = original_select
     module.subprocess.Popen = real_popen
-if not validator_finally_hit:
-    raise RuntimeError("validator-finally signal was not injected")
+if not validator_read_fault or not validator_finally_hit:
+    raise RuntimeError("validator capture failure or finally signal was not injected")
 if not validator_processes or any(
     process.poll() is None for process in validator_processes
 ):
@@ -2329,7 +2332,7 @@ time.sleep(30)
 ''')
 validator.chmod(0o700)
 module.shutil.which = lambda _name: str(validator)
-real_select = module.select.select
+real_select = module.PollSelector.select
 application_fd = os.open(applications, os.O_RDONLY | os.O_DIRECTORY)
 
 def live(pid):
@@ -2370,7 +2373,7 @@ try:
                     os.kill(os.getpid(), signal.SIGTERM)
             result = real_select(*args)
             if mode == "timeout" and not deadline_advanced:
-                if result[0]:
+                if result:
                     raise AssertionError("validator timeout fixture did not hold the pipe open")
                 deadline_advanced = True
                 module.time = SimpleNamespace(
@@ -2379,7 +2382,7 @@ try:
                 )
             return result
 
-        module.select.select = observe_child
+        module.PollSelector.select = observe_child
         started = time.monotonic()
         try:
             try:
@@ -2418,7 +2421,7 @@ try:
                 raise AssertionError("stopped validator descendant retained its directory FD")
         finally:
             module.time = time
-            module.select.select = real_select
+            module.PollSelector.select = real_select
             if marker.exists() and not descendant_reaped:
                 child = int(marker.read_text())
                 try:
@@ -3164,10 +3167,12 @@ test_installer_bounded_dependencies() {
         "${TEST_ROOT}/installer-bounded-dependencies" <<'PYTHON_BOUNDED_DEPENDENCIES'
 import contextlib
 import errno
+import fcntl
 import importlib.util
 import io
 import os
 import pathlib
+import resource
 import sys
 import time
 from unittest import mock
@@ -3366,15 +3371,49 @@ output_validator.chmod(0o755)
 module.shutil.which = lambda _name: str(output_validator)
 module.VALIDATOR_TIMEOUT_SECONDS = 2
 validator_diagnostic = io.StringIO()
-try:
-    with contextlib.redirect_stderr(validator_diagnostic):
-        module.validate_desktop_file(applications_fd, temporary_name)
-except module.ReportedLauncherError:
-    pass
-else:
-    raise SystemExit(1)
+# Move just the real pipe above FD_SETSIZE. Never fill the descriptor table.
+limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+high_allowed = limits[1] == resource.RLIM_INFINITY or limits[1] > 1024
+if not high_allowed:
+    print("High validator descriptor unavailable under the hard NOFILE limit.", file=sys.stderr)
+with contextlib.ExitStack() as cleanup:
+    def output_child(*args, **kwargs):
+        child = cleanup.enter_context(original_popen(*args, **kwargs))
+        if high_allowed:
+            try:
+                if 0 <= limits[0] <= 1024:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (1025, limits[1]))
+                original = child.stdout
+                high = fcntl.fcntl(original.fileno(), fcntl.F_DUPFD_CLOEXEC, 1024)
+                try:
+                    child.stdout = os.fdopen(high, "rb")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(high)
+                    raise
+                original.close()
+            finally:
+                if 0 <= limits[0] <= 1024:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            if child.stdout.fileno() < 1024:
+                raise AssertionError("validator pipe was not relocated")
+        observed.append(child)
+        return child
+
+    observed = []
+    with mock.patch.object(module.subprocess, "Popen", output_child), contextlib.redirect_stderr(validator_diagnostic):
+        try:
+            module.validate_desktop_file(applications_fd, temporary_name)
+        except module.ReportedLauncherError:
+            pass
+        else:
+            raise SystemExit(1)
+    child, = observed
+    if child.returncode != 9 or not child.stdout.closed:
+        raise AssertionError("validator output, wait or pipe closure was lost")
 diagnostic = validator_diagnostic.getvalue()
-if "validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000:
+if ("validator output truncated at 64 KiB" not in diagnostic or len(diagnostic) > 70000
+        or "x" * 65536 not in diagnostic or "x" * 65537 in diagnostic):
     raise SystemExit(1)
 
 # Use the actual validator child and wait for it before simulating a late
@@ -3422,7 +3461,7 @@ for failure in ("capture", "group", "wait", "timeout-group", "timeout-wait"):
         with contextlib.ExitStack() as patches:
             patches.enter_context(contextlib.redirect_stderr(io.StringIO()))
             if failure == "capture":
-                patches.enter_context(mock.patch.object(module.select, "select", fail_capture))
+                patches.enter_context(mock.patch.object(module.PollSelector, "select", fail_capture))
             if deadline:
                 patches.enter_context(mock.patch.object(module, "VALIDATOR_TIMEOUT_SECONDS", 0))
             patches.enter_context(mock.patch.object(module.subprocess, "Popen", launch))

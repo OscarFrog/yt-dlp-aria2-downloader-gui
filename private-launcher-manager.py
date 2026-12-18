@@ -24,7 +24,6 @@ import fcntl
 import os
 import re
 import secrets
-import select
 import shutil
 import signal
 import stat
@@ -33,6 +32,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from selectors import EVENT_READ, PollSelector
 
 
 APP_ID = "yt-dlp-aria2-downloader"
@@ -865,33 +865,34 @@ def validate_desktop_file(applications_fd: int, temporary_name: str) -> None:
             else:
                 descriptor = process.stdout.fileno()
                 os.set_blocking(descriptor, False)
-                while True:
-                    if shutdown_requested():
-                        operation_interrupted = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    readable, _writable, _exceptional = select.select(
-                        [descriptor], [], [], min(0.1, remaining)
-                    )
-                    if not readable:
-                        continue
-                    try:
-                        chunk = os.read(descriptor, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        break
-                    retained = chunk[
-                        : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
-                    ]
-                    if retained:
-                        output_chunks.append(retained)
-                        output_size += len(retained)
-                    if len(retained) != len(chunk):
-                        output_truncated = True
+                # A session may inherit descriptors beyond select(2)'s fd set.
+                # Poll the pipe without allocating another kernel descriptor.
+                with PollSelector() as selector:
+                    selector.register(descriptor, EVENT_READ)
+                    while True:
+                        if shutdown_requested():
+                            operation_interrupted = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        if not selector.select(min(0.1, remaining)):
+                            continue
+                        try:
+                            chunk = os.read(descriptor, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            break
+                        retained = chunk[
+                            : max(0, MAX_VALIDATOR_OUTPUT_BYTES - output_size)
+                        ]
+                        if retained:
+                            output_chunks.append(retained)
+                            output_size += len(retained)
+                        if len(retained) != len(chunk):
+                            output_truncated = True
         except BaseException:
             operation_interrupted = True
             raise

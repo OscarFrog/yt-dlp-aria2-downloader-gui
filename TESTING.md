@@ -2750,6 +2750,10 @@ The automated suite checks, among other things:
   The child with mismatched ticks must accept a release and exit normally.
   The delayed helper shim must let the isolated signal sender run directly.
   A missing log or failed search is a harness error (exit 2).
+  Move the validator's real capture pipe above descriptor 1023 when the
+  hard limit allows. Check the exact 64 KiB prefix, truncation notice,
+  collected status 9 and closed pipe before fixture cleanup. Report a
+  restrictive hard limit explicitly and retain the output checks.
   Check the Python launcher's validation status 65 on a broken pipe and
   with stderr absent. Require empty stdout. Inject HUP followed by TERM
   during a diagnostic write with and without a write failure. Both paths
