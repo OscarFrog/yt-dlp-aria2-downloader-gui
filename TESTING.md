@@ -3016,7 +3016,12 @@ The automated suite checks, among other things:
   Refuse each private capture before worker launch by substituting a
   directory. Require 70 for runtime attestation, 13 for planning and 73
   for publication even with a stale worker status. Check the publication
-  error event, recovery advice and the original local file.
+  error event, recovery advice and the original local file. Repeat the
+  publication refusal with a hard link to that file and a dangling symlink.
+  Neither may change the source or create the missing target. After a
+  successful worker write, substitute an identical receipt on another inode
+  and require 73 even if closing the capture also fails. Check the original
+  descriptor identity, unchanged result path and metadata cleanup veto.
   Exercise usage,
   dependency and platform refusals, a failed runtime probe with nonempty
   output, dialog fallback and EXIT cleanup with ordinary stderr, closed

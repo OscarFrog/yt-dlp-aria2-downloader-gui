@@ -966,7 +966,12 @@ that stage with 70, 13 or 73 respectively, regardless of earlier worker
 status. A failed publication setup retains the validated local source and
 reports its recovery location. Supervision runs with the capture on stdout
 and the extra descriptor closed. Bash restores that descriptor on return.
-The engine closes it and preserves any earlier worker failure.
+For a destination copy, the engine requires a fresh private `published-path`
+and binds its identity to the creation descriptor. It reads the receipt
+through that descriptor only after the worker succeeds and the name still
+matches. A replaced or malformed receipt fails with 73. Closing the capture
+can report 74 only when the worker and receipt checks succeeded. An occupied
+or replaced name vetoes the metadata sweep during EXIT.
 
 ### Session state and ownership
 

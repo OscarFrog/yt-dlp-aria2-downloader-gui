@@ -2374,38 +2374,87 @@ case $1 in
         YT_DLP_OPTIONS=()
         plan_selected_transport ;;
     publish)
-        PRIVATE_ARIA2_METADATA=$PWD PRIVATE_ARIA2_HELPER=fixture
+        PRIVATE_ARIA2_METADATA=$PWD/metadata PRIVATE_ARIA2_HELPER=fixture
+        FINAL_OUTPUT_DIR=$PWD/destination FINAL_OUTPUT_IDENTITY=1:2
         MEDIA_WORKSPACE=$PWD PATH_RECORD_FD_PATH=record MACHINE_PROGRESS=true MODE=video
         printf '%s\n' "$PWD/clip.mkv" >record
-        mkdir published-path
+        get_path_identity PRIVATE_ARIA2_METADATA_IDENTITY "$PRIVATE_ARIA2_METADATA" directory || exit 89
+        trap 'if ! remove_active_private_aria2_sensitive_metadata; then printf "sweep vetoed\n" >&2; fi' EXIT
         validate_final_media_file() { [[ $# == 2 && $1 == "$PWD/clip.mkv" && $2 == video ]] || exit 85; }
+        fault=$3
+        if [[ $fault == replaced* ]]; then
+            run_supervised_command() {
+                [[ $4 == fixture && $5 == publish-media ]] || exit 90
+                [[ metadata/published-path -ef /proc/$BASHPID/fd/1 ]] || exit 92
+                printf '%s\n' "${PUBLICATION_RECORD_IDENTITY-}" >created
+                printf '%s\n' "$FINAL_OUTPUT_DIR/clip.mkv"
+                mv -- metadata/published-path held
+                cp -- held metadata/published-path
+                DOWNLOAD_STATUS=0
+                if [[ $fault == replaced-close ]]; then
+                    exec() { printf 'refused\n' >close-attempt; return 1; }
+                fi
+            }
+            normalize_path_record() { exit 91; }
+        fi
         validate_and_publish_result ;;
 esac
 exit 86
 '''
-        for stage, status, message, output in (
-            ('runtime', 70, b'unable to open the private runtime attestation file.', b'admitted\n'),
-            ('plan', 13, b'unable to open the private transfer plan.', b''),
-            ('publish', 73, b'unable to open the private media publication record.',
-             b'YTDLP_POSTPROCESS|started|MediaValidation\nYTDLP_POSTPROCESS|finished|MediaValidation\n'
-             b'YTDLP_POSTPROCESS|started|MediaPublication\nYTDLP_POSTPROCESS|error|MediaPublication\n'),
+        events = (b'YTDLP_POSTPROCESS|started|MediaValidation\nYTDLP_POSTPROCESS|finished|MediaValidation\n'
+                  b'YTDLP_POSTPROCESS|started|MediaPublication\nYTDLP_POSTPROCESS|error|MediaPublication\n')
+        refusal = b'unable to open the private media publication record.'
+        for stage, fault, status, message, output in (
+            ('runtime', '', 70, b'unable to open the private runtime attestation file.', b'admitted\n'),
+            ('plan', '', 13, b'unable to open the private transfer plan.', b''),
+            ('publish', 'directory', 73, refusal, events),
+            ('publish', 'alias', 73, refusal, events),
+            ('publish', 'dangling', 73, refusal, events),
+            ('publish', 'replaced', 73, b'unable to record the published media destination.', events),
+            ('publish', 'replaced-close', 73, b'unable to record the published media destination.', events),
         ):
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as work:
+            with self.subTest(stage=stage, fault=fault), tempfile.TemporaryDirectory() as work:
                 root = Path(work).resolve()
                 (root / 'engine').write_text(source.removesuffix('main "$@"\n'), encoding='utf-8')
                 media = root / 'clip.mkv'
                 media.write_bytes(b'preserve')
                 original = media.stat()
-                result = subprocess.run(['bash', '-c', actor, 'fixture', stage, str(PROJECT)], cwd=root,
+                receipt = root / 'metadata' / 'published-path'
+                if stage == 'publish':
+                    receipt.parent.mkdir(mode=0o700)
+                    if fault == 'directory':
+                        receipt.mkdir()
+                    elif fault == 'alias':
+                        receipt.hardlink_to(media)
+                    elif fault == 'dangling':
+                        receipt.symlink_to(root / 'missing')
+                result = subprocess.run(['bash', '-c', actor, 'fixture', stage, str(PROJECT), fault], cwd=root,
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                self.assertTrue(os.path.samestat(original, media.stat()))
+                self.assertEqual(media.read_bytes(), b'preserve')
+                self.assertNotIn('missing', os.listdir(root))
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual(result.stdout, output)
                 self.assertIn(b'Error: ' + message + b'\n', result.stderr)
                 if stage == 'publish':
-                    self.assertIn(b'local recovery location before use: ' + os.fsencode(media), result.stderr)
-                    self.assertTrue((root / 'published-path').is_dir())
-                    self.assertTrue(os.path.samestat(original, media.stat()))
-                    self.assertEqual(media.read_bytes(), b'preserve')
+                    self.assertIn(b'sweep vetoed\n', result.stderr)
+                    self.assertEqual((root / 'record').read_bytes(), os.fsencode(media) + b'\n')
+                    if fault.startswith('replaced'):
+                        held = (root / 'held').stat()
+                        self.assertEqual((root / 'created').read_bytes(), f'{held.st_dev}:{held.st_ino}\n'.encode())
+                        self.assertFalse(os.path.samestat(held, receipt.stat()))
+                        self.assertEqual(receipt.read_bytes(), os.fsencode(root / 'destination/clip.mkv') + b'\n')
+                        if fault == 'replaced-close':
+                            self.assertEqual((root / 'close-attempt').read_bytes(), b'refused\n')
+                            self.assertIn(b'unable to close the private command output.', result.stderr)
+                    else:
+                        self.assertIn(b'local recovery location before use: ' + os.fsencode(media), result.stderr)
+                        if fault == 'directory':
+                            self.assertTrue(receipt.is_dir())
+                        elif fault == 'alias':
+                            self.assertTrue(receipt.samefile(media))
+                        else:
+                            self.assertEqual(receipt.readlink(), root / 'missing')
 
     def test_primary_status_survives_diagnostic_write_failure(self):
         # Load the entry points without main. No download, update, graphical

@@ -72,6 +72,7 @@ PRIVATE_ARIA2_METADATA=''
 PRIVATE_ARIA2_METADATA_IDENTITY=''
 PRIVATE_ARIA2_METADATA_FD=''
 PRIVATE_ARIA2_METADATA_CLEANUP_SAFE=true
+PUBLICATION_RECORD_IDENTITY=''
 MEDIA_WORKSPACE=''
 MEDIA_WORKSPACE_IDENTITY=''
 MEDIA_WORKSPACE_FD=''
@@ -2520,6 +2521,14 @@ remove_active_private_aria2_sensitive_metadata() {
         unowned_paths+=("${PRIVATE_ARIA2_METADATA}/transfer-plan.json")
     fi
     # A failed exclusive create cannot grant ownership to the EXIT sweep.
+    if [[ -n ${PUBLICATION_RECORD_IDENTITY} ]]; then
+        # shellcheck disable=SC2310 # A replaced receipt vetoes the workspace sweep.
+        remove_recorded_private_aria2_sensitive_file \
+            "${PRIVATE_ARIA2_METADATA}/published-path" "${PUBLICATION_RECORD_IDENTITY}" \
+            || removal_status=1
+    else
+        unowned_paths+=("${PRIVATE_ARIA2_METADATA}/published-path")
+    fi
     [[ -n ${RESOURCE_STATE_FILE} ]] || unowned_paths+=("${PRIVATE_ARIA2_METADATA}/resources.json")
     # shellcheck disable=SC2310 # Cleanup aggregates every removal failure.
     remove_recorded_private_aria2_sensitive_file \
@@ -5362,16 +5371,36 @@ remux_hls_result() {
         "${hls_source_path}" "${hls_final_path}" "${hls_source_identity}"
 }
 
+# Leave the creation descriptor in the caller's publication_fd. Scope
+# noclobber to this new receipt, never to the existing result-path record.
+open_publication_record() {
+    local -
+    local record=$1
+    local created_identity=''
+
+    [[ ! -e ${record} && ! -L ${record} ]] || return 1
+    set -C
+    exec {publication_fd}>"${record}" || return 1
+    # shellcheck disable=SC2310 # Only the file just created may be retired by EXIT.
+    if ! get_path_identity created_identity "${record}" regular-file \
+        || [[ ! ${record} -ef /proc/${BASHPID}/fd/${publication_fd} ]]; then
+        exec {publication_fd}>&- || :
+        return 1
+    fi
+    PUBLICATION_RECORD_IDENTITY=${created_identity}
+}
+
 publication_record_matches() {
     local LC_ALL=C
     local record=$1 expected=$2 reported='' size
+    local descriptor="/proc/${BASHPID}/fd/$3"
 
     # The helper owes exactly the requested name and one LF. Counting bytes
     # first also catches NULs discarded by read and any additional record.
-    [[ -f ${record} && ! -L ${record} ]] || return 1
-    size=$(LC_ALL=C stat -c '%s' -- "${record}") || return 1
+    [[ -f ${record} && ! -L ${record} && ${record} -ef ${descriptor} ]] || return 1
+    size=$(LC_ALL=C stat -Lc '%s' -- "${descriptor}") || return 1
     test "${size}" = "$((${#expected} + 1))" || return 1
-    IFS= read -r reported <"${record}" || return 1
+    IFS= read -r reported <"${descriptor}" || return 1
     test "${reported}" = "${expected}"
 }
 
@@ -5469,6 +5498,7 @@ validate_and_publish_result() {
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
         local publication_record="${PRIVATE_ARIA2_METADATA}/published-path"
         local publication_fd
+        local receipt_failed=false
         # Preserve the validated local source on failed/ambiguous network publication.
         MEDIA_RETAINED_PATH=${final_media_path}
         # shellcheck disable=SC2310 # A swapped source cannot be published or deleted.
@@ -5478,7 +5508,8 @@ validate_and_publish_result() {
             exit 73
         fi
         emit_machine_postprocess started MediaPublication
-        if ! { exec {publication_fd}>"${publication_record}"; } 2>/dev/null; then
+        # shellcheck disable=SC2310 # Refuse the copy before admitting a worker.
+        if ! open_publication_record "${publication_record}" 2>/dev/null; then
             emit_machine_postprocess error MediaPublication
             error 'unable to open the private media publication record.'
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
@@ -5488,17 +5519,27 @@ validate_and_publish_result() {
             --source "${final_media_path}" --source-identity "${MEDIA_RETAINED_IDENTITY}" \
             --output-dir "${FINAL_OUTPUT_DIR}" \
             --output-identity "${FINAL_OUTPUT_IDENTITY}" 1>&"${publication_fd}" {publication_fd}>&-
+        final_media_path="${FINAL_OUTPUT_DIR%/}/${final_media_path##*/}"
+        # Check the restored descriptor while it still pins the original file.
+        # shellcheck disable=SC2310 # A failed observation cannot authorize a result.
+        if ((DOWNLOAD_STATUS == 0)) && ! publication_record_matches \
+            "${publication_record}" "${final_media_path}" "${publication_fd}"; then
+            DOWNLOAD_STATUS=73
+            receipt_failed=true
+        fi
         close_supervised_capture "${publication_fd}"
         if ((DOWNLOAD_STATUS != 0)); then
             emit_machine_postprocess error MediaPublication
-            error "unable to publish the final media safely (status ${DOWNLOAD_STATUS})."
+            if [[ ${receipt_failed} == true ]]; then
+                error 'unable to record the published media destination.'
+            else
+                error "unable to publish the final media safely (status ${DOWNLOAD_STATUS})."
+            fi
             engine_stderr "Media passed validation before publication. Recheck the local recovery location before use: ${MEDIA_RETAINED_PATH}"
             exit "${DOWNLOAD_STATUS}"
         fi
-        final_media_path="${FINAL_OUTPUT_DIR%/}/${final_media_path##*/}"
-        # shellcheck disable=SC2310 # Each receipt check explicitly propagates failure.
-        if ! publication_record_matches "${publication_record}" "${final_media_path}" \
-            || ! printf '%s\n' "${final_media_path}" >"${PATH_RECORD_FD_PATH}" \
+        # shellcheck disable=SC2310 # Each result check explicitly propagates failure.
+        if ! printf '%s\n' "${final_media_path}" >"${PATH_RECORD_FD_PATH}" \
             || ! normalize_path_record "${PATH_RECORD_FD_PATH}" "${FINAL_OUTPUT_DIR}"; then
             emit_machine_postprocess error MediaPublication
             error 'unable to record the published media destination.'
