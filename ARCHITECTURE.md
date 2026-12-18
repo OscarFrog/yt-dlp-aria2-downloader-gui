@@ -1583,7 +1583,12 @@ direct child. If the first bounded wait fails, it can signal the still-owned
 child again and wait once more. Together these waits may request up to six
 seconds, so a persistent collection failure leaves time for the supervising
 engine to act. Such a failure remains explicit, with any earlier probe error
-preserved. A/V comparisons use
+preserved. The subtitle extraction workspace has no automatic deletion
+on finalization. For an interrupted launch or an uncollected FFmpeg
+status, keep its outputs in
+the engine's private metadata directory until normal supervised retirement
+is safe. A refused pre-exec resource limit and collected exits allow immediate
+workspace cleanup. A/V comparisons use
 the source/output time bases (at most one millisecond) and match B-frame DTS
 by corresponding PTS; absent initial MKV DTS is not an invented clock shift.
 An omitted DTS or FFprobe's `N/A` represents an unavailable decode clock.

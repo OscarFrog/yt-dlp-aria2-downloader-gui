@@ -368,7 +368,8 @@ def finish_media_probe(process, selector, primary: BaseException | None) -> None
 
 def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PROBE_BYTES,
                    timeout: int = 15, output_file_limit: int | None = None,
-                   watched_outputs: list[Path] | None = None) -> bytes:
+                   watched_outputs: list[Path] | None = None,
+                   output_owners: list[subprocess.Popen[bytes] | None] | None = None) -> bytes:
     """Bound both output memory and child lifetime without creating a new group."""
     # Restrict only the child's regular-file writes. This helper has no threads.
     child_limit = (partial(resource.setrlimit, resource.RLIMIT_FSIZE, (output_file_limit, output_file_limit))
@@ -386,14 +387,22 @@ def run_media_tool(executable: str, arguments: list[str], *, limit: int = MAX_PR
 
     selector = None
     primary = None
+    if output_owners is not None:
+        # A signal may interrupt construction after fork but before Popen
+        # returns a handle. Treat that interval as possible ownership.
+        output_owners.append(None)
     try:
         process = subprocess.Popen([executable, "-v", "error", *arguments],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    preexec_fn=child_limit)
     except subprocess.SubprocessError as exc:
         # A refused child resource limit fails before Popen transfers ownership.
+        if output_owners is not None:
+            output_owners.pop()
         raise MediaError("Media probe could not be opened") from exc
     try:
+        if output_owners is not None:
+            output_owners[-1] = process
         data = bytearray()
         deadline = time.monotonic() + timeout
         if process.stdout is None:
@@ -790,8 +799,19 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
             # size budgets a conservative local scan without a short-clip-only
             # deadline; output files remain bounded by the kernel and parser.
             extraction_timeout = min(1800, max(60, 60 + metadata.st_size // (4 * 1024 * 1024)))
-            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent)
-            with release_media_resource(workspace.cleanup, "subtitle workspace cleanup"):
+            # Only explicit cleanup may retire these paths. A finalizer must
+            # not unlink a live extractor's outputs after both waits failed.
+            owners: list[subprocess.Popen[bytes] | None] = []
+            workspace = tempfile.TemporaryDirectory(prefix=".arte-cues-", dir=reference.parent, delete=False)
+
+            def cleanup_extraction() -> None:
+                if any(child is None or child.returncode is None for child in owners):
+                    # The engine retains the enclosing private directory until
+                    # the session supervisor confirms there are no consumers.
+                    raise OSError(errno.EBUSY, "Subtitle extractor exit is unconfirmed")
+                workspace.cleanup()
+
+            with release_media_resource(cleanup_extraction, "subtitle workspace cleanup"):
                 outputs = [Path(workspace.name) / f"{index}.srt" for index in range(len(subtitles))]
                 arguments = ["-nostdin", "-y", "-copyts", "-i", str(path)]
                 for index, output in enumerate(outputs):
@@ -799,7 +819,7 @@ def probe_media(path: Path, expected: dict, *, source: bool = False, reference: 
                     os.close(descriptor)
                     arguments.extend(["-map", f"0:s:{index}", "-c:s", "copy", "-f", "srt", str(output)])
                 run_media_tool("ffmpeg", arguments, timeout=extraction_timeout, output_file_limit=MAX_SUBTITLE_BYTES,
-                               watched_outputs=outputs)
+                               watched_outputs=outputs, output_owners=owners)
                 total = 0
                 for output, track in zip(outputs, prepared["tracks"]):
                     with private_media_stream(output, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, "rb") as handle:

@@ -3425,6 +3425,12 @@ Check both saved and extracted cue times against integer 0 and 1, equal
 Boolean and floating values, and malformed metadata or cue maps. Require
 parser import and child setup failures to retain their causes without a
 cleanup attempt on a process that was never acquired.
+Inject a selector failure after FFmpeg startup and refuse signal delivery.
+Check both a collected nonzero exit and two expired waits. Only the latter
+retains the cue files for the enclosing supervisor. Both must preserve the
+original exception and close the selector and output pipe.
+An interrupted launch retains a pending owner even without a returned
+child handle. A confirmed pre-exec limit failure clears that reservation.
 
 The language fixtures keep script and region through selection, independently
 and together. For script-only tags, check full and forced choices alongside

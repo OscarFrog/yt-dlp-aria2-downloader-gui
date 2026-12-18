@@ -342,17 +342,58 @@ class SubtitleReferenceTests(unittest.TestCase):
         source.write_bytes(b"synthetic")
         valid = Path(self.entry["path"]).read_bytes()
         real_rmdir = os.rmdir
+        streams = [
+            {"index": 0, "codec_type": "video"},
+            {"index": 1, "codec_type": "audio"},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
+        ]
+        for collected in (True, False):
+            with self.subTest(collected=collected):
+                first = OSError(errno.ENOSPC, "private selector failure")
+                selector = mock.Mock()
+                selector.register.side_effect = first
+                child = mock.Mock(returncode=None)
+                child.kill.side_effect = PermissionError(errno.EPERM, "private signal failure")
+
+                def wait(*, timeout):
+                    if not collected:
+                        raise subprocess.TimeoutExpired("synthetic extractor", timeout)
+                    child.returncode = 17
+                    return child.returncode
+
+                child.wait.side_effect = wait
+                with (fixture_probe(source, (None, None, {"streams": streams}),
+                                   (2, r"%\+#0*1", {"packets": [{"size": 1}]})),
+                      mock.patch.object(MEDIA, "stream_evidence", return_value={}),
+                      mock.patch.object(MEDIA.selectors, "DefaultSelector", return_value=selector),
+                      mock.patch.object(MEDIA.subprocess, "Popen", return_value=child) as started):
+                    with self.assertRaises(OSError) as failure:
+                        MEDIA.probe_media(source, self.expected, reference=self.path)
+                self.assertIs(failure.exception, first)
+                started.assert_called_once()
+                command = started.call_args.args[0]
+                self.assertEqual(command[0], "ffmpeg")
+                output = Path(command[-1])
+                self.assertEqual(output.parent.parent, self.root)
+                selector.register.assert_called_once_with(child.stdout, MEDIA.selectors.EVENT_READ)
+                selector.close.assert_called_once_with()
+                child.stdout.close.assert_called_once_with()
+                self.assertEqual(child.kill.call_count, 1 if collected else 2)
+                self.assertEqual(child.wait.call_count, 1 if collected else 2)
+                self.assertEqual(output.parent.exists(), not collected)
+                self.assertEqual(output.is_file(), not collected)
+                notes = getattr(first, "__notes__", [])
+                self.assertIn(f"Media probe cleanup also failed during kill (errno {errno.EPERM}).", notes)
+                self.assertEqual(f"Media subtitle workspace cleanup also failed (errno {errno.EBUSY})."
+                                 in notes, not collected)
+
         for corrupt, cleanup_error in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(corrupt=corrupt, cleanup_error=cleanup_error):
-                streams = [
-                    {"index": 0, "codec_type": "video"},
-                    {"index": 1, "codec_type": "audio"},
-                    {"index": 2, "codec_type": "subtitle", "codec_name": "subrip"},
-                ]
                 outputs = []
                 refusals = []
 
-                def extract(executable, arguments, *, timeout, output_file_limit, watched_outputs):
+                def extract(executable, arguments, *, timeout, output_file_limit, watched_outputs, output_owners):
+                    self.assertEqual(output_owners, [])
                     self.assertEqual(executable, "ffmpeg")
                     self.assertEqual(arguments[-6:-1], ["0:s:0", "-c:s", "copy", "-f", "srt"])
                     self.assertEqual(output_file_limit, MEDIA.MAX_SUBTITLE_BYTES)
@@ -430,11 +471,14 @@ class SubtitleReferenceTests(unittest.TestCase):
 class MediaValidationTests(unittest.TestCase):
     def test_extraction_setup_failure_precedes_child_ownership(self) -> None:
         fault = subprocess.SubprocessError("Exception occurred in preexec_fn.")
+        owners = []
         with mock.patch.object(MEDIA.subprocess, "Popen", side_effect=fault) as spawn, \
                 mock.patch.object(MEDIA, "finish_media_probe") as finish:
             with self.assertRaisesRegex(MEDIA.MediaError, r"^Media probe could not be opened\Z") as result:
-                MEDIA.run_media_tool("ffmpeg", ["-nostdin"], output_file_limit=8 * 1024 * 1024)
+                MEDIA.run_media_tool("ffmpeg", ["-nostdin"], output_file_limit=8 * 1024 * 1024,
+                                     output_owners=owners)
         self.assertIs(result.exception.__cause__, fault)
+        self.assertEqual(owners, [])
         spawn.assert_called_once_with(["ffmpeg", "-v", "error", "-nostdin"],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=mock.ANY)
         limit = spawn.call_args.kwargs["preexec_fn"]
@@ -443,6 +487,16 @@ class MediaValidationTests(unittest.TestCase):
         self.assertEqual(limit.args, (MEDIA.resource.RLIMIT_FSIZE, (8 * 1024 * 1024,) * 2))
         self.assertEqual(limit.keywords, {})
         finish.assert_not_called()
+
+        interrupted = KeyboardInterrupt()
+        with mock.patch.object(MEDIA.subprocess, "Popen", side_effect=interrupted) as launch, \
+                mock.patch.object(MEDIA, "finish_media_probe") as finish:
+            with self.assertRaises(KeyboardInterrupt) as pending:
+                MEDIA.run_media_tool("ffmpeg", ["-nostdin"], output_owners=owners)
+            self.assertIs(pending.exception, interrupted)
+            launch.assert_called_once()
+            finish.assert_not_called()
+            self.assertEqual(owners, [None])
 
     def test_media_tool_preserves_primary_and_reaps_owned_resources(self):
         for stage in ('selector-close', 'kill', 'wait', 'stdout-close', 'cleanup-only', 'unconfirmed-wait', 'unconfirmed-live'):
