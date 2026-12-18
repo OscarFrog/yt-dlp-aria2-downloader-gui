@@ -30,7 +30,8 @@ from unittest import mock
 PROJECT = Path(__file__).resolve().parents[1]
 HELPER = PROJECT / 'private-aria2-plan.py'
 
-# Only relocate the two historical parents and inject named filesystem faults.
+# Relocate the two historical parents and inject named filesystem faults
+# or a signal to the publishing helper alone after a real component move.
 # Production candidate selection, validation, lock acquisition and checkpoints
 # remain intact. A healthy runtime root keeps metadata out of the fault's scope.
 HELPER_SHIM = '''import errno, importlib.util, json, os, sys
@@ -62,6 +63,18 @@ def write(descriptor, data):
         raise OSError(errno.ENOSPC, 'fixture private-root probe is full')
     return real_write(descriptor, data)
 m.os.write = write
+if os.environ.get('COORDINATION_COMMIT_SIGNAL') and sys.argv[1:2] == ['commit']:
+    import signal
+    real_publish = m.publish_without_overwrite
+    def interrupt_publish(source, destination, moved):
+        identity = real_publish(source, destination, moved)
+        if destination.read_bytes() != b'component' or source.exists():
+            raise AssertionError('component move not observed')
+        number = int(os.environ['COORDINATION_COMMIT_SIGNAL'])
+        signal.raise_signal(number)
+        print(f'HELPER_SIGNAL={number}', file=sys.stderr, flush=True)
+        return identity
+    m.publish_without_overwrite = interrupt_publish
 if os.environ.get('COORDINATION_LATE_CLOSE') and sys.argv[1:2] == ['resource-plan']:
     import fcntl
     real_close = os.close
@@ -3080,16 +3093,27 @@ python3() {
     fi
 }
 run_supervised_command() {
-    [[ $PHASE == transfer && $1 == bash && $5 == aria2c &&
+    [[ $1 == bash && $5 == aria2c &&
        $6 == "--input-file=$PRIVATE_ARIA2_INPUT" ]] || exit 83
+    if [[ $PHASE == commit ]]; then
+        printf 'component' >"$PRIVATE_ARIA2_STAGING/item-000.download" || exit 87
+        printf '%s\n' "$PRIVATE_ARIA2_METADATA" >&3
+        DOWNLOAD_STATUS=0
+        return
+    fi
+    [[ $PHASE == transfer ]] || exit 83
     replace
     DOWNLOAD_STATUS=$TRANSFER
 }
+YTDLP_BIN=fixture
+YT_DLP_OPTIONS=()
+run_supervised_ytdlp() { exit 88; }
 execute_selected_transport
 finalize_download
 exit 85
 '''
         cases = [('transfer', 'aria2.input', status) for status in (0, 29, 143)]
+        cases.extend(('commit', 'manifest.json', int(sig)) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
         cases.extend((phase, 'aria2.input', 0) for phase in ('short', 'output'))
         cases.extend((phase, name, 0) for phase in ('collision', 'registration', 'registration-private')
                      for name in ('aria2.input', 'manifest.json'))
@@ -3108,11 +3132,21 @@ exit 85
                 neighbour.chmod(mode)
                 with neighbour.open('rb') as original:
                     env = dict(self.env, TRANSFER=str(status), PHASE=phase, TARGET=name,
+                               COORDINATION_COMMIT_SIGNAL=str(status) if phase == 'commit' else '',
                                FIXTURE_PLAN=json.dumps(plan))
                     result = subprocess.run(['bash', '-s'], input=actor.encode(), cwd=root,
                                             env=env, capture_output=True, timeout=12)
                     self.assertEqual(len(result.stdout.splitlines()), 1, result.stderr)
                     path = Path(os.fsdecode(result.stdout.splitlines()[0]))
+                    if phase == 'commit':
+                        self.assertEqual(path.parent, root / 'runtime')
+                        self.assertEqual(result.stderr.count(f'HELPER_SIGNAL={status}\n'.encode()), 1)
+                        self.assertIn(b'PUB_INTERRUPTED', result.stderr)
+                        self.assertFalse(os.path.lexists(path))
+                        self.assertEqual(list((root / 'output').iterdir()), [])
+                        self.assertEqual(result.returncode, 128 + status, result.stderr)
+                        self.assertNotIn(b'unable to publish the completed aria2 transfer', result.stderr)
+                        continue
                     self.assertEqual(path.parent.parent, root / 'runtime')
                     self.assertEqual(path.name, name)
                     if phase in ('short', 'output'):

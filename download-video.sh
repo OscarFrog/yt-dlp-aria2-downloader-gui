@@ -4601,6 +4601,11 @@ execute_selected_transport() {
                 >/dev/null || commit_status=$?
 
             if ((commit_status != 0)); then
+                # The foreground helper may be the only signal recipient.
+                # Preserve its interruption status through EXIT without replay.
+                if ((commit_status == 129 || commit_status == 130 || commit_status == 143)); then
+                    exit "${commit_status}"
+                fi
                 if ((commit_status == 1)); then
                     error 'final media destination already exists; refusing to overwrite it.'
                     exit "${commit_status}"

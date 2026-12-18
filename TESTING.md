@@ -2998,6 +2998,10 @@ The automated suite checks, among other things:
   transfer statuses 0, 29 and 143 require engine exits 13, 29 and 143,
   respectively, the cleanup diagnostic, and only the untouched replacement
   and ownership marker in the metadata directory.
+  After a simulated successful transfer, send HUP, INT and TERM separately
+  to the real commit helper after it moves a component. Require the signal
+  marker, `PUB_INTERRUPTED`, rollback, metadata cleanup and engine status
+  129, 130 or 143 respectively. Refuse any attempt to run replay.
   Occupy both build names in turn, then replace each after the real
   builder returns and before registration. With modes 0600 and 0640
   require no transfer, no chmod and no removal of the replacement.
