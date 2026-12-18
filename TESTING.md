@@ -2973,7 +2973,9 @@ The automated suite checks, among other things:
   removal of the same expired fixture without the injected failure.
   Fail each preference write separately after a partial write and require
   the old inode and contents to survive without a staging file. Check both
-  records and mode 0600 on success.
+  records and mode 0600 on success. Refuse the staging open with a
+  readerless stderr pipe and require status 1 from the settings writer,
+  the original preferences and a directory still present at the refused path.
   Exercise the real folder capture with a synthetic Zenity reply. Preserve
   Unicode, require the terminating LF, and reject NUL and size mismatches.
   At the same capture boundary, change stdout just after measuring

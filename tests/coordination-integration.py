@@ -660,6 +660,12 @@ CONFIG_DIR="$PWD/config"
 CONFIG_FILE="$CONFIG_DIR/gui.conf"
 refuse=$1
 exec 3>&1
+if [[ $refuse == open ]]; then
+    mktemp() {
+        command mktemp -d "$@" || exit 85
+        builtin printf 'refused open\n' >&3
+    }
+fi
 printf() {
     case $1 in
         'output_dir=%s\n') [[ $# == 2 && $2 == "$PWD" ]] || exit 81; field=folder ;;
@@ -680,7 +686,7 @@ set -e
 builtin printf 'returned %s\n' "$status"
 exit "$status"
 '''
-        for field in ('folder', 'profile', 'none'):
+        for field in ('folder', 'profile', 'open', 'none'):
             with self.subTest(field=field), tempfile.TemporaryDirectory(prefix='gui preferences % ') as work:
                 root = Path(work).resolve()
                 config = root / 'config'
@@ -688,16 +694,27 @@ exit "$status"
                 saved = config / 'gui.conf'
                 saved.write_bytes(b'profile=video\n')
                 original = saved.lstat()
-                result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
-                                        capture_output=True, timeout=5)
-                self.assertEqual(list(config.iterdir()), [saved])
+                with ExitStack() as stack:
+                    sink = subprocess.PIPE
+                    if field == 'open':
+                        reader, sink = os.pipe()
+                        stack.callback(os.close, sink)
+                        os.close(reader)
+                    result = subprocess.run(['bash', '-s', '--', field], input=actor.encode(), cwd=root,
+                                            stdout=subprocess.PIPE, stderr=sink, timeout=5)
+                if field == 'open':
+                    blocked, = config.glob('gui.conf.??????')
+                    self.assertTrue(blocked.is_dir())
+                    self.assertEqual(set(config.iterdir()), {saved, blocked})
+                else:
+                    self.assertEqual(list(config.iterdir()), [saved])
                 if field == 'none':
                     self.assertEqual((result.returncode, result.stdout), (0, b'returned 0\n'))
                     self.assertEqual(saved.read_bytes(), b'output_dir=' + os.fsencode(root) + b'\nprofile=audio\n')
                     self.assertEqual(stat.S_IMODE(saved.lstat().st_mode), 0o600)
                 else:
-                    self.assertEqual(result.stdout, f'refused {field}\nreturned 1\n'.encode('ascii'))
-                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual((result.returncode, result.stdout),
+                                     (1, f'refused {field}\nreturned 1\n'.encode('ascii')))
                     self.assertTrue(os.path.samestat(original, saved.lstat()))
                     self.assertEqual(saved.read_bytes(), b'profile=video\n')
 

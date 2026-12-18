@@ -208,6 +208,9 @@ claiming post-return immutability.
    64 KiB and 128-line limits. Require EOF at the measured byte count and
    reject embedded NULs before applying either preference. Split each line at
    its first equals sign and compare keys and profiles case-sensitively.
+   Failure to reopen or write the settings staging file preserves the
+   previous preferences. Report it after restoring signal handling and
+   continue with the current request even if stderr has lost its reader.
    Before trimming the URL, reject raw ASCII controls, including line
    breaks. Use the same C.UTF-8 space class as the engine for trimming and
    syntax, with literal lowercase schemes even under inherited nocasematch.

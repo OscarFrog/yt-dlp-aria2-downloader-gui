@@ -2547,10 +2547,12 @@ save_settings() {
     private_directory_chain_is_safe "${canonical_config}" || return 1
 
     temporary_file=$(mktemp --tmpdir="${CONFIG_DIR}" gui.conf.XXXXXX) || return 1
+    # Redirect diagnostics before opening the file. The caller reports
+    # failure after signal registration, even with no reader on stderr.
     if ! {
         printf 'output_dir=%s\n' "${output_dir}" \
             && printf 'profile=%s\n' "${profile}"
-    } >"${temporary_file}"; then
+    } 2>/dev/null >"${temporary_file}"; then
         rm -f -- "${temporary_file}" || true
         return 1
     fi
