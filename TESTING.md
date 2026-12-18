@@ -972,10 +972,11 @@ Arguments with the same static type can still have different units or owners.
 Use behavioral tests for process identity, exceptions, timeouts and cleanup.
 The Fedora checkout jobs run the complete suite with four workers on the native
 interpreters. The Git-free archive exercises the packaged source separately.
-The root checkout job allows eight minutes for FULL within ten minutes.
-The non-root job includes the ordinary-user observer and signal regressions
-and allows ten minutes for FULL within twelve minutes. Each reserves ten
-seconds for termination and 110 seconds for setup, other checks and cleanup.
+Both checkout jobs allow ten minutes for FULL within twelve minutes.
+Elapsed time can vary across runners even with high worker-slot occupancy.
+The non-root job also exercises ordinary-user observer and signal regressions.
+Each job reserves ten seconds for termination and 110 seconds for setup,
+other checks and cleanup.
 Individual tests keep their own deadlines. The native runner events retain
 each suite's start, completion, status and monotonic time
 in the Actions log without additional instrumentation. Integration log bodies

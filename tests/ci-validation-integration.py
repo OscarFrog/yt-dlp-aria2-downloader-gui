@@ -1849,11 +1849,11 @@ bash() { [[ ${CHECK_FAILURE} != syntax ]] || return 23; }
     def test_fedora_suite_budget_preserves_workers_and_validation_status(self):
         jobs = self.jobs(self.workflow("shell.yml"))
         job = jobs["validate-fedora"]
-        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["10"])
+        self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", job), ["12"])
         self.assertEqual(re.findall(r"(?m)^    timeout-minutes: (\d+)$", jobs["validate-nonroot"]), ["12"])
         commands = re.findall(r"(?m)^      - name: Run validation\n        run: (.+)$", job)
         self.assertEqual(commands, [
-            "timeout --signal=TERM --kill-after=10s 8m bash ./tests/run-all.sh --jobs 4",
+            "timeout --signal=TERM --kill-after=10s 10m bash ./tests/run-all.sh --jobs 4",
         ])
         self.assertEqual(job.count("./tests/run-all.sh"), 1)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1873,7 +1873,7 @@ exit "${CHECK_VALIDATION_STATUS}"
                 with self.subTest(status=status, expired=expired):
                     # Compress only the aggregate deadline; execute GNU timeout
                     # with the real TERM/KILL policy and command status handling.
-                    command = commands[0].replace(" 8m ", " 0.05s ") if expired else commands[0]
+                    command = commands[0].replace(" 10m ", " 0.05s ") if expired else commands[0]
                     result = subprocess.run(["bash", "-c", command], cwd=root,
                                             env=dict(os.environ, CHECK_EXPIRED=str(int(expired)),
                                                      CHECK_VALIDATION_STATUS=str(status)),
