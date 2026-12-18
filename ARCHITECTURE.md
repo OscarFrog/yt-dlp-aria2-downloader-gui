@@ -252,7 +252,9 @@ claiming post-return immutability.
    When appending a child diagnostic, measure the private tail snapshot
    including one extra byte. Drop its first line above 64 KiB even if the
    producer crossed the limit after the initial file check. Discard a copy
-   whose bound cannot be established.
+   whose bound cannot be established. Redirect shell diagnostics before
+   opening the append target or either Zenity capture file. A broken
+   stderr cannot replace the original dialog error with SIGPIPE.
 6. Run captured Zenity dialogs as registered children with 64 KiB in-memory
    ingestion bounds. Record the private capture directory's device and inode
    before writing. Read stdout under a byte limit even after measuring it.

@@ -3133,6 +3133,9 @@ The automated suite checks, among other things:
   Refuse each checklist write and each catalogue reply open separately
   under the same broken stderr. Check the reached dialogs and output,
   status 73, actual worker collection (143), no handoff and session removal.
+  Repeat the broken stderr test when the diagnostic header or final newline
+  cannot be appended and when each Zenity capture file cannot be created.
+  Require the specific error, status 1, worker collection and session cleanup.
   Pair this with the `gui-progress` mock group. Invalid audio and subtitle
   replies must reach the validator with the exact selected bytes and retain
   its fixed diagnostic after a successful reply open;

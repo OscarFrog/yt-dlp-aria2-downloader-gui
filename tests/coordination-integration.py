@@ -4328,13 +4328,55 @@ COMMAND=(python3 -I -B -c 'import os, select, sys
 parent = os.pidfd_open(int(sys.argv[1]))
 os.write(int(sys.argv[2]), b"ready\n")
 select.select([parent], [], [], 10)' "$BASHPID" "$gate")
-wait_for_arte_catalogue() {
+wait_for_fixture_worker() {
     local event
     IFS= read -r -t 5 -u "$gate" event && [[ $event == ready ]] || exit 87
     exec {gate}>&-
 }
 trap cleanup EXIT
 start_download_worker
+wait_for_fixture_worker
+if [[ $fault == header || $fault == newline ]]; then
+    PROGRESS_PIPE=$TEMP_DIR/fifo PROGRESS_DIALOG_ERROR_FILE=$TEMP_DIR/dialog
+    mkfifo -m 600 "$PROGRESS_PIPE"
+    exec_zenity() { printf 'failed' >&2; return 70; }
+    tail() {
+        command tail "$@" || exit 89
+        # Refuse the next open immediately after the snapshot or its append.
+        case $fault:$4 in
+            header:"$PROGRESS_DIALOG_ERROR_FILE" | newline:"$TEMP_DIR"/session-diagnostic.*) ;;
+            *) return 0 ;;
+        esac
+        command mv -- "$LOG_FILE" "$TEMP_DIR/saved" && mkdir -- "$LOG_FILE" || exit 90
+        printf 'blocked %s\n' "$fault" >&3
+    }
+    show_error_with_log() {
+        [[ $2 == 'The track analysis dialog failed.' && -z $ZENITY_PID ]] || exit 91
+        if [[ $fault == header ]]; then
+            [[ -f $TEMP_DIR/saved && ! -s $TEMP_DIR/saved ]] || exit 92
+        else
+            [[ $(cat -- "$TEMP_DIR/saved" && printf '.') == $'\nTrack analysis dialog diagnostic:\nfailed.' ]] || exit 93
+        fi
+        printf 'error\n' >&3
+    }
+    wait_for_arte_catalogue
+    exit 94
+fi
+wait_for_arte_catalogue() { :; }
+if [[ $fault == stdout || $fault == stderr ]]; then
+    mktemp() {
+        local directory
+        if [[ ${!#} != zenity-capture.XXXXXXXX ]]; then command mktemp "$@"; return; fi
+        directory=$(command mktemp "$@") && mkdir -- "$directory/$fault" || exit 95
+        printf 'blocked %s\n' "$fault" >&3
+        printf '%s\n' "$directory"
+    }
+    show_zenity_error() {
+        [[ $1 == 'The track selection dialog failed.' && $ZENITY_STATUS == 70 &&
+            $ZENITY_ERROR == 'Unable to create the temporary Zenity capture files.' ]] || exit 96
+        printf 'error\n' >&3
+    }
+fi
 select_arte_tracks
 exit 88
 '''
@@ -4369,6 +4411,8 @@ exit 88
                 ('refresh', b'initial\naudio\nrefresh\n'),
                 ('subtitles-choice', b'initial\naudio\nrefresh\nsubtitles\n'),
                 ('subtitles-rows', b'initial\naudio\nrefresh\nsubtitles\n'),
+                ('header', b''), ('newline', b''),
+                ('stdout', b'initial\n'), ('stderr', b'initial\n'),
             ):
                 with self.subTest(fault=fault):
                     session = self.root / fault
@@ -4382,8 +4426,13 @@ exit 88
                         cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE, stderr=writer, timeout=15, check=False,
                     )
-                    blocked = b'blocked choice\n' if fault.endswith('-choice') else b'blocked rows\n'
-                    self.assertEqual((result.returncode, result.stdout), (73, events + blocked + b'error\nreaped\n'))
+                    if fault in ('header', 'newline', 'stdout', 'stderr'):
+                        status, blocked = 1, f'blocked {fault}\n'.encode()
+                    else:
+                        status = 73
+                        blocked = b'blocked choice\n' if fault.endswith('-choice') else b'blocked rows\n'
+                    self.assertEqual((result.returncode, result.stdout), (status, events + blocked + b'error\nreaped\n'))
+                    self.assertFalse(list(self.root.glob('zenity-capture.*')))
                     self.assertFalse(os.path.lexists(session.with_suffix('.handoff')))
                     self.assertNotIn(session, self.root.iterdir())
             for mode, status, events, warnings in (

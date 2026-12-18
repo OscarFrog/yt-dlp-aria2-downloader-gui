@@ -644,7 +644,9 @@ run_zenity_capture() {
     output_file="${ZENITY_CAPTURE_DIR}/stdout"
     error_file="${ZENITY_CAPTURE_DIR}/stderr"
     error_snapshot="${ZENITY_CAPTURE_DIR}/stderr-snapshot"
-    if ! : >"${output_file}" || ! : >"${error_file}"; then
+    # Redirect diagnostics before either open. A broken stderr must not
+    # interrupt cleanup or turn a capture failure into a cancellation.
+    if ! { : >"${output_file}" && : >"${error_file}"; } 2>/dev/null; then
         # shellcheck disable=SC2310 # Keep the original creation error.
         remove_zenity_capture || true
         ZENITY_STATUS=70
@@ -2348,12 +2350,12 @@ append_session_diagnostic() {
         return 0
     fi
 
-    if ! printf '\n%s\n' "${label}" >>"${LOG_FILE}"; then
-        append_failed=true
-    elif ! tail -c "${ZENITY_CAPTURE_MAX_BYTES}" \
-        -- "${diagnostic_snapshot}" >>"${LOG_FILE}"; then
-        append_failed=true
-    elif ! printf '\n' >>"${LOG_FILE}"; then
+    # Keep open failures local even when the caller's stderr has no reader.
+    if ! {
+        printf '\n%s\n' "${label}" >>"${LOG_FILE}" \
+            && tail -c "${ZENITY_CAPTURE_MAX_BYTES}" -- "${diagnostic_snapshot}" >>"${LOG_FILE}" \
+            && printf '\n' >>"${LOG_FILE}"
+    } 2>/dev/null; then
         append_failed=true
     fi
     rm -f -- "${diagnostic_snapshot}" || true
