@@ -1759,7 +1759,18 @@ fault=$2 producer=$3
 case $1 in
     prepare) dispatch_runtime_command prepare require ;;
     versions) dispatch_runtime_command versions ;;
-    probe) run_ytdlp_probe /mock/yt-dlp --version ;;
+    probe)
+        reply=''
+        run_ytdlp_probe reply /mock/yt-dlp --version
+        probe_rc=$?
+        if ((fault == 0)); then
+            [[ $reply == 2026.11.23 ]] || exit 82
+        else
+            [[ -z $reply ]] || exit 83
+        fi
+        builtin printf '%s' "$reply"
+        exit "$probe_rc"
+        ;;
 esac
 '''
         for action, producer, records in (
@@ -1815,9 +1826,9 @@ remove_repaired_hls_source
 exit 0"""
         probe = """validate_active_runtimes() { validate_ytdlp /usr/bin/true; }
 run_ytdlp_probe() {
-    [[ $# == 2 && $1 == /usr/bin/true && $2 == --version ]] || exit 81
+    [[ $# == 3 && $1 == version_output && $2 == /usr/bin/true && $3 == --version ]] || exit 81
     printf 'probe reached\\n' >&3
-    printf 'probe detail\\n'
+    printf -v "$1" '%s' 'probe detail'
     return 17
 }
 require_runtime 3>&1

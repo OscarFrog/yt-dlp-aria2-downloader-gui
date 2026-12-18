@@ -8333,6 +8333,119 @@ sys.exit(module.supervise([sys.executable, '-c', 'raise SystemExit(83)'],
         self.assertNotIn(row['state'], ('T', 't', 'Z', 'X'))
         self.assertFalse((self.root / 'term').exists())
 
+    def test_runtime_group_signal_waits_for_active_probe(self):
+        import fcntl
+
+        manager = self.root / 'manager.sh'
+        source = (PROJECT / 'runtime-manager.sh').read_text(encoding='utf-8')
+        self.assertTrue(source.endswith('main "$@"\n'))
+        manager.write_text(source.removesuffix('main "$@"\n') + r'''
+initialize_runtime_layout() { return 0; }
+initialize_runtime_policy() { RUNTIME_VALIDATE_TIMEOUT_SECONDS=12; }
+initialize_runtime_platform() { return 0; }
+prepare_runtime_storage() { return 0; }
+dispatch_runtime_command() {
+    SCRIPT_DIR=$1
+    RUNTIME_ROOT=$2
+    if [[ ${3:-} == allocation ]]; then
+        run_child() (
+            if [[ $1 == mktemp ]]; then
+                "$@" || exit 81
+                kill -TERM "$RUNTIME_CLEANUP_OWNER_BASHPID" || exit 82
+                : >"$RUNTIME_ROOT/injected"
+            else
+                exec_runtime_child "$@"
+            fi
+        )
+        exec_timed() { : >"$RUNTIME_ROOT/launched"; return 71; }
+        capture_bounded_timed_output reply probe 12 true
+        exit 83
+    fi
+    mkdir -m700 "$2/work" || exit 81
+    register_runtime_temporary work "$2/work" directory || exit 82
+    exec {LOCK_FD}>"$2/update.lock" || exit 83
+    flock -x "$LOCK_FD" || exit 84
+    validate_ytdlp "$2/probe"
+}
+main "$@"
+''', encoding='utf-8')
+        early = self.root / 'allocation'
+        early.mkdir()
+        p = self.launch(['bash', str(manager), str(PROJECT), str(early), 'allocation'])
+        p.communicate(timeout=5)
+        self.assertEqual(p.returncode, 143)
+        self.assertTrue((early / 'injected').is_file())
+        self.assertEqual(list(early.glob('.runtime-probe.*')), [])
+        self.assertFalse((early / 'launched').exists())
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number), ExitStack() as stack:
+                label = str(int(number))
+                root = self.root / label
+                root.mkdir()
+                probe = root / 'probe'
+                probe.write_text(r'''#!/usr/bin/python3 -I
+from pathlib import Path
+import os, signal, sys, time
+root = Path(__file__).parent
+if (sys.argv[1:] != ['--ignore-config', '--no-plugin-dirs', '--no-update', '--version']
+        or os.getenv('YTDLP_NO_PLUGINS') != '1'):
+    raise SystemExit(71)
+def publish(name, value):
+    pending = root / ('.' + name)
+    pending.write_text(str(value), encoding='ascii')
+    pending.replace(root / name)
+def stop(number, frame):
+    publish('received', number)
+    deadline = time.monotonic() + 4
+    while not (root / 'release').exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(72)
+        time.sleep(.01)
+    publish('last-access', (root / 'work/resource').read_text(encoding='ascii'))
+    raise SystemExit(0)
+for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, stop)
+(root / 'work/resource').write_text('kept', encoding='ascii')
+publish('ready', os.getpid())
+while True:
+    signal.pause()
+''', encoding='utf-8')
+                probe.chmod(0o700)
+                p = self.launch(['bash', '-O', 'lastpipe', str(manager), str(PROJECT), str(root)])
+                pid = int(self.wait_file(f'{label}/ready', p))
+                self.observer.claim(pid)
+                descriptor = os.pidfd_open(pid)
+                stack.callback(os.close, descriptor)
+                supervisor = self.observer.stat(pid)['parent']
+                self.observer.claim(supervisor)
+                supervisor_fd = os.pidfd_open(supervisor)
+                stack.callback(os.close, supervisor_fd)
+                self.assertEqual(os.getsid(pid), pid)
+                self.assertEqual(os.getsid(p.pid), p.pid)
+                self.assertEqual(os.getpgid(p.pid), p.pid)
+                lock = stack.enter_context((root / 'update.lock').open('a'))
+                try:
+                    self.assertIsNone(p.poll())
+                    os.killpg(p.pid, number)
+                    self.assertEqual(self.wait_file(f'{label}/received', p), label)
+                    # The manager must wait for the actual supervisor even if the limiter died.
+                    self.assertEqual(self.observer.stat(supervisor)['parent'], p.pid)
+                    self.assertFalse(self.timeout_pidfd_terminal(descriptor))
+                    self.assertTrue((root / 'work/resource').is_file())
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    (root / 'release').touch()
+                self.assertEqual(p.wait(timeout=6), 128 + number)
+                self.assertTrue(self.timeout_pidfd_terminal(descriptor))
+                self.assertTrue(self.timeout_pidfd_terminal(supervisor_fd))
+                self.assertEqual(self.sample_consumers()['live'], {})
+                self.assertEqual((root / 'last-access').read_bytes(), b'kept')
+                self.assertFalse((root / 'work').exists())
+                self.assertEqual(list(root.glob('.runtime-probe.*')), [])
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                p.communicate(timeout=2)
+
     def test_runtime_probe_keeps_its_temporary_and_update_lock(self):
         child = self.child(slow=True, new_group=True)
         child.write_text(child.read_text().replace("root / 'resource'", "root / 'work' / 'resource'"))

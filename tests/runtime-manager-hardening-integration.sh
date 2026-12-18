@@ -806,11 +806,13 @@ fixture_help() {
     printf '%s' "$listing"
 }
 run_ytdlp_probe() {
-    if [[ $2 == --help ]]; then
-        fixture_help --ignore-config --no-plugin-dirs --no-update "$2"
+    local response=''
+    if [[ $3 == --help ]]; then
+        response=$(fixture_help --ignore-config --no-plugin-dirs --no-update "$3") || return $?
     else
-        "$1" --ignore-config --no-plugin-dirs --no-update "$2"
+        response=$("$2" --ignore-config --no-plugin-dirs --no-update "$3") || return $?
     fi
+    printf -v "$1" '%s' "$response"
 }
 read() {
     builtin read "$@" || return $?

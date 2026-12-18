@@ -2656,6 +2656,15 @@ The automated suite checks, among other things:
   post-restoration readiness barrier exercised at the pre-`env` race window,
   immediate repeated-signal escalation, exact 129/130/143 status, and proof of
   the signal received by the runtime manager;
+- interrupt a real bounded version probe with HUP, INT and TERM delivered
+  to the manager's group. A local stand-in verifies the probe arguments,
+  reports the received signal and waits for release. Require a direct
+  supervisor child, a held lock and accessible workspace until its last
+  read. Check the manager's exact exit status, terminal probe and supervisor
+  pidfds and absence of live consumers before pipe drain, released lock and
+  removal of the workspace and capture. Deliver TERM during successful
+  capture allocation too. Require the injection, no probe launch, capture
+  removal and status 143 through the manager's own traps;
 - requested-signal status preservation when a supervised child exits during
   process-group discovery;
 - process identity, stale-generation refusal and signal destinations with

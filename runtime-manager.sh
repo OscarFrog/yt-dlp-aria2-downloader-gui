@@ -15,7 +15,7 @@ set -uo pipefail
 # the caller exports interactive shell options.
 set +f
 unset GLOBIGNORE
-shopt -u nocasematch nocaseglob failglob dotglob
+shopt -u nocasematch nocaseglob failglob dotglob lastpipe
 umask 077
 
 readonly APP_ID='yt-dlp-aria2-downloader'
@@ -539,11 +539,18 @@ acquire_runtime_lock() {
     return 0
 }
 
-run_child() (
+# Replace the pipeline stage itself. A further waiting shell can exit on
+# a group signal before the manager collects the supervised command.
+exec_runtime_child() {
+    [[ ${BASHPID} != "${RUNTIME_CLEANUP_OWNER_BASHPID}" ]] || return 70
     if [[ -n ${LOCK_FD:-} ]]; then
         exec {LOCK_FD}>&- || return 1
     fi
     exec "$@"
+}
+
+run_child() (
+    exec_runtime_child "$@"
 )
 
 run_timed_in_dir() (
@@ -571,17 +578,27 @@ run_curl() {
         "$@"
 }
 
-run_timed() (
+exec_timed() {
     local seconds=$1
     shift
-    if [[ -n ${LOCK_FD:-} ]]; then
-        exec {LOCK_FD}>&- || return 1
-    fi
-    exec python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
+    exec_runtime_child python3 -I -B "${SCRIPT_DIR}/private-process-supervisor.py" \
         --timeout "${seconds}" --grace 5 -- "$@"
+}
+
+run_timed() (
+    exec_timed "$@"
 )
 
 capture_bounded_timed_output() {
+    local capture_status=0
+    # Replay a pending shutdown only after both children and the capture are settled.
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
+    capture_bounded_timed_output_impl "$@" || capture_status=$?
+    finish_runtime_temp_registration
+    return "${capture_status}"
+}
+
+capture_bounded_timed_output_impl() {
     local output_variable=$1
     local probe_name=$2
     local seconds=$3
@@ -600,8 +617,14 @@ capture_bounded_timed_output() {
         error "unable to create a private capture for ${probe_name}."
         return 73
     }
-    run_timed "${seconds}" "$@" 2>&1 \
-        | run_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
+    if [[ -n ${RUNTIME_REQUESTED_EXIT_STATUS} ]]; then
+        # A fresh supervisor would have missed the cancellation during allocation.
+        run_child rm -f -- "${capture_file}" \
+            || error "unable to remove the private capture for ${probe_name}."
+        return "${RUNTIME_REQUESTED_EXIT_STATUS}"
+    fi
+    exec_timed "${seconds}" "$@" 2>&1 \
+        | exec_runtime_child head -c "$((RUNTIME_PROBE_MAX_BYTES + 1))" \
             >"${capture_file}"
     pipeline_status=("${PIPESTATUS[@]}")
     producer_status=${pipeline_status[0]}
@@ -659,11 +682,11 @@ print_probe_diagnostic() {
 }
 
 run_ytdlp_probe() {
-    local candidate=$1
+    local probe_dest=$1 candidate=$2
     local probe_output=''
     local probe_status=0
     local write_status=0
-    shift
+    shift 2
 
     if LC_ALL=C YTDLP_NO_PLUGINS=1 \
         capture_bounded_timed_output probe_output 'yt-dlp runtime probe' \
@@ -677,7 +700,7 @@ run_ytdlp_probe() {
     else
         probe_status=$?
     fi
-    printf '%s' "${probe_output}" || write_status=$?
+    printf -v "${probe_dest}" '%s' "${probe_output}" || write_status=$?
     ((probe_status == 0)) || return "${probe_status}"
     return "${write_status}"
 }
@@ -1039,7 +1062,7 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! version_output=$(run_ytdlp_probe "${candidate}" --version 2>&1); then
+    if ! run_ytdlp_probe version_output "${candidate}" --version; then
         error 'yt-dlp runtime validation failed: --version could not run.'
         print_probe_diagnostic "${version_output}"
         return 1
@@ -1051,7 +1074,7 @@ validate_ytdlp() {
         return 1
     fi
 
-    if ! help=$(run_ytdlp_probe "${candidate}" --help 2>&1); then
+    if ! run_ytdlp_probe help "${candidate}" --help; then
         error 'yt-dlp runtime validation failed: --help could not run.'
         print_probe_diagnostic "${help}"
         return 1
@@ -1142,7 +1165,7 @@ validate_ytdlp() {
         fi
     done
 
-    if ! impersonation=$(run_ytdlp_probe "${candidate}" --list-impersonate-targets 2>&1); then
+    if ! run_ytdlp_probe impersonation "${candidate}" --list-impersonate-targets; then
         error 'yt-dlp runtime validation failed: unable to enumerate impersonation targets.'
         print_probe_diagnostic "${impersonation}"
         return 1
@@ -1571,14 +1594,14 @@ bootstrap_ytdlp_version() {
         return 1
     fi
 
-    if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" --import "${YTDLP_PUBLIC_KEY}" 2>&1); then
         error 'yt-dlp bootstrap failed: unable to import the signing key.'
         runtime_stderr "${gpg_output}"
         cleanup_ytdlp_bootstrap_work
         return 1
     fi
-    if ! gpg_output=$(run_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
+    if ! gpg_output=$(exec_timed "${RUNTIME_VALIDATE_TIMEOUT_SECONDS}" \
         gpg --batch --homedir "${gpg_home}" \
         --verify "${work}/SHA2-256SUMS.sig" "${work}/SHA2-256SUMS" 2>&1); then
         error 'yt-dlp bootstrap failed: SHA-256 manifest signature verification failed.'
@@ -1704,7 +1727,7 @@ update_ytdlp() {
     local latest_version=''
 
     current=$(component_path yt-dlp) || return 1
-    current_version=$(run_ytdlp_probe "${current}" --version 2>/dev/null) \
+    run_ytdlp_probe current_version "${current}" --version 2>/dev/null \
         || return 1
     current_version=${current_version%%$'\n'*}
     is_valid_ytdlp_version "${current_version}" || return 1

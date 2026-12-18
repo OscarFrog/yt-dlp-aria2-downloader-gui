@@ -1851,10 +1851,18 @@ an occupied staging name, including a dangling link, is refused before
 installation. The manager cannot claim pre-existing residue as a partial
 install. This check assumes cooperating writers under the lock.
 HUP, INT, and TERM are
-deferred while each temporary is created and registered. `run_timed` and
-`run_timed_in_dir` run in subshells which close the inherited runtime update-lock
-FD and directly `exec` the timed helper, without an intermediate waiting shell.
-The original manager retains that lock. Bash waits for the foreground command
+deferred while each temporary is created and registered and until each
+bounded probe has finished removing its capture. The manager invokes the
+probe directly and receives text by variable name. Each pipeline stage
+closes its inherited lock descriptor and replaces itself with the timed
+supervisor or the byte limiter. The manager disables Bash `lastpipe` so
+both stages have separate processes. The same replacement runs inside
+GnuPG command substitutions. Ordinary timed commands use `run_timed` or
+`run_timed_in_dir` to create the process that executes the helper.
+The original manager retains the lock. If cancellation was recorded during
+capture allocation, it removes the capture and skips the probe. For an
+active probe it defers exit through capture disposal and preserves the
+first requested status. Bash waits for the foreground command
 or capture pipeline to finish before handling a pending signal; the timed
 helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
