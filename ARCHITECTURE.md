@@ -2487,6 +2487,11 @@ authenticated collective KILL, a zombie-only group is quiescent. Without that
 proof, the test runner requires ESRCH before forgetting an unauthenticated
 group's identity. This runner-specific rule is distinct from the production
 engine/GUI's two-inventory zombie-only proof described above.
+The static, integration and repetition schedulers consume a receipt and free
+a slot only after its PID registration disappears. A retained slot stops the
+schedule. Known child failures retain manifest priority, followed by the
+wait failure or status 70 on nominal success. EXIT retries
+shutdown and preserves the logs if the group remains unconfirmed.
 The canonical and repetition executables enable Bash monitor mode so trapped
 INT does not depend on Bash's foreground-child reaping handler. The sourced
 library does not alter its caller's options. A monitor-mode child initially

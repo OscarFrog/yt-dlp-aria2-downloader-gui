@@ -1835,6 +1835,11 @@ handled poll status 130 and the EXIT path that bypasses Bash’s ordinary INT
 trap. This regression was first observed on Bash 4.4 and is qualified on
 Fedora 45 x86_64 with its native Bash. Failed or missing scheduler polls must preserve their exact
 status and clean active children without consuming a nonexistent completion slot.
+The runner suite also waits for real children exiting 0 and 17 and refuses group confirmation in
+each scheduler. Even under a conditional call, the scheduler must return 70
+or 17 respectively before reading the receipt. EXIT must still see the original
+slot mapping and warn when cleanup cannot confirm group shutdown.
+A confirmed 23 before a retained slot must remain the scheduler result.
 The runner fixtures observe an incomplete identity record before releasing its
 writer and check the final start tick after the writer exits. A stopped
 launcher must be observed in state T before TERM. At the two monitor handoff

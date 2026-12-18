@@ -812,6 +812,132 @@ with tempfile.TemporaryDirectory(prefix="ffmpeg-group-regression-") as directory
 PY_FFMPEG_GROUP
 }
 
+test_retained_scheduler_slots() {
+    local fixture="${TEST_RUNNER_LOG_DIR}/retained/tests"
+    local driver body entry="main \"\$@\"" scheduler outcome expected trace
+    local -a retained=()
+    # A failed poll never returns a slot. Its exact status remains authoritative.
+    assert_status_split 127 'poll failure after a confirmed child failure' \
+        timeout --signal=KILL 5s bash -s -- "${SCRIPT_DIR}/lib/test-runner.sh" <<'BASH_SLOT_POLL'
+set -eu
+source "$1"
+TEST_RUNNER_CHILD_PIDS[0]=$BASHPID
+test_runner_slot_has_identity() { [[ $1 == 0 ]]; }
+sleep() {
+    [[ $# == 1 && $1 == 0.01 ]] || exit 98
+    printf 'poll\n' >&2
+    return 127
+}
+confirmed=([1]=23)
+completed_slot=''
+status=0
+test_runner_collect_slot completed_slot status confirmed
+BASH_SLOT_POLL
+    assert_equals poll "${ASSERT_STDERR}" 'missing or repeated scheduler poll'
+
+    mkdir -p -- "${fixture}/lib"
+    cp -- "${SCRIPT_DIR}/lib/project-files.sh" "${SCRIPT_DIR}/lib/test-runner.sh" "${fixture}/lib/"
+    for driver in run-all.sh repeat-qualification.sh; do
+        body=$(<"${SCRIPT_DIR}/${driver}")
+        [[ ${body} == *$'\n'"${entry}" ]] || fail "Unexpected entry point in ${driver}"
+        printf '%s\n' "${body%"${entry}"}" >"${fixture}/${driver}"
+    done
+
+    for scheduler in run_static_validations run_integration_suites run_repetitions; do
+        driver=run-all.sh
+        [[ ${scheduler} != run_repetitions ]] || driver=repeat-qualification.sh
+        for outcome in 0 17 prior; do
+            case ${outcome} in
+                0) expected=70 ;;
+                17) expected=17 ;;
+                prior) expected=23 ;;
+                *) test_error 'Unknown retained-slot fixture.' ;;
+            esac
+            assert_status_split "${expected}" "${scheduler} keeps an unconfirmed slot (wait ${outcome})" \
+                timeout --signal=KILL 5s bash -s -- "${fixture}/${driver}" "${scheduler}" "${outcome}" <<'BASH_RETAINED'
+source "$1"
+export TMPDIR="${1%/*}"
+paths="$TMPDIR/$2-$3"
+JOBS=1
+outcome=$3
+prior=false
+if [[ $outcome == prior ]]; then
+    prior=true
+    outcome=23
+fi
+case $2 in
+    run_static_validations) declare -n slots=STATIC_VALIDATION_SLOT_INDEX ;;
+    run_integration_suites) declare -n slots=INTEGRATION_SLOT_SUITE_INDEX ;;
+    run_repetitions) declare -n slots=SLOT_ITERATIONS ;;
+esac
+test_runner_start_timed_child() {
+    [[ $1 == 0 && -z ${TEST_RUNNER_CHILD_PIDS[0]+x} ]] || exit 91
+    registered=${slots[0]}
+    (exit "$outcome") &
+    child=$!
+    TEST_RUNNER_CHILD_PIDS[0]=$child
+    TEST_RUNNER_CHILD_COMPLETIONS[0]=$3
+    printf 'worker\n' >"$2" || exit 92
+    printf '1\n' >"$3" || exit 92
+    printf '%s\0%s\0' "$2" "$3" >"$paths" || exit 92
+}
+# Observe the real wait, then refuse the group proof after collection.
+wait() {
+    [[ $# == 1 && $1 == "$child" ]] || exit 95
+    local status=0
+    builtin wait "$1" || status=$?
+    printf 'wait=%s\n' "$status" >&2
+    return "$status"
+}
+test_runner_group_is_quiescent() {
+    [[ $1 == "$child" && $2 == false ]] || exit 96
+    if [[ $prior == true ]]; then
+        printf 'confirmed\n' >&2
+        return 0
+    fi
+    printf 'unconfirmed\n' >&2
+    return 1
+}
+test_runner_read_completion() {
+    [[ $prior == true ]] || exit 93
+    prior=false
+    outcome=0
+    printf -v "$2" '%s' 1
+}
+test_runner_terminate_children() {
+    [[ ${slots[0]} == "$registered" && -s ${TEST_RUNNER_CHILD_COMPLETIONS[0]} ]] || exit 94
+    [[ ${TEST_RUNNER_CHILD_PIDS[0]} == "$child" ]] || exit 97
+    printf 'cleanup=%s/retained\n' "$1" >&2
+}
+test_runner_initialize
+trap test_runner_exit_cleanup EXIT
+# A conditional caller disables errexit throughout the schedule.
+observed=0
+"$2" || observed=$?
+printf 'returned=%s\n' "$observed" >&2
+exit "$observed"
+BASH_RETAINED
+            if [[ ${outcome} == prior ]]; then
+                trace=$'wait=23\nconfirmed\nwait=0\nunconfirmed\nreturned=23\ncleanup=TERM/retained\n'
+            else
+                printf -v trace 'wait=%s\nunconfirmed\nreturned=%s\ncleanup=TERM/retained\n' "${outcome}" "${expected}"
+            fi
+            trace+='Warning: preserving runner logs while child-group shutdown remains unconfirmed.'
+            assert_equals "${trace}" "${ASSERT_STDERR}" "${scheduler} preserves the original slot through EXIT"
+            if [[ ${outcome} != prior || ${scheduler} == run_repetitions ]]; then
+                assert_text_not_contains "${ASSERT_STDOUT}" 'event=complete' 'an unconfirmed group cannot complete'
+            else
+                [[ ${ASSERT_STDOUT} == *'event=complete '*' status=23'* &&
+                    ${ASSERT_STDOUT} != *'event=complete '*'event=complete '* ]] \
+                    || fail 'Only the confirmed failure can be reported complete.'
+            fi
+            mapfile -d '' -t retained <"${fixture}/${scheduler}-${outcome}"
+            assert_runner_receipt "${retained[0]}" worker 'EXIT lost the retained log.'
+            assert_runner_receipt "${retained[1]}" 1 'EXIT lost the retained completion record.'
+        done
+    done
+}
+
 test_recycled_child_identity_guard() {
     local runner_library="${SCRIPT_DIR}/lib/test-runner.sh"
     local sleep_path=''
@@ -5218,6 +5344,7 @@ main() {
     test_repeat_report_preserves_child_failure
     test_repeat_clock_preserves_child_failure
     test_ffmpeg_cancellation_group_registration
+    test_retained_scheduler_slots
     test_recycled_child_identity_guard
     test_delayed_child_identity_handshake
     test_child_identity_record_bytes
