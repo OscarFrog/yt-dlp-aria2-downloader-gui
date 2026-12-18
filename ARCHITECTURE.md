@@ -841,7 +841,10 @@ a final progress drain, distinguish an absent process directory from an
 uncertain lookup. A visible process still requires its own state check.
 The standalone monitor retries a failed absence reader on the next tick.
 A second failure ends monitoring with a technical error, without a final drain.
-The engine and standalone sentinel retry a failed polling pause with the
+During engine startup, both PGID and readiness polling retry a failed
+10 ms pause with isolated Python. Failure of both timers refuses registration
+and enters supervised shutdown. Neither timer can establish readiness.
+During shutdown, the engine and standalone sentinel retry a failed polling pause with the
 required Python interpreter in isolated mode. Neither timer can authorize
 retirement or replace the command result. If both are unavailable, the
 inventory continues without a guaranteed pause. Repeated double failures

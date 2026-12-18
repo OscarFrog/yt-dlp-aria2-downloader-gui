@@ -4694,6 +4694,9 @@ fallbacks, require the exact PID, start ticks and SID. Include a multiline
 wrapper for KILL. A failed SID
 split or a generation change on the final read must prevent escalation
 without changing the supervisor's status.
+Fail the 10 ms startup pause in both engine registration modes. Require
+two isolated timer recoveries before the fixture announces readiness.
+If both timers fail, reject even a marker written during the failed pause.
 After collecting the fixture command, fail the engine and sentinel polling
 pauses. Require the isolated timer fallback only after the late child vetoed
 retirement, with errexit active in the sentinel and the original status 23.

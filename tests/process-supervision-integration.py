@@ -8757,6 +8757,62 @@ exit "$DOWNLOAD_STATUS"
                         expected = {'trace', 'active'} if case == 'retry' else {'trace'}
                         self.assertEqual({entry.name for entry in work.iterdir()}, expected)
 
+    def test_engine_registration_pause_fallback(self):
+        """A failed startup timer must neither exhaust the polls nor grant readiness."""
+        source = self.root / 'engine-functions.sh'
+        source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
+        script = r'''
+source "$1"
+# Keep the liveness probe real without racing a second process. Substitute
+# only PGID discovery, since this shell cannot be its own direct child.
+DOWNLOAD_WORKER_PID=$BASHPID
+case $2 in
+    pgid) DOWNLOAD_PGID_FILE=marker ;;
+    ready) DOWNLOAD_READY_FILE=marker ;;
+esac
+recover_download_pgid() {
+    local observed=''
+    IFS= read -r observed <"$DOWNLOAD_PGID_FILE" && [[ $observed == "$DOWNLOAD_WORKER_PID" ]]
+}
+: >marker
+outcome=$3
+pauses=0
+sleep() {
+    [[ $# == 1 && $1 == 0.01 ]] || exit 91
+    printf 'sleep\n' || exit 92
+    ((pauses += 1))
+    ((pauses <= 2)) || exit 93
+    return 73
+}
+python3() {
+    [[ $# == 5 && $1 == -I && $2 == -S && $3 == -B && $4 == -c &&
+        $5 == 'import time; time.sleep(0.01)' ]] || exit 94
+    printf 'fallback\n' || exit 95
+    if [[ $outcome == refused ]]; then
+        # A spurious next poll would see a valid marker and wrongly succeed.
+        printf '%s\n' "$DOWNLOAD_WORKER_PID" >marker || exit 96
+        return 74
+    fi
+    command python3 "$@" || exit 97
+    # One successful pause alone is not evidence that the worker is ready.
+    if ((pauses == 2)); then
+        printf '%s\n' "$DOWNLOAD_WORKER_PID" >marker || exit 98
+    fi
+}
+if "wait_for_download_$2"; then result=0; else result=$?; fi
+printf 'result %s\n' "$result"
+'''
+        for kind in ('pgid', 'ready'):
+            for outcome, expected in (('retry', b'sleep\nfallback\n' * 2 + b'result 0\n'),
+                                      ('refused', b'sleep\nfallback\nresult 1\n')):
+                with self.subTest(kind=kind, outcome=outcome):
+                    work = self.root / f'{kind}-{outcome}'
+                    work.mkdir()
+                    result = subprocess.run(
+                        ['bash', '-c', script, 'bash', str(source), kind, outcome],
+                        cwd=work, capture_output=True, timeout=5)
+                    self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
     def engine_case(self, reuse):
         """Check cancellation and cleanup after the supervised producer exits."""
         self.child(slow=True)

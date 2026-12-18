@@ -1781,7 +1781,9 @@ wait_for_download_pgid() {
             && ! process_is_running "${DOWNLOAD_WORKER_PID}"; then
             return 1
         fi
-        sleep 0.01
+        # A predicate cannot rely on errexit. Do not spend all registration
+        # attempts in a tight loop if the primary timer fails.
+        sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
     done
 
     return 1
@@ -1806,7 +1808,7 @@ wait_for_download_ready() {
             && ! process_is_running "${DOWNLOAD_WORKER_PID}"; then
             return 1
         fi
-        sleep 0.01
+        sleep 0.01 || python3 -I -S -B -c "import time; time.sleep(0.01)" || return 1
     done
 
     return 1
