@@ -3775,8 +3775,15 @@ For track validation, interrupt the helper alone with HUP, INT and
 TERM in the source, remux, final and audio-only paths. Require the
 injection marker, child status, unchanged input, no publication and
 engine status 129, 130 or 143 respectively. A separate refusal at 23
-must still yield 65. The coordination test substitutes the supervisor
-and FFmpeg and exercises the actual engine consumers.
+must still yield 65. After a successful final probe and validation, inject
+the same four outcomes into local `share-media` alone. Check its source,
+identity and state arguments, preserve the three interruption statuses
+and require 73 with the read-access diagnostic for the ordinary refusal.
+Refuse the source identity separately and require 73 without a sharing
+call. In each final case, authenticate the private record and its parent,
+then verify that cleanup removes the temporary and no result appears.
+The coordination test substitutes the tools and supervisor, signals a real
+child and exercises the actual engine consumers.
 Exercise the FFprobe summary, duration and stream-tail paths with
 interruption statuses from the probe and both Python parsers. Confirm
 the exact probe and parser sequence, no fallback after interruption,

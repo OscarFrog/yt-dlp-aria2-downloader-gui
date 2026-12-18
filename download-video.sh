@@ -5465,12 +5465,18 @@ validate_and_publish_result() {
         MEDIA_RETAINED_PATHS=()
         MEDIA_RETAINED_IDENTITIES=()
         emit_machine_postprocess finished MediaPublication
-    elif [[ -z ${current_source_identity} ]] \
-        || ! python3 -I -B "${PRIVATE_ARIA2_HELPER}" share-media \
-            --source "${final_media_path}" --source-identity "${current_source_identity}" \
-            --state "${RESOURCE_STATE_FILE}"; then
-        error 'unable to confirm the final local media for read access.'
-        exit 73
+    else
+        local share_status=0
+        if [[ -n ${current_source_identity} ]]; then
+            python3 -I -B "${PRIVATE_ARIA2_HELPER}" share-media \
+                --source "${final_media_path}" --source-identity "${current_source_identity}" \
+                --state "${RESOURCE_STATE_FILE}" || share_status=$?
+            preserve_validation_interrupt "${share_status}"
+        fi
+        if [[ -z ${current_source_identity} ]] || ((share_status != 0)); then
+            error 'unable to confirm the final local media for read access.'
+            exit 73
+        fi
     fi
 
     RESOURCE_COMPLETED_PATH=${final_media_path}

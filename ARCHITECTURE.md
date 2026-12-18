@@ -768,6 +768,9 @@ the source, remux and final validators, and the audio-only check.
 The same status rule applies to supervised FFprobe for the summary,
 duration and stream tail, and to the summary and tail parsers. An
 interruption cannot become an unknown duration or a short stream.
+After validation the local `share-media` helper follows the same rule.
+Missing source identity prevents the call. Missing identity or an ordinary
+helper refusal yields 73. Neither path publishes a success receipt.
 An engine shutdown request takes precedence. A numeric status alone
 cannot identify the sender or prove which signal was delivered.
 

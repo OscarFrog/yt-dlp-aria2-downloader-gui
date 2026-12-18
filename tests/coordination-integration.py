@@ -1019,20 +1019,37 @@ done
             ), ''))
             self.assertEqual(sample.read_bytes(), b'media')
 
-    def test_arte_validation_preserves_child_only_interruptions(self):
+    def test_validation_and_local_sharing_preserve_child_only_interruptions(self):
         """A child can be the sole signal recipient while the engine is still running."""
         source = (PROJECT / 'download-video.sh').read_text(encoding='utf-8')
         self.assertTrue(source.endswith('main "$@"\n'))
         actor = source.removesuffix('main "$@"\n') + r'''
-stage=$1 target=$2 number=$3
+stage=$1 target=$2 number=$3 source_identity=$4
 PRIVATE_ARIA2_METADATA=$PWD
 PRIVATE_ARIA2_HELPER=publication
+RESOURCE_STATE_FILE=state
 PROCESS_SUPERVISOR=supervisor
 ARTE_MEDIA_HELPER=media
 MACHINE_PROGRESS=false MODE=video PATH_RECORD_FD_PATH=record
 trap 'exit 81' HUP INT TERM
 trap cleanup EXIT
 printf '%s\n' "$PWD/clip.mp4" >record
+if [[ $stage == final ]]; then
+    RESULT_FILE_PARENT=$PWD RESULT_FILE=$PWD/result
+    get_path_identity RESULT_FILE_PARENT_IDENTITY "$PWD" directory || exit 95
+    PATH_RECORD_TMP=$PWD/record
+    open_private_path_record "$PATH_RECORD_TMP" || exit 96
+fi
+if [[ $target == missing-identity ]]; then
+    exec 3>&1
+    stat() {
+        if [[ ${!#} == "$PWD/clip.mp4" ]]; then
+            printf 'identity refused\n' >&3
+            return 1
+        fi
+        command stat "$@"
+    }
+fi
 probe_duration_microseconds() { printf -v "$1" '%s' 1000000; }
 capture_media_probe() { PROBE_OUTPUT_FILE=audio-probe; }
 publish_hls_remux_result() { exit 82; }
@@ -1051,22 +1068,30 @@ run_supervised_command() {
 }
 python3() {
     local status=0
-    # This also rejects any attempt to share or publish the refused result.
-    [[ $1 == -I && $2 == -B && $3 == media ]] || exit 85
-    case $4 in
-        probe | validate)
+    [[ $1 == -I && $2 == -B ]] || exit 85
+    case $3:$4 in
+        media:probe | media:validate)
             if [[ $stage == remux && ${10} == "$PWD/arte-probe-source.json" ]]; then
                 return 0
             fi
             [[ ${10} == "$PWD/arte-probe-$stage.json" ]] || exit 86
+            if [[ $target == share-media || $target == missing-identity ]]; then
+                printf '%s ok\n' "$4"
+                return 0
+            fi
             if [[ $target == validate && $4 == probe ]]; then return 0; fi
             ;;
-        remux-arguments)
+        media:remux-arguments)
             [[ $stage == remux ]] || exit 87
             printf 'argc=1\0-map\0'
             return
             ;;
-        check-audio) [[ $5 == --probe && $6 == audio-probe ]] || exit 88 ;;
+        media:check-audio) [[ $5 == --probe && $6 == audio-probe ]] || exit 88 ;;
+        publication:share-media)
+            [[ $stage == final && $target == share-media && $# == 10 &&
+                $5 == --source && $6 == "$PWD/clip.mp4" && $7 == --source-identity &&
+                $8 == "$source_identity" && $9 == --state && ${10} == state ]] || exit 94
+            ;;
         *) exit 89 ;;
     esac
     [[ $4 == "$target" ]] || exit 90
@@ -1097,23 +1122,37 @@ esac
 exit 93
 '''
         actor_bytes = actor.encode('utf-8')
-        for stage in ('source', 'remux', 'final', 'audio'):
-            for target in (('check-audio',) if stage == 'audio' else ('probe', 'validate')):
-                for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, 0):
+        for stage, targets in (
+            ('source', ('probe', 'validate')),
+            ('remux', ('probe', 'validate')),
+            ('final', ('probe', 'validate', 'share-media', 'missing-identity')),
+            ('audio', ('check-audio',)),
+        ):
+            for target in targets:
+                outcomes = (0,) if target == 'missing-identity' else (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, 0)
+                for number in outcomes:
                     with self.subTest(stage=stage, target=target, number=number), tempfile.TemporaryDirectory() as work:
                         root = Path(work)
                         clip = root / 'clip.mp4'
                         clip.write_bytes(b'original')
+                        info = clip.stat()
                         result = subprocess.run(
-                            ['bash', '-s', '--', stage, target, str(int(number))],
+                            ['bash', '-s', '--', stage, target, str(int(number)), f'{info.st_dev}:{info.st_ino}'],
                             cwd=root, input=actor_bytes, capture_output=True, timeout=5,
                         )
                         child = 128 + number if number else 23
                         marker = f'inject {int(number)}\n{target} {child}\n'.encode('ascii')
+                        if target == 'share-media':
+                            marker = b'probe ok\nvalidate ok\n' + marker
+                        elif target == 'missing-identity':
+                            marker = b'identity refused\nprobe ok\nvalidate ok\n'
                         self.assertEqual(result.stdout, marker, result.stderr)
-                        self.assertEqual(result.returncode, child if number else 65, result.stderr)
+                        refusal = 73 if target in ('share-media', 'missing-identity') else 65
+                        self.assertEqual(result.returncode, child if number else refusal, result.stderr)
+                        if refusal == 73 and not number:
+                            self.assertIn(b'unable to confirm the final local media for read access', result.stderr)
                         self.assertEqual(clip.read_bytes(), b'original')
-                        retained = {'clip.mp4', 'record'}
+                        retained = {'clip.mp4'} if stage == 'final' else {'clip.mp4', 'record'}
                         if stage == 'remux':
                             retained.add('arte-remux-arguments')
                         self.assertEqual(set(os.listdir(root)), retained)
