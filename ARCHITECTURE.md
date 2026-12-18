@@ -843,8 +843,10 @@ cannot be authenticated and the process-table snapshot finds no live member,
 ESRCH from a signal-zero probe proves absence. A successful signal-zero probe
 can also describe an already stopped, unreaped zombie group. In that case the
 engine/GUI require two complete inventories with the same matching PGID/SID
-members and start identities, followed by zombie-state revalidation, before
-accepting quiescence. A live member, a changed inventory, permission/read/parse
+members and start identities, followed by membership and zombie-state
+revalidation. Both IDs must be complete, unpadded decimal fields (including
+the single value 0) before either can identify or exclude a member.
+A live member, a changed inventory, permission/read/parse
 errors or any other uncertainty preserves the state. This proves no live
 consumer remains, not that the application reaped every descendant. Before readiness
 adoption, the no-fork worker PID supplies the same observation-only candidate.

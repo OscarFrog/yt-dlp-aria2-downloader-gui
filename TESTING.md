@@ -2696,7 +2696,11 @@ The automated suite checks, among other things:
   byte. A dangling symlink does not establish removal;
 - positive zombie-only quiescence without requiring an external reaper: after
   lost leader authority, two complete matching PGID/SID inventories and final
-  PID/start/state revalidation are required; live members, changed inventories
+  PID/start/state and membership revalidation are required. Exercise both
+  embedded predicates with a controlled signal-zero probe. Confirm a stable
+  witness by group or session alone, then reject short rows, signed, padded
+  or separated IDs and a witness that changes membership at the last read.
+  Require each injected row to be consumed. Live members, changed inventories
   and read/parse/permission errors cannot authorize cleanup;
 - Zenity timeout and unexpected-error handling;
 - folder-chooser fallback behavior on Zenity 4;

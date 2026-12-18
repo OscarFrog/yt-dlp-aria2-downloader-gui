@@ -1443,6 +1443,18 @@ def process_quiescent(pid, start):
         previous = tasks
     return True
 
+
+def group_member(fields, number):
+    # Check both identities before matching either. A short row or an
+    # ambiguous foreign group cannot establish that cleanup is safe.
+    if len(fields) <= 19:
+        raise ValueError('incomplete process identity')
+    for identity in fields[2:4]:
+        if not identity.isdecimal() or (identity != '0' and identity.startswith('0')):
+            raise ValueError('invalid process group or session')
+    return str(number) in fields[2:4]
+
+
 number = int(sys.argv[1])
 try:
     os.kill(-number, 0)
@@ -1460,7 +1472,7 @@ try:
             fields = process_stat(path)
         except FileNotFoundError:
             continue
-        if int(fields[2]) == number or int(fields[3]) == number:
+        if group_member(fields, number):
             if not process_quiescent(path.parent.name, fields[19]):
                 sys.exit(1)
             zombies.append((path, fields[19]))
@@ -1475,7 +1487,7 @@ try:
             fields = process_stat(path)
         except FileNotFoundError:
             continue
-        if int(fields[2]) == number or int(fields[3]) == number:
+        if group_member(fields, number):
             if not process_quiescent(path.parent.name, fields[19]):
                 sys.exit(1)
             repeated.append((path, fields[19]))
@@ -1486,7 +1498,7 @@ try:
             fields = process_stat(path)
         except FileNotFoundError:
             continue
-        if fields[19] != start or not process_quiescent(path.parent.name, start):
+        if not group_member(fields, number) or fields[19] != start or not process_quiescent(path.parent.name, start):
             sys.exit(1)
 except (OSError, ValueError, IndexError):
     sys.exit(1)

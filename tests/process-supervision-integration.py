@@ -5782,6 +5782,63 @@ sys.exit(status)
         self.assertFalse((self.root / 'early-cleanup').exists())
         self.assertFalse(self.sample_consumers()['live'])
 
+    def check_group_census(self, code, filename):
+        # The signal-zero witness is a zombie. The observer is a separate
+        # visible row, so losing its identity must not prove group absence.
+        leader, observer_dir = Path('/proc/101'), Path('/proc/102')
+        good = 'Z 1 101 101' + ' 0' * 15 + ' 14'
+        foreign = 'R 0 0 0' + ' 0' * 15 + ' 15'
+        for stage, replacement in (
+                ('valid', ''), ('sid-only', '102 101'), ('pgid-only', '101 102'),
+                ('first', foreign.replace('R 0 0 0', 'R 0 -1 -1')),
+                ('second', foreign.replace('R 0 0 0', 'R 0 1_2 0')), ('second', 'R 0 0 0'),
+                ('member', good.replace('101 101', '101 +101')),
+                ('member', good.replace('101 101', '0101 101')),
+                ('last', good.replace('101 101', '101 ?')),
+                ('last', good.replace('101 101', '102 102'))):
+            with self.subTest(target=filename, stage=stage, row=replacement[:15]):
+                success = stage in ('valid', 'sid-only', 'pgid-only')
+                member = good.replace('101 101', replacement) if success and replacement else good
+                foreign_reads, injected, checked = [], [], []
+
+                def entries(directory):
+                    if directory == Path('/proc'):
+                        return [leader, observer_dir]
+                    self.assertEqual(directory, leader / 'task')
+                    return [directory / '101']
+
+                def read(path, **_kwargs):
+                    if path == observer_dir / 'stat':
+                        point = 'second' if foreign_reads else 'first'
+                        foreign_reads.append(point)
+                        row = foreign
+                    else:
+                        self.assertIn(path, (leader / 'stat', leader / 'task/101/stat'))
+                        point = 'last' if len(foreign_reads) == 2 else 'member'
+                        row = member
+                        if point == 'last':
+                            checked.append(path)
+                    if point == stage and not injected:
+                        injected.append(path)
+                        row = replacement
+                    return f'{path.parent.name} (fixture) {row}\n'
+
+                with (mock.patch.object(sys, 'argv', [filename, '101']),
+                      mock.patch.object(os, 'kill', return_value=None) as probe,
+                      mock.patch.object(os, 'getpid', return_value=102),
+                      mock.patch.object(Path, 'iterdir', entries),
+                      mock.patch.object(Path, 'read_text', read),
+                      self.assertRaises(SystemExit) as result):
+                    exec(compile(code, filename, 'exec'), {})
+                probe.assert_called_once_with(-101, 0)
+                if success:
+                    self.assertEqual(foreign_reads, ['first', 'second'])
+                    self.assertIn(leader / 'task/101/stat', checked)
+                else:
+                    self.assertEqual(injected, [(observer_dir if stage in ('first', 'second') else leader) / 'stat'])
+                self.assertIs(type(result.exception.code), int)
+                self.assertEqual(result.exception.code, 0 if success else 1)
+
     def test_group_quiescence_rejects_fork_after_enumeration(self):
         program = '''import os, sys
 report, trigger, release = map(int, sys.argv[1:])
@@ -5906,6 +5963,7 @@ os._exit(0)
             opening = "<<'" + marker + "'\n"
             self.assertEqual(source.count(opening), 1)
             code = source.split(opening, 1)[1].split('\n' + marker, 1)[0]
+            self.check_group_census(code, filename)
             guard = '    repeated = []\n'
             witnesses = '    for path, start in zombies:\n'
             self.assertEqual(code.count(guard), 1)
