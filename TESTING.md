@@ -1951,6 +1951,10 @@ preserves the fixture directory and remains a failure. Runner integration
 qualifies timeout, HUP/INT/TERM, signal registration and preservation using the
 actual engine supervision functions. Preservation is established before launch;
 a capture error during cleanup keeps both that state and the original failure.
+Exercise the descriptor error after TERM with a readable diagnostic stream
+and with the reader lost at either shutdown warning. Both warnings must be
+attempted. Preserve undelivered warnings as exception notes, keeping the
+original timeout, command and captured bytes intact.
 The fixture driver uses isolated Python
 so PYTHONOPTIMIZE cannot silently remove its no-overwrite assertions.
 Its isolation mutation must reach a unique, deliberately failing encoder

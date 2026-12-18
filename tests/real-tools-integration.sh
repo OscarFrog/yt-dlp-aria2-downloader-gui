@@ -716,7 +716,17 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
                 cancellation.verify_completed(process, stdout, stderr)
             preservation.unlink()
             return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
-    except BaseException:
+    except BaseException as first:
+        def shutdown_warning(message):
+            # Keep diagnostics on the original failure if stderr disappears.
+            if sys.stderr is not None:
+                try:
+                    print(message, file=sys.stderr)
+                    return
+                except (OSError, ValueError):
+                    pass
+            first.add_note(message)
+
         # Keep the first failure authoritative while the engine performs its
         # bounded cleanup. A repeated signal asks it to escalate its own groups.
         for number in managed:
@@ -734,10 +744,9 @@ def capture_engine(arguments, environment, *, timeout=60, grace=20, cancellation
                     except subprocess.TimeoutExpired:
                         pass
             except Exception:
-                print("Error: engine shutdown observation failed.", file=sys.stderr)
+                shutdown_warning("Error: engine shutdown observation failed.")
             if preservation.exists():
-                print("Error: engine shutdown remains unconfirmed; retaining its fixtures.",
-                      file=sys.stderr)
+                shutdown_warning("Error: engine shutdown remains unconfirmed; retaining its fixtures.")
         raise
     finally:
         for number, handler in previous.items():

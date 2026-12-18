@@ -2708,8 +2708,6 @@ while True:
     if result.returncode or not (root / "preserve-active-engine").exists():
         raise AssertionError("outer real-tool cleanup removed an unconfirmed engine's state")
 
-    shutdown_fault = OSError(24, "controlled capture failure during shutdown")
-
     class FailedCaptureProcess(UnresponsiveProcess):
         communications = 0
 
@@ -2719,22 +2717,44 @@ while True:
                 raise subprocess.TimeoutExpired(["inert"], timeout, output=b"fixture out", stderr=b"fixture err")
             raise shutdown_fault
 
-    root = base / "capture-error"
-    root.mkdir()
+    warnings = [
+        "Error: engine shutdown observation failed.",
+        "Error: engine shutdown remains unconfirmed; retaining its fixtures.",
+    ]
+
+    class CaptureDiagnostics:
+        def write(self, text):
+            if text.strip():
+                attempts.append(text.rstrip("\n"))
+                if len(attempts) > readable:
+                    raise BrokenPipeError("controlled loss of the diagnostic reader")
+            return len(text)
+
     controlled.Popen = FailedCaptureProcess
-    namespace = dict(signal=signal, subprocess=controlled, root=root, sys=sys, time=time)
-    exec(implementation, namespace)
-    try:
-        namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
-    except subprocess.TimeoutExpired as first:
-        if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
-            raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
-    else:
-        raise AssertionError("shutdown capture failure replaced the original timeout")
-    if shutdown_fault.__traceback__ is None:
-        raise AssertionError("shutdown capture did not raise the injected descriptor error")
-    if not (root / "preserve-active-engine").exists():
-        raise AssertionError("shutdown capture failure discarded the live engine's state")
+    for readable in (2, 0, 1):
+        root = base / f"capture-error-{readable}"
+        root.mkdir()
+        shutdown_fault = OSError(24, "controlled capture failure during shutdown")
+        attempts = []
+        delivered.clear()
+        streams = types.SimpleNamespace(stderr=CaptureDiagnostics())
+        namespace = dict(signal=signal, subprocess=controlled, root=root, sys=streams, time=time)
+        exec(implementation, namespace)
+        try:
+            namespace["capture_engine"](["inert"], os.environ.copy(), timeout=0, grace=0)
+        except subprocess.TimeoutExpired as first:
+            if (first.cmd, first.timeout, first.output, first.stderr) != (["inert"], 0, b"fixture out", b"fixture err"):
+                raise AssertionError("shutdown capture lost the original timeout or its captured output") from first
+            if getattr(first, "__notes__", []) != warnings[readable:]:
+                raise AssertionError("undelivered shutdown warnings were not retained") from first
+        else:
+            raise AssertionError("shutdown capture failure replaced the original timeout")
+        if shutdown_fault.__traceback__ is None or delivered != [signal.SIGTERM]:
+            raise AssertionError("shutdown capture did not raise the injected descriptor error after TERM")
+        if attempts != warnings:
+            raise AssertionError("shutdown capture skipped or changed a diagnostic")
+        if not (root / "preserve-active-engine").is_file():
+            raise AssertionError("shutdown capture failure discarded the live engine's state")
 
     started_without_preservation = []
 
