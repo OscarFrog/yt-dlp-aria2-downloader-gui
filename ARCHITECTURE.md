@@ -1675,6 +1675,13 @@ During the final drain, the error ends parsing without accepting the
 prefix as an unterminated event. A complete repeated event can restore
 the display after resynchronization. Result verification remains independent.
 
+The engine, GUI and monitor inspect the final receipt read status before
+using an unterminated path or any previous line. Only status 1 ends a
+regular-file read normally. A distinct failure vetoes remux, success and
+100% progress even if every byte was returned. Bash cannot distinguish a
+read failure reported as 1 from EOF. The separate byte count still detects
+short reads and discarded NUL bytes.
+
 In quiet mode, yt-dlp's postprocessor progress templates use stderr and are
 intentionally replaced by the closed diagnostic filter. Machine-progress
 invocations that already use `before_dl` printing also use yt-dlp's actual

@@ -1296,7 +1296,22 @@ report_progress_completion
                 'nul-in-path': (media[:-3] + b'\0' + media[-3:] + b'\n', False),
                 'last-nonempty': (b'unused\n' + media + b'\n\n', True),
                 'unterminated': (media, True),
+                'fault-after-lf': (media + b'\n', False),
+                'fault-with-path': (media, False),
             }
+            # Keep all bytes and replace only the terminal status of the
+            # actual receipt read. A size check alone cannot detect this.
+            failed_read = br'''
+read() {
+    local code=0
+    builtin read "$@" || code=$?
+    if [[ $code == 1 && /dev/stdin -ef "$PWD/receipt" ]]; then
+        printf 'receipt fault\n' >&2 || exit 84
+        return 74
+    fi
+    return "$code"
+}
+'''
             links = {root / 'safe': '.', root / 'alias': 'nested\nfolder'}
             for index, suffix in enumerate(('', '\n', '\r')):
                 link = root / f'reported-{index}.ts'
@@ -1314,6 +1329,8 @@ report_progress_completion
                         receipt.write_bytes(record)
                         options = ['-O', 'nocasematch'] if case in folded else []
                         guard = b'shopt -q nocasematch || exit 83\n' if case in folded else b''
+                        if case.startswith('fault-'):
+                            guard += failed_read
                         actor = source.removesuffix(b'main "$@"\n') + guard + action.encode()
                         for link, target in links.items():
                             self.assertEqual(os.readlink(link), target)
@@ -1321,6 +1338,8 @@ report_progress_completion
                                                 env=dict(os.environ, LC_ALL='C.UTF-8' if options else 'C'),
                                                 capture_output=True, timeout=5)
                         expected = (0, accepted[script], b'') if valid else refused[script]
+                        if case.startswith('fault-'):
+                            expected = (*expected[:2], b'receipt fault\n' + expected[2])
                         self.assertEqual((result.returncode, result.stdout, result.stderr), expected)
                         for link, target in links.items():
                             self.assertEqual(os.readlink(link), target)

@@ -3078,7 +3078,10 @@ The automated suite checks, among other things:
   Exercise the engine, GUI and monitor against distinct sibling directories
   differing only in case under `nocasematch`. Reject a NUL in an otherwise
   valid media path before remux, success or 100% progress. Preserve valid
-  Unicode, trailing empty records and an unterminated last path. Check both
+  Unicode, trailing empty records and an unterminated last path. Inject a
+  distinct terminal read error with and without a final LF after returning
+  all bytes. Require evidence of the fault and refusal by all three readers.
+  Check both
   the record bytes and the original media inodes and contents.
   No install or download is attempted;
 - `DiagnosticStatusTests.test_zenity_diagnostic_rechecks_ownership_after_question`

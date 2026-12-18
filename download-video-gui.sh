@@ -4013,7 +4013,12 @@ resolve_confirmed_final_path() {
     # a shortened record cannot silently name a different existing file.
     [[ -f ${RESULT_FILE} && -s ${RESULT_FILE} ]] || return 1
     record_size=$(LC_ALL=C stat -Lc '%s' -- "${RESULT_FILE}" 2>/dev/null) || return 1
-    while IFS= read -r result_path; do
+    # A loop's status loses the final read error, even with errexit.
+    while :; do
+        IFS= read -r result_path || {
+            (($? == 1)) || return 1
+            break
+        }
         bytes=$((bytes + ${#result_path} + 1))
         if [[ -n ${result_path} ]]; then
             candidate=${result_path}
