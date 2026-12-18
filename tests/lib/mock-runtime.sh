@@ -372,6 +372,45 @@ for label, prepare, previous, worker, dispatch, signal_status, operation, expect
     else:
         assert not called.exists() and not output.exists(), label
 
+# A child can be interrupted without a shutdown request on the engine.
+# Stop at the actual probe or parser boundary, before ordinary failures
+# become an empty duration, missing summary or unusable stream tail.
+interrupted_probe = r'''
+PRIVATE_ARIA2_METADATA=$1
+PROCESS_SUPERVISOR=supervisor
+stage=$2 fault=$3 rc=$4
+REQUESTED_EXIT_STATUS=$5
+exec 3>&1
+run_supervised_command() {
+    [[ $1 == python3 && $4 == supervisor && $9 == -- && ${10} == ffprobe && ${!#} == clip ]] || exit 81
+    printf 'probe\n' >&3
+    DOWNLOAD_STATUS=0
+    if [[ $fault == probe ]]; then DOWNLOAD_STATUS=$rc; fi
+}
+python3() {
+    [[ $1 == -I && $2 == -B && $3 == -c && $fault == parser ]] || exit 82
+    printf 'parser\n' >&3
+    return "$rc"
+}
+# Match final validation. Errexit could turn a plain return into a false pass.
+set +e
+case $stage in
+    summary) probe_media_summary value clip ;;
+    duration) probe_duration_microseconds value clip ;;
+    tail) validate_stream_tail_reaches_target clip a:0 0 5 ;;
+esac
+exit 83
+'''
+for stage in ('summary', 'duration', 'tail'):
+    for boundary in (('probe',) if stage == 'duration' else ('probe', 'parser')):
+        for status in (129, 130, 143):
+            result = run(interrupted_probe, stage, boundary, status, '')
+            trace = 'probe\n' if boundary == 'probe' else 'probe\nparser\n'
+            assert (result.stdout, result.returncode, result.stderr) == (trace, status, ''), (
+                stage, boundary, status, result)
+result = run(interrupted_probe, 'summary', 'probe', 143, 130)
+assert (result.stdout, result.returncode, result.stderr) == ('probe\n', 130, ''), result
+
 tail_probe = r'''
 PROBE_OUTPUT_FILE=$1/packets.json
 capture_media_probe() { return 0; }

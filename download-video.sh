@@ -2733,6 +2733,7 @@ capture_media_probe() {
     fi
     ((capture_status == 0)) || return "${capture_status}"
     if ((DOWNLOAD_STATUS != 0)); then
+        preserve_validation_interrupt "${DOWNLOAD_STATUS}"
         return "${DOWNLOAD_STATUS}"
     fi
     return 0
@@ -2832,7 +2833,10 @@ print(
     start_microseconds,
     duration_microseconds,
 )
-' 2>/dev/null <"${PROBE_OUTPUT_FILE}") || return 1
+' 2>/dev/null <"${PROBE_OUTPUT_FILE}") || {
+        preserve_validation_interrupt "$?"
+        return 1
+    }
     printf -v "${summary_variable}" '%s' "${summary_value}"
 }
 
@@ -2955,6 +2959,7 @@ for packet in packets:
 # A failed input redirection or interpreter error can also return 1.
 raise SystemExit(3)
 ' "${target_seconds}" 2>/dev/null <"${PROBE_OUTPUT_FILE}" || parser_status=$?
+    preserve_validation_interrupt "${parser_status}"
     case ${parser_status} in
         0) return 0 ;;
         3) return 1 ;;

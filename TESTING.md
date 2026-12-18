@@ -3720,6 +3720,10 @@ injection marker, child status, unchanged input, no publication and
 engine status 129, 130 or 143 respectively. A separate refusal at 23
 must still yield 65. The coordination test substitutes the supervisor
 and FFmpeg and exercises the actual engine consumers.
+Exercise the FFprobe summary, duration and stream-tail paths with
+interruption statuses from the probe and both Python parsers. Confirm
+the exact probe and parser sequence, no fallback after interruption,
+and priority of the engine's own INT request over a child status of 143.
 At the Bash boundary, exercise a read that assigns values but returns failure.
 Reject missing fields, another record and out-of-range or malformed times.
 Preserve explicit unknown times and bounded signed starts and nonnegative durations.

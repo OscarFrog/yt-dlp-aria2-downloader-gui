@@ -752,6 +752,9 @@ When a track validation helper alone returns 129, 130 or 143, the
 engine preserves that interruption status before translating other
 failures to a media refusal. This applies to the supervised track probe,
 the source, remux and final validators, and the audio-only check.
+The same status rule applies to supervised FFprobe for the summary,
+duration and stream tail, and to the summary and tail parsers. An
+interruption cannot become an unknown duration or a short stream.
 An engine shutdown request takes precedence. A numeric status alone
 cannot identify the sender or prove which signal was delivered.
 
