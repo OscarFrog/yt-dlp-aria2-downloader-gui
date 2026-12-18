@@ -5428,6 +5428,11 @@ validate_and_publish_result() {
         fi
         exit 65
     fi
+    if [[ -z ${MEDIA_WORKSPACE} ]]; then
+        # Extraction can change the extension. Veto a later resume of this
+        # validated local name even if sharing fails before the result receipt.
+        RESOURCE_COMPLETED_PATH=${final_media_path}
+    fi
     emit_machine_postprocess finished MediaValidation
 
     if [[ -n ${MEDIA_WORKSPACE} ]]; then
@@ -5465,6 +5470,7 @@ validate_and_publish_result() {
         MEDIA_RETAINED_PATHS=()
         MEDIA_RETAINED_IDENTITIES=()
         emit_machine_postprocess finished MediaPublication
+        RESOURCE_COMPLETED_PATH=${final_media_path}
     else
         local share_status=0
         if [[ -n ${current_source_identity} ]]; then
@@ -5479,7 +5485,6 @@ validate_and_publish_result() {
         fi
     fi
 
-    RESOURCE_COMPLETED_PATH=${final_media_path}
     if [[ -n ${RESULT_FILE} ]]; then
         # Reauthenticate both endpoints immediately before publication. The
         # hard link is sourced from the open descriptor so a pathname swap

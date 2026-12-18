@@ -63,6 +63,18 @@ def write(descriptor, data):
         raise OSError(errno.ENOSPC, 'fixture private-root probe is full')
     return real_write(descriptor, data)
 m.os.write = write
+if os.environ.get('COORDINATION_SHARE_TERM') in ('present', 'moved') and sys.argv[1:2] == ['share-media']:
+    import signal
+    def interrupt_share(fd, mode):
+        source = root / 'output' / (os.environ['COORDINATION_SHARE_TERM'] + '.opus')
+        if not os.path.samestat(os.fstat(fd), source.stat()) or mode & 0o444 != 0o444:
+            raise AssertionError('unexpected sharing target')
+        if os.environ['COORDINATION_SHARE_TERM'] == 'moved':
+            source.rename(root / 'held')
+        print('INJECTED_SHARE_TERM', file=sys.stderr, flush=True)
+        signal.raise_signal(signal.SIGTERM)
+        raise AssertionError('sharing continued after TERM')
+    m.os.fchmod = interrupt_share
 if os.environ.get('COORDINATION_COMMIT_SIGNAL') and sys.argv[1:2] == ['commit']:
     import signal
     real_publish = m.publish_without_overwrite
@@ -4397,6 +4409,60 @@ read() {
         self.assertIn('final media destination already exists', rejected['diagnostic'].read_text())
         self.assertEqual({path: path.read_bytes() for path in records}, before)
         self.assertEqual(partial.read_bytes(), b'completed synthetic resource')
+
+    def test_interrupted_sharing_cannot_readmit_converted_audio(self):
+        """Extraction may change the reserved extension before the final access check."""
+        actor = ACTOR.replace('MODE=video', 'MODE=audio').replace("'ext': 'mp4'", "'ext': 'webm'")
+        actor = actor.replace("RESULT_FILE=''", 'RESULT_FILE=$COORDINATION_FIXTURE/result')
+        (self.root / 'actor.sh').write_text(actor + r'''
+converted="$OUTPUT_DIR/${COORDINATION_NAME%.webm}.opus"
+printf '%s\n' "$converted" >"$PATH_RECORD_FD_PATH"
+validate_final_media_file() {
+    [[ $1 == "$converted" && $2 == audio && -s $1 ]]
+}
+validate_and_publish_result
+''')
+        receipt = self.root / 'result'
+        for scenario in ('present', 'moved', 'normal'):
+            with self.subTest(scenario=scenario):
+                self.env['COORDINATION_SHARE_TERM'] = scenario
+                name = scenario + '.webm'
+                owner = self.admitted(self.launch(name))
+                self.assertEqual(owner['state']['final_name'], name)
+                self.assertTrue(owner['state']['binding'])
+                audio = self.output / (scenario + '.opus')
+                audio.write_bytes(b'converted audio')
+                audio.chmod(0o600)
+                interrupted = scenario != 'normal'
+                self.finish(owner, 143 if interrupted else 0, release=True)
+                diagnostic = owner['diagnostic'].read_text()
+                self.assertEqual(diagnostic.count('INJECTED_SHARE_TERM'), int(interrupted))
+                if interrupted:
+                    self.assertFalse(os.path.lexists(receipt))
+                else:
+                    self.assertEqual(receipt.read_bytes(), os.fsencode(audio) + b'\n')
+                    self.assertEqual(stat.S_IMODE(audio.stat().st_mode), 0o644)
+                    receipt.rename(self.root / 'confirmed')
+                records = self.checkpoints(owner['state']['family'])
+                self.assertEqual(len(records), 2)
+                if scenario == 'moved':
+                    self.assertIn('completed media disappeared', diagnostic)
+                    self.assertIn('checkpoint failed', diagnostic)
+                    self.assertFalse(audio.exists())
+                    (self.root / 'held').rename(audio)
+                else:
+                    self.assertNotIn('checkpoint failed', diagnostic)
+                before = {path: path.read_bytes() for path in records}
+                repeated = self.launch(name)
+                self.finish(repeated, 1)
+                self.assertIn('final media destination already exists', repeated['diagnostic'].read_text())
+                self.assertEqual({path: path.read_bytes() for path in records}, before)
+                for row in records.values():
+                    self.assertIs(row['active'], False)
+                    self.assertEqual(row['completed'], audio.name)
+                    if scenario == 'moved':
+                        self.assertIsNone(row['binding'])
+                self.assertEqual(audio.read_bytes(), b'converted audio')
 
     def test_term_between_activations_only_checkpoints_its_own_commits(self):
         interrupted = self.launch(barrier=True)

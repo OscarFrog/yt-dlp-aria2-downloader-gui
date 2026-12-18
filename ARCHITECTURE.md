@@ -771,6 +771,14 @@ interruption cannot become an unknown duration or a short stream.
 After validation the local `share-media` helper follows the same rule.
 Missing source identity prevents the call. Missing identity or an ordinary
 helper refusal yields 73. Neither path publishes a success receipt.
+Local validation registers the actual final name for the checkpoint before
+sharing. Audio extraction can change the extension, so the reserved name
+alone cannot prevent a completed file from being resumed. If the validated
+name disappears from the local inventory, cleanup reports the failure and
+attempts to retire its own active records with no resume binding. The name
+still vetoes admission if it returns before the next admission. A new
+transaction replaces that history. A network workspace records the destination
+only after publication and receipt verification.
 An engine shutdown request takes precedence. A numeric status alone
 cannot identify the sender or prove which signal was delivered.
 

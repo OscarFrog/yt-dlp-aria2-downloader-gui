@@ -3784,6 +3784,17 @@ call. In each final case, authenticate the private record and its parent,
 then verify that cleanup removes the temporary and no result appears.
 The coordination test substitutes the tools and supervisor, signals a real
 child and exercises the actual engine consumers.
+For converted local audio, reserve a WebM name and supply an Opus result.
+Use both registries and the real result-file setup. Substitute the media
+validation and interrupt only the sharing helper at the read-mode change,
+once with the file present and once after moving it away. Require the
+injection, status 143, no receipt and two passive records naming the Opus
+file. In the moved case, require the checkpoint warning and absent resume
+binding, then restore the file before retrying. An uninterrupted control
+must publish the exact path and grant read access. All three retries must
+refuse the completed name before admission without changing either record
+or the media bytes.
+
 Exercise the FFprobe summary, duration and stream-tail paths with
 interruption statuses from the probe and both Python parsers. Confirm
 the exact probe and parser sequence, no fallback after interruption,

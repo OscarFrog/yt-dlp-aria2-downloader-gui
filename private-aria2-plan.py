@@ -1265,6 +1265,12 @@ def progress_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def in_resource_family(name: str, family: str) -> bool:
+    """Match a basename against the reserved, already normalized family."""
+    alias = normalized_resource_name(name)
+    return alias == family or alias.startswith(family + '.')
+
+
 def resource_snapshot(state: dict) -> dict:
     final = Path(state['final'])
     expected = tuple(state['identity'])
@@ -1276,8 +1282,7 @@ def resource_snapshot(state: dict) -> dict:
         if (opened.st_dev, opened.st_ino) != expected:
             raise PlanError('resource destination identity changed')
         for name in os.listdir(descriptor):
-            normalized = normalized_resource_name(name)
-            if normalized != state['family'] and not normalized.startswith(state['family'] + '.'):
+            if not in_resource_family(name, state['family']):
                 continue
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
@@ -1348,8 +1353,7 @@ def checked_resource_location(state: object) -> dict:
     if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name:
         raise PlanError('invalid resource final basename')
     reject_controls(name, 'resource final basename', reject_whitespace=False)
-    final_alias = normalized_resource_name(name)
-    if final_alias != family and not final_alias.startswith(family + '.'):
+    if not in_resource_family(name, family):
         raise PlanError('final basename is outside the resource family')
     return state
 
@@ -1478,11 +1482,18 @@ def checkpoint_resources(
             raise PlanError('destination incarnation could not be revalidated; preserving its checkpoint')
         snapshot = resource_snapshot(state)
         completed = getattr(args, 'completed_path', '')
+        binding = state['binding']
         if completed:
             completed = resolve_destination(completed, Path(state['final']), 'completed media').name
             if completed not in snapshot:
-                raise PlanError('completed media escaped its reserved family')
-        checkpoint = {'version': 2, 'binding': state['binding'], 'owned': snapshot, 'completed': completed,
+                if (args.action != 'save' or state['output'] != state['final']
+                        or not in_resource_family(completed, state['family'])):
+                    raise PlanError('completed media escaped its reserved family')
+                # The local file vanished after validation. Retire our active
+                # nonce with a name veto only, never positive resume evidence.
+                binding = None
+                failure = PlanError('completed media disappeared before checkpoint')
+        checkpoint = {'version': 2, 'binding': binding, 'owned': snapshot, 'completed': completed,
                       'incarnation': state.get('incarnation'),
                       'transaction': state['transaction'],
                       'identity': state['identity'], 'family': state['family'], 'active': False}
