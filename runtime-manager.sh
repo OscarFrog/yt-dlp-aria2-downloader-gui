@@ -127,6 +127,9 @@ remove_runtime_temporary() {
     local removal_status=0
 
     [[ -n ${path} ]] || return 0
+    # Keep EXIT from retrying a failed shutdown or removal while the slot
+    # still names the temporary. Retire the descriptor and registration first.
+    RUNTIME_TEMP_REGISTRATION_ACTIVE=true
     if [[ -e ${path} || -L ${path} ]]; then
         current_identity=$(LC_ALL=C stat -c '%d:%i' -- "${path}" 2>/dev/null) || current_identity=''
         if [[ -L ${path} ||
@@ -163,6 +166,7 @@ remove_runtime_temporary() {
         'RUNTIME_TEMP_IDENTITIES['"${slot}"']' \
         'RUNTIME_TEMP_FDS['"${slot}"']' \
         'RUNTIME_TEMP_KINDS['"${slot}"']'
+    finish_runtime_temp_registration
     return "${removal_status}"
 }
 
@@ -175,6 +179,9 @@ cleanup_runtime_manager() {
     # A late request must not interrupt temporary retirement or lock release.
     trap '' HUP INT TERM
     trap - EXIT
+    # The saved status already includes any requested shutdown. Do not replay
+    # it between slots and skip the remaining cleanup or lock release.
+    local RUNTIME_REQUESTED_EXIT_STATUS=''
     remove_runtime_temporary staged || true
     remove_runtime_temporary gpg || true
     remove_runtime_temporary work || true

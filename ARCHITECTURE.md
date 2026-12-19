@@ -2014,6 +2014,10 @@ helper does not finish while its private-session consumers are alive. EXIT
 cleanup is guarded by the original manager's BASHPID, so a command substitution
 or probe subshell cannot remove its bootstrap files or release its lock.
 The owning manager removes authenticated temporaries before releasing the lock.
+Once retirement starts, it defers HUP, INT and TERM through the removal
+decision, descriptor close and deregistration. EXIT processes only remaining
+slots, so a signal during a failed agent shutdown cannot trigger a second
+attempt that discards the preserved home or hides the warning.
 After a staged binary is renamed, the manager must confirm removal of the
 staging name and close its descriptor before activating the version. Failure
 leaves the verified copy on disk without switching the active link.

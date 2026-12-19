@@ -370,7 +370,7 @@ inject_runtime_signal() {
         kill -s "${requested_signal}" -- "${BASHPID}"
     fi
 }
-if [[ ${phase} != foreground ]]; then
+if [[ ${phase} != foreground && ${phase} != retirement ]]; then
     set -T
     trap inject_runtime_signal DEBUG
 fi
@@ -406,17 +406,27 @@ try:
         cases.extend((component,slot,'creation',name) for name in ('HUP','INT','TERM'))
         cases.extend((component,slot,phase,'TERM') for phase in ('repeat','replacement'))
     cases.extend((component,'work','foreground',name) for component in ('yt-dlp','deno') for name in ('HUP','INT','TERM'))
+    cases.extend(('yt-dlp','gpg','retirement',name) for name in ('HUP','INT','TERM'))
     for number,(component,slot,phase,name) in enumerate(cases):
         case = root/f'{number}-{component}-{slot}-{phase}-{name}'
         case.mkdir(mode=0o700)
+        identity = None
         bin_dir=case/'bin';bin_dir.mkdir(mode=0o700)
         gpgconf=bin_dir/'gpgconf'
         gpgconf.write_text(r'''#!/usr/bin/env bash
 printf 'gpg-start\n' >>"${MOCK_SIGNAL_CASE}/events"
+if [[ -f ${MOCK_SIGNAL_CASE}/interrupt-shutdown && ! -f ${MOCK_SIGNAL_CASE}/ack ]]; then
+    : >"${MOCK_SIGNAL_CASE}/ready"
+    while [[ ! -f ${MOCK_SIGNAL_CASE}/ack ]]; do sleep 0.01; done
+    printf 'gpg-failed\n' >>"${MOCK_SIGNAL_CASE}/events"
+    exit 37
+fi
 sleep 0.15
 printf 'gpg-done\n' >>"${MOCK_SIGNAL_CASE}/events"
 ''')
         gpgconf.chmod(0o755)
+        if phase == 'retirement':
+            (case/'interrupt-shutdown').touch()
         (case/'writer.sh').write_text(r'''#!/usr/bin/env bash
 trap '' HUP INT TERM
 printf 'ready\n' >"${1}/ready"
@@ -428,14 +438,21 @@ exit 7
         env=dict(os.environ,PATH=str(bin_dir)+os.pathsep+os.environ['PATH'],MOCK_SIGNAL_CASE=str(case))
         process=subprocess.Popen(['bash',str(harness),str(source),str(case),name,slot,phase,component,str(runtime_manager.parent)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
         try:
-            if phase == 'foreground':
+            if phase in ('foreground', 'retirement'):
                 deadline=time.monotonic()+3
                 while not (case/'ready').exists():
                     assert process.poll() is None, (component,slot,phase,name,'exited before readiness')
                     assert time.monotonic()<deadline, 'foreground readiness timeout'
                     time.sleep(.005)
                 assert not lock_is_available(case/'runtime/update.lock'), 'runtime lock not held before signal'
-                os.kill(process.pid,getattr(signal,'SIG'+name))
+                if phase == 'retirement':
+                    work, home = map(Path, (case/'paths').read_text().splitlines()[:2])
+                    assert work.is_dir() and home.is_dir() and not home.is_symlink()
+                    identity = home.lstat()
+                process.send_signal(getattr(signal,'SIG'+name))
+                if phase == 'retirement':
+                    (case/'ack').touch()
+            if phase == 'foreground':
                 time.sleep(.05)
                 assert not lock_is_available(case/'runtime/update.lock'), 'runtime lock released while child was writing'
                 if component == 'yt-dlp':
@@ -449,6 +466,14 @@ exit 7
             assert process.returncode==expected, (component,slot,phase,name,process.returncode,stdout,stderr)
             assert lock_is_available(case/'runtime/update.lock'), 'runtime lock was not released after cleanup'
             paths=[Path(line) for line in (case/'paths').read_text().splitlines() if line]
+            if phase == 'retirement':
+                # A second shutdown would succeed and hide the original refusal.
+                events = (case/'events').read_text().splitlines()
+                assert events == ['gpg-start', 'gpg-failed'], events
+                assert 'preserving the temporary GnuPG home because agent shutdown failed' in stderr
+                assert not stdout and paths == [work, home]
+                assert not home.is_symlink() and os.path.samestat(identity, home.stat())
+                paths = [work]
             replacement=Path((case/'replacement').read_text().strip()) if phase=='replacement' else None
             for path in paths:
                 if path==replacement:
@@ -470,7 +495,20 @@ exit 7
                 for line in (case/'paths').read_text().splitlines():
                     if line.startswith('/tmp/.yt-dlp-gpg.'):
                         path=Path(line)
-                        if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
+                        if phase == 'retirement':
+                            # The mock agent leaves an empty home. Never sweep a replacement.
+                            primary = sys.exception()
+                            try:
+                                if identity is not None and os.path.samestat(identity, path.lstat()):
+                                    path.rmdir()
+                            except FileNotFoundError:
+                                pass
+                            except OSError as exc:
+                                if primary is None:
+                                    raise
+                                primary.add_note(f'GnuPG fixture cleanup failed: {exc}')
+                        elif path.is_dir() and not path.is_symlink():
+                            shutil.rmtree(path)
     partial_case = root/'partial-install'
     partial_case.mkdir(mode=0o700)
     occupied = partial_case/'.occupied.new'

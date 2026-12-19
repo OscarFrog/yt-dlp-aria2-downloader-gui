@@ -3445,6 +3445,10 @@ The automated suite checks, among other things:
   windows, preservation of the first signal status and replaced inodes, partial
   install recovery, and lock retention until foreground writes and GnuPG cleanup
   finish; SIGKILL and probe-capture residue collection are outside this guarantee.
+  Deliver each signal while the agent shutdown command holds its response.
+  Release it with a failure and require exactly one attempt, the preservation
+  warning, the original home inode, work directory removal, lock release and
+  the signal status. A second attempt would succeed and must fail the test.
   At the staging boundary, require status 73 without invoking install for
   an existing file, directory or dangling link. Verify identities and contents
   after EXIT and exercise both a partial and a successful install on fresh names.
