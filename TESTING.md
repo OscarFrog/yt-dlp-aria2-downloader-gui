@@ -3566,6 +3566,9 @@ A failed channel open must report the specific error before any dialog
 child is registered, even if stderr is a pipe without readers.
 For a stalled analysis dialog, require the specific
 error, retain the dialog PID through EXIT and avoid a replacement window.
+Fail each polling pause independently with a live child. Check the channel
+state at injection and its closure before shutdown, the technical status
+and the fixed diagnostic when shutdown remains unconfirmed.
 The fixture reaps its own child and checks the raw wait status.
 Exercise the stalled dialog with both known and unavailable identity.
 While a registered PID still responds to a liveness probe, failed stat

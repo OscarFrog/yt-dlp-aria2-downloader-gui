@@ -3372,6 +3372,7 @@ fail_arte_analysis_dialog() {
 wait_for_arte_catalogue() {
     local attempt status=0
     local catalogue_ready=false
+    local pause_failed=false
 
     begin_signal_registration
     # Keep both ends open across fork. Even a ready catalogue can finish
@@ -3409,17 +3410,28 @@ wait_for_arte_catalogue() {
         if ! worker_pid_is_current false; then
             break
         fi
-        sleep 0.2
+        if ! sleep 0.2; then
+            pause_failed=true
+            break
+        fi
     done
     exec {PROGRESS_CHANNEL_FD}>&-
     PROGRESS_CHANNEL_FD=''
     # Only Zenity is registered until selection finishes. Its main thread can
     # exit while a sibling still holds the progress channel.
     for ((attempt = 0; attempt < 20; attempt++)); do
+        [[ ${pause_failed} == false ]] || break
         # shellcheck disable=SC2310 # Probe liveness without granting signal authority.
         gui_children_are_running || break
-        sleep 0.1
+        if ! sleep 0.1; then
+            pause_failed=true
+            break
+        fi
     done
+    # A timer failure supplies no dialog status or permission to reuse its PID.
+    if [[ ${pause_failed} == true ]]; then
+        fail_arte_analysis_dialog 'Unable to wait for the track analysis dialog.'
+    fi
     # shellcheck disable=SC2310 # A nonresponsive dialog is a bounded failure.
     if gui_children_are_running; then
         fail_arte_analysis_dialog 'The track analysis dialog did not close.'

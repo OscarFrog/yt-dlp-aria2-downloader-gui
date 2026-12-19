@@ -2499,7 +2499,18 @@ PROGRESS_DIALOG_ERROR_FILE=/dev/null
 ARTE_CATALOG_FILE="$1"
 # A positive liveness probe does not always grant signal authority.
 identity="$3"
-gui_child_is_running() { [[ $1 == "$!" && $identity == known ]]; }
+if [[ $identity == pause-open ]]; then ARTE_CATALOG_FILE="$4.pending"; fi
+writer_path=''
+gui_child_is_running() {
+    [[ $1 == "$!" && $PROGRESS_CHANNEL_FD =~ ^[0-9]+$ ]] || exit 86
+    writer_path=/proc/$BASHPID/fd/$PROGRESS_CHANNEL_FD
+    [[ $writer_path -ef $PROGRESS_PIPE ]] || exit 87
+    [[ $identity != unknown && $identity != denied ]]
+}
+require_writer_closed() {
+    [[ -n $writer_path && -z $PROGRESS_CHANNEL_FD && ! -e $writer_path && ! -L $writer_path ]] || exit 85
+}
+worker_pid_is_current() { [[ $# == 1 && $1 == false && $identity == pause-open ]] || exit 82; }
 probes=0
 kill() {
     [[ $# == 3 && $1 == -0 && $2 == -- && $3 == "$!" && $ZENITY_PID == "$!" &&
@@ -2511,9 +2522,22 @@ kill() {
 }
 wait() { exit 92; }
 pauses=0
-sleep() { [[ $# == 1 && $1 == 0.1 ]] || exit 93; ((pauses += 1)); }
+sleep() {
+    [[ $# == 1 ]] || exit 93
+    ((pauses += 1))
+    if [[ $identity == pause-open || $identity == pause-closed ]]; then
+        [[ $identity == pause-open && $1 == 0.2 && -n $PROGRESS_CHANNEL_FD ||
+           $identity == pause-closed && $1 == 0.1 && -z $PROGRESS_CHANNEL_FD ]] || exit 83
+        if [[ $identity == pause-closed ]]; then require_writer_closed; fi
+        builtin kill -0 -- "$ZENITY_PID" || exit 84
+        printf 'pause %s failed\n' "$1"
+        return 37
+    fi
+    [[ $1 == 0.1 ]] || exit 93
+}
 stop_gui_children() {
     [[ ${ZENITY_PID} == "$!" ]] || exit 81
+    require_writer_closed
     printf 'refused %s %s\n' "$pauses" "$probes"
     return 1
 }
@@ -2539,6 +2563,8 @@ wait_for_arte_catalogue
         ('/dev/null', 'known', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'unknown', 0, 'The track analysis dialog did not close.'),
         ('/dev/null', 'denied', 0, 'The track analysis dialog did not close.'),
+        ('/dev/null', 'pause-open', 0, 'Unable to wait for the track analysis dialog.'),
+        ('/dev/null', 'pause-closed', 0, 'Unable to wait for the track analysis dialog.'),
         (str(root / 'absent' / 'fifo'), 'known', None, 'Unable to open the track analysis progress channel.'),
     ):
         result = subprocess.run(['bash', '-c', refusal, 'bash', str(functions), channel, identity, str(gate)],
@@ -2556,7 +2582,9 @@ wait_for_arte_catalogue
             if broken.returncode != 1 or broken.stdout != expected:
                 raise AssertionError(f'analysis channel error lost: {broken.returncode} {broken.stdout!r}')
             continue
-        expected = f'refused 20 21\nretained {child_status}\n'.encode('ascii')
+        trace = {'pause-open': 'pause 0.2 failed\nrefused 1 0',
+                 'pause-closed': 'pause 0.1 failed\nrefused 1 1'}.get(identity, 'refused 20 21')
+        expected = f'{trace}\nretained {child_status}\n'.encode('ascii')
         if (result.returncode != 1 or result.stdout != expected
                 or len(result.stderr.splitlines()) != 1
                 or result.stderr.splitlines().count(f'Error: {reason}'.encode('ascii')) != 1):
