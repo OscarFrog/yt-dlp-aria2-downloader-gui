@@ -5414,6 +5414,25 @@ ordinary observer settings. The
 consumer's ready marker establishes its own progress. Helpers and descendants
 can still exit or change parent while procfs is sampled.
 
+For the GUI and CLI engine-wrapper cases, park the producer on a private
+FIFO instead of spawning polling children. Park the engine at its first
+ordinary worker delay on a second FIFO. Observe consumer readiness and the
+engine barrier before sampling. The controller releases the authenticated
+producer with `R`, confirms its exit by pidfd and checks its reply before
+releasing the engine. Keep the actual engine delays, lock checks, TERM,
+last resource access and final status. The timed FFprobe cases retain their
+file handshake and sample after producer exit.
+
+Record the consumer generation for possible adoption before the required
+registration. This never authorizes a signal. If admission or the first
+sample fails, send `C` on each pending gate and let the owner shut down
+its subtree. Inject both refusals in both modes. Only the sample refusal
+emits the public sample diagnostic. Withhold a cleanup receipt separately.
+Require both release bytes, the original exception, terminal pidfds before
+independent rescue and collected children afterwards. A later HLS case
+still requires an idle controller. A missing reply, failed shutdown or
+secondary teardown error cannot make a refused observation successful.
+
 In the GUI timeout subgroup case, two private FIFOs keep the worker and
 its owner from spawning polling children during the first sample. The
 worker publishes the timeout identity and opens its gate before notifying

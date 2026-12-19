@@ -1731,10 +1731,24 @@ class ObservationFailureTests(unittest.TestCase):
                         os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
     def test_timeout_subgroup_refusal_keeps_owner_until_shutdown(self):
-        for finish_error in (None, 'withheld-ack', OSError(errno.EIO, 'private test detail'),
-                             subprocess.TimeoutExpired('private test command', 10)):
+        self.check_refused_owner('test_gui_stops_timeout_subgroup_after_leader_exit', engine=False,
+                                 faults=(None, 'withheld-ack', OSError(errno.EIO, 'private test detail'),
+                                         subprocess.TimeoutExpired('private test command', 10)))
+
+    def test_engine_observation_refusal_keeps_owner_until_shutdown(self):
+        for mode in ('gui', 'cli'):
+            for operation in ('REGISTER', 'SAMPLE'):
+                with self.subTest(mode=mode, operation=operation):
+                    faults = (None,) if operation == 'REGISTER' else (None, 'withheld-ack')
+                    self.check_refused_owner(f'test_engine_{mode}_wrapper_exit_retains_resource_and_lock',
+                                             engine=True, faults=faults, operation=operation)
+
+    def check_refused_owner(self, method, *, engine, faults, operation='SAMPLE'):
+        """A refused admission or sample must survive shutdown and independent collection."""
+        admission = operation == 'REGISTER'
+        ack = 'engine-released' if engine else 'ack'
+        for finish_error in faults:
             with self.subTest(finish_error=type(finish_error).__name__), ExitStack() as handles:
-                method = 'test_gui_stops_timeout_subgroup_after_leader_exit'
                 case = ProcessTests(method)
                 case.setUp()
                 # Direct invocation bypasses unittest's pidfd and gate cleanup.
@@ -1746,17 +1760,31 @@ class ObservationFailureTests(unittest.TestCase):
                 handles.callback(os.close, root_fd)
                 public = dict(schema=3, complete=True, errno=errno.EIO, operation='stat_group',
                               phase='attribution', source='descendant')
-                first = observer.ObservationError(errno.EIO, dict(public, pid=0, tid=0, start=0, task_start=0))
+                first = (observer.ObservationError(errno.EIO, origin='transport') if admission else
+                         observer.ObservationError(errno.EIO, dict(public, pid=0, tid=0, start=0, task_start=0)))
                 request = observer._Connection.request
                 descriptors = []
 
-                def reject_sample(connection, command):
-                    if command == 'SAMPLE' and not descriptors:
-                        self.assertEqual((case.root / 'bound').read_bytes(), b'B')
-                        self.assertFalse((case.root / 'ack').exists())
+                def reject_observation(connection, command):
+                    if command == 'SAMPLE' or (admission and command.startswith('REGISTER ')):
+                        self.assertFalse(descriptors, 'a refused observation must not be retried')
+                        self.assertFalse((case.root / ack).exists())
                         consumer = int((case.root / 'ready').read_text())
-                        timeout, = case.adoptees
-                        for pid, start in ((case.processes[0].pid, None), (consumer, None), timeout):
+                        adopted, = case.adoptees
+                        if engine:
+                            self.assertEqual((case.root / 'engine-paused').read_bytes(), b'P')
+                            self.assertFalse((case.root / 'producer-released').exists())
+                            self.assertEqual(adopted[0], consumer)
+                            if admission:
+                                self.assertEqual(command, f'REGISTER {consumer} {adopted[1]}')
+                            producer = int((case.root / 'producer').read_text())
+                            children = Path(f'/proc/{producer}/task/{producer}/children')
+                            self.assertEqual(children.read_bytes().split(), [str(consumer).encode()])
+                            other = producer
+                        else:
+                            self.assertEqual((case.root / 'bound').read_bytes(), b'B')
+                            other = consumer
+                        for pid, start in ((case.processes[0].pid, None), (other, None), adopted):
                             row = observer.current_process(pid)
                             self.assertIsNotNone(row)
                             if start is not None:
@@ -1774,37 +1802,57 @@ class ObservationFailureTests(unittest.TestCase):
                 def finish(owner, timeout):
                     result = ProcessTests.finish(case, owner, timeout)
                     if finish_error == 'withheld-ack':
-                        (case.root / 'ack').rename(case.root / 'withheld-ack')
+                        (case.root / ack).rename(case.root / 'withheld-ack')
                     elif finish_error is not None:
                         raise finish_error
                     return result
 
                 output = io.StringIO()
                 try:
-                    with mock.patch.object(observer._Connection, 'request', new=reject_sample), \
+                    with mock.patch.object(observer._Connection, 'request', new=reject_observation), \
                             mock.patch.object(case, 'finish', side_effect=finish), redirect_stderr(output):
                         with self.assertRaises(observer.ObservationError) as raised:
                             getattr(case, method)()
                     self.assertIs(raised.exception, first)
-                    self.assertEqual(json.loads(output.getvalue())['process_first_failure']['diagnostic'], public)
-                    notes = ['Timeout fixture owner collection incomplete'] if finish_error is not None else []
+                    if admission:
+                        self.assertEqual(output.getvalue(), '', 'registration is not a sample')
+                    else:
+                        self.assertEqual(json.loads(output.getvalue())['process_first_failure']['diagnostic'], public)
+                    note = 'Timeout fixture owner collection incomplete'
+                    if engine:
+                        note = 'Engine fixture owner collection failed'
+                    notes = [note] if finish_error is not None else []
                     self.assertEqual(getattr(first, '__notes__', []), notes)
-                    self.assertEqual(case.processes[0].returncode, 0, 'fixture owner was not collected before rescue')
-                    receipt = 'withheld-ack' if finish_error == 'withheld-ack' else 'ack'
+                    self.assertEqual(case.processes[0].returncode, 143 if engine else 0,
+                                     'fixture owner was not collected before rescue')
+                    receipt = 'withheld-ack' if finish_error == 'withheld-ack' else ack
                     self.assertEqual((case.root / receipt).read_bytes(), b'C')
                     self.assertTrue((case.root / 'term').is_file())
-                    self.assertTrue((case.root / 'stopped').is_file())
+                    if engine:
+                        self.assertEqual((case.root / 'producer-released').read_bytes(), b'C')
+                        self.assertEqual((case.root / 'cleaned').read_bytes(), b'143\n')
+                        self.assertFalse((case.root / 'early-cleanup').exists())
+                        self.assertTrue((case.root / 'last-access').read_bytes().isdigit())
+                    else:
+                        self.assertTrue((case.root / 'stopped').is_file())
+                    self.assertEqual(len(descriptors), 3)
+                    for descriptor in descriptors:
+                        self.assertTrue(case.timeout_pidfd_terminal(descriptor),
+                                        'fixture still active before independent rescue')
                 finally:
                     # A broken implementation may return before the owner finishes.
                     # Let that same Popen collect its subtree before the test exits.
-                    for owner in case.processes:
-                        if owner.returncode is None:
-                            owner.communicate(timeout=10)
-                    with self.assertRaises(observer.ObservationError) as terminal:
-                        case.tearDown()
-                    self.assertIs(terminal.exception, first)
+                    try:
+                        for owner in case.processes:
+                            if owner.returncode is None:
+                                owner.communicate(timeout=10)
+                    finally:
+                        with self.assertRaises(observer.ObservationError) as terminal:
+                            case.tearDown()
+                        self.assertIs(terminal.exception, first)
+                        self.assertEqual(first.teardown_secondary_errors, ())
+                        self.assertEqual(first.teardown_secondary_overflow, 0)
                 self.assertTrue(case.root.is_dir(), 'a refused observation must retain its fixture')
-                self.assertEqual(len(descriptors), 3)
                 for descriptor in descriptors:
                     self.assertTrue(select.select([descriptor], [], [], 0)[0], 'fixture process still active')
                     with self.assertRaises(ChildProcessError):
@@ -3573,7 +3621,7 @@ fi
                         notices += unknown
                     self.assertEqual(run.stderr, notices)
 
-    def wait_file(self, name, process, *, timeout=5):
+    def wait_file(self, name, process, *, timeout=5, remember_ready=False):
         path = self.root / name
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -3587,6 +3635,10 @@ fi
                 # timeout.stat may contain a non-UTF-8 kernel task name.
                 value = data.decode('utf-8', 'surrogateescape')
                 if name == 'ready' and getattr(self, 'consumer_reports_pid', False):
+                    if remember_ready:
+                        # Collection of an adopted child still requires a matching
+                        # generation and a non-consuming wait. This grants no signal.
+                        self.remember_adoptee(int(value))
                     self.observer.claim(int(value))
                 return value
             if status is not None:
@@ -8730,7 +8782,7 @@ exit "$?"
         self.assertFalse((self.root / 'work').exists())
         self.assertFalse(self.sample_consumers()['live'])
 
-    def release_engine_producer(self, engine, consumer):
+    def release_engine_producer(self, engine, consumer, *, release=None):
         """Bind the command producer while gated, then witness its exit before signaling the engine."""
         pid = int(self.wait_file('producer', engine))
         before = self.observer.stat(pid)
@@ -8745,10 +8797,15 @@ exit "$?"
             self.assertEqual(child['parent'], pid, 'fixture consumer belongs to another producer')
             self.assertTrue(self.observer.register(pid, before['start']), 'producer marker did not authenticate')
             self.assertFalse(self.timeout_pidfd_terminal(descriptor), 'producer exited before release')
-            (self.root / 'release-producer').touch(exist_ok=False)
+            if release is None:
+                # The timed FFprobe case observes the already retired producer.
+                (self.root / 'release-producer').touch(exist_ok=False)
+            else:
+                release('producer', b'R')
             self.assertTrue(select.select([descriptor], [], [], 5)[0], 'producer did not exit after release')
             self.assertTrue(self.timeout_pidfd_terminal(descriptor), 'producer exit was not confirmed')
-            self.assertEqual((self.root / 'producer-released').read_bytes(), b'released',
+            self.assertEqual((self.root / 'producer-released').read_bytes(),
+                             b'released' if release is None else b'R',
                              'producer did not acknowledge its release')
         except BaseException as primary:
             try:
@@ -8887,6 +8944,22 @@ printf 'result %s\n' "$result"
     def engine_case(self, reuse):
         """Check cancellation and cleanup after the supervised producer exits."""
         self.child(slow=True)
+        # No transient polling children during the attribution sample. Only the
+        # controller releases these two private gates. Require a separate receipt
+        # from each reader, since a successful FIFO write alone proves nothing.
+        gates = {}
+        sent = {}
+        for role in ('producer', 'engine'):
+            path = self.root / f'release-{role}'
+            os.mkfifo(path, 0o600)
+            gates[role] = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, gates[role])
+
+        def release(role, value):
+            self.assertNotIn(role, sent)
+            self.assertEqual(os.write(gates[role], value), 1)
+            sent[role] = value
+
         source = self.root / 'engine-functions.sh'
         source.write_text(self.source_without_main('download-video.sh'), encoding='utf-8')
         wrapper = self.root / 'engine.sh'
@@ -8898,15 +8971,28 @@ trap cleanup EXIT
 trap 'request_shutdown TERM 143' TERM
 exec {OUTPUT_LOCK_FD}>"$2/lock"
 flock -x "$OUTPUT_LOCK_FD"
+# Hold only the first ordinary worker poll. Preserve every real delay and
+# the engine's own cancellation, shutdown and process-liveness checks.
+parked=false
+sleep() {
+    if [[ $parked == false && $1 == 0.1 && ${FUNCNAME[1]} == wait_for_download_exit ]]; then
+        parked=true
+        exec {poll_fd}<>"$OUTPUT_LOCK_ROOT/release-engine" || exit 125
+        printf P >"$OUTPUT_LOCK_ROOT/engine-paused" || exit 125
+        IFS= read -r -t 15 -N 1 -u "$poll_fd" token || exit 125
+        exec {poll_fd}>&-
+        [[ $token == R || $token == C ]] || exit 125
+        printf "%s" "$token" >"$OUTPUT_LOCK_ROOT/engine-released" || exit 125
+    fi
+    command sleep "$@"
+}
 run_supervised_command bash -c '
+    exec {gate}<>"$2/release-producer" || exit 125
     printf "%s" "$BASHPID" >"$2/producer.tmp" && mv -T -- "$2/producer.tmp" "$2/producer" || exit 125
-    python3 "$1" &
-    deadline=$((SECONDS + 15))
-    while [[ ! -e $2/release-producer ]]; do
-        ((SECONDS < deadline)) || exit 125
-        sleep .01
-    done
-    printf released >"$2/producer-released" || exit 125
+    python3 "$1" {gate}>&- &
+    IFS= read -r -t 15 -N 1 -u "$gate" token || exit 125
+    [[ $token == R || $token == C ]] || exit 125
+    printf "%s" "$token" >"$2/producer-released" || exit 125
 ' bash "$2/consumer.py" "$2"
 status=$DOWNLOAD_STATUS
 # This marker represents the first resource mutation allowed by quiescence.
@@ -8915,12 +9001,40 @@ printf '%s\\n' "$status" >"$2/cleaned"
 exit "$status"
 ''')
         p = self.launch(['bash', str(wrapper), str(source), str(self.root), str(reuse).lower()])
-        consumer = int(self.wait_file('ready', p))
-        row = self.sample_consumers()['live'][str(consumer)]
-        descriptor = os.pidfd_open(consumer)
-        self.addCleanup(os.close, descriptor)
-        self.assertTrue(observer.same_process(consumer, row))
-        self.release_engine_producer(p, consumer)
+        try:
+            self.assertEqual(self.wait_file('engine-paused', p), 'P')
+            consumer = int(self.wait_file('ready', p, remember_ready=True))
+            row = self.sample_consumers()['live'][str(consumer)]
+            descriptor = os.pidfd_open(consumer)
+            self.addCleanup(os.close, descriptor)
+            self.assertTrue(observer.same_process(consumer, row))
+            self.release_engine_producer(p, consumer, release=release)
+            release('engine', b'R')
+            self.assertEqual(self.wait_file('engine-released', p), 'R')
+        except BaseException as primary:
+            # A refused sample is latched. Keep the owner available to stop
+            # its subtree before teardown, without retrying the observation.
+            for role in gates:
+                if role not in sent:
+                    try:
+                        release(role, b'C')
+                    except (AssertionError, OSError):
+                        primary.add_note(f'Engine fixture {role} release failed')
+            try:
+                self.wait_file('engine-released', p)
+                self.wait_file('producer-released', p)
+            except (AssertionError, OSError):
+                primary.add_note('Engine fixture release acknowledgement incomplete')
+            try:
+                p.send_signal(signal.SIGTERM)
+                self.finish(p, 10)
+                if (p.returncode != 143 or not (self.root / 'term').is_file()
+                        or any((self.root / f'{role}-released').read_bytes() != sent.get(role)
+                               for role in gates)):
+                    primary.add_note('Engine fixture owner collection incomplete')
+            except (OSError, subprocess.TimeoutExpired):
+                primary.add_note('Engine fixture owner collection failed')
+            raise
         self.assertFalse(self.timeout_pidfd_terminal(descriptor))
         self.assertIsNone(p.poll(), 'wrapper exit incorrectly authorized engine cleanup')
         p.send_signal(signal.SIGTERM)
