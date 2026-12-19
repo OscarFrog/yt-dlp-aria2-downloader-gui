@@ -7,6 +7,7 @@ The caller supervises this process in its own session; no daemon or subreaper.
 
 import argparse
 from contextlib import contextmanager, suppress
+import errno
 import os
 from pathlib import Path
 import select
@@ -138,6 +139,10 @@ def probe_cleanup(phase, release):
 
 def check_capabilities() -> None:
     """Probe APIs and kernel permissions using only our own unreaped child."""
+    # SIG_IGN permits automatic collection. A competing handler could also
+    # release the PID before this single-threaded supervisor retires it.
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ChildProcessError(errno.ECHILD, 'exclusive child collection is unavailable')
     for module, names in ((os, ('pidfd_open', 'waitid', 'WNOWAIT', 'WEXITED',
                                'WSTOPPED', 'waitstatus_to_exitcode')),
                           (signal, ('pidfd_send_signal', 'pthread_sigmask'))):
@@ -186,12 +191,24 @@ def check_capabilities() -> None:
                 os._exit(1)
             os._exit(0)
 
+        owned = True
+
+        def observe_child(options: int):
+            nonlocal owned
+            try:
+                return os.waitid(os.P_PID, pid, options | os.WNOWAIT)
+            except ChildProcessError:
+                # Even a non-consuming wait can report lost ownership.
+                owned = False
+                raise
+
         def close_descriptor():
             if descriptor is not None:
                 os.close(descriptor)
 
         def retire_child():
-            # Only this parent may reap the probe; until then its PID is pinned.
+            if not owned:
+                return
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -226,14 +243,14 @@ def check_capabilities() -> None:
             signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
             # The probe can exit before STOP takes effect. Observe that exit
             # without reaping it and reject it instead of awaiting a later stop.
-            stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            stopped = observe_child(os.WSTOPPED | os.WEXITED)
             if stopped is None or stopped.si_code != os.CLD_STOPPED:
                 raise OSError('unable to observe the supervision probe stop')
-            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            if observe_child(os.WEXITED | os.WNOHANG) is not None:
                 raise OSError('the stopped supervision probe unexpectedly exited')
             signal.pidfd_send_signal(descriptor, signal.SIGCONT)
             signal.pidfd_send_signal(descriptor, signal.SIGKILL)
-            exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            exited = observe_child(os.WEXITED)
             if exited is None:
                 raise OSError('unable to retain the supervision probe status')
 

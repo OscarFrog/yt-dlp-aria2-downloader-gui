@@ -266,6 +266,20 @@ class ObservationFailureTests(unittest.TestCase):
                 self.assertEqual(getattr(primary, '__notes__', []),
                                  ['Process fixture workspace cleanup also failed during setup.'] if cleanup_fails else [])
 
+    def test_capability_probe_requires_exclusive_child_collection(self):
+        module = ProcessTests.supervisor_module()
+        for disposition in (signal.SIG_IGN, signal.default_int_handler):
+            with (self.subTest(disposition=disposition),
+                  mock.patch.object(signal, 'getsignal', return_value=disposition) as observed,
+                  mock.patch.object(os, 'fork', side_effect=AssertionError('unexpected probe child')),
+                  mock.patch.object(sys, 'argv', ['supervisor', '--check-capabilities']),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(module.main(), 69)
+                observed.assert_called_once_with(signal.SIGCHLD)
+                self.assertEqual(errors.getvalue(),
+                                 'Error: required Linux process supervision capabilities are unavailable. '
+                                 f'cause=OSError errno={errno.ECHILD}\n')
+
     def test_capability_probe_restores_mask_and_preserves_first_failure(self):
         module = ProcessTests.supervisor_module()
         command = ['supervisor', '--check-capabilities']
@@ -280,7 +294,8 @@ class ObservationFailureTests(unittest.TestCase):
                      'send-reap-io-close-restore', 'send-reap-io-pending-close-restore',
                      'send-kill-close-restore', 'kill', 'kill-reap', 'interrupt-restore',
                      'send-interrupt-restore', 'interrupt-send-close',
-                     'child-complete', 'child-interrupted', 'early-exit'):
+                     'child-complete', 'child-interrupted', 'early-exit',
+                     'lost-stop', 'lost-poll', 'lost-exit-close-restore'):
             with self.subTest(mode=mode), ExitStack() as patches:
                 events = []
                 denied = PermissionError(errno.EACCES, 'private probe marker')
@@ -289,6 +304,7 @@ class ObservationFailureTests(unittest.TestCase):
                 recover = 'reap-io' in mode
                 reap_fault = OSError(errno.EIO if recover else errno.ECHILD, 'private reap marker')
                 kill_fault = OSError(errno.EPERM, 'private kill marker')
+                lost = ChildProcessError(errno.ECHILD, 'private observation marker')
                 interrupt = KeyboardInterrupt()
                 child = mode.startswith('child-')
                 interrupted_restore = mode in ('interrupt-restore', 'send-interrupt-restore')
@@ -335,6 +351,10 @@ class ObservationFailureTests(unittest.TestCase):
                                os.WEXITED | os.WNOWAIT: SimpleNamespace()}
                     self.assertIn(options, replies, 'unexpected capability probe wait flags')
                     events.append('waitid')
+                    if ((mode == 'lost-stop' and options == first)
+                            or (mode == 'lost-poll' and options == os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                            or (mode == 'lost-exit-close-restore' and options == os.WEXITED | os.WNOWAIT)):
+                        raise lost
                     return replies[options]
 
                 # Only these process APIs exist on the injected modules.
@@ -352,6 +372,8 @@ class ObservationFailureTests(unittest.TestCase):
                     **{name: getattr(os, name) for name in
                        ('P_PID', 'WEXITED', 'WSTOPPED', 'WNOWAIT', 'WNOHANG', 'CLD_STOPPED')})
                 fake_signal = SimpleNamespace(
+                    getsignal=mock.Mock(return_value=signal.SIG_DFL),
+                    SIGCHLD=signal.SIGCHLD, SIG_DFL=signal.SIG_DFL,
                     pthread_sigmask=mask, pidfd_send_signal=send,
                     **{name: getattr(signal, name) for name in
                        ('SIG_BLOCK', 'SIG_SETMASK', 'SIGHUP', 'SIGINT', 'SIGTERM',
@@ -400,10 +422,15 @@ class ObservationFailureTests(unittest.TestCase):
                     if mode == 'early-exit':
                         expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid-exit'))
                     elif 'send' not in mode:
-                        expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid', 'waitid',
-                                         f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
-                                         'waitid'))
-                    expected.extend(('kill', 'reap'))
+                        expected.extend((f'send-{int(signal.SIGSTOP)}', 'waitid'))
+                        if mode != 'lost-stop':
+                            expected.append('waitid')
+                        if mode not in ('lost-stop', 'lost-poll'):
+                            expected.extend((f'send-{int(signal.SIGCONT)}', f'send-{int(signal.SIGKILL)}',
+                                             'waitid'))
+                    # ECHILD ends all operations on the numeric PID, including retirement.
+                    if not mode.startswith('lost-'):
+                        expected.extend(('kill', 'reap'))
                     if recover:
                         expected.append('collect')
                     expected.append('close')
@@ -422,7 +449,9 @@ class ObservationFailureTests(unittest.TestCase):
                                      'Error: required Linux process supervision capabilities are unavailable. '
                                      f'cause=PermissionError errno={errno.EACCES}\n')
                 elif mode not in ('nominal', 'early-exit'):
-                    if 'fork' in mode or 'send' in mode:
+                    if mode.startswith('lost-'):
+                        primary = lost
+                    elif 'fork' in mode or 'send' in mode:
                         primary = denied
                     elif 'kill' in mode:
                         primary = kill_fault
@@ -444,7 +473,7 @@ class ObservationFailureTests(unittest.TestCase):
                             notes.extend(observed)
                     if ('reap' in mode or 'kill' in mode) and primary not in (kill_fault, reap_fault):
                         notes.append('capability probe child retirement failed')
-                    if 'send' in mode and 'close' in mode:
+                    if 'close' in mode and primary is not close_fault:
                         notes.append('capability probe pidfd close failed')
                     if 'restore' in mode and primary is not restore_fault:
                         notes.append('capability probe mask restore failed')

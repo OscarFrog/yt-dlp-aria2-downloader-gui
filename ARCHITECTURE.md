@@ -681,7 +681,11 @@ the transfer's cancellation status, even when removal fails.
 GUI, engine and runtime entry points verify usable pidfd, WNOWAIT and procfs
 operations on a disposable private child before admitting media work. The check
 actually stops, continues, kills and reaps that child; API names alone are not
-sufficient. If the probe's blocking wait fails, ECHILD ends ownership.
+sufficient. Admission requires the default SIGCHLD disposition before fork
+so that the supervisor retains exclusive collection. ECHILD at any probe
+wait ends PID ownership, including non-consuming stop, poll and exit
+observations. Cleanup still closes the pidfd and restores the signal mask.
+If the probe's blocking wait fails with ECHILD, no further lookup is safe.
 For other OS errors the parent makes one nonblocking consuming waitid
 attempt for that same child. Recovering a pending exit cannot admit the
 command. Unavailable capabilities cause status 69. The supervisor's

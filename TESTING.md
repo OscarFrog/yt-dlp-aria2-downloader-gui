@@ -4740,6 +4740,10 @@ errors, permission/I/O errors and malformed identity fields. Refusals precede
 even the disposable capability probe; invalid tuples cannot request a retry.
 An exit before the initial stop must wake the non-consuming probe wait,
 fail admission and still reach child retirement, close and mask restoration.
+Reject ignored or handled SIGCHLD before forking the probe. Inject ECHILD
+at the stop, poll and exit observations independently. Require no further
+signal or wait on that PID, but still close the pidfd and restore the mask.
+When both releases fail, retain ECHILD and both cleanup notes in order.
 Check session and start identities before and after opening a simulated
 pidfd. A malformed generation must not authorize delivery.
 If its final kill fails, the disposable probe must attempt a nonblocking
